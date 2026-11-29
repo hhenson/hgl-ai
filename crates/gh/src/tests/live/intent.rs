@@ -48,9 +48,10 @@ fn open() -> String {
 
 fn opts(by: Lander) -> land::LandOpts {
     land::LandOpts {
-        timeout: Duration::from_millis(50),
+        timeout: Duration::ZERO,
         gate: crate::gate::Opts {
             by,
+            merge_poll_ticks: Some(1),
             ..crate::gate::Opts::default()
         },
         ..land::LandOpts::default()

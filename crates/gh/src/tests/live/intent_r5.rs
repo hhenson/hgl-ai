@@ -1107,6 +1107,15 @@ async fn r1_a_second_command_does_not_retire_pending_pins() {
     );
 }
 
+fn assert_polled_once(gh: &FakeGh) {
+    let polls = gh
+        .calls()
+        .into_iter()
+        .filter(|c| c.ends_with("/merge-async/u-1"))
+        .count();
+    assert_eq!(polls, 1, "polls of the accepted request");
+}
+
 /// R2: a coordinator request with no answer, then a later request accepted and failed:
 /// the record stays, and the late merge lands as the coordinator's.
 #[tokio::test]
@@ -1125,6 +1134,7 @@ async fn r2_a_later_failure_keeps_an_earlier_unanswered_request() {
     let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &k)
         .await
         .unwrap();
+    assert_polled_once(&gh);
     assert_eq!(l.outcome.kind(), G::Blocked, "{}", l.outcome.line);
     let rec = record(&b).await.expect("kept");
     assert_eq!(
@@ -1159,7 +1169,7 @@ async fn r2_a_409_body_is_not_a_poll_result() {
         .await
         .unwrap();
     assert_eq!(l.outcome.kind(), G::Wait, "{}", l.outcome.line);
-    assert!(gh.calls().iter().any(|c| c.contains("merge-async/u-1")));
+    assert_polled_once(&gh);
     assert_eq!(record(&b).await, Some(rec));
 }
 
@@ -1505,24 +1515,21 @@ async fn a_fresh_intent_whose_request_failed_at_once_goes() {
         return;
     };
     let failed = r#"{"status":"failed","details":{"uuid":"u-1","message":"conflict"}}"#;
-    // No poll answer: the id is asked about until the deadline; the intent kept.
-    let gh = scripted(answer(true, failed, ""), None, &open());
+    // The poll answer is unreadable and the schedule expires. The intent is kept.
+    let gh = scripted(answer(true, failed, ""), Some(""), &open());
     let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
         .await
         .unwrap();
     assert_eq!(l.outcome.kind(), G::Wait, "{}", l.outcome.line);
     let p = record(&b).await.expect("kept: only a poll retires it");
     assert_eq!((p.sent, p.uuid.as_deref()), (true, Some("u-1")));
-    assert!(
-        gh.calls().iter().any(|c| c.contains("merge-async/u-1")),
-        "polled: {:?}",
-        gh.calls()
-    );
+    assert_polled_once(&gh);
     // Its poll says failed, the pull request open: deleted.
     let gh = scripted(answer(true, failed, ""), Some(failed), &open());
     let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
         .await
         .unwrap();
+    assert_polled_once(&gh);
     assert_eq!(l.outcome.kind(), G::Blocked, "{}", l.outcome.line);
     assert!(record(&b).await.is_none(), "{}", l.outcome.line);
 }

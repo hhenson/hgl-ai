@@ -430,6 +430,9 @@ pub struct Opts {
     /// than the landing lock's lease from the merge; else [`crate::merge::POLL_LIMIT`]
     /// from the merge ([`crate::merge::until`]).
     pub merge_until: Option<tokio::time::Instant>,
+    /// Drive the scripted GitHub poll independently of live JetStream I/O.
+    #[cfg(test)]
+    pub(crate) merge_poll_ticks: Option<usize>,
     /// The steps the landing does after a merge: what a `PARTIAL` right after it names.
     pub after: AfterSteps,
     /// Who lands: the owner the intent names ([`crate::intent`]).
@@ -2164,17 +2167,15 @@ async fn merge_step<G: Gh>(
     let res = match asked {
         merge::Asked::Done(m) => m,
         merge::Asked::Accepted { uuid, last } => {
-            merge::poll(
-                gh,
-                bus,
-                &s.full(repo),
-                number,
-                &uuid,
-                last,
-                until,
-                merge::POLL_EVERY,
-            )
-            .await
+            let schedule = merge::PollSchedule::Until {
+                deadline: until,
+                every: merge::POLL_EVERY,
+            };
+            #[cfg(test)]
+            let schedule = opts
+                .merge_poll_ticks
+                .map_or(schedule, |n| merge::PollSchedule::Ticks(0..n));
+            merge::poll_on(gh, bus, &s.full(repo), number, &uuid, last, schedule).await
         }
     };
     if !matches!(res, Merge::Held { .. }) {

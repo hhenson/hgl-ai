@@ -634,9 +634,56 @@ pub async fn poll<G: Gh>(
     full: &str,
     number: u64,
     id: &str,
-    mut last: String,
+    last: String,
     deadline: Instant,
     every: Duration,
+) -> Merge {
+    poll_on(
+        gh,
+        bus,
+        full,
+        number,
+        id,
+        last,
+        PollSchedule::Until { deadline, every },
+    )
+    .await
+}
+
+pub(crate) enum PollSchedule {
+    Until {
+        deadline: Instant,
+        every: Duration,
+    },
+    #[cfg(test)]
+    Ticks(std::ops::Range<usize>),
+}
+
+impl PollSchedule {
+    async fn next(&mut self) -> bool {
+        match self {
+            Self::Until { deadline, every } => {
+                let now = Instant::now();
+                if now >= *deadline {
+                    return false;
+                }
+                tokio::time::sleep((*every).min(*deadline - now)).await;
+                true
+            }
+            #[cfg(test)]
+            Self::Ticks(ticks) => ticks.next().is_some(),
+        }
+    }
+}
+
+pub(crate) async fn poll_on<G: Gh>(
+    gh: &G,
+    bus: Option<&hgl_ai_bus::Bus>,
+    full: &str,
+    number: u64,
+    id: &str,
+    mut last: String,
+    mut schedule: PollSchedule,
 ) -> Merge {
     let poll = format!("repos/{full}/pulls/{number}/merge-async/{id}");
     let pending = |why: String, stop: Option<Stop>| Merge::Pending {
@@ -644,12 +691,7 @@ pub async fn poll<G: Gh>(
         why,
         stop,
     };
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return pending(format!("{poll}: {last} at the deadline"), None);
-        }
-        tokio::time::sleep(every.min(deadline - now)).await;
+    while schedule.next().await {
         if let Some(b) = bus {
             match crate::intent::hold_now(b).await {
                 Ok(Some(until)) => {
@@ -704,6 +746,7 @@ pub async fn poll<G: Gh>(
             }
         }
     }
+    pending(format!("{poll}: {last} at the deadline"), None)
 }
 
 #[cfg(test)]
