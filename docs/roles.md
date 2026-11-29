@@ -122,6 +122,25 @@ Open decisions are issues in this repository.
   is done and passed, apart from the `relax_optional` ones where the relaxation applies;
   and, where the repository names them, the local build verdicts too. With no checks
   listed and none present, a mergeable pull request merges.
+- **Batch review for hgl-ai (#195).** The controller opens a draft from current
+  `main` with `gh batch open REPO PR@HEAD ...`. Use three to five tier 2 PRs
+  with clean bot reviews and green CI at their exact heads, at most 1,500
+  changed lines in total, and an independent reviewer family. Merge in PR
+  order, omitting conflicts. Open the draft only when at least three remain.
+  Route a `review` note at the draft PR and tip to an independent family.
+  The reviewer reads the integration diff and each member diff, posts
+  findings on the member at its head and sends one
+  PROTO-19 batch receipt. Charge findings involving multiple members to the
+  later member in merge order. Send a PR to single review after an hour if
+  a batch has not formed.
+  `gh batch drop REPO BATCH PR@HEAD` sends back a member with findings and
+  rebuilds the draft. The returned member follows focused single-PR re-review.
+  Further drops may use findings from the same receipt at each member's
+  exact head. Clean verdicts carry only when every remaining member has a
+  clean verdict, the dropped members share no changed file with any
+  remaining member, none touches a global path, and CI passes on the rebuilt
+  tip. Otherwise the reviewer re-reviews the rebuilt tip, focusing on overlap.
+  Batch landing is tracked in hgl-ai#201.
 - **ROLE-12 — Pins follow merges.** A merge in `hgl_spec`, `hgl_core` or
   `hgl-compiler` is followed by the wrapper pin update and a new `main` state.
 - **ROLE-13 — No scope creep.** A defect found on the way that the change does

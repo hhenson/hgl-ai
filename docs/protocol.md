@@ -376,6 +376,14 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   the note. The authors' families are those the bridges record in the task's
   implementor trees (`families` in `task.json` and `HGL_TREES`).
 
+  A batch receipt has the same `repo`, `main`, `reviewer`, `family`, `model`
+  and `limitations` fields. It has `batch` (the batch number), `tip` (the full
+  draft head) and `members` (one `{"pr","head","verdict","evidence"}` object
+  per member). The `receipt` note names the draft PR as its issue and the
+  integration tip as its head. The gate binds the sender, reviewer family,
+  batch number, main, tip and complete member set. Each member must have
+  recorded author families, all different from the reviewer's.
+
 - **PROTO-22 — Build receipt.** A builder answers a `build` job with a `receipt` from
   `builder-<label>` at the job's `head`, to the job's `reply_to` (`r-<id>`, an address no
   inbox serves; the sender reads the last note on `hgl.notes.r-<id>`) and to its `notify`
@@ -408,6 +416,7 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
 | `tasks` | coordinator service | The last note about each task with a worktree: rows `REPO ISSUE KIND SENDER RECIPIENT AT`, tab-separated, sorted; then `# tree HOST SEAT REPO ISSUE implement\|review CREATED KIND SENDER RECIPIENT AT` per worktree (no path; the newest note about the task that the seat sent or got, or that went to `all`; `-` with none). Read from the notes stream every 10 s; written when it changes. |
 | `decisions.log` | controller, console | The controller's decision log (OWN-8): newest 2000 lines. |
 | `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","by","sent","uuid","branch","pins","notes_at","landed_body","task","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, every write fenced (below), by the intent's state table only (crates/gh/src/intent.rs); deleted when every step is done. |
+| `landing.<repo>.batch-<n>` | `gh batch` | Review batch main, tip, member heads and tasks, draft PR, drop history and pending operation. The largest allocated number is the repository's counter. The landing lock fences writes. |
 | `landing.<repo>.e` | the landing lock | The epoch: JSON `{"holder","at","generation","locks"}`, written when the lock is taken; its sequence is the holder's fence token. Never a record; scans skip it. |
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
 | `botreq.<digest>` | controller | A bot request intent (repository, PR and head), saved before posting and removed after the decision log is recorded. The bot loop retries intents independently of the PR table. |
