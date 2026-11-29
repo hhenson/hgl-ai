@@ -241,7 +241,10 @@ impl Inbox {
                 Ok(msg) => msg,
                 // Keep what already arrived; the caller sees an error only when nothing did.
                 Err(e) if !out.is_empty() => {
-                    tracing::warn!(seat = %self.seat, "inbox read stopped early: {e}");
+                    tracing::warn!(
+                        target: "hgl_ai_bus",
+                        seat = %self.seat, "inbox read stopped early: {e}"
+                    );
                     break;
                 }
                 Err(e) => return Err(nats(&format!("reading the inbox of {}", self.seat), e)),

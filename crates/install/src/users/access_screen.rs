@@ -1,4 +1,6 @@
-use super::*;
+use hgl_ai_proto::{KV_PRECHECK, KV_SCREEN, SCREEN_LOG_KEYS, SCREEN_RULE_KEYS};
+
+use super::{Access, Row, Target, keys, kv, row};
 
 pub(super) fn rows() -> Vec<Row> {
     use Access::{No, R, RW, W};

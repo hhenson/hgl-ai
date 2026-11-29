@@ -1,4 +1,6 @@
-use super::*;
+use hgl_ai_proto::{OWNER_NOTES_PREFIX, SCREEN_NOTES_PREFIX, STREAM_NOTES, SUBJECT_PREFIX, Seat};
+
+use super::{Access, Row, Target, row, subj};
 
 pub(super) fn rows() -> Vec<Row> {
     use Access::{No, R, W};

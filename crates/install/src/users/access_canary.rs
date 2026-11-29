@@ -1,4 +1,6 @@
-use super::*;
+use hgl_ai_proto::KV_CANARY;
+
+use super::{Access, Row, Target, row};
 
 pub(super) fn rows() -> Vec<Row> {
     use Access::{No, R};

@@ -22,7 +22,7 @@ impl<B: BusApi> Bridge<B> {
                     Ok(lease) => match self.bus.bridge_host(seat.name()).await {
                         Ok(Some(h)) if h != self.cfg.host => {
                             if let Err(e) = lease.release().await {
-                                tracing::warn!(seat = %seat.name(), "releasing the seat lease: {e}");
+                                tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), "releasing the seat lease: {e}");
                             }
                             format!("the bridge of host {h} still advertises this seat")
                         }
@@ -37,7 +37,7 @@ impl<B: BusApi> Bridge<B> {
                                 },
                             );
                             if told.is_some() {
-                                tracing::info!(seat = %seat.name(), "seat lock and lease taken; serving");
+                                tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), "seat lock and lease taken; serving");
                             }
                             return Some(l);
                         }
@@ -54,7 +54,7 @@ impl<B: BusApi> Bridge<B> {
                 Err(e) => format!("seat lock {}: {e}", path.display()),
             };
             if told.as_deref() != Some(why.as_str()) {
-                tracing::warn!(seat = %seat.name(), "{why}; waiting");
+                tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), "{why}; waiting");
                 told = Some(why);
             }
             tokio::select! {
@@ -73,7 +73,7 @@ impl<B: BusApi> Bridge<B> {
             Err(BusError::Held { holder: h, .. })
                 if holder::dead_own(&h, &self.cfg.host, &self.host_id) =>
             {
-                tracing::warn!(lease = key, stale = %h, "taking over the seat lease of a holder of this host that is gone");
+                tracing::warn!(target: "hgl_ai_bridge", lease = key, stale = %h, "taking over the seat lease of a holder of this host that is gone");
                 self.bus.lock_take_over(key, holder, &h).await
             }
             r => r,
@@ -112,7 +112,7 @@ impl<B: BusApi> Bridge<B> {
                     ),
                 ))
             } else {
-                tracing::warn!(%seat, "refreshing the seat lease: {failed}; trying again (unrefreshed for {since:?} of {:?})", t.deadline);
+                tracing::warn!(target: "hgl_ai_bridge", %seat, "refreshing the seat lease: {failed}; trying again (unrefreshed for {since:?} of {:?})", t.deadline);
                 None
             }
         });
@@ -123,7 +123,10 @@ impl<B: BusApi> Bridge<B> {
             .collect();
         for (seat, why) in lost {
             if let Some(held) = leases.remove(&seat) {
-                tracing::error!(%seat, "the seat lease {why}; stopping the seat");
+                tracing::error!(
+                    target: "hgl_ai_bridge",
+                    %seat, "the seat lease {why}; stopping the seat"
+                );
                 *lock(&held.seat.lost_why) = why;
                 held.seat.lost.send_replace(true);
             }
@@ -145,13 +148,13 @@ impl<B: BusApi> Bridge<B> {
         let sent = tokio::time::timeout(self.opts.in_progress_every / 2, async {
             for d in all {
                 if let Err(e) = d.in_progress().await {
-                    tracing::warn!(seq = d.seq(), "in_progress: {e}");
+                    tracing::warn!(target: "hgl_ai_bridge", seq = d.seq(), "in_progress: {e}");
                 }
             }
         })
         .await;
         if sent.is_err() {
-            tracing::warn!("in_progress: the hub did not answer in time");
+            tracing::warn!(target: "hgl_ai_bridge", "in_progress: the hub did not answer in time");
         }
     }
 }

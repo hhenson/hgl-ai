@@ -1,4 +1,8 @@
-use super::*;
+use hgl_ai_proto::{
+    CONSOLE_PREFIX, OWNER_PREFIX, SLACK_DIGEST_PREFIX, SLACK_FEED, SLACK_OWNER_FILTER, STREAM_OWNER,
+};
+
+use super::{Access, CONSOLE_FEED, Row, Target, row, subj};
 
 pub(super) fn rows() -> Vec<Row> {
     use Access::{No, R, W};

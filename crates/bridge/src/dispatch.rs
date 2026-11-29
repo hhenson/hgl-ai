@@ -9,7 +9,7 @@ impl<B: BusApi> Bridge<B> {
         let mut inbox = loop {
             match self.bus.inbox(&seat).await {
                 Ok(i) => break i,
-                Err(e) => tracing::warn!(%seat, "opening the inbox: {e}"),
+                Err(e) => tracing::warn!(target: "hgl_ai_bridge", %seat, "opening the inbox: {e}"),
             }
             tokio::time::sleep(pause).await;
         };
@@ -23,7 +23,7 @@ impl<B: BusApi> Bridge<B> {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(%seat, "fetching: {e}");
+                    tracing::warn!(target: "hgl_ai_bridge", %seat, "fetching: {e}");
                     tokio::time::sleep(pause).await;
                 }
             }
@@ -53,7 +53,7 @@ impl<B: BusApi> Bridge<B> {
                 return;
             }
         }
-        tracing::info!(seat = %seat.name(), seq, kind = %d.note().kind, from = %d.note().sender, "note");
+        tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, from = %d.note().sender, "note");
         if d.note().kind == Kind::Build {
             // Only builders take `build` jobs (docs/build.md BUILD-6, hgl-ai#15): no turn.
             self.refuse_build(seat.name(), &d).await;
@@ -64,7 +64,7 @@ impl<B: BusApi> Bridge<B> {
             match self.known_end(seat, &task, seq).await {
                 Ok(Some(end)) if seq < end => {
                     // Sent before its task ended, delivered after (hgl-ai#2): moot.
-                    tracing::info!(seat = %seat.name(), seq, kind = %d.note().kind, %task, "a note of an ended task sent before its end; acked");
+                    tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, %task, "a note of an ended task sent before its end; acked");
                     let _ = d.ack().await;
                     lock(&seat.failures).clear(seq);
                     return;
@@ -72,7 +72,7 @@ impl<B: BusApi> Bridge<B> {
                 Ok(Some(end)) if seq == end && d.note().kind.ends_task() => {
                     // The end it made is recorded: a redelivery after a lost ack. Whatever
                     // runs in the task now is a restart, newer than this note.
-                    tracing::info!(seat = %seat.name(), seq, kind = %d.note().kind, %task, "an ending note whose end is recorded already; acked");
+                    tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, %task, "an ending note whose end is recorded already; acked");
                     let _ = d.ack().await;
                     return;
                 }
@@ -80,7 +80,7 @@ impl<B: BusApi> Bridge<B> {
                 Err(e) => {
                     // Without the hub's answer the note may be moot: no turn; held, kept
                     // alive, and looked at again (no delivery spent, PROTO-8).
-                    tracing::warn!(seat = %seat.name(), seq, %task, "reading {}: {e}; held, looked at again in {:?}", hgl_ai_proto::KV_ENDED, self.opts.hub_retry);
+                    tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), seq, %task, "reading {}: {e}; held, looked at again in {:?}", hgl_ai_proto::KV_ENDED, self.opts.hub_retry);
                     st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                     return;
                 }
@@ -123,6 +123,7 @@ impl<B: BusApi> Bridge<B> {
         let note = d.note().clone();
         let Some(task) = note.task() else {
             tracing::warn!(
+                target: "hgl_ai_bridge",
                 seq = d.seq(),
                 "a `{}` note without a task; acked",
                 note.kind
@@ -155,7 +156,7 @@ impl<B: BusApi> Bridge<B> {
             .partition(|p| p.seq() < d.seq() && p.note().task().as_ref() == Some(&task));
         st.pending = rest;
         for p in moot {
-            tracing::info!(seat = %seat.name(), seq = p.seq(), kind = %p.note().kind, %task, "a queued note of an ended task; acked");
+            tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = p.seq(), kind = %p.note().kind, %task, "a queued note of an ended task; acked");
             let _ = p.ack().await;
             lock(&seat.failures).clear(p.seq());
         }
@@ -168,7 +169,7 @@ impl<B: BusApi> Bridge<B> {
                 review,
             };
             if kept.as_ref() == Some(&target) {
-                tracing::info!(seat = %seat.name(), seq = end, %target, "the running turn is of a restart after this end; left alone");
+                tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, %target, "the running turn is of a restart after this end; left alone");
                 continue;
             }
             if let Some(dir) = self
@@ -180,7 +181,7 @@ impl<B: BusApi> Bridge<B> {
             {
                 let start = hgl_ai_tree::read_task(&dir).ok().and_then(|f| f.seq);
                 if !ends(start) {
-                    tracing::info!(seat = %seat.name(), seq = end, ?start, %target, "a tree made after this end; left alone");
+                    tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, ?start, %target, "a tree made after this end; left alone");
                     continue;
                 }
                 // A process that still holds the turn lock is a stray of an earlier turn.
@@ -199,7 +200,10 @@ impl<B: BusApi> Bridge<B> {
                     Ok(Ok(Some(rm))) => {
                         let _reg = self.registry_lock(&rm.key).await;
                         if let Err(e) = self.bus.tree_del(&rm.key).await {
-                            tracing::warn!(key = %rm.key, "deregistering: {e}");
+                            tracing::warn!(
+                                target: "hgl_ai_bridge",
+                                key = %rm.key, "deregistering: {e}"
+                            );
                         }
                         removed.push(rm);
                         None
@@ -226,7 +230,10 @@ impl<B: BusApi> Bridge<B> {
         lock(&seat.busy_told).retain(|t| !cleared.contains(t));
         lock(&seat.prep_told).retain(|t| !cleared.contains(t));
         if let Err(e) = lock(&seat.ended).end(task.clone(), d.seq()) {
-            tracing::warn!(seat = %seat.name(), %task, "caching the end of the task: {e}");
+            tracing::warn!(
+                target: "hgl_ai_bridge",
+                seat = %seat.name(), %task, "caching the end of the task: {e}"
+            );
         }
         let recorded = self.bus.ended_put(seat.name(), &task, d.seq()).await;
         if !removed.is_empty() || stopped || !errors.is_empty() {
@@ -249,7 +256,7 @@ impl<B: BusApi> Bridge<B> {
             }
             Err(e) => {
                 // Done again later, the note finds nothing left to remove and records the end.
-                tracing::warn!(seat = %seat.name(), %task, "recording the end in {}: {e}; held, done again in {:?}", hgl_ai_proto::KV_ENDED, self.opts.hub_retry);
+                tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), %task, "recording the end in {}: {e}; held, done again in {:?}", hgl_ai_proto::KV_ENDED, self.opts.hub_retry);
                 st.deferred.push((d, Instant::now() + self.opts.hub_retry));
             }
         }
@@ -298,7 +305,10 @@ impl<B: BusApi> Bridge<B> {
                         Some(rm) => {
                             let _reg = self.registry_lock(&rm.key).await;
                             if let Err(e) = self.bus.tree_del(&rm.key).await {
-                                tracing::warn!(key = %rm.key, "deregistering: {e}");
+                                tracing::warn!(
+                                    target: "hgl_ai_bridge",
+                                    key = %rm.key, "deregistering: {e}"
+                                );
                             }
                             let salvage = rm
                                 .salvage
@@ -315,7 +325,7 @@ impl<B: BusApi> Bridge<B> {
                         }
                         None => "nothing was left to remove".to_string(),
                     };
-                    tracing::info!(seat = %seat.name(), %task, "{what}");
+                    tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), %task, "{what}");
                     let body = format!(
                         "[bridge] {}/{}: Cleanup: {}#{}: {what} (the removal at its end had failed: {}).",
                         self.cfg.host,
@@ -327,7 +337,7 @@ impl<B: BusApi> Bridge<B> {
                     self.tell(seat.name(), Kind::Done, Some(&task), body).await;
                 }
                 Ok(Err(e)) => {
-                    tracing::warn!(seat = %seat.name(), %task, "the owed removal failed again: {e}");
+                    tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), %task, "the owed removal failed again: {e}");
                     lock(&seat.cleanup).owe(&task, o.review, o.end, &e.to_string());
                 }
                 Err(e) => {
@@ -355,7 +365,7 @@ impl<B: BusApi> Bridge<B> {
         let seq = d.seq();
         let _ = d.term().await;
         lock(&seat.failures).clear(seq);
-        tracing::error!(seat = %seat.name(), seq, kind = %note.kind, failures = n, "dead letter: {why}");
+        tracing::error!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %note.kind, failures = n, "dead letter: {why}");
         if note.kind == Kind::Note && note.body.starts_with(DEAD_LETTER) {
             // Never a dead letter of a dead letter.
             return;
@@ -399,9 +409,9 @@ impl<B: BusApi> Bridge<B> {
     /// Terminate a `build` note sent to an agent seat and tell its sender.
     async fn refuse_build(&self, seat: &Seat, d: &B::Delivery) {
         let n = d.note();
-        tracing::warn!(%seat, seq = d.seq(), from = %n.sender, "a build job at an agent seat; terminated");
+        tracing::warn!(target: "hgl_ai_bridge", %seat, seq = d.seq(), from = %n.sender, "a build job at an agent seat; terminated");
         if let Err(e) = d.term().await {
-            tracing::warn!(%seat, seq = d.seq(), "terminating: {e}");
+            tracing::warn!(target: "hgl_ai_bridge", %seat, seq = d.seq(), "terminating: {e}");
         }
         let body = format!(
             "[bridge] Not a builder: {seat} is an agent seat, so your `build` note (seq {}) was dropped. Builders take jobs at `builder-<label>`; use `hgl-ai build run --platform P` (`hgl-ai builder list`).",
@@ -411,7 +421,7 @@ impl<B: BusApi> Bridge<B> {
         r.repo = n.repo.clone();
         r.issue = n.issue;
         if let Err(e) = self.bus.send(&r).await {
-            tracing::warn!(%seat, "telling {}: {e}", n.sender);
+            tracing::warn!(target: "hgl_ai_bridge", %seat, "telling {}: {e}", n.sender);
         }
     }
 
@@ -419,7 +429,7 @@ impl<B: BusApi> Bridge<B> {
     pub(super) async fn tell(&self, from: &Seat, kind: Kind, task: Option<&TaskKey>, body: String) {
         let to = match self.cfg.controller() {
             Ok(s) => s,
-            Err(e) => return tracing::warn!(kind = %kind, "not sent: {e}"),
+            Err(e) => return tracing::warn!(target: "hgl_ai_bridge", kind = %kind, "not sent: {e}"),
         };
         let mut n = hgl_ai_proto::Note::new(from.clone(), to, kind, body);
         if let Some(t) = task {
@@ -427,7 +437,10 @@ impl<B: BusApi> Bridge<B> {
             n.issue = t.issue;
         }
         if let Err(e) = self.bus.send(&n).await {
-            tracing::warn!(kind = %kind, "sending to {}: {e}", n.recipient);
+            tracing::warn!(
+                target: "hgl_ai_bridge",
+                kind = %kind, "sending to {}: {e}", n.recipient
+            );
         }
     }
 }

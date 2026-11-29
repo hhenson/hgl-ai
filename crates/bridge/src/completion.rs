@@ -157,14 +157,17 @@ impl<B: BusApi> Bridge<B> {
                 if let Some(t) = tree {
                     proc::reap(&t, self.opts.kill_grace, Duration::from_secs(10)).await;
                 }
-                tracing::error!(seat = %seat.name(), "turn task failed: {e}");
+                tracing::error!(
+                    target: "hgl_ai_bridge",
+                    seat = %seat.name(), "turn task failed: {e}"
+                );
                 return self
                     .failed(seat, &ds, &format!("the turn task failed: {e}"))
                     .await;
             }
         };
         let seqs: Vec<u64> = ds.iter().map(|d| d.seq()).collect();
-        tracing::info!(seat = %seat.name(), ?seqs, target = %r.target, outcome = ?out.outcome, "turn ended");
+        tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), ?seqs, target = %r.target, outcome = ?out.outcome, "turn ended");
         if !matches!(out.outcome, Outcome::Busy(_)) {
             lock(&seat.busy_told).remove(&r.target);
         }
@@ -268,7 +271,7 @@ impl<B: BusApi> Bridge<B> {
 
     /// A real failure of a turn (PROTO-8): count it for each of its notes; nak a note below
     /// [`Options::max_failures`], dead-letter one that reached it.
-    pub(super) async fn failed(&self, seat: &Arc<SeatRt>, ds: &[Arc<B::Delivery>], why: &str) {
+    async fn failed(&self, seat: &Arc<SeatRt>, ds: &[Arc<B::Delivery>], why: &str) {
         let mut done: Vec<u64> = Vec::new();
         for d in newest(ds.to_vec()) {
             let n = lock(&seat.failures).record(d.seq(), why);
@@ -304,7 +307,7 @@ impl<B: BusApi> Bridge<B> {
         seat.exhausted_told.store(false, Ordering::Relaxed);
         let from = self.describe(&seat.binding_at(from));
         let to = self.describe(&seat.binding_at(0));
-        tracing::info!(seat = %seat.name(), %from, %to, "cool-down over; back to the primary binding");
+        tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), %from, %to, "cool-down over; back to the primary binding");
         let body = format!(
             "[bridge] Seat {} on {} returns from {from} to its primary {to} after the {:?} cool-down.",
             seat.name(),
@@ -317,13 +320,7 @@ impl<B: BusApi> Bridge<B> {
     /// PROTO-17: move the seat to its next binding after a quota refusal on `used`, skipping
     /// one whose family would break ROLE-11 for the refused turn's task. Whether it moved
     /// (or another refusal moved it already).
-    pub(super) async fn failover(
-        &self,
-        seat: &Arc<SeatRt>,
-        used: usize,
-        msg: &str,
-        target: &Target,
-    ) -> bool {
+    async fn failover(&self, seat: &Arc<SeatRt>, used: usize, msg: &str, target: &Target) -> bool {
         let cur = self
             .cfg
             .resolve(&seat.binding_at(used))
@@ -368,7 +365,10 @@ impl<B: BusApi> Bridge<B> {
         match to {
             Some(i) => {
                 let to = self.describe(&seat.binding_at(i));
-                tracing::warn!(seat = %seat.name(), %from, %to, "quota refusal; failing over");
+                tracing::warn!(
+                    target: "hgl_ai_bridge",
+                    seat = %seat.name(), %from, %to, "quota refusal; failing over"
+                );
                 let body = format!(
                     "[bridge] Failover: seat {} on {} moved from {from} to {to} after a quota refusal ({msg}). Later turns use {to}, and the seat returns to its primary after {:?}; ROLE-11 applies to the new family.{skipped}",
                     seat.name(),
@@ -435,7 +435,10 @@ impl<B: BusApi> Bridge<B> {
                 .map(|s| s.family)
                 .collect(),
             Err(e) => {
-                tracing::warn!("reading the hosts for ROLE-11: {e}; not checked");
+                tracing::warn!(
+                    target: "hgl_ai_bridge",
+                    "reading the hosts for ROLE-11: {e}; not checked"
+                );
                 return None;
             }
         };
