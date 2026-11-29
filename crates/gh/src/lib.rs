@@ -67,6 +67,9 @@ pub enum Error {
     /// The landing lock expired or was taken while held; the landing stopped.
     #[error("{0}")]
     LeaseLost(String),
+    /// `HGL_STATE/hold` holds (ROLE-19): a GitHub request was not made.
+    #[error("{0}")]
+    Hold(String),
     /// `gh` is missing or not signed in; waiting does not change it.
     #[error("{0}")]
     Auth(String),

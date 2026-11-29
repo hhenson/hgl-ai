@@ -4,13 +4,27 @@
 //! A holder that dies stops refreshing, and the lease expires after the bucket's `max_age`.
 //! Before each step the lock protects (the merge, `landed.log`, `main`) the holder confirms
 //! the lease is still its own ([`LandLock::confirm`]) and stops when it is not.
+//!
+//! A landing lock is also the landing record's fence (hgl-ai#123, the fencing design,
+//! section 1): once the lease is ours, `HGL_STATE/landing.<repo>.e` (the epoch) is written,
+//! and the sequence of that write is the holder's token. Every write of a record under
+//! `landing.<repo>.` asserts the token ([`LandLock::record_write`]) and takes the next one
+//! from its answer. A later holder's epoch moves the sequence, so every write of a former
+//! holder is refused by the store. The epoch itself is installed in lease order: it carries
+//! the lease's generation (the revision that created it in `HGL_LOCKS`) and the identity of
+//! that bucket (its creation time), and is replaced only by a compare-and-set at the
+//! revision read, after the lease is confirmed ours in that same bucket; so a delayed former
+//! holder cannot install its epoch over a later holder's, nor take the lease back in a
+//! bucket made again whose revisions repeat. A record write is made only while `HGL_LOCKS`
+//! is still the bucket the lease was taken in: a fresh store's sequences may repeat a token.
+//! The lease is the queue; the fence is the safety.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use hgl_ai_bus::{Bus, BusError, Lease};
-use hgl_ai_proto::land_lock_key;
+use hgl_ai_proto::{check_state_key, land_lock_key};
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 
@@ -28,6 +42,65 @@ pub struct LandLock {
     shared: Arc<Shared>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
+    /// A landing lock's fence; `None` for another named lease.
+    fence: Option<Fence>,
+    /// The revision that created the lease in `HGL_LOCKS`: a later holder's is greater, in
+    /// the same bucket.
+    generation: u64,
+    /// The identity of that `HGL_LOCKS` ([`Bus::locks_identity`]).
+    identity: i128,
+}
+
+/// The holder's fence over `landing.<repo>.`.
+struct Fence {
+    /// `landing.<repo>.`
+    prefix: String,
+    /// [`probe_key`]
+    probe: String,
+    /// The identity of the `HGL_LOCKS` the token's lease is in: under another, the token is
+    /// never ours.
+    identity: i128,
+    /// [`Bus::state_filter`] of `prefix`.
+    filter: String,
+    /// The sequence of the holder's last write under the filter; `None` once a write got
+    /// no answer, so it is unknown and nothing more is written (the design's retry rule 2).
+    token: std::sync::Mutex<Option<u64>>,
+}
+
+/// The last token of [`epoch_key`]: one character, so the key fits wherever a record key
+/// (`landing.<repo>.<pr>`, a pull request number of one digit or more) does.
+const EPOCH: &str = "e";
+/// The last token of [`probe_key`], as short.
+const PROBE: &str = "p";
+/// Attempts at installing the epoch while other holders' installs conflict.
+const EPOCH_ATTEMPTS: u32 = 8;
+
+/// `landing.<repo>.e`: a landing lock's fence write, its epoch.
+pub fn epoch_key(repo: &str) -> String {
+    format!("landing.{repo}.{EPOCH}")
+}
+
+/// `landing.<repo>.p`: the scratch key of the hub's fence check ([`Bus::fence_check`]).
+pub fn probe_key(repo: &str) -> String {
+    format!("landing.{repo}.{PROBE}")
+}
+
+/// The lease generation an epoch value names (0: none, or not an epoch this writes).
+fn epoch_generation(value: &str) -> u64 {
+    serde_json::from_str::<serde_json::Value>(value)
+        .ok()
+        .and_then(|v| v.get("generation").and_then(|g| g.as_u64()))
+        .unwrap_or(0)
+}
+
+/// The `HGL_LOCKS` identity an epoch value names, if any.
+fn epoch_identity(value: &str) -> Option<i128> {
+    serde_json::from_str::<serde_json::Value>(value)
+        .ok()?
+        .get("locks")?
+        .as_str()?
+        .parse()
+        .ok()
 }
 
 /// The lease, shared by the holder's checks and the background refresher.
@@ -79,7 +152,135 @@ impl LandLock {
         Self::acquire_every(bus, name, holder, wait, REFRESH).await
     }
 
+    /// [`LandLock::acquire_named`] every `refresh`; a landing lock (`lock.land.<repo>`)
+    /// also writes its epoch and checks the hub fences, failing closed when it does not.
     pub(crate) async fn acquire_every(
+        bus: &Bus,
+        name: &str,
+        holder: &str,
+        wait: Duration,
+        refresh: Duration,
+    ) -> Result<LandLock> {
+        let repo = name.strip_prefix("lock.land.");
+        if let Some(repo) = repo {
+            // Every internal key fits before the lease is taken.
+            check_state_key(&epoch_key(repo))?;
+            check_state_key(&probe_key(repo))?;
+        }
+        let mut lock = Self::lease_every(bus, name, holder, wait, refresh).await?;
+        let Some(repo) = repo else {
+            return Ok(lock);
+        };
+        match lock.fence(bus, repo, holder).await {
+            Ok(f) => {
+                lock.fence = Some(f);
+                Ok(lock)
+            }
+            Err(e) => {
+                lock.release().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// The epoch of a landing lock just taken, installed in lease order, then the hub's
+    /// fence checked (nats-server 2.11.7 or later, and a stale fenced write refused), before
+    /// any record is read or written.
+    ///
+    /// Each attempt reads the epoch (its revision, a delete marker included), then confirms
+    /// the lease ours ([`Lease::refresh`](hgl_ai_bus::Lease::refresh): a compare-and-set in
+    /// the bucket the lease was taken in, so never in one made again), then writes by a
+    /// compare-and-set at that revision; a conflict reads again. An epoch of a later
+    /// generation in the same bucket stops it too. An epoch from another bucket is older
+    /// than the lease confirmed ours, and is replaced.
+    async fn fence(&self, bus: &Bus, repo: &str, holder: &str) -> Result<Fence> {
+        let prefix = format!("landing.{repo}.");
+        let filter = Bus::state_filter(&prefix);
+        let key = epoch_key(repo);
+        let epoch = serde_json::json!({
+            "holder": holder,
+            "at": hgl_ai_proto::utc_now_stamp(),
+            "generation": self.generation,
+            "locks": self.identity.to_string(),
+        })
+        .to_string();
+        let mut token = None;
+        for _ in 0..EPOCH_ATTEMPTS {
+            let (cur, rev) = bus.state_last(&key).await?;
+            // After the read: the lease, in its own bucket, confirmed ours.
+            if !self.shared.refresh().await? {
+                return Err(Error::LeaseLost(format!(
+                    "{}: the lease is no longer ours (it expired, was taken, or {} was made again); the epoch is not installed",
+                    self.name,
+                    hgl_ai_proto::KV_LOCKS
+                )));
+            }
+            let value = cur.as_ref().map(|e| e.value.as_str()).unwrap_or("");
+            let theirs = epoch_generation(value);
+            if epoch_identity(value) == Some(self.identity) && theirs > self.generation {
+                return Err(Error::LeaseLost(format!(
+                    "{}: {key} is a later holder's (lease generation {theirs}, ours {}); the epoch is not installed",
+                    self.name, self.generation
+                )));
+            }
+            match bus.state_replace(&key, &epoch, rev).await {
+                Ok(seq) => {
+                    token = Some(seq);
+                    break;
+                }
+                Err(BusError::Conflict { .. }) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let Some(token) = token else {
+            return Err(Error::LeaseLost(format!(
+                "{}: {key} kept changing while the epoch was installed; not installed",
+                self.name
+            )));
+        };
+        let probe = probe_key(repo);
+        bus.fence_check(&filter, &probe).await?;
+        Ok(Fence {
+            prefix,
+            probe,
+            identity: self.identity,
+            filter,
+            token: std::sync::Mutex::new(Some(token)),
+        })
+    }
+
+    /// The lease alone, its epoch installed later by [`LandLock::install_fence`]: a test's
+    /// holder delayed between the two.
+    #[cfg(test)]
+    pub(crate) async fn lease_only(
+        bus: &Bus,
+        name: &str,
+        holder: &str,
+        refresh: Duration,
+    ) -> Result<LandLock> {
+        Self::lease_every(bus, name, holder, Duration::ZERO, refresh).await
+    }
+
+    /// The lease's generation, for a test.
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The second half of [`LandLock::acquire_every`] for a lease from
+    /// [`LandLock::lease_only`].
+    #[cfg(test)]
+    pub(crate) async fn install_fence(
+        &mut self,
+        bus: &Bus,
+        repo: &str,
+        holder: &str,
+    ) -> Result<()> {
+        self.fence = Some(self.fence(bus, repo, holder).await?);
+        Ok(())
+    }
+
+    async fn lease_every(
         bus: &Bus,
         name: &str,
         holder: &str,
@@ -104,6 +305,8 @@ impl LandLock {
                 Err(e) => return Err(e.into()),
             }
         };
+        let generation = lease.revision();
+        let identity = lease.identity();
         let shared = Arc::new(Shared {
             lease: Mutex::new(Some(lease)),
             lost: AtomicBool::new(false),
@@ -115,7 +318,76 @@ impl LandLock {
             shared,
             stop: Some(stop),
             task: Some(task),
+            fence: None,
+            generation,
+            identity,
         })
+    }
+
+    /// Write `value` to the landing record `key` (`None`: delete it), fenced: only while no
+    /// other write under `landing.<repo>.` came since this holder's last. A refusal is
+    /// [`Error::LeaseLost`]: a later holder's epoch (or a manual write) moved the fence, and
+    /// nothing was written. Never retried; a write that got no answer leaves the token
+    /// unknown, so it is the error (the hub unreachable, exit 10) and every later write is
+    /// refused too. The hub's fence is checked again first when the connection is on
+    /// another server than the one it passed on.
+    pub async fn record_write(&self, bus: &Bus, key: &str, value: Option<&str>) -> Result<()> {
+        let Some(f) = &self.fence else {
+            return Err(Error::Invalid(format!(
+                "{key}: {} is not a landing lock; a landing record is written only under one",
+                self.name
+            )));
+        };
+        // One token after the prefix: `landing.alpha.docs.7` is repository `alpha.docs`'s.
+        let own = key
+            .strip_prefix(&f.prefix)
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('.'));
+        if !own || key == epoch_key_of(&f.prefix) || key == f.probe {
+            return Err(Error::Invalid(format!(
+                "{key} is not a landing record under {}",
+                self.name
+            )));
+        }
+        // On the server the check passed on (a refused probe writes nothing), before the
+        // token is taken: a failed check leaves it.
+        bus.fence_check(&f.filter, &f.probe).await?;
+        let token = f.token.lock().expect("the token lock").take();
+        let Some(token) = token else {
+            return Err(Error::LeaseLost(format!(
+                "{}: an earlier fenced write got no answer or was refused, so the fence is unknown; stopped before writing {key}",
+                self.name
+            )));
+        };
+        // The token is the store's that issued it only while `HGL_LOCKS` is the bucket the
+        // lease is in: a fresh store's sequences start again (r6 at a29ab713 on #254). Read
+        // before the write and after it; another, and the token stays unknown.
+        let other = |when: &str| {
+            Error::LeaseLost(format!(
+                "{}: {} is not the bucket the lease was taken in {when}; the token is not ours, and nothing more is written",
+                self.name,
+                hgl_ai_proto::KV_LOCKS
+            ))
+        };
+        if bus.locks_identity().await? != f.identity {
+            return Err(other(&format!("(before writing {key}, not written)")));
+        }
+        match bus.fenced_write(key, value, &f.filter, token).await {
+            Ok(next) => {
+                if bus.locks_identity().await? != f.identity {
+                    return Err(other(&format!("(after writing {key})")));
+                }
+                *f.token.lock().expect("the token lock") = Some(next);
+                Ok(())
+            }
+            Err(e @ BusError::Fenced { .. }) => {
+                // The fence moved for good: leave the token unknown, nothing more written.
+                Err(Error::LeaseLost(format!(
+                    "{e}; the landing lock {} is another holder's (or the record was changed by hand)",
+                    self.name
+                )))
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -145,6 +417,11 @@ impl LandLock {
             let _ = task.await;
         }
     }
+}
+
+/// [`epoch_key`] of a `landing.<repo>.` prefix.
+fn epoch_key_of(prefix: &str) -> String {
+    format!("{prefix}{EPOCH}")
 }
 
 impl Drop for LandLock {
@@ -183,5 +460,34 @@ async fn keep(shared: Arc<Shared>, every: Duration, mut stopped: oneshot::Receiv
         Ok(true) => {}
         Ok(false) => eprintln!("warning: {name} was no longer ours at release"),
         Err(e) => eprintln!("warning: releasing {name}: {e}; it expires on its own"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// r6's finding 5 on #254: wherever a record key fits (a pull request of one digit),
+    /// so do the epoch and the probe; the longest such repository has 54 characters.
+    #[test]
+    fn internal_keys_fit_wherever_a_record_key_does() {
+        let mut longest = 0;
+        for n in 1..=100 {
+            let repo = "r".repeat(n);
+            if check_state_key(&crate::progress::key(&repo, 1)).is_ok() {
+                longest = n;
+                check_state_key(&epoch_key(&repo)).unwrap();
+                check_state_key(&probe_key(&repo)).unwrap();
+            }
+        }
+        assert_eq!(longest, 54);
+        assert_eq!(epoch_generation("{\"generation\":7,\"holder\":\"x\"}"), 7);
+        assert_eq!(epoch_generation("{\"holder\":\"x\"}"), 0);
+        assert_eq!(epoch_generation("not json"), 0);
+        assert_eq!(
+            epoch_identity("{\"locks\":\"1764400000123456789\"}"),
+            Some(1764400000123456789)
+        );
+        assert_eq!(epoch_identity("{\"generation\":7}"), None);
     }
 }

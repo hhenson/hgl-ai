@@ -10,6 +10,7 @@ license.workspace = true
 hgl-ai-proto.workspace = true
 hgl-ai-config.workspace = true
 async-nats.workspace = true
+semver = "1"
 nkeys = "0.4"
 tokio.workspace = true
 futures.workspace = true
