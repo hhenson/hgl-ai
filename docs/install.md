@@ -83,8 +83,11 @@ With read-only access, the coordinator forwards findings to the controller for s
 During the intake cutover, deploy and verify the coordinator's triage delivery
 before disabling the interim `hgl-intakewatch` timer.
 
-For an existing `hgl-buildwatch` user timer, upgrade the CLI, then install
-the filtered sender in place of the script its service runs:
+For an existing `hgl-buildwatch` user timer, upgrade the CLI and set
+`github.note_authors` in the timer's configuration to the fleet logins
+allowed to post Ready comments (the owner already counts). The timer needs
+read access to repository contents, pull requests and issue comments.
+Install the filtered sender in place of the script its service runs:
 
 ```sh
 install -m 0755 packaging/hgl-buildwatch "$HOME/.local/bin/hgl-buildwatch"
