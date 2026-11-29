@@ -80,6 +80,7 @@ before hub users takes one shared token until it moves.
 | Ended | KV `HGL_ENDED` | file storage, history 1, `max_age` 15 d |
 | Usage | KV `HGL_USAGE`; stream `HGL_USAGE_LOG`, subjects `hgl.usage.>` | KV file storage, history 1; stream file storage, `max_age` 35 d, dedup window 24 h (§10) |
 | Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept) |
+| Canary | KV `HGL_CANARY` | file storage, history 1, no age limit, no rollup, purge or delete. No role writes it; every role reads it. `doctor` (`hub boundary`) tries a write there outside its role's rights and reports one that arrives |
 
 Screen records use `rule.<id>` for the rule and `rule._ids` for discovery.
 Retirement sets `retired_at` on the rule and preserves its older revisions.
@@ -393,11 +394,14 @@ Each bridge writes `HGL_HOSTS/<host>` every 30 s:
   "seats": [{"seat": "w3", "role": "implementor", "runtime": "codex", "family": "gpt", "model": "gpt-6.1-sol"}],
   "memcap_gb": 64,
   "work_root_free_gb": 812,
-  "updated_at": "20261127T083000Z"
+  "updated_at": "20261127T083000Z",
+  "accounts_capable": true
 }
 ```
 
 `host` is a configured label, never a network name or address.
+`accounts_capable` says the bridge supports role accounts. It defaults to false
+for older records.
 
 A builder writes `HGL_HOSTS/builder.<label>` with the same heartbeat and TTL
 (`hgl-ai hosts` leaves these out; `hgl-ai builder list` shows them):
