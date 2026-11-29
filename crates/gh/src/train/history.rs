@@ -15,6 +15,15 @@ pub enum Prediction {
 /// Fetch the two exact commits into a disposable bare repository and predict their merge.
 /// Git's stderr and the remote URL are deliberately omitted from errors.
 pub async fn predict(url: &str, head: &str, ahead: &str) -> Result<Prediction> {
+    predict_with_token(url, head, ahead, None).await
+}
+
+pub(super) async fn predict_with_token(
+    url: &str,
+    head: &str,
+    ahead: &str,
+    token: Option<&str>,
+) -> Result<Prediction> {
     for sha in [head, ahead] {
         hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     }
@@ -32,7 +41,7 @@ pub async fn predict(url: &str, head: &str, ahead: &str) -> Result<Prediction> {
         None,
     )
     .await?;
-    success(
+    success_authenticated(
         path,
         &[
             "fetch",
@@ -46,6 +55,7 @@ pub async fn predict(url: &str, head: &str, ahead: &str) -> Result<Prediction> {
             ahead,
         ],
         None,
+        token,
     )
     .await?;
     let ancestor = run(path, &["merge-base", "--is-ancestor", ahead, head], None).await?;
@@ -81,6 +91,15 @@ pub async fn predict_chain(
     main: &str,
     cars: &[(u64, String)],
 ) -> Result<Vec<(u64, Prediction)>> {
+    predict_chain_with_token(url, main, cars, None).await
+}
+
+pub(super) async fn predict_chain_with_token(
+    url: &str,
+    main: &str,
+    cars: &[(u64, String)],
+    token: Option<&str>,
+) -> Result<Vec<(u64, Prediction)>> {
     hgl_ai_proto::check_head(main).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     for (_, head) in cars {
         hgl_ai_proto::check_head(head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
@@ -110,7 +129,7 @@ pub async fn predict_chain(
         main,
     ];
     args.extend(cars.iter().map(|(_, head)| head.as_str()));
-    success(path, &args, None).await?;
+    success_authenticated(path, &args, None, token).await?;
     let mut ahead = main.to_string();
     let mut output = Vec::new();
     for (pr, head) in cars {
@@ -184,6 +203,17 @@ pub async fn author_merge_valid(
     head: &str,
     ahead: &str,
 ) -> Result<bool> {
+    author_merge_valid_with_token(url, own, from, head, ahead, None).await
+}
+
+pub(super) async fn author_merge_valid_with_token(
+    url: &str,
+    own: &str,
+    from: &str,
+    head: &str,
+    ahead: &str,
+    token: Option<&str>,
+) -> Result<bool> {
     for sha in [own, from, head, ahead] {
         hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     }
@@ -201,7 +231,7 @@ pub async fn author_merge_valid(
         None,
     )
     .await?;
-    success(
+    success_authenticated(
         path,
         &[
             "fetch",
@@ -217,6 +247,7 @@ pub async fn author_merge_valid(
             ahead,
         ],
         None,
+        token,
     )
     .await?;
     for parent in [own, from, ahead] {
@@ -584,6 +615,25 @@ mod tests {
             self.git(&["commit", "-qm", "test"]);
             self.git(&["rev-parse", "HEAD"])
         }
+    }
+
+    #[tokio::test]
+    async fn authenticated_git_reads_configure_credential_helper() {
+        let repo = Repo(tempfile::tempdir().unwrap());
+        repo.git(&["init", "--bare", "-q"]);
+        let output = run_authenticated(
+            repo.0.path(),
+            &["config", "--get", "credential.helper"],
+            None,
+            Some("not-a-real-token"),
+        )
+        .await
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            "!gh auth git-credential"
+        );
     }
 
     #[tokio::test]

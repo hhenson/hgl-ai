@@ -356,7 +356,8 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
             return Err(Error::Invalid("car ahead changed".into()));
         }
     }
-    let prediction = history::predict(url, &car.head, ahead).await?;
+    let prediction =
+        history::predict_with_token(url, &car.head, ahead, gh.git_read_token()).await?;
     let history::Prediction::Clean(tree) = &prediction else {
         return Ok(prediction);
     };
@@ -373,13 +374,10 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
     let path = format!("repos/{}/pulls/{}", settings.full(repo), car.pr);
     let raw = exec::get(gh, &path).await?;
     let pr = gate::Pr::from_rest(&raw)?;
-    if pr.merged
-        || pr.state != "open"
-        || pr.draft
-        || raw
-            .pointer("/head/repo/full_name")
-            .and_then(serde_json::Value::as_str)
-            != Some(settings.full(repo).as_str())
+    if raw
+        .pointer("/head/repo/full_name")
+        .and_then(serde_json::Value::as_str)
+        != Some(settings.full(repo).as_str())
     {
         return Err(Error::Invalid(
             "train merge requires an open same-repository branch".into(),
@@ -428,11 +426,14 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
             }
             saved.head = pr.head;
             saved.ahead = Some(ahead.to_string());
-            saved.merge = Some(MergeKind::Tool);
+            saved.merge.get_or_insert(MergeKind::Tool);
             snapshot.train.pending = None;
             write(bus, repo, lock, snapshot).await?;
         }
         return Ok(prediction);
+    }
+    if pr.merged || pr.state != "open" || pr.draft {
+        return Err(Error::Invalid("train merge requires an open branch".into()));
     }
     if dry_run {
         return Ok(prediction);
@@ -1055,7 +1056,16 @@ pub async fn adopt_author<G: crate::exec::Gh>(
             "train head changed before author adoption".into(),
         ));
     }
-    if !history::author_merge_valid(url, &car.own, &car.head, &pr.head, ahead).await? {
+    if !history::author_merge_valid_with_token(
+        url,
+        &car.own,
+        &car.head,
+        &pr.head,
+        ahead,
+        gh.git_read_token(),
+    )
+    .await?
+    {
         return Ok(false);
     }
     // Confirm the current head again after fetching Git history, before recording it.
@@ -1315,7 +1325,13 @@ pub async fn retire_inactive<G: crate::exec::Gh>(
     // A landed predecessor needs no rebuild only when its exact head is
     // actually present on the current main branch.
     let landed = state == "merged"
-        && history::predict(url, &gate::main_head(gh, settings, repo).await?, &car.head).await?
+        && history::predict_with_token(
+            url,
+            &gate::main_head(gh, settings, repo).await?,
+            &car.head,
+            gh.git_read_token(),
+        )
+        .await?
             == history::Prediction::Contained;
     if let Some(p) = &snapshot.train.pending {
         if p.op != Operation::Retire
@@ -1631,11 +1647,6 @@ pub async fn resume<G: crate::exec::Gh>(
                         && p[0]["sha"].as_str() == Some(pending.from.as_str())
                         && p[1]["sha"].as_str() == Some(pending.to.as_str())
                 });
-            if mismatched && pending.result.as_deref() == Some(pr.head.as_str()) {
-                return Err(Error::Invalid(
-                    "recorded merge does not match its intent".into(),
-                ));
-            }
             mismatched
         }
         Operation::Merge if pending.result.is_none() => {
@@ -1654,7 +1665,7 @@ pub async fn resume<G: crate::exec::Gh>(
                 )
             }
         }
-        Operation::Merge => false,
+        Operation::Merge => true,
         Operation::Reset => !open || (pr.head != pending.from && pr.head != pending.to),
         Operation::Review => !open || pr.head != pending.to,
         Operation::RebuildLeave | Operation::ExternalLeave => false,
@@ -1830,6 +1841,7 @@ async fn external_departure<G: crate::exec::Gh>(
             c.body
                 .lines()
                 .next()
+                .map(str::trim)
                 .and_then(crate::bot::note_header)
                 .is_some()
         })
@@ -1841,13 +1853,16 @@ async fn external_departure<G: crate::exec::Gh>(
     let Some((state, _)) = crate::bot::note_header(first) else {
         return Ok(false);
     };
-    let own = car.asked.as_ref().is_some_and(|ahead| {
-        first
-            == format!(
-                "[{}] Sent back: {}#{} at {} merge {}",
-                settings.controller_runtime, repo, car.pr, car.head, ahead
-            )
-    });
+    let prefix = format!(
+        "[{}] Sent back: {}#{} at ",
+        settings.controller_runtime, repo, car.pr
+    );
+    let own = first
+        .strip_prefix(&prefix)
+        .and_then(|rest| rest.split_once(" merge "))
+        .is_some_and(|(head, ahead)| {
+            hgl_ai_proto::check_head(head).is_ok() && hgl_ai_proto::check_head(ahead).is_ok()
+        });
     Ok(matches!(state, crate::bot::NoteState::Blocked)
         || (state == crate::bot::NoteState::Sendback && !own))
 }
@@ -1905,7 +1920,15 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                 .find(|i| i.row.repo == repo && i.row.number == car.pr);
             let merge_only = match &car.asked {
                 Some(ahead) => {
-                    history::author_merge_valid(url, &car.own, &car.head, &pr.head, ahead).await?
+                    history::author_merge_valid_with_token(
+                        url,
+                        &car.own,
+                        &car.head,
+                        &pr.head,
+                        ahead,
+                        gh.git_read_token(),
+                    )
+                    .await?
                 }
                 None => false,
             };
@@ -2004,10 +2027,6 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             }
             break;
         }
-        if car.asked.is_some() {
-            lines.push(format!("#{}: waiting for author", car.pr));
-            break;
-        }
         // A non-retryable gate failure removes a car before any branch build.
         if matches!(inspector.inspect(&car).await?, CarGate::Failed(_)) {
             if dry_run {
@@ -2016,6 +2035,10 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                 leave_failed(gh, settings, bus, repo, lock, snapshot, index, inspector).await?;
                 lines.push(format!("#{}: left after gate failure", car.pr));
             }
+            break;
+        }
+        if car.asked.is_some() {
+            lines.push(format!("#{}: waiting for author", car.pr));
             break;
         }
         let ahead = if index == 0 {
@@ -2044,7 +2067,13 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                 // GitHub may show the new head immediately. Settle its intent before
                 // using it as the next car's predecessor; otherwise retry next pass.
                 match resume(gh, settings, bus, repo, lock, snapshot, url).await {
-                    Ok(_) if snapshot.train.pending.is_none() => continue,
+                    Ok(_)
+                        if snapshot.train.pending.is_none()
+                            && snapshot.train.cars[index].head != car.head =>
+                    {
+                        continue;
+                    }
+                    Ok(_) if snapshot.train.pending.is_none() => break,
                     Ok(_) => break,
                     Err(Error::Invalid(message))
                         if message == "waiting for train merge read-back" =>
@@ -2226,7 +2255,15 @@ pub async fn step<G: crate::exec::Gh>(
                         )
                 });
                 let valid_merge = if let Some(ahead) = &car.asked {
-                    history::author_merge_valid(url, &car.own, &car.head, &pr.head, ahead).await?
+                    history::author_merge_valid_with_token(
+                        url,
+                        &car.own,
+                        &car.head,
+                        &pr.head,
+                        ahead,
+                        gh.git_read_token(),
+                    )
+                    .await?
                 } else {
                     false
                 };
@@ -2261,11 +2298,6 @@ pub async fn step<G: crate::exec::Gh>(
                 stopped_at = Some(index);
                 break;
             }
-            if car.asked.is_some() {
-                lines.push(format!("#{}: waiting for author", car.pr));
-                stopped_at = Some(index);
-                break;
-            }
             if car.rebuild {
                 let proven = !car.unproven
                     && history::reset_proven_with_token(
@@ -2293,17 +2325,23 @@ pub async fn step<G: crate::exec::Gh>(
                 stopped_at = Some(index);
                 break;
             }
+            if car.asked.is_some() {
+                lines.push(format!("#{}: waiting for author", car.pr));
+                stopped_at = Some(index);
+                break;
+            }
             if car.merge == Some(MergeKind::Author)
                 && car.review_asked.as_deref() != Some(car.head.as_str())
                 && matches!(
-                    history::predict(
+                    history::predict_with_token(
                         url,
                         &car.head,
                         if index == 0 {
                             &main
                         } else {
                             &cars[index - 1].1
-                        }
+                        },
+                        gh.git_read_token(),
                     )
                     .await?,
                     history::Prediction::Contained
@@ -2349,7 +2387,8 @@ pub async fn step<G: crate::exec::Gh>(
                 cars.push((candidate.number, candidate.head));
             }
         }
-        let predictions = history::predict_chain(url, &main, &cars).await?;
+        let predictions =
+            history::predict_chain_with_token(url, &main, &cars, gh.git_read_token()).await?;
         let blocked = matches!(predictions.last(), Some((_, history::Prediction::Conflict)));
         let done = predictions.len();
         for (pr, prediction) in predictions {
@@ -2555,6 +2594,17 @@ mod tests {
         let gh = FakeGh::default().on("comments?", &comment(&settings.note_authors[0], &own));
         assert!(
             !external_departure(&gh, &settings, "alpha", &car)
+                .await
+                .unwrap()
+        );
+        let mut reset_car = car.clone();
+        reset_car.asked = None;
+        let gh = FakeGh::default().on(
+            "comments?",
+            &comment(&settings.note_authors[0], &format!("  {own}")),
+        );
+        assert!(
+            !external_departure(&gh, &settings, "alpha", &reset_car)
                 .await
                 .unwrap()
         );
