@@ -72,6 +72,12 @@ struct Finding {
 
 type Findings = BTreeMap<String, Finding>;
 
+#[derive(Default)]
+struct Assessment {
+    fired: BTreeSet<String>,
+    findings: Findings,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Back {
     seq: u64,
@@ -473,17 +479,16 @@ impl<G: Gh> Job<'_, G> {
         {
             return Ok(false);
         }
-        let Some(mut findings) = self
+        let Some(Assessment {
+            fired,
+            mut findings,
+        }) = self
             .assess(rules.as_ref(), &request, evaluator, book.rounds.len() >= 2)
             .await?
         else {
             return Ok(false);
         };
-        let mut observation = Observation::new(
-            &request,
-            &item.note.created_at,
-            findings.keys().cloned().collect(),
-        );
+        let mut observation = Observation::new(&request, &item.note.created_at, fired);
         if let Some(rules) = &rules {
             let full = s.full(repo);
             observation.known.extend(
@@ -655,8 +660,8 @@ impl<G: Gh> Job<'_, G> {
         request: &CheckRequest,
         evaluator: &impl Judgement,
         capped: bool,
-    ) -> Result<Option<Findings>> {
-        let mut findings = Findings::new();
+    ) -> Result<Option<Assessment>> {
+        let mut assessment = Assessment::default();
         if let Some(rules) = rules {
             let mechanical = precheck::evaluate_rules(
                 self.gh, self.s, self.bus, self.repo, self.pr, self.head, rules,
@@ -666,8 +671,9 @@ impl<G: Gh> Job<'_, G> {
                 return Ok(None);
             }
             for f in mechanical.findings {
+                assessment.fired.insert(f.rule.into());
                 if self.active(rules, f.rule, true) {
-                    findings.insert(
+                    assessment.findings.insert(
                         f.rule.into(),
                         Finding {
                             mechanical: true,
@@ -676,7 +682,7 @@ impl<G: Gh> Job<'_, G> {
                     );
                 }
             }
-            if findings.is_empty() || capped {
+            if assessment.findings.is_empty() || capped {
                 match evaluator
                     .check(self.gh, self.bus, self.s, request.clone())
                     .await?
@@ -685,7 +691,8 @@ impl<G: Gh> Job<'_, G> {
                     JudgementResult::Finished(judged) => {
                         for (rule, detail) in judged {
                             if evaluator.enforces() && self.active(rules, &rule, false) {
-                                findings.insert(
+                                assessment.fired.insert(rule.clone());
+                                assessment.findings.insert(
                                     rule,
                                     Finding {
                                         mechanical: false,
@@ -698,7 +705,7 @@ impl<G: Gh> Job<'_, G> {
                 }
             }
         }
-        Ok(Some(findings))
+        Ok(Some(assessment))
     }
 
     async fn bot_state(&self, comments: &Comments) -> Result<BotState> {
