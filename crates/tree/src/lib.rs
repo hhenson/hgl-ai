@@ -852,14 +852,9 @@ impl Trees {
         hgl_ai_proto::check_head(head).map_err(|_| TreeError::Invalid("invalid PR head".into()))?;
         let clone = self.ensure_clone(&file.repo)?;
         let (tracking, pushed) = self.fetch_pr_tip(&clone, branch)?;
-        if !pushed.eq_ignore_ascii_case(head)
-            && !self
-                .git
-                .check(&clone, ["merge-base", "--is-ancestor", head, &pushed])
-                .map_err(|_| TreeError::Invalid("could not check PR head ancestry".into()))?
-        {
+        if !pushed.eq_ignore_ascii_case(head) {
             return Err(TreeError::BranchBlocked(
-                "the pushed PR head has moved since the verdict".into(),
+                "the pushed PR head has moved since the lookup".into(),
             ));
         }
         let src = dir.join("src");

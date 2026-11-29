@@ -738,7 +738,9 @@ impl<B: BusApi> Bridge<B> {
                         let repo = task.repo.clone();
                         let candidate = branch.clone();
                         let proof = tokio::task::spawn_blocking(move || {
-                            if !lookup.branch_merged(&repo, &old)? {
+                            if !lookup.branch_merged(&repo, &old)?
+                                || lookup.open_branch_head(&repo, &old)?.is_some()
+                            {
                                 return Ok(None);
                             }
                             lookup.open_branch_head(&repo, &candidate)
@@ -1029,7 +1031,9 @@ impl<B: BusApi> Bridge<B> {
             let repo = task.repo.clone();
             let candidate = branch.clone();
             let proof = tokio::task::spawn_blocking(move || {
-                if !lookup.branch_merged(&repo, &old)? {
+                if !lookup.branch_merged(&repo, &old)?
+                    || lookup.open_branch_head(&repo, &old)?.is_some()
+                {
                     return Ok(None);
                 }
                 lookup.open_branch_head(&repo, &candidate)
@@ -1037,6 +1041,10 @@ impl<B: BusApi> Bridge<B> {
             .await;
             if let Ok(Ok(Some(head))) = proof {
                 let key = self.trees.record(&dir, f, 0).key();
+                let size_dir = dir.clone();
+                let size = tokio::task::spawn_blocking(move || hgl_ai_tree::dir_size(&size_dir))
+                    .await
+                    .unwrap_or(0);
                 let _local = self.registry_lock(&key).await;
                 if let Ok(_shared) = FileLock::registry(self.trees.layout().root(), &key).await {
                     let (trees, d, mut updated) = (self.trees.clone(), dir.clone(), f.clone());
@@ -1048,7 +1056,7 @@ impl<B: BusApi> Bridge<B> {
                     .await
                     {
                         *f = adopted;
-                        let rec = self.trees.record(&dir, f, 0);
+                        let rec = self.trees.record(&dir, f, size);
                         if let Err(e) = self.bus.tree_put(&rec).await {
                             tracing::warn!("registering the adopted branch: {e}");
                         }

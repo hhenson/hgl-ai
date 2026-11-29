@@ -2580,7 +2580,7 @@ fn adoption_fast_forwards_without_a_collision() {
 }
 
 #[test]
-fn adoption_uses_fetched_tip_when_pr_advances() {
+fn adoption_refuses_when_pr_advances_after_lookup() {
     let e = env();
     let mut c = e
         .trees
@@ -2594,13 +2594,16 @@ fn adoption_uses_fetched_tip_when_pr_advances() {
     let pushed = commit(&e.git, &src, "two", "two", "two");
     e.git.run(&src, ["push", "origin", branch]).unwrap();
     e.git.run(&src, ["reset", "--hard", &observed]).unwrap();
+    let before = read_task(&c.dir).unwrap();
     assert!(
         e.trees
             .adopt_branch(&c.dir, &mut c.file, branch, &observed)
-            .unwrap()
+            .is_err()
     );
+    assert_eq!(read_task(&c.dir).unwrap(), before);
     assert_eq!(
         e.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(),
-        pushed
+        observed
     );
+    assert_ne!(pushed, observed);
 }
