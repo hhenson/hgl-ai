@@ -22,6 +22,9 @@ pub struct Rule {
     pub sources: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repos: Option<Vec<String>>,
+    /// Architect-confirmed replacement lint, test or gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforced_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,11 +59,7 @@ impl RuleList {
         }
         let mut ids = HashSet::new();
         for r in &self.rules {
-            let id =
-                r.id.strip_prefix("PC-")
-                    .filter(|n| !n.starts_with('0') && n.bytes().all(|c| c.is_ascii_digit()))
-                    .filter(|n| n.parse::<u32>().is_ok_and(|v| v > 0));
-            if id.is_none() || !ids.insert(&r.id) {
+            if !valid_rule_id(&r.id) || !ids.insert(&r.id) {
                 return Err("invalid or duplicate rule id".into());
             }
             if [&r.catches, &r.check, &r.ask, &r.example]
@@ -72,6 +71,7 @@ impl RuleList {
                 || r.repos
                     .as_ref()
                     .is_some_and(|v| v.is_empty() || v.iter().any(|s| s.trim().is_empty()))
+                || r.enforced_by.as_ref().is_some_and(|v| v.trim().is_empty())
             {
                 return Err(format!("rule {} has empty fields", r.id));
             }
@@ -85,6 +85,14 @@ impl RuleList {
 pub struct StoredRules {
     pub reason: String,
     pub rules: Vec<Rule>,
+}
+
+pub fn valid_rule_id(id: &str) -> bool {
+    id.strip_prefix("PC-").is_some_and(|n| {
+        !n.starts_with('0')
+            && n.bytes().all(|c| c.is_ascii_digit())
+            && n.parse::<u32>().is_ok_and(|v| v > 0)
+    })
 }
 
 /// Counters for one rule, stored independently of the list.

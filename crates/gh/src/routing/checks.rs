@@ -4,11 +4,12 @@ use super::*;
 use crate::bot::{BotState, BotView, Review};
 use crate::gate;
 use crate::precheck::{self, Rules};
+use crate::review_record::precheck::{self as ledger, Observation};
 use hgl_ai_proto::precheck::{Kind as RuleKind, Status};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckRequest {
     pub repo: String,
     pub pr: u64,
@@ -22,7 +23,14 @@ pub struct CheckRequest {
 
 pub enum JudgementResult {
     Pending,
-    Finished(BTreeMap<String, String>),
+    Finished(JudgementEvaluation),
+}
+
+#[derive(Default)]
+pub struct JudgementEvaluation {
+    /// Rules checked or excluded by the complete comparison for this Ready.
+    pub checked_rules: BTreeSet<String>,
+    pub findings: BTreeMap<String, String>,
 }
 
 /// The CLI supplies local model execution. The router owns all enforcement.
@@ -50,7 +58,7 @@ impl Judgement for () {
         _: &Settings,
         _: CheckRequest,
     ) -> Result<JudgementResult> {
-        Ok(JudgementResult::Finished(BTreeMap::new()))
+        Ok(JudgementResult::Finished(Default::default()))
     }
 }
 
@@ -71,13 +79,20 @@ struct Finding {
 
 type Findings = BTreeMap<String, Finding>;
 
+#[derive(Default)]
+struct Assessment {
+    fired: BTreeSet<String>,
+    findings: Findings,
+    checked: BTreeSet<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Back {
     seq: u64,
     main: String,
     ready: String,
-    findings: Findings,
-    disputes: Vec<String>,
+    #[serde(flatten)]
+    state: FindingState,
     bot_findings: bool,
     posted: bool,
 }
@@ -86,6 +101,28 @@ struct Back {
 struct Book {
     rounds: Vec<Back>,
     waiting_bot: Option<CheckRequest>,
+    #[serde(default)]
+    routed: Option<Routed>,
+    #[serde(default)]
+    pending_route: Option<Routed>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Routed {
+    seq: u64,
+    state: FindingState,
+}
+
+impl Book {
+    fn previous(&self) -> Option<&FindingState> {
+        self.rounds
+            .last()
+            .map(|round| (round.seq, &round.state))
+            .into_iter()
+            .chain(self.routed.as_ref().map(|round| (round.seq, &round.state)))
+            .max_by_key(|(seq, _)| *seq)
+            .map(|(_, state)| state)
+    }
 }
 
 fn key(repo: &str, pr: u64) -> String {
@@ -240,21 +277,56 @@ fn safe_detail(s: &str) -> String {
         .collect()
 }
 
-fn answers(
-    previous: &Findings,
-    ready: &str,
-    findings: &mut Findings,
-    enabled: impl Fn(&str, bool) -> bool,
-) -> Vec<String> {
-    enum Answer<'a> {
-        Fixed,
-        Disputed(&'a str),
-    }
+#[derive(Default, Serialize, Deserialize)]
+struct FindingState {
+    findings: Findings,
+    #[serde(default)]
+    carried: Findings,
+    disputes: Vec<String>,
+}
 
-    let mut disputes = Vec::new();
-    for (id, prior) in previous {
-        let can_dispute = !prior.mechanical && !findings.get(id).is_some_and(|f| f.mechanical);
-        let response = ready.lines().find_map(|line| {
+#[derive(Debug, Clone, Copy)]
+enum RuleResult {
+    Fired,
+    Clear,
+    Unknown,
+    Off,
+}
+
+#[derive(Clone, Copy)]
+enum Answer<'a> {
+    Fixed,
+    Disputed(&'a str),
+    Unanswered,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Transition<'a> {
+    List,
+    Ask,
+    Carry,
+    Fixed,
+    Dispute(&'a str),
+    Drop,
+}
+
+fn transition<'a>(result: RuleResult, answer: Answer<'a>, listed: bool) -> Transition<'a> {
+    match (result, answer, listed) {
+        (RuleResult::Off, _, _) => Transition::Drop,
+        (_, Answer::Disputed(reason), _) => Transition::Dispute(reason),
+        (RuleResult::Fired, _, _) => Transition::List,
+        (RuleResult::Clear, Answer::Fixed, _) | (RuleResult::Clear, Answer::Unanswered, false) => {
+            Transition::Fixed
+        }
+        (_, Answer::Unanswered, true) => Transition::Ask,
+        (RuleResult::Unknown, _, _) => Transition::Carry,
+    }
+}
+
+fn answer<'a>(ready: &'a str, id: &str, mechanical: bool) -> Answer<'a> {
+    ready
+        .lines()
+        .find_map(|line| {
             let tail = line.trim().trim_start_matches("- ").strip_prefix(id)?;
             let answer = tail
                 .strip_prefix(':')
@@ -267,29 +339,104 @@ fn answers(
                 return Some(Answer::Fixed);
             }
             let reason = answer.strip_prefix("disputed:")?.trim();
-            (can_dispute && !reason.is_empty()).then_some(Answer::Disputed(reason))
-        });
-        match response {
-            Some(Answer::Fixed) => {}
-            Some(Answer::Disputed(reason)) => {
-                findings.remove(id);
-                disputes.push(format!("{id} disputed: {}", safe_detail(reason)));
-            }
-            _ if enabled(id, prior.mechanical) => {
-                findings.entry(id.clone()).or_insert_with(|| Finding {
-                    mechanical: prior.mechanical,
-                    detail: if prior.mechanical {
-                        "Answer with fixed in <full SHA>."
-                    } else {
-                        "Answer with fixed in <full SHA> or disputed: <reason>."
+            (!mechanical && !reason.is_empty()).then_some(Answer::Disputed(reason))
+        })
+        .unwrap_or(Answer::Unanswered)
+}
+
+impl FindingState {
+    fn update(
+        previous: Option<&Self>,
+        ready: &str,
+        assessment: Assessment,
+        active: impl Fn(&str, bool) -> bool,
+        observation: &mut Observation,
+    ) -> Self {
+        let mut state = Self {
+            findings: assessment.findings,
+            ..Self::default()
+        };
+        let Some(previous) = previous else {
+            return state;
+        };
+        state.disputes.clone_from(&previous.disputes);
+        for (listed, prior) in [(true, &previous.findings), (false, &previous.carried)] {
+            for (id, finding) in prior {
+                let result = if !active(id, finding.mechanical) {
+                    RuleResult::Off
+                } else if assessment.fired.contains(id) {
+                    RuleResult::Fired
+                } else if assessment.checked.contains(id) {
+                    RuleResult::Clear
+                } else {
+                    RuleResult::Unknown
+                };
+                match transition(result, answer(ready, id, finding.mechanical), listed) {
+                    Transition::List | Transition::Drop => (),
+                    Transition::Ask => {
+                        state.findings.insert(
+                            id.clone(),
+                            Finding {
+                                mechanical: finding.mechanical,
+                                detail: if finding.mechanical {
+                                    "Answer with fixed in <full SHA>."
+                                } else {
+                                    "Answer with fixed in <full SHA> or disputed: <reason>."
+                                }
+                                .into(),
+                            },
+                        );
                     }
-                    .into(),
-                });
+                    Transition::Carry => {
+                        state.carried.insert(id.clone(), finding.clone());
+                    }
+                    Transition::Fixed => observation.mark_fixed(id),
+                    Transition::Dispute(reason) => {
+                        state
+                            .disputes
+                            .push(format!("{id} disputed: {}", safe_detail(reason)));
+                    }
+                }
             }
-            _ => (),
+        }
+        let disputed = state
+            .disputes
+            .iter()
+            .filter_map(|line| line.split_once(" disputed: ").map(|(id, _)| id.to_owned()))
+            .collect::<BTreeSet<_>>();
+        for id in &disputed {
+            state.findings.remove(id);
+            state.carried.remove(id);
+        }
+        observation.mark_disputed(disputed);
+        state
+    }
+
+    fn after_review(mut self, previous: Option<&Self>) -> Self {
+        // A review note can show outstanding findings without creating a sendback
+        // comment that the author must answer.
+        let (listed, mut unlisted): (Findings, Findings) = std::mem::take(&mut self.findings)
+            .into_iter()
+            .partition(|(id, _)| previous.is_some_and(|prior| prior.findings.contains_key(id)));
+        self.findings = listed;
+        self.carried.append(&mut unlisted);
+        self
+    }
+
+    fn append_review_details(&self, body: &mut String) {
+        if !self.disputes.is_empty() {
+            body.push_str("\nDisputed pre-check findings:\n");
+            for dispute in &self.disputes {
+                body.push_str(&format!("{dispute}\n"));
+            }
+        }
+        if !self.findings.is_empty() {
+            body.push_str("\nPre-check sendback limit reached. Outstanding findings:\n");
+            for (rule, finding) in &self.findings {
+                body.push_str(&format!("- {rule}: {}\n", finding.detail));
+            }
         }
     }
-    disputes
 }
 
 struct Job<'a, G> {
@@ -304,13 +451,23 @@ struct Job<'a, G> {
 }
 
 impl<G: Gh> Job<'_, G> {
+    fn rule_status<'a>(&self, rules: &'a Rules, id: &str, mechanical: bool) -> Option<&'a Status> {
+        rules
+            .rules
+            .iter()
+            .find(|r| {
+                r.id == id
+                    && matches!(r.kind, RuleKind::Mechanical) == mechanical
+                    && r.applies_to_repo(self.repo, &self.s.full(self.repo))
+            })
+            .map(|r| &r.status)
+    }
+
     fn active(&self, rules: &Rules, id: &str, mechanical: bool) -> bool {
-        rules.rules.iter().any(|r| {
-            r.id == id
-                && matches!(r.status, Status::Active)
-                && matches!(r.kind, RuleKind::Mechanical) == mechanical
-                && r.applies_to_repo(self.repo, &self.s.full(self.repo))
-        })
+        matches!(
+            self.rule_status(rules, id, mechanical),
+            Some(Status::Active)
+        )
     }
 
     async fn owner(&self) -> Result<Option<(u64, String)>> {
@@ -380,7 +537,8 @@ impl<G: Gh> Job<'_, G> {
                         && n.recipient == item.note.sender
                         && n.sendback_class.is_some()));
             let forwarded = n == &forward(&s.controller, item);
-            if ours || forwarded {
+            let observed = ledger::complete(bus, lease, &s.full(repo), pr, seq, &sent).await?;
+            if ours || forwarded || observed {
                 return Ok(true);
             }
             return Err(invalid("pre-check delivery ID belongs to a different note"));
@@ -412,6 +570,22 @@ impl<G: Gh> Job<'_, G> {
             } else {
                 book.rounds.pop();
                 self.save(&book, &mut revision).await?;
+            }
+        }
+        let full = s.full(repo);
+        if book
+            .pending_route
+            .as_ref()
+            .is_some_and(|route| route.seq < seq)
+        {
+            let pending = book.pending_route.take().expect("earlier pending route");
+            if ledger::was_delivered(bus, &full, pr, pending.seq).await?
+                && book
+                    .routed
+                    .as_ref()
+                    .is_none_or(|route| route.seq < pending.seq)
+            {
+                book.routed = Some(pending);
             }
         }
         let (id, ready) = comments.snapshot(s, head, seq);
@@ -470,38 +644,53 @@ impl<G: Gh> Job<'_, G> {
         {
             return Ok(false);
         }
-        let Some(mut findings) = self
+        let Some(assessment) = self
             .assess(rules.as_ref(), &request, evaluator, book.rounds.len() >= 2)
             .await?
         else {
             return Ok(false);
         };
-        let mut disputes = book
-            .rounds
-            .last()
-            .map(|last| {
-                answers(&last.findings, ready, &mut findings, |id, mechanical| {
-                    rules
-                        .as_ref()
-                        .is_some_and(|r| self.active(r, id, mechanical))
-                        && (mechanical || evaluator.enforces())
-                })
-            })
-            .unwrap_or_default();
-        if let Some(previous) = book.rounds.last() {
-            for dispute in &previous.disputes {
-                let Some((id, _)) = dispute.split_once(" disputed: ") else {
-                    continue;
-                };
-                if !findings.get(id).is_some_and(|f| f.mechanical) {
-                    findings.remove(id);
-                    disputes.push(dispute.clone());
+        let mut observation =
+            Observation::new(&request, &item.note.created_at, assessment.fired.clone());
+        let mut enabled = BTreeSet::new();
+        if let Some(rules) = &rules {
+            for rule in rules
+                .rules
+                .iter()
+                .filter(|r| r.applies_to_repo(repo, &full))
+            {
+                observation.known.insert(rule.id.clone());
+                if !matches!(rule.status, Status::Retired)
+                    && (matches!(rule.kind, RuleKind::Mechanical) || evaluator.enforces())
+                {
+                    enabled.insert(rule.id.clone());
                 }
             }
-            disputes.sort();
-            disputes.dedup();
         }
-        let immediate = findings.values().any(|f| f.mechanical) && book.rounds.len() < 2;
+        observation.checked = Some(assessment.checked.intersection(&enabled).cloned().collect());
+        observation.enabled = Some(enabled);
+        let previous = book.previous();
+        let state = FindingState::update(
+            previous,
+            ready,
+            assessment,
+            |id, mechanical| {
+                rules
+                    .as_ref()
+                    .is_some_and(|r| self.active(r, id, mechanical))
+                    && (mechanical || evaluator.enforces())
+            },
+            &mut observation,
+        );
+        observation.outstanding = Some(
+            state
+                .findings
+                .keys()
+                .chain(state.carried.keys())
+                .cloned()
+                .collect(),
+        );
+        let immediate = state.findings.values().any(|f| f.mechanical) && book.rounds.len() < 2;
         let latest = Comments::read(gh, &path).await?;
         let (latest_id, latest_body) = latest.snapshot(s, head, seq);
         if ready_digest(latest_id, latest_body) != stamp
@@ -533,19 +722,25 @@ impl<G: Gh> Job<'_, G> {
                 }
             }
         }
-        if self.main().await? != main
-            || self.owner().await?.is_none()
-            || bus.precheck_rules_get().await?.map_or(0, |(_, rev)| rev) != version
-        {
+        if self.main().await? != main {
             return Ok(false);
         }
-        if (!findings.is_empty() || bot_findings) && book.rounds.len() < 2 {
+        let Some((issue, _)) = self.owner().await? else {
+            return Ok(false);
+        };
+        if bus.precheck_rules_get().await?.map_or(0, |(_, rev)| rev) != version {
+            return Ok(false);
+        }
+        if (!state.findings.is_empty() || bot_findings) && book.rounds.len() < 2 {
+            observation.sendback = true;
+            observation.sent = state.findings.keys().cloned().collect();
+            observation.expect(Kind::Sendback, &s.coord_seat, &item.note.sender, issue);
+            ledger::save(bus, lease, &s.full(repo), &observation).await?;
             book.rounds.push(Back {
                 seq,
                 main,
                 ready: stamp,
-                findings,
-                disputes,
+                state,
                 bot_findings,
                 posted: false,
             });
@@ -562,12 +757,23 @@ impl<G: Gh> Job<'_, G> {
                 .iter()
                 .any(|i| i.row.repo == repo && i.row.number == pr && i.row.head == head)
         {
-            if self.main().await? != main {
+            let mut note = forward(&s.controller, item);
+            let original_len = note.body.len();
+            state.append_review_details(&mut note.body);
+            if check_note(&note).is_err() {
+                note.body.truncate(original_len);
+            }
+            observation.expect_note(&note);
+            ledger::save(bus, lease, &s.full(repo), &observation).await?;
+            book.pending_route = Some(Routed {
+                seq,
+                state: state.after_review(previous),
+            });
+            self.save(&book, &mut revision).await?;
+            if !self.still_current(&path, &request).await? {
                 return Ok(false);
             }
-            if self.owner().await?.is_some() {
-                deliver(bus, lease, seq, None, forward(&s.controller, item)).await?;
-            }
+            self.deliver_observed(note).await?;
             return Ok(true);
         }
         if !matches!(action,Action::Review {pr: planned,..} if planned==pr) {
@@ -583,27 +789,34 @@ impl<G: Gh> Job<'_, G> {
         if bot_findings {
             body.push_str("Outstanding bot findings on the PR review threads.\n");
         }
-        for dispute in disputes {
-            body.push_str(&format!("{dispute}\n"));
-        }
-        if !findings.is_empty() {
-            body.push_str("Pre-check sendback limit reached. Outstanding findings:\n");
-            for (rule, f) in &findings {
-                body.push_str(&format!("- {rule}: {}\n", f.detail));
-            }
-        }
-        let final_comments = Comments::read(gh, &path).await?;
-        let (id, body_now) = final_comments.snapshot(s, head, seq);
-        if ready_digest(id, body_now) != stamp
-            || final_comments.withdrawn(s, seq, &item.note.created_at)
-            || self.owner().await?.is_none()
-            || self.main().await? != main
-            || bus.precheck_rules_get().await?.map_or(0, |(_, rev)| rev) != version
-        {
+        state.append_review_details(body);
+        observation.expect_note(&note);
+        ledger::save(bus, lease, &s.full(repo), &observation).await?;
+        book.pending_route = Some(Routed {
+            seq,
+            state: state.after_review(previous),
+        });
+        self.save(&book, &mut revision).await?;
+        if !self.still_current(&path, &request).await? {
             return Ok(false);
         }
-        deliver(bus, lease, seq, None, note).await?;
+        self.deliver_observed(note).await?;
         Ok(true)
+    }
+
+    async fn still_current(&self, path: &str, request: &CheckRequest) -> Result<bool> {
+        let comments = Comments::read(self.gh, path).await?;
+        let (id, body) = comments.snapshot(self.s, self.head, request.seq);
+        Ok(ready_digest(id, body) == request.ready_digest
+            && !comments.withdrawn(self.s, request.seq, &self.item.note.created_at)
+            && self.main().await? == request.main
+            && self
+                .bus
+                .precheck_rules_get()
+                .await?
+                .map_or(0, |(_, rev)| rev)
+                == request.rules_version
+            && self.owner().await?.is_some())
     }
 
     async fn assess(
@@ -612,8 +825,8 @@ impl<G: Gh> Job<'_, G> {
         request: &CheckRequest,
         evaluator: &impl Judgement,
         capped: bool,
-    ) -> Result<Option<Findings>> {
-        let mut findings = Findings::new();
+    ) -> Result<Option<Assessment>> {
+        let mut assessment = Assessment::default();
         if let Some(rules) = rules {
             let mechanical = precheck::evaluate_rules(
                 self.gh, self.s, self.bus, self.repo, self.pr, self.head, rules,
@@ -622,9 +835,18 @@ impl<G: Gh> Job<'_, G> {
             if mechanical.main != request.main {
                 return Ok(None);
             }
+            let full = self.s.full(self.repo);
+            assessment.checked.extend(
+                rules
+                    .rules
+                    .iter()
+                    .filter(|rule| rules.enabled(&rule.id, self.repo, &full))
+                    .map(|rule| rule.id.clone()),
+            );
             for f in mechanical.findings {
+                assessment.fired.insert(f.rule.into());
                 if self.active(rules, f.rule, true) {
-                    findings.insert(
+                    assessment.findings.insert(
                         f.rule.into(),
                         Finding {
                             mechanical: true,
@@ -633,16 +855,23 @@ impl<G: Gh> Job<'_, G> {
                     );
                 }
             }
-            if findings.is_empty() || capped {
+            if assessment.findings.is_empty() || capped {
                 match evaluator
                     .check(self.gh, self.bus, self.s, request.clone())
                     .await?
                 {
                     JudgementResult::Pending => return Ok(None),
-                    JudgementResult::Finished(judged) => {
-                        for (rule, detail) in judged {
-                            if evaluator.enforces() && self.active(rules, &rule, false) {
-                                findings.insert(
+                    JudgementResult::Finished(judged) if evaluator.enforces() => {
+                        assessment.checked.extend(judged.checked_rules);
+                        for (rule, detail) in judged.findings {
+                            let Some(status @ (Status::Active | Status::Trial)) =
+                                self.rule_status(rules, &rule, false)
+                            else {
+                                continue;
+                            };
+                            assessment.fired.insert(rule.clone());
+                            if matches!(status, Status::Active) {
+                                assessment.findings.insert(
                                     rule,
                                     Finding {
                                         mechanical: false,
@@ -652,10 +881,11 @@ impl<G: Gh> Job<'_, G> {
                             }
                         }
                     }
+                    JudgementResult::Finished(_) => (),
                 }
             }
         }
-        Ok(Some(findings))
+        Ok(Some(assessment))
     }
 
     async fn bot_state(&self, comments: &Comments) -> Result<BotState> {
@@ -701,7 +931,7 @@ impl<G: Gh> Job<'_, G> {
             "Pre-check findings at {}. Answer each rule in the next Ready.\n",
             self.head
         );
-        for (rule, f) in &last.findings {
+        for (rule, f) in &last.state.findings {
             let answer = if f.mechanical {
                 "fixed in <full 40-character SHA>"
             } else {
@@ -756,8 +986,35 @@ impl<G: Gh> Job<'_, G> {
         if ready_digest(id, body) != delivered.ready || self.main().await? != delivered.main {
             return Ok(false);
         }
-        deliver(self.bus, self.lease, self.item.seq, None, note).await?;
+        self.deliver_observed(note).await?;
         Ok(true)
+    }
+
+    async fn deliver_observed(&self, note: Note) -> Result<()> {
+        let seq = self.item.seq;
+        let id = routed_id(seq);
+        self.lease.confirm("routing").await?;
+        let ack = self.bus.send_with_id(&note, &id).await?;
+        let sent = if ack.duplicate {
+            // The publish acknowledgement alone does not identify which note won.
+            self.bus
+                .retained_note(Some(&note.recipient), seq + 1, &id)
+                .await?
+                .filter(|item| item.note == note && item.seq == ack.seq)
+                .ok_or_else(|| invalid("pre-check delivery ID belongs to a different note"))?
+        } else {
+            StreamNote { seq: ack.seq, note }
+        };
+        ledger::complete(
+            self.bus,
+            self.lease,
+            &self.s.full(self.repo),
+            self.pr,
+            seq,
+            &sent,
+        )
+        .await
+        .map(|_| ())
     }
 }
 
@@ -821,20 +1078,50 @@ mod tests {
     use super::*;
     #[test]
     fn checklist_and_short_sha_do_not_mask_a_full_fix_answer() {
-        let previous = Findings::from([(
-            "PC-1".into(),
-            Finding {
-                mechanical: true,
-                detail: String::new(),
-            },
-        )]);
-        let mut findings = Findings::new();
         let body = format!(
             "- PC-1 Stale head — tested\n- PC-1 fixed in abc12345\n- PC-1 fixed in {}",
             "a".repeat(40)
         );
-        assert!(answers(&previous, &body, &mut findings, |_, _| true).is_empty());
-        assert!(findings.is_empty());
+        assert!(matches!(answer(&body, "PC-1", true), Answer::Fixed));
+        assert!(matches!(
+            answer("PC-1 disputed: explanation", "PC-1", true),
+            Answer::Unanswered
+        ));
+    }
+
+    #[test]
+    fn open_listed_finding_state_table() {
+        use Answer::{Fixed, Unanswered};
+        use RuleResult::{Clear, Fired, Off, Unknown};
+        use Transition::{Ask, Carry, Dispute, Drop, List};
+        let disputed = Answer::Disputed("evidence");
+        for (result, with_fix, with_dispute, no_answer) in [
+            (Fired, List, Dispute("evidence"), List),
+            (Clear, Transition::Fixed, Dispute("evidence"), Ask),
+            (Unknown, Carry, Dispute("evidence"), Ask), // mechanical skip
+            (Unknown, Carry, Dispute("evidence"), Ask), // fail open
+            (Off, Drop, Drop, Drop),
+        ] {
+            assert_eq!(transition(result, Fixed, true), with_fix);
+            assert_eq!(transition(result, disputed, true), with_dispute);
+            assert_eq!(transition(result, Unanswered, true), no_answer);
+        }
+    }
+
+    #[test]
+    fn carried_finding_needs_no_answer_until_a_check_fires_again() {
+        assert_eq!(
+            transition(RuleResult::Unknown, Answer::Unanswered, false),
+            Transition::Carry
+        );
+        assert_eq!(
+            transition(RuleResult::Clear, Answer::Unanswered, false),
+            Transition::Fixed
+        );
+        assert_eq!(
+            transition(RuleResult::Fired, Answer::Unanswered, false),
+            Transition::List
+        );
     }
 
     #[test]
