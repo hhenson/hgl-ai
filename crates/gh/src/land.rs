@@ -184,7 +184,9 @@ pub async fn land<G: Gh>(
             Ok(r) => r,
             Err(e) => {
                 let left = format!("the {} pins are", s.wrapper);
-                let outcome = Outcome::partial(repo, number, outcome.head(), merge, &left, e)?;
+                let approved = outcome.approved();
+                let outcome = Outcome::partial(repo, number, outcome.head(), merge, &left, e)?
+                    .approve_if(approved);
                 return Ok(Landing { outcome, after });
             }
         };
@@ -223,7 +225,8 @@ async fn drop_record(
             outcome.merge_commit(),
             &format!("its record {} is", progress::key(repo, number)),
             e,
-        )?;
+        )?
+        .approve_if(outcome.approved());
         return Ok(Landing { outcome, after });
     }
     Ok(Landing { outcome, after })
@@ -554,7 +557,8 @@ async fn finish<G: Gh>(
         Ok(what) => Ok((Landing { outcome, after }, what)),
         Err(e) => {
             let left = left_of(s, repo, Some(&p), o);
-            let outcome = Outcome::partial(repo, number, outcome.head(), Some(&merge), &left, e)?;
+            let outcome = Outcome::partial(repo, number, outcome.head(), Some(&merge), &left, e)?
+                .approve_if(outcome.approved());
             Ok((Landing { outcome, after }, String::new()))
         }
     }

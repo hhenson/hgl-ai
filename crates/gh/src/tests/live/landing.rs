@@ -317,6 +317,9 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
     assert_eq!(l.outcome.kind(), crate::gate::Kind::Partial);
     assert!(!l.outcome.satisfied(), "exit 3");
     assert_eq!(l.outcome.merge_commit(), Some(MERGE));
+    // r5's finding 1 on #252: the gate approved the head it merged; a step after the
+    // merge failing keeps that.
+    assert!(l.outcome.approved(), "{}", l.outcome.line);
     assert!(
         l.outcome.line.starts_with(&format!(
             "alpha #7 is merged at {}, but the comment is not done (",
@@ -356,6 +359,8 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
         l.outcome.line
     );
     assert_eq!(l.after, ["commented on alpha#7"]);
+    // A resume at entry is not the gate's: unapproved.
+    assert!(!l.outcome.approved(), "{}", l.outcome.line);
     assert_eq!(
         posts(&gh, "issues/7/comments"),
         2,
@@ -1833,5 +1838,288 @@ async fn a_lease_lost_during_the_final_pin_scan_keeps_the_source_partial() {
     }
     if let Some(lock) = gh.held.lock().await.take() {
         lock.release().await;
+    }
+}
+
+/// r5's finding 10 on hgl-ai#241: `main` ahead and a comparison with no file list is a
+/// failed read, not evidence that nothing moved in: no merge request, even with
+/// `--no-update`. The explicit empty list is the control: merged.
+#[tokio::test]
+async fn a_comparison_without_its_file_list_allows_no_merge() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins = vec![];
+    let mut o = land::LandOpts {
+        timeout: Duration::from_millis(50),
+        ..land::LandOpts::default()
+    };
+    o.gate.no_update = true;
+    let gh = entry_reads_gh(1, |g| g);
+    gh.rules.lock().unwrap().insert(
+        0,
+        (
+            "compare/".into(),
+            crate::exec::Output {
+                ok: true,
+                stdout: "{\"ahead_by\":1,\"behind_by\":1}".into(),
+                stderr: String::new(),
+            },
+            false,
+        ),
+    );
+    let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o).await;
+    assert!(
+        r.as_ref().is_err() || r.as_ref().is_ok_and(|l| !l.outcome.is_landed()),
+        "{r:?}"
+    );
+    assert_eq!(posts(&gh, "merge-async"), 0, "{r:?}");
+    let gh = entry_reads_gh(1, |g| g);
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o)
+        .await
+        .unwrap();
+    assert_eq!(
+        l.outcome.kind(),
+        crate::gate::Kind::Merged,
+        "{}",
+        l.outcome.line
+    );
+}
+
+/// `progress::record_exists` (hgl-ai#241, for the #231 train; r5's finding 12): true for
+/// an intent, a merged record, an unreadable one and bytes that are not UTF-8; false with
+/// none, or with only another pull request's; nothing written.
+#[tokio::test]
+async fn record_exists_reports_any_landing_record() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let key = crate::progress::key("alpha", 7);
+    let exists = |n: u64| crate::progress::record_exists(&b, "alpha", n);
+    assert!(!exists(7).await.unwrap());
+    let put = |n: u64, p: crate::progress::Progress| {
+        let b = &b;
+        async move {
+            store::put_latest(
+                b,
+                &crate::progress::key("alpha", n),
+                &serde_json::to_string(&p).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    put(8, crate::progress::Progress::intent(HEAD)).await;
+    assert!(!exists(7).await.unwrap(), "another pull request's");
+    put(7, crate::progress::Progress::intent(HEAD)).await;
+    let rev = b.state_get(&key).await.unwrap().unwrap().revision;
+    assert!(exists(7).await.unwrap(), "an intent");
+    assert_eq!(
+        b.state_get(&key).await.unwrap().unwrap().revision,
+        rev,
+        "read only"
+    );
+    put(
+        7,
+        crate::progress::Progress::merged(&crate::landing::LandedMerge::for_test(HEAD, MERGE)),
+    )
+    .await;
+    assert!(exists(7).await.unwrap(), "a merged record");
+    store::put_latest(&b, &key, "not json").await.unwrap();
+    assert!(exists(7).await.unwrap(), "an unreadable record");
+    let raw = async_nats::connect(&h.url).await.unwrap();
+    async_nats::jetstream::new(raw)
+        .get_key_value(hgl_ai_proto::KV_STATE)
+        .await
+        .unwrap()
+        .put(&key, vec![0xff, 0xfe, 0x00].into())
+        .await
+        .unwrap();
+    assert!(b.state_get(&key).await.is_err(), "not UTF-8: undecodable");
+    assert!(
+        exists(7).await.unwrap(),
+        "bytes that are not UTF-8: Ok(true)"
+    );
+    b.state_del(&key).await.unwrap();
+    assert!(!exists(7).await.unwrap(), "deleted");
+}
+
+/// Replaces alpha #7's landing record with an intent at `other` (a second JetStream
+/// client) when the merge request is sent.
+struct RecordRace {
+    gh: FakeGh,
+    bus: Bus,
+    other: String,
+    raced: std::sync::atomic::AtomicBool,
+}
+
+impl crate::exec::Gh for RecordRace {
+    async fn exec(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+    ) -> crate::Result<crate::exec::Output> {
+        if args.join(" ").contains("merge-async --input")
+            && !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            put_alpha_record(&self.bus, &crate::progress::Progress::intent(&self.other)).await;
+        }
+        self.gh.exec(args, stdin).await
+    }
+}
+
+/// r5's finding 2 on #252: the record replaced by one for head B during the merge request
+/// for A, then the read back failing. The verdict names B, which never passed the gate:
+/// PARTIAL about B, not approved.
+#[tokio::test]
+async fn a_record_replaced_during_the_merge_is_not_approved() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins = vec![];
+    let other = "b".repeat(40);
+    let gh = RecordRace {
+        gh: merge_once_gh(|g| g.push_fail_once("pulls/7", "gh: Server Error (HTTP 502)")),
+        bus: bus(&h).await,
+        other: other.clone(),
+        raced: Default::default(),
+    };
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default())
+        .await
+        .unwrap();
+    assert!(
+        gh.raced.load(std::sync::atomic::Ordering::SeqCst),
+        "the race ran"
+    );
+    assert_eq!(
+        (l.outcome.kind(), l.outcome.head()),
+        (crate::gate::Kind::Partial, other.as_str()),
+        "{}",
+        l.outcome.line
+    );
+    assert!(!l.outcome.approved(), "{}", l.outcome.line);
+}
+
+/// r5's finding 5 on #252: a merged read for #8 at the asked head, answering the read of
+/// #7, is a failed read: nothing recorded as #7's landing.
+#[tokio::test]
+async fn a_read_naming_another_pull_request_records_no_landing() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins = vec![];
+    let eight = fixture("pr-merged.json").replace("\"number\": 7", "\"number\": 8");
+    assert_ne!(eight, fixture("pr-merged.json"), "the fixture's form");
+    let gh = merge_once_gh(|g| g.on("pulls/7", &eight));
+    let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default()).await;
+    assert!(
+        r.as_ref().is_err() || r.as_ref().is_ok_and(|l| !l.outcome.is_landed()),
+        "{r:?}"
+    );
+    assert!(
+        b.state_get(state::KEY_LANDED).await.unwrap().is_none(),
+        "no landed.log line"
+    );
+    // The entry read naming #8: no merge request at all.
+    let gh = FakeGh::default().on("pulls/7", &eight);
+    let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default()).await;
+    assert!(
+        r.as_ref().is_err_and(|e| e.to_string().contains("got #8")),
+        "{r:?}"
+    );
+    assert_eq!(posts(&gh, "merge-async"), 0);
+}
+
+/// Replaces alpha #7's record with an intent at `other` (when given) at the merge request,
+/// then, at the read back, makes the state stream refuse every write (a one-byte maximum
+/// message size): reads go on, the merged record's write fails.
+struct WriteRefused {
+    gh: FakeGh,
+    bus: Bus,
+    url: String,
+    other: Option<String>,
+    step: std::sync::atomic::AtomicU8,
+}
+
+impl crate::exec::Gh for WriteRefused {
+    async fn exec(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+    ) -> crate::Result<crate::exec::Output> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let call = args.join(" ");
+        if call.contains("merge-async --input") && self.step.load(SeqCst) == 0 {
+            if let Some(other) = &self.other {
+                put_alpha_record(&self.bus, &crate::progress::Progress::intent(other)).await;
+            }
+            self.step.store(1, SeqCst);
+        } else if call.contains("pulls/7") && self.step.load(SeqCst) == 1 {
+            let js = async_nats::jetstream::new(async_nats::connect(&self.url).await.unwrap());
+            let name = format!("KV_{}", hgl_ai_proto::KV_STATE);
+            let mut config = js
+                .get_stream(&name)
+                .await
+                .unwrap()
+                .info()
+                .await
+                .unwrap()
+                .config
+                .clone();
+            config.max_message_size = 1;
+            js.update_stream(config).await.unwrap();
+            self.step.store(2, SeqCst);
+        }
+        self.gh.exec(args, stdin).await
+    }
+}
+
+/// r5 at 7c22d907 on #252 (finding 2, the last path): A passes the gate, the intent is
+/// replaced by B's during the merge request, GitHub shows B merged, and the merged
+/// record's write is refused. PARTIAL names B, not approved. The control, no replacement:
+/// PARTIAL at A, approved.
+#[tokio::test]
+async fn a_refused_merged_write_after_a_replaced_intent_is_not_approved() {
+    let other = "b".repeat(40);
+    for replaced in [true, false] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        authored_and_reviewed(&b).await;
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        s.pins = vec![];
+        let shown = if replaced {
+            merged_otherwise("another head")
+        } else {
+            fixture("pr-merged.json")
+        };
+        let gh = WriteRefused {
+            gh: merge_once_gh(|g| g.once("pulls/7", &shown)),
+            bus: bus(&h).await,
+            url: h.url.clone(),
+            other: replaced.then(|| other.clone()),
+            step: Default::default(),
+        };
+        let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            gh.step.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the race ran"
+        );
+        let want = if replaced { other.as_str() } else { HEAD };
+        assert_eq!(
+            (l.outcome.kind(), l.outcome.head(), l.outcome.merge_commit()),
+            (crate::gate::Kind::Partial, want, Some(MERGE)),
+            "replaced {replaced}: {}",
+            l.outcome.line
+        );
+        assert_eq!(l.outcome.approved(), !replaced, "{}", l.outcome.line);
     }
 }
