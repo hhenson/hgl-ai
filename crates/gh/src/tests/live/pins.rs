@@ -14,7 +14,7 @@ async fn a_pin_landing_cut_off_after_its_merge_is_finished_by_the_retry() {
     let pin_merge = "02e99ea5e46457bac035ca8a2699b6b6575b32ed";
     let pin_head = "d".repeat(40);
     // The compiler's landing: every step under the lock done, the pins left.
-    let mut src = crate::progress::Progress::new(HEAD, Some(MERGE.into()));
+    let mut src = crate::progress::Progress::recorded(HEAD, Some(MERGE));
     for step in [
         crate::progress::LANDED_LOG,
         crate::progress::MAIN,
@@ -27,7 +27,7 @@ async fn a_pin_landing_cut_off_after_its_merge_is_finished_by_the_retry() {
         .await
         .unwrap();
     // The pin pull request's: merged, its `landed.log` write failed.
-    let pin = crate::progress::Progress::new(&pin_head, Some(pin_merge.into()));
+    let pin = crate::progress::Progress::recorded(&pin_head, Some(pin_merge));
     crate::progress::write(&b, "hgl-project", 50, &pin)
         .await
         .unwrap();
@@ -38,12 +38,12 @@ async fn a_pin_landing_cut_off_after_its_merge_is_finished_by_the_retry() {
         .await
         .unwrap();
     assert_eq!(
-        l.outcome.kind,
+        l.outcome.kind(),
         crate::gate::Kind::Resumed,
         "{}",
         l.outcome.line
     );
-    assert!(l.outcome.kind.satisfied(), "exit 0");
+    assert!(l.outcome.satisfied(), "exit 0");
     assert!(
         l.after
             .iter()
@@ -73,7 +73,7 @@ async fn a_pin_landing_cut_off_after_its_merge_is_finished_by_the_retry() {
 
     // Only the intent was recorded (the merge commit's write failed), and GitHub shows it
     // merged: `gh pins sync` finishes it too.
-    let pin = crate::progress::Progress::new(&pin_head, None);
+    let pin = crate::progress::Progress::intent(&pin_head);
     crate::progress::write(&b, "hgl-project", 51, &pin)
         .await
         .unwrap();
@@ -86,7 +86,7 @@ async fn a_pin_landing_cut_off_after_its_merge_is_finished_by_the_retry() {
         .replace("codex/980-format-patterns", "codex/pins-compiler-cccccccc");
     // A wrapper pull request that is not a pin one, merged, its notes and comment left:
     // its own command finishes it, with them; the sync does not.
-    let mut other = crate::progress::Progress::new(HEAD, Some(MERGE.into()));
+    let mut other = crate::progress::Progress::recorded(HEAD, Some(MERGE));
     other.mark(crate::progress::LANDED_LOG);
     other.mark(crate::progress::MAIN);
     crate::progress::write(&b, "hgl-project", 53, &other)
@@ -107,7 +107,7 @@ async fn a_pin_landing_cut_off_after_its_merge_is_finished_by_the_retry() {
         .await
         .unwrap();
     assert!(
-        matches!(&r, crate::pins::Synced::Landed(o) if o.line.starts_with("hgl-project #51 is merged at 02e99ea5")),
+        matches!(&r, crate::pins::Synced::Landed(o) if o.outcome().line.starts_with("hgl-project #51 is merged at 02e99ea5")),
         "{r:?}"
     );
     let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
@@ -167,7 +167,7 @@ async fn a_pin_landing_finished_by_another_sync_is_done() {
     let mut s = settings();
     s.repos = vec!["hgl-compiler".into()];
     let pin_merge = "02e99ea5e46457bac035ca8a2699b6b6575b32ed";
-    let pin = crate::progress::Progress::new(&"d".repeat(40), Some(pin_merge.into()));
+    let pin = crate::progress::Progress::recorded(&"d".repeat(40), Some(pin_merge));
     crate::progress::write(&b, "hgl-project", 50, &pin)
         .await
         .unwrap();
@@ -239,7 +239,7 @@ async fn an_open_pin_pull_request_landed_by_another_sync_is_done() {
         .unwrap();
     assert!(r.ok(), "{r:?}");
     assert!(
-        matches!(&r, crate::pins::Synced::Landed(o) if o.kind == crate::gate::Kind::AlreadyMerged),
+        matches!(&r, crate::pins::Synced::Landed(o) if o.outcome().kind() == crate::gate::Kind::AlreadyMerged),
         "{r:?}"
     );
     assert_eq!(posts(&gh.gh, "merge-async"), 0, "not merged again");

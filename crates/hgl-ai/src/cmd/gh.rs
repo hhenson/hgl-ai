@@ -733,13 +733,13 @@ fn report(ctx: &Ctx, l: Landing) -> anyhow::Result<i32> {
         let mut v = o.to_json();
         v["after"] = serde_json::json!(l.after);
         println!("{v}");
-    } else if o.kind.satisfied() {
+    } else if o.satisfied() {
         println!("{}", o.line);
         for a in &l.after {
             println!("  {a}");
         }
     }
-    if o.kind.satisfied() {
+    if o.satisfied() {
         Ok(EXIT_OK)
     } else {
         Err(NotReady(not_ready_line(&l, ctx.json)).into())
@@ -751,7 +751,7 @@ fn report(ctx: &Ctx, l: Landing) -> anyhow::Result<i32> {
 /// failed and what the retry still owes.
 fn not_ready_line(l: &Landing, json: bool) -> String {
     let o = &l.outcome;
-    match o.kind {
+    match o.kind() {
         Kind::Updated => format!("{} (CI runs on the update first)", o.line),
         Kind::Partial if !json => std::iter::once(o.line.clone())
             .chain(l.after.iter().map(|a| format!("  {a}")))
@@ -792,13 +792,12 @@ mod tests {
     /// hgl-ai#133: a `PARTIAL` at the command line keeps the lines of the steps done.
     #[test]
     fn a_partial_keeps_its_lines() {
-        let outcome = hgl_ai_gh::gate::Outcome {
-            kind: Kind::Partial,
-            line: "alpha #7 is merged at 01e99ea5, but the comment is not done (x); run the same command again to finish PARTIAL".into(),
-            retry: false,
-            merge_commit: None,
-            head: String::new(),
-        };
+        let outcome = hgl_ai_gh::gate::Outcome::new(
+            Kind::Partial,
+            "alpha #7 is merged at 01e99ea5, but the comment is not done (x); run the same command again to finish PARTIAL".into(),
+            false,
+            "",
+        );
         let l = Landing {
             outcome,
             after: vec!["recorded alpha #7".into(), "the pins are not raised".into()],
