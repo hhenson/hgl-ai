@@ -233,7 +233,23 @@ pub struct GateAdapter<'a, G> {
     pub settings: &'a crate::Settings,
     pub bus: &'a Bus,
     pub repo: &'a str,
+    pub url: &'a str,
     pub builds: Option<(&'a crate::gate::GateBuilds, &'a LandLock)>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BuildPosition<'a> {
+    pub base: &'a str,
+    url: &'a str,
+}
+
+impl BuildPosition<'_> {
+    pub(crate) async fn conflicts<G: crate::exec::Gh>(self, gh: &G, head: &str) -> Result<bool> {
+        Ok(matches!(
+            history::predict_with_token(self.url, head, self.base, gh.git_read_token()).await?,
+            history::Prediction::Conflict
+        ))
+    }
 }
 
 impl<G: crate::exec::Gh> GateAdapter<'_, G> {
@@ -247,7 +263,10 @@ impl<G: crate::exec::Gh> GateAdapter<'_, G> {
             number,
             head,
             pr,
-            base,
+            BuildPosition {
+                base,
+                url: self.url,
+            },
             self.builds,
         )
         .await
@@ -1986,6 +2005,7 @@ pub async fn resume<G: crate::exec::Gh>(
         settings,
         bus,
         repo,
+        url,
         builds: None,
     };
     let pr = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
@@ -2537,6 +2557,7 @@ pub async fn step<G: crate::exec::Gh>(
             settings,
             bus,
             repo,
+            url,
             builds: None,
         };
         let snapshot = read(bus, repo).await?;
@@ -2764,6 +2785,7 @@ pub async fn step<G: crate::exec::Gh>(
             settings,
             bus,
             repo,
+            url,
             builds: builds.map(|b| (b, &lock)),
         };
         let mut snapshot = read(bus, repo).await?;

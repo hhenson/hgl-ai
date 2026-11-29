@@ -24,6 +24,136 @@ async fn parked_builder(r: &GateRig) -> BuilderRecord {
 }
 
 #[tokio::test]
+async fn conflicting_train_pair_skips_build_and_resumes_sendback_after_not_run() {
+    use serde_json::{Value, json};
+
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    parked_builder(&r).await;
+    register_pr_author(&r.b, "demo").await;
+    let branch = "codex/980-format-patterns";
+    let follower = commit_on(&r.seed, branch, &r.m1, "g.txt", "conflicting g\n");
+    let mut s = without_receipts(settings(), &["demo"]);
+    s.repos = vec!["demo".into()];
+    let rules = s.gates.get_mut("demo").unwrap();
+    rules.train = true;
+    rules.verdicts = vec![r.name.into()];
+    let node = |number: u64, head: &str, at: &str| {
+        json!({
+            "number": number, "headRefOid": head,
+            "late": {"nodes": [{
+                "author": {"login":"octo"},
+                "body": format!("[codex] Ready: demo#{number} at {head}"),
+                "createdAt": at
+            }]}
+        })
+    };
+    let batch = json!({"data":{
+        "rateLimit":{"remaining":4900},
+        "r0":{"pullRequests":{"nodes":[
+            node(7, &r.head, "2026-11-29T00:00:00Z"),
+            node(8, &follower, "2026-11-29T00:00:01Z")
+        ]}}
+    }})
+    .to_string();
+    let pr = |number, head: &str, branch| {
+        json!({
+            "number":number, "state":"open", "merged":false, "merge_commit_sha":null,
+            "mergeable":true, "mergeable_state":"clean",
+            "head":{"sha":head,"ref":branch,"repo":{"full_name":s.full("demo")}},
+            "base":{"ref":"main"}, "draft":false
+        })
+        .to_string()
+    };
+    let review = |head: &str| fixture("comments-clean.json").replace(HEAD, head);
+    let github = || {
+        FakeGh::default()
+            .on(
+                "pullRequest(number:",
+                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+            )
+            .on("api graphql", &batch)
+            .on("pulls/7", &pr(7, &r.head, "feature"))
+            .on("pulls/8", &pr(8, &follower, branch))
+            .on(
+                "git/ref/heads/main",
+                &json!({"object":{"sha":r.m1}}).to_string(),
+            )
+            .on("issues/7/comments?", &review(&r.head))
+            .on("compare/", r#"{"ahead_by":0}"#)
+            .on("/check-runs?", r#"{"check_runs":[]}"#)
+            .on("/status?", r#"{"statuses":[]}"#)
+    };
+    let comments = review(&follower);
+    let gh = github().on("issues/8/comments?", &comments);
+    let origin = r.seed.parent().unwrap().join("origin.git");
+    let url = origin.to_str().unwrap();
+    let pass = async |gh: &FakeGh, bus: &Bus| {
+        train::step(gh, &s, bus, "demo", url, false, Some(&controller_builds())).await
+    };
+    let runs = || hgl_ai_build::store::runs(&r.b, Some("demo"), false, 10);
+    assert_eq!(
+        pass(&gh, &r.b).await.unwrap(),
+        ["#7: entered train", "#8: entered train"]
+    );
+    let queued = runs().await.unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].head.as_deref(), Some(r.head.as_str()));
+
+    // Interrupt the sendback after recording its intent. A previously queued
+    // builder can still report a checkout refusal before the train resumes.
+    let interrupted = github()
+        .on("issues/8/comments?", &comments)
+        .fail("-X POST", "interrupted");
+    assert!(pass(&interrupted, &r.b).await.is_err());
+    let pending = train::read(&r.b, "demo")
+        .await
+        .unwrap()
+        .train
+        .pending
+        .unwrap();
+    assert_eq!(pending.op, train::Operation::Sendback);
+    assert_eq!(pending.pr, 8);
+    assert_eq!(runs().await.unwrap().len(), 1);
+    let rev = r.rev().await;
+    let key = hgl_ai_proto::build::verdict_key("demo", 8, r.name, &follower, &r.head, rev);
+    r.b.verdict_put(&key, &format!(
+        "{follower} {} not-run 20261129-120000-aaaaaa parked r{rev} head {} does not merge onto {}",
+        r.head, &follower[..12], r.head
+    )).await.unwrap();
+
+    let mut posted: Vec<Value> = serde_json::from_str(&comments).unwrap();
+    posted.push(json!({"user":{"login":"octo"},"body":pending.notes[0].body}));
+    let mut restarted = github().on("-X POST", "{}");
+    for _ in 0..4 {
+        restarted = restarted.once("issues/8/comments?", &comments);
+    }
+    let restarted = restarted.on("issues/8/comments?", &json!(posted).to_string());
+    let other = bus(&r.h).await;
+    pass(&restarted, &other).await.unwrap();
+    let saved = train::read(&other, "demo").await.unwrap().train;
+    assert!(saved.pending.is_none());
+    assert!(saved.left.is_empty());
+    assert_eq!(saved.cars[1].asked.as_deref(), Some(r.head.as_str()));
+    assert_eq!(
+        restarted
+            .calls()
+            .iter()
+            .filter(|call| call.contains("-X POST"))
+            .count(),
+        1
+    );
+    let notes = other
+        .read_notes(&[Seat::new("w1").unwrap()], 1, 10, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].note, pending.notes[0]);
+    assert_eq!(runs().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn train_build_request_recovers_each_interrupted_dispatch() {
     use crate::builds::{Requests, VerdictState, verdict_state_with};
     use hgl_ai_build::{request, store};

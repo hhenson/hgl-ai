@@ -165,8 +165,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     lost the same way. One command asks a pair at most 3 times, then reports it not run.
   - The train uses proposed main as its build base. Under the landing lock it keeps the
     latest request per PR and verdict on the hub, resumes dispatch with the same job ID,
-    and waits for queued jobs across invocations. A stored `not-run` for the exact pair
-    blocks admission or removes the car.
+    and waits for queued jobs across invocations. The train checks for merge conflicts
+    before dispatching. A stored `not-run` blocks admission or removes the car unless
+    Git confirms a conflict, which follows the merge-only sendback.
   - Verdict keys go on facts, never on a note's word (notes are not authenticated,
     hgl-ai#16). On a `landed` or `closed` note, a builder asks GitHub for the pull
     request's state. It purges that pull request's keys only if GitHub reports it merged

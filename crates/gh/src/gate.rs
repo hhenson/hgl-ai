@@ -345,6 +345,8 @@ pub struct Facts {
     pub main: Option<String>,
     /// The proposed main for a train build, when different from GitHub's main.
     pub verdict_base: Option<String>,
+    /// Git's prediction for the exact train pair, when checked before a build or after a refusal.
+    pub train_conflict: bool,
     pub unresolved: Option<u64>,
     /// How many commits `main` has that the head does not.
     pub behind: Option<u64>,
@@ -809,7 +811,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                     .iter()
                     .find_map(|(_, v)| match v {
                         VerdictState::Fail(_) => Some("failed"),
-                        VerdictState::NotRun(_) => Some("did not run"),
+                        VerdictState::NotRun(_) if !f.train_conflict => Some("did not run"),
                         _ => None,
                     })
         {
@@ -969,7 +971,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let done = |kind: Kind, line: String, retry: bool| {
         Step::Done(Outcome::new(kind, line, retry, head).approve())
     };
-    if ms == "DIRTY" {
+    if ms == "DIRTY" || f.train_conflict {
         return done(Kind::Conflict, format!("{line} conflicts CONFLICT"), false);
     }
     if !rules.verdicts.is_empty() {
@@ -1609,10 +1611,10 @@ pub(crate) async fn evaluate_train<G: Gh>(
     number: u64,
     asked: &str,
     pr: Pr,
-    base: &str,
+    position: crate::train::BuildPosition<'_>,
     builds: Option<(&GateBuilds, &LandLock)>,
 ) -> Result<Outcome> {
-    hgl_ai_proto::check_head(base)?;
+    hgl_ai_proto::check_head(position.base)?;
     let opts = Opts {
         train: true,
         ..Opts::default()
@@ -1629,7 +1631,7 @@ pub(crate) async fn evaluate_train<G: Gh>(
         false,
         builds.map(|(_, lock)| lock),
         builds.map(|(builds, _)| builds),
-        Some(base),
+        Some(position),
     )
     .await
 }
@@ -1647,10 +1649,10 @@ async fn evaluate_with<G: Gh>(
     act: bool,
     lock: Option<&LandLock>,
     builds: Option<&GateBuilds>,
-    verdict_base: Option<&str>,
+    position: Option<crate::train::BuildPosition<'_>>,
 ) -> Result<Outcome> {
     hgl_ai_proto::check_head(asked)?;
-    let mut train_builds = verdict_base.and(builds.zip(lock));
+    let mut train_builds = position.and(builds.zip(lock));
     let requests = if opts.train {
         Requests::Train(None)
     } else {
@@ -1659,15 +1661,34 @@ async fn evaluate_with<G: Gh>(
     let rules = s.gate_rules(repo);
     let mut f = Facts {
         pr,
-        verdict_base: verdict_base.map(str::to_owned),
+        verdict_base: position.map(|p| p.base.to_owned()),
         ..Facts::default()
     };
     loop {
         match decide(&f, repo, asked, &rules, opts) {
-            Step::Need(n) => fill(gh, s, bus, repo, &mut f, n, opts.closes, requests).await?,
+            Step::Need(n) => {
+                fill(gh, s, bus, repo, &mut f, n, opts.closes, requests).await?;
+                if n == Need::Verdicts
+                    && let Some(position) = position
+                    && f.verdicts
+                        .iter()
+                        .flatten()
+                        .any(|(_, v)| matches!(v, VerdictState::NotRun(_)))
+                {
+                    // A checkout can fail because the pair conflicts. Verify it in
+                    // Git so a recorded refusal cannot displace merge-only sendback.
+                    f.train_conflict = position.conflicts(gh, &f.pr.head).await?;
+                }
+            }
             Step::Done(ref o) if o.waiting_for_verdict && train_builds.is_some() => {
                 // A train requests builds only after review approval. Its initial
                 // read still catches failed builds even while review is pending.
+                if let Some(position) = position
+                    && position.conflicts(gh, &f.pr.head).await?
+                {
+                    f.train_conflict = true;
+                    continue;
+                }
                 let latest = fetch_pr(gh, s, repo, number).await?;
                 if latest.head != f.pr.head
                     || latest.state != "open"
@@ -1872,6 +1893,7 @@ mod tests {
             pr: Pr::from_rest(&json("pr-open.json")).unwrap(),
             main: Some(MAIN.into()),
             verdict_base: None,
+            train_conflict: false,
             unresolved: Some(0),
             behind: Some(0),
             bot: Some(bot_clean()),
