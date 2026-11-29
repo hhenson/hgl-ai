@@ -775,7 +775,7 @@ pub fn access_table() -> Vec<Row> {
             keys(KV_SCREEN, SCREEN_LOG_KEYS),
             [No, No, No, No, No, W, R, No],
         ),
-        row(keys(KV_PRECHECK, "rules"), [R, R, R, No, No, R, No, W]),
+        row(keys(KV_PRECHECK, "rules"), [R, R, R, No, No, R, No, RW]),
         row(
             keys(KV_PRECHECK, "counter.>"),
             [R, RW, R, No, No, R, No, No],
@@ -1493,7 +1493,10 @@ mod tests {
                 .iter()
                 .map(|s| s.subject.as_str())
                 .collect::<Vec<_>>(),
-            ["$KV.HGL_PRECHECK.rules"]
+            [
+                "$JS.API.DIRECT.GET.KV_HGL_PRECHECK.$KV.HGL_PRECHECK.rules",
+                "$KV.HGL_PRECHECK.rules"
+            ]
         );
         // Seats read `HGL_OWNER` by sequence: no consumer, no feed, no ack.
         for r in [Role::Seat, Role::Coord, Role::Builder] {

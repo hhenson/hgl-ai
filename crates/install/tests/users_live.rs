@@ -1845,7 +1845,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             ("links.a.b", "d.a.b.c")
                         };
                         assert_eq!(get(key).await.as_deref(), Some("seed"), "{what}");
-                        if bucket != hgl_ai_proto::KV_PRECHECK {
+                        if bucket != hgl_ai_proto::KV_PRECHECK || role == Role::PrecheckRules {
                             assert_eq!(get(private).await, None, "{what}");
                         }
                         unanswered(
@@ -2059,16 +2059,14 @@ async fn accounts_refuse_every_write_outside_a_row() {
         }
 
         // By the reply route: requests the role may make, replying onto each subject.
-        let request = if role == Role::ScreenRules {
+        let request = if role == Role::PrecheckRules {
+            "$JS.API.DIRECT.GET.KV_HGL_PRECHECK.$KV.HGL_PRECHECK.rules"
+        } else if role == Role::ScreenRules {
             "$JS.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.log.seed"
         } else {
             "$JS.API.INFO"
         };
-        let mut requests = if role == Role::PrecheckRules {
-            vec![]
-        } else {
-            vec![(local_subject(request), String::new())]
-        };
+        let mut requests = vec![(local_subject(request), String::new())];
         if let Some(w) = mine.first() {
             requests.push((local_subject(&sample(w, &format!("ok-{role}"))), "x".into()));
         }
@@ -2437,6 +2435,10 @@ async fn precheck_both_layouts_roles_admin_and_tombstones() {
         assert!(reader.precheck_rules_get().await.unwrap().is_none());
         let revision = writer.precheck_rules_set("first", 0).await.unwrap();
         assert_eq!(
+            writer.precheck_rules_get().await.unwrap().unwrap(),
+            ("first".into(), revision)
+        );
+        assert_eq!(
             admin.precheck_rules_get().await.unwrap().unwrap(),
             ("first".into(), revision)
         );
@@ -2450,8 +2452,22 @@ async fn precheck_both_layouts_roles_admin_and_tombstones() {
         let kv = js.get_key_value(hgl_ai_proto::KV_PRECHECK).await.unwrap();
         kv.delete("rules").await.unwrap();
         assert!(reader.precheck_rules_get().await.unwrap().is_none());
+        let deleted = writer.precheck_rules_set("recreated", 0).await.unwrap();
+        assert_eq!(
+            reader.precheck_rules_get().await.unwrap().unwrap(),
+            ("recreated".into(), deleted)
+        );
+        assert!(matches!(
+            writer.precheck_rules_set("overwrite", 0).await,
+            Err(BusError::Conflict { .. })
+        ));
         kv.purge("rules").await.unwrap();
         assert!(reader.precheck_rules_get().await.unwrap().is_none());
+        let purged = writer.precheck_rules_set("after-purge", 0).await.unwrap();
+        assert_eq!(
+            reader.precheck_rules_get().await.unwrap().unwrap().1,
+            purged
+        );
     }
 }
 
@@ -2496,4 +2512,61 @@ async fn precheck_concurrent_writers_compare_revision() {
     let (value, revision) = reader.precheck_rules_get().await.unwrap().unwrap();
     assert_eq!(revision, a.or(b).unwrap());
     assert!(value == "a" || value == "b");
+    let js = hub.admin_js().await;
+    js.get_key_value(hgl_ai_proto::KV_PRECHECK)
+        .await
+        .unwrap()
+        .delete("rules")
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(
+        first.precheck_rules_set("a", 0),
+        second.precheck_rules_set("b", 0)
+    );
+    assert!(matches!(
+        (&a, &b),
+        (Ok(_), Err(BusError::Conflict { .. })) | (Err(BusError::Conflict { .. }), Ok(_))
+    ));
+    assert_eq!(
+        reader.precheck_rules_get().await.unwrap().unwrap().1,
+        a.or(b).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn precheck_writer_reads_only_the_rule_key_on_both_layouts() {
+    for accounts in [false, true] {
+        let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
+            return;
+        };
+        let admin = seeded(&hub).await;
+        let writer = hub.bus("precheck-rules").await;
+        assert_eq!(
+            writer.precheck_rules_get().await.unwrap().unwrap().0,
+            "seed"
+        );
+        let store = admin
+            .get_key_value(hgl_ai_proto::KV_PRECHECK)
+            .await
+            .unwrap();
+        store.put("counter.PC-1", "counter".into()).await.unwrap();
+        store.put("other", "private".into()).await.unwrap();
+        let (client, mut denied) = spy(&hub, "precheck-rules").await;
+        for key in ["counter.PC-1", "other"] {
+            let subject = format!("$JS.API.DIRECT.GET.KV_HGL_PRECHECK.$KV.HGL_PRECHECK.{key}");
+            client
+                .publish(
+                    if accounts {
+                        local_subject(&subject)
+                    } else {
+                        subject
+                    },
+                    "".into(),
+                )
+                .await
+                .unwrap();
+        }
+        client.flush().await.unwrap();
+        assert_eq!(refusals(&mut denied, 2).await.len(), 2);
+    }
 }

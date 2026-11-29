@@ -434,7 +434,7 @@ arrays must be nonempty, IDs unique, and the list has at most 30 rules.
 `misses`; it is independent of the rule list.
 
 On the isolated account layout, SEAT, COORD, BUILDER and SCREEN read rules;
-only PRECHECK_RULES writes the list. COORD writes counters. The list write uses
-compare-and-set, with revision 0 for creation; the reason and list are committed
-together. PRECHECK_RULES holds no other write permission. A shared-token or
+PRECHECK_RULES reads and writes the list. COORD writes counters. The list write uses
+compare-and-set, with revision 0 for creation or recreation after deletion; the
+reason and list are committed together. PRECHECK_RULES holds no other write permission. A shared-token or
 single-account hub does not provide this isolation.
