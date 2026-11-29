@@ -39,6 +39,7 @@ use hgl_ai_proto::{Family, Kind as NoteKind, ReviewReceipt, Verdict};
 use serde_json::Value;
 
 use crate::bot::{BotView, Comment, Review};
+use crate::builds::Requests;
 pub use crate::builds::{GateBuilds, VerdictState};
 use crate::exec::{self, Gh};
 use crate::landing::{self, Put, Verdict as Landing};
@@ -354,6 +355,10 @@ pub struct SeenReceipt {
 pub struct Facts {
     pub pr: Pr,
     pub main: Option<String>,
+    /// The proposed main for a train evaluation.
+    pub verdict_base: Option<String>,
+    /// Git's prediction for the exact train pair, when checked before a build or after a refusal.
+    pub train_conflict: bool,
     pub unresolved: Option<u64>,
     /// How many commits `main` has that the head does not.
     pub behind: Option<u64>,
@@ -554,6 +559,7 @@ pub struct Outcome {
     /// what is left is position (behind, conflicts), checks, builds and the merge
     /// ([`Outcome::approved`]).
     approved: bool,
+    pub(crate) waiting_for_verdict: bool,
 }
 
 pub use crate::landing::LandedMerge;
@@ -613,6 +619,7 @@ impl Outcome {
             head: head.to_string(),
             landed: None,
             approved: false,
+            waiting_for_verdict: false,
         }
     }
 
@@ -647,6 +654,7 @@ impl Outcome {
             head: m.head().to_string(),
             landed: Some(m.clone()),
             approved: false,
+            waiting_for_verdict: false,
         }
     }
 
@@ -682,6 +690,7 @@ impl Outcome {
             head: self.head,
             landed: None,
             approved: self.approved,
+            waiting_for_verdict: false,
         }
     }
     /// A landed outcome as such, or the outcome back when it is none.
@@ -785,6 +794,9 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     }
     let main = need!(f.main, Need::Main).as_str();
     if head != asked {
+        if f.verdict_base.is_some() {
+            return done(Kind::Blocked, format!("{prefix} head moved BLOCKED"), false);
+        }
         let parents = need!(f.parents, Need::Parents);
         if !(parents.len() == 2 && parents[0] == asked && parents[1] == main) {
             let line = format!(
@@ -838,13 +850,18 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             );
         }
         if !rules.verdicts.is_empty()
-            && need!(f.verdicts, Need::Verdicts)
-                .iter()
-                .any(|(_, v)| matches!(v, VerdictState::Fail(_)))
+            && let Some(reason) =
+                need!(f.verdicts, Need::Verdicts)
+                    .iter()
+                    .find_map(|(_, v)| match v {
+                        VerdictState::Fail(_) => Some("failed"),
+                        VerdictState::NotRun(_) if !f.train_conflict => Some("did not run"),
+                        _ => None,
+                    })
         {
             return done(
                 Kind::Blocked,
-                format!("{prefix} local build failed BLOCKED"),
+                format!("{prefix} local build {reason} BLOCKED"),
                 false,
             );
         }
@@ -1024,7 +1041,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let done = |kind: Kind, line: String, retry: bool| {
         Step::Done(Outcome::new(kind, line, retry, head).approve())
     };
-    if ms == "DIRTY" {
+    if ms == "DIRTY" || f.train_conflict {
         return done(Kind::Conflict, format!("{line} conflicts CONFLICT"), false);
     }
     if !rules.verdicts.is_empty() {
@@ -1076,18 +1093,23 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             } else {
                 format!(" [{}]", details.join("; "))
             };
-            return done(
+            let mut outcome = Outcome::new(
                 Kind::Wait,
                 format!(
                     "{line} no-local-build-verdict ({}){details} WAIT",
                     names.join(",")
                 ),
                 true,
-            );
+                head,
+            )
+            .approve();
+            outcome.waiting_for_verdict = true;
+            return Step::Done(outcome);
         }
         // The verdicts are in addition to GitHub's checks (ROLE-20), judged below; the
         // build ran on the present `main`, so the branch is not brought up to date.
-        line.push_str(&format!(" local-build-pass-on-main-{}", short(main)));
+        let base = f.verdict_base.as_deref().unwrap_or(main);
+        line.push_str(&format!(" local-build-pass-on-main-{}", short(base)));
         behind = 0;
     }
     if behind != 0 {
@@ -1454,7 +1476,7 @@ async fn fill<G: Gh>(
     f: &mut Facts,
     need: Need,
     closes: Option<u64>,
-    builds: Option<&GateBuilds>,
+    requests: Requests<'_>,
 ) -> Result<()> {
     let r = s.full(repo);
     let n = f.pr.number;
@@ -1508,11 +1530,16 @@ async fn fill<G: Gh>(
             f.parents = Some(parents);
         }
         Need::Verdicts => {
-            let main = f.main.clone().unwrap_or_default();
+            let main = f
+                .verdict_base
+                .as_deref()
+                .or(f.main.as_deref())
+                .unwrap_or_default();
             let mut out = Vec::new();
             for name in &s.gate_rules(repo).verdicts {
                 let st =
-                    crate::builds::verdict_state(bus, builds, repo, n, name, &head, &main).await?;
+                    crate::builds::verdict_state_with(bus, requests, repo, n, name, &head, main)
+                        .await?;
                 out.push((name.clone(), st));
             }
             f.verdicts = Some(out);
@@ -1677,17 +1704,138 @@ pub async fn evaluate<G: Gh>(
     lock: Option<&LandLock>,
     builds: Option<&GateBuilds>,
 ) -> Result<Outcome> {
+    evaluate_with(
+        gh, s, bus, repo, number, asked, pr, opts, act, lock, builds, None,
+    )
+    .await
+}
+
+/// Evaluate a train car or candidate without changing GitHub. Reviews and checks
+/// use the pull request and GitHub's main. Local builds use the proposed main.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn evaluate_train<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    asked: &str,
+    pr: Pr,
+    position: crate::train::BuildPosition<'_>,
+    builds: Option<(&GateBuilds, &LandLock)>,
+) -> Result<Outcome> {
+    hgl_ai_proto::check_head(position.base)?;
+    let opts = Opts {
+        train: true,
+        ..Opts::default()
+    };
+    evaluate_with(
+        gh,
+        s,
+        Some(bus),
+        repo,
+        number,
+        asked,
+        pr,
+        &opts,
+        false,
+        builds.map(|(_, lock)| lock),
+        builds.map(|(builds, _)| builds),
+        Some(position),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_with<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: Option<&Bus>,
+    repo: &str,
+    number: u64,
+    asked: &str,
+    pr: Pr,
+    opts: &Opts,
+    act: bool,
+    lock: Option<&LandLock>,
+    builds: Option<&GateBuilds>,
+    position: Option<crate::train::BuildPosition<'_>>,
+) -> Result<Outcome> {
     hgl_ai_proto::check_head(asked)?;
-    let builds = builds.filter(|_| act);
+    let mut train_builds = position.and(builds.zip(lock));
+    let requests = if opts.train {
+        Requests::Train(None)
+    } else {
+        Requests::Landing(builds.filter(|_| act))
+    };
     let rules = s.gate_rules(repo);
     let mut f = Facts {
         pr,
+        verdict_base: position.map(|p| p.base.to_owned()),
         ..Facts::default()
     };
     let repo = tier::landing_repo(repo)?;
     loop {
         match decide(&f, repo, asked, &rules, opts) {
-            Step::Need(n) => fill(gh, s, bus, repo, &mut f, n, opts.closes, builds).await?,
+            Step::Need(n) => {
+                fill(gh, s, bus, repo, &mut f, n, opts.closes, requests).await?;
+                if n == Need::Verdicts
+                    && let Some(position) = position
+                    && f.verdicts
+                        .iter()
+                        .flatten()
+                        .any(|(_, v)| matches!(v, VerdictState::NotRun(_)))
+                {
+                    // A checkout can fail because the pair conflicts. Verify it in
+                    // Git so a recorded refusal cannot displace merge-only sendback.
+                    f.train_conflict = position.conflicts(gh, &f.pr.head).await?;
+                }
+            }
+            Step::Done(ref o) if o.waiting_for_verdict && train_builds.is_some() => {
+                // A train requests builds only after review approval. Its initial
+                // read still catches failed builds even while review is pending.
+                if let Some(position) = position
+                    && position.conflicts(gh, &f.pr.head).await?
+                {
+                    f.train_conflict = true;
+                    continue;
+                }
+                let latest = fetch_pr(gh, s, repo, number).await?;
+                if latest.head != f.pr.head
+                    || latest.state != "open"
+                    || latest.draft
+                    || latest.merged
+                    || !latest.head_is_on(&s.full(repo))
+                    || latest.base != f.pr.base
+                    || f.main.as_deref() != Some(main_head(gh, s, repo).await?.as_str())
+                {
+                    return Ok(Outcome::new(
+                        Kind::Wait,
+                        format!("{repo} #{number} changed before build request WAIT"),
+                        true,
+                        &f.pr.head,
+                    ));
+                }
+                if let (Some(bus), Some(lock)) = (bus, lock) {
+                    if crate::train::hold_now(bus).await?.is_some() {
+                        return Err(Error::Locked(
+                            "train deferred while GitHub is on hold".into(),
+                        ));
+                    }
+                    lock.confirm("train build request").await?;
+                }
+                fill(
+                    gh,
+                    s,
+                    bus,
+                    repo,
+                    &mut f,
+                    Need::Verdicts,
+                    opts.closes,
+                    Requests::Train(train_builds.take()),
+                )
+                .await?;
+            }
             Step::Done(o) => return Ok(o),
             Step::Update(line) if !act => {
                 return Ok(Outcome::new(
@@ -1861,6 +2009,8 @@ mod tests {
         Facts {
             pr: Pr::from_rest(&json("pr-open.json")).unwrap(),
             main: Some(MAIN.into()),
+            verdict_base: None,
+            train_conflict: false,
             unresolved: Some(0),
             behind: Some(0),
             bot: Some(bot_clean()),

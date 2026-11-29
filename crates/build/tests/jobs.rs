@@ -613,14 +613,19 @@ async fn no_other_build_displaces_a_judged_verdict() {
     bogus.base = Some("0".repeat(40));
     send_pr(&r, &bogus).await;
     assert_eq!(r.receipt(&bogus.id).await.status, BuildStatus::NotRun);
-    // The same pair from the future: it fails, and finds the key final.
+    // The same pair from the future: the builder finds the final verdict before running.
     let ahead2 = (chrono::Utc::now() + chrono::Duration::hours(3))
         .format("%Y%m%d-%H%M%S-eeeeee")
         .to_string();
     let again = gate_job(&r, &ahead2, &r.heads[1], mine());
     send_pr(&r, &again).await;
     let summary = r.receipt(&again.id).await;
-    assert_eq!(summary.status, BuildStatus::Fail);
+    assert_eq!(summary.status, BuildStatus::NotRun);
+    assert_eq!(
+        summary.reason.as_deref(),
+        Some("gate verdict already recorded")
+    );
+    assert!(summary.steps.is_empty());
     assert_eq!(
         r.bus.state_get(&key).await.unwrap().unwrap().value,
         pass,
