@@ -42,6 +42,7 @@ pub mod table;
 pub mod tap;
 pub mod tasks;
 pub mod tier;
+pub mod train;
 pub mod verdict;
 
 use std::collections::BTreeMap;
