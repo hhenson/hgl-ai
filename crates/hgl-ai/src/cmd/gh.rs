@@ -44,6 +44,11 @@ enum Cmd {
     /// Land a pull request: the gate until it decides, then `main`, `landed.log`, notes and pins.
     /// A pull request an earlier attempt merged has the steps it left finished.
     Land(LandArgs),
+    /// Inspect or drop a car from the landing train.
+    Train {
+        #[command(subcommand)]
+        cmd: TrainCmd,
+    },
     /// The wrapper's submodule pins.
     Pins {
         #[command(subcommand)]
@@ -63,6 +68,19 @@ enum Cmd {
     Approve(VerdictArgs),
     /// Send findings back on an exact head: one GitHub comment, then a `sendback` note.
     Sendback(VerdictArgs),
+}
+
+#[derive(clap::Subcommand)]
+enum TrainCmd {
+    /// Show each car and its gate result.
+    Status { repo: String },
+    /// Remove a car and mark following cars for rebuild.
+    Drop {
+        repo: String,
+        pr: u64,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -630,6 +648,35 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 land::land(&gh, &s, &bus, &g.repo, g.pr, &g.head, &o).await
             };
             report(ctx, l.map_err(lift)?)
+        }
+        Cmd::Train { cmd } => {
+            let bus = Bus::connect(&cfg).await?;
+            match cmd {
+                TrainCmd::Status { repo } => {
+                    let lines = hgl_ai_gh::train::status(&ReadOnly(gh), &s, &bus, &repo)
+                        .await
+                        .map_err(lift)?;
+                    if lines.is_empty() {
+                        println!("{repo}: train is empty");
+                    }
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                TrainCmd::Drop { repo, pr, dry_run } => {
+                    if !hgl_ai_gh::train::drop_car(&bus, &repo, pr, dry_run)
+                        .await
+                        .map_err(lift)?
+                    {
+                        return Err(NotReady(format!("{repo}#{pr} is not in the train")).into());
+                    }
+                    println!(
+                        "{} {repo}#{pr}; following cars require rebuild",
+                        if dry_run { "would drop" } else { "dropped" }
+                    );
+                }
+            }
+            Ok(EXIT_OK)
         }
         Cmd::Pins {
             cmd:
