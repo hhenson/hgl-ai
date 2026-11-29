@@ -495,19 +495,16 @@ impl FindingHistory {
 
         let checked = |rule: &str| round.checked.as_ref().is_some_and(|ids| ids.contains(rule));
         let enabled = round.enabled.as_ref().unwrap_or(&round.known);
-        self.open.retain(|rule, index| {
-            let keep = round.disputed.contains(rule)
+        // Closing an open finding preserves the outcome already recorded for its fire.
+        self.open.retain(|rule, _| {
+            round.disputed.contains(rule)
                 || (enabled.contains(rule)
                     && (!checked(rule)
                         || round.fired.contains(rule)
                         || round
                             .outstanding
                             .as_ref()
-                            .is_none_or(|ids| ids.contains(rule))));
-            if !keep {
-                ledger.fires[*index].outcome = None;
-            }
-            keep
+                            .is_none_or(|ids| ids.contains(rule))))
         });
         for rule in round
             .fired
@@ -839,6 +836,28 @@ mod tests {
                 );
                 assert!(ledger.misses.is_empty(), "{kind}");
             }
+        }
+    }
+
+    #[test]
+    fn confirmed_trial_catch_survives_a_later_clear() {
+        for named in [false, true] {
+            let entries = receipt(named, None);
+            let receipts = Receipts { entries: &entries };
+            let mut ledger = Ledger::default();
+            let mut history = FindingHistory::default();
+            history.record(&mut ledger, &round(3, true, true), &receipts);
+            let outcome = named.then_some(Outcome::Upheld);
+            assert_eq!(ledger.fires[0].outcome, outcome);
+
+            let mut clear = round(11, true, false);
+            clear.request.head = "c".repeat(40);
+            history.record(&mut ledger, &clear, &receipts);
+
+            assert!(history.open.is_empty());
+            assert_eq!(ledger.fires.len(), 1);
+            assert_eq!(ledger.fires[0].outcome, outcome);
+            assert!(ledger.misses.is_empty());
         }
     }
 
