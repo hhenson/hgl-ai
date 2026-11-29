@@ -170,7 +170,9 @@ you ran:
 rejecting, with native runtime checks; check the status label of every rule
 the change relies on. Send one `receipt` whose body is JSON:
 `{"repo","pr","head","main","reviewer","family","model","verdict":"clean|findings","evidence","limitations"}`.
-Post each receipt's findings as a PR review comment at the exact head as well.
+Use optional `findings: [{"rule":"PC-n"}]` for findings an existing pre-check
+rule should have caught, and `disputes: {"PC-n":"upheld|false-positive"}` for
+each disputed rule. Post each receipt's findings as a PR review comment at the exact head as well.
 For a batch, review the integration diff and each member diff. Use the
 PROTO-19 batch body and send the note at the draft PR number and tip. Post
 findings on the affected member at its head. If several members are needed

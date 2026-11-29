@@ -173,6 +173,19 @@ Open decisions are issues in this repository.
   tier 2 escapes per PR exceed tier 3's for two reports, pause batching and ask
   the owner. Only the owner can approve a lower tier for a path.
 
+### Pre-check report
+
+`hgl-ai precheck report` reads the hub ledger for landed PRs. The date filter
+uses the UTC landing date. Upkeep uses all recorded evidence. A reported
+fix counts when the next checked Ready names its full head and the rule
+clears. Receipt decisions are tied to the screened head and main.
+
+The first 30 landed PRs with shadow runs form the trial cohort. Bot catches
+match inline file and line on the checked head. Reviewer catches match tagged
+rule IDs. An unconfirmed prediction has no matching bot or reviewer finding.
+Tokens sum the runs' reported input and output fields. The architect can set
+`enforced_by` on a rule to record the replacement lint, test or gate.
+
 ## 3. Model assignment
 
 Families: `claude` (Claude Code, or Claude models through Antigravity),

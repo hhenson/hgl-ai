@@ -1,7 +1,7 @@
 //! Shadow judgement pre-checks. The coordinator can call this without routing a PR.
 
 use hgl_ai_gh::precheck::{redact, redact_patch};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::ops::Range;
 use std::time::Duration;
@@ -114,6 +114,8 @@ pub struct Report {
     pub checked_rules: Vec<String>,
     pub runs: Vec<Run>,
     pub dry_run: bool,
+    #[serde(skip)]
+    pub(super) out_of_scope: Option<(hgl_ai_gh::routing::CheckRequest, BTreeSet<String>)>,
 }
 
 impl Report {
@@ -122,7 +124,7 @@ impl Report {
         req: &hgl_ai_gh::routing::CheckRequest,
         shadow: bool,
     ) -> hgl_ai_gh::routing::JudgementResult {
-        use hgl_ai_gh::routing::JudgementResult;
+        use hgl_ai_gh::routing::{JudgementEvaluation, JudgementResult};
         if self.rules_version == Some(req.rules_version)
             && !self.checked_rules.is_empty()
             && self.runs.len() != self.models.len()
@@ -130,22 +132,35 @@ impl Report {
         {
             return JudgementResult::Pending;
         }
-        let mut findings = std::collections::BTreeMap::new();
+        let mut evaluation = JudgementEvaluation::default();
         if !shadow {
             for run in self.runs.iter().filter(|r| {
                 r.status == RunStatus::Complete
+                    && r.repo == req.repo
+                    && r.pr == req.pr
                     && r.main == req.main
                     && r.head == req.head
                     && r.ready_comment == req.ready_comment
+                    && r.rules_version == req.rules_version
             }) {
+                evaluation
+                    .checked_rules
+                    .extend(run.checked_rules.iter().cloned());
                 for f in &run.findings {
-                    findings
+                    evaluation
+                        .findings
                         .entry(f.rule.clone())
                         .or_insert_with(|| format!("{}:{} {}", f.file, f.line, f.why));
                 }
             }
+            if let Some((scope_request, excluded)) = &self.out_of_scope
+                && scope_request == req
+                && (self.checked_rules.is_empty() || !evaluation.checked_rules.is_empty())
+            {
+                evaluation.checked_rules.extend(excluded.iter().cloned());
+            }
         }
-        JudgementResult::Finished(findings)
+        JudgementResult::Finished(evaluation)
     }
 }
 
@@ -626,8 +641,9 @@ pub(super) async fn evaluate_at(
     req: &Request<'_>,
     models: &[Model],
     runner: &impl Runner,
-    expected: Option<&hgl_ai_gh::routing::CheckRequest>,
+    context: Option<(&hgl_ai_gh::routing::CheckRequest, bool)>,
 ) -> Result<Report> {
+    let expected = context.map(|(request, _)| request);
     let mut report = Report {
         dry_run: req.dry_run,
         models: models.iter().map(|model| model.seat.clone()).collect(),
@@ -711,6 +727,7 @@ pub(super) async fn evaluate_at(
         })
         .collect();
     let mut rules = Vec::new();
+    let mut excluded = BTreeSet::new();
     for rule in candidates {
         let scopes: Vec<_> = rule
             .applies
@@ -721,12 +738,14 @@ pub(super) async fn evaluate_at(
             .iter()
             .filter(|e| scopes.iter().any(|scope| scope.matches(e.source)))
             .collect();
-        if !files.is_empty() {
+        if files.is_empty() {
+            excluded.insert(rule.id.clone());
+        } else {
             rules.push(Applicable { rule, files });
         }
     }
     report.checked_rules = rules.iter().map(|a| a.rule.id.clone()).collect();
-    if rules.is_empty() {
+    if rules.is_empty() && expected.is_none() {
         return Ok(report);
     }
     let authors = &settings.note_authors;
@@ -747,7 +766,10 @@ pub(super) async fn evaluate_at(
     if !revision_matches(gh, &full, req, main).await? {
         return Err(revised());
     }
-    if req.dry_run {
+    if let Some(request) = expected {
+        report.out_of_scope = Some((request.clone(), excluded));
+    }
+    if rules.is_empty() || req.dry_run {
         return Ok(report);
     }
 
@@ -771,6 +793,9 @@ pub(super) async fn evaluate_at(
         };
         let input = prompt(&run, body, &evidence, &rules)?;
         let key = run.key(&full, &ready);
+        if let Some((request, shadow)) = context {
+            hgl_ai_gh::review_record::index_judgement(bus, &full, request, &key, shadow).await?;
+        }
         let lease = match LandLock::acquire_named(
             bus,
             &key,

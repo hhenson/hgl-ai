@@ -356,9 +356,17 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   "model": "claude-opus-5-5",
   "verdict": "clean",
   "evidence": "Merged onto main. 34 programs: 21 accept, 13 reject ...",
-  "limitations": "Linux C++ target only."
+  "limitations": "Linux C++ target only.",
+  "findings": [{"rule": "PC-12"}],
+  "disputes": {"PC-10": "false-positive"}
 }
 ```
+
+  `findings` and `disputes` are optional. In each finding, `rule` is an
+  existing pre-check ID that should have caught it. Omit `rule` for an
+  uncovered finding. Mark every disputed ID `upheld` or `false-positive`.
+  On tier 1, the controller sends the same receipt to the controller inbox
+  with the screened head and main and the dispute decisions.
 
   `verdict` is `clean` or `findings`. `family` is the model's vendor family
   (`claude`, `gpt`, `gemini`); the controller checks it against the author's.
