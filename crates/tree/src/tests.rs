@@ -56,20 +56,21 @@ fn implement(title: &str) -> Create {
 #[test]
 fn pr_binding_recovers_after_upstream_write_and_serializes_retries() {
     let e = env();
-    let (seat, task) = (seat("w1"), task(254));
+    let (worker, task) = (seat("w1"), task(254));
     let made = e
         .trees
-        .create(&seat, &task, &implement("Legacy branch"))
+        .create(&worker, &task, &implement("Legacy branch"))
         .unwrap();
     let src = made.dir.join("src");
     let branch = "codex/q241b-landing-fence";
     e.git.run(&e.seed, ["checkout", "-b", branch]).unwrap();
+    let verdict = commit(&e.git, &e.seed, "first.txt", "first", "first");
     let pushed = commit(&e.git, &e.seed, "remote.txt", "remote", "remote");
     e.git.run(&e.seed, ["push", "origin", branch]).unwrap();
     std::fs::write(src.join("local.txt"), "local").unwrap();
     let pr = Create::PullRequest {
         branch: branch.into(),
-        head: pushed.clone(),
+        verdict_heads: vec![verdict, pushed.clone()],
         base: None,
     };
 
@@ -77,7 +78,7 @@ fn pr_binding_recovers_after_upstream_write_and_serializes_retries() {
     let tmp = made.dir.join("task.json.tmp");
     std::fs::create_dir(&tmp).unwrap();
     assert!(
-        matches!(e.trees.create(&seat, &task, &pr), Err(TreeError::Io { path, .. }) if path == tmp)
+        matches!(e.trees.create(&worker, &task, &pr), Err(TreeError::Io { path, .. }) if path == tmp)
     );
     assert_eq!(read_task(&made.dir).unwrap(), made.file);
     assert_eq!(
@@ -109,7 +110,7 @@ fn pr_binding_recovers_after_upstream_write_and_serializes_retries() {
     let retry = || {
         let trees = restart();
         barrier.wait();
-        let rebound = trees.create(&seat, &task, &pr).unwrap();
+        let rebound = trees.create(&worker, &task, &pr).unwrap();
         assert!(rebound.reused);
         assert_eq!(rebound.dir, made.dir);
         assert_eq!(
@@ -136,8 +137,12 @@ fn pr_binding_recovers_after_upstream_write_and_serializes_retries() {
             .run(&src, ["rev-list", "--count", "origin/main..HEAD"])
             .unwrap()
             .trim(),
-        "1"
+        "2"
     );
+    let new = e.trees.create(&seat("w2"), &task, &pr).unwrap();
+    assert!(!new.reused);
+    assert_eq!(new.file.start, pushed);
+    assert_eq!(new.pushed_pr_head, Some(pushed));
 }
 
 #[test]
