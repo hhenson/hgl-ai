@@ -1,4 +1,75 @@
 use super::*;
+use crate::testutil::tiered_pr;
+
+#[tokio::test]
+async fn both_landing_commands_merge_tier_one_without_a_receipt() {
+    let repo = "hgl-ai";
+    let main = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
+    let mut s = settings();
+    s.repos = vec![repo.into()];
+    s.pins.clear();
+    s.gates.get_mut(repo).unwrap().checks = vec!["lint".into()];
+    let pr = tiered_pr(&s, HEAD, main, &["tier-1"]).to_string();
+    let o = land::LandOpts {
+        timeout: Duration::ZERO,
+        comment: false,
+        notify: false,
+        ..land::LandOpts::default()
+    };
+    for full_landing in [false, true] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let gh = FakeGh::default()
+            .on("pulls/7/merge-async", MERGED_ASYNC)
+            .on("pulls/7/files", &fixture("pr-files.json"))
+            .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
+            .on("issues/7/comments", &fixture("comments-clean.json"))
+            .on("issues/980", &format!(r#"{{"labels":[],"repository_url":"https://api.github.com/repos/{}"}}"#, s.full(repo)))
+            .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
+            .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#)
+            .on(&format!("compare/{main}...{HEAD}?per_page=1"), r#"{"files":[{"filename":"docs/help.md","status":"modified","additions":1,"deletions":0}]}"#)
+            .on("compare/", r#"{"ahead_by":0}"#)
+            .once("check-runs", r#"{"check_runs":[]}"#)
+            .on("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
+            .on("/status?per_page", r#"{"statuses":[]}"#)
+            .on("git/ref/heads/main", &format!(r#"{{"object":{{"sha":"{main}"}}}}"#));
+        // Each tier assessment reads the PR twice, in addition to the landing entry reads.
+        let open_reads = if full_landing { 9 } else { 8 };
+        let gh = (0..open_reads)
+            .fold(gh, |gh, _| gh.once("pulls/7", &pr))
+            .on("pulls/7", &fixture("pr-merged.json"));
+        let waiting = land::plan(&gh, &s, Some(&b), repo, 7, HEAD, &o)
+            .await
+            .unwrap();
+        assert_eq!(
+            waiting.outcome.kind(),
+            crate::gate::Kind::Wait,
+            "{}",
+            waiting.outcome.line
+        );
+        assert!(
+            waiting
+                .outcome
+                .line
+                .contains("required-checks-missing: lint")
+        );
+        let landed = if full_landing {
+            land::land(&gh, &s, &b, repo, 7, HEAD, &o).await
+        } else {
+            land::merge_once(&gh, &s, &b, repo, 7, HEAD, &o).await
+        }
+        .unwrap();
+        assert_eq!(
+            landed.outcome.kind(),
+            crate::gate::Kind::Merged,
+            "{}",
+            landed.outcome.line
+        );
+        assert_eq!(posts(&gh, "pulls/7/merge-async"), 1);
+        let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
+        assert_eq!(crate::progress::log_merges_of(&log, repo, 7), [MERGE]);
+    }
+}
 
 #[tokio::test]
 async fn a_landing_is_recorded() {
@@ -427,9 +498,12 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     let gh = FakeGh::default()
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
-        .on("pulls/7", &fixture("pr-open.json").replace(HEAD, &head))
+        .on("pulls/7", &tiered_pr(&s, &head, &main, &["tier-2"]).to_string())
         .on("git/ref/heads/main", &json!({"object": {"sha": main}}).to_string())
+        .on(&format!("compare/{main}...{head}?per_page=1"), r#"{"files":[{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":0}]}"#)
         .on("compare/", r#"{"ahead_by":0}"#)
+        .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
+        .on("issues/980", &json!({"labels": [], "repository_url": format!("https://api.github.com/repos/{}", s.full(repo))}).to_string())
         .on(
             "graphql",
             r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,

@@ -336,6 +336,21 @@ pub(crate) mod testutil {
         s
     }
 
+    pub fn tiered_pr(s: &Settings, head: &str, main: &str, labels: &[&str]) -> serde_json::Value {
+        let full = s.full("hgl-ai");
+        let mut pr = json("pr-open.json");
+        pr["head"]["sha"] = head.into();
+        pr["head"]["repo"]["full_name"] = full.clone().into();
+        pr["base"]["sha"] = main.into();
+        pr["base"]["repo"]["full_name"] = full.into();
+        pr["changed_files"] = 1.into();
+        pr["labels"] = labels
+            .iter()
+            .map(|name| serde_json::json!({"name": name}))
+            .collect();
+        pr
+    }
+
     /// `s` with the review receipt (ROLE-11) turned off for `repos`, as `[github.gate.<repo>]
     /// review_receipt = false` does.
     pub fn without_receipts(mut s: Settings, repos: &[&str]) -> Settings {

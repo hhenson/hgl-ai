@@ -7,6 +7,17 @@ use serde_json::Value;
 
 use crate::{Error, GateRules, Result, Settings, exec, invalid, state};
 
+pub(crate) const LANDING_REPO: &str = "hgl-ai";
+
+pub(crate) fn landing_repo(repo: &str) -> Result<&str> {
+    hgl_ai_proto::build::check_repo(repo).map_err(|_| invalid("invalid repository name"))?;
+    Ok(if repo.eq_ignore_ascii_case(LANDING_REPO) {
+        LANDING_REPO
+    } else {
+        repo
+    })
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Assessment {
     pub head: String,
@@ -53,6 +64,14 @@ fn has_label(labels: &[Label], name: &str) -> bool {
     labels
         .iter()
         .any(|label| label.name.eq_ignore_ascii_case(name))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandingTier {
+    Labeled(u8),
+    Missing(u8),
+    TooLow { label: u8, minimum: u8 },
+    Moved,
 }
 
 #[derive(Deserialize)]
@@ -144,8 +163,8 @@ fn classify<'a>(
     }
 }
 
-fn decode<T: DeserializeOwned>(what: &str, value: Value) -> Result<T> {
-    serde_json::from_value(value).map_err(|e| Error::Response {
+fn decode<T: DeserializeOwned>(what: &str, value: &Value) -> Result<T> {
+    T::deserialize(value).map_err(|e| Error::Response {
         what: what.into(),
         msg: e.to_string(),
     })
@@ -189,7 +208,7 @@ async fn issue_labels<G: exec::Gh>(
             .pointer("/data/repository/pullRequest/closingIssuesReferences/nodes")
             .cloned()
             .unwrap_or(Value::Null);
-        for issue in decode::<Vec<LinkedIssue>>("linked issues", issues)? {
+        for issue in decode::<Vec<LinkedIssue>>("linked issues", &issues)? {
             linked.insert((
                 issue.repository.full_name.to_ascii_lowercase(),
                 issue.number,
@@ -215,7 +234,7 @@ async fn issue_labels<G: exec::Gh>(
     {
         let path = format!("repos/{}/issues/{}", key.0, key.1);
         let issue = match exec::get(gh, &path).await {
-            Ok(value) => decode::<Issue>(&path, value)?,
+            Ok(value) => decode::<Issue>(&path, &value)?,
             Err(e) if !linked.contains(key) && exec::is_not_found(&e) => {
                 bug = false;
                 continue;
@@ -248,22 +267,34 @@ pub async fn evaluate<G: exec::Gh>(
     head: &str,
 ) -> Result<Assessment> {
     hgl_ai_proto::check_head(head)?;
+    assess(gh, s, repo, number, head)
+        .await?
+        .map(|(assessment, _, _)| assessment)
+        .ok_or_else(|| {
+            invalid(format!(
+                "{repo} #{number} moved while checking {head}; refresh its head and base"
+            ))
+        })
+}
+
+async fn assess<G: exec::Gh>(
+    gh: &G,
+    s: &Settings,
+    repo: &str,
+    number: u64,
+    head: &str,
+) -> Result<Option<(Assessment, Pull, Value)>> {
     let full = s.full(repo);
     let path = format!("repos/{full}/pulls/{number}");
-    let pr: Pull = decode(&path, exec::get(gh, &path).await?)?;
-    let moved = || {
-        invalid(format!(
-            "{repo} #{number} moved while checking {head}; refresh its head and base"
-        ))
-    };
+    let pr: Pull = decode(&path, &exec::get(gh, &path).await?)?;
     if pr.head.sha != head {
-        return Err(moved());
+        return Ok(None);
     }
     hgl_ai_proto::check_head(&pr.base.sha)?;
     // Immutable SHAs keep the files bound to the requested head even if the branch is
     // force-pushed away and back. The first page holds the entire file list, up to 300.
     let compare = format!("repos/{full}/compare/{}...{head}?per_page=1", pr.base.sha);
-    let Comparison { files } = decode("comparison", exec::get(gh, &compare).await?)?;
+    let Comparison { files } = decode("comparison", &exec::get(gh, &compare).await?)?;
     if files.len() != pr.changed_files {
         return Err(invalid(format!(
             "{repo} #{number} has an incomplete comparison at {head} ({} of {} files)",
@@ -281,21 +312,70 @@ pub async fn evaluate<G: exec::Gh>(
         )));
     }
     let (issue_risk, bug) = issue_labels(gh, s, repo, number, &pr).await?;
-    let current: Pull = decode(&path, exec::get(gh, &path).await?)?;
+    let raw = exec::get(gh, &path).await?;
+    let current: Pull = decode(&path, &raw)?;
     if current.head != pr.head
         || current.base != pr.base
         || current.changed_files != pr.changed_files
     {
-        return Err(moved());
+        return Ok(None);
     }
     let risk_high = issue_risk || has_label(&current.labels, "risk-high");
     let (tier, paths) = classify(repo, &s.gate_rules(repo), &files, risk_high, bug);
-    Ok(Assessment {
+    let assessment = Assessment {
         head: head.to_string(),
         tier,
         paths: paths.into_iter().map(String::from).collect(),
         risk_high,
+    };
+    Ok(Some((assessment, current, raw)))
+}
+
+/// The effective tier comes from GitHub's labels on the same PR read that confirms
+/// the head and base of the comparison. The highest label is the stricter choice.
+pub(crate) async fn for_landing<G: exec::Gh>(
+    gh: &G,
+    s: &Settings,
+    repo: &str,
+    pr: &crate::gate::Pr,
+    main: &str,
+) -> Result<LandingTier> {
+    let Some((assessment, current, raw)) = assess(gh, s, repo, pr.number, &pr.head)
+        .await
+        .map_err(landing_read_error)?
+    else {
+        return Ok(LandingTier::Moved);
+    };
+    let latest = crate::gate::Pr::from_rest(&raw).map_err(landing_read_error)?;
+    if current.base.sha != main
+        || latest.number != pr.number
+        || latest.branch != pr.branch
+        || latest.head_repo != pr.head_repo
+        || latest.base != "main"
+        || latest.state != "open"
+        || latest.draft
+    {
+        return Ok(LandingTier::Moved);
+    }
+    let minimum = assessment.tier;
+    let label = [(3, "tier-3"), (2, "tier-2"), (1, "tier-1")]
+        .into_iter()
+        .find_map(|(tier, name)| has_label(&current.labels, name).then_some(tier));
+    Ok(match label {
+        Some(label) if label >= minimum => LandingTier::Labeled(label),
+        Some(label) => LandingTier::TooLow { label, minimum },
+        None => LandingTier::Missing(minimum),
     })
+}
+
+pub(crate) fn landing_read_error(error: Error) -> Error {
+    // GitHub diagnostics can include arbitrary response text or paths. The gate only
+    // needs to distinguish a rate limit or the landing guard from a failed tier read.
+    match error {
+        Error::RateLimited(_) => Error::RateLimited("reading the landing tier".into()),
+        Error::Hold(_) | Error::LeaseLost(_) | Error::Bus(_) => error,
+        _ => invalid("could not verify the landing tier at the current head and main"),
+    }
 }
 
 #[cfg(test)]

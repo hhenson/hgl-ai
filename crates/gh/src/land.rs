@@ -156,6 +156,7 @@ pub async fn land<G: Gh>(
     o: &LandOpts,
 ) -> Result<Landing> {
     hgl_ai_proto::check_head(head)?;
+    let repo = crate::tier::landing_repo(repo)?;
     let who = holder(s, &format!("land {repo}#{number}"));
     let lock = LandLock::acquire(bus, repo, &who, o.lock_wait).await?;
     let pinned = o.sync_pins && s.pin_sources().contains(&repo);
@@ -503,6 +504,7 @@ pub async fn merge_once<G: Gh>(
     o: &LandOpts,
 ) -> Result<Landing> {
     hgl_ai_proto::check_head(head)?;
+    let repo = crate::tier::landing_repo(repo)?;
     let who = holder(s, &format!("merge-if-clean {repo}#{number}"));
     let lock = LandLock::acquire(bus, repo, &who, o.lock_wait).await?;
     let held = merge_locked(gh, s, bus, repo, number, head, o, &lock).await;
@@ -797,6 +799,7 @@ pub async fn plan<G: Gh>(
 ) -> Result<Landing> {
     // The head as the run takes it: 40 hex, before any read.
     hgl_ai_proto::check_head(head)?;
+    let repo = crate::tier::landing_repo(repo)?;
     // The verdict the run would have on entry, then (on MERGE) the gate's dry run.
     let mut after = Vec::new();
     let a = landing::assess(gh, s, bus, repo, number, head).await;
