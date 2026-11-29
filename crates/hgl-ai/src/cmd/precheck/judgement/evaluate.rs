@@ -115,7 +115,7 @@ pub struct Report {
     pub runs: Vec<Run>,
     pub dry_run: bool,
     #[serde(skip)]
-    out_of_scope: Option<(hgl_ai_gh::routing::CheckRequest, BTreeSet<String>)>,
+    pub(super) out_of_scope: Option<(hgl_ai_gh::routing::CheckRequest, BTreeSet<String>)>,
 }
 
 impl Report {
