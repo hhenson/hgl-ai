@@ -1,6 +1,6 @@
 //! Merging a pull request at its exact head, through the one path that serves every pull
 //! request (#21): `PUT pulls/N/merge-async` with the head's `sha`, a merge commit, a direct
-//! merge (not a queue) and the ruleset bypass (`merge_by_admin`), then
+//! merge subject to repository rules, then
 //! `GET merge-async/{uuid}` until it reports `merged` or `failed`. It is the API GitHub
 //! requires for a stacked pull request; for one, it also merges the open pull requests
 //! below it, which the gate rules out by requiring the base `main`. Whether the pull
@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::exec::{self, Gh};
+use crate::exec::{self, Gh, LandingWrite, MergeRequest};
 use crate::{Error, Result};
 
 /// How often an accepted merge is asked about.
@@ -44,13 +44,12 @@ pub enum Merge {
     Pending(String),
 }
 
-/// The request's body: `bypass_rules` is a JSON boolean (`-f` would send the string).
+/// A direct merge pinned to the reviewed commit, subject to GitHub rules.
 pub fn body(head: &str) -> Value {
     json!({
         "sha": head,
         "merge_method": "merge",
         "merge_action": "direct_merge",
-        "bypass_rules": true,
     })
 }
 
@@ -68,49 +67,141 @@ fn detail<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-/// What the answer says (`details.message`), else the answer itself.
-fn message(v: &Value) -> String {
-    detail(v, "message")
-        .map(String::from)
-        .unwrap_or_else(|| v.to_string())
-}
-
-/// A final answer, or `None` while it is `pending`.
+/// Only report known statuses. Upstream messages can include arbitrary repository text.
 fn terminal(v: &Value) -> Option<Merge> {
     match status(v).as_str() {
         "pending" => None,
         "merged" => Some(Merge::Merged),
-        "failed" => Some(Merge::Refused(format!(
-            "asynchronous merge failed: {}",
-            message(v)
-        ))),
-        "enqueued" => Some(Merge::Refused(format!(
-            "added to a merge queue, not merged directly: {}",
-            message(v)
-        ))),
-        "" => Some(Merge::Refused(format!(
-            "asynchronous merge: no status in {v}"
-        ))),
-        other => Some(Merge::Refused(format!(
-            "asynchronous merge: unknown status {other}: {}",
-            message(v)
-        ))),
+        "failed" => Some(Merge::Refused("asynchronous merge failed".into())),
+        "enqueued" => Some(Merge::Refused(
+            "added to a merge queue, not merged directly".into(),
+        )),
+        _ => Some(Merge::Refused("asynchronous merge: unknown status".into())),
     }
 }
 
-/// Merge `full` (`owner/name`) #`number` at `head`, polling every `every` until `deadline`.
-/// `Err` only for what the caller handles itself: refused credentials, a rate limit on the
-/// request, or a run that did not happen.
-pub async fn merge<G: Gh>(
+fn approved(review: &Value, request: &MergeRequest) -> bool {
+    review["state"] == "APPROVED"
+        && review["commit_id"] == request.head
+        && by_owner(review, request)
+}
+
+fn by_owner(review: &Value, request: &MergeRequest) -> bool {
+    review["user"]["login"]
+        .as_str()
+        .is_some_and(|login| login.eq_ignore_ascii_case(&request.owner))
+}
+
+/// The bot reads every review page on retry. Only the owner's latest decisive review
+/// can satisfy the approval step. GitHub supplies the login and commit ID.
+async fn already_approved<G: Gh>(gh: &G, request: &MergeRequest) -> Result<bool> {
+    let text = gh
+        .read_bounded(
+            &format!("{}/reviews?per_page=100", request.pull),
+            true,
+            8 * 1024 * 1024,
+        )
+        .await?;
+    let pages = exec::parse_stream("approval reviews", &text)?;
+    if pages.is_empty() || !pages.iter().all(Value::is_array) {
+        return Err(crate::invalid("unreadable approval reviews"));
+    }
+    let reviews = exec::flatten(pages);
+    Ok(reviews
+        .iter()
+        .rev()
+        .find(|r| {
+            by_owner(r, request)
+                && matches!(
+                    r["state"].as_str(),
+                    Some("APPROVED" | "DISMISSED" | "CHANGES_REQUESTED")
+                )
+        })
+        .is_some_and(|r| approved(r, request)))
+}
+
+async fn confirm_target<G: Gh>(
     gh: &G,
-    full: &str,
-    number: u64,
-    head: &str,
+    target: &MergeRequest,
+    main: &str,
+    bus: Option<&hgl_ai_bus::Bus>,
+    lock: Option<&crate::lock::LandLock>,
+) -> Result<()> {
+    if let Some(b) = bus
+        && let Some(h) = b.state_get(crate::state::KEY_HOLD).await?
+        && crate::table::hold_active(&h.value, chrono::Utc::now())
+    {
+        return Err(Error::Hold(
+            "landing deferred while GitHub is on hold".into(),
+        ));
+    }
+    let current = gh.read_bounded(&target.pull, false, 512 * 1024).await?;
+    let pr: Value =
+        serde_json::from_str(&current).map_err(|_| crate::invalid("unreadable landing target"))?;
+    if pr["number"] != target.number
+        || pr["state"] != "open"
+        || pr["draft"] != false
+        || pr["base"]["ref"] != "main"
+        || pr["base"]["sha"] != main
+        || pr["head"]["sha"] != target.head
+    {
+        return Err(crate::invalid(
+            "pull request or main changed after the gate",
+        ));
+    }
+    if let Some(l) = lock {
+        l.confirm("approving or merging the gated head").await?;
+    }
+    Ok(())
+}
+
+/// Run under the landing lock after the gate has passed at this head and main.
+pub(crate) async fn approve_and_merge<G: Gh>(
+    gh: &G,
+    request: &MergeRequest,
+    main: &str,
+    bus: Option<&hgl_ai_bus::Bus>,
+    lock: Option<&crate::lock::LandLock>,
     deadline: Instant,
     every: Duration,
 ) -> Result<Merge> {
-    let path = format!("repos/{full}/pulls/{number}/merge-async");
-    let (out, shown) = exec::send_json(gh, "PUT", &path, &body(head)).await?;
+    if !already_approved(gh, request).await? {
+        confirm_target(gh, request, main, bus, lock).await?;
+        let out = gh.landing_write(request, LandingWrite::Approve).await?;
+        if !out.ok {
+            return refusal(&out, "GitHub refused the landing approval");
+        }
+        let review = serde_json::from_str(&out.stdout)
+            .map_err(|_| crate::invalid("unreadable landing approval"))?;
+        if !approved(&review, request) {
+            return Err(crate::invalid(
+                "GitHub did not confirm the owner's approval at the requested head",
+            ));
+        }
+    }
+    confirm_target(gh, request, main, bus, lock).await?;
+    submit_and_poll(gh, request, deadline, every).await
+}
+
+fn refusal(out: &exec::Output, message: &str) -> Result<Merge> {
+    if exec::is_rate_limit_text(&out.stderr) || exec::is_rate_limit_text(&out.stdout) {
+        return Err(Error::RateLimited("controller landing request".into()));
+    }
+    if exec::is_auth_text(&out.stderr) || exec::is_auth_text(&out.stdout) {
+        return Err(Error::Auth(
+            "merge needs the merge token (see install.md)".into(),
+        ));
+    }
+    Ok(Merge::Refused(message.into()))
+}
+
+async fn submit_and_poll<G: Gh>(
+    gh: &G,
+    request: &MergeRequest,
+    deadline: Instant,
+    every: Duration,
+) -> Result<Merge> {
+    let out = gh.landing_write(request, LandingWrite::Merge).await?;
     let answer: Option<Value> = serde_json::from_str(out.stdout.trim()).ok();
     let v = match answer {
         Some(v) if out.ok => v,
@@ -118,60 +209,54 @@ pub async fn merge<G: Gh>(
         Some(v) if detail(&v, "uuid").is_some() => {
             let sha = detail(&v, "expected_head_sha").unwrap_or("");
             let method = detail(&v, "merge_method").unwrap_or("");
-            if sha != head || method != "merge" {
-                return Ok(Merge::Refused(format!(
-                    "another merge request is pending (head {}, method {}), not this one at {}",
-                    crate::short(sha),
-                    if method.is_empty() { "none" } else { method },
-                    crate::short(head)
-                )));
+            if sha != request.head
+                || method != "merge"
+                || detail(&v, "merge_action") != Some("direct_merge")
+                || v["details"].get("bypass_rules").is_some_and(|b| b != false)
+            {
+                return Ok(Merge::Refused(
+                    "another merge request is pending with different landing options".into(),
+                ));
             }
             v
         }
-        _ if !out.ok => {
-            return match exec::failure(shown, &out) {
-                e @ (Error::Auth(_) | Error::RateLimited(_)) => Err(e),
-                e => Ok(Merge::Refused(e.to_string())),
-            };
-        }
-        // Accepted (a success) without an answer to read: GitHub may be merging it.
+        _ if !out.ok => return refusal(&out, "GitHub refused the controller merge request"),
         _ => {
-            return Ok(Merge::Pending(format!(
-                "{path}: accepted, the answer is not JSON: {}",
-                out.stdout.trim()
-            )));
+            return Ok(Merge::Pending(
+                "merge accepted with an unreadable response".into(),
+            ));
         }
     };
     if out.ok && status(&v).is_empty() {
-        return Ok(Merge::Pending(format!(
-            "{path}: accepted with no status: {v}"
-        )));
+        return Ok(Merge::Pending("merge accepted with no status".into()));
     }
     if let Some(done) = terminal(&v) {
         return Ok(done);
     }
-    let Some(id) = detail(&v, "uuid") else {
-        return Ok(Merge::Pending(format!(
-            "accepted with no details.uuid to poll: {v}"
-        )));
+    let Some(id) = detail(&v, "uuid")
+        .filter(|id| id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    else {
+        return Ok(Merge::Pending(
+            "accepted with no details.uuid suitable for polling".into(),
+        ));
     };
-    let poll = format!("{path}/{id}");
-    let mut last = "pending".to_string();
+    let poll = format!("{}/merge-async/{id}", request.pull);
+    let mut last = "pending";
     loop {
         let now = Instant::now();
         if now >= deadline {
-            return Ok(Merge::Pending(format!("{poll}: {last} at the deadline")));
+            return Ok(Merge::Pending(format!("merge {last} at the deadline")));
         }
         tokio::time::sleep(every.min(deadline - now)).await;
         match exec::get(gh, &poll).await {
             Ok(v) => match terminal(&v) {
                 Some(done) => return Ok(done),
-                None => last = "pending".into(),
+                None => last = "pending",
             },
             // Not retried: the same credentials are refused again.
-            Err(e @ Error::Auth(_)) => return Ok(Merge::Pending(format!("{poll}: {e}"))),
+            Err(Error::Auth(_)) => return Ok(Merge::Pending("poll credentials refused".into())),
             // A 5xx, a timeout, a rate limit, an unreadable answer: asked again.
-            Err(e) => last = format!("unreadable ({e})"),
+            Err(_) => last = "status unreadable",
         }
     }
 }
@@ -196,7 +281,7 @@ mod tests {
         answer(
             "pending",
             &format!(
-                "{{\"uuid\":\"u-1\",\"message\":\"accepted\",\"merge_method\":\"{method}\",\"merge_action\":\"direct_merge\",\"expected_head_sha\":\"{sha}\",\"bypass_rules\":true}}"
+                "{{\"uuid\":\"u-1\",\"message\":\"accepted\",\"merge_method\":\"{method}\",\"merge_action\":\"direct_merge\",\"expected_head_sha\":\"{sha}\",\"bypass_rules\":false}}"
             ),
         )
     }
@@ -231,12 +316,23 @@ mod tests {
         Instant::now() + d
     }
 
+    async fn merge<G: Gh>(
+        gh: &G,
+        full: &str,
+        number: u64,
+        head: &str,
+        deadline: Instant,
+        every: Duration,
+    ) -> Result<Merge> {
+        submit_and_poll(gh, &MergeRequest::new(full, number, head)?, deadline, every).await
+    }
+
     async fn run(gh: &FakeGh, d: Duration) -> Result<Merge> {
         merge(gh, "o/r", 7, HEAD, soon(d), MS).await
     }
 
     #[tokio::test]
-    async fn one_call_with_the_bypass_as_a_boolean() {
+    async fn merge_put_pins_the_head_and_obeys_rules() {
         let gh = accepted().once(POLL, &pending()).on(
             POLL,
             &answer("merged", "{\"message\":\"m\",\"sha\":\"abc\"}"),
@@ -260,10 +356,72 @@ mod tests {
         assert_eq!(sent["sha"], HEAD);
         assert_eq!(sent["merge_method"], "merge");
         assert_eq!(sent["merge_action"], "direct_merge");
-        assert_eq!(
-            sent["bypass_rules"],
-            Value::Bool(true),
-            "a boolean, not \"true\""
+        assert!(sent.get("bypass_rules").is_none());
+    }
+
+    #[tokio::test]
+    async fn approval_cannot_merge_after_a_push_or_change_of_main() {
+        let target = MergeRequest::new("o/r", 7, HEAD).unwrap();
+        let pr = json!({"number":7, "state":"open","draft":false,
+            "base":{"ref":"main","sha":OTHER},"head":{"sha":HEAD}});
+        let approval = json!({"state":"APPROVED","user":{"login":"o"},"commit_id":HEAD});
+        for moved in ["/head/sha", "/base/sha"] {
+            let mut changed = pr.clone();
+            *changed.pointer_mut(moved).unwrap() = json!("b".repeat(40));
+            let gh = FakeGh::default()
+                .on("/reviews?per_page", "[]")
+                .on("-X POST", &approval.to_string())
+                .once("-- repos/o/r/pulls/7", &pr.to_string())
+                .on("-- repos/o/r/pulls/7", &changed.to_string());
+            let error = approve_and_merge(&gh, &target, OTHER, None, None, soon(MS), MS)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("changed after the gate"));
+            assert_eq!(calls(&gh, "-X POST"), 1);
+            assert_eq!(calls(&gh, "-X PUT"), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_requires_authenticated_owner_state_and_exact_commit() {
+        let target = MergeRequest::new("o/r", 7, HEAD).unwrap();
+        let approval = json!({"state":"APPROVED","user":{"login":"O"},"commit_id":HEAD});
+        for (field, value) in [
+            ("/user/login", "outsider"),
+            ("/state", "DISMISSED"),
+            ("/commit_id", OTHER),
+        ] {
+            let mut invalid = approval.clone();
+            *invalid.pointer_mut(field).unwrap() = json!(value);
+            invalid["body"] = json!("private log: o APPROVED");
+            let gh = FakeGh::default()
+                .on("/reviews?per_page", &json!([invalid]).to_string())
+                .on("-X POST", &invalid.to_string())
+                .on(
+                    "-- repos/o/r/pulls/7",
+                    &json!({"number":7, "state":"open","draft":false,
+                    "base":{"ref":"main","sha":OTHER},"head":{"sha":HEAD}})
+                    .to_string(),
+                );
+            let error = approve_and_merge(&gh, &target, OTHER, None, None, soon(MS), MS)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "GitHub did not confirm the owner's approval at the requested head"
+            );
+            assert_eq!(calls(&gh, "-X POST"), 1);
+            assert_eq!(calls(&gh, "-X PUT"), 0);
+        }
+        let pages = format!(
+            "{}{}",
+            json!([approval]),
+            json!([{"state":"DISMISSED","user":{"login":"o"},"commit_id":HEAD}])
+        );
+        assert!(
+            !already_approved(&FakeGh::default().on("/reviews?", &pages), &target)
+                .await
+                .unwrap()
         );
     }
 
@@ -272,7 +430,7 @@ mod tests {
         let gh = accepted().on(POLL, &answer("failed", "{\"message\":\"Merge conflict\"}"));
         assert_eq!(
             run(&gh, Duration::from_secs(5)).await.unwrap(),
-            Merge::Refused("asynchronous merge failed: Merge conflict".into())
+            Merge::Refused("asynchronous merge failed".into())
         );
         let gh = accepted().on(POLL, &answer("enqueued", "{\"message\":\"q\"}"));
         assert!(
@@ -281,7 +439,7 @@ mod tests {
         // An unknown status ends the poll at once.
         let gh = accepted().on(POLL, &answer("cancelled", "{\"message\":\"x\"}"));
         assert!(
-            matches!(run(&gh, Duration::from_secs(5)).await.unwrap(), Merge::Refused(m) if m.contains("unknown status cancelled"))
+            matches!(run(&gh, Duration::from_secs(5)).await.unwrap(), Merge::Refused(m) if m.contains("unknown status"))
         );
         assert_eq!(calls(&gh, POLL), 1);
         // Already merged (HTTP 200): no poll.
@@ -290,7 +448,9 @@ mod tests {
         assert_eq!(calls(&gh, POLL), 0);
         // Refused before acceptance (HTTP 400, a draft).
         let gh = FakeGh::default().fail(PUT, "gh: Pull request is a draft (HTTP 400)");
-        assert!(matches!(run(&gh, MS).await.unwrap(), Merge::Refused(m) if m.contains("HTTP 400")));
+        assert!(
+            matches!(run(&gh, MS).await.unwrap(), Merge::Refused(m) if m.contains("refused the controller merge"))
+        );
         // Refused credentials and a rate limit on the request are the caller's.
         let gh = FakeGh::default().fail(PUT, "gh: Bad credentials (HTTP 401)");
         assert!(matches!(run(&gh, MS).await, Err(Error::Auth(_))));
@@ -338,7 +498,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(&m, Merge::Pending(w) if w.contains("HTTP 502")),
+            matches!(&m, Merge::Pending(w) if w.contains("status unreadable")),
             "{m:?}"
         );
         // Accepted with no uuid: pending, never polled blindly.

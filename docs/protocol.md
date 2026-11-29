@@ -436,6 +436,15 @@ lease.
 `gh merge-if-clean` and `gh release watch` hold it from before the gate until
 the merge, `landed.log`, `main` and the `landed` notes are done.
 
+After the gate passes, `gh land` and `gh merge-if-clean` record the intent,
+check the owner's latest decisive GitHub review, and submit an `APPROVE` review
+with `commit_id` set to the gated head if needed. They reread the PR head,
+base and main SHA and confirm the landing lease before each write. Only the
+review POST and the `merge-async` PUT use `[github] merge_token_file`. The PUT
+specifies the same `sha` and obeys repository rules. Polls and read-back use
+the ordinary GitHub identity. After an interrupted approval, a retry reuses
+the owner's approval at that head. A changed head needs a fresh gate and review.
+
 The landing lock fences the landing record (hgl-ai#123, the fencing design). Taking it
 writes the epoch `landing.<repo>.e`; that write's sequence is the holder's token. A lease
 is bound to the identity of the `HGL_LOCKS` it was taken in, its stream's creation time

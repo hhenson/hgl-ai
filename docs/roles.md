@@ -109,8 +109,8 @@ Open decisions are issues in this repository.
   coordinated. When no other family is available, nothing lands: same-family
   review is never a fallback, and failover never moves a task to a family that
   would leave it none (PROTO-17).
-- **ROLE-20 — Checks.** The merge bypasses the rulesets, so `gh land` and
-  `gh merge-if-clean` judge GitHub's checks (check runs and commit statuses) themselves.
+- **ROLE-20 — Checks.** `gh land` and `gh merge-if-clean` judge check runs and commit
+  statuses before approving the head. GitHub enforces its rules at merge time.
   A merge needs: GitHub computed the pull request `mergeable`; no check failed; every
   check in `[github.gate.<repo>] checks` is present and passed; every other check present
   is done and passed, apart from the `relax_optional` ones where the relaxation applies;

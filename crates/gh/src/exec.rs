@@ -10,6 +10,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{Error, Result};
 
+mod controller_merge;
+pub use controller_merge::{LandingWrite, MergeRequest};
+
 /// What one `gh` run returned.
 #[derive(Debug, Clone, Default)]
 pub struct Output {
@@ -34,6 +37,15 @@ pub trait Gh: Sync {
         args: Vec<String>,
         stdin: Option<Vec<u8>>,
     ) -> impl Future<Output = Result<Output>> + Send;
+
+    /// Only a runner with an explicit controller transport may approve or merge.
+    fn landing_write(
+        &self,
+        _request: &MergeRequest,
+        _write: LandingWrite,
+    ) -> impl Future<Output = Result<Output>> + Send {
+        async { Err(crate::invalid("landing writes are not permitted")) }
+    }
 
     /// Read a GitHub API endpoint, limiting the bytes captured and omitting diagnostics.
     fn read_bounded(
@@ -71,6 +83,8 @@ pub struct GhCli {
     pub timeout: Duration,
     /// `GH_TOKEN` for every run (`[github] token_file`), else `gh`'s own sign-in.
     pub token: Option<String>,
+    /// Path only. The controller credential is never cached on the runner.
+    pub merge_token_file: Option<String>,
 }
 
 impl Default for GhCli {
@@ -79,6 +93,7 @@ impl Default for GhCli {
             program: "gh".into(),
             timeout: Duration::from_secs(90),
             token: None,
+            merge_token_file: None,
         }
     }
 }
@@ -113,6 +128,10 @@ impl GhCli {
 }
 
 impl Gh for GhCli {
+    async fn landing_write(&self, request: &MergeRequest, write: LandingWrite) -> Result<Output> {
+        controller_merge::submit(self, request, write).await
+    }
+
     fn git_read_token(&self) -> Option<&str> {
         self.token.as_deref()
     }
@@ -504,6 +523,21 @@ pub(crate) mod fake {
 
     use super::*;
 
+    // Feed typed landing writes through the scripted runner and its race hooks.
+    macro_rules! scripted_landing {
+        () => {
+            async fn landing_write(
+                &self,
+                request: &$crate::exec::MergeRequest,
+                write: $crate::exec::LandingWrite,
+            ) -> $crate::Result<$crate::exec::Output> {
+                self.exec(request.args(write), Some(request.body(write)))
+                    .await
+            }
+        };
+    }
+    pub(crate) use scripted_landing;
+
     #[derive(Default)]
     pub struct FakeGh {
         /// (pattern, output, used once)
@@ -514,6 +548,20 @@ pub(crate) mod fake {
     }
 
     impl FakeGh {
+        /// The bot's last read before the privileged write, and a previously posted
+        /// exact-head approval for tests concerned only with the merge and its aftermath.
+        pub(crate) fn approved_landing(self, full: &str, head: &str, pr: &str) -> Self {
+            let pull = format!("repos/{full}/pulls/7");
+            let owner = full.split('/').next().unwrap();
+            let reviews =
+                serde_json::json!([{"user":{"login":owner},"state":"APPROVED","commit_id":head}]);
+            self.on(
+                &format!("--paginate -- {pull}/reviews"),
+                &reviews.to_string(),
+            )
+            .on(&format!("--hostname github.com -- {pull}"), pr)
+        }
+
         fn push(self, pattern: &str, out: Output, once: bool) -> Self {
             self.rules.lock().unwrap().push((pattern.into(), out, once));
             self
@@ -570,6 +618,7 @@ pub(crate) mod fake {
     }
 
     impl Gh for FakeGh {
+        scripted_landing!();
         fn git_write_token(&self) -> Result<Option<&str>> {
             Ok(None)
         }

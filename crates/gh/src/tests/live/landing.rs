@@ -1019,6 +1019,7 @@ struct LogRace {
 }
 
 impl crate::exec::Gh for LogRace {
+    crate::exec::fake::scripted_landing!();
     async fn exec(
         &self,
         args: Vec<String>,
@@ -1422,6 +1423,7 @@ struct PinRace {
 }
 
 impl crate::exec::Gh for PinRace {
+    crate::exec::fake::scripted_landing!();
     async fn exec(
         &self,
         args: Vec<String>,
@@ -1568,6 +1570,7 @@ struct LeaseRace {
 }
 
 impl crate::exec::Gh for LeaseRace {
+    crate::exec::fake::scripted_landing!();
     async fn exec(
         &self,
         args: Vec<String>,
@@ -1774,6 +1777,7 @@ struct PinLeaseRace {
 }
 
 impl crate::exec::Gh for PinLeaseRace {
+    crate::exec::fake::scripted_landing!();
     async fn exec(
         &self,
         args: Vec<String>,
@@ -2016,6 +2020,7 @@ struct RecordRace {
 }
 
 impl crate::exec::Gh for RecordRace {
+    crate::exec::fake::scripted_landing!();
     async fn exec(
         &self,
         args: Vec<String>,
@@ -2108,6 +2113,7 @@ struct WriteRefused {
 }
 
 impl crate::exec::Gh for WriteRefused {
+    crate::exec::fake::scripted_landing!();
     async fn exec(
         &self,
         args: Vec<String>,
@@ -2183,4 +2189,81 @@ async fn a_refused_merged_write_after_a_replaced_intent_is_not_approved() {
         );
         assert_eq!(l.outcome.approved(), !replaced, "{}", l.outcome.line);
     }
+}
+
+/// Kill the landing between exact-head approval and merge. A fresh landing process
+/// reads the owner's submitted review and completes the durable intent once.
+#[tokio::test]
+async fn land_reuses_approval_after_interruption_before_put() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins.clear();
+    let opts = land::LandOpts::default();
+    let gh = landing_gh(|g| g);
+    let pull = "--hostname github.com -- repos/hhenson/alpha/pulls/7";
+    let review =
+        serde_json::json!({"user":{"login":"hhenson"}, "state":"APPROVED", "commit_id":HEAD});
+    let foreign = serde_json::json!([{"user":{"login":"outside"}, "state":"APPROVED", "commit_id":HEAD, "body":"hhenson APPROVED"}]);
+    put_first(
+        &gh,
+        FakeGh::default().once(
+            "POST repos/hhenson/alpha/pulls/7/reviews",
+            &review.to_string(),
+        ),
+    );
+    put_first(
+        &gh,
+        FakeGh::default().once(
+            "--paginate -- repos/hhenson/alpha/pulls/7/reviews",
+            &foreign.to_string(),
+        ),
+    );
+    put_first(
+        &gh,
+        FakeGh::default().push_fail_once(pull, "private upstream diagnostic"),
+    );
+    put_first(&gh, FakeGh::default().once(pull, &fixture("pr-open.json")));
+    let error = land::land(&gh, &s, &b, "alpha", 7, HEAD, &opts)
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains("private"));
+    assert_eq!(posts(&gh, "/reviews"), 1);
+    assert_eq!(posts(&gh, "/merge-async"), 0);
+    assert_eq!(
+        crate::progress::read(&b, "alpha", 7)
+            .await
+            .unwrap()
+            .unwrap()
+            .head,
+        HEAD
+    );
+
+    let gh = landing_gh(|g| g);
+    let resumed = land::land(&gh, &s, &bus(&h).await, "alpha", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert!(resumed.outcome.satisfied(), "{}", resumed.outcome.line);
+    assert_eq!(resumed.outcome.merge_commit(), Some(MERGE));
+    assert_eq!(posts(&gh, "/reviews"), 0);
+    assert_eq!(posts(&gh, "/merge-async"), 1);
+    assert_eq!(posts(&gh, "issues/7/comments"), 1);
+    assert_eq!(
+        b.state_get(state::KEY_LANDED)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .lines()
+            .count(),
+        1
+    );
+    assert!(
+        crate::progress::read(&b, "alpha", 7)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

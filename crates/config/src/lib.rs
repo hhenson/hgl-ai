@@ -317,6 +317,9 @@ pub struct Github {
     /// comment on pull requests. Without this file, use `gh`'s own sign-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<String>,
+    /// Private controller or coordinator file, opened only to approve and merge a gated head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_token_file: Option<String>,
 }
 
 pub fn default_clone_url() -> String {
@@ -386,6 +389,7 @@ impl Default for Github {
             tap: github::tap(),
             clone_url: default_clone_url(),
             token_file: None,
+            merge_token_file: None,
         }
     }
 }

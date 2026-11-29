@@ -369,11 +369,15 @@ pub(crate) async fn gh_client(cfg: &hgl_ai_config::Config) -> anyhow::Result<GhC
 }
 
 pub(super) fn configured_gh(cfg: &hgl_ai_config::Config) -> anyhow::Result<GhCli> {
+    let gh = GhCli {
+        merge_token_file: cfg.github.merge_token_file.clone(),
+        ..GhCli::default()
+    };
     Ok(match &cfg.github.token_file {
-        Some(p) => GhCli::default()
+        Some(p) => gh
             .with_token_file(&hgl_ai_config::expand(p)?)
             .map_err(lift)?,
-        None => GhCli::default(),
+        None => gh,
     })
 }
 

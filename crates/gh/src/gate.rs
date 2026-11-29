@@ -1038,9 +1038,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     if behind != 0 {
         return Step::Update(line);
     }
-    // ROLE-20. The merge bypasses the rulesets (`merge_by_admin` leaves every pull request
-    // `BLOCKED`), so GitHub's `mergeable_state` decides nothing here and the gate judges
-    // the checks itself.
+    // ROLE-20. Judge the checks before submitting the approval that GitHub requires.
     let checks = need!(f.checks, Need::Checks);
     let failed: Vec<&str> = checks
         .iter()
@@ -1647,11 +1645,13 @@ pub async fn evaluate<G: Gh>(
                         _ => None,
                     };
                     let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
-                    let res = merge::merge(
+                    let target = exec::MergeRequest::new(&s.full(repo), number, &f.pr.head)?;
+                    let res = merge::approve_and_merge(
                         gh,
-                        &s.full(repo),
-                        number,
-                        &f.pr.head,
+                        &target,
+                        f.main.as_deref().expect("the gate read main"),
+                        bus,
+                        lock,
                         until,
                         merge::POLL_EVERY,
                     )
@@ -3120,6 +3120,7 @@ mod tests {
 
     fn fake() -> FakeGh {
         FakeGh::default()
+            .approved_landing("hhenson/alpha", HEAD, &fixture("pr-open.json"))
             .on("pulls/7/merge-async", MERGED_ASYNC)
             .on("pulls/7/files", &fixture("pr-files.json"))
             .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
@@ -3191,7 +3192,7 @@ mod tests {
         let (_, body) = gh.inputs.lock().unwrap()[0].clone();
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body, merge::body(HEAD));
-        assert_eq!(body["bypass_rules"], Value::Bool(true));
+        assert!(body.get("bypass_rules").is_none());
         // A merged pull request is not the gate's to judge (the landing's verdict is):
         // BLOCKED; a short head is refused before any call.
         let gh = fake().on("pulls/7", &fixture("pr-merged.json"));
@@ -3316,10 +3317,7 @@ mod tests {
         );
         let (o, _) = run(gh, None).await;
         assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
-        assert!(
-            o.line
-                .contains("merge refused (asynchronous merge failed: conflict)")
-        );
+        assert!(o.line.contains("merge refused (asynchronous merge failed)"));
     }
 
     #[tokio::test]
