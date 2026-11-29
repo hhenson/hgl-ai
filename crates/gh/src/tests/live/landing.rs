@@ -1835,3 +1835,50 @@ async fn a_lease_lost_during_the_final_pin_scan_keeps_the_source_partial() {
         lock.release().await;
     }
 }
+
+/// r5's finding 10 on hgl-ai#241: `main` ahead and a comparison with no file list is a
+/// failed read, not evidence that nothing moved in: no merge request, even with
+/// `--no-update`. The explicit empty list is the control: merged.
+#[tokio::test]
+async fn a_comparison_without_its_file_list_allows_no_merge() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins = vec![];
+    let mut o = land::LandOpts {
+        timeout: Duration::from_millis(50),
+        ..land::LandOpts::default()
+    };
+    o.gate.no_update = true;
+    let gh = entry_reads_gh(1, |g| g);
+    gh.rules.lock().unwrap().insert(
+        0,
+        (
+            "compare/".into(),
+            crate::exec::Output {
+                ok: true,
+                stdout: "{\"ahead_by\":1,\"behind_by\":1}".into(),
+                stderr: String::new(),
+            },
+            false,
+        ),
+    );
+    let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o).await;
+    assert!(
+        r.as_ref().is_err() || r.as_ref().is_ok_and(|l| !l.outcome.is_landed()),
+        "{r:?}"
+    );
+    assert_eq!(posts(&gh, "merge-async"), 0, "{r:?}");
+    let gh = entry_reads_gh(1, |g| g);
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o)
+        .await
+        .unwrap();
+    assert_eq!(
+        l.outcome.kind(),
+        crate::gate::Kind::Merged,
+        "{}",
+        l.outcome.line
+    );
+}

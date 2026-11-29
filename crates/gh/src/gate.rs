@@ -72,6 +72,11 @@ fn resp(what: &str, msg: &str) -> Error {
 }
 
 impl Pr {
+    /// A pull request read, parsed (hgl-ai#123, the fencing design's section 5): built only
+    /// when every field a verdict uses is present and well formed. `state` is `open` or
+    /// `closed`, `merged` a boolean (only when closed), `head.sha` 40 hex, `head.ref` and
+    /// `base.ref` nonempty, `merge_commit_sha` null or 40 hex. Anything else is a failed
+    /// read, never a value with an empty field.
     pub fn from_rest(v: &Value) -> Result<Pr> {
         let s = |path: &[&str]| {
             let mut x = v;
@@ -80,23 +85,53 @@ impl Pr {
             }
             x.as_str().map(String::from)
         };
+        let bad = |what: &str| resp("pull request", what);
+        let state = s(&["state"]).ok_or_else(|| bad("no state"))?;
+        if state != "open" && state != "closed" {
+            return Err(bad(&format!(
+                "state {:?}, neither open nor closed",
+                state.chars().take(20).collect::<String>()
+            )));
+        }
+        let merged = v
+            .get("merged")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| bad("no merged"))?;
+        if merged && state != "closed" {
+            return Err(bad("merged but not closed"));
+        }
+        let head = s(&["head", "sha"])
+            .filter(|h| hgl_ai_proto::check_head(h).is_ok())
+            .ok_or_else(|| bad("no head.sha of 40 hex"))?;
+        let nonempty = |path: &[&str], what: &str| {
+            s(path)
+                .filter(|x| !x.is_empty())
+                .ok_or_else(|| bad(&format!("no {what}")))
+        };
+        let branch = nonempty(&["head", "ref"], "head.ref")?;
+        let base = nonempty(&["base", "ref"], "base.ref")?;
+        let merge_commit = match v.get("merge_commit_sha") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(m)) if hgl_ai_proto::check_head(m).is_ok() => Some(m.clone()),
+            Some(_) => return Err(bad("merge_commit_sha neither null nor 40 hex")),
+        };
         Ok(Pr {
             number: v
                 .get("number")
                 .and_then(Value::as_u64)
-                .ok_or_else(|| resp("pull request", "no number"))?,
-            state: s(&["state"]).unwrap_or_default(),
-            merged: v.get("merged").and_then(Value::as_bool).unwrap_or(false),
+                .ok_or_else(|| bad("no number"))?,
+            state,
+            merged,
             mergeable_state: s(&["mergeable_state"])
                 .unwrap_or_else(|| "unknown".into())
                 .to_ascii_uppercase(),
             mergeable: v.get("mergeable").and_then(Value::as_bool),
-            head: s(&["head", "sha"]).ok_or_else(|| resp("pull request", "no head.sha"))?,
-            branch: s(&["head", "ref"]).unwrap_or_default(),
-            base: s(&["base", "ref"]).unwrap_or_default(),
+            head,
+            branch,
+            base,
             draft: v.get("draft").and_then(Value::as_bool).unwrap_or(false),
             title: s(&["title"]).unwrap_or_default(),
-            merge_commit: s(&["merge_commit_sha"]),
+            merge_commit,
             url: s(&["html_url"]).unwrap_or_default(),
         })
     }
@@ -198,20 +233,28 @@ pub struct FileList {
     pub whole: bool,
 }
 
-pub fn compare_files(v: &Value) -> FileList {
-    let mut files: Vec<String> = v
+/// A comparison's files, parsed (the fencing design's section 5): a `files` array, every
+/// entry with a nonempty `filename`. Anything else is a failed read, never evidence that
+/// nothing changed (r5's finding 10 on hgl-ai#241: no list read as an empty, whole one).
+pub fn compare_files(v: &Value) -> Result<FileList> {
+    let bad = |what: &str| resp("comparison", what);
+    let list = v
         .get("files")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|f| f.get("filename").and_then(Value::as_str).map(String::from))
-        .collect();
+        .ok_or_else(|| bad("no files list"))?;
+    let mut files = Vec::with_capacity(list.len());
+    for f in list {
+        let name = f
+            .get("filename")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| bad("a file with no filename"))?;
+        files.push(name.to_string());
+    }
+    let whole = files.len() < 300;
     files.sort();
     files.dedup();
-    FileList {
-        whole: files.len() < 300,
-        files,
-    }
+    Ok(FileList { files, whole })
 }
 
 /// One changed file of the pull request (`pulls/N/files`).
@@ -1320,10 +1363,10 @@ async fn fill<G: Gh>(
         Need::CompareFiles => {
             f.mine = Some(compare_files(
                 &exec::get(gh, &format!("repos/{r}/compare/main...{head}")).await?,
-            ));
+            )?);
             f.theirs = Some(compare_files(
                 &exec::get(gh, &format!("repos/{r}/compare/{head}...main")).await?,
-            ));
+            )?);
         }
         Need::PrFiles => {
             f.pr_files = Some(pr_files(
@@ -1346,10 +1389,12 @@ async fn fill<G: Gh>(
                 .and_then(|p| p.first())
                 .cloned()
                 .ok_or_else(|| resp("git/commits", "no parent"))?;
-            let mine =
-                compare_files(&exec::get(gh, &format!("repos/{r}/compare/main...{parent}")).await?);
-            let theirs =
-                compare_files(&exec::get(gh, &format!("repos/{r}/compare/{parent}...main")).await?);
+            let mine = compare_files(
+                &exec::get(gh, &format!("repos/{r}/compare/main...{parent}")).await?,
+            )?;
+            let theirs = compare_files(
+                &exec::get(gh, &format!("repos/{r}/compare/{parent}...main")).await?,
+            )?;
             f.update_files = Some((mine, theirs));
         }
         Need::Receipts => {
@@ -1628,6 +1673,84 @@ mod tests {
         assert!(o.line.ends_with("BLOCKED"));
     }
 
+    /// The fencing design's section 5 (r5's findings 4 and 5, 6 and 10 on hgl-ai#241): a
+    /// pull request or comparison missing a field a verdict uses, or with one malformed, is
+    /// a failed read, never a value with an empty field.
+    #[test]
+    fn incomplete_answers_are_failed_reads() {
+        let edit = |name: &str, f: &dyn Fn(&mut Value)| {
+            let mut v = json(name);
+            f(&mut v);
+            v
+        };
+        let drop = |v: &mut Value, path: &[&str]| {
+            let (last, parents) = path.split_last().unwrap();
+            let mut x = v;
+            for p in parents {
+                x = x.get_mut(*p).unwrap();
+            }
+            x.as_object_mut().unwrap().remove(*last);
+        };
+        let set = |v: &mut Value, path: &[&str], to: Value| {
+            let (last, parents) = path.split_last().unwrap();
+            let mut x = v;
+            for p in parents {
+                x = x.get_mut(*p).unwrap();
+            }
+            x[*last] = to;
+        };
+        for name in ["pr-open.json", "pr-merged.json"] {
+            assert!(Pr::from_rest(&json(name)).is_ok(), "{name}");
+            for path in [
+                &["state"][..],
+                &["merged"],
+                &["head", "sha"],
+                &["head", "ref"],
+                &["base", "ref"],
+            ] {
+                let v = edit(name, &|v| drop(v, path));
+                assert!(Pr::from_rest(&v).is_err(), "{name} without {path:?}");
+            }
+            for (path, to) in [
+                (&["state"][..], Value::from("merged")),
+                (&["merged"], Value::from("false")),
+                (&["head", "sha"], Value::from("abc")),
+                (&["head", "ref"], Value::from("")),
+                (&["base", "ref"], Value::from("")),
+                (&["merge_commit_sha"], Value::from("")),
+                (&["merge_commit_sha"], Value::from(7)),
+            ] {
+                let v = edit(name, &|v| set(v, path, to.clone()));
+                assert!(Pr::from_rest(&v).is_err(), "{name} with {path:?} = {to}");
+            }
+            // A merge commit not given yet, or null: no merge commit.
+            for v in [
+                edit(name, &|v| drop(v, &["merge_commit_sha"])),
+                edit(name, &|v| set(v, &["merge_commit_sha"], Value::Null)),
+            ] {
+                assert_eq!(Pr::from_rest(&v).unwrap().merge_commit, None, "{name}");
+            }
+        }
+        // Merged but open: the answer disagrees with itself.
+        let v = edit("pr-merged.json", &|v| set(v, &["state"], "open".into()));
+        assert!(Pr::from_rest(&v).is_err());
+        // A comparison: the list must be there, each file named; an empty list is whole.
+        assert!(compare_files(&serde_json::json!({"ahead_by": 1})).is_err());
+        assert!(compare_files(&serde_json::json!({"files": null})).is_err());
+        assert!(compare_files(&serde_json::json!({"files": [{"status": "added"}]})).is_err());
+        assert!(compare_files(&serde_json::json!({"files": [{"filename": ""}]})).is_err());
+        let empty = compare_files(&serde_json::json!({"files": []})).unwrap();
+        assert!(empty.whole && empty.files.is_empty());
+        let many: Vec<Value> = (0..300)
+            .map(|i| serde_json::json!({ "filename": format!("f{i}") }))
+            .collect();
+        assert!(
+            !compare_files(&serde_json::json!({ "files": many }))
+                .unwrap()
+                .whole
+        );
+    }
+
     #[test]
     fn rest_shapes() {
         let pr = Pr::from_rest(&json("pr-open.json")).unwrap();
@@ -1659,7 +1782,7 @@ mod tests {
                 .unwrap()
                 .failed()
         );
-        let cmp = compare_files(&json("compare.json"));
+        let cmp = compare_files(&json("compare.json")).unwrap();
         assert_eq!(cmp.files, ["Cargo.lock", "crates/x/src/lib.rs"]);
         assert!(cmp.whole);
         let pages = [json("threads-page1.json"), json("threads-page2.json")];
@@ -1775,8 +1898,8 @@ mod tests {
             Step::Need(Need::UpdateFiles)
         );
         f.update_files = Some((
-            compare_files(&json("compare.json")),
-            compare_files(&json("compare-docs.json")),
+            compare_files(&json("compare.json")).unwrap(),
+            compare_files(&json("compare-docs.json")).unwrap(),
         ));
         match decide(&f, REPO, HEAD, &rules(), &Opts::default()) {
             Step::Merge(line) => assert!(line.contains("reviewed parent"), "{line}"),
@@ -1955,8 +2078,8 @@ mod tests {
         f.pr.head.clone_from(&head);
         f.parents = Some(vec![HEAD.into(), MAIN.into()]);
         f.update_files = Some((
-            compare_files(&json("compare.json")),
-            compare_files(&json("compare-docs.json")),
+            compare_files(&json("compare.json")).unwrap(),
+            compare_files(&json("compare-docs.json")).unwrap(),
         ));
         let mut rules = settings().gate_rules(RECEIPT_CARRY_REPO);
         rules.required_checks = vec!["lint".into()];
