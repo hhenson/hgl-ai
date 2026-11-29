@@ -242,7 +242,7 @@ pub async fn post_status<G: Gh>(
                     .is_some_and(|hold| hold_active(&hold.value, Utc::now()))
             {
                 let found = escapes(&github()?, s, &landings).await?;
-                for window in ready.chunks_exact(WINDOW) {
+                for window in ready.as_chunks::<WINDOW>().0 {
                     report.push_str("\n\n");
                     report.push_str(&render(window, &found, &landings));
                 }
