@@ -45,6 +45,7 @@ pub mod cred;
 mod feed;
 mod kv_read;
 mod screen;
+mod startup;
 mod usage;
 
 use std::path::Path;
@@ -778,14 +779,20 @@ impl Bus {
         };
         // After a hub restart, CREATE can report the reload time as `created`.
         // INFO refreshes the cached creation time used to skip old broadcasts.
-        consumer
+        let info = consumer
             .info()
             .await
             .map_err(|e| nats(&format!("reading the inbox of {seat}"), e))?;
+        let startup = startup::Startup::new(
+            info.num_ack_pending,
+            info.delivered.stream_sequence,
+            info.config.ack_wait,
+        );
         Ok(Inbox {
             seat: seat.clone(),
             consumer,
             client: self.client.clone(),
+            startup,
         })
     }
 
@@ -807,6 +814,8 @@ impl Bus {
                 ack_policy: AckPolicy::Explicit,
                 ack_wait: opts.ack_wait,
                 max_deliver: opts.max_deliver,
+                // Hold the complete backlog while choosing a turn.
+                max_ack_pending: -1,
                 filter_subjects: vec![
                     seat.subject(),
                     seat.owner_subject(),
@@ -1643,9 +1652,21 @@ pub struct Inbox {
     seat: Seat,
     consumer: jetstream::consumer::PullConsumer,
     client: async_nats::Client,
+    startup: startup::Startup,
 }
 
 impl Inbox {
+    /// Deliveries already outstanding when this consumer was opened. They can be
+    /// temporarily invisible until their acknowledgement timers expire after a crash.
+    pub fn startup_pending(&self) -> usize {
+        self.startup.remaining()
+    }
+
+    /// Time remaining in the bounded startup window.
+    pub fn startup_time_left(&self) -> Duration {
+        self.startup.time_left()
+    }
+
     pub fn seat(&self) -> &Seat {
         &self.seat
     }
@@ -1679,7 +1700,7 @@ impl Inbox {
                 .messages()
                 .await
                 .map_err(|e| nats(&format!("waiting on the inbox of {}", self.seat), e))?;
-            self.take(batch, &mut out).await?;
+            self.take(batch, &mut out, false).await?;
             if !out.is_empty() {
                 break;
             }
@@ -1694,16 +1715,32 @@ impl Inbox {
                 .messages()
                 .await
                 .map_err(|e| nats(&format!("reading the inbox of {}", self.seat), e))?;
-            if self.take(batch, &mut out).await? < remaining {
+            if self.take(batch, &mut out, true).await? < remaining {
                 break;
             }
         }
         Ok(out)
     }
 
-    async fn take(&mut self, mut batch: pull::Batch, out: &mut Vec<Delivery>) -> Result<usize> {
+    async fn take(
+        &mut self,
+        mut batch: pull::Batch,
+        out: &mut Vec<Delivery>,
+        nonblocking: bool,
+    ) -> Result<usize> {
         let mut received = 0;
-        while let Some(m) = batch.next().await {
+        loop {
+            // A no-wait pull can otherwise wait forever for a reply from a lost hub.
+            // Bound only the next response, keeping any deliveries already accepted.
+            let next = if nonblocking {
+                match tokio::time::timeout(Duration::from_secs(1), batch.next()).await {
+                    Ok(next) => next,
+                    Err(_) => break,
+                }
+            } else {
+                batch.next().await
+            };
+            let Some(m) = next else { break };
             let msg = match m {
                 Ok(msg) => msg,
                 // Keep what already arrived; the caller sees an error only when nothing did.
@@ -1714,8 +1751,19 @@ impl Inbox {
                 Err(e) => return Err(nats(&format!("reading the inbox of {}", self.seat), e)),
             };
             received += 1;
+            let startup_info = if self.startup.remaining() > 0 {
+                let info = msg
+                    .info()
+                    .map_err(|e| nats("reading message metadata", e))?;
+                Some((info.stream_sequence, info.delivered))
+            } else {
+                None
+            };
             if let Some(d) = self.accept(msg).await? {
                 out.push(d);
+            }
+            if let Some((seq, delivered)) = startup_info {
+                self.startup.observe(seq, delivered);
             }
         }
         Ok(received)
