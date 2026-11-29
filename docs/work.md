@@ -65,7 +65,8 @@ findings, and a `done` note.
   On hgl-ai a clean reviewer receipt carries through merges of `main` with no
   conflict outside documentation files, once the checks and review bot pass at the
   new head (ROLE-10, ROLE-11). Nobody re-reviews such a merge. A conflict resolved in
-  code or tests gets a review of the resolution only, not of the whole change.
+  any file outside `docs/**` and `*.md` gets a review of the resolution only, when a
+  clean receipt covers the work before the merge; otherwise the whole change is reviewed.
 - **WORK-7 — One conflict once.** Two tasks that turn out to touch the same code: finish
   one, then merge it into the other.
 

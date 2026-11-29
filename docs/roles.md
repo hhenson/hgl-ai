@@ -86,10 +86,12 @@ Open decisions are issues in this repository.
   ancestor when every intervening commit merges a first-parent commit of `main`
   with no conflict outside documentation files (`docs/**`, `*.md`): an empty
   remerge-diff, or one that touches only documentation files (HPH 2026-11-28;
-  the documentation-only case is proposed, not implemented, until hgl-ai#215, and the
-  controller applies it by hand). A conflict resolved in a code or test file needs a receipt for that
-  merge, covering the resolution only; an intervening non-merge commit needs a
-  fresh receipt. A findings receipt at any merge
+  the documentation-only case is proposed, not implemented, until hgl-ai#215: `gh land`
+  rejects any conflicted remerge today, so the controller checks the remerge-diff and
+  lands such a merge by hand). A conflict resolved in any other file (code, tests,
+  `Cargo.lock`, configuration) needs a receipt for that merge covering the resolution
+  only, and only when a clean receipt already covers the work before the merge; an
+  intervening non-merge commit needs a fresh receipt. A findings receipt at any merge
   in the chain requires a clean other-family receipt at that commit to carry.
   The proof uses each merge's first-parent `.gitattributes` and Git 2.43 or later.
   A pull request the tool makes (the wrapper's pins) has
