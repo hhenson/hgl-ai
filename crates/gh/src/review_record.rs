@@ -53,10 +53,13 @@ pub(crate) fn label_tier(pr: &Value) -> Option<u8> {
 async fn list<G: Gh>(gh: &G, path: &str, what: &str) -> Result<Vec<Value>> {
     const MAX_BYTES: usize = 16 << 20;
     let fail = || invalid(format!("could not read {what} for the review record"));
-    let raw = gh
-        .read_bounded(path, true, MAX_BYTES)
-        .await
-        .map_err(|_| fail())?;
+    let raw = gh.read_bounded(path, true, MAX_BYTES).await.map_err(|e| {
+        if crate::guard::not_github(&e) {
+            e
+        } else {
+            fail()
+        }
+    })?;
     let pages = exec::parse_stream(what, &raw).map_err(|_| fail())?;
     if pages.is_empty() || pages.iter().any(|page| !page.is_array()) {
         return Err(fail());

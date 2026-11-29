@@ -312,6 +312,7 @@ struct ObservePoll {
 }
 
 impl crate::exec::Gh for ObservePoll {
+    crate::exec::fake::scripted_landing!();
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> crate::Result<Output> {
         if args.join(" ").contains("merge-async/u-1") {
             *self.seen.lock().unwrap() = record(&self.bus).await;
@@ -377,6 +378,7 @@ struct ChangeDuringRead {
 }
 
 impl crate::exec::Gh for ChangeDuringRead {
+    crate::exec::fake::scripted_landing!();
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> crate::Result<Output> {
         if args.join(" ").ends_with(self.trigger)
             && !self.once.swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -591,7 +593,7 @@ async fn f8_a_403_does_not_adopt_a_pending_request() {
     let Some((_h, b, s)) = setup().await else {
         return;
     };
-    let details = serde_json::json!({"status": "pending", "details": {"uuid": "u-1", "expected_head_sha": HEAD, "merge_method": "merge"}});
+    let details = serde_json::json!({"status": "pending", "details": {"uuid": "u-1", "expected_head_sha": HEAD, "merge_method": "merge", "merge_action": "direct_merge"}});
     let gh = scripted(
         answer(
             false,
@@ -761,6 +763,7 @@ struct SourceRecordDuringPins {
 }
 
 impl crate::exec::Gh for SourceRecordDuringPins {
+    crate::exec::fake::scripted_landing!();
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> crate::Result<Output> {
         if args
             .join(" ")
@@ -941,6 +944,7 @@ impl Interfere {
 }
 
 impl crate::exec::Gh for Interfere {
+    crate::exec::fake::scripted_landing!();
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> crate::Result<Output> {
         if args.join(" ").contains(self.trigger)
             && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -1005,6 +1009,7 @@ struct SecondCommandDuringPins {
 }
 
 impl crate::exec::Gh for SecondCommandDuringPins {
+    crate::exec::fake::scripted_landing!();
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> crate::Result<Output> {
         if args
             .join(" ")
@@ -1140,7 +1145,7 @@ async fn r2_a_409_body_is_not_a_poll_result() {
     rec.sent = true;
     rec.uuid = Some("u-1".into());
     put(&b, &rec).await;
-    let body = serde_json::json!({"status": "failed", "details": {"uuid": "u-1", "expected_head_sha": HEAD, "merge_method": "merge"}});
+    let body = serde_json::json!({"status": "failed", "details": {"uuid": "u-1", "expected_head_sha": HEAD, "merge_method": "merge", "merge_action": "direct_merge"}});
     let gh = scripted(
         answer(
             false,

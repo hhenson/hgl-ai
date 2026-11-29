@@ -55,9 +55,50 @@ pub trait Gh: Sync {
         max: usize,
     ) -> impl Future<Output = Result<String>> + Send {
         async move {
-            let out = self.exec(read_args(path, paginate), None).await.map_err(
-                crate::redacted_gh_error("could not read bounded GitHub response"),
-            )?;
+            if !paginate {
+                return self.read_bounded_page(path, false, max).await;
+            }
+            let mut text = String::new();
+            let mut remaining = max;
+            let mut next = path.to_owned();
+            for _ in 0..MAX_PAGES {
+                let page = self.read_bounded_page(&next, true, remaining).await?;
+                remaining = remaining
+                    .checked_sub(page.len())
+                    .ok_or(Error::ResponseTooLarge)?;
+                let (headers, body) = split_included(&page);
+                if body.trim().is_empty() {
+                    return Err(crate::invalid("empty bounded GitHub page"));
+                }
+                text.push_str(body);
+                let Some(url) = headers.and_then(next_link) else {
+                    return Ok(text);
+                };
+                if origin_of(&url) != Some(API_ORIGIN) {
+                    return Err(crate::invalid(
+                        "invalid next page for bounded GitHub response",
+                    ));
+                }
+                next = url;
+            }
+            Err(Error::ResponseTooLarge)
+        }
+    }
+
+    /// One bounded GET. A landing guard checks its hold and lease before each page.
+    fn read_bounded_page(
+        &self,
+        path: &str,
+        include_headers: bool,
+        max: usize,
+    ) -> impl Future<Output = Result<String>> + Send {
+        async move {
+            let out = self
+                .exec(read_args(path, include_headers), None)
+                .await
+                .map_err(crate::redacted_gh_error(
+                    "could not read bounded GitHub response",
+                ))?;
             if !out.ok {
                 return Err(bounded_read_error(
                     out.stderr.as_bytes(),
@@ -91,10 +132,10 @@ fn bounded_read_error(stderr: &[u8], stdout: &[u8]) -> Error {
     }
 }
 
-fn read_args(path: &str, paginate: bool) -> Vec<String> {
+fn read_args(path: &str, include_headers: bool) -> Vec<String> {
     let mut args = s(&["api", "--method", "GET", "--hostname", "github.com"]);
-    if paginate {
-        args.push("--paginate".into());
+    if include_headers {
+        args.push("--include".into());
     }
     args.extend(s(&["--", path]));
     args
@@ -163,10 +204,15 @@ impl Gh for GhCli {
         Ok(self.token.as_deref())
     }
 
-    async fn read_bounded(&self, path: &str, paginate: bool, max: usize) -> Result<String> {
+    async fn read_bounded_page(
+        &self,
+        path: &str,
+        include_headers: bool,
+        max: usize,
+    ) -> Result<String> {
         let failed = || crate::invalid("could not read bounded GitHub response");
         let mut cmd = tokio::process::Command::new(&self.program);
-        cmd.args(read_args(path, paginate))
+        cmd.args(read_args(path, include_headers))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -297,8 +343,13 @@ impl<G: Gh> Gh for ReadOnly<G> {
     fn git_read_token(&self) -> Option<&str> {
         self.0.git_read_token()
     }
-    async fn read_bounded(&self, path: &str, paginate: bool, max: usize) -> Result<String> {
-        self.0.read_bounded(path, paginate, max).await
+    async fn read_bounded_page(
+        &self,
+        path: &str,
+        include_headers: bool,
+        max: usize,
+    ) -> Result<String> {
+        self.0.read_bounded_page(path, include_headers, max).await
     }
 
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
@@ -776,7 +827,7 @@ pub(crate) mod fake {
             let reviews =
                 serde_json::json!([{"user":{"login":owner},"state":"APPROVED","commit_id":head}]);
             self.on(
-                &format!("--paginate -- {pull}/reviews"),
+                &format!("--include -- {pull}/reviews"),
                 &reviews.to_string(),
             )
             .on(&format!("--hostname github.com -- {pull}"), pr)

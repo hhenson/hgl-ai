@@ -2878,7 +2878,7 @@ async fn land_reuses_approval_after_interruption_before_put() {
     put_first(
         &gh,
         FakeGh::default().once(
-            "--paginate -- repos/hhenson/alpha/pulls/7/reviews",
+            "--include -- repos/hhenson/alpha/pulls/7/reviews",
             &foreign.to_string(),
         ),
     );

@@ -2022,7 +2022,19 @@ async fn evaluate_with<G: Gh>(
                     return Ok(outcome);
                 }
                 // Every outcome of the merge step is the approved gate's.
-                let r = merge_step(gh, s, bus, repo, number, &f.pr, f.main.as_deref().expect("the gate read main"), &line, opts, lock).await;
+                let r = merge_step(
+                    gh,
+                    s,
+                    bus,
+                    repo,
+                    number,
+                    &f.pr,
+                    f.main.as_deref().expect("the gate read main"),
+                    &line,
+                    opts,
+                    lock,
+                )
+                .await;
                 // Approved only about the head that passed: a verdict on another (a record
                 // replaced during the merge, r5's finding 2 on #252) is not.
                 return r.map(|o| {
@@ -4239,10 +4251,7 @@ mod tests {
         );
         let (o, _) = run(gh, None).await;
         assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
-        assert!(
-            o.line
-                .contains("merge refused (asynchronous merge failed: conflict)")
-        );
+        assert!(o.line.contains("merge refused (asynchronous merge failed)"));
         // A success saying failed with no id (r5 on #241, finding 8): no refusal; WAIT.
         let gh = fake_with(
             FakeGh::default().on(

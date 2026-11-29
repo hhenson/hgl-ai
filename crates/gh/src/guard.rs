@@ -71,8 +71,6 @@ impl<'a> Guard<'a> {
         self.check(&format!("{method} {path}")).await?;
         exec::write_json(gh, method, path, body).await
     }
-
-
 }
 
 /// `gh` with the guard's check right before every call, reads included (the fencing
@@ -91,16 +89,27 @@ impl<'a, G> Checked<'a, G> {
 }
 
 impl<G: Gh> Gh for Checked<'_, G> {
-    fn git_read_token(&self) -> Option<&str> { self.gh.git_read_token() }
+    fn git_read_token(&self) -> Option<&str> {
+        self.gh.git_read_token()
+    }
 
-    async fn landing_write(&self, target: &exec::MergeRequest, write: exec::LandingWrite) -> Result<Output> {
+    async fn landing_write(
+        &self,
+        target: &exec::MergeRequest,
+        write: exec::LandingWrite,
+    ) -> Result<Output> {
         self.g.check("writing the gated landing").await?;
         self.gh.landing_write(target, write).await
     }
 
-    async fn read_bounded(&self, path: &str, paginate: bool, max: usize) -> Result<String> {
+    async fn read_bounded_page(
+        &self,
+        path: &str,
+        include_headers: bool,
+        max: usize,
+    ) -> Result<String> {
         self.g.check("reading the landing target").await?;
-        self.gh.read_bounded(path, paginate, max).await
+        self.gh.read_bounded_page(path, include_headers, max).await
     }
 
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {

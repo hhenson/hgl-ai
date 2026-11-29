@@ -449,9 +449,7 @@ mod tests {
         let repo = s
             .repos
             .iter()
-            .find(|r| {
-                !hgl_ai_config::github::owner_merged(r, &s.spec_repos)
-            })
+            .find(|r| !hgl_ai_config::github::owner_merged(r, &s.spec_repos))
             .unwrap()
             .clone();
         assert!(!s.train_allowed(&repo));

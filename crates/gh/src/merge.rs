@@ -77,15 +77,10 @@ impl Stop {
     /// The stop an error is, its text bounded (GitHub's text, shown in an error line).
     fn of(e: &Error) -> Option<Stop> {
         match e {
-            Error::Auth(m) => Some(Stop::Auth(bounded(m))),
-            Error::RateLimited(m) => Some(Stop::RateLimited(bounded(m))),
+            Error::Auth(_) => Some(Stop::Auth("landing credentials refused".into())),
+            Error::RateLimited(_) => Some(Stop::RateLimited("landing request".into())),
             _ => None,
         }
-    }
-    /// The stop of a failed run: its error's, or a rate limit for HTTP 429.
-    fn of_run(e: &Error, code: Option<u16>) -> Option<Stop> {
-        Stop::of(e)
-            .or_else(|| (code == Some(429)).then(|| Stop::RateLimited(bounded(&e.to_string()))))
     }
     pub fn into_error(self) -> Error {
         match self {
@@ -125,7 +120,7 @@ pub enum Asked {
     Accepted { uuid: String, last: String },
 }
 
-/// The request's body: `bypass_rules` is a JSON boolean (`-f` would send the string).
+/// A direct merge at the reviewed commit, subject to repository rules.
 pub fn body(head: &str) -> Value {
     json!({
         "sha": head,
@@ -149,15 +144,16 @@ fn detail<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
 }
 
 fn request_id(v: &Value) -> Option<&str> {
-    detail(v, "uuid").filter(|id| id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    detail(v, "uuid")
+        .filter(|id| id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
-/// What the answer says (`details.message`), else the answer itself, bounded.
-fn message(v: &Value) -> String {
-    let m = detail(v, "message")
-        .map(String::from)
-        .unwrap_or_else(|| v.to_string());
-    bounded(&m)
+fn safe_status(v: &Value) -> &'static str {
+    match status(v).as_str() {
+        "pending" => "pending",
+        "failed" => "failed",
+        _ => "unknown status",
+    }
 }
 
 /// At most [`SHOWN`] characters of a text GitHub sent, for a line.
@@ -188,7 +184,7 @@ fn terminal(v: &Value, uuid: Option<&str>, polled: bool) -> Option<Merge> {
             uuid: uuid.map(String::from),
         }),
         "failed" => {
-            let why = format!("asynchronous merge failed: {}", message(v));
+            let why = "asynchronous merge failed".to_owned();
             Some(match uuid {
                 Some(u) => Merge::Failed {
                     uuid: u.to_string(),
@@ -198,10 +194,9 @@ fn terminal(v: &Value, uuid: Option<&str>, polled: bool) -> Option<Merge> {
                 None => pending(format!("{why}, with no id to tie it to the request")),
             })
         }
-        "enqueued" => Some(pending(format!(
-            "added to a merge queue, not merged directly; it may still merge: {}",
-            message(v)
-        ))),
+        "enqueued" => Some(pending(
+            "added to a merge queue, not merged directly; it may still merge".into(),
+        )),
         _ => None,
     }
 }
@@ -306,10 +301,12 @@ async fn confirm_target<G: Gh>(
     approval_id: Option<u64>,
 ) -> Result<()> {
     if let Some(b) = bus
-        && let Some(h) = b.state_get(crate::state::KEY_HOLD).await?
-        && crate::table::hold_active(&h.value, chrono::Utc::now())
+        && let Some(until) = crate::intent::hold_now(b).await?
     {
-        return Err(Error::Held { until: crate::intent::hold_now(b).await?.unwrap_or_default(), before: "confirming the landing target".into() });
+        return Err(Error::Held {
+            until,
+            before: "confirming the landing target".into(),
+        });
     }
     let pr = read_target(gh, target, lock, approval_id).await?;
     if pr["number"] != target.number
@@ -390,7 +387,10 @@ fn refusal(out: &exec::Output, message: &str) -> Result<Merge> {
             "merge needs the merge token (see install.md)".into(),
         ));
     }
-    Ok(Merge::Refused { why: message.into(), stop: None })
+    Ok(Merge::Refused {
+        why: message.into(),
+        stop: None,
+    })
 }
 
 /// Run under the landing lock after the gate has passed at this head and main.
@@ -403,14 +403,23 @@ pub(crate) async fn approved_request<G: Gh>(
 ) -> Result<(Asked, Option<u64>)> {
     let approval_id = match owner_review(gh, request).await? {
         OwnerReview::ChangesRequested => {
-            return Ok((Asked::Done(Merge::Refused { why: "owner has requested changes on this pull request".into(), stop: None }), None));
+            return Ok((
+                Asked::Done(Merge::Refused {
+                    why: "owner has requested changes on this pull request".into(),
+                    stop: None,
+                }),
+                None,
+            ));
         }
         OwnerReview::Approved(id) => id,
         OwnerReview::Needed => {
             confirm_target(gh, request, main, bus, lock, None).await?;
             let out = gh.landing_write(request, LandingWrite::Approve).await?;
             if !out.ok {
-                return Ok((Asked::Done(refusal(&out, "GitHub refused the landing approval")?), None));
+                return Ok((
+                    Asked::Done(refusal(&out, "GitHub refused the landing approval")?),
+                    None,
+                ));
             }
             let review = serde_json::from_str(&out.stdout)
                 .map_err(|_| crate::invalid("unreadable landing approval"))?;
@@ -432,26 +441,54 @@ pub(crate) async fn approved_request<G: Gh>(
     Ok((asked, approval_id))
 }
 
-pub(crate) async fn retire_stale_approval<G: Gh>(gh: &G, request: &MergeRequest, lock: Option<&crate::lock::LandLock>, approval_id: Option<u64>, result: &Merge) -> Result<()> {
-    if !matches!(result, Merge::Merged { .. }) && let Some(id) = approval_id {
+pub(crate) async fn retire_stale_approval<G: Gh>(
+    gh: &G,
+    request: &MergeRequest,
+    lock: Option<&crate::lock::LandLock>,
+    approval_id: Option<u64>,
+    result: &Merge,
+) -> Result<()> {
+    if !matches!(result, Merge::Merged { .. })
+        && let Some(id) = approval_id
+    {
         read_target(gh, request, lock, Some(id)).await?;
     }
     Ok(())
 }
 
 #[cfg(test)]
-pub(crate) async fn approve_and_merge<G: Gh>(gh: &G, target: &MergeRequest, main: &str, bus: Option<&hgl_ai_bus::Bus>, lock: Option<&crate::lock::LandLock>, deadline: Instant, every: Duration) -> Result<Merge> {
+pub(crate) async fn approve_and_merge<G: Gh>(
+    gh: &G,
+    target: &MergeRequest,
+    main: &str,
+    bus: Option<&hgl_ai_bus::Bus>,
+    lock: Option<&crate::lock::LandLock>,
+    deadline: Instant,
+    every: Duration,
+) -> Result<Merge> {
     let (asked, id) = approved_request(gh, target, main, bus, lock).await?;
     let result = match asked {
         Asked::Done(m) => m,
-        Asked::Accepted { uuid, last } => poll(gh, bus, &target.full, target.number, &uuid, last, deadline, every).await,
+        Asked::Accepted { uuid, last } => {
+            poll(
+                gh,
+                bus,
+                &target.full,
+                target.number,
+                &uuid,
+                last,
+                deadline,
+                every,
+            )
+            .await
+        }
     };
     retire_stale_approval(gh, target, lock, id, &result).await?;
     Ok(result)
 }
 
 /// Merge `full` (`owner/name`) #`number` at `head`, polling every `every` until `deadline`:
-/// [`request`], then [`poll`] with no hold read. Never an error: what the request came to,
+/// [`submit`], then [`poll`] with no hold read. Never an error: what the request came to,
 /// for the intent ([`Merge`]).
 #[cfg(test)]
 async fn merge<G: Gh>(
@@ -482,11 +519,157 @@ async fn merge<G: Gh>(
 /// before it is sent; nothing is sent then.
 async fn submit<G: Gh>(gh: &G, target: &MergeRequest) -> Result<Asked> {
     let head = target.head.as_str();
-    let path = format!("{}/merge-async",target.pull);
     let done = |m| Ok(Asked::Done(m));
     let out = match gh.landing_write(target, LandingWrite::Merge).await {
         Ok(out) => out,
-        // Stopped before the call: not asked. A hold is HOLD; a lost lease leaves the
+        // Stopped by the check before the call: not sent.
+        // Or the guard's hub read failed: not sent either.
+        Err(e) if crate::guard::not_github(&e) || matches!(e, Error::Auth(_)) => return Err(e),
+        // `gh` did not start, or gave no answer in time: the request may have left.
+        Err(e) => {
+            return done(Merge::NoAnswer {
+                why: "controller merge request got no answer".into(),
+                stop: Stop::of(&e),
+            });
+        }
+    };
+    let answer: Option<Value> = serde_json::from_str(out.stdout.trim()).ok();
+    let code = (!out.ok).then(|| http_status(&out.stderr)).flatten();
+    let answered_4xx = code.is_some_and(|c| (400..500).contains(&c));
+    let v = match answer {
+        Some(v) if out.ok => v,
+        // HTTP 409: a merge request is already pending; its uuid and options are the body.
+        Some(v) if code == Some(409) && request_id(&v).is_some() => {
+            let sha = detail(&v, "expected_head_sha").unwrap_or("");
+            let method = detail(&v, "merge_method").unwrap_or("");
+            if sha != head
+                || method != "merge"
+                || detail(&v, "merge_action") != Some("direct_merge")
+                || v["details"].get("bypass_rules").is_some_and(|v| v != false)
+            {
+                return done(Merge::Refused {
+                    why: "another merge request is pending with different landing options".into(),
+                    stop: None,
+                });
+            }
+            // Ours, pending: polled for its result, never decided from this body.
+            let Some(id) = request_id(&v).map(String::from) else {
+                unreachable!("matched with a uuid");
+            };
+            return Ok(Asked::Accepted {
+                uuid: id,
+                last: "pending (already requested)".into(),
+            });
+        }
+        _ if !out.ok => {
+            let why = code
+                .map(|c| format!("controller merge request: HTTP {c}"))
+                .unwrap_or_else(|| "controller merge request failed".into());
+            let stop = match refusal(&out, &why) {
+                Err(e) => Stop::of(&e),
+                _ if code == Some(429) => Some(Stop::RateLimited(why.clone())),
+                _ => None,
+            };
+            return done(if answered_4xx {
+                Merge::Refused { why, stop }
+            } else {
+                // EOF, a timeout, 5xx, no status or an unclear one: the request may be in.
+                Merge::NoAnswer { why, stop }
+            });
+        }
+        // Accepted (a success) without an answer to read: GitHub may be merging it.
+        _ => {
+            return done(Merge::Pending {
+                uuid: None,
+                why: "accepted, the answer is not JSON".into(),
+                stop: None,
+            });
+        }
+    };
+    let id = request_id(&v).map(String::from);
+    if out.ok && status(&v).is_empty() {
+        return done(Merge::Pending {
+            uuid: id,
+            why: "accepted with no status".into(),
+            stop: None,
+        });
+    }
+    // A success that says `failed` with an id: the request was accepted as that id, and
+    // only a poll of it says it failed (row 6; row 2 is a 4xx only: r5's finding 8 on #257).
+    if status(&v) == "failed"
+        && let Some(id) = &id
+    {
+        return Ok(Asked::Accepted {
+            uuid: id.clone(),
+            last: "failed in the request's answer".into(),
+        });
+    }
+    if let Some(end) = terminal(&v, id.as_deref(), false) {
+        return done(end);
+    }
+    let Some(id) = id else {
+        return done(Merge::Pending {
+            uuid: None,
+            why: "accepted with no details.uuid suitable for polling".into(),
+            stop: None,
+        });
+    };
+    Ok(Asked::Accepted {
+        uuid: id,
+        last: safe_status(&v).into(),
+    })
+}
+
+/// Ask about the accepted request `id` every `every` until `deadline`. With the hub, the
+/// hold is read right before each poll (row 13): held, nothing more is asked. Refused
+/// credentials or a rate limit stop the poll: pending, with the stop for the caller.
+#[allow(clippy::too_many_arguments)]
+pub async fn poll<G: Gh>(
+    gh: &G,
+    bus: Option<&hgl_ai_bus::Bus>,
+    full: &str,
+    number: u64,
+    id: &str,
+    mut last: String,
+    deadline: Instant,
+    every: Duration,
+) -> Merge {
+    let poll = format!("repos/{full}/pulls/{number}/merge-async/{id}");
+    let pending = |why: String, stop: Option<Stop>| Merge::Pending {
+        uuid: Some(id.to_string()),
+        why,
+        stop,
+    };
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return pending(format!("{poll}: {last} at the deadline"), None);
+        }
+        tokio::time::sleep(every.min(deadline - now)).await;
+        if let Some(b) = bus {
+            match crate::intent::hold_now(b).await {
+                Ok(Some(until)) => {
+                    return Merge::Held {
+                        uuid: id.to_string(),
+                        until,
+                    };
+                }
+                Ok(None) => {}
+                // The hold cannot be read: not asked about; the request may be in.
+                Err(e) => {
+                    return pending(
+                        format!("{poll}: the hold not read ({})", bounded(&e.to_string())),
+                        None,
+                    );
+                }
+            }
+        }
+        match exec::get(gh, &poll).await {
+            Ok(v) => match terminal(&v, Some(id), true) {
+                Some(done) => return done,
+                None => last = safe_status(&v).into(),
+            },
+            // Stopped before the call: not asked. A hold is HOLD; a lost lease leaves the
             // request as it is, for its next holder.
             Err(Error::Held { until, .. }) => {
                 return Merge::Held {
@@ -499,10 +682,22 @@ async fn submit<G: Gh>(gh: &G, target: &MergeRequest) -> Result<Asked> {
             }
             // Not retried: waiting does not cure them; the merge may still happen.
             Err(e @ (Error::Auth(_) | Error::RateLimited(_))) => {
-                return pending(format!("{poll}: {}", bounded(&e.to_string())), Stop::of(&e));
+                return pending(
+                    if matches!(e, Error::Auth(_)) {
+                        "merge poll credentials refused"
+                    } else {
+                        "merge poll rate limited"
+                    }
+                    .into(),
+                    Stop::of(&e),
+                );
             }
             // A 5xx, a timeout, an unreadable answer: asked again.
-            Err(e) => last = format!("unreadable ({})", bounded(&e.to_string())),
+            Err(e) => {
+                last = exec::http_status(&e.to_string())
+                    .map(|c| format!("status unreadable (HTTP {c})"))
+                    .unwrap_or_else(|| "status unreadable".into())
+            }
         }
     }
 }
@@ -527,7 +722,7 @@ mod tests {
         answer(
             "pending",
             &format!(
-                "{{\"uuid\":\"u-1\",\"message\":\"accepted\",\"merge_method\":\"{method}\",\"merge_action\":\"direct_merge\",\"expected_head_sha\":\"{sha}\",\"bypass_rules\":true}}"
+                "{{\"uuid\":\"u-1\",\"message\":\"accepted\",\"merge_method\":\"{method}\",\"merge_action\":\"direct_merge\",\"expected_head_sha\":\"{sha}\",\"bypass_rules\":false}}"
             ),
         )
     }
@@ -738,7 +933,10 @@ mod tests {
             approve_and_merge(&gh, &target, OTHER, None, None, soon(MS), MS)
                 .await
                 .unwrap(),
-            Merge::Refused { why: "owner has requested changes on this pull request".into(), stop: None }
+            Merge::Refused {
+                why: "owner has requested changes on this pull request".into(),
+                stop: None
+            }
         );
         assert_eq!(calls(&gh, "-X"), 0);
     }
@@ -778,7 +976,7 @@ mod tests {
             run(&gh, Duration::from_secs(5)).await,
             Merge::Failed {
                 uuid: "u-1".into(),
-                why: "asynchronous merge failed: Merge conflict".into(),
+                why: "asynchronous merge failed".into(),
                 polled: true,
             }
         );
@@ -803,7 +1001,7 @@ mod tests {
         let gh = accepted().on(POLL, &answer("cancelled", "{\"message\":\"x\"}"));
         let m = run(&gh, Duration::from_millis(30)).await;
         assert!(
-            matches!(&m, Merge::Pending { uuid: Some(u), why, .. } if u == "u-1" && why.contains("cancelled at the deadline")),
+            matches!(&m, Merge::Pending { uuid: Some(u), why, .. } if u == "u-1" && why.contains("unknown status at the deadline")),
             "{m:?}"
         );
         assert!(calls(&gh, POLL) > 1);
@@ -891,10 +1089,7 @@ mod tests {
         match run(&gh, MS).await {
             Merge::Refused { why, stop: None } => {
                 assert!(why.chars().count() < 400, "{why}");
-                assert!(
-                    why.contains("éééééééé,") || why.contains("head éééééééé"),
-                    "{why}"
-                );
+                assert!(!why.contains(['é', 'ü']), "{why}");
             }
             m => panic!("{m:?}"),
         }

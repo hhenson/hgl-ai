@@ -360,9 +360,10 @@ pub fn validate_gates(
     gates: &BTreeMap<String, RepoGate>,
     spec_repos: &[String],
 ) -> Result<(), String> {
-    if let Some((repo, _)) = gates.iter().find(|(r, g)| {
-        g.train && owner_merged(r, spec_repos)
-    }) {
+    if let Some((repo, _)) = gates
+        .iter()
+        .find(|(r, g)| g.train && owner_merged(r, spec_repos))
+    {
         return Err(format!(
             "github.gate.{repo}: train is refused for owner-merged or spec repository {repo}"
         ));

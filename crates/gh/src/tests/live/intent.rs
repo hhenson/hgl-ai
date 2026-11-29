@@ -194,7 +194,7 @@ async fn a_refused_or_failed_request_deletes_the_intent() {
         .unwrap();
     assert_eq!(l.outcome.kind(), G::Blocked, "{}", l.outcome.line);
     assert!(
-        l.outcome.line.contains("Merge conflict"),
+        l.outcome.line.contains("asynchronous merge failed"),
         "{}",
         l.outcome.line
     );
@@ -393,6 +393,7 @@ struct HoldAt {
 }
 
 impl crate::exec::Gh for HoldAt {
+    crate::exec::fake::scripted_landing!();
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> crate::Result<Output> {
         if args.join(" ").contains(self.trigger)
             && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -403,6 +404,41 @@ impl crate::exec::Gh for HoldAt {
         }
         self.gh.exec(args, stdin).await
     }
+}
+
+/// A hold raised while reading owner reviews stops the next page and the merge PUT.
+#[tokio::test]
+async fn hold_between_owner_review_pages_stops_the_merge() {
+    let Some((h, b, s)) = setup().await else {
+        return;
+    };
+    let reviews = "repos/hhenson/alpha/pulls/7/reviews";
+    let first = format!(
+        "HTTP/2 200 OK\r\nLink: <https://api.github.com/{reviews}?page=2>; rel=\"next\"\r\n\r\n[]"
+    );
+    let gh = entry_reads_gh(1, |g| g);
+    gh.rules
+        .lock()
+        .unwrap()
+        .insert(0, (reviews.into(), answer(true, &first, ""), false));
+    let gh = HoldAt {
+        gh,
+        bus: bus(&h).await,
+        trigger: reviews,
+        fired: Default::default(),
+    };
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+        .await
+        .unwrap();
+    assert_eq!(l.outcome.kind(), G::Hold, "{}", l.outcome.line);
+    assert!(l.outcome.approved());
+    let calls = gh.gh.calls();
+    assert!(
+        calls.last().unwrap().ends_with("reviews?per_page=100"),
+        "{calls:?}"
+    );
+    assert_eq!(posts(&gh.gh, "merge-async"), 0);
+    assert!(record(&b).await.is_none());
 }
 
 /// Row 13 (the addendum's change 3, r6's P2s): with the hold active there is no GitHub
@@ -451,7 +487,19 @@ async fn the_hold_is_read_before_each_transition() {
         .await
         .unwrap();
     assert_eq!(l.outcome.kind(), G::Hold, "{}", l.outcome.line);
-    assert_eq!(reads(&gh.gh), 1, "the entry read only: {:?}", gh.gh.calls());
+    assert_eq!(
+        reads(&gh.gh),
+        2,
+        "entry and final target check: {:?}",
+        gh.gh.calls()
+    );
+    assert!(
+        gh.gh
+            .calls()
+            .last()
+            .unwrap()
+            .contains("merge-async --input")
+    );
     // Hub writes are not held (the fencing design, section 2): `sent` and its id are kept,
     // and a refusal after the hold keeps the intent (row 2a).
     let rec = record(&b).await.expect("kept");

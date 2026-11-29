@@ -270,6 +270,7 @@ struct MovingMain {
 }
 
 impl crate::exec::Gh for MovingMain {
+    crate::exec::fake::scripted_landing!();
     async fn exec(&self, args: Vec<String>, _: Option<Vec<u8>>) -> crate::Result<Output> {
         let arg = args.join(" ");
         self.reads.lock().unwrap().push(arg.clone());
@@ -708,6 +709,7 @@ struct InvalidHold {
 }
 
 impl crate::exec::Gh for InvalidHold {
+    crate::exec::fake::scripted_landing!();
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> crate::Result<Output> {
         if args.join(" ").contains("merge-async --input") {
             let raw = async_nats::connect(&self.url).await.unwrap();
@@ -965,6 +967,7 @@ impl NthCall {
 }
 
 impl crate::exec::Gh for NthCall {
+    crate::exec::fake::scripted_landing!();
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> crate::Result<Output> {
         if args.join(" ").ends_with(self.suffix)
             && self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == self.n
@@ -1057,6 +1060,7 @@ struct InvalidHoldAt {
 }
 
 impl crate::exec::Gh for InvalidHoldAt {
+    crate::exec::fake::scripted_landing!();
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> crate::Result<Output> {
         if args.join(" ").contains(self.trigger) {
             let raw = async_nats::connect(&self.url).await.unwrap();
@@ -1082,7 +1086,7 @@ async fn f13_r2_a_merge_the_read_back_shows_survives_a_lost_lease() {
     let mut gh = NthCall::new(
         scripted(answer(false, "", EOF), None, &fixture("pr-merged.json")),
         Bus::connect_url(&h.url, None).await.unwrap(),
-        "repos/hhenson/alpha/pulls/7",
+        "api repos/hhenson/alpha/pulls/7",
         2,
     );
     gh.lock = Some("alpha");
