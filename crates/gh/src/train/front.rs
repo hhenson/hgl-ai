@@ -102,11 +102,15 @@ pub(crate) async fn can_land_open<G: Gh>(
     {
         return Ok(false);
     }
-    Ok(
-        history::predict_with_token(&s.clone_url_for(repo), &car.head, main, gh.git_read_token())
-            .await?
-            == history::Prediction::Contained,
+    Ok(history::predict_position(
+        &s.clone_url_for(repo),
+        &car.head,
+        main,
+        gh.git_read_token(),
+        true,
     )
+    .await?
+        == history::Prediction::Contained)
 }
 
 /// Execute in the landing user's configuration. Acquire the repository lock before

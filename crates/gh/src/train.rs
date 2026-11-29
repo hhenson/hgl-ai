@@ -516,7 +516,7 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
         return Err(Error::Invalid("car ahead changed".into()));
     }
     let prediction =
-        history::predict_with_token(url, &car.head, ahead, gh.git_read_token()).await?;
+        history::predict_position(url, &car.head, ahead, gh.git_read_token(), index == 0).await?;
     let history::Prediction::Clean(tree) = &prediction else {
         return Ok(prediction);
     };
@@ -2760,7 +2760,7 @@ pub async fn step<G: crate::exec::Gh>(
             if car.merge == Some(MergeKind::Author)
                 && car.review_asked.as_deref() != Some(car.head.as_str())
                 && matches!(
-                    history::predict_with_token(
+                    history::predict_position(
                         url,
                         &car.head,
                         if index == 0 {
@@ -2769,6 +2769,7 @@ pub async fn step<G: crate::exec::Gh>(
                             &cars[index - 1].1
                         },
                         gh.git_read_token(),
+                        index == 0,
                     )
                     .await?,
                     history::Prediction::Contained

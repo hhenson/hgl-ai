@@ -24,6 +24,17 @@ pub(crate) async fn predict_with_token(
     ahead: &str,
     token: Option<&str>,
 ) -> Result<Prediction> {
+    predict_position(url, head, ahead, token, false).await
+}
+
+/// At the front, main can be ahead only by merge commits for earlier cars.
+pub(super) async fn predict_position(
+    url: &str,
+    head: &str,
+    ahead: &str,
+    token: Option<&str>,
+    front: bool,
+) -> Result<Prediction> {
     for sha in [head, ahead] {
         hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     }
@@ -77,10 +88,67 @@ pub(crate) async fn predict_with_token(
             let tree = output.lines().next().unwrap_or_default();
             hgl_ai_proto::check_head(tree)
                 .map_err(|_| Error::Invalid("invalid merge tree ID".into()))?;
+            if front && only_merge_commits_contained(path, head, ahead, tree).await? {
+                return Ok(Prediction::Contained);
+            }
             Ok(Prediction::Clean(tree.to_string()))
         }
         Some(1) => Ok(Prediction::Conflict),
         _ => Err(Error::Invalid("git merge-tree failed".into())),
+    }
+}
+
+/// GitHub lands each predecessor with a merge commit. Keep the reviewed car
+/// head if merging main would leave its tree identical and it already contains
+/// the exact landed PR head (main's second parent) and every ordinary commit
+/// reachable from main. An empty cherry-pick or a new
+/// conflict resolution that changes the tree still needs a branch build.
+async fn only_merge_commits_contained(
+    path: &Path,
+    head: &str,
+    main: &str,
+    merged_tree: &str,
+) -> Result<bool> {
+    let tree = run(path, &["rev-parse", &format!("{head}^{{tree}}")], None).await?;
+    if !tree.status.success() {
+        return Err(Error::Invalid("could not read train head tree".into()));
+    }
+    if tree.stdout.trim_ascii() != merged_tree.as_bytes() {
+        return Ok(false);
+    }
+    let missing = run(
+        path,
+        &[
+            "rev-list",
+            "-1",
+            "--no-merges",
+            main,
+            &format!("^{head}"),
+            "--",
+        ],
+        None,
+    )
+    .await?;
+    if !missing.status.success() {
+        return Err(Error::Invalid("could not check train head history".into()));
+    }
+    if !missing.stdout.is_empty() {
+        return Ok(false);
+    }
+    // Main itself is missing and every missing commit is a merge.
+    let previous = format!("{main}^2");
+    match run(
+        path,
+        &["merge-base", "--is-ancestor", &previous, head],
+        None,
+    )
+    .await?
+    .status
+    .code()
+    {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(Error::Invalid("could not verify landed predecessor".into())),
     }
 }
 
@@ -213,6 +281,11 @@ pub(super) async fn predict_chain_with_token(
         let tree = stdout.lines().next().unwrap_or_default();
         hgl_ai_proto::check_head(tree)
             .map_err(|_| Error::Invalid("invalid merge tree ID".into()))?;
+        if output.is_empty() && only_merge_commits_contained(path, head, main, tree).await? {
+            output.push((*pr, Prediction::Contained));
+            ahead = head.clone();
+            continue;
+        }
         let commit = run(
             path,
             &[

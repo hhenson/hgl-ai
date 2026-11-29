@@ -14,10 +14,38 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
     let path = source.path();
     git(path, &["init", "-q", "--template=", "-b", "main"]);
     git(path, &["commit", "-qm", "base", "--allow-empty"]);
-    let main = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["switch", "-qc", "predecessor"]);
+    std::fs::write(path.join("predecessor"), "landed").unwrap();
+    git(path, &["add", "predecessor"]);
+    git(path, &["commit", "-qm", "first car"]);
     git(path, &["switch", "-qc", "front"]);
     git(path, &["commit", "-qm", "front", "--allow-empty"]);
     let head = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["switch", "-q", "main"]);
+    git(
+        path,
+        &["merge", "--no-ff", "-qm", "land predecessor", "predecessor"],
+    );
+    let main = git(path, &["rev-parse", "HEAD"]);
+    // A different PR merge with the same tree and ordinary commits. Its
+    // second parent (the PR head) is missing from this car.
+    let missing_predecessor = git(
+        path,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "main^1",
+            "-p",
+            "main",
+            "-m",
+            "outside PR",
+        ],
+    );
+    // Main advances once more with identical content but an ordinary commit.
+    // This base must be refused even though its predicted merge tree is unchanged.
+    git(path, &["commit", "-qm", "outside train", "--allow-empty"]);
+    let outside = git(path, &["rev-parse", "HEAD"]);
     let mut s = without_receipts(settings(), &["alpha"]);
     s.repos = vec!["alpha".into()];
     s.pins.clear();
@@ -138,6 +166,25 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
         );
         assert_eq!(posts(&gh, "merge-async"), 0);
         assert!(!crate::intent::record_exists(&b, "alpha", 7).await.unwrap());
+    }
+
+    for outside in [outside, missing_predecessor] {
+        let moved = github(
+            FakeGh::default().on(
+                "git/ref/heads/main",
+                &json!({"object":{"sha":outside}}).to_string(),
+            ),
+            &open,
+        );
+        let mut outside_target = target.clone();
+        outside_target.main = outside;
+        assert_eq!(
+            train::land_front(&moved, &s, &owner, &outside_target)
+                .await
+                .unwrap(),
+            GateKind::Blocked
+        );
+        assert_eq!(posts(&moved, "merge-async"), 0);
     }
 
     // The owner sent one PUT but lost the response. Keep both the car and its intent.
