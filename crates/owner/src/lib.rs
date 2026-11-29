@@ -534,12 +534,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_posts_have_distinct_message_ids() {
-        let first = status_message_id();
-        assert_ne!(first, status_message_id());
-    }
-
-    #[test]
     fn the_log_stays_bounded() {
         let mut text = String::new();
         for i in 0..2100 {

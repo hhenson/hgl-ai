@@ -191,9 +191,13 @@ async fn review_status_reports_each_window_once_across_writers() {
     );
     assert_ne!(first.unwrap(), second.unwrap());
     let author = Seat::new("w1").unwrap();
-    hgl_ai_owner::status_post(&b, &author, "Ordinary status")
+    let first = hgl_ai_owner::status_post(&b, &author, "Ordinary status")
         .await
         .unwrap();
+    let second = hgl_ai_owner::status_post(&b, &author, "Ordinary status")
+        .await
+        .unwrap();
+    assert_ne!(first, second);
     b.send(&Note::new(
         author,
         s.controller.clone(),
@@ -213,7 +217,7 @@ async fn review_status_reports_each_window_once_across_writers() {
     let statuses = hgl_ai_owner::statuses(&a, chrono::DateTime::UNIX_EPOCH, 10)
         .await
         .unwrap();
-    assert_eq!(statuses.len(), 6);
+    assert_eq!(statuses.len(), 7);
     let reports: Vec<_> = statuses
         .iter()
         .filter(|(_, status)| status.body.contains("Median rounds"))
@@ -234,7 +238,7 @@ async fn review_status_reports_each_window_once_across_writers() {
             through: format!("alpha#25@{MERGE}"),
         })
     );
-    for (_, status) in &statuses[..3] {
+    for (_, status) in &statuses[..4] {
         assert_eq!(status.review_checkpoint, reports[0].1.review_checkpoint);
     }
 }
