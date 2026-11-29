@@ -1700,7 +1700,7 @@ impl Inbox {
                 .messages()
                 .await
                 .map_err(|e| nats(&format!("waiting on the inbox of {}", self.seat), e))?;
-            self.take(batch, &mut out).await?;
+            self.take(batch, &mut out, false).await?;
             if !out.is_empty() {
                 break;
             }
@@ -1715,16 +1715,32 @@ impl Inbox {
                 .messages()
                 .await
                 .map_err(|e| nats(&format!("reading the inbox of {}", self.seat), e))?;
-            if self.take(batch, &mut out).await? < remaining {
+            if self.take(batch, &mut out, true).await? < remaining {
                 break;
             }
         }
         Ok(out)
     }
 
-    async fn take(&mut self, mut batch: pull::Batch, out: &mut Vec<Delivery>) -> Result<usize> {
+    async fn take(
+        &mut self,
+        mut batch: pull::Batch,
+        out: &mut Vec<Delivery>,
+        nonblocking: bool,
+    ) -> Result<usize> {
         let mut received = 0;
-        while let Some(m) = batch.next().await {
+        loop {
+            // A no-wait pull can otherwise wait forever for a reply from a lost hub.
+            // Bound only the next response, keeping any deliveries already accepted.
+            let next = if nonblocking {
+                match tokio::time::timeout(Duration::from_secs(1), batch.next()).await {
+                    Ok(next) => next,
+                    Err(_) => break,
+                }
+            } else {
+                batch.next().await
+            };
+            let Some(m) = next else { break };
             let msg = match m {
                 Ok(msg) => msg,
                 // Keep what already arrived; the caller sees an error only when nothing did.

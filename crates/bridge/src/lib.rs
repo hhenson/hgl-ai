@@ -713,6 +713,7 @@ impl<B: BusApi> Bridge<B> {
                     .fetch_loop(seat.name().clone(), tx, sync_rx, fetch_stop_rx),
             );
         let mut fetch_done = false;
+        let mut fetch_deadline = None;
         let mut st: SeatState<B::Delivery> = SeatState::new();
         let mut stopping = false;
         let mut caught_up = false;
@@ -765,6 +766,7 @@ impl<B: BusApi> Bridge<B> {
                 _ = down(&mut shutdown), if !stopping => {
                     stopping = true;
                     fetch_stop.send_replace(true);
+                    fetch_deadline = Some(Instant::now() + FETCH_STOP_TIMEOUT);
                     stop_turn(&st.running, Stop::Graceful(self.opts.shutdown_grace));
                 }
                 _ = down(&mut lost), if !stopping => {
@@ -774,6 +776,7 @@ impl<B: BusApi> Bridge<B> {
                     #[cfg(test)]
                     self.bus.seat_lease_stop(seat.name(), false);
                     fetch_stop.send_replace(true);
+                    fetch_deadline = Some(Instant::now() + FETCH_STOP_TIMEOUT);
                     end.lost = Some(st.running.is_some());
                     stop_turn(&st.running, Stop::Graceful(Duration::ZERO));
                 }
@@ -794,11 +797,17 @@ impl<B: BusApi> Bridge<B> {
                         }
                     }
                 },
+                _ = tokio::time::sleep_until(fetch_deadline.unwrap_or_else(Instant::now)), if !fetch_done && fetch_deadline.is_some() => {
+                    tracing::warn!(seat = %seat.name(), "inbox fetcher did not stop in time");
+                    fetcher.abort();
+                    rx.close();
+                    fetch_done = true;
+                }
                 out = join(&mut st.running) => {
                     let r = st.running.take().expect("a running turn");
                     self.finish(seat, r, out, &mut st, None).await;
                 }
-                _ = tick.tick() => self.keep_alive(&st).await,
+                _ = tick.tick(), if !stopping => self.keep_alive(&st).await,
                 _ = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {
                     let now = Instant::now();
                     st.busy.retain(|_, until| *until > now);
@@ -820,12 +829,24 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         let _ = fetcher.await;
+        while let Ok(event) = rx.try_recv() {
+            if let Some(d) = event {
+                st.pending.push(Arc::new(d));
+            }
+        }
         let held = st
             .pending
             .drain(..)
             .chain(st.deferred.drain(..).map(|(d, _)| d));
-        for d in held {
-            let _ = d.nak(self.opts.nak_delay).await;
+        let nak_delay = self.opts.nak_delay;
+        let naks = held.map(|d| async move {
+            let _ = d.nak(nak_delay).await;
+        });
+        if tokio::time::timeout(FETCH_STOP_TIMEOUT, futures::future::join_all(naks))
+            .await
+            .is_err()
+        {
+            tracing::warn!(seat = %seat.name(), "timed out returning held deliveries; they will be redelivered");
         }
         #[cfg(test)]
         if end.lost.is_some() {
@@ -1816,6 +1837,8 @@ fn newest<D: DeliveryApi>(ds: Vec<Arc<D>>) -> Vec<Arc<D>> {
 
 /// Short pulls bound sync and shutdown latency without cancelling a pull holding deliveries.
 const FETCH_POLL: Duration = Duration::from_millis(200);
+/// Allow an in-flight pull to hand its deliveries back, even if the hub is down.
+const FETCH_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 async fn fetch_inbox<I: InboxApi>(
     seat: Seat,

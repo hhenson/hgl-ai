@@ -1335,3 +1335,23 @@ fn startup_drains_live_backlog_before_dispatch() {
     );
     assert!(!got.contains("demo-88-review"), "{got}");
 }
+
+#[test]
+fn bridge_shuts_down_when_the_hub_stops() {
+    let d = Scratch::new("shutdown-offline");
+    let Some(mut hub) = Hub::start(&d.0) else {
+        return;
+    };
+    let token = d.0.join("hub.token");
+    std::fs::write(&token, format!("{}\n", hub.token)).unwrap();
+    let (dir, p) = seat_host(&d.0, &hub, &token, "offline", "exit 0");
+    assert!(hgl(&p, &["init"]).output().unwrap().status.success());
+    let bridge = start_bridge(&d.0, &dir, &p);
+    let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
+    until("seat advertised", 20, &log, || {
+        out(&hgl(&p, &["hosts"]).output().unwrap()).contains("w1 implementor/codex")
+    });
+    hub.child.kill().unwrap();
+    hub.child.wait().unwrap();
+    stop_bridge(bridge, &log);
+}
