@@ -1988,7 +1988,7 @@ mod tests {
             crate::nats::render_conf("127.0.0.1", 4222, Path::new("/s"), auth)
         };
         let users = audit(&conf(&crate::nats::Auth::Users(&reg)), &reg).unwrap();
-        assert_eq!(users.layout, Layout::OneAccount { users: 9 });
+        assert_eq!(users.layout, Layout::OneAccount { users: 10 });
         let token = audit(&conf(&crate::nats::Auth::Token("t")), &reg).unwrap();
         assert_eq!(token.layout, Layout::Token);
         let text = conf(&crate::nats::Auth::Accounts(&reg));
