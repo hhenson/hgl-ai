@@ -1703,6 +1703,8 @@ fn write_pattern(t: &Target) -> Option<String> {
     match t {
         Target::Keys { bucket, keys } => Some(format!("$KV.{bucket}.{keys}")),
         Target::Subjects(s) => Some(s.clone()),
+        // No role writes the canary.
+        Target::Canary(bucket) => Some(format!("$KV.{bucket}.>")),
         _ => None,
     }
 }
@@ -1746,7 +1748,7 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
     let buckets: std::collections::BTreeSet<String> = access_table()
         .into_iter()
         .filter_map(|r| match r.target {
-            Target::Keys { bucket, .. } => Some(bucket),
+            Target::Keys { bucket, .. } | Target::Canary(bucket) => Some(bucket),
             _ => None,
         })
         .collect();
@@ -1899,6 +1901,37 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                                 .expect(&what);
                             assert_eq!(pull(&c, 2).await.len(), 2, "a batch: {what}");
                         }
+                    }
+                    Target::Canary(bucket) => {
+                        // Keys by direct get, a lookup by subject; no consumer of any form,
+                        // no listing.
+                        let store = js.get_key_value(bucket).await.expect(&what);
+                        assert_eq!(store.get("seed.a").await.expect(&what).unwrap(), "seed");
+                        let s = js.get_stream(format!("KV_{bucket}")).await.unwrap();
+                        s.get_last_raw_message_by_subject(&format!("$KV.{bucket}.seed.a"))
+                            .await
+                            .expect(&what);
+                        let p = hgl_ai_proto::HUB_API_PREFIX;
+                        let sn = format!("KV_{bucket}");
+                        unanswered(
+                            &conn,
+                            vec![
+                                (
+                                    format!("{p}.CONSUMER.CREATE.{sn}"),
+                                    serde_json::json!({"stream_name": sn, "config": {}}),
+                                ),
+                                (
+                                    format!("{p}.CONSUMER.CREATE.{sn}.x.$KV.{bucket}.seed.a"),
+                                    serde_json::json!({"stream_name": sn, "config": {"name": "x", "filter_subject": format!("$KV.{bucket}.seed.a")}}),
+                                ),
+                                (
+                                    format!("{p}.CONSUMER.DURABLE.CREATE.{sn}.d"),
+                                    serde_json::json!({"stream_name": sn, "config": {"durable_name": "d"}}),
+                                ),
+                                (format!("{p}.CONSUMER.LIST.{sn}"), serde_json::json!({})),
+                            ],
+                        )
+                        .await;
                     }
                     Target::Stream(name)
                     | Target::BySequence(name)
@@ -2328,4 +2361,226 @@ async fn accounts_the_first_user_of_a_role_needs_one_reload() {
 
 fn role_writes_locks(role: Role) -> bool {
     writes_of(role).iter().any(|w| w == "$KV.HGL_LOCKS.>")
+}
+
+/// Write a fixture credential as a host keeps one: mode 0600 from creation.
+fn write_private(path: &std::path::Path, text: &str) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+}
+
+impl Hub {
+    /// A host's configuration with `who`'s credential as its `hub.token`.
+    fn host_cfg(&self, who: &str) -> hgl_ai_config::Config {
+        self.host_cfg_as(who, false)
+    }
+
+    /// [`Hub::host_cfg`], the credential a bare seed when `bare`: no role named.
+    fn host_cfg_as(&self, who: &str, bare: bool) -> hgl_ai_config::Config {
+        let Credential::Nkey { seed, user, role } = self.creds[who].clone() else {
+            unreachable!()
+        };
+        let dir = self.conf.with_file_name(format!("host-{who}-{bare}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("hub.token");
+        if !f.exists() {
+            let text = if bare {
+                seed
+            } else {
+                Credential::render_nkey(&user.unwrap(), &role.unwrap(), &seed)
+            };
+            write_private(&f, &text);
+        }
+        let mut cfg = hgl_ai_config::Config::new("t");
+        cfg.hub.url = self.url.clone();
+        cfg.hub.token_file = f.display().to_string();
+        cfg
+    }
+}
+
+/// `doctor` on both layouts (hgl-ai#146): `hub boundary` fails on one account, where a
+/// write outside each role's rights reaches the canary by the reply route, and passes on
+/// role accounts, where nothing reaches it; `hub` finds every stream and bucket each role
+/// may look up, through the hub API prefix there; `hub clients` reads the live hosts.
+#[tokio::test]
+async fn doctor_boundary_fails_on_one_account_and_passes_on_accounts() {
+    use hgl_ai_install::{BusHub, Hub as _};
+    for accounts in [false, true] {
+        let hub = if accounts {
+            Hub::accounts()
+        } else {
+            Hub::start()
+        };
+        let Some(hub) = hub else { return };
+        let admin = seeded(&hub).await;
+        let canary = format!("KV_{}", hgl_ai_proto::KV_CANARY);
+        let count = || async {
+            let mut s = admin.get_stream(&canary).await.unwrap();
+            s.info().await.unwrap().state.messages
+        };
+        // Evidence that arrives stays: no age limit, no rollup, no purge, no delete; on a
+        // new canary, on one a bucket config made before (an upgrade), and provisioned
+        // again (r6 on #192).
+        let effective = || async {
+            let mut s = admin.get_stream(&canary).await.unwrap();
+            let c = s.info().await.unwrap().config.clone();
+            assert_eq!(c.max_age, Duration::ZERO);
+            assert!(!c.allow_rollup && c.deny_purge && c.deny_delete, "{c:?}");
+        };
+        effective().await;
+        admin.delete_stream(&canary).await.unwrap();
+        admin
+            .create_key_value(async_nats::jetstream::kv::Config {
+                bucket: hgl_ai_proto::KV_CANARY.into(),
+                max_age: Duration::from_secs(7 * 86_400),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            hub.bus("hub-admin").await.provision().await.unwrap();
+            effective().await;
+        }
+        let purge = admin.get_stream(&canary).await.unwrap().purge().await;
+        assert!(purge.is_err(), "{purge:?}");
+        // A consumer left on the canary (an earlier probe's, or anyone's): provisioning
+        // retires it (r6 on #192).
+        admin
+            .get_stream(&canary)
+            .await
+            .unwrap()
+            .create_consumer(consumer::pull::Config {
+                durable_name: Some("left-over".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        hub.bus("hub-admin").await.provision().await.unwrap();
+        let mut left = admin.get_stream(&canary).await.unwrap().consumer_names();
+        assert!(
+            left.next().await.is_none(),
+            "a consumer survived provisioning"
+        );
+        // Concurrent provisions: each lists the same left-over consumers and one retires
+        // each first; on a fresh canary all race to create it. Every call succeeds (r6 on
+        // #192: 3 of 4 failed with 10014).
+        for fresh in [false, true] {
+            if fresh {
+                admin.delete_stream(&canary).await.unwrap();
+            } else {
+                let stream = admin.get_stream(&canary).await.unwrap();
+                for n in 0..8 {
+                    stream
+                        .create_consumer(consumer::pull::Config {
+                            durable_name: Some(format!("left-over-{n}")),
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap();
+                }
+            }
+            let mut buses = Vec::new();
+            for _ in 0..4 {
+                buses.push(hub.bus("hub-admin").await);
+            }
+            let runs = futures::future::join_all(buses.iter().map(|b| b.provision())).await;
+            for r in &runs {
+                assert!(r.is_ok(), "fresh {fresh}: {runs:?}");
+            }
+            effective().await;
+            let mut left = admin.get_stream(&canary).await.unwrap().consumer_names();
+            assert!(left.next().await.is_none(), "fresh {fresh}");
+        }
+        let before = count().await;
+        let doctors: Vec<&str> = ROLE_USERS
+            .iter()
+            .filter(|(r, _)| hgl_ai_install::users::DOCTOR_ROLES.contains(r))
+            .map(|(_, w)| *w)
+            .collect();
+        assert_eq!(doctors.len(), 5);
+        for who in doctors.iter().copied() {
+            let cfg = hub.host_cfg(who);
+            assert_eq!(
+                BusHub.health(&cfg).await.unwrap(),
+                Vec::<String>::new(),
+                "{who}, accounts {accounts}"
+            );
+            let b = BusHub.boundary(&cfg).await.unwrap().unwrap();
+            assert_eq!(b.accounts, accounts, "{who}");
+            let want: &[&str] = if accounts {
+                &[]
+            } else {
+                &["by the reply route"]
+            };
+            assert_eq!(b.wrote, want, "{who}, accounts {accounts}");
+        }
+        let after = count().await;
+        if accounts {
+            assert_eq!(after, before, "nothing arrived");
+        } else {
+            assert_eq!(after, before + doctors.len() as u64);
+        }
+        // The screen roles have no canary grant: their probe cannot run, never a pass.
+        for who in ["screen", "screen-rules"] {
+            let r = BusHub.boundary(&hub.host_cfg(who)).await;
+            assert!(r.is_err(), "{who}, accounts {accounts}: {r:?}");
+        }
+        assert_eq!(BusHub.boundary(&hub.host_cfg("hub-admin")).await, Ok(None));
+        // A bare seed names no role: `hub` checks what every role may look up. In a role
+        // account it is no admin and is tried; in one account (or a bare admin seed, in
+        // `HUB`) it may be the admin's and is not (r6 on #192).
+        let bare = hub.host_cfg_as("build-1", true);
+        assert_eq!(BusHub.health(&bare).await.unwrap(), Vec::<String>::new());
+        match BusHub.boundary(&bare).await {
+            Ok(Some(b)) if accounts => assert!(b.wrote.is_empty(), "{b:?}"),
+            Err(e) if !accounts => assert!(e.contains("names no role"), "{e}"),
+            other => panic!("accounts {accounts}: {other:?}"),
+        }
+        let bare_admin = hub.host_cfg_as("hub-admin", true);
+        let r = BusHub.boundary(&bare_admin).await;
+        assert!(matches!(&r, Err(e) if e.contains("names no role")), "{r:?}");
+        assert_eq!(count().await, after, "no untried credential wrote");
+        // The viewer, on one account (its account is hgl-ai#148): it reads the canary back,
+        // so the reply route it can still take is seen.
+        if !accounts {
+            let b = BusHub.boundary(&hub.host_cfg("viewer")).await;
+            assert_eq!(
+                b.map(|b| b.map(|b| b.wrote)),
+                Ok(Some(vec!["by the reply route"])),
+                "viewer"
+            );
+        }
+
+        let rec = |host: &str, accounts_capable| hgl_ai_proto::HostRecord {
+            host: host.into(),
+            seats: Vec::new(),
+            memcap_gb: 1,
+            work_root_free_gb: 1,
+            updated_at: hgl_ai_proto::utc_now_stamp(),
+            accounts_capable,
+        };
+        let seat = hub.bus("build-1").await;
+        seat.host_put(&rec("build-1", true)).await.unwrap();
+        seat.host_put(&rec("old-1", false)).await.unwrap();
+        let mut hosts: Vec<(String, bool)> = BusHub
+            .hosts(&hub.host_cfg("hub-coord"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.host, h.accounts_capable))
+            .collect();
+        hosts.sort();
+        assert_eq!(
+            hosts,
+            [("build-1".to_string(), true), ("old-1".to_string(), false)]
+        );
+    }
 }

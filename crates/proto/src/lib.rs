@@ -58,6 +58,10 @@ pub const VIEWER_INBOX: &str = "_INBOX_VIEWER";
 pub const VIEWER_STATE_KEYS: [&str; 6] = ["prs", "backlog", "landed.log", "tasks", "mode", "hold"];
 /// The Slack adapter's delivery state and thread mappings.
 pub const KV_SLACK: &str = "HGL_SLACK";
+/// A bucket no hub role may write and every role reads: `doctor` (`hub boundary`) tries a
+/// write there that its role must not have, to detect one that arrives (hgl-ai#146).
+pub const KV_CANARY: &str = "HGL_CANARY";
+
 /// Last Slack adapter startup result, readable by doctor.
 pub const SLACK_STARTUP_KEY: &str = "slack.startup";
 /// Rules and decision records for the screen.

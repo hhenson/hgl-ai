@@ -59,10 +59,10 @@ use async_nats::jetstream::{self, AckKind, context::Publish, kv, stream};
 use futures::StreamExt;
 use hgl_ai_config::Config;
 use hgl_ai_proto::{
-    BROADCAST, CONSOLE_PREFIX, EndedRecord, HUB_API_PREFIX, HostRecord, KV_CONSOLE, KV_ENDED,
-    KV_HOSTS, KV_LOCKS, KV_METRICS, KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE,
-    LockRecord, Note, OWNER_PREFIX, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE, SUBJECT_PREFIX, Seat,
-    TaskKey, TreeRecord, USAGE_PREFIX, ended_key, utc_now_stamp,
+    BROADCAST, CONSOLE_PREFIX, EndedRecord, HUB_API_PREFIX, HostRecord, KV_CANARY, KV_CONSOLE,
+    KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES,
+    KV_USAGE, LockRecord, Note, OWNER_PREFIX, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
+    SUBJECT_PREFIX, Seat, TaskKey, TreeRecord, USAGE_PREFIX, ended_key, utc_now_stamp,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -610,6 +610,74 @@ impl Bus {
                 })
                 .await
                 .map_err(|e| nats(&format!("provisioning bucket {bucket}"), e))?;
+        }
+        self.provision_canary().await?;
+        Ok(())
+    }
+
+    /// `HGL_CANARY` (`doctor`, `hub boundary`): a bucket no role writes, which stays empty
+    /// while the hub holds role boundaries. A forbidden write that arrives is evidence: no
+    /// age limit, no rollup and no purge, so nothing but the admin's stream delete takes
+    /// it away (r6 on #192). Created as a bucket, then its stream set so, on creation and
+    /// on upgrade alike (a bucket update would turn rollups back on).
+    async fn provision_canary(&self) -> Result<()> {
+        let name = format!("KV_{KV_CANARY}");
+        let config = match self.js.get_stream(&name).await {
+            Ok(s) => s.cached_info().config.clone(),
+            Err(_) => {
+                // Another provision may have made it meanwhile, and set it so: a create
+                // that fails on a stream that is there is that one's (r6 on #192).
+                let created = self
+                    .js
+                    .create_key_value(kv::Config {
+                        bucket: KV_CANARY.to_string(),
+                        storage: stream::StorageType::File,
+                        history: 1,
+                        ..Default::default()
+                    })
+                    .await;
+                match (self.js.get_stream(&name).await, created) {
+                    (Ok(s), _) => s.cached_info().config.clone(),
+                    (Err(_), Err(e)) => {
+                        return Err(nats(&format!("provisioning bucket {KV_CANARY}"), e));
+                    }
+                    (Err(e), Ok(_)) => return Err(missing(&format!("stream {name}"), e)),
+                }
+            }
+        };
+        let mut want = config.clone();
+        want.description = Some("hgl-ai role boundary canary; no role writes it".to_string());
+        want.max_messages_per_subject = 1;
+        want.max_age = Duration::ZERO;
+        want.max_message_size = MAX_VALUE_BYTES as i32;
+        want.allow_rollup = false;
+        want.deny_purge = true;
+        want.deny_delete = true;
+        if want != config {
+            self.js
+                .update_stream(want)
+                .await
+                .map_err(|e| nats(&format!("provisioning bucket {KV_CANARY}"), e))?;
+        }
+        // No role makes a consumer here any more: retire any left from before (an earlier
+        // probe's, or anyone's), so none reads on unseen (r6 on #192).
+        let stream = self
+            .js
+            .get_stream(&name)
+            .await
+            .map_err(|e| missing(&format!("stream {name}"), e))?;
+        let mut names = stream.consumer_names();
+        let mut stale = Vec::new();
+        while let Some(n) = names.next().await {
+            stale.push(n.map_err(|e| nats(&format!("listing the consumers of {name}"), e))?);
+        }
+        // One another provision retired meanwhile is retired (r6 on #192).
+        for n in stale {
+            match stream.delete_consumer(&n).await {
+                Ok(_) => {}
+                Err(e) if consumer_gone(&e) => {}
+                Err(e) => return Err(nats(&format!("retiring the consumer {name}/{n}"), e)),
+            }
         }
         Ok(())
     }
@@ -2004,6 +2072,15 @@ fn check_kv_key(key: &str) -> Result<()> {
 
 fn nats(what: &str, e: impl std::fmt::Display) -> BusError {
     BusError::Nats(format!("{what}: {e}"))
+}
+
+/// A consumer delete refused because the consumer is gone (JetStream 10014).
+fn consumer_gone(e: &async_nats::jetstream::stream::ConsumerError) -> bool {
+    matches!(
+        e.kind(),
+        async_nats::jetstream::stream::ConsumerErrorKind::JetStream(j)
+            if j.error_code() == async_nats::jetstream::ErrorCode::CONSUMER_NOT_FOUND
+    )
 }
 
 /// A lookup error, with a hint when the stream or bucket was never provisioned.

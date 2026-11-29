@@ -176,6 +176,22 @@ older hub too), then rerun `hgl-ai server install`; until then `doctor` on the h
 services (rerun `hgl-ai client install`, which restarts them): a running process keeps
 the shared inbox until it restarts.
 
+`doctor` checks the role boundaries (hgl-ai#141):
+
+- `hub boundary` (every host): tries writes to `HGL_CANARY`, which no role may make,
+  directly and as a JetStream reply subject, and reports one that arrives. That is a
+  breach detector, never proof of isolation:
+  - a write seen fails on role accounts;
+  - one account warns until the cutover (hgl-ai#147);
+  - `ok` only on the hub, when it serves role accounts and `nats.conf` passes the account
+    audit;
+  - elsewhere it warns "cannot test".
+- `hub accounts` (the hub): `nats.conf` against the registry: each role's users in its
+  own account, the admin alone in `HUB`, no stream exports, no export wider than the
+  access table, imports within it. Users in one account warn.
+- `hub clients` (the hub): live hosts whose client cannot use role accounts yet.
+- `hub` looks up only the streams and buckets the host's role may read.
+
 ```sh
 hgl-ai server user add build-1 --role seat         # writes hub-users/build-1.cred
 hgl-ai server user add build-2 --role seat --nkey U...   # a host's own key; no secret here
