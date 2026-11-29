@@ -1376,3 +1376,41 @@ run = '''printf '%s\n%s\n' "$TMPDIR" "$CARGO_TARGET_DIR"'''
         )
     );
 }
+
+#[test]
+fn build_watch_wrapper_omits_a_blank_watermark() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("watch-watermark");
+    let data = scratch.0.join("hgl-ai");
+    std::fs::create_dir(&data).unwrap();
+    let bin = scratch.0.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let stub = bin.join("hgl-ai");
+    std::fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut paths = vec![bin];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let path = std::env::join_paths(paths).unwrap();
+    let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/hgl-buildwatch");
+    for (contents, expected) in [
+        (None, "build\nwatch\n"),
+        (Some(""), "build\nwatch\n"),
+        (Some("\n"), "build\nwatch\n"),
+        (Some(" \t\n"), "build\nwatch\n"),
+        (
+            Some("20261129-090948-b4dfc5\n"),
+            "build\nwatch\n--after\n20261129-090948-b4dfc5\n",
+        ),
+    ] {
+        if let Some(contents) = contents {
+            std::fs::write(data.join("buildwatch.last"), contents).unwrap();
+        }
+        let output = Command::new(&wrapper)
+            .env("XDG_DATA_HOME", &scratch.0)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    }
+}
