@@ -176,6 +176,8 @@ pub enum Create {
 struct Naming<'a> {
     note_line: &'a str,
     issue_title: &'a dyn Fn() -> Option<String>,
+    /// Made after an interrupted removal: a branch of its own starts from the task head.
+    recovered: bool,
 }
 
 /// A tree that exists after [`Trees::create`].
@@ -343,10 +345,11 @@ impl Trees {
             });
         }
         let clone = self.ensure_clone(&task.repo)?;
-        if dir.join(REMOVING_FILE).is_file() {
+        let recovered = dir.join(REMOVING_FILE).is_file();
+        if recovered {
             // A removal that stopped part way (hgl-ai#89): finished first, its local branch
-            // deleted, so the tree is made anew from what was just fetched, as after a
-            // removal that finished. Refused again, nothing is made.
+            // deleted (unless another tree has taken it since), so the tree is made anew
+            // from the task head just fetched. Refused again, nothing is made.
             let dir = self.layout.confine_existing(&dir)?;
             self.remove_locked(seat, task, review, &dir)
                 .map_err(|e| TreeError::Invalid(format!("finishing an earlier removal: {e}")))?;
@@ -368,6 +371,7 @@ impl Trees {
                 Naming {
                     note_line: title,
                     issue_title,
+                    recovered,
                 },
                 base.as_deref(),
             ),
@@ -406,6 +410,7 @@ impl Trees {
         let Naming {
             note_line,
             issue_title,
+            recovered,
         } = naming;
         let src = dir.join("src");
         let prefix = &self.github.branch_prefix;
@@ -447,16 +452,18 @@ impl Trees {
             // seat, ROLE-15): this one takes a local branch of its own, so neither moves the
             // other's HEAD (hgl-ai#55). It starts from the pushed branch when that has the
             // other's commits, else from the other's (its unpushed work follows), and pushes
-            // to the task's branch.
+            // to the task's branch. Made after an interrupted removal it starts from the
+            // pushed branch whatever the other has: the task head (hgl-ai#89).
             let own = format!("{branch}@{seat}");
             tracing::info!(%branch, %own, other = %other.display(), "the branch is checked out in another tree of this host; taking a local branch of its own");
             if !locals.contains(&own) {
                 let tracking = format!("refs/remotes/origin/{branch}");
                 let pushed = on_remote.is_some()
                     && self.has_commit(clone, &tracking)?
-                    && self
-                        .git
-                        .check(clone, ["merge-base", "--is-ancestor", &branch, &tracking])?;
+                    && (recovered
+                        || self
+                            .git
+                            .check(clone, ["merge-base", "--is-ancestor", &branch, &tracking])?);
                 let from = if pushed {
                     tracking.as_str()
                 } else {
@@ -711,9 +718,16 @@ impl Trees {
             let _ = self.git.output(clone, ["worktree", "prune"])?;
             if let Some(b) = file.as_ref().and_then(|f| f.local()) {
                 let r = format!("refs/heads/{b}");
-                if self
-                    .git
-                    .check(clone, ["show-ref", "--verify", "--quiet", &r])?
+                // Its own worktree is gone: a tree that has it checked out now took it over
+                // after an interrupted removal (hgl-ai#89), and keeps it.
+                let taken = self.checked_out_at(clone, b)?;
+                if let Some(t) = &taken {
+                    tracing::info!(branch = %b, by = %t.display(), "the local branch is another tree's now; kept");
+                }
+                if taken.is_none()
+                    && self
+                        .git
+                        .check(clone, ["show-ref", "--verify", "--quiet", &r])?
                 {
                     let out = self.git.output(clone, ["branch", "-D", b])?;
                     if !out.ok {
@@ -819,6 +833,28 @@ impl Trees {
         }
         let dir = self.layout.salvage_dir();
         mkdir(&dir)?;
+        // A removal tried again before it could finish (hgl-ai#89) finds the same changes:
+        // the patch already written stands. All but the first line (its time) compared.
+        let who = format!(
+            "# hgl-ai salvage of {seat} {}#{} at ",
+            task.repo, task.issue
+        );
+        let body = |p: &[u8]| -> Option<Vec<u8>> {
+            let nl = p.iter().position(|b| *b == b'\n')?;
+            p.starts_with(who.as_bytes()).then(|| p[nl..].to_vec())
+        };
+        let ours = body(&patch);
+        let prefix = format!("{seat}-{}-{}-", task.repo, task.issue);
+        for e in read_dir(&dir)? {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with(&prefix) && name.ends_with(".patch")) {
+                continue;
+            }
+            let p = e.path();
+            if std::fs::read(&p).ok().as_deref().and_then(body) == ours {
+                return Ok(Some(p));
+            }
+        }
         let stem = format!("{seat}-{}-{}-{now}", task.repo, task.issue);
         let mut path = dir.join(format!("{stem}.patch"));
         let mut n = 2;

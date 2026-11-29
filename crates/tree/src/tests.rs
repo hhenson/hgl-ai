@@ -1191,3 +1191,116 @@ fn a_record_that_cannot_be_set_aside_leaves_the_tree_whole() {
     assert!(c.reused);
     assert_eq!(status(&e, &c.dir.join("src")), "");
 }
+
+/// r6's finding 1 at 49b55e49: after w2's interrupted removal, w1 commits privately on its
+/// divergent branch. w2's tree made anew starts from the task head w2 pushed, not from
+/// w1's private commit.
+#[test]
+fn a_tree_made_after_an_interrupted_removal_starts_from_the_task_head() {
+    let e = env();
+    let (_w1, src1, src2, branch) = two_trees(&e, 95);
+    let pushed = commit(&e.git, &src2, "w2.txt", "w2\n", "w2 pushes");
+    push(&e, &src2, &branch);
+    let own = format!("{branch}@w2");
+    let ref_lock = e
+        .root
+        .join(format!("work/clones/demo/refs/heads/{own}.lock"));
+    std::fs::write(&ref_lock, "").unwrap();
+    assert!(e.trees.remove(&seat("w2"), &task(95), false).is_err());
+    let private = commit(&e.git, &src1, "w1.txt", "w1 private\n", "w1 private");
+    std::fs::remove_file(&ref_lock).unwrap();
+    let c = e
+        .trees
+        .create(&seat("w2"), &task(95), &implement("Paths"))
+        .unwrap();
+    let src = c.dir.join("src");
+    assert_eq!(c.file.local(), Some(own.as_str()));
+    assert_eq!(head(&e, &src), pushed, "the task head");
+    assert_eq!(head(&e, &src1), private, "w1's own branch untouched");
+}
+
+/// r6's finding 2 at 49b55e49: w1's removal is interrupted with the task's branch locked;
+/// w2 then takes that branch and pushes. A handoff back to w1 keeps w2's branch and gives
+/// w1 a local branch of its own at the task head.
+#[test]
+fn a_handoff_back_after_an_interrupted_removal_keeps_the_new_owners_branch() {
+    let e = env();
+    let w1 = e
+        .trees
+        .create(&seat("w1"), &task(94), &implement("Back"))
+        .unwrap();
+    let src1 = w1.dir.join("src");
+    let branch = w1.file.branch.clone().unwrap();
+    commit(&e.git, &src1, "a.txt", "w1\n", "w1's work");
+    push(&e, &src1, &branch);
+    let ref_lock = e
+        .root
+        .join(format!("work/clones/demo/refs/heads/{branch}.lock"));
+    std::fs::create_dir_all(ref_lock.parent().unwrap()).unwrap();
+    std::fs::write(&ref_lock, "").unwrap();
+    assert!(e.trees.remove(&seat("w1"), &task(94), false).is_err());
+    std::fs::remove_file(&ref_lock).unwrap();
+    let w2 = e
+        .trees
+        .create(&seat("w2"), &task(94), &implement("Back"))
+        .unwrap();
+    let src2 = w2.dir.join("src");
+    assert_eq!(w2.file.local(), Some(branch.as_str()), "w2 took the branch");
+    let theirs = commit(&e.git, &src2, "b.txt", "w2\n", "w2's work");
+    push(&e, &src2, &branch);
+    let back = e
+        .trees
+        .create(&seat("w1"), &task(94), &implement("Back"))
+        .unwrap();
+    let own = format!("{branch}@w1");
+    assert_eq!(back.file.local(), Some(own.as_str()));
+    assert_eq!(head(&e, &back.dir.join("src")), theirs, "the task head");
+    assert_eq!(
+        e.git
+            .run(&src2, ["branch", "--show-current"])
+            .unwrap()
+            .trim(),
+        branch,
+        "w2 keeps its branch"
+    );
+    assert_eq!(head(&e, &src2), theirs);
+}
+
+/// r6's finding 3 at 49b55e49: removals tried again while the record cannot be set aside
+/// write the unchanged salvage once.
+#[test]
+fn a_removal_tried_again_writes_unchanged_salvage_once() {
+    let e = env();
+    let (_w1, _src1, src2, _branch) = two_trees(&e, 93);
+    std::fs::write(src2.join("dirty.txt"), "unsaved\n").unwrap();
+    let dir = e.root.join("work/w2/demo-93");
+    let obstruction = dir.join(REMOVING_FILE);
+    std::fs::create_dir_all(obstruction.join("x")).unwrap();
+    for _ in 0..3 {
+        assert!(e.trees.remove(&seat("w2"), &task(93), false).is_err());
+    }
+    let patches = || -> Vec<PathBuf> {
+        std::fs::read_dir(e.root.join("work/salvage"))
+            .unwrap()
+            .map(|d| d.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("w2-demo-93-")
+            })
+            .collect()
+    };
+    assert_eq!(patches().len(), 1, "{:?}", patches());
+    // A change since is saved anew.
+    std::fs::write(src2.join("dirty.txt"), "changed\n").unwrap();
+    assert!(e.trees.remove(&seat("w2"), &task(93), false).is_err());
+    assert_eq!(patches().len(), 2, "{:?}", patches());
+    std::fs::remove_dir_all(&obstruction).unwrap();
+    let rm = e
+        .trees
+        .remove(&seat("w2"), &task(93), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(patches().len(), 2, "the last one reused: {:?}", rm.salvage);
+}

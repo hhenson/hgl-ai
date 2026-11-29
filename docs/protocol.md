@@ -256,8 +256,9 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   receipt, tried again every 5 min until it works, and reported then; a later note
   of the task that runs a turn there takes the tree over instead. A tree whose removal
   stopped part way is not taken over: the next create finishes the removal, its local
-  branch included, and makes the tree anew from the fetched remote; refused, the note is
-  held.
+  branch included unless another tree has it checked out now, and makes the tree anew
+  from the fetched task head; refused, the note is held. A salvage unchanged since the
+  last try is not written again.
 - **PROTO-15 — Leftovers are visible.** `hgl-ai tree list --stale` lists
   trees whose issue is closed or that are older than `stale_after` (default
   3 days). The bridge posts that list and the disk use of `work_root` to the
