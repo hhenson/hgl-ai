@@ -982,6 +982,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         note.head = Some(reviewed.clone());
         bus.send(&note).await.unwrap();
         let mut scripted = FakeGh::default()
+            .approved_landing(&s.full(repo), &head, &main, &tiered_pr(&s, &head, &main, &["tier-2"]).to_string())
             .on("pulls/7/merge-async", MERGED_ASYNC)
             .on("pulls/7/files", &fixture("pr-files.json"))
             .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
