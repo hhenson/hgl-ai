@@ -93,8 +93,20 @@ async fn owner_history_and_durable_feeds(layout: Layout) {
         .subscribe(format!("$JS.API.STREAM.MSG.GET.{STREAM_OWNER}"))
         .await
         .unwrap();
-    client.flush().await.unwrap();
-    for reader in [&seat, &coord, &console, &slack] {
+    // Observe a lookup from the subscribing client to confirm the subscription is live.
+    stream.get_raw_message(first).await.unwrap();
+    let start = tokio::time::timeout(LONG, requests.next())
+        .await
+        .expect("waiting for the history request observer to start")
+        .unwrap();
+    let fields: serde_json::Value = serde_json::from_slice(&start.payload).unwrap();
+    assert_eq!(fields["seq"].as_u64(), Some(first));
+    for (role, reader) in [
+        ("seat", &seat),
+        ("coord", &coord),
+        ("console", &console),
+        ("slack", &slack),
+    ] {
         assert_eq!(
             reader
                 .history_filtered(STREAM_OWNER, filters.clone(), epoch, 2)
@@ -104,23 +116,35 @@ async fn owner_history_and_durable_feeds(layout: Layout) {
                 .map(|m| m.seq)
                 .collect::<Vec<_>>(),
             [reply, last],
+            "history for {role}",
+        );
+        // The same reader connection sends this marker after its history lookups.
+        // Wait until the observer sees it before counting the reads for this role.
+        let marker = reader.owner_event_last(status).await.unwrap().unwrap();
+        assert_eq!(marker.seq, last);
+        let count = tokio::time::timeout(LONG, async {
+            let mut count = 0;
+            while let Some(request) = requests.next().await {
+                let fields: serde_json::Value = serde_json::from_slice(&request.payload).unwrap();
+                if fields["last_by_subj"].as_str() == Some(status) {
+                    return count;
+                }
+                let filter = fields["next_by_subj"]
+                    .as_str()
+                    .expect("history request has a subject filter");
+                assert!(filters.iter().any(|f| f == filter), "{filter}");
+                count += 1;
+            }
+            panic!("history request observer closed before the marker for {role}");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("waiting for history requests for {role}"));
+        assert_eq!(
+            count, 6,
+            "matching reads for {role} despite unrelated events"
         );
     }
-    client.flush().await.unwrap();
     requests.unsubscribe().await.unwrap();
-    let mut count = 0;
-    while let Some(request) = requests.next().await {
-        let fields: serde_json::Value = serde_json::from_slice(&request.payload).unwrap();
-        let filter = fields["next_by_subj"]
-            .as_str()
-            .expect("history request has a subject filter");
-        assert!(filters.iter().any(|f| f == filter), "{filter}");
-        count += 1;
-    }
-    assert_eq!(
-        count, 24,
-        "six matching reads per role, regardless of unrelated events"
-    );
     let latest = console.owner_event_last(status).await.unwrap().unwrap();
     assert_eq!(latest.seq, last);
     let mut window = Vec::new();
