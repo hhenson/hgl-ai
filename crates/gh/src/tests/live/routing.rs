@@ -35,6 +35,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
             runtime: Runtime::Agy,
             family,
             model: family.to_string(),
+            effort: None,
             turn: None,
         })
         .collect(),
@@ -412,6 +413,7 @@ async fn routing_replans_unsent_reviews_on_recovery() {
             runtime: Runtime::Agy,
             family: Family::Claude,
             model: "test".into(),
+            effort: None,
             turn: None,
         }],
         memcap_gb: 64,

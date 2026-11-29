@@ -181,6 +181,8 @@ async fn startup_report_and_heartbeat() {
     assert_eq!(host.memcap_gb, 96, "the default turn cap");
     assert_eq!(host.work_root_free_gb, 1000);
     assert_eq!(host.seats[0].seat.as_str(), "r1");
+    assert_eq!(host.seats[0].effort.as_deref(), Some("xhigh"));
+    assert_eq!(host.seats[1].effort.as_deref(), Some("high"));
     assert_eq!(
         (host.seats[1].seat.as_str(), host.seats[1].family),
         ("w1", Family::Gpt)

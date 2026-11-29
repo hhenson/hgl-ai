@@ -751,6 +751,7 @@ fn overlapping_bridge_snapshots_do_not_make_the_same_sender_ambiguous() {
             family: hgl_ai_proto::Family::Gpt,
             runtime: Runtime::Codex,
             model: "example".into(),
+            effort: None,
             turn: None,
         }],
         memcap_gb: 1,
