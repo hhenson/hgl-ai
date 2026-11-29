@@ -230,6 +230,51 @@ pub async fn author_merge_valid(
             _ => return Err(Error::Invalid("git merge-base failed".into())),
         }
     }
+    // Follow the branch's first-parent lineage; every new commit must be a
+    // merge of a commit already reachable from the requested predecessor.
+    let lineage = run(
+        path,
+        &["rev-list", "--first-parent", "--parents", head, "--"],
+        None,
+    )
+    .await?;
+    if !lineage.status.success() {
+        return Err(Error::Invalid("git rev-list failed".into()));
+    }
+    let lineage = String::from_utf8(lineage.stdout)
+        .map_err(|_| Error::Invalid("git rev-list gave invalid output".into()))?;
+    let mut found_from = false;
+    let mut found_own = false;
+    for line in lineage.lines() {
+        let parts: Vec<_> = line.split_whitespace().collect();
+        if parts.first() == Some(&from) {
+            found_from = true;
+        }
+        if parts.first() == Some(&own) {
+            found_own = true;
+        }
+        if !found_from {
+            if parts.len() != 3 || parts[1] == parts[2] {
+                return Ok(false);
+            }
+            match run(
+                path,
+                &["merge-base", "--is-ancestor", parts[2], ahead],
+                None,
+            )
+            .await?
+            .status
+            .code()
+            {
+                Some(0) => (),
+                Some(1) => return Ok(false),
+                _ => return Err(Error::Invalid("git merge-base failed".into())),
+            }
+        }
+    }
+    if !found_from || !found_own {
+        return Ok(false);
+    }
     let range = format!("{own}..{head}");
     let exclude = format!("^{ahead}");
     let out = run(
@@ -591,6 +636,16 @@ mod tests {
                 .await
                 .unwrap()
         );
+        // A foxtrot has both commits as ancestors but reverses the branch lineage.
+        repo.git(&["switch", "-qc", "foxtrot", &ahead]);
+        repo.git(&["merge", "--no-ff", "-qm", "foxtrot", &own]);
+        let foxtrot = repo.git(&["rev-parse", "HEAD"]);
+        assert!(
+            !author_merge_valid(url, &own, &own, &foxtrot, &ahead)
+                .await
+                .unwrap()
+        );
+        repo.git(&["switch", "-q", "car"]);
         let extra = repo.commit("extra", "extra");
         assert!(
             !author_merge_valid(url, &own, &own, &extra, &ahead)

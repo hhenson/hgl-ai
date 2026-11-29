@@ -304,6 +304,7 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
         .get(index)
         .cloned()
         .ok_or_else(|| Error::Invalid("train car missing".into()))?;
+    check_removal(bus, repo, car.pr, lock).await?;
     if car.rebuild {
         return Err(Error::Invalid("train car requires rebuild".into()));
     }
@@ -403,11 +404,7 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
             }
             saved.head = pr.head;
             saved.ahead = Some(ahead.to_string());
-            saved.merge = Some(if tool && !saved.unproven {
-                MergeKind::Tool
-            } else {
-                MergeKind::Author
-            });
+            saved.merge = Some(MergeKind::Tool);
             snapshot.train.pending = None;
             write(bus, repo, lock, snapshot).await?;
         }
@@ -524,6 +521,7 @@ pub async fn rebuild_reset<G: crate::exec::Gh>(
         .get(index)
         .cloned()
         .ok_or_else(|| Error::Invalid("train car missing".into()))?;
+    check_removal(bus, repo, car.pr, lock).await?;
     if !car.rebuild {
         return Err(Error::Invalid("train car does not require rebuild".into()));
     }
@@ -568,19 +566,9 @@ pub async fn rebuild_reset<G: crate::exec::Gh>(
         return Err(Error::Invalid("train reset refused: branch moved".into()));
     }
     if car.unproven {
-        if snapshot.train.pending.is_some() {
-            return Err(Error::Invalid(
-                "unproven reset intent requires controller intervention".into(),
-            ));
-        }
-        let saved = &mut snapshot.train.cars[index];
-        saved.rebuild = false;
-        saved.ahead = None;
-        saved.asked = None;
-        saved.asked_at = None;
-        saved.review_asked = None;
-        write(bus, repo, lock, snapshot).await?;
-        return Ok(());
+        return Err(Error::Invalid(
+            "train rebuild requires controller intervention for an unproven merge".into(),
+        ));
     }
     if !history::reset_proven(url, &car.own, &car.head, &car.tool_merges).await? {
         return Err(Error::Invalid("train reset provenance not proven".into()));
@@ -635,6 +623,7 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
         .get(index)
         .cloned()
         .ok_or_else(|| Error::Invalid("train car missing".into()))?;
+    check_removal(bus, repo, car.pr, lock).await?;
     hgl_ai_proto::check_head(&car.head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     let pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
     let actual_ahead = if index == 0 {
@@ -1032,10 +1021,7 @@ pub async fn adopt_author<G: crate::exec::Gh>(
 /// same repository lock used by landing while this check and removal run.
 pub(crate) async fn check_removal(bus: &Bus, repo: &str, pr: u64, lock: &LandLock) -> Result<()> {
     lock.confirm("train landing-record check").await?;
-    if crate::progress::record_exists(bus, repo, pr)
-        .await
-        .unwrap_or(true)
-    {
+    if crate::progress::record_exists(bus, repo, pr).await? {
         return Err(Error::Invalid(
             "train car has a landing record or its state is unavailable".into(),
         ));
@@ -1457,7 +1443,7 @@ pub async fn retire_moved<G: crate::exec::Gh>(
     snapshot.train.left.push(Left {
         pr: car.pr,
         why: "head changed".into(),
-        at: hgl_ai_proto::utc_now_stamp(),
+        at: car.ready_at,
     });
     snapshot.train.pending = None;
     write(bus, repo, lock, snapshot).await?;
@@ -2023,10 +2009,7 @@ pub async fn drop_car(bus: &Bus, repo: &str, pr: u64, dry_run: bool) -> Result<b
         if !snapshot.train.cars.iter().any(|car| car.pr == pr) {
             return Ok(false);
         }
-        if crate::progress::record_exists(bus, repo, pr)
-            .await
-            .unwrap_or(true)
-        {
+        if crate::progress::record_exists(bus, repo, pr).await? {
             return Err(Error::Invalid(
                 "train car has a landing record or its state is unavailable".into(),
             ));

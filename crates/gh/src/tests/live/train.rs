@@ -450,7 +450,7 @@ async fn merge_recovery_proves_tree_parents_and_recorded_response() {
 }
 
 #[tokio::test]
-async fn unproven_merge_is_never_reset_and_rebuilds_on_top() {
+async fn unproven_merge_is_never_reset_or_propagated() {
     let Some(h) = hub() else { return };
     let dir = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| -> String {
@@ -553,14 +553,16 @@ async fn unproven_merge_is_never_reset_and_rebuilds_on_top() {
     assert!(snap.train.pending.is_none());
     assert_eq!(snap.train.cars[0].head, merged);
     assert!(snap.train.cars[0].unproven);
-    assert_eq!(snap.train.cars[0].merge, Some(train::MergeKind::Author));
+    assert_eq!(snap.train.cars[0].merge, Some(train::MergeKind::Tool));
     assert!(snap.train.cars[0].tool_merges.is_empty());
     snap.train.cars[0].rebuild = true;
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
-    train::rebuild_reset(&after, &s, &b, "alpha", &lock, &mut snap, 0, url)
-        .await
-        .unwrap();
-    assert!(!snap.train.cars[0].rebuild);
+    assert!(
+        train::rebuild_reset(&after, &s, &b, "alpha", &lock, &mut snap, 0, url)
+            .await
+            .is_err()
+    );
+    assert!(snap.train.cars[0].rebuild);
     assert_eq!(snap.train.cars[0].head, merged);
     let remote_head = Command::new("git")
         .args(["--git-dir", url, "rev-parse", "refs/heads/car"])
@@ -570,37 +572,6 @@ async fn unproven_merge_is_never_reset_and_rebuilds_on_top() {
         String::from_utf8(remote_head.stdout).unwrap().trim(),
         merged
     );
-    git(&["switch", "-q", "main"]);
-    std::fs::write(dir.path().join("next"), "next").unwrap();
-    git(&["add", "."]);
-    git(&["commit", "-qm", "next"]);
-    let next = git(&["rev-parse", "HEAD"]);
-    git(&["push", "-q", url, "main"]);
-    let new_main = serde_json::json!({"object":{"sha":next}}).to_string();
-    let next_gh = FakeGh::default()
-        .on(
-            "-X POST",
-            &serde_json::json!({"sha":"d".repeat(40)}).to_string(),
-        )
-        .on("pulls/7", &pr(&merged))
-        .on("git/ref/heads/main", &new_main);
-    train::merge_car(
-        &next_gh,
-        &s,
-        &b,
-        "alpha",
-        &lock,
-        &mut snap,
-        0,
-        &next,
-        url,
-        false,
-        &AllowMerge,
-    )
-    .await
-    .unwrap();
-    assert_eq!(snap.train.pending.as_ref().unwrap().from, merged);
-    assert!(next_gh.calls().iter().any(|c| c.contains("-X POST")));
     lock.release().await;
 }
 
@@ -831,6 +802,7 @@ async fn train_step_does_not_call_github_while_held() {
     let b = bus(&h).await;
     let mut s = settings();
     s.repos.push("alpha".into());
+    s.gates.entry("alpha".into()).or_default().train = true;
     store::put_latest(&b, state::KEY_HOLD, "waiting for rate limit")
         .await
         .unwrap();
@@ -1037,6 +1009,7 @@ async fn dry_run_predicts_three_car_train_without_writes() {
     let b = bus(&h).await;
     let mut s = settings();
     s.repos.push("alpha".into());
+    s.gates.entry("alpha".into()).or_default().train = true;
     let pr = |n: u64, head: &str| {
         serde_json::json!({"number":n,"state":"open","merged":false,"head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string()
     };

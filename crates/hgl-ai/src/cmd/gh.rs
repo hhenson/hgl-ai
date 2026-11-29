@@ -48,7 +48,7 @@ enum Cmd {
     Train {
         /// Repository to advance.
         repo: Option<String>,
-        #[arg(long)]
+        #[arg(long, global = true)]
         dry_run: bool,
         #[command(subcommand)]
         cmd: Option<TrainCmd>,
@@ -79,12 +79,7 @@ enum TrainCmd {
     /// Show each car and its gate result.
     Status { repo: String },
     /// Remove a car and mark following cars for rebuild.
-    Drop {
-        repo: String,
-        pr: u64,
-        #[arg(long)]
-        dry_run: bool,
-    },
+    Drop { repo: String, pr: u64 },
 }
 
 #[derive(clap::Subcommand)]
@@ -484,7 +479,7 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let s = Settings::from_config(&cfg)?;
     let gh = if matches!(args.cmd.as_ref(), Cmd::Bot { .. }) {
         GhCli::default()
-    } else if matches!(*args.cmd, Cmd::Coord { .. }) {
+    } else if matches!(*args.cmd, Cmd::Coord { .. } | Cmd::Train { .. }) {
         // The coordinator can deliver durable alerts even when GitHub auth fails.
         configured_gh(&cfg)?
     } else {
@@ -665,6 +660,9 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             report(ctx, l.map_err(lift)?)
         }
         Cmd::Train { repo, dry_run, cmd } => {
+            if repo.is_some() && cmd.is_some() {
+                anyhow::bail!("give a repository or train subcommand, not both");
+            }
             let bus = Bus::connect(&cfg).await?;
             match cmd {
                 None => {
@@ -695,7 +693,7 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         println!("{line}");
                     }
                 }
-                Some(TrainCmd::Drop { repo, pr, dry_run }) => {
+                Some(TrainCmd::Drop { repo, pr }) => {
                     if !hgl_ai_gh::train::drop_car(&bus, &repo, pr, dry_run)
                         .await
                         .map_err(train_error)?
