@@ -159,6 +159,184 @@ pub(crate) async fn keep(
     Ok(())
 }
 
+/// The coordinator's controller-inbox check and owner status reports.
+pub mod inbox_watch {
+    use std::time::Duration;
+
+    use chrono::{DateTime, Utc};
+    use hgl_ai_bus::{Bus, BusError, InboxCheck, InboxCheckResult, inbox_check_key};
+    use hgl_ai_owner::event::status_subject;
+    use hgl_ai_proto::{Seat, utc_stamp};
+    use serde::{Deserialize, Serialize};
+
+    const INBOX_CHECK_EVERY: Duration = Duration::from_secs(60);
+    const INBOX_ALERT_EVERY: chrono::Duration = chrono::Duration::hours(1);
+
+    #[derive(Debug, Default, Deserialize, Serialize)]
+    struct InboxWatch {
+        check: Option<InboxCheck>,
+        last_alert: Option<DateTime<Utc>>,
+        active: bool,
+        pending: Option<InboxReport>,
+    }
+
+    #[derive(Debug, Deserialize, Serialize)]
+    struct InboxReport {
+        /// Last sequence on the status subject before this attempt.
+        after: Option<u64>,
+        sender: Seat,
+    }
+
+    impl InboxWatch {
+        async fn save(&self, bus: &Bus, key: &str, revision: u64) -> crate::Result<u64> {
+            let value = serde_json::to_string(self).expect("inbox check encodes");
+            Ok(bus.state_update(key, &value, revision).await?)
+        }
+
+        async fn finish_report(
+            &mut self,
+            bus: &Bus,
+            key: &str,
+            controller: &Seat,
+            mut revision: u64,
+        ) -> crate::Result<u64> {
+            let (Some(check), Some(pending)) = (self.check, &self.pending) else {
+                return Ok(revision);
+            };
+            let body = match check.result {
+                InboxCheckResult::Overdue(note) => format!(
+                    "Controller inbox overdue ({controller}). Oldest unread note #{} was queued at {}.",
+                    note.seq,
+                    utc_stamp(note.published_at)
+                ),
+                InboxCheckResult::Clear => {
+                    format!("Controller inbox clear ({controller}). No overdue notes.")
+                }
+                InboxCheckResult::Unavailable => {
+                    return Err(crate::invalid("invalid pending inbox report"));
+                }
+            };
+            let subject = status_subject();
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "v": hgl_ai_owner::EVENT_VERSION,
+                "sender": pending.sender,
+                "at": utc_stamp(check.checked_at),
+                "body": body,
+                "inbox_watch": check.checked_at,
+            }))
+            .expect("inbox report encodes");
+            // Record the inbox result even if the owner stream is unavailable.
+            if pending.after.is_none() {
+                let after = bus.owner_event_last(&subject).await?.map_or(0, |m| m.seq);
+                self.pending.as_mut().expect("pending report").after = Some(after);
+                revision = self.save(bus, key, revision).await?;
+            }
+            for _ in 0..8 {
+                let after = self
+                    .pending
+                    .as_ref()
+                    .and_then(|report| report.after)
+                    .expect("stored status anchor");
+                if let Some(event) = bus.owner_event_next(&subject, after).await? {
+                    if event.payload == payload {
+                        self.active = matches!(check.result, InboxCheckResult::Overdue(_));
+                        if self.active {
+                            self.last_alert = Some(event.time);
+                        }
+                        self.pending = None;
+                        return self.save(bus, key, revision).await;
+                    }
+                    // Only the first event after `after` could have won that compare-and-append.
+                    // Advance the durable anchor only after ruling out our own report there.
+                    self.pending.as_mut().expect("pending report").after = Some(event.seq);
+                    revision = self.save(bus, key, revision).await?;
+                } else {
+                    match bus.publish_event_after(&subject, &payload, after).await {
+                        Ok(_) | Err(BusError::Conflict { .. }) => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+            Err(crate::invalid("the owner status subject kept changing"))
+        }
+    }
+
+    /// Sample the controller's inbox and send any due report through the owner status feed.
+    /// Concurrent rounds race on the KV revision and the status subject's last sequence.
+    pub async fn check(
+        bus: &Bus,
+        controller: &Seat,
+        sender: &Seat,
+        threshold: Duration,
+    ) -> crate::Result<()> {
+        match check_inbox(bus, controller, sender, threshold).await {
+            Err(crate::Error::Bus(BusError::Conflict { .. })) => Ok(()),
+            other => other,
+        }
+    }
+
+    async fn check_inbox(
+        bus: &Bus,
+        controller: &Seat,
+        sender: &Seat,
+        threshold: Duration,
+    ) -> crate::Result<()> {
+        let key = inbox_check_key(controller);
+        let (mut watch, revision) = match bus.state_get(&key).await? {
+            Some(entry) => (
+                serde_json::from_str::<InboxWatch>(&entry.value)
+                    .map_err(|_| crate::invalid("invalid controller inbox check state"))?,
+                entry.revision,
+            ),
+            None => (InboxWatch::default(), 0),
+        };
+        let revision = watch.finish_report(bus, &key, controller, revision).await?;
+        let read =
+            tokio::time::timeout(Duration::from_secs(20), bus.oldest_inbox_note(controller)).await;
+        let checked_at = Utc::now();
+        let result = match read {
+            Ok(Ok(Some(note)))
+                if (checked_at - note.published_at)
+                    .to_std()
+                    .is_ok_and(|age| age >= threshold) =>
+            {
+                InboxCheckResult::Overdue(note)
+            }
+            Ok(Ok(_)) => InboxCheckResult::Clear,
+            _ => InboxCheckResult::Unavailable,
+        };
+        watch.check = Some(InboxCheck { checked_at, result });
+        let send = match result {
+            InboxCheckResult::Overdue(_) => watch
+                .last_alert
+                .is_none_or(|at| checked_at - at >= INBOX_ALERT_EVERY),
+            InboxCheckResult::Clear => watch.active,
+            InboxCheckResult::Unavailable => false,
+        };
+        if send {
+            watch.pending = Some(InboxReport {
+                after: None,
+                sender: sender.clone(),
+            });
+        }
+        let revision = watch.save(bus, &key, revision).await?;
+        watch.finish_report(bus, &key, controller, revision).await?;
+        if result == InboxCheckResult::Unavailable {
+            return Err(crate::invalid("could not read the controller inbox"));
+        }
+        Ok(())
+    }
+
+    pub async fn run(bus: &Bus, controller: &Seat, sender: &Seat, threshold: Duration) {
+        loop {
+            if check(bus, controller, sender, threshold).await.is_err() {
+                tracing::warn!("controller inbox watchdog could not finish its check");
+            }
+            tokio::time::sleep(INBOX_CHECK_EVERY).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

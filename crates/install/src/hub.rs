@@ -24,6 +24,11 @@ pub trait Hub {
     fn health(&self, cfg: &Config) -> impl Future<Output = Result<Vec<String>, String>>;
     /// Slack startup status: `None` if unrecorded, `ok` on success, otherwise the error.
     fn slack_startup(&self, cfg: &Config) -> impl Future<Output = Result<Option<String>, String>>;
+    /// Latest sample stored by the controller inbox watchdog.
+    fn controller_inbox(
+        &self,
+        cfg: &Config,
+    ) -> impl Future<Output = Result<Option<hgl_ai_bus::InboxCheck>, String>>;
     /// Doctor: `Some(true)` when the hub lets this host's hub user subscribe to `_INBOX.>`,
     /// every client's replies (a `nats.conf` from before hgl-ai#111), `Some(false)` when it
     /// refuses. `None`: cannot tell (unreachable, no answer in time, the shared token, or a
@@ -263,6 +268,31 @@ impl Hub for BusHub {
             .map_err(|e| e.to_string())
     }
 
+    async fn controller_inbox(
+        &self,
+        cfg: &Config,
+    ) -> Result<Option<hgl_ai_bus::InboxCheck>, String> {
+        #[derive(serde::Deserialize)]
+        struct Record {
+            check: Option<hgl_ai_bus::InboxCheck>,
+        }
+
+        let seat = cfg.controller().map_err(|_| "invalid controller seat")?;
+        let bus = Bus::connect(cfg)
+            .await
+            .map_err(|_| "hub connection failed")?;
+        let entry = bus
+            .state_get(&hgl_ai_bus::inbox_check_key(&seat))
+            .await
+            .map_err(|_| "cannot read inbox check state")?;
+        match entry {
+            Some(entry) => serde_json::from_str::<Record>(&entry.value)
+                .map(|record| record.check)
+                .map_err(|_| "invalid inbox check state".into()),
+            None => Ok(None),
+        }
+    }
+
     /// Read-only: the bus API has no existence check that does not create, so this looks
     /// the streams and buckets up directly, those the credential's role may look up only:
     /// a lookup the hub refuses is not a missing bucket (r1 on hgl-ai#152).
@@ -460,6 +490,7 @@ pub(crate) mod fake {
         pub calls: RefCell<Vec<&'static str>>,
         /// What `durables` finds.
         pub durables: Vec<String>,
+        pub controller_inbox: Option<hgl_ai_bus::InboxCheck>,
         /// The credential file each call connected with.
         pub creds: RefCell<Vec<String>>,
         /// What [`Hub::shared_inbox`] answers when reachable.
@@ -477,6 +508,7 @@ pub(crate) mod fake {
                 missing: Vec::new(),
                 slack_error: Some("ok".into()),
                 durables: Vec::new(),
+                controller_inbox: None,
                 calls: RefCell::new(Vec::new()),
                 creds: RefCell::new(Vec::new()),
                 shared_inbox: None,
@@ -517,6 +549,14 @@ pub(crate) mod fake {
         async fn slack_startup(&self, cfg: &Config) -> Result<Option<String>, String> {
             self.answer("slack_startup", cfg)
                 .map(|()| self.slack_error.clone())
+                .map_err(|e| e.to_string())
+        }
+        async fn controller_inbox(
+            &self,
+            cfg: &Config,
+        ) -> Result<Option<hgl_ai_bus::InboxCheck>, String> {
+            self.answer("controller_inbox", cfg)
+                .map(|()| self.controller_inbox)
                 .map_err(|e| e.to_string())
         }
         async fn health(&self, cfg: &Config) -> Result<Vec<String>, String> {

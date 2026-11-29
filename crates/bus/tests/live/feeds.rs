@@ -21,7 +21,7 @@ async fn owner_history_and_durable_feeds(layout: Layout) {
     );
 
     let first = coord
-        .publish_event(status, b"first", "first")
+        .publish_event_after(status, b"first", 0)
         .await
         .unwrap()
         .seq;
@@ -50,6 +50,15 @@ async fn owner_history_and_durable_feeds(layout: Layout) {
         .await
         .unwrap()
         .seq;
+    assert_eq!(
+        coord
+            .owner_event_next(status, first)
+            .await
+            .unwrap()
+            .unwrap()
+            .seq,
+        last
+    );
     stream.delete_message(deleted).await.unwrap();
     let message = seat.owner_event_at(first).await.unwrap();
     assert_eq!(

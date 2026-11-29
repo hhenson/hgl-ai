@@ -21,14 +21,15 @@ use async_nats::jetstream::{
 use futures::StreamExt;
 use hgl_ai_proto::{
     CONSOLE_PREFIX, KV_CONSOLE, KV_METRICS, KV_SLACK, KV_THREADS, MetricsSample, OWNER_PREFIX,
-    STREAM_OWNER,
+    STREAM_NOTES, STREAM_OWNER, Seat,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::{
-    Bus, BusError, HUB_API_PREFIX, MAX_NOTE_BYTES, Result, SendReceipt, check_kv_key, keys,
-    kv_read, list_json, live_entry, missing, nats, publish_error, put_json,
+    Bus, BusError, HUB_API_PREFIX, InboxNote, MAX_NOTE_BYTES, Result, SendReceipt,
+    check_inbox_seat, check_kv_key, keys, kv_read, list_json, live_entry, missing, nats,
+    parse_note, publish_error, put_json,
 };
 
 /// One message of a stream, as a feed or a history read returns it.
@@ -91,12 +92,16 @@ fn to_msg(m: jetstream::Message, keep: bool) -> Result<StreamMsg> {
     })
 }
 
+fn raw_time(m: &StreamMessage) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp(m.time.unix_timestamp(), m.time.nanosecond())
+        .unwrap_or(chrono::DateTime::UNIX_EPOCH)
+}
+
 fn raw_msg(m: StreamMessage) -> StreamMsg {
     StreamMsg {
+        time: raw_time(&m),
         seq: m.sequence,
         subject: m.subject.to_string(),
-        time: chrono::DateTime::from_timestamp(m.time.unix_timestamp(), m.time.nanosecond())
-            .unwrap_or(chrono::DateTime::UNIX_EPOCH),
         payload: m.payload.to_vec(),
         handle: None,
     }
@@ -139,7 +144,7 @@ impl Bus {
             .get_stream_no_info(STREAM_OWNER)
             .await
             .map_err(|e| nats("opening the owner stream", e))?;
-        self.owner_raw(&stream, seq, None)
+        self.stream_raw(STREAM_OWNER, &stream, seq, None)
             .await?
             .map(raw_msg)
             .ok_or_else(|| {
@@ -167,23 +172,104 @@ impl Bus {
         .await
     }
 
-    async fn owner_raw<I>(
+    /// Read the first event on a subject strictly after `seq`, from the stream leader.
+    pub async fn owner_event_next(&self, subject: &str, seq: u64) -> Result<Option<StreamMsg>> {
+        let Some(from) = seq.checked_add(1) else {
+            return Ok(None);
+        };
+        let stream = self
+            .js
+            .get_stream_no_info(STREAM_OWNER)
+            .await
+            .map_err(|e| nats("opening the owner stream", e))?;
+        self.stream_raw(STREAM_OWNER, &stream, from, Some(subject))
+            .await
+            .map(|message| message.map(raw_msg))
+    }
+
+    /// Observe the oldest eligible note beyond the inbox's acknowledgement floor. Use
+    /// stream lookups alone, so no consumer is created and no delivery or ack is spent.
+    /// As with `peek`, old broadcasts are excluded, and an absent inbox has no broadcasts.
+    pub async fn oldest_inbox_note(&self, seat: &Seat) -> Result<Option<InboxNote>> {
+        use jetstream::context::ConsumerInfoErrorKind;
+
+        check_inbox_seat(seat)?;
+        let stream = self
+            .js
+            .get_stream_no_info(STREAM_NOTES)
+            .await
+            .map_err(|e| nats("opening the notes stream", e))?;
+        let consumer = seat.consumer();
+        let info = self
+            .guarded(
+                &self.api_subject(&format!("CONSUMER.INFO.{STREAM_NOTES}.{consumer}")),
+                async {
+                    match stream.consumer_info(&consumer).await {
+                        Ok(info) => Ok(Some(info)),
+                        Err(e) if e.kind() == ConsumerInfoErrorKind::NotFound => Ok(None),
+                        Err(e) => Err(nats("reading inbox acknowledgement state", e)),
+                    }
+                },
+            )
+            .await?;
+        let from = match &info {
+            Some(i) if i.num_ack_pending == 0 && i.num_pending == 0 => return Ok(None),
+            Some(i) if i.num_ack_pending == 0 => i.delivered.stream_sequence + 1,
+            Some(i) => i.ack_floor.stream_sequence + 1,
+            None => 1,
+        };
+        let subjects = [seat.subject(), seat.owner_subject(), seat.screen_subject()];
+        let broadcast = Seat::broadcast().subject();
+        let mut oldest: Option<InboxNote> = None;
+        for (subject, since) in subjects
+            .iter()
+            .map(|s| (s, None))
+            .chain(info.as_ref().map(|i| (&broadcast, Some(i.created))))
+        {
+            let mut seq = from;
+            while let Some(m) = self
+                .stream_raw(STREAM_NOTES, &stream, seq, Some(subject))
+                .await?
+            {
+                if oldest.is_some_and(|o| m.sequence >= o.seq) {
+                    break;
+                }
+                if since.is_none_or(|start| m.time >= start)
+                    && parse_note(m.subject.as_str(), &m.payload).is_ok()
+                {
+                    oldest = Some(InboxNote {
+                        seq: m.sequence,
+                        published_at: raw_time(&m),
+                    });
+                    break;
+                }
+                seq = m.sequence + 1;
+            }
+        }
+        Ok(oldest)
+    }
+
+    async fn stream_raw<I>(
         &self,
+        name: &str,
         stream: &Stream<I>,
         seq: u64,
         filter: Option<&str>,
     ) -> Result<Option<StreamMessage>> {
-        self.guarded(&self.api_subject(OWNER_GET), async {
-            let message = match filter {
-                Some(filter) => stream.get_first_raw_message_by_subject(filter, seq).await,
-                None => stream.get_raw_message(seq).await,
-            };
-            match message {
-                Ok(m) => Ok(Some(m)),
-                Err(e) if e.kind() == RawMessageErrorKind::NoMessageFound => Ok(None),
-                Err(e) => Err(nats(&format!("reading owner event {seq}"), e)),
-            }
-        })
+        self.guarded(
+            &self.api_subject(&format!("STREAM.MSG.GET.{name}")),
+            async {
+                let message = match filter {
+                    Some(filter) => stream.get_first_raw_message_by_subject(filter, seq).await,
+                    None => stream.get_raw_message(seq).await,
+                };
+                match message {
+                    Ok(m) => Ok(Some(m)),
+                    Err(e) if e.kind() == RawMessageErrorKind::NoMessageFound => Ok(None),
+                    Err(e) => Err(nats(&format!("reading {name} at sequence {seq}"), e)),
+                }
+            },
+        )
         .await
     }
 
@@ -233,7 +319,7 @@ impl Bus {
                 }
             }
         }
-        self.owner_raw(stream, state.first_sequence, Some(filter))
+        self.stream_raw(STREAM_OWNER, stream, state.first_sequence, Some(filter))
             .await
     }
 
@@ -501,7 +587,9 @@ impl Bus {
             }
             last = seq;
             if seq < state.last_sequence
-                && let Some(message) = self.owner_raw(stream, seq + 1, Some(filter)).await?
+                && let Some(message) = self
+                    .stream_raw(STREAM_OWNER, stream, seq + 1, Some(filter))
+                    .await?
                 && message.sequence <= state.last_sequence
             {
                 pending.insert((message.sequence, filter), message);
