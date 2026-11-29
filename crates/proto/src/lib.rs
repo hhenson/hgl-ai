@@ -9,9 +9,10 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod screen;
 pub mod usage;
 pub use usage::{
-    KV_USAGE, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel, UsageRecord,
+    KV_USAGE, QuotaRefusal, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel, UsageRecord,
     account_fingerprint, check_account, check_label, usage_key, usage_label_key,
 };
 
@@ -21,6 +22,8 @@ pub const NOTE_VERSION: u32 = 1;
 pub const STREAM_NOTES: &str = "HGL_NOTES";
 pub const SUBJECT_PREFIX: &str = "hgl.notes";
 pub const KV_STATE: &str = "HGL_STATE";
+/// The controller's decision log in `HGL_STATE` (OWN-8).
+pub const KEY_DECISIONS: &str = "decisions.log";
 pub const KV_HOSTS: &str = "HGL_HOSTS";
 pub const KV_TREES: &str = "HGL_TREES";
 pub const KV_LOCKS: &str = "HGL_LOCKS";
@@ -58,23 +61,41 @@ pub const VIEWER_INBOX: &str = "_INBOX_VIEWER";
 pub const VIEWER_STATE_KEYS: [&str; 6] = ["prs", "backlog", "landed.log", "tasks", "mode", "hold"];
 /// The Slack adapter's delivery state and thread mappings.
 pub const KV_SLACK: &str = "HGL_SLACK";
+/// A bucket no hub role may write and every role reads: `doctor` (`hub boundary`) tries a
+/// write there that its role must not have, to detect one that arrives (hgl-ai#146).
+pub const KV_CANARY: &str = "HGL_CANARY";
+
+/// Last Slack adapter startup result, readable by doctor.
+pub const SLACK_STARTUP_KEY: &str = "slack.startup";
+/// Rules and decision records for the screen.
+pub const KV_SCREEN: &str = "HGL_SCREEN";
+pub const SCREEN_RULE_KEYS: &str = "rule.>";
+pub const SCREEN_LOG_KEYS: &str = "log.>";
 /// Owner words (OWN-5).
 pub const OWNER_PREFIX: &str = "hgl.owner";
 /// One owner event per Slack workspace, channel and reply or action timestamp in a thread.
 pub const SLACK_OWNER_FILTER: &str = "hgl.owner.thread.*.slack.*.*.*";
 /// The Slack adapter's durable owner feed.
 pub const SLACK_FEED: &str = "slack";
+/// Console-generated Slack batches, scoped to a workspace and private channel.
+pub const SLACK_DIGEST_PREFIX: &str = "hgl.owner.digest";
+/// Independent Slack delivery for status digests.
+pub const SLACK_STATUS_FEED: &str = "slack-status";
 /// Agent traffic for the owner: `hgl.console.status`, `hgl.console.thread.<id>`.
 pub const CONSOLE_PREFIX: &str = "hgl.console";
 /// Owner notes to a seat travel on `hgl.notes.owner.<seat>`, which only the console's hub
 /// user may publish; a note with sender `owner` is valid only there (OWN-5).
 pub const OWNER_NOTES_PREFIX: &str = "hgl.notes.owner";
+/// Screen replies and digests (PROTO-20).
+pub const SCREEN_NOTES_PREFIX: &str = "hgl.notes.screen";
+/// The screen's sender name and intake address.
+pub const SCREEN: &str = "screen";
 /// The sender of the owner's words; never a seat.
 pub const OWNER: &str = "owner";
 /// The sender of the console's own notes (`tick`); never a seat.
 pub const CONSOLE: &str = "console";
 /// Names no configured seat may take.
-pub const RESERVED_SEATS: [&str; 3] = [BROADCAST, OWNER, CONSOLE];
+pub const RESERVED_SEATS: [&str; 4] = [BROADCAST, OWNER, CONSOLE, SCREEN];
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ProtoError {
@@ -88,6 +109,8 @@ pub enum ProtoError {
     Unknown { what: &'static str, value: String },
     #[error("note: {0}")]
     Note(String),
+    #[error("screen: {0}")]
+    Screen(String),
 }
 
 static SEAT_RE: LazyLock<Regex> =
@@ -129,7 +152,13 @@ impl Seat {
     pub fn is_owner(&self) -> bool {
         self.0 == OWNER
     }
-    /// `all`, `owner` or `console`: an address or sender, never a configured seat.
+    pub fn screen() -> Self {
+        Seat(SCREEN.to_string())
+    }
+    pub fn is_screen(&self) -> bool {
+        self.0 == SCREEN
+    }
+    /// `all`, `owner`, `console` or `screen`: an address or sender reserved by the protocol.
     pub fn is_reserved(&self) -> bool {
         RESERVED_SEATS.contains(&self.0.as_str())
     }
@@ -140,6 +169,10 @@ impl Seat {
     /// `hgl.notes.owner.<seat>`: the owner's notes to this seat (OWN-5).
     pub fn owner_subject(&self) -> String {
         format!("{OWNER_NOTES_PREFIX}.{}", self.0)
+    }
+    /// `hgl.notes.screen.<seat>`: the screen's replies and digests (PROTO-20).
+    pub fn screen_subject(&self) -> String {
+        format!("{SCREEN_NOTES_PREFIX}.{}", self.0)
     }
     /// Durable consumer name `inbox-<seat>`.
     pub fn consumer(&self) -> String {
@@ -430,6 +463,13 @@ impl Note {
                 "owner notes go to one seat, not `all`".into(),
             ));
         }
+        if self.sender.is_screen()
+            && (self.recipient.is_broadcast() || !matches!(self.kind, Kind::Answer | Kind::Note))
+        {
+            return Err(ProtoError::Note(
+                "screen notes must be an answer or note to one seat".into(),
+            ));
+        }
         if let Some(h) = &self.head {
             check_head(h)?;
         } else if self.kind.needs_head() {
@@ -472,11 +512,12 @@ impl Note {
             && (self.sender == *controller || (is_triage && self.kind == Kind::Assign))
     }
 
-    /// The subject the note travels on: `hgl.notes.<recipient>`, or for a note from the
-    /// owner `hgl.notes.owner.<recipient>`, which only the console may publish (OWN-5).
+    /// The ordinary recipient subject or a dedicated owner or screen subject (PROTO-20).
     pub fn subject(&self) -> String {
         if self.sender.is_owner() {
             self.recipient.owner_subject()
+        } else if self.sender.is_screen() {
+            self.recipient.screen_subject()
         } else {
             self.recipient.subject()
         }
@@ -593,6 +634,9 @@ pub struct HostRecord {
     pub memcap_gb: u64,
     pub work_root_free_gb: u64,
     pub updated_at: String,
+    /// This bridge's client supports role accounts. Older heartbeats lack the field.
+    #[serde(default)]
+    pub accounts_capable: bool,
 }
 
 /// `HGL_TREES/<host>.<seat>.<repo>-<issue>` (PROTO-13).

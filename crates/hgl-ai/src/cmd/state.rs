@@ -2,10 +2,10 @@
 
 use anyhow::Context as _;
 use hgl_ai_bus::{Bus, BusError, MAX_VALUE_BYTES};
-use hgl_ai_proto::build::KV_BUILD;
+use hgl_ai_proto::build::{KV_BUILD, KV_VERDICTS};
 use hgl_ai_proto::{
-    HostRecord, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_SLACK, KV_STATE,
-    KV_THREADS, KV_TREES, KV_USAGE, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
+    HostRecord, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_SCREEN, KV_SLACK,
+    KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
 };
 
 use super::note::read_bounded;
@@ -142,8 +142,10 @@ pub async fn init(ctx: &Ctx) -> anyhow::Result<i32> {
         KV_METRICS,
         KV_CONSOLE,
         KV_SLACK,
+        KV_SCREEN,
         KV_USAGE,
         KV_BUILD,
+        KV_VERDICTS,
     ];
     if ctx.json {
         println!("{}", serde_json::json!({ "provisioned": names }));
@@ -201,6 +203,7 @@ mod tests {
             memcap_gb: 64,
             work_root_free_gb: 812,
             updated_at: "20261127T083000Z".into(),
+            accounts_capable: false,
         };
         assert_eq!(
             host_line(&h),

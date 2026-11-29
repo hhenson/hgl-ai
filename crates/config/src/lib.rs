@@ -16,7 +16,7 @@ pub use console::{
     AppleOAuth, Console, GithubOAuth, GoogleOAuth, Identity, Ids, LinkedEntry, Member, Notify,
     Person, SmtpTls, Unresolved, User,
 };
-pub use github::{Pin, ReleaseWatch, RepoGate, Tap};
+pub use github::{Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -193,6 +193,11 @@ pub struct Github {
         skip_serializing_if = "github::is_review_bot"
     )]
     pub review_bot: String,
+    /// GitHub logins whose pull request comments count as note comments (`Ready`,
+    /// `Approved`, `Sent back`, `Blocked`, `Landed`): the fleet's and the controller's
+    /// accounts. `owner` always counts; a comment by anyone else is not read as a note.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub note_authors: Vec<String>,
     /// The controller's seat (ROLE-2): it gets the bridge's and the coordinator's alerts
     /// and sends `landed` notes.
     #[serde(
@@ -217,6 +222,12 @@ pub struct Github {
         skip_serializing_if = "github::is_hold_below"
     )]
     pub hold_below: u64,
+    /// Additional specification repositories handled by the controller.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_repos: Vec<String>,
+    /// Reviewer seats by repository. An absent or manual pool leaves routing to the controller.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub review_pools: BTreeMap<String, ReviewPool>,
     /// Path prefixes where a move of `main` brings every pull request up to date first.
     #[serde(
         default = "github::global_paths",
@@ -260,8 +271,8 @@ pub struct Github {
     /// Clone URL template; `{owner}` and `{repo}` are replaced.
     #[serde(default = "default_clone_url")]
     pub clone_url: String,
-    /// A GitHub token for `gh` (`GH_TOKEN`), mode 0600: the coordinator's own read-only
-    /// token when it runs as the server user. Without it, `gh`'s own sign-in.
+    /// The coordinator's GitHub token, mode 0600. Automatic sendbacks require permission to
+    /// comment on pull requests. Without this file, use `gh`'s own sign-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<String>,
 }
@@ -271,6 +282,15 @@ pub fn default_clone_url() -> String {
 }
 
 impl Github {
+    /// Repositories whose ordinary ready and receipt notes go to the coordinator.
+    pub fn routes_notes(&self, repo: &str) -> bool {
+        self.repos.iter().any(|r| r == repo)
+            && self
+                .review_pools
+                .get(repo)
+                .is_some_and(|pool| pool.automatic(repo, &self.spec_repos))
+    }
+
     /// The clone URL of `repo` (`clone_url` with `{owner}` and `{repo}` filled in).
     pub fn clone_url_for(&self, repo: &str) -> String {
         self.clone_url
@@ -295,10 +315,13 @@ impl Default for Github {
             branch_prefix: "codex/".into(),
             wrapper: "hgl-project".into(),
             review_bot: github::review_bot(),
+            note_authors: Vec::new(),
             controller: github::controller(),
             coord_seat: github::coord_seat(),
             coord_interval: github::coord_interval(),
             hold_below: github::hold_below(),
+            spec_repos: Vec::new(),
+            review_pools: BTreeMap::new(),
             global_paths: github::global_paths(),
             hygiene_files: github::hygiene_files(),
             hygiene_lines: github::hygiene_lines(),
@@ -618,17 +641,21 @@ impl Config {
                 self.host
             )));
         }
-        if self.host == hgl_ai_proto::BROADCAST {
-            // The bridge's notes about the host are sent from its label.
-            return Err(ConfigError::Invalid(
-                "host label `all` is the broadcast address; choose another".into(),
-            ));
+        // The bridge's notes about the host are sent from its label.
+        if matches!(
+            self.host.as_str(),
+            hgl_ai_proto::BROADCAST | hgl_ai_proto::SCREEN
+        ) {
+            return Err(ConfigError::Invalid(format!(
+                "host label `{}` is reserved by the protocol",
+                self.host
+            )));
         }
         let mut seen = std::collections::BTreeSet::new();
         for s in &self.seats {
             if s.name.is_reserved() {
                 return Err(ConfigError::Invalid(format!(
-                    "a seat cannot be named `{}`: `all`, `owner` and `console` are reserved",
+                    "seat name `{}` is reserved by the protocol",
                     s.name
                 )));
             }
@@ -657,6 +684,7 @@ impl Config {
         }
         self.controller()?;
         github::validate_pins(&self.github.pins).map_err(ConfigError::Invalid)?;
+        github::validate_gates(&self.github.gate).map_err(ConfigError::Invalid)?;
         if let Some(c) = &self.console {
             c.validate().map_err(ConfigError::Invalid)?;
         }
@@ -727,9 +755,7 @@ impl Config {
         let invalid = |why: String| ConfigError::Invalid(format!("github.controller: {why}"));
         let s = Seat::new(self.github.controller.clone()).map_err(|e| invalid(e.to_string()))?;
         if s.is_reserved() {
-            return Err(invalid(
-                "not `all`, `owner` or `console`; name one seat".into(),
-            ));
+            return Err(invalid(format!("`{s}` is reserved by the protocol")));
         }
         Ok(s)
     }
@@ -908,7 +934,7 @@ model = "claude-opus-5-5-high"
         c.github.controller = "boss".into();
         assert_eq!(c.controller().unwrap().as_str(), "boss");
         assert!(c.validate().is_ok());
-        for bad in ["all", "owner", "console", "Not A Seat"] {
+        for bad in ["all", "owner", "console", "screen", "Not A Seat"] {
             c.github.controller = bad.into();
             assert!(c.validate().is_err(), "{bad}");
         }
@@ -925,11 +951,24 @@ model = "claude-opus-5-5-high"
     }
 
     #[test]
+    fn reserved_host_labels() {
+        for label in ["all", "screen"] {
+            let error = Config::new(label).validate().unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("host label `{label}` is reserved"))
+            );
+        }
+    }
+
+    #[test]
     fn reserved_seat_names() {
         for name in [
             "all",
             "owner",
             "console",
+            "screen",
             "builder-lab1",
             "r-20261127-083000-3fa9c1",
         ] {

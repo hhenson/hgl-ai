@@ -39,6 +39,7 @@ use serde_json::Value;
 use crate::bot::{BotView, Comment, Review};
 pub use crate::builds::{GateBuilds, VerdictState};
 use crate::exec::{self, Gh};
+use crate::landing::{self, Put, Verdict as Landing};
 use crate::lock::LandLock;
 use crate::merge::{self, Merge};
 use crate::progress::{self, Progress};
@@ -401,6 +402,10 @@ pub enum Kind {
     WouldUpdate,
 }
 
+fn is_landed_kind(kind: Kind) -> bool {
+    matches!(kind, Kind::Merged | Kind::AlreadyMerged | Kind::Resumed)
+}
+
 impl Kind {
     pub fn word(self) -> &'static str {
         match self {
@@ -431,25 +436,137 @@ impl Kind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
-    pub kind: Kind,
+    /// Its status: read-only ([`Outcome::kind`]), so a landed kind exists only with its
+    /// [`LandedMerge`].
+    kind: Kind,
     /// One line, ending in the kind's word.
     pub line: String,
     /// Whether waiting may change it (a landing loop tries again).
     pub retry: bool,
-    pub merge_commit: Option<String>,
+    merge_commit: Option<String>,
     /// The head the gate judged.
-    pub head: String,
+    head: String,
+    /// What a landed kind (`Merged`, `AlreadyMerged`, `Resumed`) stands on; only
+    /// [`Outcome::landed`] sets it.
+    landed: Option<LandedMerge>,
+}
+
+pub use crate::landing::LandedMerge;
+
+/// An outcome that is landed (`Merged`, `AlreadyMerged`, `Resumed`) on its
+/// [`LandedMerge`]: only [`Outcome::into_landed`] makes one, so a success that names a merge
+/// (a pin landed, say) cannot be built from any other outcome.
+///
+/// An outcome's status, head and merge are read-only:
+///
+/// ```
+/// use hgl_ai_gh::gate::{Kind, Outcome};
+/// let o = Outcome::new(Kind::Blocked, "x BLOCKED".into(), false, "h");
+/// assert!(!o.satisfied() && o.into_landed().is_err());
+/// ```
+///
+/// ```compile_fail
+/// use hgl_ai_gh::gate::{Kind, Outcome};
+/// let mut o = Outcome::new(Kind::Blocked, "x BLOCKED".into(), false, "h");
+/// o.kind = Kind::AlreadyMerged;
+/// ```
+///
+/// A pin landed only from a landed outcome:
+///
+/// ```compile_fail
+/// use hgl_ai_gh::gate::{Kind, Outcome};
+/// let o = Outcome::new(Kind::Blocked, "x BLOCKED".into(), false, "h");
+/// let _ = hgl_ai_gh::pins::Synced::Landed(o);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandedOutcome(Outcome);
+
+impl LandedOutcome {
+    pub fn outcome(&self) -> &Outcome {
+        &self.0
+    }
+    pub fn merge(&self) -> &LandedMerge {
+        self.0
+            .landed
+            .as_ref()
+            .expect("a landed outcome has its merge")
+    }
 }
 
 impl Outcome {
-    pub(crate) fn new(kind: Kind, line: String, retry: bool, head: &str) -> Outcome {
+    /// Any outcome but a landed one, which needs [`Outcome::landed`].
+    pub fn new(kind: Kind, line: String, retry: bool, head: &str) -> Outcome {
+        assert!(
+            !is_landed_kind(kind),
+            "{kind:?} is built only by Outcome::landed, from a LandedMerge"
+        );
         Outcome {
             kind,
             line,
             retry,
             merge_commit: None,
             head: head.to_string(),
+            landed: None,
         }
+    }
+
+    /// A landed outcome (`Merged`, `AlreadyMerged`, `Resumed`), standing on `m`.
+    pub fn landed(kind: Kind, line: String, m: &LandedMerge) -> Outcome {
+        assert!(is_landed_kind(kind), "{kind:?} is not a landed kind");
+        Outcome {
+            kind,
+            line,
+            retry: false,
+            merge_commit: Some(m.merge().to_string()),
+            head: m.head().to_string(),
+            landed: Some(m.clone()),
+        }
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+    /// The head the gate judged (for a landed outcome, the merged one).
+    pub fn head(&self) -> &str {
+        &self.head
+    }
+    /// The merge commit, for a landed or a `PARTIAL` outcome.
+    pub fn merge_commit(&self) -> Option<&str> {
+        self.merge_commit.as_deref()
+    }
+    /// Whether the gate is satisfied (exit 0): a landed kind only with its merge.
+    pub fn satisfied(&self) -> bool {
+        match self.kind {
+            k if is_landed_kind(k) => self.landed_merge().is_some(),
+            k => k.satisfied(),
+        }
+    }
+    /// Merged by this command, or its landing finished by it, on a confirmed merge.
+    pub fn is_landed(&self) -> bool {
+        self.kind.landed() && self.landed_merge().is_some()
+    }
+    /// The same merge, now `PARTIAL`: a step after it is not done (`line` says which).
+    pub(crate) fn into_partial(self, line: String) -> Outcome {
+        Outcome {
+            kind: Kind::Partial,
+            line,
+            retry: false,
+            merge_commit: self.merge_commit,
+            head: self.head,
+            landed: None,
+        }
+    }
+    /// A landed outcome as such, or the outcome back when it is none.
+    pub fn into_landed(self) -> std::result::Result<LandedOutcome, Box<Outcome>> {
+        if self.landed_merge().is_some() {
+            Ok(LandedOutcome(self))
+        } else {
+            Err(Box::new(self))
+        }
+    }
+    /// The merge a landed outcome stands on; `None` for any other.
+    pub fn landed_merge(&self) -> Option<&LandedMerge> {
+        self.landed.as_ref().filter(|_| is_landed_kind(self.kind))
     }
     /// A step after the merge failed with `e`: `PARTIAL` (exit 3), naming the merge, what is
     /// left (`left`, a phrase: "main and the landed notes are") and the error; the same
@@ -516,15 +633,14 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let done =
         |kind: Kind, line: String, retry: bool| Step::Done(Outcome::new(kind, line, retry, head));
     let prefix = format!("{repo} #{} {}", pr.number, pr.branch);
+    // The gate decides only on a read the landing's verdict was MERGE on ([`evaluate`]),
+    // never a merged one: a merge is the verdict's to judge, not the gate's.
     if pr.merged {
-        let mut o = Outcome::new(
-            Kind::AlreadyMerged,
-            format!("{repo} #{} already MERGED", pr.number),
+        return done(
+            Kind::Blocked,
+            format!("{prefix} merged; the landing's verdict judges a merge, not the gate BLOCKED"),
             false,
-            head,
         );
-        o.merge_commit = pr.merge_commit.clone().filter(|m| !m.is_empty());
-        return Step::Done(o);
     }
     if pr.state != "open" {
         return done(
@@ -1040,12 +1156,15 @@ const RECEIPT_WINDOW: usize = 1000;
 /// The review receipts for `repo` #`pr` among the controller's notes on the hub (HGL_NOTES
 /// keeps 14 days): `receipt` notes whose body holds PROTO-19 JSON for this pull request.
 pub async fn receipts(bus: &Bus, s: &Settings, repo: &str, pr: u64) -> Result<Vec<SeenReceipt>> {
+    let hosts = bus.hosts().await?;
     let mut out = Vec::new();
     let mut from = 1;
+    let mut seats = vec![s.controller.clone()];
+    if s.coord_seat != s.controller && !s.coord_seat.is_reserved() {
+        seats.push(s.coord_seat.clone());
+    }
     loop {
-        let (got, last) = bus
-            .read_page(std::slice::from_ref(&s.controller), from, RECEIPT_WINDOW)
-            .await?;
+        let (got, last) = bus.read_page(&seats, from, RECEIPT_WINDOW).await?;
         // From after the last message read, a malformed one skipped included.
         let Some(last) = last else {
             return Ok(out);
@@ -1055,14 +1174,23 @@ pub async fn receipts(bus: &Bus, s: &Settings, repo: &str, pr: u64) -> Result<Ve
             if sn.note.kind != NoteKind::Receipt {
                 continue;
             }
-            if let Some(r) = state::parse_receipt(&sn.note.body)
+            let receipt = if sn.note.recipient == s.controller {
+                state::parse_receipt(&sn.note.body)
+            } else {
+                state::routed_receipt(&sn.note)
+            };
+            if let Some(r) = receipt
                 && r.repo == repo
                 && r.pr == pr
+                && state::reviewer_family_matches(&hosts, &r) != Some(false)
             {
-                out.push(SeenReceipt {
+                let seen = SeenReceipt {
                     sender: sn.note.sender.to_string(),
                     receipt: r,
-                });
+                };
+                if !out.contains(&seen) {
+                    out.push(seen);
+                }
             }
         }
     }
@@ -1217,10 +1345,12 @@ async fn fill<G: Gh>(
     Ok(())
 }
 
-/// Run the gate on `repo#number` for the head `asked`. With `act`, bring the branch up to
+/// Run the gate on `repo#number` for the head `asked`, deciding on `pr`: the pull request
+/// read the landing's verdict was MERGE on ([`landing::assess`]), not a read of its own, so
+/// a merge between two reads never reaches the gate. With `act`, bring the branch up to
 /// date or merge where the gate says so, and ask `builds` for the local build verdicts it
 /// lacks; without, say what it would do. Under a landing lock, the lock is confirmed ours
-/// right before the merge ([`LandLock::confirm`]).
+/// right before the merge and again after the read back ([`LandLock::confirm`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn evaluate<G: Gh>(
     gh: &G,
@@ -1229,6 +1359,7 @@ pub async fn evaluate<G: Gh>(
     repo: &str,
     number: u64,
     asked: &str,
+    pr: Pr,
     opts: &Opts,
     act: bool,
     lock: Option<&LandLock>,
@@ -1238,7 +1369,7 @@ pub async fn evaluate<G: Gh>(
     let builds = builds.filter(|_| act);
     let rules = s.gate_rules(repo);
     let mut f = Facts {
-        pr: fetch_pr(gh, s, repo, number).await?,
+        pr,
         ..Facts::default()
     };
     let issue = opts
@@ -1284,9 +1415,24 @@ pub async fn evaluate<G: Gh>(
                 if let Some(l) = lock {
                     l.confirm(&format!("merging {repo} #{number}")).await?;
                 }
+                // Read point 2: the record and `landed.log` again, the pull request the gate's
+                // last read. Anything but MERGE: no intent, no merge request.
+                match landing::assess_read(
+                    bus,
+                    repo,
+                    number,
+                    &f.pr.head,
+                    Ok(f.pr.clone()),
+                    Put::NotSent,
+                )
+                .await
+                {
+                    Landing::Merge(_) => {}
+                    v => return v.outcome(repo, number, &f.pr.head),
+                }
                 // The intent first: a failure from here on leaves a record a retry resumes.
                 if let Some(b) = bus {
-                    progress::write(b, repo, number, &Progress::new(&f.pr.head, None)).await?;
+                    progress::write(b, repo, number, &Progress::intent(&f.pr.head)).await?;
                 }
                 // The lease as it is now, just confirmed: not as it was when the landing began.
                 let lease = match (lock, bus) {
@@ -1303,65 +1449,60 @@ pub async fn evaluate<G: Gh>(
                     merge::POLL_EVERY,
                 )
                 .await?;
-                let after = match read_back(gh, s, repo, number, res == Merge::Merged).await {
-                    Ok(pr) => pr,
-                    // GitHub reported it merged: the read after is a step after the merge.
-                    Err(e) if res == Merge::Merged => {
-                        let left = left_of(None, opts.after, &s.wrapper);
-                        return Outcome::partial(repo, number, &f.pr.head, None, &left, e);
-                    }
-                    Err(e) => return Err(e),
+                let put = match &res {
+                    Merge::Merged => Put::ReportedMerged,
+                    Merge::Pending(_) => Put::Accepted,
+                    Merge::Refused(why) => Put::Refused(why.clone()),
                 };
-                if after.merged {
-                    let m = after.merge_commit.clone().unwrap_or_default();
-                    if let Some(b) = bus {
-                        let p = Progress::new(&f.pr.head, Some(m.clone()));
-                        if let Err(e) = progress::write(b, repo, number, &p).await {
+                // Read point 3: the pull request, then the lease confirmed ours, then the
+                // record and `landed.log`, then the verdict, then the write of the merge;
+                // nothing else read or awaited between. A lease lost by now writes nothing:
+                // the record may be the next holder's.
+                let after = read_back(gh, s, repo, number, res == Merge::Merged).await;
+                if let Some(l) = lock {
+                    l.confirm(&format!(
+                        "recording the merge request's result for {repo} #{number}"
+                    ))
+                    .await?;
+                }
+                match landing::assess_read(bus, repo, number, &f.pr.head, after, put).await {
+                    Landing::Confirmed(m, _) => {
+                        if let Some(b) = bus
+                            && let Err(e) =
+                                progress::write(b, repo, number, &Progress::merged(&m)).await
+                        {
                             let left = left_of(None, opts.after, &s.wrapper);
-                            return Outcome::partial(repo, number, &f.pr.head, Some(&m), &left, e);
+                            return Outcome::partial(
+                                repo,
+                                number,
+                                &f.pr.head,
+                                Some(m.merge()),
+                                &left,
+                                e,
+                            );
                         }
-                    }
-                    let mut o = Outcome::new(
-                        Kind::Merged,
-                        format!("{line} -> MERGED {} MERGED", short(&m)),
-                        false,
-                        &f.pr.head,
-                    );
-                    o.merge_commit = Some(m);
-                    return Ok(o);
-                }
-                let why = match res {
-                    Merge::Refused(why) => why,
-                    // Accepted and maybe still merging: the record stays, and a later
-                    // attempt finds the pull request merged or adopts the pending request.
-                    Merge::Pending(why) => {
-                        return Ok(Outcome::new(
-                            Kind::Wait,
-                            format!("{line} merge accepted, not done yet ({why}) WAIT"),
-                            true,
-                            &f.pr.head,
+                        return Ok(Outcome::landed(
+                            Kind::Merged,
+                            format!("{line} -> MERGED {} MERGED", short(m.merge())),
+                            &m,
                         ));
                     }
-                    Merge::Merged => {
-                        return Ok(Outcome::new(
-                            Kind::Wait,
-                            format!("{line} merge reported done, pull request not merged yet WAIT"),
-                            true,
-                            &f.pr.head,
-                        ));
+                    // Refused, still open, nothing claimed: nothing can merge from it, so its
+                    // intent goes; the outcome is the verdict's.
+                    v @ Landing::Refused(_) => {
+                        if let Some(b) = bus
+                            && let Err(e) = progress::delete(b, repo, number).await
+                        {
+                            eprintln!("{repo} #{number}: removing the landing record: {e}");
+                        }
+                        return v.outcome(repo, number, &f.pr.head);
                     }
-                };
-                if let Some(b) = bus
-                    && let Err(e) = progress::delete(b, repo, number).await
-                {
-                    eprintln!("{repo} #{number}: removing the landing record: {e}");
+                    // Every other verdict keeps the intent: WAIT, BLOCKED, PARTIAL, the error.
+                    v => {
+                        let left = left_of(None, opts.after, &s.wrapper);
+                        return v.outcome_with(repo, number, &f.pr.head, &left);
+                    }
                 }
-                return Ok(Outcome::new(
-                    Kind::Blocked,
-                    format!("{line} merge refused ({why}) BLOCKED"),
-                    false,
-                    &f.pr.head,
-                ));
             }
         }
     }
@@ -1517,19 +1658,59 @@ mod tests {
     #[test]
     fn merged_and_closed() {
         let mut f = allowed();
-        f.pr.merged = true;
-        let o = outcome(&f, &rules(), &Opts::default());
-        assert_eq!(
-            (o.kind, o.line.as_str()),
-            (Kind::AlreadyMerged, "alpha #7 already MERGED")
-        );
-        // hgl-ai#133: with the merge commit, so a `PARTIAL` after it names it.
-        f.pr.merge_commit = Some("01e99ea5e46457bac035ca8a2699b6b6575b32ed".into());
-        let o = outcome(&f, &rules(), &Opts::default());
-        assert_eq!(o.merge_commit, f.pr.merge_commit);
-        let mut f = allowed();
         f.pr.state = "closed".into();
         blocked(&f, "closed");
+    }
+
+    /// hgl-ai#123, part 1 (one verdict): the gate does not judge a merge. It decides on the
+    /// read the landing's verdict was MERGE on, never a merged one; given one, at any head or
+    /// base, it is BLOCKED with nothing landed, not a WAIT to retry.
+    #[test]
+    fn the_gate_does_not_judge_a_merged_read() {
+        let mut f = allowed();
+        f.pr.merged = true;
+        for base in ["main", "release"] {
+            f.pr.base = base.into();
+            let o = outcome(&f, &rules(), &Opts::default());
+            assert_eq!(
+                (o.kind, o.retry),
+                (Kind::Blocked, false),
+                "{base}: {}",
+                o.line
+            );
+            assert!(o.landed_merge().is_none());
+        }
+    }
+
+    /// hgl-ai#123, part 1 (r6 at 0b35e60e, P2): success and landed status stand on the
+    /// `LandedMerge`, not on a kind.
+    #[test]
+    fn landed_status_needs_the_landed_merge() {
+        let blocked = Outcome::new(Kind::Blocked, "x BLOCKED".into(), false, HEAD);
+        assert!(!blocked.satisfied() && !blocked.is_landed());
+        assert!(blocked.clone().into_landed().is_err());
+        let m = LandedMerge::for_test(HEAD, "01e99ea5e46457bac035ca8a2699b6b6575b32ed");
+        for kind in [Kind::Merged, Kind::AlreadyMerged, Kind::Resumed] {
+            let o = Outcome::landed(kind, "MERGED".into(), &m);
+            assert!(o.satisfied(), "{kind:?}");
+            assert_eq!(o.is_landed(), kind != Kind::AlreadyMerged, "{kind:?}");
+            let l = o.into_landed().expect("landed");
+            assert_eq!(l.merge(), &m);
+        }
+        // `PARTIAL` after a merge keeps its identity, but is no success.
+        let p = Outcome::landed(Kind::Merged, "MERGED".into(), &m).into_partial("x PARTIAL".into());
+        assert_eq!(
+            (p.kind(), p.head(), p.merge_commit()),
+            (Kind::Partial, HEAD, Some(m.merge()))
+        );
+        assert!(!p.satisfied() && p.landed_merge().is_none());
+    }
+
+    /// hgl-ai#123, part 1: a landed kind exists only on a `LandedMerge`.
+    #[test]
+    #[should_panic(expected = "built only by Outcome::landed")]
+    fn a_landed_kind_needs_a_landed_merge() {
+        let _ = Outcome::new(Kind::Merged, "merged".into(), false, HEAD);
     }
 
     #[test]
@@ -2290,7 +2471,7 @@ mod tests {
             .on("check-runs", r#"{"check_runs":[]}"#);
         let gh = fake_with(gh, &["pr-open.json"]);
         let gh = crate::exec::ReadOnly(gh);
-        let o = evaluate(
+        let o = read_then_evaluate(
             &gh,
             &s,
             None,
@@ -2448,6 +2629,58 @@ mod tests {
 
     const MERGED_ASYNC: &str = "{\"status\":\"merged\",\"details\":{\"message\":\"m\"}}";
 
+    /// hgl-ai#123, part 1, `gate::evaluate`: the read after the merge request shows the
+    /// pull request merged at another head (someone merged it meanwhile): not this
+    /// landing's merge, BLOCKED with no merge commit taken.
+    #[tokio::test]
+    async fn a_merge_read_back_at_another_head_is_not_this_landing() {
+        let s = without_receipts(settings(), &[REPO]);
+        let other = fixture("pr-merged.json").replace(HEAD, &"b".repeat(40));
+        let gh = fake()
+            .once("pulls/7", &fixture("pr-open.json"))
+            .on("pulls/7", &other);
+        let o = read_then_evaluate(
+            &gh,
+            &s,
+            None,
+            REPO,
+            7,
+            HEAD,
+            &Opts::default(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
+        assert!(
+            o.line.contains("merged at bbbbbbbb into main"),
+            "{}",
+            o.line
+        );
+        assert!(o.landed_merge().is_none() && o.merge_commit.is_none());
+    }
+
+    /// The pull request read as the landing's entry read takes it, then the gate on it.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_then_evaluate<G: Gh>(
+        gh: &G,
+        s: &Settings,
+        bus: Option<&Bus>,
+        repo: &str,
+        number: u64,
+        asked: &str,
+        opts: &Opts,
+        act: bool,
+        lock: Option<&LandLock>,
+        builds: Option<&GateBuilds>,
+    ) -> Result<Outcome> {
+        hgl_ai_proto::check_head(asked)?;
+        let pr = fetch_pr(gh, s, repo, number).await?;
+        evaluate(gh, s, bus, repo, number, asked, pr, opts, act, lock, builds).await
+    }
+
     fn fake() -> FakeGh {
         FakeGh::default()
             .on("pulls/7/merge-async", MERGED_ASYNC)
@@ -2466,7 +2699,7 @@ mod tests {
         let s = without_receipts(settings(), &[REPO]);
         // A dry run on a read-only runner: the decision, and no write.
         let gh = crate::exec::ReadOnly(fake().on("pulls/7", &fixture("pr-open.json")));
-        let o = evaluate(
+        let o = read_then_evaluate(
             &gh,
             &s,
             None,
@@ -2486,7 +2719,7 @@ mod tests {
         let gh = fake()
             .once("pulls/7", &fixture("pr-open.json"))
             .on("pulls/7", &fixture("pr-merged.json"));
-        let o = evaluate(
+        let o = read_then_evaluate(
             &gh,
             &s,
             None,
@@ -2522,10 +2755,11 @@ mod tests {
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body, merge::body(HEAD));
         assert_eq!(body["bypass_rules"], Value::Bool(true));
-        // A merged pull request is reported as such; a short head is refused before any call.
+        // A merged pull request is not the gate's to judge (the landing's verdict is):
+        // BLOCKED; a short head is refused before any call.
         let gh = fake().on("pulls/7", &fixture("pr-merged.json"));
         assert_eq!(
-            evaluate(
+            read_then_evaluate(
                 &gh,
                 &s,
                 None,
@@ -2540,10 +2774,10 @@ mod tests {
             .await
             .unwrap()
             .kind,
-            Kind::AlreadyMerged
+            Kind::Blocked
         );
         assert!(
-            evaluate(
+            read_then_evaluate(
                 &gh,
                 &s,
                 None,
@@ -2584,7 +2818,7 @@ mod tests {
                 merge_until: until,
                 ..Opts::default()
             };
-            let out = evaluate(&gh, s, None, REPO, 7, HEAD, &o, true, None, None)
+            let out = read_then_evaluate(&gh, s, None, REPO, 7, HEAD, &o, true, None, None)
                 .await
                 .unwrap();
             (out, gh)
@@ -2671,7 +2905,7 @@ mod tests {
                 "graphql",
                 &fixture("threads-page2.json").replace("false", "true"),
             );
-        let o = evaluate(
+        let o = read_then_evaluate(
             &gh,
             &s,
             None,
