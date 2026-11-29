@@ -27,6 +27,11 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
+    /// Request a bot review using the controller’s own GitHub sign-in.
+    Bot {
+        #[command(subcommand)]
+        cmd: BotCmd,
+    },
     /// The coordinator service: pull requests, `hold`, alerts, backlog, metrics and triage intake.
     Coord {
         #[command(subcommand)]
@@ -58,6 +63,29 @@ enum Cmd {
     Approve(VerdictArgs),
     /// Send findings back on an exact head: one GitHub comment, then a `sendback` note.
     Sendback(VerdictArgs),
+}
+
+#[derive(clap::Subcommand)]
+enum BotCmd {
+    /// Process pending bot reviews from the coordinator table, repeatedly.
+    Run {
+        /// Process one table and exit.
+        #[arg(long)]
+        once: bool,
+        /// Time between passes (default: 5m).
+        #[arg(long, value_parser = duration, default_value = "5m")]
+        interval: Duration,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Request one review per exact head.
+    Request {
+        repo: String,
+        pr: u64,
+        head: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -343,6 +371,17 @@ pub(crate) fn lift(e: hgl_ai_gh::Error) -> anyhow::Error {
     }
 }
 
+// GitHub error text and response fields are untrusted; never echo them from the bot loop.
+fn bot_error(e: hgl_ai_gh::Error) -> anyhow::Error {
+    match e {
+        hgl_ai_gh::Error::Bus(b) => b.into(),
+        hgl_ai_gh::Error::Locked(_) | hgl_ai_gh::Error::LeaseLost(_) => {
+            NotReady("bot request deferred".into()).into()
+        }
+        _ => anyhow::anyhow!("bot request failed; check GitHub access and the PR state"),
+    }
+}
+
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     if let Cmd::Tap {
         cmd:
@@ -365,13 +404,102 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
     let cfg = ctx.load_config()?;
     let s = Settings::from_config(&cfg)?;
-    let gh = if matches!(*args.cmd, Cmd::Coord { .. }) {
+    let gh = if matches!(args.cmd.as_ref(), Cmd::Bot { .. }) {
+        GhCli::default()
+    } else if matches!(*args.cmd, Cmd::Coord { .. }) {
         // The coordinator can deliver durable alerts even when GitHub auth fails.
         configured_gh(&cfg)?
     } else {
         gh_client(&cfg).await?
     };
     match *args.cmd {
+        Cmd::Bot {
+            cmd:
+                BotCmd::Run {
+                    once,
+                    interval,
+                    dry_run,
+                },
+        } => {
+            if interval.is_zero() {
+                anyhow::bail!("interval must be positive");
+            }
+            let bus = Bus::connect(&cfg).await?;
+            loop {
+                let results = match hgl_ai_gh::bot_request::pass(&gh, &s, &bus, dry_run).await {
+                    Ok(results) => results,
+                    Err(hgl_ai_gh::Error::Locked(_)) if !once => {
+                        eprintln!("bot requests deferred while GitHub is on hold");
+                        tokio::time::sleep(interval).await;
+                        continue;
+                    }
+                    Err(e) => return Err(bot_error(e)),
+                };
+                let mut failed = false;
+                for (repo, pr, head, result) in results {
+                    match result {
+                        Ok(hgl_ai_gh::bot_request::Request::Needed) => {
+                            println!("would request bot review of {repo}#{pr} at {head}")
+                        }
+                        Ok(
+                            hgl_ai_gh::bot_request::Request::Recorded(_)
+                            | hgl_ai_gh::bot_request::Request::Already,
+                        ) => println!("{repo}#{pr} at {head}: already requested or reviewed"),
+                        Ok(hgl_ai_gh::bot_request::Request::Posted) => {
+                            println!("{repo}#{pr} at {head}: requested bot review")
+                        }
+                        Ok(hgl_ai_gh::bot_request::Request::Refused(_)) => {
+                            println!("{repo}#{pr}: request refused because the PR changed")
+                        }
+                        Err(_) => {
+                            eprintln!("{repo}#{pr}: bot request failed");
+                            failed = true;
+                        }
+                    }
+                }
+                if once {
+                    return if failed {
+                        Err(NotReady("one or more bot requests failed".into()).into())
+                    } else {
+                        Ok(EXIT_OK)
+                    };
+                }
+                tokio::time::sleep(interval).await;
+            }
+        }
+        Cmd::Bot {
+            cmd:
+                BotCmd::Request {
+                    repo,
+                    pr,
+                    head,
+                    dry_run,
+                },
+        } => {
+            use hgl_ai_gh::bot_request::{self, Request};
+            let outcome = if dry_run {
+                bot_request::verify_owner(&gh, &s)
+                    .await
+                    .map_err(bot_error)?;
+                bot_request::check(&ReadOnly(gh), &s, &repo, pr, &head)
+                    .await
+                    .map_err(bot_error)?
+            } else {
+                let bus = Bus::connect(&cfg).await?;
+                bot_request::request(&gh, &s, &bus, &repo, pr, &head)
+                    .await
+                    .map_err(bot_error)?
+            };
+            match outcome {
+                Request::Needed => println!("would request bot review of {repo}#{pr} at {head}"),
+                Request::Already | Request::Recorded(_) => {
+                    println!("{repo}#{pr} at {head}: already requested or reviewed")
+                }
+                Request::Posted => println!("{repo}#{pr} at {head}: requested bot review"),
+                Request::Refused(reason) => return Err(NotReady(reason).into()),
+            }
+            Ok(EXIT_OK)
+        }
         Cmd::Tier(a) => {
             let r = tier::evaluate(&ReadOnly(gh), &s, &a.repo, a.pr, &a.head)
                 .await

@@ -283,6 +283,7 @@ mod tests {
             &s.repos,
             &s.review_bot,
             &s.note_authors,
+            &s.owner,
             "20260105T120000Z",
         )
         .unwrap();
