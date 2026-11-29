@@ -355,7 +355,7 @@ pub struct SeenReceipt {
 pub struct Facts {
     pub pr: Pr,
     pub main: Option<String>,
-    /// The proposed main for a train build, when different from GitHub's main.
+    /// The proposed main for a train evaluation.
     pub verdict_base: Option<String>,
     /// Git's prediction for the exact train pair, when checked before a build or after a refusal.
     pub train_conflict: bool,
@@ -794,7 +794,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     }
     let main = need!(f.main, Need::Main).as_str();
     if head != asked {
-        if opts.train {
+        if f.verdict_base.is_some() {
             return done(Kind::Blocked, format!("{prefix} head moved BLOCKED"), false);
         }
         let parents = need!(f.parents, Need::Parents);
