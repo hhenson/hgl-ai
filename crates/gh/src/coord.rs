@@ -6,6 +6,7 @@
 //! [`backlog::BACKLOG_EVERY`], the backlog round: `HGL_STATE/backlog` and the day's
 //! `HGL_METRICS` samples. Intake for triage runs on the same cadence and under the same
 //! `hold`, with its own cursor in `HGL_STATE/coord.intake`.
+//! The round also applies the review tier of an hgl-ai pull request at Ready.
 //!
 //! Alerts are stored in `HGL_STATE/coord.alerts` before the table advances. Delivery
 //! is retried even while GitHub reads are paused or failing.
@@ -25,6 +26,7 @@ use crate::table::{self, Alert, HoldChange, PrInfo, RateLimit, Row, Table};
 use crate::{Error, Result, Settings, intake, state, store};
 
 mod alerts;
+mod tiers;
 
 /// The shortest interval between rounds (docs/protocol.md §8).
 pub const MIN_INTERVAL: Duration = Duration::from_secs(300);
@@ -365,6 +367,27 @@ pub async fn run<G: Gh>(
                     HoldChange::Set(v) => hold = Some(v),
                     HoldChange::Clear => hold = None,
                     HoldChange::Keep => {}
+                }
+                if let Some(b) = bus
+                    && !hold
+                        .as_deref()
+                        .is_some_and(|h| table::hold_active(h, Utc::now()))
+                {
+                    match tiers::round(gh, s, b, &infos).await {
+                        Err(Error::RateLimited(m)) => {
+                            hold = Some(
+                                on_rate_limit(gh, bus, last_rate.as_ref(), &m, Utc::now(), out)
+                                    .await,
+                            );
+                            if o.once {
+                                return Err(Error::RateLimited(m));
+                            }
+                        }
+                        Err(Error::Hold(m)) => tracing::info!("{m}"),
+                        Err(e) if o.once => return Err(e),
+                        Err(e) => tracing::warn!("applying Ready review tiers: {e}"),
+                        Ok(()) => {}
+                    }
                 }
                 if let Some(b) = bus
                     && !s.review_pools.is_empty()
