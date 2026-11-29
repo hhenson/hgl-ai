@@ -4,6 +4,8 @@ use hgl_ai_bus::{Bus, BusError, MAX_VALUE_BYTES};
 use hgl_ai_proto::precheck::{RuleList, StoredRules};
 use std::path::PathBuf;
 
+mod judgement;
+
 #[derive(clap::Args)]
 pub struct Args {
     #[command(subcommand)]
@@ -12,6 +14,8 @@ pub struct Args {
 #[derive(clap::Subcommand)]
 enum Command {
     Rules(RulesArgs),
+    /// Record configured model results for an exact, trusted Ready on a PR.
+    Judgement(judgement::Args),
 }
 #[derive(clap::Args)]
 struct RulesArgs {
@@ -32,7 +36,10 @@ enum RulesCommand {
     },
 }
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
-    let Command::Rules(args) = args.cmd;
+    let args = match args.cmd {
+        Command::Judgement(args) => return judgement::run(ctx, args).await,
+        Command::Rules(args) => args,
+    };
     match args.cmd {
         RulesCommand::Get => {
             let Some((value, revision)) = Bus::connect(&ctx.load_config()?)

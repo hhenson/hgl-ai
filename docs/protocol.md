@@ -525,3 +525,10 @@ PRECHECK_RULES reads and writes the list. COORD writes counters. The list write 
 compare-and-set, with revision 0 for creation or recreation after deletion; the
 reason and list are committed together. PRECHECK_RULES holds no other write permission. A shared-token or
 single-account hub does not provide this isolation.
+
+`HGL_STATE/precheck.judgement.<digest>` holds one shadow result per repository,
+PR, base, head, Ready revision, rule revision, seat binding and validation version.
+It stores checked rule IDs, grounded findings, status and token counts when the runtime supplies
+them. A timeout, failure, invalid response or stale snapshot carries no verdict.
+The hub lease serializes model requests for the same key. A create-only record
+lets a retry reuse completed runs, including failures.

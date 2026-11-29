@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{Error, Result};
 
@@ -25,6 +25,34 @@ pub trait Gh: Sync {
         args: Vec<String>,
         stdin: Option<Vec<u8>>,
     ) -> impl Future<Output = Result<Output>> + Send;
+
+    /// Read a GitHub API endpoint, limiting the bytes captured and omitting diagnostics.
+    fn read_bounded(
+        &self,
+        path: &str,
+        paginate: bool,
+        max: usize,
+    ) -> impl Future<Output = Result<String>> + Send {
+        async move {
+            let out = self.exec(read_args(path, paginate), None).await?;
+            if out.stdout.len() > max {
+                return Err(crate::invalid("GitHub response exceeds the size limit"));
+            }
+            if !out.ok {
+                return Err(crate::invalid("could not read bounded GitHub response"));
+            }
+            Ok(out.stdout)
+        }
+    }
+}
+
+fn read_args(path: &str, paginate: bool) -> Vec<String> {
+    let mut args = s(&["api", "--method", "GET", "--hostname", "github.com"]);
+    if paginate {
+        args.push("--paginate".into());
+    }
+    args.extend(s(&["--", path]));
+    args
 }
 
 /// The real `gh` from `PATH`, each run bounded in time (the scripts used `timeout 60`).
@@ -76,6 +104,36 @@ impl GhCli {
 }
 
 impl Gh for GhCli {
+    async fn read_bounded(&self, path: &str, paginate: bool, max: usize) -> Result<String> {
+        let failed = || crate::invalid("could not read bounded GitHub response");
+        let mut cmd = tokio::process::Command::new(&self.program);
+        cmd.args(read_args(path, paginate))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .env("GH_PROMPT_DISABLED", "1")
+            .env_remove("GH_DEBUG")
+            .kill_on_drop(true);
+        if let Some(token) = &self.token {
+            cmd.env("GH_TOKEN", token);
+        }
+        let mut child = cmd.spawn().map_err(|_| failed())?;
+        let mut pipe = child.stdout.take().expect("piped").take(max as u64 + 1);
+        tokio::time::timeout(self.timeout, async {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes).await.map_err(|_| failed())?;
+            if bytes.len() > max {
+                return Err(crate::invalid("GitHub response exceeds the size limit"));
+            }
+            if !child.wait().await.map_err(|_| failed())?.success() {
+                return Err(failed());
+            }
+            String::from_utf8(bytes).map_err(|_| failed())
+        })
+        .await
+        .map_err(|_| failed())?
+    }
+
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
         let shown = args.join(" ");
         let mut cmd = tokio::process::Command::new(&self.program);
@@ -171,6 +229,10 @@ pub fn is_read_only(args: &[String]) -> bool {
 }
 
 impl<G: Gh> Gh for ReadOnly<G> {
+    async fn read_bounded(&self, path: &str, paginate: bool, max: usize) -> Result<String> {
+        self.0.read_bounded(path, paginate, max).await
+    }
+
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
         if !is_read_only(&args) {
             return Err(Error::Invalid(format!(

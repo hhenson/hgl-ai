@@ -74,6 +74,7 @@ hgl-ai state get|put|del KEY [VALUE|-] [--if-revision N]
 hgl-ai state append KEY LINE|-
 hgl-ai precheck rules get
 hgl-ai precheck rules put FILE --if-revision N --reason TEXT
+hgl-ai precheck judgement REPO PR HEAD [--dry-run]
 hgl-ai hosts
 hgl-ai usage collect [--runtime R ...] [--dry-run]   one record per signed-in login (PROTO-23)
 hgl-ai usage show                         every login's limits, with hours to reset
@@ -419,3 +420,19 @@ uses an owner-held `precheck-rules` credential to apply a proposed JSON file; th
 architect proposes changes to the controller. `get` returns the rules, reason and
 revision; `put` validates the file and atomically compares the supplied revision.
 See docs/protocol.md for the schema and account permissions.
+
+`[precheck] models = ["terra", "hydrogen"]` selects local seat names. Each run uses
+the seat's primary binding and the runtime's signed-in account. The list defaults
+to empty. Judgement runs always record in shadow, including with a single model
+and `shadow = false`. The coordinator integration and trial scoring are #207 and
+#208. A dry run reports the selected seats and applicable rule IDs without a model
+request or a write. Use `--json` for compact output.
+
+Judgement runs use the current `main` base and full PR head, a Ready from a
+configured note author, and the active and trial judgement rules at one hub
+revision. The command revalidates the main ref, PR head and Ready before and
+after each model turn. A finding quotes one source line and uses the old line
+number for deletions or the new line number for additions and context.
+A rule's `applies` accepts path globs (`*` for any path, `**` across
+directories, `?` for one non-slash character) and `diff:<literal>` matches.
+The command skips incomplete or oversized input with an error.
