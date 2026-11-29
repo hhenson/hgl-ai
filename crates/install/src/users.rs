@@ -16,10 +16,10 @@ use hgl_ai_proto::build::KV_BUILD;
 /// The local build verdict bucket, exported independently of `HGL_STATE`.
 pub use hgl_ai_proto::build::KV_VERDICTS;
 use hgl_ai_proto::{
-    CONSOLE_PREFIX, KV_CANARY, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_SCREEN,
-    KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, OWNER_NOTES_PREFIX, OWNER_PREFIX,
-    SCREEN_LOG_KEYS, SCREEN_NOTES_PREFIX, SCREEN_RULE_KEYS, SLACK_DIGEST_PREFIX, SLACK_FEED,
-    SLACK_OWNER_FILTER, SLACK_STATUS_FEED, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
+    CONSOLE_PREFIX, KEY_DECISIONS, KV_CANARY, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS,
+    KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, OWNER_NOTES_PREFIX,
+    OWNER_PREFIX, SCREEN_LOG_KEYS, SCREEN_NOTES_PREFIX, SCREEN_RULE_KEYS, SLACK_DIGEST_PREFIX,
+    SLACK_FEED, SLACK_OWNER_FILTER, SLACK_STATUS_FEED, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
     SUBJECT_PREFIX, Seat, USAGE_PREFIX, VIEWER_INBOX, VIEWER_STATE_KEYS,
 };
 use serde::{Deserialize, Serialize};
@@ -687,7 +687,8 @@ impl Access {
 pub enum Target {
     /// `$JS.API.INFO`: the hub's JetStream use and limits.
     AccountInfo,
-    /// Stream metadata, without message or consumer access.
+    /// Stream metadata (including subject names, used to list the screen log), without
+    /// message or consumer access.
     StreamInfo(String),
     /// The keys of `bucket` matching `keys` (`>`: all). Read: get by key (a direct get
     /// by subject), and, for all keys, the stream's state, by sequence and through pull
@@ -822,7 +823,7 @@ pub fn access_table() -> Vec<Row> {
             Target::StreamInfo(kv(KV_STATE)),
             [No, No, No, No, R, No, No],
         ),
-        row(keys(KV_STATE, "decisions.log"), [No, No, No, W, No, No, No]),
+        row(keys(KV_STATE, KEY_DECISIONS), [No, No, No, W, No, No, RW]),
         // The local build verdicts the merge gate reads (BUILD-15).
         row(all(KV_VERDICTS), [R, R, RW, R, No, No, No]),
         row(all(KV_HOSTS), [RW, RW, RW, R, No, No, No]),
@@ -846,9 +847,13 @@ pub fn access_table() -> Vec<Row> {
         row(all(KV_SLACK), [No, No, No, No, RW, No, No]),
         row(
             keys(KV_SCREEN, SCREEN_RULE_KEYS),
-            [No, No, No, No, No, R, W],
+            [No, No, No, No, No, R, RW],
         ),
         row(keys(KV_SCREEN, SCREEN_LOG_KEYS), [No, No, No, No, No, W, R]),
+        row(
+            Target::StreamInfo(kv(KV_SCREEN)),
+            [No, No, No, No, No, No, R],
+        ),
         // `hub boundary`: every role reads the canary; none writes it.
         row(Target::Canary(KV_CANARY.into()), [R, R, R, R, R, No, No]),
     ]
@@ -1765,7 +1770,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "$JS.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.log.>",
+                "$JS.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.rule.>",
+                "$JS.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.decisions.log",
+                "$JS.API.STREAM.INFO.KV_HGL_SCREEN",
                 "$KV.HGL_SCREEN.rule.>",
+                "$KV.HGL_STATE.decisions.log",
             ]
         );
 

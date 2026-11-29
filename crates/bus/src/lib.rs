@@ -44,6 +44,7 @@
 pub mod cred;
 mod feed;
 mod kv_read;
+mod screen;
 mod usage;
 
 use std::path::Path;
@@ -52,6 +53,7 @@ use std::time::{Duration, Instant};
 
 pub use cred::{Credential, parse_credential, read_credential};
 pub use feed::{Feed, StreamMsg};
+pub use screen::ScreenRuleEntry;
 pub use usage::UsagePut;
 
 use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
@@ -247,6 +249,7 @@ pub struct Bus {
     denied: Arc<Mutex<Vec<String>>>,
     /// Woken on each violation, so a refused publish fails at once.
     denied_tick: Arc<tokio::sync::Notify>,
+    scoped_api: OnceCell<&'static str>,
     state: OnceCell<kv::Store>,
     verdicts: OnceCell<kv::Store>,
     hosts: OnceCell<kv::Store>,
@@ -297,7 +300,14 @@ impl Bus {
                     if let async_nats::Event::ServerError(async_nats::ServerError::Other(m)) = &ev
                         && m.to_ascii_lowercase().contains("permissions violation")
                     {
-                        if !m.contains(&quoted_probe) {
+                        if !m.contains(&quoted_probe)
+                            && !m.contains(
+                                "JS.HUB.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.rule._ids",
+                            )
+                            && !m.contains(
+                                "JS.HUB.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.decisions.log",
+                            )
+                        {
                             tracing::warn!("hub: {m}");
                         }
                         if let Ok(mut d) = seen.lock() {
@@ -335,6 +345,7 @@ impl Bus {
             who,
             denied,
             denied_tick,
+            scoped_api: OnceCell::new(),
             state: OnceCell::new(),
             verdicts: OnceCell::new(),
             hosts: OnceCell::new(),
