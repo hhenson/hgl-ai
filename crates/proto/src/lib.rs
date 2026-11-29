@@ -9,9 +9,11 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod precheck;
+pub mod screen;
 pub mod usage;
 pub use usage::{
-    KV_USAGE, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel, UsageRecord,
+    KV_USAGE, QuotaRefusal, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel, UsageRecord,
     account_fingerprint, check_account, check_label, usage_key, usage_label_key,
 };
 
@@ -21,6 +23,8 @@ pub const NOTE_VERSION: u32 = 1;
 pub const STREAM_NOTES: &str = "HGL_NOTES";
 pub const SUBJECT_PREFIX: &str = "hgl.notes";
 pub const KV_STATE: &str = "HGL_STATE";
+/// The controller's decision log in `HGL_STATE` (OWN-8).
+pub const KEY_DECISIONS: &str = "decisions.log";
 pub const KV_HOSTS: &str = "HGL_HOSTS";
 pub const KV_TREES: &str = "HGL_TREES";
 pub const KV_LOCKS: &str = "HGL_LOCKS";
@@ -37,19 +41,64 @@ pub const KV_METRICS: &str = "HGL_METRICS";
 /// The console's own state (sign-in sessions, the pending `p2` batch); only the console
 /// reads or writes it.
 pub const KV_CONSOLE: &str = "HGL_CONSOLE";
-/// Owner words: `hgl.owner.thread.<id>`. Only the console's hub user publishes here (OWN-5).
+/// A hub user's inbox prefix (hgl-ai#111): `_INBOX.<nkey>`, its public NKey. Its JetStream
+/// and KV replies and deliveries go there, and `nats.conf` lets each user subscribe to its
+/// own prefix only, so no client sees another's. It stays under `_INBOX.`, which a hub
+/// whose `nats.conf` predates it allows every client: upgrade clients first, then the hub.
+pub fn user_inbox(nkey: &str) -> String {
+    format!("_INBOX.{nkey}")
+}
+/// Where a role's account finds the hub's JetStream API on a hub with an account per role
+/// (hgl-ai#141): `$JS.API.<x>` is `JS.HUB.API.<x>`, a bucket's `$KV.<b>.<k>` is
+/// `JS.HUB.API.$KV.<b>.<k>` (a JetStream context with this API prefix writes there), and
+/// note, owner and usage subjects and acknowledgements keep their names.
+pub const HUB_API_PREFIX: &str = "JS.HUB.API";
+/// The inbox prefix of the `viewer` hub user (the console's page, docs/owner.md §3): its
+/// replies and deliveries come here, the only subjects it may subscribe to, so it never
+/// sees another client's replies on `_INBOX.>`. The page uses the same (`web/src/hub.ts`).
+pub const VIEWER_INBOX: &str = "_INBOX_VIEWER";
+/// The `HGL_STATE` keys the console's page reads (`web/src/tables.ts`, `STATE_KEYS`);
+/// the `viewer` user may read no other.
+pub const VIEWER_STATE_KEYS: [&str; 6] = ["prs", "backlog", "landed.log", "tasks", "mode", "hold"];
+/// The Slack adapter's delivery state and thread mappings.
+pub const KV_SLACK: &str = "HGL_SLACK";
+/// Pre-check rules and counters.
+pub const KV_PRECHECK: &str = "HGL_PRECHECK";
+/// A bucket no hub role may write and every role reads: `doctor` (`hub boundary`) tries a
+/// write there that its role must not have, to detect one that arrives (hgl-ai#146).
+pub const KV_CANARY: &str = "HGL_CANARY";
+
+/// Last Slack adapter startup result, readable by doctor.
+pub const SLACK_STARTUP_KEY: &str = "slack.startup";
+/// Rules and decision records for the screen.
+pub const KV_SCREEN: &str = "HGL_SCREEN";
+pub const SCREEN_RULE_KEYS: &str = "rule.>";
+pub const SCREEN_LOG_KEYS: &str = "log.>";
+/// Owner words (OWN-5).
 pub const OWNER_PREFIX: &str = "hgl.owner";
+/// One owner event per Slack workspace, channel and reply or action timestamp in a thread.
+pub const SLACK_OWNER_FILTER: &str = "hgl.owner.thread.*.slack.*.*.*";
+/// The Slack adapter's durable owner feed.
+pub const SLACK_FEED: &str = "slack";
+/// Console-generated Slack batches, scoped to a workspace and private channel.
+pub const SLACK_DIGEST_PREFIX: &str = "hgl.owner.digest";
+/// Independent Slack delivery for status digests.
+pub const SLACK_STATUS_FEED: &str = "slack-status";
 /// Agent traffic for the owner: `hgl.console.status`, `hgl.console.thread.<id>`.
 pub const CONSOLE_PREFIX: &str = "hgl.console";
 /// Owner notes to a seat travel on `hgl.notes.owner.<seat>`, which only the console's hub
 /// user may publish; a note with sender `owner` is valid only there (OWN-5).
 pub const OWNER_NOTES_PREFIX: &str = "hgl.notes.owner";
+/// Screen replies and digests (PROTO-20).
+pub const SCREEN_NOTES_PREFIX: &str = "hgl.notes.screen";
+/// The screen's sender name and intake address.
+pub const SCREEN: &str = "screen";
 /// The sender of the owner's words; never a seat.
 pub const OWNER: &str = "owner";
 /// The sender of the console's own notes (`tick`); never a seat.
 pub const CONSOLE: &str = "console";
 /// Names no configured seat may take.
-pub const RESERVED_SEATS: [&str; 3] = [BROADCAST, OWNER, CONSOLE];
+pub const RESERVED_SEATS: [&str; 4] = [BROADCAST, OWNER, CONSOLE, SCREEN];
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ProtoError {
@@ -63,6 +112,8 @@ pub enum ProtoError {
     Unknown { what: &'static str, value: String },
     #[error("note: {0}")]
     Note(String),
+    #[error("screen: {0}")]
+    Screen(String),
 }
 
 static SEAT_RE: LazyLock<Regex> =
@@ -104,7 +155,13 @@ impl Seat {
     pub fn is_owner(&self) -> bool {
         self.0 == OWNER
     }
-    /// `all`, `owner` or `console`: an address or sender, never a configured seat.
+    pub fn screen() -> Self {
+        Seat(SCREEN.to_string())
+    }
+    pub fn is_screen(&self) -> bool {
+        self.0 == SCREEN
+    }
+    /// `all`, `owner`, `console` or `screen`: an address or sender reserved by the protocol.
     pub fn is_reserved(&self) -> bool {
         RESERVED_SEATS.contains(&self.0.as_str())
     }
@@ -115,6 +172,10 @@ impl Seat {
     /// `hgl.notes.owner.<seat>`: the owner's notes to this seat (OWN-5).
     pub fn owner_subject(&self) -> String {
         format!("{OWNER_NOTES_PREFIX}.{}", self.0)
+    }
+    /// `hgl.notes.screen.<seat>`: the screen's replies and digests (PROTO-20).
+    pub fn screen_subject(&self) -> String {
+        format!("{SCREEN_NOTES_PREFIX}.{}", self.0)
     }
     /// Durable consumer name `inbox-<seat>`.
     pub fn consumer(&self) -> String {
@@ -164,11 +225,11 @@ pub fn check_head(h: &str) -> Result<(), ProtoError> {
 }
 
 macro_rules! string_enum {
-    ($(#[$m:meta])* $name:ident, $what:literal, { $($var:ident => $s:literal),+ $(,)? }) => {
+    ($(#[$m:meta])* $name:ident, $what:literal, { $($(#[$vm:meta])* $var:ident => $s:literal),+ $(,)? }) => {
         $(#[$m])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
         #[serde(rename_all = "lowercase")]
-        pub enum $name { $($var),+ }
+        pub enum $name { $($(#[$vm])* $var),+ }
         impl $name {
             pub const ALL: &'static [$name] = &[$($name::$var),+];
             pub fn as_str(self) -> &'static str { match self { $($name::$var => $s),+ } }
@@ -183,6 +244,17 @@ macro_rules! string_enum {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
         }
     };
+}
+
+string_enum!(
+    /// Priority when choosing a seat’s next pending turn.
+    #[derive(Default)]
+    NotePriority, "note priority", { #[default] Normal => "normal", High => "high" });
+
+impl NotePriority {
+    fn is_normal(&self) -> bool {
+        *self == Self::Normal
+    }
 }
 
 string_enum!(
@@ -308,6 +380,9 @@ pub struct Note {
     #[serde(default)]
     pub issue: u64,
     pub kind: Kind,
+    /// Missing on older notes means normal priority.
+    #[serde(default, skip_serializing_if = "NotePriority::is_normal")]
+    pub priority: NotePriority,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     /// Base branch or commit for `assign`; merge commit for `landed`.
@@ -362,6 +437,7 @@ impl Note {
             repo: None,
             issue: 0,
             kind,
+            priority: NotePriority::Normal,
             head: None,
             base: None,
             by: None,
@@ -388,6 +464,13 @@ impl Note {
         if self.sender.is_owner() && self.recipient.is_broadcast() {
             return Err(ProtoError::Note(
                 "owner notes go to one seat, not `all`".into(),
+            ));
+        }
+        if self.sender.is_screen()
+            && (self.recipient.is_broadcast() || !matches!(self.kind, Kind::Answer | Kind::Note))
+        {
+            return Err(ProtoError::Note(
+                "screen notes must be an answer or note to one seat".into(),
             ));
         }
         if let Some(h) = &self.head {
@@ -426,11 +509,18 @@ impl Note {
         Ok(())
     }
 
-    /// The subject the note travels on: `hgl.notes.<recipient>`, or for a note from the
-    /// owner `hgl.notes.owner.<recipient>`, which only the console may publish (OWN-5).
+    /// High priority is reserved for the controller and triage assignments, never self-sent.
+    pub fn may_prioritize(&self, controller: &Seat, is_triage: bool, seat: &Seat) -> bool {
+        self.sender != *seat
+            && (self.sender == *controller || (is_triage && self.kind == Kind::Assign))
+    }
+
+    /// The ordinary recipient subject or a dedicated owner or screen subject (PROTO-20).
     pub fn subject(&self) -> String {
         if self.sender.is_owner() {
             self.recipient.owner_subject()
+        } else if self.sender.is_screen() {
+            self.recipient.screen_subject()
         } else {
             self.recipient.subject()
         }
@@ -444,6 +534,8 @@ impl Note {
         let issue = self.issue.to_string();
         // `class=` cannot be a handle (no `=` in one), so it never reads as `by`.
         let class = self.class.map(|c| format!("class={c}"));
+        let priority =
+            (self.priority != NotePriority::Normal).then(|| format!("priority={}", self.priority));
         for field in [
             Some(self.recipient.as_str()),
             Some(self.kind.as_str()),
@@ -457,6 +549,7 @@ impl Note {
         // `by` only when set, so notes without it keep the ids they always had.
         .chain(self.by.as_deref().map(Some))
         .chain(class.as_deref().map(Some))
+        .chain(priority.as_deref().map(Some))
         {
             // Tagged and length-prefixed: no two envelopes encode alike.
             match field {
@@ -534,6 +627,21 @@ pub struct SeatRecord {
     pub runtime: Runtime,
     pub family: Family,
     pub model: String,
+    /// The turn the seat runs now; absent when it runs none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<SeatTurn>,
+}
+
+/// A seat's running turn, as its host advertises it (§9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatTurn {
+    /// The task whose tree it runs in; absent for the seat's inbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskKey>,
+    /// In the task's review tree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review: bool,
+    pub started_at: String,
 }
 
 /// `HGL_HOSTS/<host>` (§9).
@@ -544,6 +652,9 @@ pub struct HostRecord {
     pub memcap_gb: u64,
     pub work_root_free_gb: u64,
     pub updated_at: String,
+    /// This bridge's client supports role accounts. Older heartbeats lack the field.
+    #[serde(default)]
+    pub accounts_capable: bool,
 }
 
 /// `HGL_TREES/<host>.<seat>.<repo>-<issue>` (PROTO-13).
@@ -632,6 +743,10 @@ pub struct LockRecord {
     /// Who holds it: host label, process and purpose.
     pub holder: String,
     pub acquired_at: String,
+    /// Random per acquisition, so no two leases share a value even with the same holder
+    /// in the same second. Absent from an older writer's record.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token: String,
 }
 
 /// `HGL_METRICS/<repo>.<YYYYMMDD>`: one sample per repository and day (docs/owner.md §3).
@@ -697,6 +812,24 @@ mod tests {
     }
 
     #[test]
+    fn lock_records_without_a_token_still_parse() {
+        let old: LockRecord =
+            serde_json::from_str(r#"{"holder":"h","acquired_at":"20261128T000000Z"}"#).unwrap();
+        assert_eq!(old.token, "");
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"holder":"h","acquired_at":"20261128T000000Z"}"#
+        );
+        let new = LockRecord {
+            token: "ab".into(),
+            ..old
+        };
+        let wire = serde_json::to_string(&new).unwrap();
+        assert!(wire.contains(r#""token":"ab""#));
+        assert_eq!(serde_json::from_str::<LockRecord>(&wire).unwrap(), new);
+    }
+
+    #[test]
     fn seat_names() {
         assert!(Seat::new("w1").is_ok());
         assert!(Seat::new("reviewer_types").is_ok());
@@ -745,6 +878,22 @@ mod tests {
 
         let b = Note::new(Seat::broadcast(), seat("w1"), Kind::Note, "x");
         assert!(b.validate().is_err());
+    }
+
+    #[test]
+    fn priority_changes_message_id_and_authorization() {
+        let mut n = Note::new(seat("boss"), seat("w1"), Kind::Assign, "work");
+        let normal = n.msg_id();
+        n.priority = NotePriority::High;
+        assert_ne!(n.msg_id(), normal);
+        assert_eq!(n.msg_id(), n.clone().msg_id());
+        assert!(n.may_prioritize(&seat("boss"), false, &seat("w1")));
+        assert!(!n.may_prioritize(&seat("boss"), false, &seat("boss")));
+        n.sender = seat("triage");
+        assert!(n.may_prioritize(&seat("boss"), true, &seat("w1")));
+        n.kind = Kind::Review;
+        assert!(!n.may_prioritize(&seat("boss"), true, &seat("w1")));
+        assert!(!n.may_prioritize(&seat("boss"), false, &seat("w1")));
     }
 
     #[test]

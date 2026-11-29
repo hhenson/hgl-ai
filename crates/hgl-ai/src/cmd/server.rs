@@ -52,11 +52,11 @@ enum UserCmd {
     Add {
         /// The user: a host label for a seat user.
         name: String,
-        /// seat (a client host), coord, console or admin.
+        /// seat, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules or admin.
         #[arg(long, value_parser = |s: &str| s.parse::<install::users::Role>())]
         role: install::users::Role,
         /// Register this public NKey (U...) instead of making a credential: the
-        /// user's seed stays on its own host.
+        /// user's seed stays on its own host. Required for screen-rules and precheck-rules.
         #[arg(long, value_name = "PUBKEY")]
         nkey: Option<String>,
         /// Give an existing user a new key; its old credential stops working.
@@ -101,6 +101,9 @@ struct InstallArgs {
     /// Do not install the console service.
     #[arg(long)]
     no_console: bool,
+    /// Install the Slack Q&A system service using the server's [slack] configuration.
+    #[arg(long)]
+    slack: bool,
     /// Configure the console: its origin, https://<stable name>[:port].
     #[arg(long, value_name = "URL")]
     console_url: Option<String>,
@@ -133,6 +136,9 @@ struct InstallArgs {
     /// Print the steps that need root as a script, and run none of them.
     #[arg(long)]
     print_root_steps: bool,
+    /// Keep existing tokens in the server user's home without prompting.
+    #[arg(long)]
+    keep_token: bool,
     /// Write the configuration, credentials and nats.conf only (a system install's
     /// server-user step).
     #[arg(long, hide = true)]
@@ -175,6 +181,7 @@ impl InstallArgs {
             (self.no_coord, "--no-coord"),
             (self.users, "--users"),
             (self.no_console, "--no-console"),
+            (self.slack, "--slack"),
         ] {
             if on {
                 v.push(flag.into());
@@ -216,7 +223,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let dry = DryRun::new(&real);
     let pick = |d: bool| -> &dyn System { if d { &dry } else { &real } };
     match args.cmd {
-        Sub::Install(a) if !a.same_user => {
+        Sub::Install(mut a) if !a.same_user => {
             let os = real.env().os;
             // A reinstall keeps what an earlier one set unless told otherwise.
             let prev = install::system::previous(&real);
@@ -226,6 +233,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 .or(prev.host)
                 .unwrap_or_else(|| server::DEFAULT_HOST.to_string());
             let console_url = a.console_url.clone().or(prev.console_url);
+            a.slack |= prev.slack && !a.no_console;
             let o = install::system::SystemOpts {
                 user: a
                     .server_user
@@ -248,8 +256,10 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 port: a.port.or(prev.port).unwrap_or(4222),
                 coord: !a.no_coord,
                 console: !a.no_console && console_url.is_some(),
+                slack: a.slack,
                 console_url,
                 client_user: a.client_user.clone().or(prev.client_user),
+                keep_token: a.keep_token,
                 wait: std::time::Duration::from_secs(install::HUB_WAIT_SECS),
             };
             if let Some(script) = install::system::install(&real, &o).map_err(lift)? {
@@ -270,6 +280,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 users: a.users,
                 coord: !a.no_coord,
                 console: !a.no_console,
+                slack: a.slack,
                 console_url: a.console_url,
                 console_listen: a.console_listen,
                 console_users: a.console_users,

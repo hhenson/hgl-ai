@@ -14,6 +14,8 @@ use super::{ProtoError, Seat};
 
 /// Recipes (`recipe.<repo>`, versioned) and run summaries (`run.<id>`).
 pub const KV_BUILD: &str = "HGL_BUILD";
+/// Local build verdicts.
+pub const KV_VERDICTS: &str = "HGL_VERDICTS";
 /// Summary and job format version.
 pub const BUILD_VERSION: u32 = 1;
 /// Prefix of builder records in `HGL_HOSTS`; host records never contain a dot.
@@ -354,9 +356,11 @@ pub fn builder_key(label: &str) -> String {
 }
 
 /// An address of the build machinery: a builder's inbox (`builder-*`) or a build's reply
-/// address (`r-*`). No configured seat takes such a name.
+/// address (`r-*`), or log inbox (`logs-*`). No configured seat takes such a name.
 pub fn is_build_address(seat: &Seat) -> bool {
-    seat.as_str().starts_with("builder-") || seat.as_str().starts_with("r-")
+    seat.as_str().starts_with("builder-")
+        || seat.as_str().starts_with("r-")
+        || seat.as_str().starts_with("logs-")
 }
 
 /// A seat a build receipt may go to (`notify`): a configured seat's name, not `all`,
@@ -470,7 +474,7 @@ impl BuildJob {
     }
 }
 
-/// `HGL_STATE/verdict.<repo>.<pr>.<name>.<pair>`: the local build verdict `name` of pull
+/// `HGL_VERDICTS/verdict.<repo>.<pr>.<name>.<pair>`: the local build verdict `name` of pull
 /// request `pr` for `head` merged onto `main` under recipe revision `recipe`
 /// (docs/protocol.md §8). `<pair>` is 24 hex digits of SHA-256 over the three: each key
 /// holds what one build judges, so no build for another head, `main` or recipe can
@@ -814,6 +818,8 @@ mod tests {
         n.issue = 0;
         assert!(no_pr.check(&n).unwrap_err().contains("pull request"));
         assert!(is_build_address(&Seat::new("builder-lab1").unwrap()));
+        assert!(is_build_address(&Seat::new("logs-lab1").unwrap()));
+        assert!(!may_receive_receipts(&Seat::new("logs-lab1").unwrap()));
         assert!(!may_receive_receipts(&Seat::console()));
     }
 

@@ -4,7 +4,27 @@
 
 use std::collections::BTreeMap;
 
+use hgl_ai_proto::Seat;
 use serde::{Deserialize, Serialize};
+
+/// The reviewer pool for one repository: `[github.review_pools.<repo>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewPool {
+    pub seats: Vec<Seat>,
+    /// The controller handles all review routing for this repository.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual: bool,
+}
+
+impl ReviewPool {
+    pub fn automatic(&self, repo: &str, spec_repos: &[String]) -> bool {
+        !matches!(repo, "hgl_spec" | "hgl_core")
+            && !spec_repos.iter().any(|spec| spec == repo)
+            && !self.manual
+            && !self.seats.is_empty()
+    }
+}
 
 /// Gate settings of one repository: `[github.gate.<repo>]`. A repository not listed has
 /// the defaults ([`RepoGate::default`]): a review receipt is required.
@@ -18,6 +38,12 @@ pub struct RepoGate {
     /// Path prefixes added to `github.global_paths` for this repository.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub global_paths: Vec<String>,
+    /// Path prefixes that require tier 3. Omission uses the repository's built-in list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier3_paths: Option<Vec<String>>,
+    /// Exact paths cleared from hgl-ai's tier 3 rule for new files in sensitive crates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tier3_new_exceptions: Vec<String>,
     /// Names of the local build verdicts a merge needs for the head on the present `main`
     /// under the current recipe, each a platform (`mac` for macOS): state keys
     /// `verdict.<repo>.<pr>.<name>.<pair>`, value `<head> <main> pass|fail ...`
@@ -39,6 +65,20 @@ pub struct RepoGate {
     /// Regular expressions over check names that may still run but must not have failed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relax_optional: Vec<String>,
+    /// The coordinator lands this repository's pull requests itself once every gate passes,
+    /// in Ready order (docs/work.md WORK-6). Default `false`: the controller lands them.
+    /// Refused for the specification repositories ([`OWNER_MERGED`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub coordinator_lands: bool,
+}
+
+/// Repositories whose pull requests the owner merges: `coordinator_lands` is refused for
+/// them whatever the configuration says. Compared case-insensitively ([`owner_merged`]).
+pub const OWNER_MERGED: &[&str] = &["hgl_spec", "hgl_core"];
+
+/// Whether the owner merges `repo` ([`OWNER_MERGED`], in any letter case).
+pub fn owner_merged(repo: &str) -> bool {
+    OWNER_MERGED.iter().any(|r| r.eq_ignore_ascii_case(repo))
 }
 
 fn yes() -> bool {
@@ -54,11 +94,14 @@ impl Default for RepoGate {
         RepoGate {
             review_receipt: true,
             global_paths: Vec::new(),
+            tier3_paths: None,
+            tier3_new_exceptions: Vec::new(),
             verdicts: Vec::new(),
             checks: Vec::new(),
             relax_paths: Vec::new(),
             relax_required: Vec::new(),
             relax_optional: Vec::new(),
+            coordinator_lands: false,
         }
     }
 }
@@ -148,6 +191,61 @@ fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
+pub fn default_tier3_paths(repo: &str) -> Vec<String> {
+    if repo != "hgl-ai" {
+        return Vec::new();
+    }
+    strings(&[
+        "crates/gh/src/gate.rs",
+        "crates/gh/src/land.rs",
+        "crates/gh/src/merge.rs",
+        "crates/gh/src/lock.rs",
+        "crates/gh/src/verdict.rs",
+        "crates/gh/src/coord.rs",
+        "crates/gh/src/state.rs",
+        "crates/gh/src/store.rs",
+        "crates/gh/src/pins.rs",
+        "crates/gh/src/release.rs",
+        "crates/gh/src/tap.rs",
+        "crates/console/src/auth.rs",
+        "crates/console/src/jwt.rs",
+        "crates/console/src/api.rs",
+        "crates/owner/",
+        "crates/install/src/token.rs",
+        "crates/install/src/users.rs",
+        "crates/install/src/nats.rs",
+        "crates/install/src/hub.rs",
+        "crates/bus/src/cred.rs",
+        "crates/bridge/src/lock.rs",
+        "crates/bridge/src/holder.rs",
+        "crates/bridge/src/cleanup.rs",
+        "crates/config/src/github.rs",
+        "crates/proto/",
+        ".github/workflows/release.yml",
+        "packaging/",
+    ])
+}
+
+/// A path in a sensitive hgl-ai crate stays tier 3 until it is explicitly cleared.
+pub fn unlisted_sensitive_path(path: &str) -> bool {
+    const SENSITIVE_CRATES: &[&str] = &[
+        "crates/gh/",
+        "crates/console/",
+        "crates/owner/",
+        "crates/install/",
+        "crates/bus/",
+        "crates/bridge/",
+        "crates/proto/",
+        "crates/config/",
+    ];
+    SENSITIVE_CRATES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+        && !include_str!("tier3-baseline.txt")
+            .lines()
+            .any(|known| known == path)
+}
+
 default_fns! {
     review_bot, is_review_bot: String = "chatgpt-codex-connector".into();
     controller, is_controller: String = "controller".into();
@@ -191,8 +289,16 @@ fn default_gates() -> BTreeMap<String, RepoGate> {
             r"^docs/",
             r"^scripts/provision-hgraph-sdk\.sh$",
         ]),
-        relax_required: strings(&["lint", "test (ubuntu-latest)", "hgraph", "cpp"]),
+        relax_required: strings(&[
+            "lint",
+            "test (ubuntu-latest)",
+            "cpp (plain, runtime and core)",
+            "cpp (plain, sdk)",
+            "cpp (sanitize, runtime and core)",
+            "cpp (sanitize, sdk)",
+        ]),
         relax_optional: strings(&[r"^test \((macos|windows)-latest\)$"]),
+        ..RepoGate::default()
     };
     let checks = |c: &[&str]| RepoGate {
         checks: strings(c),
@@ -202,7 +308,12 @@ fn default_gates() -> BTreeMap<String, RepoGate> {
         ("hgl-compiler".to_string(), compiler),
         (
             "hgl-ai".to_string(),
-            checks(&["lint", "test (ubuntu-latest)", "test (macos-latest)"]),
+            checks(&[
+                "lint",
+                "lint (macos-latest)",
+                "test (ubuntu-latest)",
+                "test (macos-latest)",
+            ]),
         ),
         (
             "hgl-project".to_string(),
@@ -230,6 +341,19 @@ fn default_pins() -> Vec<Pin> {
         via("hgl_spec", "spec/hgl_spec"),
         via("hgl_core", "spec/hgl_core"),
     ]
+}
+
+/// Refuse `coordinator_lands` for a repository the owner merges ([`OWNER_MERGED`]).
+pub fn validate_gates(gates: &BTreeMap<String, RepoGate>) -> Result<(), String> {
+    match gates
+        .iter()
+        .find(|(r, g)| g.coordinator_lands && owner_merged(r))
+    {
+        Some((r, _)) => Err(format!(
+            "github.gate.{r}: coordinator_lands is refused; the owner merges {r}"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Check the GitHub service settings that the schema alone cannot.
@@ -270,13 +394,29 @@ mod tests {
         let of = |r: &str| all.get(r).map(|g| g.checks.clone()).unwrap_or_default();
         assert_eq!(
             of("hgl-ai"),
-            ["lint", "test (ubuntu-latest)", "test (macos-latest)"]
+            [
+                "lint",
+                "lint (macos-latest)",
+                "test (ubuntu-latest)",
+                "test (macos-latest)"
+            ]
         );
         assert_eq!(of("hgl-project"), ["docs/readthedocs.org:hgl-project"]);
         assert_eq!(of("homebrew-hgraph"), ["linux-formula"]);
         assert!(of("hgl_spec").is_empty() && of("hgl_core").is_empty());
         let compiler = of("hgl-compiler");
-        assert!(compiler.contains(&"lint".to_string()) && compiler.len() == 6);
+        assert_eq!(
+            compiler,
+            [
+                "lint",
+                "test (ubuntu-latest)",
+                "cpp (plain, runtime and core)",
+                "cpp (plain, sdk)",
+                "cpp (sanitize, runtime and core)",
+                "cpp (sanitize, sdk)",
+            ]
+        );
+        assert_eq!(all["hgl-compiler"].relax_required, compiler);
         // The relaxation's optional checks are not required, or it could never apply.
         for o in ["test (macos-latest)", "test (windows-latest)"] {
             assert!(!compiler.iter().any(|c| c == o), "{o}");
@@ -300,5 +440,41 @@ mod tests {
         );
         assert!(toml::to_string(&g).unwrap().contains("verdicts"));
         assert!(!toml::to_string(&g).unwrap().contains("review_receipt"));
+    }
+
+    #[test]
+    fn coordinator_landing_is_opt_in() {
+        assert!(!RepoGate::default().coordinator_lands);
+        let g: RepoGate = toml::from_str("checks = [\"lint\"]").unwrap();
+        assert!(
+            !g.coordinator_lands,
+            "an entry that does not name it is off"
+        );
+        assert!(!toml::to_string(&g).unwrap().contains("coordinator_lands"));
+        let on: RepoGate = toml::from_str("coordinator_lands = true").unwrap();
+        assert!(on.coordinator_lands);
+        assert_eq!(
+            toml::to_string(&on).unwrap().trim(),
+            "coordinator_lands = true"
+        );
+        // No built-in entry opts in: only explicit configuration does.
+        let all = gates();
+        assert!(all.values().all(|g| !g.coordinator_lands), "{all:?}");
+        validate_gates(&all).unwrap();
+        for r in OWNER_MERGED
+            .iter()
+            .map(|r| r.to_string())
+            .chain(["HGL_SPEC".into(), "Hgl_Core".into()])
+        {
+            let mut g = all.clone();
+            g.insert(
+                r.to_string(),
+                toml::from_str("coordinator_lands = true").unwrap(),
+            );
+            let e = validate_gates(&g).unwrap_err();
+            assert!(e.contains(&format!("github.gate.{r}")), "{e}");
+            g.insert(r.to_string(), RepoGate::default());
+            validate_gates(&g).unwrap();
+        }
     }
 }

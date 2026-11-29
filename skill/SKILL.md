@@ -40,6 +40,11 @@ The controller also uses:
 ```
 hgl-ai note wait SEAT [--timeout DUR]   block, print, ack
 hgl-ai note peek SEAT                   print what is not acked yet; takes nothing
+hgl-ai screen rule add FILE             add a shadow rule from JSON (or - for stdin)
+hgl-ai screen rule retire ID            retire a rule and keep its history
+hgl-ai screen rule list                 list active, expired and retired rules
+hgl-ai screen rule show ID              display one rule
+hgl-ai screen log [--since SEQ]         decisions after the original note sequence
 hgl-ai state put KEY VALUE|- [--if-revision N]
 hgl-ai state append KEY LINE|-
 hgl-ai gh approve|sendback REPO PR HEAD --body-file F   one GitHub comment, then the note
@@ -53,6 +58,10 @@ hgl-ai gh pins sync                     raise the wrapper's pins
 hgl-ai gh release watch SHA             every workflow run on SHA, under the landing lock
 hgl-ai gh tap release VERSION           the Homebrew bottle flow
 ```
+
+Run `screen` commands with the owner's `screen-rules` NKey through
+`HGL_AI_HUB_CREDENTIAL`. Add and retire each record the change in
+`decisions.log`. See docs/install.md, Hub users, for the rule fields.
 
 Every `gh` command takes `--dry-run`. `--json` gives machine output. Exit 3: a
 gate is not met, or `PARTIAL` (merged, a step after it not done: run the same
@@ -85,7 +94,8 @@ The first body line names runtime and action: `[codex] Ready: hgl-compiler#980 a
 - `ready` notes and receipts name your model family and model.
 - Build and test with `hgl-ai build run` (each step is capped; exit 0 pass, 1 fail, 3 not
   run). Read its summary, not the log; open the log by byte range only when the summary
-  is not enough. A long or other-platform build: `--platform P --detach` (a builder runs
+  is not enough. Run local builds in the foreground, never background them in the shell;
+  wait for and report their summaries before ending the turn. A long or other-platform build: `--platform P --detach` (a builder runs
   it, so it outlives your turn), then `build wait ID`.
   Not run (a missing SDK, tool or recipe) goes to the controller as `blocked`; never work
   around it. A recipe change is a pull request to the repository's `recipes/`.
@@ -100,6 +110,9 @@ The first body line names runtime and action: `[codex] Ready: hgl-compiler#980 a
 - When `mode` is `drain`, finish in-flight work and take nothing new.
 - `ready`, `blocked`, `sendback`, `approved`, `landed` also get one GitHub
   comment, posted once by the sender. No other GitHub comments for them.
+- Skip `@codex review` from the fleet account. If the bot round is pending,
+  send `ready` when your checks are complete and say the round is pending.
+- Report failures that match known open issues as validation limits and continue.
 - Never state an owner decision that is not on GitHub; quote the record. A
   note from `owner` is the owner's words (only the console can send one); its
   `by` is the writer's handle. Post a ruling once on its issue as
@@ -137,12 +150,25 @@ only issues labelled ready. Write no code.
 
 **Implementor.** One issue at a time in `$HGL_AI_TASK_DIR/src`, on the branch
 the bridge made. Format, lint and test under `cap`, push, then send `ready`
-with the exact head. Answer `sendback` with new commits; never force-push
-reviewed history unless told.
+with the exact head. Run local builds in the foreground. When resolving merge
+conflicts, keep the merge commit separate from other fixes. Answer `sendback`
+with new commits; never force-push reviewed history unless told.
+
+Before `ready`, answer each item by ID in the Ready body with `n/a` or what
+you ran:
+- **PC-10 Restart:** stop between durable writes; restart and check each step finishes once.
+- **PC-11 Race:** run two turns or processes on one key; protect read, decide and write with one lock or revision check.
+- **PC-1 Stale head:** check verdicts, checks, labels and receipts against the exact current head and main when acting; test that an intervening push is refused.
+- **PC-12 Foreign sender:** test that only allowed authors' GitHub text is acted on and sender identity is authenticated.
+- **PC-4 Secrets:** check that untrusted titles, branches, bodies and logs are bounded, escaped and redacted before output, including errors.
+- **PC-22 Proof:** name a test that fails without the fix; report validation scope (unit tests or live NATS JetStream).
 
 **Reviewer.** Fresh context per review; the bridge has merged `head` onto
 `main` in `$HGL_AI_TASK_DIR/src`. Write adversarial programs, accepting and
 rejecting, with native runtime checks; check the status label of every rule
 the change relies on. Send one `receipt` whose body is JSON:
 `{"repo","pr","head","main","reviewer","family","model","verdict":"clean|findings","evidence","limitations"}`.
+Post each receipt's findings as a PR review comment at the exact head as well.
+For a focused re-review (hgl-ai#118), check the findings and the diff since the
+last reviewed head.
 Never review work you wrote, paired on or coordinated: send `blocked`.

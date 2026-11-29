@@ -1,0 +1,331 @@
+use super::*;
+
+/// hgl-ai#27: a new branch is named from the issue's GitHub title (trimmed, every word
+/// kept), not the note's first line; a pushed `codex/q<issue>-*` branch is resumed with no
+/// title asked for; with the title unknown (the reason logged), empty, or during a hold
+/// (nothing asked), the note's first line names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_branch_is_named_from_the_issue_title_and_a_pushed_one_is_kept() {
+    logs();
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    {
+        let mut t = h.titles.lock().unwrap();
+        t.insert(40, Ok("  [P-F1] Parser: reject a trailing comma \n".into()));
+        t.insert(41, Ok("A renamed issue".into()));
+        t.insert(42, Err("HTTP 502: Bad Gateway (gh issue view 42)".into()));
+        t.insert(43, Ok(" \t ".into()));
+        t.insert(44, Ok("Not asked during a hold".into()));
+    }
+    // Issue 41's branch was pushed earlier, under the issue's old title.
+    h.git
+        .run(
+            &h.seed,
+            [
+                "checkout",
+                "--quiet",
+                "-B",
+                "codex/q41-old-title",
+                "origin/main",
+            ],
+        )
+        .unwrap();
+    let pushed = commit(&h.git, &h.seed, "q41.txt", "earlier\n", "q41 work");
+    h.git
+        .run(
+            &h.seed,
+            ["push", "--quiet", "origin", "codex/q41-old-title"],
+        )
+        .unwrap();
+    let (tx, j) = h.start(&["w1"]);
+    let branch = |issue: u64| {
+        hgl_ai_tree::read_task(&h.work().join(format!("w1/demo-{issue}")))
+            .unwrap()
+            .branch
+            .unwrap()
+    };
+    let from_note = "class-standard-docs-roles-md-3";
+    for (issue, want) in [
+        (
+            40,
+            "codex/q40-p-f1-parser-reject-a-trailing-comma".to_string(),
+        ),
+        (41, "codex/q41-old-title".into()),
+        (42, format!("codex/q42-{from_note}")),
+        (43, format!("codex/q43-{from_note}")),
+        (44, format!("codex/q44-{from_note}")),
+    ] {
+        if issue == 44 {
+            h.bus.set_state("hold", "rate limit");
+        }
+        let body = format!("Class: standard (docs/roles.md §3)\n\nFollow demo#{issue}.");
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", issue, &body));
+        eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+        assert_eq!(branch(issue), want, "issue {issue}");
+    }
+    let f = hgl_ai_tree::read_task(&h.work().join("w1/demo-41")).unwrap();
+    assert_eq!(f.start, pushed, "the pushed branch is resumed");
+    assert_eq!(
+        *h.asked.lock().unwrap(),
+        [40, 42, 43],
+        "asked only for new branches, never during a hold"
+    );
+    let why = logged("task=demo-42");
+    assert!(
+        why.iter()
+            .any(|l| l.contains("issue title unknown") && l.contains("HTTP 502: Bad Gateway")),
+        "the reason is logged: {why:?}"
+    );
+    assert!(
+        logged("task=demo-43")
+            .iter()
+            .any(|l| l.contains("the issue title is empty"))
+    );
+    stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assign_then_sendback_resumes_then_landed_cleans_up() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+
+    let a = h.bus.push(
+        "w1",
+        note(
+            Kind::Assign,
+            "w1",
+            980,
+            "[claude] Assign: demo#980 Fix the thing\n\nDetails.",
+        ),
+    );
+    eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    let dir = h.work().join("w1/demo-980");
+    let calls = h.calls("codex");
+    assert_eq!(calls.len(), 1);
+    let c = &calls[0];
+    assert_eq!(c.cwd, dir.join("src").display().to_string());
+    for (k, v) in [
+        ("TMPDIR", dir.join("tmp").display().to_string()),
+        ("CARGO_TARGET_DIR", dir.join("build").display().to_string()),
+        ("HGL_AI_TASK_DIR", dir.display().to_string()),
+        ("HGL_AI_SEAT", "w1".into()),
+        ("HGL_AI_ROLE", "implementor".into()),
+    ] {
+        assert_eq!(c.env.get(k), Some(&v), "{k}");
+    }
+    assert_eq!(
+        &c.args[..5],
+        ["exec", "--json", "--strict-config", "-m", "gpt-6.2-astra"]
+    );
+    assert!(!c.args.contains(&"resume".to_string()));
+    assert!(
+        c.stdin
+            .contains("--- Note 1 of 1: assign from claude to w1, demo#980"),
+        "the prompt on stdin"
+    );
+    let prompts: Vec<_> = std::fs::read_dir(dir.join("prompts")).unwrap().collect();
+    assert_eq!(prompts.len(), 1, "the turn's prompt is recorded");
+    assert!(h.bus.trees().contains_key("build-1.w1.demo-980"));
+    let tf = hgl_ai_tree::read_task(&dir).unwrap();
+    assert_eq!(tf.branch.as_deref(), Some("codex/q980-fix-the-thing"));
+    assert_eq!(tf.sessions.get("codex").map(String::as_str), Some(THREAD));
+    assert!(
+        std::fs::read_dir(dir.join("log")).unwrap().count() >= 2,
+        "turn logs"
+    );
+
+    let s = h.bus.push(
+        "w1",
+        note(Kind::Sendback, "w1", 980, "[claude] Sendback: fix the test"),
+    );
+    eventually("sendback acked", || h.bus.events(s) == [Ev::Ack]).await;
+    let calls = h.calls("codex");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(&calls[1].args[..2], ["exec", "resume"]);
+    assert!(
+        calls[1].args.contains(&THREAD.to_string()),
+        "resumed by the saved session id"
+    );
+
+    std::fs::write(dir.join("src/wip.txt"), "unsaved work\n").unwrap();
+    let l = h.bus.push(
+        "w1",
+        note(Kind::Landed, "w1", 980, "[claude] Landed: demo#980"),
+    );
+    eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    assert!(!dir.exists());
+    assert!(h.bus.trees().is_empty());
+    let done: Vec<Note> = h
+        .bus
+        .sent()
+        .into_iter()
+        .filter(|n| n.kind == Kind::Done)
+        .collect();
+    assert_eq!(done.len(), 1);
+    assert_eq!(
+        (
+            done[0].sender.as_str(),
+            done[0].recipient.as_str(),
+            done[0].issue
+        ),
+        ("w1", "claude", 980)
+    );
+    assert!(
+        done[0].body.contains("removed demo-980"),
+        "{}",
+        done[0].body
+    );
+    assert!(
+        done[0].body.contains("salvage: salvage/w1-demo-980-"),
+        "{}",
+        done[0].body
+    );
+    let salvaged: Vec<_> = std::fs::read_dir(h.work().join("salvage"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(salvaged.len(), 1);
+    assert!(
+        std::fs::read_to_string(salvaged[0].path())
+            .unwrap()
+            .contains("+unsaved work")
+    );
+    assert_eq!(h.calls("codex").len(), 2, "no turn for `landed`");
+    stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_runs_in_a_detached_merge_and_landed_removes_it() {
+    let h = harness();
+    h.git
+        .run(&h.seed, ["checkout", "--quiet", "-b", "feature"])
+        .unwrap();
+    let head = commit(&h.git, &h.seed, "f.txt", "f\n", "feature");
+    h.git
+        .run(&h.seed, ["push", "--quiet", "origin", "feature"])
+        .unwrap();
+    h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+    let (tx, j) = h.start(&["r1"]);
+    let mut r = note(Kind::Review, "r1", 5, "[claude] Review: demo#5");
+    r.head = Some(head.clone());
+    let s = h.bus.push("r1", r);
+    eventually("review acked", || h.bus.events(s) == [Ev::Ack]).await;
+    let dir = h.work().join("r1/demo-5-review");
+    let c = &h.calls("claude")[0];
+    assert_eq!(c.cwd, dir.join("src").display().to_string());
+    assert_eq!(c.args[0], "-p");
+    assert!(
+        c.stdin.contains(&format!("review of demo#5 at {head}")),
+        "the prompt names the reviewed head"
+    );
+    for pair in [
+        ["--model", "claude-opus-5-5"],
+        ["--effort", "xhigh"],
+        ["--permission-mode", "bypassPermissions"],
+    ] {
+        let i = c.args.iter().position(|a| a == pair[0]).unwrap();
+        assert_eq!(c.args[i + 1], pair[1]);
+    }
+    assert!(!c.args.contains(&"--resume".to_string()));
+    assert!(h.bus.trees().contains_key("build-1.r1.demo-5-review"));
+
+    let l = h
+        .bus
+        .push("r1", note(Kind::Landed, "r1", 5, "[claude] Landed: demo#5"));
+    eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    assert!(!dir.exists());
+    let done = h.bus.sent_containing("Cleanup: demo#5 on build-1/r1");
+    assert_eq!(done.len(), 1);
+    assert!(done[0].body.contains("salvage: none"), "{}", done[0].body);
+    stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn landed_drops_the_queued_notes_of_its_task() {
+    let h = harness();
+    let gate = h.calls.join("go");
+    h.script(
+        "codex",
+        &format!(
+            "case \"$(pwd)\" in *demo-11*) i=0; while [ ! -e '{g}' ]; do i=$((i+1)); if [ \"$i\" -ge 400 ]; then echo 'timed out waiting for gate' >&2; exit 1; fi; sleep 0.05; done;; esac\ncat '{f}'",
+            g = gate.display(),
+            f = fixture("codex-ok.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let b = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 11, "[claude] Assign: demo#11 Busy"),
+    );
+    eventually("the turn of demo#11 runs", || h.calls("codex").len() == 1).await;
+    // Queued behind the running turn, then ended before it could start.
+    let mut moot = note(Kind::Assign, "w1", 12, "[claude] Assign: demo#12 Moot");
+    moot.priority = hgl_ai_proto::NotePriority::High;
+    let a = h.bus.push("w1", moot);
+    let s = h.bus.push(
+        "w1",
+        note(Kind::Sendback, "w1", 12, "[claude] Sendback: demo#12"),
+    );
+    let l = h.bus.push(
+        "w1",
+        note(Kind::Landed, "w1", 12, "[claude] Landed: demo#12"),
+    );
+    eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    assert_eq!(h.bus.events(a), [Ev::Ack], "the queued assign is acked");
+    assert_eq!(h.bus.events(s), [Ev::Ack], "and the queued sendback");
+    assert!(h.bus.events(b).is_empty(), "demo#11 still runs");
+
+    std::fs::write(&gate, "").unwrap();
+    eventually("demo#11 acked", || h.bus.events(b) == [Ev::Ack]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!h.work().join("w1/demo-12").exists(), "no tree for demo#12");
+    assert!(!h.bus.trees().contains_key("build-1.w1.demo-12"));
+    assert_eq!(h.calls("codex").len(), 1, "no turn for demo#12");
+    stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn landed_without_a_tree_is_acked_silently() {
+    let h = harness();
+    let (tx, j) = h.start(&["w1"]);
+    let l = h.bus.push(
+        "w1",
+        note(Kind::Landed, "w1", 99, "[claude] Landed: demo#99"),
+    );
+    eventually("acked", || h.bus.events(l) == [Ev::Ack]).await;
+    assert!(h.bus.sent().iter().all(|n| n.kind != Kind::Done));
+    stop(tx, j).await;
+}
+
+/// A tree that cannot be prepared (the clone cannot be fetched) holds its notes, alive and
+/// undelivered, tells the controller once, and is tried again until it works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tree_that_cannot_be_prepared_yet_is_tried_again() {
+    let mut h = harness();
+    h.opts.prep_retry = Duration::from_millis(100);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let mut n = note(Kind::Assign, "w1", 11, "[claude] Assign: later#11 Eleven");
+    n.repo = Some("later".into());
+    let a = h.bus.push("w1", n);
+    eventually("held after failed preparations", || {
+        h.bus.progressed(a)
+            && !h
+                .bus
+                .sent_containing("could not prepare later#11")
+                .is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(h.bus.events(a).is_empty(), "{:?}", h.bus.events(a));
+    assert_eq!(
+        h.bus.sent_containing("could not prepare").len(),
+        1,
+        "told once"
+    );
+    // The repository appears: the next try makes the tree and runs.
+    remote(&h.git, &h.root, "later");
+    eventually("run once it heals", || h.bus.events(a) == [Ev::Ack]).await;
+    stop(tx, j).await;
+}

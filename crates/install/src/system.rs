@@ -10,6 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use hgl_ai_config::slack::{APP_TOKEN_FILE, BOT_TOKEN_FILE};
+
 use crate::env::Os;
 use crate::service::{self, Service, Spec};
 use crate::sys::{Cmd, System, shell_quote};
@@ -47,11 +49,15 @@ pub struct SystemOpts {
     pub coord: bool,
     /// Install the console service: only when the server side has `[console]`.
     pub console: bool,
+    /// Install the opt-in Slack Q&A system service.
+    pub slack: bool,
     /// `--console-url`, recorded so a later reinstall keeps the console.
     pub console_url: Option<String>,
     /// The OS user this host's client runs as, when not the installer: the client
     /// credential goes to it, never to the installer.
     pub client_user: Option<String>,
+    /// Keep the existing GitHub and Slack tokens without asking for them.
+    pub keep_token: bool,
     pub wait: Duration,
 }
 
@@ -65,6 +71,7 @@ pub struct Previous {
     pub user: Option<String>,
     pub home: Option<String>,
     pub console_url: Option<String>,
+    pub slack: bool,
     pub client_user: Option<String>,
 }
 
@@ -86,6 +93,7 @@ pub fn previous(sys: &dyn System) -> Previous {
                 p.parse::<u16>().ok(),
             )
         });
+    let slack = slack_enabled(sys, &su);
     Previous {
         host: Some(cfg.host),
         listen: addr.as_ref().map(|(h, _)| h.clone()),
@@ -93,8 +101,15 @@ pub fn previous(sys: &dyn System) -> Previous {
         user: Some(su.name),
         home: Some(su.home),
         console_url: su.console_url,
+        slack,
         client_user: su.client_user,
     }
+}
+
+/// Older client configs do not record Slack, so check the installed service too.
+pub(crate) fn slack_enabled(sys: &dyn System, user: &hgl_ai_config::ServerUser) -> bool {
+    user.slack
+        || service::system_account(sys, Service::Slack).is_some_and(|(name, _)| name == user.name)
 }
 
 /// Where the server user keeps things, by its home.
@@ -145,8 +160,11 @@ impl Root<'_> {
                 "stopped before `{line}`; nothing after it ran (`--print-root-steps` lists every step)"
             )));
         }
-        let mut sudo = Cmd::new("sudo").arg(cmd.program.clone());
-        sudo = sudo.args(cmd.args.iter().cloned());
+        // On the terminal: sudo may ask for a password (hgl-ai#90).
+        let sudo = Cmd::new("sudo")
+            .arg(cmd.program.clone())
+            .args(cmd.args.iter().cloned())
+            .terminal();
         crate::run_ok(self.sys, &sudo).map(drop)
     }
 
@@ -165,12 +183,75 @@ impl Root<'_> {
                 "stopped before `{line}`; nothing after it ran (`--print-root-steps` lists every step)"
             )));
         }
-        crate::run_ok(self.sys, &Cmd::new("sh").args(["-c", &line])).map(drop)
+        crate::run_ok(self.sys, &Cmd::new("sh").args(["-c", &line]).terminal()).map(drop)
     }
 
+    /// Show `sudo to`, then once confirmed ask for a secret here, on this process's
+    /// terminal without echo, and run `sudo to` with it on its standard input; an empty
+    /// answer keeps the old one and runs nothing. Printed, the script's own shell reads
+    /// it ([`SECRET_PROMPT`]) and pipes it. Nothing under `sudo` reads the terminal:
+    /// under sudo's own pseudo-terminal it never sees the keys (hgl-ai#90).
+    fn secret(&mut self, why: &str, prompt: &str, to: Cmd, keep_if: Option<Cmd>) -> Result<()> {
+        let line = format!("sudo {to}");
+        if let Some(check) = &keep_if {
+            if self.print_only {
+                self.script.push(format!("if ! sudo {check}; then"));
+            } else if self
+                .sys
+                .query(
+                    &Cmd::new("sudo")
+                        .arg("-n")
+                        .arg(&check.program)
+                        .args(check.args.iter()),
+                )
+                .is_ok_and(|out| out.ok())
+            {
+                self.note(&format!("{why}: kept (--keep-token)"));
+                return Ok(());
+            }
+        }
+        if self.print_only {
+            self.script.push(format!(
+                "# {why}; Enter keeps the current one\n{}\n[ -z \"$t\" ] || printf '%s\\n' \"$t\" | {line}",
+                SECRET_PROMPT.replace("PROMPT", &shell_quote(prompt))
+            ));
+            if keep_if.is_some() {
+                self.script.push("fi".into());
+            }
+            return Ok(());
+        }
+        self.sys.say(&format!(
+            "sudo step: {why}\n  {line}  (the answer on its input)"
+        ));
+        if !self.sys.confirm("Run it?") {
+            return Err(other(format!(
+                "stopped before `{line}`; nothing after it ran (`--print-root-steps` lists every step)"
+            )));
+        }
+        let answer = self
+            .sys
+            .read_secret(prompt)
+            .map_err(|e| other(format!("reading the answer from the terminal: {e}")))?
+            .ok_or_else(|| {
+                other("no terminal to read the token on (use a terminal to enter missing tokens or `--keep-token` to keep existing ones)")
+            })?;
+        let answer = answer.trim();
+        if answer.is_empty() {
+            self.sys.say("kept the current one");
+            return Ok(());
+        }
+        let sudo = Cmd::new("sudo")
+            .arg(to.program.clone())
+            .args(to.args.iter().cloned())
+            .secret(format!("{answer}\n"));
+        crate::run_ok(self.sys, &sudo).map(drop)
+    }
+
+    /// Say `text`; printed, a comment, every line of it (the script runs as it reads).
     fn note(&mut self, text: &str) {
         if self.print_only {
-            self.script.push(format!("# {text}"));
+            let lines: Vec<String> = text.lines().map(|l| format!("# {l}")).collect();
+            self.script.push(lines.join("\n"));
         } else {
             self.sys.say(text);
         }
@@ -210,6 +291,12 @@ fn nats_for(sys: &dyn System, layout: &Layout) -> PathBuf {
 
 /// The client user's home, from the account database.
 fn account(sys: &dyn System, name: &str) -> Result<PathBuf> {
+    home_of(sys, name)
+        .ok_or_else(|| other(format!("--client-user {name}: no such user (or no home)")))
+}
+
+/// A user's home, from the account database (`getent`, `dscl`).
+pub(crate) fn home_of(sys: &dyn System, name: &str) -> Option<PathBuf> {
     let out = |c: Cmd| {
         sys.query(&c)
             .ok()
@@ -233,7 +320,6 @@ fn account(sys: &dyn System, name: &str) -> Result<PathBuf> {
     }
     .filter(|h| h.starts_with('/'))
     .map(PathBuf::from)
-    .ok_or_else(|| other(format!("--client-user {name}: no such user (or no home)")))
 }
 
 /// A `sh -c` program, run as the credential's owner: its directory (`$1`; new
@@ -245,19 +331,22 @@ const CRED_WRITER: &str = "umask 077; d=$1; mkdir -p \"$d\" && chmod 700 \"$d\" 
      if cat >\"$t\" && [ -s \"$t\" ]; then mv -f \"$t\" \"$d/hub.token\"; \
      else rm -f \"$t\"; exit 1; fi";
 
-/// A `sh -c` program that reads the coordinator's GitHub token from the terminal
-/// without echoing it and writes it to `file` (mode 0600); an empty answer keeps the
-/// file as it is.
-fn token_reader(file: &Path) -> String {
-    format!(
-        "f={}; umask 077; trap 'stty echo </dev/tty 2>/dev/null' EXIT; \
-         trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; \
-         printf 'GitHub token for the coordinator (Enter keeps the current one): ' >/dev/tty; \
-         stty -echo </dev/tty; IFS= read -r t </dev/tty; stty echo </dev/tty; echo >/dev/tty; \
-         [ -n \"$t\" ] || exit 0; printf '%s\\n' \"$t\" >\"$f\" && chmod 600 \"$f\"",
-        shell_quote(&file.display().to_string())
-    )
-}
+/// A `sh -c` program, run as the server user: its file `$1`, mode 0600, from stdin
+/// through a temporary file beside it; an empty read keeps the old file.
+const SECRET_WRITER: &str = "umask 077; f=$1; t=$(mktemp \"$f.XXXXXX\") || exit 1; \
+     if cat >\"$t\" && [ -s \"$t\" ]; then mv -f \"$t\" \"$f\"; \
+     else rm -f \"$t\"; exit 1; fi";
+
+/// The printed script's prompt, `PROMPT` replaced by its quoted text: the script's own
+/// shell, at the owner's terminal, reads the answer into `$t` without echo. Echo comes
+/// back on however the read ends; a signal stops the script.
+const SECRET_PROMPT: &str = "t=$(trap 'stty echo </dev/tty 2>/dev/null' EXIT; \
+     trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; \
+     printf '%s' PROMPT >/dev/tty; stty -echo </dev/tty; IFS= read -r t </dev/tty; \
+     stty echo </dev/tty; echo >/dev/tty; printf '%s' \"$t\") || exit";
+
+/// The coordinator's token prompt.
+const TOKEN_PROMPT: &str = "GitHub token for the coordinator (Enter keeps the current one): ";
 
 /// The token the coordinator reads GitHub with.
 const TOKEN_SCOPE: &str = "a fine-grained, read-only token (Metadata, Contents, Issues, \
@@ -327,6 +416,15 @@ pub fn specs(sys: &dyn System, o: &SystemOpts) -> Vec<Spec> {
             layout.console_cred(),
         ));
     }
+    if o.slack {
+        out.push(svc(
+            Service::Slack,
+            &["slack", "run"],
+            layout
+                .creds()
+                .join(format!("{}.cred", crate::server::SLACK_USER)),
+        ));
+    }
     out
 }
 
@@ -345,6 +443,9 @@ fn wait_port(sys: &dyn System, host: &str, port: u16, wait: Duration) -> bool {
 
 /// Install the server side as `o.user`. Returns the script when printing only.
 pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
+    if o.slack && !o.console {
+        return Err(other("--slack requires the owner console"));
+    }
     let env = sys.env();
     let os = env.os;
     let layout = Layout {
@@ -567,14 +668,39 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
         &format!("provision the streams and buckets as {user}'s admin hub user"),
         Cmd::new(init.program.clone()).args(init.args.iter().cloned()),
     )?;
-    if o.coord {
-        root.step(
+    if o.coord && o.keep_token {
+        root.note("the coordinator's GitHub token: kept (--keep-token)");
+    } else if o.coord {
+        root.secret(
             &format!(
                 "the coordinator's GitHub token, {TOKEN_SCOPE}: read without echo, \
                  written as {user} (mode 0600)"
             ),
-            Cmd::new("-u").args([user, "sh", "-c", &token_reader(&layout.github_token())]),
+            TOKEN_PROMPT,
+            Cmd::new("-u").args([
+                user,
+                "sh",
+                "-c",
+                SECRET_WRITER,
+                "sh",
+                &layout.github_token().display().to_string(),
+            ]),
+            None,
         )?;
+    }
+    if o.slack {
+        let dir = layout.config();
+        let dir = dir.parent().expect("server configuration directory");
+        for (kind, file) in [("bot", BOT_TOKEN_FILE), ("app-level", APP_TOKEN_FILE)] {
+            let file = dir.join(file).display().to_string();
+            root.secret(
+                &format!("the Slack {kind} token, written as {user} (mode 0600)"),
+                &format!("Slack {kind} token (Enter keeps the current one): "),
+                Cmd::new("-u").args([user, "sh", "-c", SECRET_WRITER, "sh", &file]),
+                o.keep_token
+                    .then(|| Cmd::new("-u").args([user, "test", "-f", &file])),
+            )?;
+        }
     }
     for s in names.iter().copied().filter(|s| *s != Service::Hub) {
         start(&mut root, s)?;
@@ -610,6 +736,11 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
             (owner.clone(), env.contract(&env.client_token_path()))
         }
     };
+    // The console's page reads the hub through `<console url>/nats`, which the TLS proxy
+    // serves: a step outside this host's services, so shown, never run.
+    if o.console {
+        root.note(&console_page_step(hgl_ai_config::DEFAULT_WEBSOCKET_PORT));
+    }
     let next = format!(
         "hgl-ai client install --hub {} --token-file {} --host {}",
         crate::server::local_url(&o.listen, o.port),
@@ -632,6 +763,7 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
         name: user.to_string(),
         home: home.clone(),
         console_url: o.console_url.clone().filter(|_| o.console),
+        slack: o.slack,
         client_user: client_user.map(str::to_string),
     });
     cfg.hub.url = crate::server::local_url(&o.listen, o.port);
@@ -640,6 +772,15 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
     sys.say(&format!("Next, on this host, {who}:"));
     sys.say(&format!("  {next}"));
     Ok(None)
+}
+
+/// The proxy step the console's page needs (docs/install.md, The console): the hub's
+/// WebSocket listener on `port` at `<console url>/nats`.
+pub fn console_page_step(port: u16) -> String {
+    format!(
+        "console: its page reads the hub at <console url>/nats; run once (not run here):\n  \
+         tailscale serve --bg --https=443 --set-path /nats http://127.0.0.1:{port}"
+    )
 }
 
 /// What to do about a unit from before hgl-ai#63, whose log root opens in the server
@@ -654,7 +795,12 @@ pub fn status(
     listen_port: Option<(String, u16)>,
 ) -> bool {
     let mut up = true;
-    for s in [Service::Hub, Service::Coord, Service::Console] {
+    for s in [
+        Service::Hub,
+        Service::Coord,
+        Service::Console,
+        Service::Slack,
+    ] {
         let st = service::system_state(sys, s);
         let text = match st {
             service::State::Running => "running",
@@ -697,7 +843,12 @@ pub fn control(sys: &dyn System, verb: &str, print_only: bool) -> Result<Option<
         print_only,
         script: Vec::new(),
     };
-    let mut svcs = vec![Service::Hub, Service::Coord, Service::Console];
+    let mut svcs = vec![
+        Service::Hub,
+        Service::Coord,
+        Service::Console,
+        Service::Slack,
+    ];
     if verb == "stop" {
         svcs.reverse();
     }
@@ -732,8 +883,16 @@ pub fn uninstall(
         print_only,
         script: Vec::new(),
     };
-    for s in [Service::Console, Service::Coord, Service::Hub] {
+    for s in [
+        Service::Slack,
+        Service::Console,
+        Service::Coord,
+        Service::Hub,
+    ] {
         let path = service::system_unit_path(os, s).display().to_string();
+        if s == Service::Slack && !sys.exists(Path::new(&path)) {
+            continue;
+        }
         match os {
             Os::Linux => {
                 root.step(
@@ -809,6 +968,8 @@ mod tests {
                 _ => Output::success(""),
             }
         });
+        // Enter at the token prompt: keep the current one.
+        f.secrets.borrow_mut().push_back(String::new());
         f
     }
 
@@ -823,10 +984,36 @@ mod tests {
             port: 4222,
             coord: true,
             console: true,
+            slack: false,
             console_url: Some("https://console.example.com".into()),
             client_user: None,
+            keep_token: false,
             wait: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn slack_root_steps_install_the_service_and_prompt_for_private_tokens() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path(), Os::Linux, true);
+        let mut o = opts(true);
+        o.slack = true;
+        o.keep_token = true;
+        let script = install(&f, &o).unwrap().unwrap();
+        assert!(f.runs().is_empty());
+        let start = script
+            .find("systemctl restart hgl-ai-slack.service")
+            .unwrap();
+        for want in [BOT_TOKEN_FILE, APP_TOKEN_FILE, "stty -echo", "umask 077"] {
+            assert!(script.find(want).unwrap() < start, "{want}");
+        }
+        assert_eq!(script.matches("if ! sudo -u hgl-ai test -f ").count(), 2);
+        let dir = f.env.home.join(".local/share/hgl-ai/system-units");
+        let unit = std::fs::read_to_string(dir.join("hgl-ai-slack.service")).unwrap();
+        assert!(unit.contains("User=hgl-ai\n"));
+        assert!(unit.contains("hub-users/slack.cred"));
+        assert!(unit.contains("ExecStart=/usr/local/bin/hgl-ai slack run"));
+        assert!(!unit.contains(BOT_TOKEN_FILE) && !unit.contains(APP_TOKEN_FILE));
     }
 
     #[test]
@@ -852,9 +1039,19 @@ mod tests {
             "sudo -u hgl-ai cat /var/lib/hgl-ai/.config/hgl-ai/hub.token | sh -c ",
             "sudo -u hgl-ai sh -c ",
             "# next, as yourself: hgl-ai client install --hub nats://192.0.2.10:4222 --token-file ~/.config/hgl-ai/hub.token --host hub",
+            // The console page's proxy step: shown, commented, never run.
+            "# console: its page reads the hub at <console url>/nats; run once (not run here):\n\
+             #   tailscale serve --bg --https=443 --set-path /nats http://127.0.0.1:4223",
         ] {
             assert!(script.contains(want), "missing {want:?} in\n{script}");
         }
+        assert!(
+            script
+                .lines()
+                .filter(|l| l.contains("tailscale"))
+                .all(|l| l.starts_with('#')),
+            "{script}"
+        );
         // The units run as the server user, with its home.
         let unit = std::fs::read_to_string(
             f.env
@@ -909,6 +1106,7 @@ mod tests {
             name: "hgl-ai".into(),
             home: "/var/lib/hgl-ai".into(),
             console_url: None,
+            slack: false,
             client_user: None,
         };
         assert!(status(&f, &su, None));
@@ -942,6 +1140,7 @@ mod tests {
         );
 
         let f = fake(d.path(), Os::Linux, true);
+        *f.secrets.borrow_mut() = ["ghp_secret".to_string()].into();
         install(&f, &opts(false)).unwrap();
         let runs = f.runs();
         assert!(
@@ -949,6 +1148,21 @@ mod tests {
                 .all(|r| r.starts_with("sudo ") || r.starts_with("sh -c sudo -u hgl-ai cat ")),
             "{runs:?}"
         );
+        // Each reads the terminal, for sudo's password; only the token step reads the
+        // token, which no command line and no output shows (hgl-ai#90).
+        let token = format!(
+            "sudo -u hgl-ai sh -c {SECRET_WRITER} sh /var/lib/hgl-ai/.config/hgl-ai/github.token"
+        );
+        for (_, c) in f.cmds.borrow().iter().filter(|(run, _)| *run) {
+            let want = if c.line() == token {
+                crate::sys::Input::Secret(b"ghp_secret\n".to_vec())
+            } else {
+                crate::sys::Input::Terminal
+            };
+            assert_eq!(c.input, want, "{}", c.line());
+            assert!(!format!("{c} {c:?}").contains("ghp_secret"), "{c:?}");
+        }
+        assert!(!f.output().contains("ghp_secret"), "{}", f.output());
         assert!(
             !runs.iter().any(|r| r.contains("useradd")),
             "the user exists"
@@ -958,11 +1172,18 @@ mod tests {
         let cfg = load_config(&f, &f.env).unwrap().unwrap();
         assert_eq!(cfg.server_user.unwrap().name, "hgl-ai");
         assert!(
-            runs.iter()
-                .any(|r| r.starts_with("sudo -u hgl-ai sh -c f=")),
+            runs.contains(&token),
             "the token step runs as the server user: {runs:?}"
         );
         assert!(f.output().contains("Next, on this host, as yourself:"));
+        // Run, the console page's proxy step is shown too.
+        assert!(
+            f.output().contains(
+                "tailscale serve --bg --https=443 --set-path /nats http://127.0.0.1:4223"
+            ),
+            "{}",
+            f.output()
+        );
     }
 
     #[test]
@@ -974,6 +1195,7 @@ mod tests {
         o.console_url = None;
         let script = install(&f, &o).unwrap().unwrap();
         assert!(!script.contains("hgl-ai-console.service"), "{script}");
+        assert!(!script.contains("tailscale"), "{script}");
     }
 
     #[test]
@@ -993,14 +1215,52 @@ mod tests {
         assert_eq!(p.user.as_deref(), Some("hgl-ai"));
     }
 
+    #[test]
+    fn a_reinstall_keeps_slack_and_skips_existing_slack_tokens() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path(), Os::Linux, true);
+        let mut o = opts(false);
+        o.slack = true;
+        o.keep_token = true;
+        install(&f, &o).unwrap();
+        assert!(previous(&f).slack);
+        assert!(f.output().contains("Slack bot token"));
+        assert!(f.output().contains("Slack app-level token"));
+        assert_eq!(f.output().matches("kept (--keep-token)").count(), 3);
+        assert_eq!(f.secrets.borrow().len(), 1, "no secret prompt ran");
+    }
+
+    /// `script` with the terminal replaced by files under `d`, `answer` its input, and
+    /// `stty` by nothing: a test never reads the real terminal.
+    fn off_tty(d: &Path, script: &str, answer: &str) -> String {
+        let (tin, tout) = (d.join("tty.in"), d.join("tty.out"));
+        std::fs::write(&tin, answer).unwrap();
+        let q = |p: &Path| shell_quote(&p.display().to_string());
+        format!(
+            "stty() {{ :; }}\n{}",
+            script
+                .replace("</dev/tty", &format!("<{}", q(&tin)))
+                .replace(">/dev/tty", &format!(">{}", q(&tout)))
+        )
+    }
+
     /// Run `script` in `sh` with `sudo` replaced by a function that records its words,
-    /// one step per paragraph: what root would run, as the shell parses it.
+    /// one step per paragraph: what root would run, as the shell parses it. Enter at
+    /// every prompt.
     fn sudo_words(d: &Path, script: &str) -> Vec<Vec<String>> {
+        sudo_words_answering(d, script, "\n")
+    }
+
+    /// [`sudo_words`], `answer` typed at the prompts.
+    fn sudo_words_answering(d: &Path, script: &str, answer: &str) -> Vec<Vec<String>> {
+        let script = &off_tty(d, script, answer);
         let rec = d.join("sudo.words");
-        // One write per step: the two ends of a pipeline record at once.
+        let _ = std::fs::remove_dir_all(&rec);
+        std::fs::create_dir(&rec).unwrap();
+        // The two ends of a pipeline can record simultaneously.
         let prog = format!(
-            "sudo() {{ printf '%s\\n' \"$@\" '' >>{r}; }}\n{script}\n",
-            r = shell_quote(&rec.display().to_string())
+            "sudo() {{ f=$(mktemp {r}/step.XXXXXX); printf '%s\\n' \"$@\" >\"$f\"; }}\n{script}\n",
+            r = shell_quote(&rec.display().to_string()),
         );
         let parse = std::process::Command::new("sh")
             .args(["-n", "-c", script])
@@ -1020,11 +1280,15 @@ mod tests {
             .env("HOME", d.join("caller"))
             .output()
             .unwrap();
-        std::fs::read_to_string(&rec)
+        std::fs::read_dir(&rec)
             .unwrap()
-            .split("\n\n")
-            .filter(|p| !p.is_empty())
-            .map(|p| p.lines().map(str::to_string).collect())
+            .map(|entry| {
+                std::fs::read_to_string(entry.unwrap().path())
+                    .unwrap()
+                    .lines()
+                    .map(str::to_string)
+                    .collect()
+            })
             .collect()
     }
 
@@ -1160,6 +1424,7 @@ mod tests {
             o.client_user = Some("agents".into());
             o.home = srv.clone();
             let script = install(&f, &o).unwrap().unwrap();
+            let script = off_tty(d.path(), &script, "\n");
             let shim = format!(
                 "sudo() {{ if [ \"$1\" = -u ]; then u=$2; shift 2; \
                  case \"$u:$1\" in hgl-ai:cat|agents:sh) \"$@\"; return;; esac; fi; }}\n{script}\n"
@@ -1286,70 +1551,209 @@ mod tests {
         assert!(hub_unit(&f).contains(&format!("ExecStart={ours} -c ")));
     }
 
-    /// The coordinator's token: read without echo, written by the server user, 0600.
+    /// The coordinator's token: asked here without echo, piped to the server user, who
+    /// writes it 0600. Nothing under `sudo` reads the terminal (hgl-ai#90).
     #[test]
     fn the_token_step() {
         let d = tempfile::tempdir().unwrap();
+        let token = "sudo -u hgl-ai sh -c umask 077; f=$1;";
+        let ran = |f: &Fake| {
+            f.runs()
+                .into_iter()
+                .filter(|r| r.starts_with(token))
+                .count()
+        };
+        // An answer goes on the writer's input, never on a command line.
+        let f = fake(d.path(), Os::Linux, true);
+        *f.secrets.borrow_mut() = ["  ghp_secret \n".to_string()].into();
+        install(&f, &opts(false)).unwrap();
+        assert_eq!(ran(&f), 1, "{:?}", f.runs());
+        let out = f.output();
+        assert!(out.contains(&format!("secret: {TOKEN_PROMPT}")), "{out}");
+        assert!(out.contains("Actions, Commit statuses: read"), "{out}");
+        let runs = f.runs();
+        let at = |p: &str| runs.iter().position(|r| r.starts_with(p)).unwrap();
+        assert!(at(token) < at("sudo systemctl restart hgl-ai-coord.service"));
+        // Enter keeps the current one: nothing runs for it.
+        let f = fake(d.path(), Os::Linux, true);
+        install(&f, &opts(false)).unwrap();
+        assert_eq!(ran(&f), 0, "{:?}", f.runs());
+        assert!(
+            f.output().contains("kept the current one"),
+            "{}",
+            f.output()
+        );
+        assert!(
+            f.runs()
+                .contains(&"sudo systemctl restart hgl-ai-coord.service".to_string()),
+            "the steps after it run"
+        );
+        // `--keep-token`: not even asked.
+        let f = fake(d.path(), Os::Linux, true);
+        let mut o = opts(false);
+        o.keep_token = true;
+        install(&f, &o).unwrap();
+        assert_eq!(ran(&f), 0);
+        let out = f.output();
+        assert!(!out.contains("secret:"), "{out}");
+        assert!(out.contains("token: kept (--keep-token)"), "{out}");
+        // No terminal to ask on: stopped, naming the way round.
+        let f = fake(d.path(), Os::Linux, true);
+        f.secrets.borrow_mut().clear();
+        let e = install(&f, &opts(false)).unwrap_err().to_string();
+        assert!(e.contains("--keep-token"), "{e}");
+        assert!(
+            !f.runs()
+                .contains(&"sudo systemctl restart hgl-ai-coord.service".to_string()),
+            "{:?}",
+            f.runs()
+        );
+        // No coordinator, no token step.
+        let f = fake(d.path(), Os::Linux, true);
+        let mut o = opts(false);
+        o.coord = false;
+        install(&f, &o).unwrap();
+        assert!(!f.output().contains("secret:"), "{}", f.output());
+    }
+
+    /// Printed, the script's own shell reads the token at the terminal and pipes it to
+    /// the server user's writer; Enter keeps the file.
+    #[test]
+    fn the_printed_token_step() {
+        let d = tempfile::tempdir().unwrap();
         let f = fake(d.path(), Os::Linux, true);
         let script = install(&f, &opts(true)).unwrap().unwrap();
-        let steps = sudo_words(d.path(), &script);
-        let tok = steps
-            .iter()
-            .find(|s| s.len() == 5 && s[..4] == ["-u", "hgl-ai", "sh", "-c"])
-            .expect("the token step");
-        let prog = &tok[4];
-        for want in [
-            "f=/var/lib/hgl-ai/.config/hgl-ai/github.token;",
-            "umask 077",
-            "stty -echo </dev/tty",
-            "read -r t </dev/tty",
-            "chmod 600",
-        ] {
-            assert!(prog.contains(want), "missing {want:?} in {prog}");
-        }
-        let i = |needle: &str| script.find(needle).unwrap();
+        let writer = [
+            "-u",
+            "hgl-ai",
+            "sh",
+            "-c",
+            SECRET_WRITER,
+            "sh",
+            "/var/lib/hgl-ai/.config/hgl-ai/github.token",
+        ];
+        let steps = sudo_words_answering(d.path(), &script, "ghp_secret\n");
+        assert!(steps.iter().any(|s| s == &writer), "{steps:#?}");
         assert!(
-            i("github.token;") < i("restart hgl-ai-coord.service"),
-            "before the coordinator starts"
+            !steps.iter().flatten().any(|w| w.contains("ghp_secret")),
+            "the token is on no command line"
         );
+        assert!(
+            !steps.iter().flatten().any(|w| w.contains("/dev/tty")),
+            "nothing under sudo reads the terminal: {steps:#?}"
+        );
+        let steps = sudo_words(d.path(), &script);
+        assert!(!steps.iter().any(|s| s == &writer), "Enter: no writer");
+        let i = |needle: &str| script.find(needle).unwrap();
+        assert!(i("github.token\n") < i("restart hgl-ai-coord.service"));
         assert!(script.contains("Actions, Commit statuses: read"));
-        // The program itself, with a file for the terminal: an answer is written 0600,
-        // and an empty one keeps the file.
-        let file = d.path().join("github.token");
-        let (tin, tout) = (d.path().join("tty.in"), d.path().join("tty.out"));
+        assert!(script.contains("Enter keeps the current one"));
+        let mut o = opts(true);
+        o.keep_token = true;
+        let script = install(&f, &o).unwrap().unwrap();
+        assert!(!script.contains("github.token\n"), "{script}");
+        assert!(script.contains("# the coordinator's GitHub token: kept (--keep-token)"));
+
+        // The prompt and writer themselves, the writer run as this user.
+        let srv = d.path().join("srv");
+        let file = srv.join(".config/hgl-ai/github.token");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut o = opts(true);
+        o.home = srv.clone();
+        let script = install(&f, &o).unwrap().unwrap();
         let run = |answer: &str| {
-            let p = token_reader(&file)
-                .replace("</dev/tty", &format!("<{}", tin.display()))
-                .replace(">/dev/tty", &format!(">{}", tout.display()));
-            std::fs::write(&tin, answer).unwrap();
-            let o = std::process::Command::new("sh")
+            let shim = format!(
+                "sudo() {{ if [ \"$3\" = sh ]; then shift 2; \"$@\"; fi; }}\n{}\n",
+                off_tty(d.path(), &script, answer)
+            );
+            std::process::Command::new("sh")
                 .arg("-c")
-                .arg(&p)
+                .arg(&shim)
+                .env("HOME", d.path().join("caller"))
                 .output()
-                .unwrap();
-            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+                .unwrap()
         };
         run("ghp_secret\n");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "ghp_secret\n");
         assert_eq!(crate::sys::file_mode(&file).unwrap(), 0o600);
         run("\n");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "ghp_secret\n");
-
-        let mut o = opts(true);
-        o.coord = false;
-        let script = install(&f, &o).unwrap().unwrap();
-        assert!(
-            !script.contains("github.token;"),
-            "no coordinator, no token step"
-        );
+        let names: Vec<_> = std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["github.token"], "no temporary left");
     }
 
-    /// A signal at the token prompt turns echo back on and fails the step.
+    /// The server user's writer: from its input through a temporary file, 0600; an
+    /// empty input fails and keeps the file.
     #[test]
-    fn the_token_prompt_restores_echo_on_a_signal() {
+    fn the_secret_writer() {
+        use std::io::Write as _;
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("github.token");
+        let write = |input: &[u8]| {
+            let mut c = std::process::Command::new("sh")
+                .args(["-c", SECRET_WRITER, "sh", &file.display().to_string()])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            c.stdin.take().unwrap().write_all(input).unwrap();
+            c.wait().unwrap().success()
+        };
+        assert!(write(b"one\n"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+        assert_eq!(crate::sys::file_mode(&file).unwrap(), 0o600);
+        assert!(!write(b""));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_printed_prompt_signal_test_handles_inherited_ignored_hup() {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "system::tests::the_printed_prompt_restores_echo_on_a_signal",
+        ]);
+        // SAFETY: signal is async-signal-safe and only affects the child.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::signal(libc::SIGHUP, libc::SIG_IGN) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "child test failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    /// A signal at the printed prompt turns echo back on and stops the script.
+    #[test]
+    fn the_printed_prompt_restores_echo_on_a_signal() {
+        use std::os::unix::process::CommandExt as _;
+        // Always reap both process groups, including when an assertion fails.
+        struct ProcessGroup(std::process::Child);
+        impl Drop for ProcessGroup {
+            fn drop(&mut self) {
+                // SAFETY: the child was started as the leader of its own group.
+                unsafe { libc::kill(-(self.0.id() as i32), libc::SIGKILL) };
+                let _ = self.0.wait();
+            }
+        }
         let d = tempfile::tempdir().unwrap();
         let fifo = d.path().join("tty.in");
         let log = d.path().join("stty.log");
+        let after = d.path().join("after");
         assert!(
             std::process::Command::new("mkfifo")
                 .arg(&fifo)
@@ -1357,51 +1761,82 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        for (sig, code) in [("INT", 130), ("TERM", 143), ("HUP", 129)] {
+        let q = |p: &Path| shell_quote(&p.display().to_string());
+        for (name, sig) in [
+            ("INT", libc::SIGINT),
+            ("TERM", libc::SIGTERM),
+            ("HUP", libc::SIGHUP),
+        ] {
             let _ = std::fs::remove_file(&log);
             let prog = format!(
-                "stty() {{ echo \"stty $*\" >>{}; }}\n{}",
-                shell_quote(&log.display().to_string()),
-                token_reader(&d.path().join("github.token"))
-                    .replace(
-                        "</dev/tty",
-                        &format!("<{}", shell_quote(&fifo.display().to_string()))
-                    )
-                    .replace(">/dev/tty", ">/dev/null")
+                "stty() {{ echo \"stty $*\" >>{}; }}\n{}\ntouch {}\n",
+                q(&log),
+                SECRET_PROMPT
+                    .replace("PROMPT", "x")
+                    .replace("</dev/tty", &format!("<{}", q(&fifo)))
+                    .replace(">/dev/tty", ">/dev/null"),
+                q(&after)
             );
-            let mut reader = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(&prog)
-                .spawn()
-                .unwrap();
-            // A writer that keeps the terminal stand-in open and silent.
-            let mut writer = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(format!(
-                    "exec 3>{}; sleep 30",
-                    shell_quote(&fifo.display().to_string())
-                ))
-                .spawn()
-                .unwrap();
-            let start = Instant::now();
-            while !std::fs::read_to_string(&log).is_ok_and(|l| l.contains("stty -echo")) {
-                assert!(start.elapsed() < Duration::from_secs(10), "no prompt");
-                std::thread::sleep(Duration::from_millis(20));
+            // Its own group, as at a terminal: the key's signal reaches every process
+            // of the script.
+            let mut command = std::process::Command::new("sh");
+            command.arg("-c").arg(&prog).process_group(0);
+            // SAFETY: only async-signal-safe operations run between fork and exec.
+            unsafe {
+                command.pre_exec(|| {
+                    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                        if libc::signal(sig, libc::SIG_DFL) == libc::SIG_ERR {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    let mut mask = std::mem::zeroed();
+                    libc::sigemptyset(&mut mask);
+                    if libc::sigprocmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut()) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
             }
+            let mut reader = ProcessGroup(command.spawn().unwrap());
+            // A writer that keeps the terminal stand-in open and silent.
+            let _writer = ProcessGroup(
+                std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("exec 3>{}; sleep 30", q(&fifo)))
+                    .process_group(0)
+                    .spawn()
+                    .unwrap(),
+            );
+            let wait_log = |want: &dyn Fn(&str) -> bool, what: &str| {
+                let start = Instant::now();
+                while !std::fs::read_to_string(&log).is_ok_and(|l| want(&l)) {
+                    assert!(start.elapsed() < Duration::from_secs(10), "{name}: {what}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+            wait_log(&|l| l.contains("stty -echo"), "no prompt");
             // `read` is waiting on the terminal now.
             std::thread::sleep(Duration::from_millis(200));
-            let kill = std::process::Command::new("kill")
-                .args([format!("-{sig}"), reader.id().to_string()])
-                .status()
-                .unwrap();
-            assert!(kill.success());
-            let st = reader.wait().unwrap();
-            let _ = writer.kill();
-            let _ = writer.wait();
-            assert_eq!(st.code(), Some(code), "{sig}");
-            let l = std::fs::read_to_string(&log).unwrap();
-            assert!(l.trim_end().ends_with("stty echo"), "{sig}: {l}");
-            assert!(!d.path().join("github.token").exists());
+            // SAFETY: a plain kill(2) of the reader's group.
+            assert_eq!(
+                unsafe { libc::kill(-(reader.0.id() as i32), sig) },
+                0,
+                "{name}"
+            );
+            let start = Instant::now();
+            let st = loop {
+                if let Some(st) = reader.0.try_wait().unwrap() {
+                    break st;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "{name}: did not exit"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert!(!st.success(), "{name}: {st:?}");
+            wait_log(&|l| l.trim_end().ends_with("stty echo"), "echo stays off");
+            assert!(!after.exists(), "{name}: the script went on");
         }
     }
 

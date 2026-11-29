@@ -2,14 +2,13 @@
 //! every five minutes) into `HGL_STATE/prs`; `hold` while the GraphQL allowance is spent
 //! (and no round while a `hold` holds, whoever wrote it); and an immediate `note` to the
 //! controller when a `ready` or `approved` pull request gains a bot finding or a failing
-//! check between rounds. The previous table (from the bus at start, then from memory) is
-//! what a round is compared with. After the pull request round, every
+//! check between rounds. Each round compares with the table on the hub. Every
 //! [`backlog::BACKLOG_EVERY`], the backlog round: `HGL_STATE/backlog` and the day's
-//! `HGL_METRICS` samples, under the same `hold`.
+//! `HGL_METRICS` samples. Intake for triage runs on the same cadence and under the same
+//! `hold`, with its own cursor in `HGL_STATE/coord.intake`.
 //!
-//! An alert is kept until its send succeeds: in memory and on the hub
-//! (`HGL_STATE/coord.alerts`, the notes not sent yet), and sent again each round, so a hub
-//! write that fails once loses no alert, nor does a restart of the service (hgl-ai#8).
+//! Alerts are stored in `HGL_STATE/coord.alerts` before the table advances. Delivery
+//! is retried even while GitHub reads are paused or failing.
 
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -21,20 +20,21 @@ use serde_json::Value;
 
 use crate::backlog::{self, BACKLOG_EVERY};
 use crate::exec::{self, Gh};
+use crate::routing;
 use crate::table::{self, Alert, HoldChange, PrInfo, RateLimit, Row, Table};
-use crate::{Error, Result, Settings, state, store};
+use crate::{Error, Result, Settings, intake, state, store};
+
+mod alerts;
 
 /// The shortest interval between rounds (docs/protocol.md §8).
 pub const MIN_INTERVAL: Duration = Duration::from_secs(300);
 /// `HGL_STATE` key of the alerts not sent yet: a JSON array of their notes.
 pub const KEY_UNSENT: &str = "coord.alerts";
-/// Most alerts kept unsent; the oldest go first.
-pub const UNSENT_KEEP: usize = 100;
 
 #[derive(Debug, Clone)]
 pub struct CoordOpts {
     pub once: bool,
-    /// Print the table, the alerts, the backlog and the samples; touch no state and send nothing.
+    /// Print the planned writes and notes without changing hub state.
     pub dry_run: bool,
     pub interval: Duration,
 }
@@ -48,7 +48,14 @@ pub async fn round<G: Gh>(gh: &G, s: &Settings) -> Result<(Vec<PrInfo>, RateLimi
     }
     let vars: Vec<(&str, String)> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     let pages = exec::graphql(gh, &q, &vars, false).await?;
-    table::parse_batch(&pages[0], &s.repos, &s.review_bot, &utc_now_stamp())
+    table::parse_batch(
+        &pages[0],
+        &s.repos,
+        &s.review_bot,
+        &s.note_authors,
+        &s.owner,
+        &utc_now_stamp(),
+    )
 }
 
 /// The GraphQL reset time from the REST `rate_limit` endpoint (it costs nothing), when a
@@ -59,7 +66,7 @@ pub async fn graphql_reset<G: Gh>(gh: &G) -> Option<DateTime<Utc>> {
     Utc.timestamp_opt(epoch, 0).single()
 }
 
-pub fn alert_note(s: &Settings, a: &Alert) -> Result<Note> {
+fn alert_note(s: &Settings, a: &Alert) -> Note {
     let mut n = Note::new(
         s.coord_seat.clone(),
         s.controller.clone(),
@@ -69,8 +76,7 @@ pub fn alert_note(s: &Settings, a: &Alert) -> Result<Note> {
     n.repo = Some(a.repo.clone());
     n.issue = a.number;
     n.head = Some(a.head.clone()).filter(|h| hgl_ai_proto::check_head(h).is_ok());
-    n.validate()?;
-    Ok(n)
+    n
 }
 
 /// Write what a round's allowance means for `hold`.
@@ -95,80 +101,29 @@ async fn write_hold(
     Ok(())
 }
 
-/// Add the notes of new alerts to the unsent ones (one per pull request, head and body),
-/// keeping the newest [`UNSENT_KEEP`].
-pub fn queue(unsent: &mut Vec<Note>, new: Vec<Note>) {
-    for n in new {
-        let same = |u: &Note| {
-            u.repo == n.repo && u.issue == n.issue && u.head == n.head && u.body == n.body
-        };
-        if !unsent.iter().any(same) {
-            unsent.push(n);
-        }
-    }
-    let excess = unsent.len().saturating_sub(UNSENT_KEEP);
-    unsent.drain(..excess);
-}
-
-/// The alerts left unsent by an earlier round or run.
-async fn load_unsent(b: &Bus) -> Vec<Note> {
-    match b.state_get(KEY_UNSENT).await {
-        Ok(Some(e)) => serde_json::from_str(&e.value).unwrap_or_else(|err| {
-            tracing::warn!("{KEY_UNSENT} is not readable ({err}); dropped");
-            Vec::new()
-        }),
-        Ok(None) => Vec::new(),
-        Err(e) => {
-            tracing::warn!("reading {KEY_UNSENT}: {e}");
-            Vec::new()
-        }
-    }
-}
-
-/// Send every unsent alert; the ones whose send failed stay, and the list is written to the
-/// hub when it changed. The first failure is returned.
-async fn send_unsent(b: &Bus, unsent: &mut Vec<Note>, stored: &mut bool) -> Result<()> {
-    let mut failed = None;
-    let before = unsent.len();
-    let mut kept = Vec::new();
-    for n in std::mem::take(unsent) {
-        match b.send(&n).await {
-            Ok(_) => tracing::info!("alert sent: {}", n.body.lines().next().unwrap_or("")),
-            Err(e) => {
-                tracing::warn!("sending an alert: {e}; kept for the next round");
-                failed.get_or_insert(e);
-                kept.push(n);
-            }
-        }
-    }
-    *unsent = kept;
-    if unsent.is_empty() {
-        if *stored {
-            b.state_del(KEY_UNSENT).await?;
-            *stored = false;
-        }
-    } else if unsent.len() != before || !*stored {
-        let text = serde_json::to_string(&*unsent).expect("notes encode");
-        store::put_latest(b, KEY_UNSENT, &text).await?;
-        *stored = true;
-    }
-    match failed {
-        Some(e) => Err(e.into()),
-        None => Ok(()),
-    }
-}
-
-/// Write a round to the hub: the table and `hold`. The alerts go separately
-/// ([`send_unsent`]), so one failure does not take the other with it.
+/// Commit the comparison table after its alerts are durable, then try sending the queue.
 async fn publish(
     b: &Bus,
+    s: &Settings,
     t: &Table,
-    rate: &RateLimit,
-    hold: Option<&str>,
-    change: &HoldChange,
+    infos: &[PrInfo],
+    pending: &mut Vec<alerts::Entry>,
 ) -> Result<()> {
-    store::put_latest(b, state::KEY_PRS, &t.render()).await?;
-    write_hold(b, change, rate, hold).await
+    let (prev, revision) = match b.state_get(state::KEY_PRS).await? {
+        Some(e) => (Table::parse(&e.value).rows, e.revision),
+        None => (Vec::new(), 0),
+    };
+    let queue = alerts::stage(b, s, pending, &table::alerts(&prev, infos), revision).await?;
+    b.state_update(state::KEY_PRS, &t.render(), revision)
+        .await?;
+    queue.drain(b, s).await
+}
+
+async fn retry_alerts(bus: Option<&Bus>, s: &Settings) -> Result<()> {
+    if let Some(b) = bus {
+        alerts::Queue::load(b).await?.drain(b, s).await?;
+    }
+    Ok(())
 }
 
 /// A refused round: `hold` until the reset time (written, or printed in a dry run).
@@ -244,9 +199,51 @@ async fn backlog_round<G: Gh>(
     Ok(())
 }
 
-/// Run rounds until stopped (or once: both rounds). Dry-run output goes to `out`. Fails at
-/// once when `gh` cannot run or is not signed in; a failed round or hub write is logged and
-/// the next round comes as usual (a failed backlog round is tried again at the next round).
+async fn intake_round<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: Option<&Bus>,
+    hold: &mut Option<String>,
+    last_rate: &mut Option<RateLimit>,
+    out: &mut impl Write,
+) -> Result<bool> {
+    let now = Utc::now();
+    let round = intake::Round::load(bus, now).await?;
+    let Some(from) = round.from() else {
+        if let Some(b) = bus {
+            round.retry(b).await?;
+        }
+        return Ok(true);
+    };
+    let reading = match intake::read(gh, s, from).await {
+        Ok(reading) => reading,
+        Err(Error::RateLimited(m)) => {
+            *hold = Some(on_rate_limit(gh, bus, last_rate.as_ref(), &m, now, out).await);
+            return Err(Error::RateLimited(m));
+        }
+        Err(e) => return Err(e),
+    };
+    let change = table::hold_after(&reading.rate, s.hold_below, hold.as_deref(), now);
+    if let Some(b) = bus {
+        write_hold(b, &change, &reading.rate, hold.as_deref()).await?;
+    }
+    match change {
+        HoldChange::Set(v) => *hold = Some(v),
+        HoldChange::Clear => *hold = None,
+        HoldChange::Keep => {}
+    }
+    *last_rate = Some(reading.rate);
+    let Some(items) = reading.items else {
+        tracing::info!("intake paused before all pages were read");
+        return Ok(false);
+    };
+    round.finish(bus, s, items, out).await?;
+    Ok(true)
+}
+
+/// Run rounds until stopped (or once). Dry-run output goes to `out`. Fails at
+/// once when `gh` cannot run or is not signed in. A failed round or hub write is
+/// logged and tried again at the next interval.
 pub async fn run<G: Gh>(
     gh: &G,
     s: &Settings,
@@ -254,18 +251,16 @@ pub async fn run<G: Gh>(
     o: &CoordOpts,
     out: &mut impl Write,
 ) -> Result<()> {
-    exec::check_auth(gh).await?;
     let bus = if o.dry_run { None } else { bus };
-    let mut prev: Vec<Row> = Vec::new();
-    let mut unsent: Vec<Note> = Vec::new();
-    let mut stored = false;
-    if let Some(b) = bus {
-        match b.state_get(state::KEY_PRS).await {
-            Ok(e) => prev = e.map(|e| Table::parse(&e.value).rows).unwrap_or_default(),
-            Err(e) => tracing::warn!("reading the previous table: {e}"),
+    if let Err(auth) = exec::check_auth(gh).await {
+        if let Err(e) = retry_alerts(bus, s).await {
+            tracing::warn!("retrying coordinator alerts: {e}");
         }
-        unsent = load_unsent(b).await;
-        stored = !unsent.is_empty();
+        return Err(auth);
+    }
+    let mut prev: Vec<Row> = Vec::new();
+    let mut pending = Vec::new();
+    if bus.is_some() {
         eprintln!(
             "coordinator: {} repositories of {} every {:?} into {st}/{}, every {:?} into {st}/{} and {}",
             s.repos.len(),
@@ -280,6 +275,7 @@ pub async fn run<G: Gh>(
     }
     let mut last_rate: Option<RateLimit> = None;
     let mut last_backlog: Option<Instant> = None;
+    let mut last_intake: Option<Instant> = None;
     loop {
         let now = Utc::now();
         let mut hold = match bus {
@@ -294,6 +290,12 @@ pub async fn run<G: Gh>(
         };
         if let Some(h) = hold.as_deref().filter(|h| table::hold_active(h, now)) {
             tracing::info!("hold until {}: no round", h.trim());
+            if let Err(e) = retry_alerts(bus, s).await {
+                if o.once {
+                    return Err(e);
+                }
+                tracing::warn!("retrying coordinator alerts: {e}");
+            }
             if o.once {
                 return Ok(());
             }
@@ -303,7 +305,20 @@ pub async fn run<G: Gh>(
             tokio::time::sleep(until.min(o.interval).max(Duration::from_secs(30))).await;
             continue;
         }
-        match round(gh, s).await {
+        let drained = if let Some(b) = bus
+            && s.review_pools.is_empty()
+        {
+            routing::round(gh, s, b, &[]).await
+        } else {
+            Ok(())
+        };
+        let read = round(gh, s).await;
+        if read.is_err()
+            && let Err(e) = retry_alerts(bus, s).await
+        {
+            tracing::warn!("retrying coordinator alerts: {e}");
+        }
+        match read {
             Ok((infos, rate, missing)) => {
                 for m in &missing {
                     tracing::warn!("{}: no answer for this repository", s.full(m));
@@ -316,28 +331,20 @@ pub async fn run<G: Gh>(
                     rate: Some(rate.clone()),
                     rows: infos.iter().map(|i| i.row.clone()).collect(),
                 };
-                let alerts = table::alerts(&prev, &infos);
                 let change = table::hold_after(&rate, s.hold_below, hold.as_deref(), now);
                 match bus {
                     None => {
                         let _ = out.write_all(t.render().as_bytes());
-                        for a in &alerts {
+                        for a in table::alerts(&prev, &infos) {
                             let _ = write!(out, "would alert {}: {}", s.controller, a.body());
                         }
                         let _ = out.flush();
+                        prev = t.rows;
                     }
                     Some(b) => {
-                        let mut notes = Vec::with_capacity(alerts.len());
-                        for a in &alerts {
-                            notes.push(alert_note(s, a)?);
-                        }
-                        // Captured here: the transition is not looked for again, its note
-                        // is kept until a send succeeds.
-                        queue(&mut unsent, notes);
-                        let sent = send_unsent(b, &mut unsent, &mut stored).await;
-                        let res = publish(b, &t, &rate, hold.as_deref(), &change)
-                            .await
-                            .and(sent);
+                        let published = publish(b, s, &t, &infos, &mut pending).await;
+                        let held = write_hold(b, &change, &rate, hold.as_deref()).await;
+                        let res = published.and(held);
                         if let Err(e) = res {
                             if o.once {
                                 return Err(e);
@@ -353,12 +360,32 @@ pub async fn run<G: Gh>(
                         }
                     }
                 }
-                prev = t.rows;
                 last_rate = Some(rate);
                 match change {
                     HoldChange::Set(v) => hold = Some(v),
                     HoldChange::Clear => hold = None,
                     HoldChange::Keep => {}
+                }
+                if let Some(b) = bus
+                    && !s.review_pools.is_empty()
+                    && !hold
+                        .as_deref()
+                        .is_some_and(|h| table::hold_active(h, Utc::now()))
+                {
+                    match routing::round(gh, s, b, &infos).await {
+                        Err(Error::RateLimited(m)) => {
+                            hold = Some(
+                                on_rate_limit(gh, bus, last_rate.as_ref(), &m, Utc::now(), out)
+                                    .await,
+                            );
+                            if o.once {
+                                return Err(Error::RateLimited(m));
+                            }
+                        }
+                        Err(e) if o.once => return Err(e),
+                        Err(e) => tracing::warn!("routing review notes: {e}"),
+                        Ok(()) => {}
+                    }
                 }
             }
             Err(Error::RateLimited(m)) => {
@@ -370,6 +397,12 @@ pub async fn run<G: Gh>(
             Err(e @ Error::Auth(_)) => return Err(e),
             Err(e) if o.once => return Err(e),
             Err(e) => tracing::warn!("round failed: {e}"),
+        }
+        if let Err(e) = drained {
+            if o.once {
+                return Err(e);
+            }
+            tracing::warn!("draining review notes: {e}");
         }
         if backlog::due(last_backlog, Instant::now(), BACKLOG_EVERY) {
             if let Some(h) = hold
@@ -387,6 +420,20 @@ pub async fn run<G: Gh>(
                 }
             }
         }
+        let started = Instant::now();
+        if backlog::due(last_intake, started, BACKLOG_EVERY)
+            && !hold
+                .as_deref()
+                .is_some_and(|h| table::hold_active(h, Utc::now()))
+        {
+            match intake_round(gh, s, bus, &mut hold, &mut last_rate, out).await {
+                Ok(true) => last_intake = Some(started),
+                Ok(false) => {}
+                Err(e @ Error::Auth(_)) => return Err(e),
+                Err(e) if o.once => return Err(e),
+                Err(e) => tracing::warn!("intake round failed: {e}"),
+            }
+        }
         if o.once {
             return Ok(());
         }
@@ -398,7 +445,7 @@ pub async fn run<G: Gh>(
 mod tests {
     use super::*;
     use crate::exec::fake::FakeGh;
-    use crate::testutil::{fixture, settings};
+    use crate::testutil::{empty_intake, fixture, settings};
 
     fn three() -> Settings {
         let mut s = settings();
@@ -412,11 +459,12 @@ mod tests {
         interval: MIN_INTERVAL,
     };
 
-    /// GitHub answering both rounds: the backlog query first, then any other query.
+    /// GitHub answering all scheduled queries.
     fn both(prs: &str) -> FakeGh {
         FakeGh::default()
             .on("auth status", "")
             .on("query Backlog", &fixture("backlog-batch.json"))
+            .on("query Intake", &empty_intake(3).to_string())
             .on("graphql", prs)
     }
 
@@ -455,8 +503,10 @@ mod tests {
         run(&gh, &s, None, &ONCE_DRY, &mut out).await.unwrap();
         let text = String::from_utf8(out).unwrap();
         let calls = gh.0.calls();
-        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert_eq!(calls.len(), 4, "{calls:?}");
         assert!(calls[2].contains("query=query Backlog("), "{}", calls[2]);
+        assert!(calls[3].contains("query=query Intake("), "{}", calls[3]);
+        assert!(!text.contains("[coord] Intake"), "{text}");
         let today = Utc::now().format("%Y-%m-%d").to_string();
         assert!(
             calls[2].contains(&format!(
@@ -497,16 +547,19 @@ mod tests {
         let mut out = Vec::new();
         run(&gh, &s, None, &ONCE_DRY, &mut out).await.unwrap();
         assert!(
-            !gh.calls().iter().any(|c| c.contains("query Backlog")),
+            !gh.calls()
+                .iter()
+                .any(|c| c.contains("query Backlog") || c.contains("query Intake")),
             "the pull request round set hold: {:?}",
             gh.calls()
         );
-        // The allowance is enough: both rounds.
+        // The allowance is enough for both scheduled scans.
         let gh = both(&fixture("coord-batch.json"));
         run(&gh, &s, None, &ONCE_DRY, &mut Vec::new())
             .await
             .unwrap();
         assert!(gh.calls().iter().any(|c| c.contains("query Backlog")));
+        assert!(gh.calls().iter().any(|c| c.contains("query Intake")));
     }
 
     #[tokio::test]
@@ -602,7 +655,8 @@ mod tests {
             failing: false,
             url: "https://github.com/o/alpha/pull/11".into(),
         };
-        let n = alert_note(&s, &a).unwrap();
+        let n = alert_note(&s, &a);
+        n.validate().unwrap();
         assert_eq!(
             (n.sender.as_str(), n.recipient.as_str(), n.kind),
             ("coord", "controller", Kind::Note)

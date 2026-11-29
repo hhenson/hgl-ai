@@ -1,0 +1,502 @@
+use super::*;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oversized_line_then_a_hang_is_killed_and_turns_never_overlap() {
+    let mut h = harness();
+    // Long enough for each attempt to reach its helpers on a loaded runner.
+    h.opts.turn_timeout = Duration::from_secs(2);
+    let c = h.calls.display().to_string();
+    h.script(
+        "codex",
+        &format!(
+            "for p in $(cat '{c}/pids' 2>/dev/null); do kill -0 $p 2>/dev/null && echo $p >> '{c}/overlap'; done\n\
+             echo $$ >> '{c}/pids'\n\
+             head -c 3000000 /dev/zero | tr '\\0' x; echo\n\
+             cat '{f}'\n\
+             sleep 60 & echo $! >> '{c}/pids'\n\
+             sleep 60",
+            f = fixture("codex-ok.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 6, "[claude] Assign: demo#6 Six"),
+    );
+    eventually("two attempts", || {
+        h.calls("codex").len() >= 2 && h.bus.events(a).len() >= 2
+    })
+    .await;
+    stop(tx, j).await;
+    assert!(
+        h.bus.events(a).iter().all(|e| matches!(e, Ev::Nak(_))),
+        "{:?}",
+        h.bus.events(a)
+    );
+    assert!(
+        !h.calls.join("overlap").exists(),
+        "a turn started while an earlier one lived"
+    );
+    let pids: Vec<i32> = std::fs::read_to_string(h.calls.join("pids"))
+        .unwrap()
+        .lines()
+        .map(|l| l.parse().unwrap())
+        .collect();
+    assert!(pids.len() >= 4);
+    for p in pids {
+        assert!(!alive(p), "{p} outlived its turn");
+    }
+    let tf = hgl_ai_tree::read_task(&h.work().join("w1/demo-6")).unwrap();
+    assert_eq!(
+        tf.sessions.get("codex").map(String::as_str),
+        Some(THREAD),
+        "the line after the long one was parsed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_turn_lock_defers_the_turn() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 7, "[claude] Assign: demo#7 Seven"),
+    );
+    eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    let held = FileLock::turn_patiently(&h.work().join("w1/demo-7/turn.lock"))
+        .await
+        .unwrap()
+        .expect("free after the turn");
+    let q = h.bus.push(
+        "w1",
+        note(Kind::Question, "w1", 7, "[claude] Question: why?"),
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        h.calls("codex").len(),
+        1,
+        "no second turn while the lock is held"
+    );
+    assert!(
+        h.bus.events(q).is_empty(),
+        "the note waits; it is neither acked nor naked"
+    );
+    assert!(h.bus.progressed(q), "and kept alive");
+    assert_eq!(
+        h.bus
+            .sent_containing("still holds the turn lock of demo#7")
+            .len(),
+        1
+    );
+    drop(held);
+    eventually("question acked", || h.bus.events(q) == [Ev::Ack]).await;
+    assert_eq!(h.calls("codex").len(), 2);
+    stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_stops_a_running_turn_after_the_grace_and_naks() {
+    let h = harness();
+    let pid = h.calls.join("pid");
+    h.script(
+        "codex",
+        &format!(
+            "echo $$ > '{p}.new' && mv '{p}.new' '{p}'; sleep 60",
+            p = pid.display()
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 8, "[claude] Assign: demo#8 Eight"),
+    );
+    eventually("turn running", || pid.exists()).await;
+    let t = std::time::Instant::now();
+    stop(tx, j).await;
+    assert!(t.elapsed() < Duration::from_secs(5));
+    assert_eq!(h.bus.events(a), [Ev::Nak(Duration::from_millis(50))]);
+    let p: i32 = std::fs::read_to_string(&pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(!alive(p));
+}
+
+/// The inbox fetcher ending under a running turn (the race behind a shutdown that left the
+/// turn running): the turn is stopped and its note naked, as at shutdown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_inbox_fetcher_stops_the_running_turn() {
+    let h = harness();
+    let pid = h.calls.join("pid");
+    h.script(
+        "codex",
+        &format!(
+            "echo $$ > '{p}.new' && mv '{p}.new' '{p}'; sleep 60",
+            p = pid.display()
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 9, "[claude] Assign: demo#9 Nine"),
+    );
+    eventually("turn running", || pid.exists()).await;
+    h.bus.break_inbox();
+    eventually("the turn's note naked", || {
+        h.bus.events(a) == [Ev::Nak(Duration::from_millis(50))]
+    })
+    .await;
+    let p: i32 = std::fs::read_to_string(&pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    eventually("the turn stopped", || !alive(p)).await;
+    stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_report_and_heartbeat() {
+    let h = harness();
+    std::fs::create_dir_all(h.work().join("w1/demo-12/src")).unwrap();
+    let (tx, j) = h.start(&[]);
+    eventually("report", || {
+        !h.bus.sent_containing("work_root uses").is_empty()
+    })
+    .await;
+    let r = &h.bus.sent_containing("work_root uses")[0];
+    assert_eq!(
+        (r.sender.as_str(), r.recipient.as_str(), r.kind),
+        ("build-1", "claude", Kind::Note)
+    );
+    assert!(r.body.contains("1 trees"), "{}", r.body);
+    eventually("both seats advertised", || {
+        h.bus.last_host().is_some_and(|r| r.seats.len() == 2)
+    })
+    .await;
+    let host = h.bus.last_host().unwrap();
+    assert_eq!(host.host, "build-1");
+    assert_eq!(host.memcap_gb, 96, "the default turn cap");
+    assert_eq!(host.work_root_free_gb, 1000);
+    assert_eq!(host.seats[0].seat.as_str(), "r1");
+    assert_eq!(
+        (host.seats[1].seat.as_str(), host.seats[1].family),
+        ("w1", Family::Gpt)
+    );
+    stop(tx, j).await;
+}
+
+/// A note at the bus's size limit reaches each CLI whole, on stdin: no argument carries it
+/// (Linux caps one at 128 KiB), and the turn's prompt is kept in its directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_note_at_the_bus_limit_reaches_each_cli_whole_on_stdin() {
+    let h = harness();
+    let mut cfg = h.cfg.clone();
+    cfg.seats.push(SeatConfig {
+        name: seat("g1"),
+        role: Role::Implementor,
+        binding: Binding {
+            runtime: Runtime::Agy,
+            family: Some(Family::Gemini),
+            tier: Some(Tier::Frontier),
+            model: None,
+            effort: None,
+        },
+        fallback: vec![],
+        memcap_gb: None,
+        headless: false,
+    });
+    cfg.validate().unwrap();
+    for rt in ["claude", "codex", "agy"] {
+        h.script(rt, &format!("cat '{}'", fixture(&format!("{rt}-ok.jsonl"))));
+    }
+    let (tx, j) = h.start_with(&cfg, &["w1", "r1", "g1"]);
+    for (s, rt) in [("w1", "codex"), ("r1", "claude"), ("g1", "agy")] {
+        let n = near_limit(s);
+        let whole = format!("---\n{}\n", n.body.trim_end());
+        let q = h.bus.push(s, n);
+        eventually("acked", || h.bus.events(q) == [Ev::Ack]).await;
+        let calls = h.calls(rt);
+        assert_eq!(calls.len(), 1, "{rt}");
+        let c = &calls[0];
+        assert!(
+            c.args.iter().all(|a| a.len() < 4096),
+            "{rt}: no argument carries the prompt"
+        );
+        let prompt = if rt == "agy" {
+            assert_eq!(c.stdin.lines().count(), 1, "one stream-json line");
+            let v: serde_json::Value = serde_json::from_str(&c.stdin).unwrap();
+            assert_eq!(v["event"], "user");
+            v["message"]["content"].as_str().unwrap().to_string()
+        } else {
+            c.stdin.clone()
+        };
+        assert!(prompt.contains(&whole), "{rt}: the note arrives whole");
+        assert!(!prompt.contains("truncated by the bridge"), "{rt}");
+        let dir = h.work().join(s).join("_inbox/prompts");
+        let recorded: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(recorded.len(), 1, "{rt}");
+        assert!(
+            std::fs::read_to_string(recorded[0].path()).unwrap() == prompt,
+            "{rt}: the prompt recorded is the one sent"
+        );
+    }
+    stop(tx, j).await;
+}
+
+/// A CLI that is not installed: the note is dropped at once, not naked until `max_deliver`
+/// drops it, and the controller hears which.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_cli_drops_the_note_once_and_tells_the_controller() {
+    let mut h = harness();
+    h.opts
+        .bins
+        .insert(Runtime::Codex, h.bin.join("missing-codex"));
+    let (tx, j) = h.start(&["w1"]);
+    let n = h.bus.push(
+        "w1",
+        Note::new(seat("claude"), seat("w1"), Kind::Note, "hello"),
+    );
+    eventually("terminated", || h.bus.events(n) == [Ev::Term]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.bus.events(n), [Ev::Term], "not retried");
+    let told = h
+        .bus
+        .sent_containing("cannot start a turn in the inbox directory");
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].recipient.as_str(), "claude");
+    for part in [
+        "missing-codex: no such executable".to_string(),
+        format!("seq {n} note from claude"),
+    ] {
+        assert!(told[0].body.contains(&part), "{part}: {}", told[0].body);
+    }
+    stop(tx, j).await;
+}
+
+/// The bridge's notes (cleanup receipts, gate changes, reports) go to the configured
+/// controller seat, `[github] controller`, and each prompt names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_bridges_notes_go_to_the_configured_controller() {
+    let mut h = harness();
+    h.cfg.github.controller = "boss".into();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    eventually("the startup report", || {
+        !h.bus.sent_containing("work_root uses").is_empty()
+    })
+    .await;
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 60, "[claude] Assign: demo#60 Sixty"),
+    );
+    eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    assert!(
+        h.calls("codex")[0]
+            .stdin
+            .contains("The controller is seat `boss`.")
+    );
+    let l = h.bus.push(
+        "w1",
+        note(Kind::Landed, "w1", 60, "[claude] Landed: demo#60"),
+    );
+    eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    h.bus.set_state("mode", "drain");
+    h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 61, "[claude] Assign: demo#61 Held"),
+    );
+    eventually("the gate change", || {
+        !h.bus.sent_containing("mode is drain").is_empty()
+    })
+    .await;
+    assert_eq!(h.bus.sent_containing("Cleanup: demo#60").len(), 1);
+    let sent = h.bus.sent();
+    assert!(sent.len() >= 3);
+    for n in &sent {
+        assert_eq!(n.recipient.as_str(), "boss", "{}", n.body);
+    }
+    stop(tx, j).await;
+}
+
+/// A note whose turns fail for real (a crash) is naked until the fifth failure, then
+/// dead-lettered: terminated and sent, with the reason and the note, to the controller. The
+/// count is kept across bridges of the host (PROTO-8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_note_that_fails_five_times_is_dead_lettered() {
+    let h = harness();
+    h.script("codex", "echo boom >&2; exit 2");
+    let (tx, j) = h.start(&["w1"]);
+    let body = "[claude] Assign: demo#5 Five\n\nThe details that must not be lost.";
+    let a = h.bus.push("w1", note(Kind::Assign, "w1", 5, body));
+    let nak = Ev::Nak(Duration::from_millis(50));
+    eventually("two real failures", || h.bus.events(a).len() == 2).await;
+    stop(tx, j).await;
+    // A restarted bridge goes on counting.
+    let (tx, j) = h.start(&["w1"]);
+    eventually("terminated at the fifth", || {
+        h.bus.events(a).last() == Some(&Ev::Term)
+    })
+    .await;
+    let events = h.bus.events(a);
+    // Shutdown can catch the next redelivery in an in-flight fetch. Handing it
+    // back adds one NAK without adding a failed turn or changing the threshold.
+    let naks = events.iter().filter(|e| **e == nak).count();
+    assert!((4..=5).contains(&naks), "{events:?}");
+    assert_eq!(h.calls("codex").len(), 5);
+    // The note is terminated first, then the dead letter is sent: wait for it.
+    eventually("the dead letter", || {
+        !h.bus.sent_containing("[bridge] Dead letter:").is_empty()
+    })
+    .await;
+    let dead = h.bus.sent_containing("[bridge] Dead letter:");
+    assert_eq!(dead.len(), 1);
+    let d = &dead[0];
+    assert_eq!((d.kind, d.recipient.as_str()), (Kind::Note, "claude"));
+    assert_eq!((d.repo.as_deref(), d.issue), (Some("demo"), 5));
+    assert!(d.body.contains("failed 5 times"), "{}", d.body);
+    assert!(d.body.contains("exit 2"), "{}", d.body);
+    assert!(
+        d.body
+            .contains(&format!("--- seq={a} from=claude to=w1 kind=assign demo#5")),
+        "{}",
+        d.body
+    );
+    assert!(d.body.contains("The details that must not be lost."));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        h.calls("codex").len(),
+        5,
+        "not retried after the dead letter"
+    );
+    stop(tx, j).await;
+}
+
+/// hgl-ai#15: a `build` note at an agent seat starts no turn; it is terminated and its
+/// sender told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_note_at_an_agent_seat_is_refused() {
+    let h = harness();
+    h.script("codex", "echo should-not-run");
+    let (tx, j) = h.start(&["w1"]);
+    let mut n = Note::new(seat("w2"), seat("w1"), Kind::Build, "{\"v\":1}");
+    n.repo = Some("demo".into());
+    n.head = Some("a".repeat(40));
+    let b = h.bus.push("w1", n);
+    eventually("terminated", || h.bus.events(b) == [Ev::Term]).await;
+    eventually("the sender told", || {
+        !h.bus.sent_containing("[bridge] Not a builder").is_empty()
+    })
+    .await;
+    let told = &h.bus.sent_containing("[bridge] Not a builder")[0];
+    assert_eq!((told.recipient.as_str(), told.kind), ("w2", Kind::Note));
+    assert!(
+        told.body.contains("hgl-ai build run --platform"),
+        "{}",
+        told.body
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(h.calls("codex").is_empty(), "no turn");
+    stop(tx, j).await;
+}
+
+/// The host record shows a seat's running turn, its task and when it started, and drops
+/// it when the turn ends (hgl-ai#173).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_host_record_shows_the_running_turn() {
+    let h = harness();
+    let (started, release) = (h.calls.join("started"), h.calls.join("release"));
+    h.script(
+        "codex",
+        &format!(
+            "touch '{s}'; i=0; while [ ! -e '{r}' ]; do i=$((i+1)); [ \"$i\" -ge 400 ] && exit 1; sleep 0.05; done; cat '{f}'",
+            s = started.display(),
+            r = release.display(),
+            f = fixture("codex-ok.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let turn = || {
+        h.bus
+            .last_host()
+            .and_then(|r| r.seats.into_iter().find(|s| s.seat.as_str() == "w1"))
+            .and_then(|s| s.turn)
+    };
+    eventually("advertised idle", || {
+        h.bus.last_host().is_some_and(|r| r.seats.len() == 1)
+    })
+    .await;
+    assert_eq!(turn(), None);
+    let a = h.bus.push(
+        "w1",
+        note(
+            Kind::Assign,
+            "w1",
+            31,
+            "[claude] Assign: demo#31 Thirty-one",
+        ),
+    );
+    eventually("turn running", || started.exists()).await;
+    eventually("the turn advertised", || turn().is_some()).await;
+    let t = turn().unwrap();
+    assert_eq!(
+        t.task,
+        Some(TaskKey {
+            repo: "demo".into(),
+            issue: 31
+        })
+    );
+    assert!(!t.review);
+    assert!(hgl_ai_proto::parse_stamp(&t.started_at).is_some(), "{t:?}");
+    std::fs::write(&release, "").unwrap();
+    eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    eventually("idle again", || turn().is_none()).await;
+    stop(tx, j).await;
+}
+
+/// A turn that cannot run is never shown as running (r5 on #230): a note whose repository
+/// is a path, which the tree rejects, and an inbox note while the inbox's turn lock is held
+/// elsewhere leave the seat idle in every host record, and the runtime is never called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_that_cannot_run_is_never_shown_running() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let inbox = h.work().join("w1/_inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let held = crate::lock::FileLock::turn(&inbox.join(crate::lock::TURN_LOCK))
+        .unwrap()
+        .expect("the inbox's turn lock, held here");
+    let (tx, j) = h.start(&["w1"]);
+    eventually("advertised", || {
+        h.bus.last_host().is_some_and(|r| r.seats.len() == 1)
+    })
+    .await;
+    let mut bad = note(
+        Kind::Note,
+        "w1",
+        5,
+        "[claude] Note: a repository that is a path",
+    );
+    bad.repo = Some("../outside".into());
+    h.bus.push("w1", bad);
+    h.bus.push(
+        "w1",
+        Note::new(seat("claude"), seat("w1"), Kind::Note, "to the inbox"),
+    );
+    // Long enough for several beats, each of which would show a mark made too early.
+    let n = h.bus.host_records().len();
+    eventually("more heartbeats", || h.bus.host_records().len() >= n + 8).await;
+    let shown: Vec<_> = h
+        .bus
+        .host_records()
+        .into_iter()
+        .flat_map(|r| r.seats)
+        .filter_map(|s| s.turn)
+        .collect();
+    assert!(shown.is_empty(), "shown as running: {shown:?}");
+    assert!(h.calls("codex").is_empty(), "the runtime never ran");
+    drop(held);
+    stop(tx, j).await;
+}

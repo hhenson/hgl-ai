@@ -1,0 +1,163 @@
+/* The telemetry page: Tailwind, with the console's palette in light and dark (the
+   server-rendered pages use the same colours, crates/console/assets/style.css). */
+/* Class names come from src/ only: never from the build output in dist/. */
+@import "tailwindcss" source(none);
+@source ".";
+
+:root {
+  --bg: #ffffff;
+  --fg: #1a1a1a;
+  --muted: #555555;
+  --line: #d0d0d0;
+  --accent: #0b57d0;
+  --warn: #a50e0e;
+  --ok: #1e7f34;
+  --pending: #8a4b00;
+  --panel: #f6f7f9;
+  --flash: #fff1b8;
+  /* Status (good, warning, critical): never alone, always with an icon and a word. */
+  --good: #0aac23;
+  --caution: #fbb315;
+  --critical: #dc3c3d;
+  --pick: #e8f0fe;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #121212;
+    --fg: #ececec;
+    --muted: #b0b0b0;
+    --line: #3a3a3a;
+    --accent: #8ab4f8;
+    --warn: #f28b82;
+    --ok: #81c995;
+    --pending: #fdd663;
+    --panel: #1c1d20;
+    --flash: #5c4a00;
+    --pick: #1f2a3d;
+  }
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-accent: var(--accent);
+  --color-warn: var(--warn);
+  --color-ok: var(--ok);
+  --color-pending: var(--pending);
+  --color-panel: var(--panel);
+}
+
+@layer base {
+  body {
+    margin: 0;
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--bg);
+    color: var(--fg);
+  }
+  a { color: var(--accent); text-decoration: underline; }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+}
+
+@layer components {
+  .skip { position: absolute; left: -999px; }
+  .skip:focus { left: 1rem; top: 1rem; background: var(--bg); padding: .5rem; }
+  .meta { color: var(--muted); font-size: .9rem; margin: 0 0 .25rem; }
+  .btn {
+    font: inherit; font-weight: 600; cursor: pointer; min-height: 2.75rem;
+    padding: .45rem .6rem; border-radius: .375rem;
+    background: var(--accent); color: var(--bg); border: 1px solid var(--accent);
+  }
+  .tab {
+    white-space: nowrap; padding: .6rem .85rem; min-height: 2.75rem; cursor: pointer;
+    background: none; border: 0; border-bottom: 3px solid transparent; color: var(--fg); font: inherit;
+  }
+  .tab:hover { color: var(--accent); }
+  .tab[data-state="active"] { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+  .count {
+    display: inline-block; min-width: 1.5rem; padding: 0 .4rem; margin-left: .35rem; border-radius: 1rem;
+    background: var(--panel); border: 1px solid var(--line); color: var(--muted); font-size: .8rem; text-align: center;
+  }
+  .panel[data-state="inactive"] { display: none; }
+  .caption { color: var(--muted); margin: 1.25rem 0 .5rem; font-size: .95rem; }
+  .btn-quiet {
+    font: inherit; font-size: .9rem; cursor: pointer; padding: .2rem .6rem; border-radius: .375rem;
+    background: none; color: var(--accent); border: 1px solid var(--line);
+  }
+
+  /* What a table's columns mean. */
+  .key { display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; margin: 0 0 .6rem; font-size: .85rem; color: var(--muted); }
+  .key div { display: flex; gap: .35rem; }
+  .key dt { font-weight: 600; color: var(--fg); }
+  .key dd { margin: 0; }
+
+  /* The selected row's detail. */
+  .detail {
+    margin: -.5rem 0 1rem; padding: .75rem 1rem; border: 1px solid var(--line); border-top: 0;
+    border-radius: 0 0 .375rem .375rem; background: var(--panel); font-size: .9rem;
+  }
+
+  .status { font-weight: 600; white-space: nowrap; }
+
+  /* Usage: a meter per limit. The fill carries severity; the track is the same colour, faint. */
+  .meters { list-style: none; margin: 0 0 1rem; padding: 0; display: grid; gap: .75rem;
+            grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr)); }
+  .meter { padding: .75rem 1rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--bg);
+           display: grid; gap: .4rem; }
+  .meter.sev-ok { --sev: var(--accent); }
+  .meter.sev-warn { --sev: var(--caution); }
+  .meter.sev-crit { --sev: var(--critical); }
+  .meter.sev-none, .meter.sev-reset { --sev: var(--muted); }
+  .meter-bar { display: block; overflow: visible; }
+  .meter-bar .track { fill: var(--sev); opacity: .18; }
+  .meter-bar .fill { fill: var(--sev); }
+  .meter-bar .pace { fill: var(--fg); }
+  .status.sev-ok { color: var(--ok); }
+  .status.sev-warn { color: var(--pending); }
+  .status.sev-crit { color: var(--warn); }
+  .status.sev-none, .status.sev-reset { color: var(--muted); }
+
+  /* Backlog: open issues per label, one group per repository, one scale for all. */
+  .bars { display: grid; gap: 1rem; margin-bottom: 1rem;
+          grid-template-columns: repeat(auto-fill, minmax(min(100%, 26rem), 1fr)); }
+  .bar-group { padding: .75rem 1rem; border: 1px solid var(--line); border-radius: .5rem; }
+  .bar-row { display: grid; grid-template-columns: minmax(6rem, 11rem) 1fr 2.5rem; align-items: center; gap: .5rem;
+             min-height: 1.6rem; font-size: .9rem; }
+  .bar-row:hover { background: var(--panel); }
+  .bar-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bar-value { text-align: right; font-variant-numeric: tabular-nums; }
+  .bar { fill: var(--accent); }
+}
+
+/* AG Grid's Quartz theme in the console's colours. */
+.ag-theme-quartz-auto-dark.tgrid {
+  --ag-font-family: inherit;
+  --ag-font-size: 14px;
+  --ag-background-color: var(--bg);
+  --ag-foreground-color: var(--fg);
+  --ag-header-background-color: var(--panel);
+  --ag-border-color: var(--line);
+  --ag-active-color: var(--accent);
+  --ag-value-change-value-highlight-background-color: var(--flash);
+  --ag-wrapper-border-radius: .375rem;
+  /* A short table stays short; a long one grows with the page, which scrolls. */
+  --ag-auto-height-min-body-height: 42px;
+  --ag-auto-height-max-body-height: 1000000px;
+  width: 100%;
+  margin-bottom: 1rem;
+}
+.tgrid .empty { color: var(--muted); }
+/* Wrapped text (titles) at a reading line height, not one line per row height. */
+.tgrid .ag-cell-wrap-text { line-height: 1.4; padding-top: .55rem; padding-bottom: .55rem; word-break: normal; }
+.tgrid .picked { --ag-background-color: var(--pick); background: var(--pick); }
+.tgrid .ag-header-cell-text { font-weight: 600; }
+.tgrid a { text-decoration: none; }
+.tgrid a:hover { text-decoration: underline; }
+.tgrid .ag-overlay-no-rows-wrapper { padding-top: 2.5rem; }
+/* A phone's overlay scrollbar lies over the last row: let the row show through. */
+.tgrid .ag-scrollbar-invisible > .ag-body-horizontal-scroll-viewport { background: transparent; }
+@media (max-width: 40rem) {
+  .ag-theme-quartz-auto-dark.tgrid { --ag-font-size: 13px; }
+}

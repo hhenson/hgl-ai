@@ -9,7 +9,7 @@ use hgl_ai_gh::exec::{GhCli, ReadOnly};
 use hgl_ai_gh::gate::GateBuilds;
 use hgl_ai_gh::gate::{Kind, Opts};
 use hgl_ai_gh::land::{LandOpts, Landing};
-use hgl_ai_gh::{Settings, coord, land, pins, release, tap, verdict};
+use hgl_ai_gh::{Settings, coord, land, pins, release, tap, tier, verdict};
 use hgl_ai_proto::Seat;
 
 use super::{Ctx, EXIT_OK, NotReady};
@@ -27,11 +27,18 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
-    /// The coordinator service: the pull request table, `hold`, alerts, the backlog and daily metrics.
+    /// Request a bot review using the controller’s own GitHub sign-in.
+    Bot {
+        #[command(subcommand)]
+        cmd: BotCmd,
+    },
+    /// The coordinator service: pull requests, `hold`, alerts, backlog, metrics and triage intake.
     Coord {
         #[command(subcommand)]
         cmd: CoordCmd,
     },
+    /// Compute the minimum review tier and deciding paths for an exact pull request head.
+    Tier(TierArgs),
     /// Merge a pull request at HEAD if every gate holds (one attempt).
     MergeIfClean(GateArgs),
     /// Land a pull request: the gate until it decides, then `main`, `landed.log`, notes and pins.
@@ -56,6 +63,40 @@ enum Cmd {
     Approve(VerdictArgs),
     /// Send findings back on an exact head: one GitHub comment, then a `sendback` note.
     Sendback(VerdictArgs),
+}
+
+#[derive(clap::Subcommand)]
+enum BotCmd {
+    /// Process pending bot reviews from the coordinator table, repeatedly.
+    Run {
+        /// Process one table and exit.
+        #[arg(long)]
+        once: bool,
+        /// Time between passes (default: 5m).
+        #[arg(long, value_parser = duration, default_value = "5m")]
+        interval: Duration,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Request one review per exact head.
+    Request {
+        repo: String,
+        pr: u64,
+        head: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(clap::Args)]
+struct TierArgs {
+    repo: String,
+    pr: u64,
+    /// The full 40-character head to classify.
+    head: String,
+    /// Read-only, as with a regular tier check.
+    #[arg(long = "dry-run")]
+    _dry_run: bool,
 }
 
 #[derive(clap::Args)]
@@ -101,14 +142,14 @@ impl VerdictArgs {
     }
 }
 
-#[derive(clap::Subcommand)]
+#[derive(Clone, Copy, clap::Subcommand)]
 enum CoordCmd {
-    /// Run rounds every interval (at least 5 minutes); the backlog round every 15 minutes.
+    /// Check PRs at least 5 minutes apart. Run backlog and intake every 15 minutes.
     Run {
         /// One round of each, then exit.
         #[arg(long)]
         once: bool,
-        /// Print the table, the alerts, the backlog and the metrics samples; write no state, send nothing.
+        /// Print the planned state writes and notes.
         #[arg(long)]
         dry_run: bool,
         /// Default: `github.coord_interval`.
@@ -162,6 +203,8 @@ impl GateArgs {
                 closes: self.closes,
                 tool_made: false,
                 merge_until: None,
+                // The landing sets it from its options.
+                after: Default::default(),
             },
             closes: self.closes,
             what: self.what.clone(),
@@ -277,11 +320,11 @@ enum TapCmd {
 
 /// The hub for a dry run, which only reads it (local build verdicts, review receipts, a
 /// landing's record); without one the gate says what it could not read.
-async fn dry_run_bus(cfg: &hgl_ai_config::Config) -> Option<Bus> {
+async fn dry_run_bus(cfg: &hgl_ai_config::Config, unread: &str) -> Option<Bus> {
     match Bus::connect(cfg).await {
         Ok(b) => Some(b),
         Err(e) => {
-            eprintln!("dry run without the hub ({e}): verdicts and receipts are not read");
+            eprintln!("dry run without the hub ({e}): {unread} not read");
             None
         }
     }
@@ -290,14 +333,18 @@ async fn dry_run_bus(cfg: &hgl_ai_config::Config) -> Option<Bus> {
 /// `gh` with the coordinator's token where configured, checked signed in: every command
 /// that uses it reads GitHub, so say so clearly when `gh` cannot.
 pub(crate) async fn gh_client(cfg: &hgl_ai_config::Config) -> anyhow::Result<GhCli> {
-    let gh = match &cfg.github.token_file {
+    let gh = configured_gh(cfg)?;
+    hgl_ai_gh::exec::check_auth(&gh).await.map_err(lift)?;
+    Ok(gh)
+}
+
+fn configured_gh(cfg: &hgl_ai_config::Config) -> anyhow::Result<GhCli> {
+    Ok(match &cfg.github.token_file {
         Some(p) => GhCli::default()
             .with_token_file(&hgl_ai_config::expand(p)?)
             .map_err(lift)?,
         None => GhCli::default(),
-    };
-    hgl_ai_gh::exec::check_auth(&gh).await.map_err(lift)?;
-    Ok(gh)
+    })
 }
 
 /// The gate builds a landing asks for (BUILD-15), sent as this seat (the controller), else
@@ -324,7 +371,63 @@ pub(crate) fn lift(e: hgl_ai_gh::Error) -> anyhow::Error {
     }
 }
 
+// GitHub error text and response fields are untrusted; never echo them from the bot loop.
+fn bot_error(e: hgl_ai_gh::Error) -> anyhow::Error {
+    match e {
+        hgl_ai_gh::Error::Bus(b) => b.into(),
+        hgl_ai_gh::Error::Locked(_) | hgl_ai_gh::Error::LeaseLost(_) => {
+            NotReady("bot request deferred".into()).into()
+        }
+        _ => anyhow::anyhow!("bot request failed; check GitHub access and the PR state"),
+    }
+}
+
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
+    use hgl_ai_gh::tasks::inbox_watch;
+
+    let Cmd::Coord {
+        cmd:
+            mode @ CoordCmd::Run {
+                once,
+                dry_run: false,
+                interval,
+            },
+    } = *args.cmd
+    else {
+        return run_github(ctx, args).await;
+    };
+    let cfg = ctx.load_config()?;
+    let bus = Bus::connect(&cfg).await?;
+    let controller = cfg.controller()?;
+    let sender = Seat::new(cfg.github.coord_seat.clone())?;
+    let threshold = cfg.controller_inbox_overdue();
+    if once {
+        let checked = inbox_watch::check(&bus, &controller, &sender, threshold).await;
+        let result = run_github(ctx, args).await?;
+        checked.map_err(lift)?;
+        return Ok(result);
+    }
+    // The watchdog's connection and schedule survive a GitHub auth failure.
+    let retry = interval
+        .unwrap_or(duration(&cfg.github.coord_interval).expect("validated"))
+        .max(coord::MIN_INTERVAL);
+    let github = async {
+        loop {
+            let args = Args {
+                cmd: Box::new(Cmd::Coord { cmd: mode }),
+            };
+            let _ = run_github(ctx, args).await;
+            tracing::warn!("GitHub coordinator round stopped. Check GitHub access.");
+            tokio::time::sleep(retry).await;
+        }
+    };
+    tokio::select! {
+        r = github => r,
+        () = inbox_watch::run(&bus, &controller, &sender, threshold) => Ok(EXIT_OK),
+    }
+}
+
+async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     if let Cmd::Tap {
         cmd:
             TapCmd::Formula {
@@ -346,8 +449,119 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
     let cfg = ctx.load_config()?;
     let s = Settings::from_config(&cfg)?;
-    let gh = gh_client(&cfg).await?;
+    let gh = if matches!(args.cmd.as_ref(), Cmd::Bot { .. }) {
+        GhCli::default()
+    } else if matches!(*args.cmd, Cmd::Coord { .. }) {
+        // The coordinator can deliver durable alerts even when GitHub auth fails.
+        configured_gh(&cfg)?
+    } else {
+        gh_client(&cfg).await?
+    };
     match *args.cmd {
+        Cmd::Bot {
+            cmd:
+                BotCmd::Run {
+                    once,
+                    interval,
+                    dry_run,
+                },
+        } => {
+            if interval.is_zero() {
+                anyhow::bail!("interval must be positive");
+            }
+            let bus = Bus::connect(&cfg).await?;
+            loop {
+                let results = match hgl_ai_gh::bot_request::pass(&gh, &s, &bus, dry_run).await {
+                    Ok(results) => results,
+                    Err(hgl_ai_gh::Error::Locked(_)) if !once => {
+                        eprintln!("bot requests deferred while GitHub is on hold");
+                        tokio::time::sleep(interval).await;
+                        continue;
+                    }
+                    Err(e) => return Err(bot_error(e)),
+                };
+                let mut failed = false;
+                for (repo, pr, head, result) in results {
+                    match result {
+                        Ok(hgl_ai_gh::bot_request::Request::Needed) => {
+                            println!("would request bot review of {repo}#{pr} at {head}")
+                        }
+                        Ok(
+                            hgl_ai_gh::bot_request::Request::Recorded(_)
+                            | hgl_ai_gh::bot_request::Request::Already,
+                        ) => println!("{repo}#{pr} at {head}: already requested or reviewed"),
+                        Ok(hgl_ai_gh::bot_request::Request::Posted) => {
+                            println!("{repo}#{pr} at {head}: requested bot review")
+                        }
+                        Ok(hgl_ai_gh::bot_request::Request::Refused(_)) => {
+                            println!("{repo}#{pr}: request refused because the PR changed")
+                        }
+                        Err(_) => {
+                            eprintln!("{repo}#{pr}: bot request failed");
+                            failed = true;
+                        }
+                    }
+                }
+                if once {
+                    return if failed {
+                        Err(NotReady("one or more bot requests failed".into()).into())
+                    } else {
+                        Ok(EXIT_OK)
+                    };
+                }
+                tokio::time::sleep(interval).await;
+            }
+        }
+        Cmd::Bot {
+            cmd:
+                BotCmd::Request {
+                    repo,
+                    pr,
+                    head,
+                    dry_run,
+                },
+        } => {
+            use hgl_ai_gh::bot_request::{self, Request};
+            let outcome = if dry_run {
+                bot_request::verify_owner(&gh, &s)
+                    .await
+                    .map_err(bot_error)?;
+                bot_request::check(&ReadOnly(gh), &s, &repo, pr, &head)
+                    .await
+                    .map_err(bot_error)?
+            } else {
+                let bus = Bus::connect(&cfg).await?;
+                bot_request::request(&gh, &s, &bus, &repo, pr, &head)
+                    .await
+                    .map_err(bot_error)?
+            };
+            match outcome {
+                Request::Needed => println!("would request bot review of {repo}#{pr} at {head}"),
+                Request::Already | Request::Recorded(_) => {
+                    println!("{repo}#{pr} at {head}: already requested or reviewed")
+                }
+                Request::Posted => println!("{repo}#{pr} at {head}: requested bot review"),
+                Request::Refused(reason) => return Err(NotReady(reason).into()),
+            }
+            Ok(EXIT_OK)
+        }
+        Cmd::Tier(a) => {
+            let r = tier::evaluate(&ReadOnly(gh), &s, &a.repo, a.pr, &a.head)
+                .await
+                .map_err(lift)?;
+            if ctx.json {
+                println!("{}", serde_json::to_string(&r)?);
+            } else {
+                println!("{} #{} at {} tier-{}", a.repo, a.pr, r.head, r.tier);
+                for path in r.paths {
+                    println!("  {path:?}");
+                }
+                if r.risk_high {
+                    println!("  risk-high on the PR or an associated issue");
+                }
+            }
+            Ok(EXIT_OK)
+        }
         Cmd::Coord {
             cmd:
                 CoordCmd::Run {
@@ -373,9 +587,16 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     .map_err(lift)?;
             } else {
                 let bus = Bus::connect(&cfg).await?;
-                coord::run(&gh, &s, Some(&bus), &o, &mut out)
-                    .await
-                    .map_err(lift)?;
+                let round = coord::run(&gh, &s, Some(&bus), &o, &mut out);
+                if once {
+                    round.await.map_err(lift)?;
+                } else {
+                    // Beside the rounds, every few seconds: each task's last note.
+                    tokio::select! {
+                        r = round => r.map_err(lift)?,
+                        () = hgl_ai_gh::tasks::run(&bus) => {}
+                    }
+                }
             }
             Ok(EXIT_OK)
         }
@@ -383,7 +604,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let mut o = a.opts();
             o.builds = Some(gate_builds(&cfg)?);
             let l = if a.dry_run {
-                let bus = dry_run_bus(&cfg).await;
+                let bus = dry_run_bus(&cfg, "verdicts and receipts are").await;
                 land::plan(&ReadOnly(gh), &s, bus.as_ref(), &a.repo, a.pr, &a.head, &o).await
             } else {
                 let bus = Bus::connect(&cfg).await?;
@@ -402,7 +623,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             o.builds = Some(gate_builds(&cfg)?);
             let g = &a.gate;
             let l = if g.dry_run {
-                let bus = dry_run_bus(&cfg).await;
+                let bus = dry_run_bus(&cfg, "verdicts and receipts are").await;
                 land::plan(&ReadOnly(gh), &s, bus.as_ref(), &g.repo, g.pr, &g.head, &o).await
             } else {
                 let bus = Bus::connect(&cfg).await?;
@@ -429,7 +650,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 interval,
             };
             let r = if dry_run {
-                pins::sync(&ReadOnly(gh), &s, None, &o, true).await
+                // Read only: the hub for pin landings left unfinished after their merge.
+                let bus = dry_run_bus(&cfg, "unfinished pin landings are").await;
+                pins::sync(&ReadOnly(gh), &s, bus.as_ref(), &o, true).await
             } else {
                 let bus = Bus::connect(&cfg).await?;
                 pins::sync(&gh, &s, Some(&bus), &o, false).await
@@ -555,21 +778,31 @@ fn report(ctx: &Ctx, l: Landing) -> anyhow::Result<i32> {
         let mut v = o.to_json();
         v["after"] = serde_json::json!(l.after);
         println!("{v}");
-    } else if o.kind.satisfied() {
+    } else if o.satisfied() {
         println!("{}", o.line);
         for a in &l.after {
             println!("  {a}");
         }
     }
-    if o.kind.satisfied() {
+    if o.satisfied() {
         Ok(EXIT_OK)
     } else {
-        let line = if o.kind == Kind::Updated {
-            format!("{} (CI runs on the update first)", o.line)
-        } else {
-            o.line.clone()
-        };
-        Err(NotReady(line).into())
+        Err(NotReady(not_ready_line(&l, ctx.json)).into())
+    }
+}
+
+/// The line of a gate that is not satisfied (exit 3). A `PARTIAL` also gives, outside
+/// `--json` (where `after` holds them), the lines of the steps done before the one that
+/// failed and what the retry still owes.
+fn not_ready_line(l: &Landing, json: bool) -> String {
+    let o = &l.outcome;
+    match o.kind() {
+        Kind::Updated => format!("{} (CI runs on the update first)", o.line),
+        Kind::Partial if !json => std::iter::once(o.line.clone())
+            .chain(l.after.iter().map(|a| format!("  {a}")))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => o.line.clone(),
     }
 }
 
@@ -595,4 +828,36 @@ fn formula(
         None => print!("{text}"),
     }
     Ok(EXIT_OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// hgl-ai#133: a `PARTIAL` at the command line keeps the lines of the steps done.
+    #[test]
+    fn a_partial_keeps_its_lines() {
+        let outcome = hgl_ai_gh::gate::Outcome::new(
+            Kind::Partial,
+            "alpha #7 is merged at 01e99ea5, but the comment is not done (x); run the same command again to finish PARTIAL".into(),
+            false,
+            "",
+        );
+        let l = Landing {
+            outcome,
+            after: vec!["recorded alpha #7".into(), "the pins are not raised".into()],
+        };
+        assert_eq!(
+            not_ready_line(&l, false),
+            format!(
+                "{}\n  recorded alpha #7\n  the pins are not raised",
+                l.outcome.line
+            )
+        );
+        assert_eq!(
+            not_ready_line(&l, true),
+            l.outcome.line,
+            "--json has `after`"
+        );
+    }
 }

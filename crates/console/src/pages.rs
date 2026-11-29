@@ -7,9 +7,9 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::{Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use futures::stream::Stream;
+
 use hgl_ai_owner::{self as owner, Body, Choice, Priority, Thread, ThreadKind, ThreadState};
 use serde::Deserialize;
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
@@ -153,13 +153,15 @@ pub async fn status(State(app): AppState, h: HeaderMap) -> Response {
     let mut banner = None;
     if let Some(b) = app.hub() {
         let since = chrono::Utc::now() - chrono::Duration::days(30);
-        match owner::statuses(b, since, 50).await {
+        let (reports, decisions) =
+            tokio::join!(owner::statuses(b, since, 50), owner::decisions_tail(b, 25));
+        match reports {
             Ok(v) if v.is_empty() => body.push_str("<p>No status report in the last 30 days.</p>"),
             Ok(v) => {
-                for (_, st) in v {
+                for (seq, st) in v {
                     let _ = write!(
                         body,
-                        "<article class=\"report\"><h2>{} from {}</h2>{}</article>",
+                        "<article id=\"status-{seq}\" class=\"report\"><h2>{} from {}</h2>{}</article>",
                         time(&st.at),
                         esc(st.sender.as_str()),
                         text_block(&st.body)
@@ -167,6 +169,15 @@ pub async fn status(State(app): AppState, h: HeaderMap) -> Response {
                 }
             }
             Err(e) => banner = Some(format!("Reading the status reports: {e}")),
+        }
+        match decisions {
+            Ok(lines) if !lines.is_empty() => {
+                body.push_str("<details id=\"decisions\"><summary>Recent decisions</summary>");
+                body.push_str(&text_block(&lines.join("\n")));
+                body.push_str("</details>");
+            }
+            Err(e) if banner.is_none() => banner = Some(format!("Reading the decision log: {e}")),
+            _ => {}
         }
     }
     framed(&app, &s, "/", "Status", &body, banner).await
@@ -404,6 +415,12 @@ pub async fn thread(State(app): AppState, h: HeaderMap, Path(id): Path<String>) 
         esc(&t.seat),
         time(&t.created_at)
     );
+    if let Some(slack) = &app.cfg.slack
+        && let Ok(Some((link, _))) = bus.slack_get::<String>(&slack.link_key(&id)).await
+        && hgl_ai_config::slack::valid_permalink(&link)
+    {
+        let _ = write!(body, "<p><a href=\"{}\">Open in Slack</a></p>", esc(&link));
+    }
     if !t.context.is_empty() {
         let _ = write!(body, "<h2>Context</h2>{}", text_block(&t.context));
     }
@@ -441,8 +458,9 @@ pub async fn thread(State(app): AppState, h: HeaderMap, Path(id): Path<String>) 
             };
             let _ = write!(
                 body,
-                "<li><p class=\"meta\">{}</p>{}</li>",
+                "<li><p class=\"meta\">{} · {}</p>{}</li>",
                 esc(&who),
+                m.source(),
                 text_block(&m.body)
             );
         }
@@ -631,52 +649,6 @@ pub async fn close(
         Err(r) => return r,
     };
     send_owner(&app, &s, &id, Body::Close).await
-}
-
-pub async fn telemetry(State(app): AppState, h: HeaderMap) -> Response {
-    let s = match viewer(&app, &h) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
-    let snap = app.telemetry.borrow().clone();
-    let body = format!(
-        "<p id=\"live\" class=\"meta\" aria-live=\"polite\">Live updates start when the page has loaded.</p>\
-         <div id=\"panels\" data-sse=\"/telemetry/events\">{}</div>",
-        crate::telemetry::render(&snap)
-    );
-    framed(&app, &s, "/telemetry", "Telemetry", &body, None).await
-}
-
-pub async fn telemetry_json(State(app): AppState, h: HeaderMap) -> Response {
-    if app.auth.session(cookies(&h)).is_none() {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let snap = app.telemetry.borrow().clone();
-    Json(&*snap).into_response()
-}
-
-pub async fn telemetry_events(State(app): AppState, h: HeaderMap) -> Response {
-    if app.auth.session(cookies(&h)).is_none() {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    Sse::new(snapshots(app.telemetry.subscribe()))
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
-        .into_response()
-}
-
-fn snapshots(
-    rx: tokio::sync::watch::Receiver<Arc<crate::telemetry::Snapshot>>,
-) -> impl Stream<Item = Result<SseEvent, std::convert::Infallible>> {
-    futures::stream::unfold((rx, true), |(mut rx, first)| async move {
-        if !first && rx.changed().await.is_err() {
-            return None;
-        }
-        let snap = rx.borrow_and_update().clone();
-        let ev = SseEvent::default()
-            .event("snapshot")
-            .data(crate::telemetry::render(&snap));
-        Some((Ok(ev), (rx, false)))
-    })
 }
 
 // ---- sign-in ----

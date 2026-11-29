@@ -117,6 +117,20 @@ pub struct Message {
 }
 
 impl Message {
+    pub fn source(&self) -> &'static str {
+        if self.sender != hgl_ai_proto::OWNER {
+            "hgl-ai"
+        } else if self
+            .user
+            .as_deref()
+            .is_some_and(|user| user.starts_with("slack:"))
+        {
+            "Slack"
+        } else {
+            "Console"
+        }
+    }
+
     /// `HPH, 27 Nov 14:05` for the owner's words; the seat and time for an agent's.
     pub fn signature(&self) -> String {
         match (&self.handle, &self.user) {
@@ -347,6 +361,14 @@ impl Thread {
 
     /// `accept a: <line>`, `option b: <line>`, `reject`, `other: <text>`, then the note.
     pub fn answer_text(&self, a: &Answer) -> String {
+        let mut s = self.answer_content(a);
+        let who = a.handle.as_deref().unwrap_or(&a.user);
+        s.push_str(&format!(" [{}]", signed(who, &a.at)));
+        s
+    }
+
+    /// The answer and its note, without a signature.
+    pub fn answer_content(&self, a: &Answer) -> String {
         let mut s = match (a.choice, a.option.as_deref()) {
             (Choice::Accept | Choice::Option, Some(l)) => format!(
                 "{} {l}: {}",
@@ -359,8 +381,6 @@ impl Thread {
         if !a.note.trim().is_empty() {
             s.push_str(&format!(" (note: {})", a.note.trim()));
         }
-        let who = a.handle.as_deref().unwrap_or(&a.user);
-        s.push_str(&format!(" [{}]", signed(who, &a.at)));
         s
     }
 }

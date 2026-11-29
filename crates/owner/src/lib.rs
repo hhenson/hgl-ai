@@ -4,9 +4,10 @@
 //! - [`model`]: the thread record of `HGL_THREADS`.
 //! - [`event`]: the events of `HGL_OWNER` and the fold the console applies to them.
 //! - The functions below are the operations the command line (agents) and the console
-//!   (the owner) use. Agents publish on `hgl.console.>`; the console alone publishes the
-//!   owner's words on `hgl.owner.>` and writes `HGL_THREADS` (OWN-5).
+//!   (the owner) use. Agents publish on `hgl.console.>`. The console folds its own and
+//!   Slack's owner events and is the only writer of `HGL_THREADS` (OWN-5).
 
+pub mod digest;
 pub mod event;
 pub mod model;
 
@@ -21,8 +22,7 @@ pub use model::{
     parse_issue,
 };
 
-/// The controller's decision log in `HGL_STATE` (OWN-8).
-pub const KEY_DECISIONS: &str = "decisions.log";
+pub use hgl_ai_proto::KEY_DECISIONS;
 /// Lines of `decisions.log` kept; the owning issues hold the full text.
 pub const DECISIONS_KEEP: usize = 2000;
 /// A `decisions.log` line at most (bytes): `decision add` refuses a longer one, and an
@@ -125,11 +125,15 @@ pub async fn status_post(bus: &Bus, sender: &Seat, body: &str) -> Result<u64> {
         body: body.to_string(),
     };
     let payload = serde_json::to_vec(&st).map_err(|e| invalid(e.to_string()))?;
-    let id = format!("status-{}-{}", st.sender, st.at);
+    let id = status_message_id();
     Ok(bus
         .publish_event(&event::status_subject(), &payload, &id)
         .await?
         .seq)
+}
+
+fn status_message_id() -> String {
+    format!("status-{}", hex::encode(model::random_bytes::<16>()))
 }
 
 /// Status reports stored since `since`, newest first, at most `max`.
@@ -214,10 +218,24 @@ async fn whole_for(bus: &Bus, rec: &Thread, ev: &Event) -> Result<Option<Thread>
 /// before, every word kept; `None` if the stream has none of them.
 async fn refold(bus: &Bus, rec: &Thread, upto: u64) -> Result<Option<Thread>> {
     let controller = Seat::new(rec.seat.clone()).map_err(|e| invalid(e.to_string()))?;
+    thread_at(bus, &controller, &rec.id, upto).await
+}
+
+/// Reconstruct a thread from its accepted events through the given stream sequence.
+pub async fn thread_at(
+    bus: &Bus,
+    controller: &Seat,
+    id: &str,
+    upto: u64,
+) -> Result<Option<Thread>> {
+    check_id(id).map_err(Error::Invalid)?;
     let msgs = bus
-        .history(
+        .history_filtered(
             STREAM_OWNER,
-            &format!("hgl.*.thread.{}", rec.id),
+            vec![
+                format!("hgl.*.thread.{id}"),
+                format!("{}.slack.>", event::owner_subject(id)),
+            ],
             chrono::DateTime::UNIX_EPOCH,
             100_000,
         )
@@ -227,7 +245,7 @@ async fn refold(bus: &Bus, rec: &Thread, upto: u64) -> Result<Option<Thread>> {
         let Ok(ev) = serde_json::from_slice::<Event>(&m.payload) else {
             continue;
         };
-        if let Ok((next, _)) = fold(t.as_ref(), &m.subject, m.seq, &ev, &controller) {
+        if let Ok((next, _)) = fold(t.as_ref(), &m.subject, m.seq, &ev, controller) {
             t = Some(next);
         }
     }
@@ -328,7 +346,7 @@ pub enum Applied {
 /// log. A failure leaves the message for redelivery; a refold makes the same notes,
 /// which the hub drops as duplicates.
 pub async fn apply(bus: &Bus, controller: &Seat, msg: &StreamMsg) -> Result<Applied> {
-    if msg.subject == event::status_subject() {
+    if msg.subject == event::status_subject() || digest::is_subject(&msg.subject) {
         return Ok(Applied::Status);
     }
     let Some((_, id)) = event::parse_subject(&msg.subject) else {
@@ -360,7 +378,11 @@ pub async fn apply(bus: &Bus, controller: &Seat, msg: &StreamMsg) -> Result<Appl
         // Every effect before the record, each one idempotent: a fold that fails part
         // way is folded again, and only the record's write makes it done.
         for n in &fx.notes {
-            bus.send(n).await?;
+            if msg.subject == ev.subject() {
+                bus.send(n).await?;
+            } else {
+                bus.send_with_id(n, &msg.subject).await?;
+            }
         }
         if let Some(line) = &fx.decision {
             decision_once(bus, line).await?;
@@ -439,13 +461,13 @@ async fn append_decision(bus: &Bus, line: &str, once: bool) -> Result<()> {
     let line = line.replace(['\n', '\r'], " ");
     let line = line.trim();
     for _ in 0..64 {
-        let cur = bus.state_get(KEY_DECISIONS).await?;
+        let cur = bus.decision_get().await?;
         let (text, rev) = cur.map_or((String::new(), 0), |e| (e.value, e.revision));
         if once && text.lines().any(|l| l == line) {
             return Ok(());
         }
         let value = appended(&text, line);
-        match bus.state_update(KEY_DECISIONS, &value, rev).await {
+        match bus.decision_update(&value, rev).await {
             Err(BusError::Conflict { .. }) => {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -462,7 +484,7 @@ async fn append_decision(bus: &Bus, line: &str, once: bool) -> Result<()> {
 
 /// The newest `n` lines of `decisions.log`, oldest first.
 pub async fn decisions_tail(bus: &Bus, n: usize) -> Result<Vec<String>> {
-    let Some(e) = bus.state_get(KEY_DECISIONS).await? else {
+    let Some(e) = bus.decision_get().await? else {
         return Ok(Vec::new());
     };
     let lines: Vec<String> = e
@@ -478,6 +500,12 @@ pub async fn decisions_tail(bus: &Bus, n: usize) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_posts_have_distinct_message_ids() {
+        let first = status_message_id();
+        assert_ne!(first, status_message_id());
+    }
 
     #[test]
     fn the_log_stays_bounded() {

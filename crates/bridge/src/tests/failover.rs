@@ -1,0 +1,626 @@
+use super::*;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quota_refusal_naks_fails_over_and_tells_the_controller() {
+    let h = harness();
+    let home = h.opts.usage_sources.codex_home.as_ref().unwrap();
+    std::fs::create_dir(home).unwrap();
+    std::fs::write(
+        home.join("auth.json"),
+        r#"{"tokens":{"account_id":"codex-account"}}"#,
+    )
+    .unwrap();
+    h.script(
+        "codex",
+        &format!("cat '{}'; exit 1", fixture("codex-quota.synthetic.jsonl")),
+    );
+    h.script("agy", &format!("cat '{}'", fixture("agy-ok.jsonl")));
+    // The refused family remains eligible to review the fallback's work.
+    h.bus.put_host(hgl_ai_proto::HostRecord {
+        host: "build-2".into(),
+        seats: vec![hgl_ai_proto::SeatRecord {
+            seat: seat("r9"),
+            role: Role::Reviewer,
+            runtime: Runtime::Codex,
+            family: Family::Gpt,
+            model: "gpt-6.2-astra".into(),
+            turn: None,
+        }],
+        memcap_gb: 64,
+        work_root_free_gb: 500,
+        updated_at: hgl_ai_proto::utc_now_stamp(),
+        accounts_capable: false,
+    });
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 3, "[claude] Assign: demo#3 Three"),
+    );
+    // Held, not naked: the refusal spends no delivery (PROTO-8).
+    eventually("acked once moved", || h.bus.events(a) == [Ev::Ack]).await;
+    eventually("refusal published without a usage observation", || {
+        h.bus.quota_refusals().len() == 1
+    })
+    .await;
+    let refusals = h.bus.quota_refusals();
+    let refusal = &refusals[0];
+    assert_eq!(refusal.runtime, Runtime::Codex);
+    assert_eq!(
+        refusal.account,
+        hgl_ai_proto::account_fingerprint("codex-account")
+    );
+    assert_eq!(refusal.seat, seat("w1"));
+    assert_eq!(refusal.family, Family::Gpt);
+    assert_eq!(refusal.model, "gpt-6.2-astra");
+    assert!(h.bus.usage().is_empty());
+    let tf = hgl_ai_tree::read_task(&h.work().join("w1/demo-3")).unwrap();
+    assert_eq!(tf.families, [Family::Claude]);
+    assert_eq!(
+        h.bus.trees()["build-1.w1.demo-3"].families,
+        [Family::Claude]
+    );
+    let moved = h
+        .bus
+        .sent_containing("moved from codex gpt/gpt-6.2-astra to agy claude/claude-opus-5-5");
+    assert_eq!(moved.len(), 1);
+    assert_eq!(
+        (moved[0].kind, moved[0].recipient.as_str()),
+        (Kind::Note, "claude")
+    );
+    let agy = h.calls("agy");
+    assert_eq!(agy.len(), 1);
+    let i = agy[0].args.iter().position(|a| a == "--model").unwrap();
+    assert_eq!(agy[0].args[i + 1], "claude-opus-5-5");
+    assert!(
+        !agy[0].args.contains(&"--conversation".to_string()),
+        "no agy session yet"
+    );
+    eventually("host record shows the new binding", || {
+        h.bus.last_host().is_some_and(|r| {
+            r.seats.iter().any(|s| {
+                s.seat.as_str() == "w1" && s.runtime == Runtime::Agy && s.family == Family::Claude
+            })
+        })
+    })
+    .await;
+    stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn usage_runs_periodically_and_only_for_the_finished_turns_runtime() {
+    let mut h = harness();
+    h.opts.usage_every = Duration::from_millis(500);
+    h.opts.usage_min_every = Duration::from_millis(100);
+    let usage_sources = &h.opts.usage_sources;
+    let agy_home = usage_sources.agy_home.as_ref().unwrap();
+    std::fs::create_dir_all(agy_home.join("log")).unwrap();
+    std::fs::write(
+        agy_home.join("log/cli-test.log"),
+        "applyAuthResult: email=example@example.test\n",
+    )
+    .unwrap();
+    let probe = &usage_sources.agy;
+    std::fs::write(probe, "#!/bin/sh\nprintf 'Gemini Models\\tFive Hour Limit Remaining\\t80%%\\t1970-01-01T00:00:00Z\\n'\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (tx, j) = h.start(&["w1"]);
+    eventually("two periodic agy probes", || h.bus.usage().len() >= 2).await;
+    stop(tx, j).await;
+
+    // With the next tick far off, a Codex turn adds only a Codex observation.
+    h.opts.usage_every = Duration::from_secs(900);
+    let home = h.opts.usage_sources.codex_home.as_ref().unwrap();
+    std::fs::create_dir_all(home.join("sessions")).unwrap();
+    std::fs::write(
+        home.join("auth.json"),
+        r#"{"tokens":{"account_id":"codex-account"}}"#,
+    )
+    .unwrap();
+    h.script(
+        "codex",
+        &format!(
+            "cat > '{}' <<'EOF'\n{{\"timestamp\":\"2026-11-27T10:00:00Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"rate_limits\":{{\"primary\":{{\"used_percent\":20,\"window_minutes\":300}}}}}}}}\nEOF\ncat '{}'",
+            home.join("sessions/rollout-test.jsonl").display(),
+            fixture("codex-ok.jsonl")
+        ),
+    );
+    let before = h.bus.usage().len();
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 3, "[claude] Assign: demo#3 Three"),
+    );
+    eventually("turn acknowledged", || h.bus.events(a) == [Ev::Ack]).await;
+    eventually("post-turn Codex observation", || {
+        h.bus.usage().len() > before
+    })
+    .await;
+    stop(tx, j).await;
+    let usage = h.bus.usage();
+    assert_eq!(usage.len(), before + 1);
+    assert_eq!(usage[before].runtime, Runtime::Codex);
+    assert!(h.bus.quota_refusals().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_probe_cannot_hold_turns_or_refusals_and_a_claude_refusal_reuses_auth() {
+    let mut h = harness();
+    h.opts.usage_min_every = Duration::from_millis(100);
+    h.slow_claude_usage();
+    h.script(
+        "claude",
+        &format!(
+            "if [ \"$n\" -le 2 ]; then cat '{}'; else cat '{}'; exit 1; fi",
+            fixture("claude-ok.jsonl"),
+            fixture("claude-quota.synthetic.jsonl"),
+        ),
+    );
+    let (tx, j) = h.start(&["r1"]);
+    let send = |body| h.bus.push("r1", note(Kind::Note, "r1", 1, body));
+    let first = send("start a usage probe");
+    eventually("first turn settled and its probe is blocked", || {
+        h.bus.events(first) == [Ev::Ack] && h.claude_usage_calls(["-p", "/usage"]) == 1
+    })
+    .await;
+    let second = send("another turn during the probe");
+    eventually("second turn acknowledged with the probe blocked", || {
+        h.bus.events(second) == [Ev::Ack]
+    })
+    .await;
+    send("refuse the third turn during the probe");
+    eventually("refusal published with the probe blocked", || {
+        h.bus.quota_refusals().len() == 1
+    })
+    .await;
+    let refusal = h.bus.quota_refusals().pop().unwrap();
+    assert_eq!(refusal.runtime, Runtime::Claude);
+    assert_eq!(
+        refusal.account,
+        hgl_ai_proto::account_fingerprint("test-org/usage@example.test")
+    );
+    assert!(h.bus.usage().is_empty());
+    assert_eq!(h.claude_usage_calls(["-p", "/usage"]), 1);
+
+    std::fs::write(h.root.join("release-probe"), "").unwrap();
+    eventually(
+        "the blocked probe and one coalesced probe published",
+        || h.bus.usage().len() == 2,
+    )
+    .await;
+    stop(tx, j).await;
+    assert_eq!(h.claude_usage_calls(["-p", "/usage"]), 2);
+    assert_eq!(h.claude_usage_calls(["auth", "status"]), 2);
+    assert!(h.bus.usage().iter().all(|r| {
+        r.account == refusal.account && r.plan.as_deref() == Some("max") && r.buckets.len() == 1
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_cancels_a_slow_probe_and_drains_queued_refusals() {
+    let mut h = harness();
+    h.cfg.seats[0].binding = h.cfg.seats[1].binding.clone();
+    h.cfg.seats[0].fallback.clear();
+    h.slow_claude_usage();
+    h.script(
+        "claude",
+        &format!(
+            "if [ \"$n\" -eq 1 ]; then cat '{}'; else cat '{}'; exit 1; fi",
+            fixture("claude-ok.jsonl"),
+            fixture("claude-quota.synthetic.jsonl"),
+        ),
+    );
+    let (tx, mut j) = h.start(&["r1", "w1"]);
+    let first = h.bus.push("r1", note(Kind::Note, "r1", 1, "start a probe"));
+    eventually("first turn settled and its probe is blocked", || {
+        h.bus.events(first) == [Ev::Ack] && h.claude_usage_calls(["-p", "/usage"]) == 1
+    })
+    .await;
+    let hold_auth = h.root.join("hold-auth");
+    std::fs::write(&hold_auth, "").unwrap();
+    h.bus.push("r1", note(Kind::Note, "r1", 1, "first refusal"));
+    eventually(
+        "the refusal worker is waiting on auth during the probe",
+        || h.claude_usage_calls(["auth", "status"]) == 2,
+    )
+    .await;
+    h.bus
+        .push("w1", note(Kind::Note, "w1", 1, "second refusal"));
+    eventually("both seats handled their quota outcomes", || {
+        h.bus.sent_containing("has no fallback left").len() == 2
+    })
+    .await;
+
+    tx.send(true).unwrap();
+    eventually("the bridge shut down its seats", || {
+        !h.bus.deleted_hosts().is_empty()
+    })
+    .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(2200), &mut j)
+            .await
+            .is_err(),
+        "the started and queued refusals still need draining"
+    );
+    assert!(h.bus.quota_refusals().is_empty());
+    std::fs::remove_file(hold_auth).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), j)
+        .await
+        .expect("draining refusals finishes while the probe is blocked")
+        .unwrap()
+        .unwrap();
+    let refused: Vec<Seat> = h.bus.quota_refusals().into_iter().map(|r| r.seat).collect();
+    assert_eq!(refused, [seat("r1"), seat("w1")]);
+    assert_eq!(h.claude_usage_calls(["-p", "/usage"]), 1);
+    assert_eq!(h.claude_usage_calls(["auth", "status"]), 3);
+    assert!(h.bus.usage().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_naks_without_failover() {
+    let h = harness();
+    h.script("codex", "echo boom >&2; exit 2");
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 4, "[claude] Assign: demo#4 Four"),
+    );
+    eventually("nak", || {
+        h.bus.events(a).first() == Some(&Ev::Nak(Duration::from_millis(50)))
+    })
+    .await;
+    assert!(h.bus.sent_containing("Failover").is_empty());
+    assert!(h.calls("agy").is_empty());
+    let tf = hgl_ai_tree::read_task(&h.work().join("w1/demo-4")).unwrap();
+    assert_eq!(tf.families, [Family::Gpt]);
+    assert_eq!(h.bus.trees()["build-1.w1.demo-4"].families, [Family::Gpt]);
+    stop(tx, j).await;
+}
+
+/// Carbon's check 3 (hgl-ai PR 1): a seat refused for quota with no binding left keeps its
+/// notes held, alive and undelivered, and tries again; nothing is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quota_refusal_with_no_fallback_holds_the_notes() {
+    let mut h = harness();
+    h.opts.quota_retry = Duration::from_millis(400);
+    let flag = h.calls.join("ok");
+    h.script(
+        "claude",
+        &format!(
+            "if [ -e '{ok}' ]; then cat '{good}'; else cat '{quota}'; exit 1; fi",
+            ok = flag.display(),
+            good = fixture("claude-ok.jsonl"),
+            quota = fixture("claude-quota.synthetic.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["r1"]);
+    let mut rv = note(Kind::Review, "r1", 6, "[claude] Review: demo#6");
+    rv.head = Some(
+        h.git
+            .run(&h.seed, ["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string(),
+    );
+    let r = h.bus.push("r1", rv);
+    eventually("refused twice", || h.calls("claude").len() >= 2).await;
+    assert!(h.bus.events(r).is_empty(), "{:?}", h.bus.events(r));
+    assert!(h.bus.progressed(r), "kept alive");
+    let told = h.bus.sent_containing("has no fallback left");
+    assert_eq!(told.len(), 1, "told once");
+    std::fs::write(&flag, "").unwrap();
+    eventually("acked once allowed", || h.bus.events(r) == [Ev::Ack]).await;
+    stop(tx, j).await;
+}
+
+/// After a failover the seat returns to its primary binding once the cool-down is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_over_seat_returns_to_its_primary_after_the_cool_down() {
+    let mut h = harness();
+    h.opts.failover_cooldown = Duration::from_millis(300);
+    let flag = h.calls.join("ok");
+    h.script(
+        "codex",
+        &format!(
+            "if [ -e '{ok}' ]; then cat '{good}'; else cat '{quota}'; exit 1; fi",
+            ok = flag.display(),
+            good = fixture("codex-ok.jsonl"),
+            quota = fixture("codex-quota.synthetic.jsonl")
+        ),
+    );
+    h.script("agy", &format!("cat '{}'", fixture("agy-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 7, "[claude] Assign: demo#7 Seven"),
+    );
+    eventually("run on the fallback", || h.bus.events(a) == [Ev::Ack]).await;
+    assert_eq!(h.calls("agy").len(), 1);
+    std::fs::write(&flag, "").unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let q = h.bus.push(
+        "w1",
+        note(Kind::Question, "w1", 7, "[claude] Question: done?"),
+    );
+    eventually("run on the primary again", || h.bus.events(q) == [Ev::Ack]).await;
+    assert_eq!(h.calls("agy").len(), 1);
+    assert_eq!(h.calls("codex").len(), 2);
+    assert_eq!(
+        h.bus
+            .sent_containing("to its primary codex gpt/gpt-6.2-astra after")
+            .len(),
+        1
+    );
+    // Both families worked on the task: its authors (ROLE-11).
+    let tf = hgl_ai_tree::read_task(&h.work().join("w1/demo-7")).unwrap();
+    assert_eq!(tf.families, [Family::Claude, Family::Gpt]);
+    let rec = h.bus.trees()["build-1.w1.demo-7"].clone();
+    assert_eq!(rec.families, [Family::Claude, Family::Gpt]);
+    stop(tx, j).await;
+}
+
+/// A failover that would leave the task no reviewer of another family (ROLE-11) is not
+/// taken: the seat holds its notes instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failover_that_breaks_role_9_is_not_taken() {
+    let mut h = harness();
+    h.opts.quota_retry = Duration::from_secs(3600);
+    h.script(
+        "codex",
+        &format!("cat '{}'; exit 1", fixture("codex-quota.synthetic.jsonl")),
+    );
+    h.script("agy", &format!("cat '{}'", fixture("agy-ok.jsonl")));
+    // The fleet's only reviewer is of the fallback's family, claude.
+    h.bus.put_host(hgl_ai_proto::HostRecord {
+        host: "build-2".into(),
+        seats: vec![hgl_ai_proto::SeatRecord {
+            seat: seat("r9"),
+            role: Role::Reviewer,
+            runtime: Runtime::Claude,
+            family: Family::Claude,
+            model: "claude-opus-5-5".into(),
+            turn: None,
+        }],
+        memcap_gb: 64,
+        work_root_free_gb: 500,
+        updated_at: hgl_ai_proto::utc_now_stamp(),
+        accounts_capable: false,
+    });
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 8, "[claude] Assign: demo#8 Eight"),
+    );
+    eventually("held", || {
+        !h.bus.sent_containing("has no fallback left").is_empty()
+    })
+    .await;
+    let told = &h.bus.sent_containing("has no fallback left")[0];
+    assert!(
+        told.body
+            .contains("every live reviewer family (claude) would then be among the task's authors"),
+        "{}",
+        told.body
+    );
+    assert!(h.calls("agy").is_empty());
+    assert!(h.bus.events(a).is_empty());
+    stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn author_registration_failure_blocks_and_retries_before_starting() {
+    let mut h = harness();
+    h.opts.prep_retry = Duration::from_millis(100);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    h.bus.set_tree_put_down(true);
+    let (tx, j) = h.start(&["w1"]);
+    let seq = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 981, "[claude] Assign: demo#981"),
+    );
+    eventually("registration failure", || {
+        !h.bus
+            .sent_containing("could not prepare demo#981")
+            .is_empty()
+    })
+    .await;
+    assert!(h.calls("codex").is_empty());
+    assert!(h.bus.events(seq).is_empty());
+    h.bus.set_tree_put_down(false);
+    eventually("turn after registration", || h.bus.events(seq) == [Ev::Ack]).await;
+    assert_eq!(h.calls("codex").len(), 1);
+    assert!(
+        h.bus
+            .trees()
+            .values()
+            .any(|r| r.task.issue == 981 && r.families.contains(&Family::Gpt))
+    );
+    stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refusal_after_tool_activity_keeps_the_author() {
+    let h = harness();
+    h.script("codex", &format!("echo '{{\"type\":\"item.started\",\"item\":{{\"type\":\"command_execution\"}}}}'; cat '{}'; exit 1", fixture("codex-quota.synthetic.jsonl")));
+    h.script("agy", &format!("cat '{}'", fixture("agy-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let seq = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 982, "[claude] Assign: demo#982"),
+    );
+    eventually("fallback completed", || h.bus.events(seq) == [Ev::Ack]).await;
+    let f = hgl_ai_tree::read_task(&h.work().join("w1/demo-982")).unwrap();
+    assert!(f.families.contains(&Family::Gpt));
+    assert!(f.families.contains(&Family::Claude));
+    stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollback_publication_failure_holds_notes_and_author() {
+    let mut h = harness();
+    h.opts.prep_retry = Duration::from_secs(60);
+    let flag = h.root.join("release");
+    h.script(
+        "codex",
+        &format!(
+            "while [ ! -e '{}' ]; do sleep 0.05; done; cat '{}'; exit 1",
+            flag.display(),
+            fixture("codex-quota.synthetic.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let seq = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 983, "[claude] Assign: demo#983"),
+    );
+    eventually("started", || !h.calls("codex").is_empty()).await;
+    h.bus.set_tree_put_down(true);
+    std::fs::write(flag, "").unwrap();
+    eventually("rollback failed", || {
+        !h.bus
+            .sent_containing("registering the family rollback")
+            .is_empty()
+    })
+    .await;
+    assert!(h.bus.events(seq).is_empty());
+    assert!(h.calls("agy").is_empty());
+    assert!(
+        hgl_ai_tree::read_task(&h.work().join("w1/demo-983"))
+            .unwrap()
+            .families
+            .contains(&Family::Gpt)
+    );
+    assert!(
+        h.bus.trees()["build-1.w1.demo-983"]
+            .families
+            .contains(&Family::Gpt)
+    );
+    stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_family_fallback_after_refusal_still_checks_reviewers() {
+    let mut h = harness();
+    h.opts.quota_retry = Duration::from_secs(3600);
+    h.cfg.seats[0].fallback[0].family = Some(Family::Gpt);
+    h.script(
+        "codex",
+        &format!("cat '{}'; exit 1", fixture("codex-quota.synthetic.jsonl")),
+    );
+    h.bus.put_host(hgl_ai_proto::HostRecord {
+        host: "build-2".into(),
+        seats: vec![hgl_ai_proto::SeatRecord {
+            seat: seat("r9"),
+            role: Role::Reviewer,
+            runtime: Runtime::Codex,
+            family: Family::Gpt,
+            model: "test".into(),
+            turn: None,
+        }],
+        memcap_gb: 64,
+        work_root_free_gb: 500,
+        updated_at: hgl_ai_proto::utc_now_stamp(),
+        accounts_capable: false,
+    });
+    let (tx, j) = h.start(&["w1"]);
+    let seq = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 984, "[claude] Assign: demo#984"),
+    );
+    eventually("fallback blocked", || {
+        !h.bus.sent_containing("has no fallback left").is_empty()
+    })
+    .await;
+    assert!(h.bus.events(seq).is_empty());
+    assert!(
+        hgl_ai_tree::read_task(&h.work().join("w1/demo-984"))
+            .unwrap()
+            .families
+            .is_empty()
+    );
+    assert!(h.bus.trees()["build-1.w1.demo-984"].families.is_empty());
+    stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recorded_authors_are_checked_for_failover() {
+    let mut h = harness();
+    h.opts.quota_retry = Duration::from_secs(3600);
+    h.script(
+        "codex",
+        &format!(
+            "if [ \"$n\" = 1 ]; then cat '{}'; else cat '{}'; exit 1; fi",
+            fixture("codex-ok.jsonl"),
+            fixture("codex-quota.synthetic.jsonl")
+        ),
+    );
+    h.bus.put_host(hgl_ai_proto::HostRecord {
+        host: "build-2".into(),
+        seats: vec![
+            hgl_ai_proto::SeatRecord {
+                seat: seat("r8"),
+                role: Role::Reviewer,
+                runtime: Runtime::Codex,
+                family: Family::Gpt,
+                model: "test".into(),
+                turn: None,
+            },
+            hgl_ai_proto::SeatRecord {
+                seat: seat("r9"),
+                role: Role::Reviewer,
+                runtime: Runtime::Claude,
+                family: Family::Claude,
+                model: "test".into(),
+                turn: None,
+            },
+        ],
+        memcap_gb: 64,
+        work_root_free_gb: 500,
+        updated_at: hgl_ai_proto::utc_now_stamp(),
+        accounts_capable: false,
+    });
+    let (tx, j) = h.start(&["w1"]);
+    let seq = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 985, "[claude] Assign: demo#985"),
+    );
+    eventually("first turn", || h.bus.events(seq) == [Ev::Ack]).await;
+    let next = h.bus.push(
+        "w1",
+        note(Kind::Question, "w1", 985, "[claude] Question: continue"),
+    );
+    eventually("fallback blocked", || {
+        !h.bus.sent_containing("has no fallback left").is_empty()
+    })
+    .await;
+    assert!(h.bus.events(next).is_empty());
+    assert!(h.calls("agy").is_empty());
+    assert_eq!(
+        hgl_ai_tree::read_task(&h.work().join("w1/demo-985"))
+            .unwrap()
+            .families,
+        [Family::Gpt]
+    );
+    stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refusal_after_checkout_change_keeps_the_author() {
+    let h = harness();
+    h.script(
+        "codex",
+        &format!(
+            "echo changed > work.txt; cat '{}'; exit 1",
+            fixture("codex-quota.synthetic.jsonl")
+        ),
+    );
+    h.script("agy", &format!("cat '{}'", fixture("agy-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let seq = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 986, "[claude] Assign: demo#986"),
+    );
+    eventually("fallback completed", || h.bus.events(seq) == [Ev::Ack]).await;
+    let f = hgl_ai_tree::read_task(&h.work().join("w1/demo-986")).unwrap();
+    assert!(f.families.contains(&Family::Gpt));
+    stop(tx, j).await;
+}

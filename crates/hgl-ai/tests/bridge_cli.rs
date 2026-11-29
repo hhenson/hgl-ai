@@ -40,6 +40,9 @@ fn hgl(config: &Path, args: &[&str]) -> Command {
         .args(args)
         .env_remove("HGL_AI_SEAT")
         .env_remove("HGL_AI_CONFIG")
+        .env("CODEX_HOME", config.with_extension("codex-home"))
+        .env("HGL_AI_USAGE_CLAUDE", config.with_extension("claude-usage"))
+        .env("HGL_AI_USAGE_AGY", config.with_extension("agy-usage"))
         .stdin(Stdio::null());
     c
 }
@@ -264,6 +267,53 @@ fn trees_are_listed_and_removed_on_this_host() {
     drop(lock);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn tree_remove_waits_for_the_registry_lock() {
+    let d = Scratch::new("tree-registry-lock");
+    let g = git(&d.0);
+    remote(&g, &d.0, "demo");
+    let (cfg, p) = config(&d.0, "nats://127.0.0.1:1", &d.0.join("none.token"));
+    let trees = Trees::new(&cfg, g).unwrap();
+    let seat = Seat::new("w1").unwrap();
+    let task = TaskKey {
+        repo: "demo".into(),
+        issue: 3,
+    };
+    let tree = trees
+        .create(
+            &seat,
+            &task,
+            &Create::Implement {
+                title: "Three".into(),
+                base: None,
+            },
+        )
+        .unwrap();
+    let key = hgl_ai_proto::tree_key(&cfg.host, &seat, &task, false);
+    let held = hgl_ai_bridge::lock::FileLock::registry(trees.layout().root(), &key)
+        .await
+        .unwrap();
+    let mut command = hgl(&p, &["tree", "remove", "w1", "demo", "3"]);
+    isolate(&mut command, &d.0);
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let waiting = child.try_wait().unwrap().is_none() && tree.dir.exists();
+    drop(held);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        waiting,
+        "tree removal proceeded while the registry lock was held: {}",
+        err(&output)
+    );
+    assert!(output.status.success(), "{}", err(&output));
+    assert!(!tree.dir.exists());
+}
+
 struct Hub {
     child: Child,
     url: String,
@@ -365,6 +415,19 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
     cfg.save(&p).unwrap();
     assert!(hgl(&p, &["init"]).output().unwrap().status.success());
 
+    let codex_home = p.with_extension("codex-home");
+    std::fs::create_dir_all(codex_home.join("sessions")).unwrap();
+    std::fs::write(
+        codex_home.join("auth.json"),
+        include_str!("../../usage/fixtures/codex-auth.synthetic.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        codex_home.join("sessions/rollout-test.jsonl"),
+        include_str!("../../usage/fixtures/codex-rollout.jsonl"),
+    )
+    .unwrap();
+
     // A fake `codex`: records its working directory, prints a real capture.
     let bin = d.0.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -418,6 +481,17 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
     until("the turn ran in the tree", 30, &bridge_log, || {
         std::fs::read_to_string(&calls).is_ok_and(|c| c.trim() == src.display().to_string())
     });
+    until(
+        "the bridge published the Codex observation",
+        20,
+        &bridge_log,
+        || {
+            let o = hgl(&p, &["--json", "usage", "show"]).output().unwrap();
+            serde_json::from_slice::<hgl_ai_proto::UsageRecord>(&o.stdout).is_ok_and(|rec| {
+                rec.runtime == Runtime::Codex && rec.host == "test-host" && !rec.buckets.is_empty()
+            })
+        },
+    );
     until(
         "the tree is registered in HGL_TREES",
         20,
@@ -954,7 +1028,7 @@ fn a_partitioned_bridge_stops_its_seat_before_the_lease_expires() {
         &token,
         "host-a",
         &format!(
-            "if [ ! -e '{p}' ]; then echo $$ > '{p}'; exec sleep 120; fi\ncat '{f}'",
+            "if [ ! -e '{p}' ]; then echo $$ > '{p}.new' && mv '{p}.new' '{p}'; exec sleep 120; fi\ncat '{f}'",
             p = pid.display(),
             f = fixture.display()
         ),
@@ -1028,4 +1102,256 @@ fn running(pid: i32) -> bool {
             s.rfind(')')
                 .is_some_and(|i| !s[i + 1..].trim_start().starts_with('Z'))
         })
+}
+
+#[test]
+fn pending_review_priority_orders_live_turns() {
+    let d = Scratch::new("priority");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let g = git(&d.0);
+    let (_, seed) = remote(&g, &d.0, "demo");
+    let head = g
+        .run(&seed, ["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let token = d.0.join("hub.token");
+    std::fs::write(&token, format!("{}\n", hub.token)).unwrap();
+    let (mut cfg, p) = config(&d.0, &hub.url, &token);
+    cfg.seats.push(SeatConfig {
+        name: Seat::new("r1").unwrap(),
+        role: Role::Reviewer,
+        binding: Binding {
+            runtime: Runtime::Codex,
+            family: None,
+            tier: Some(Tier::Fast),
+            model: None,
+            effort: None,
+        },
+        fallback: vec![],
+        memcap_gb: Some(4),
+        headless: false,
+    });
+    cfg.save(&p).unwrap();
+    assert!(hgl(&p, &["init"]).output().unwrap().status.success());
+    let bin = d.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let calls = d.0.join("calls");
+    let release = d.0.join("release");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bridge/fixtures/codex-ok.jsonl");
+    let script = format!(
+        "#!/bin/sh\npwd >> '{}'\nwhile [ ! -e '{}' ]; do sleep 0.1; done\ncat '{}'\n",
+        calls.display(),
+        release.display(),
+        fixture.display()
+    );
+    std::fs::write(bin.join("codex"), script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut bridge = hgl(&p, &["bridge", "run", "--seat", "r1"]);
+    isolate(&mut bridge, &d.0);
+    let log = std::fs::File::create(d.0.join("bridge.log")).unwrap();
+    let _daemon = Daemon(
+        bridge
+            .env("PATH", path)
+            .env("HGL_AI_LOG", "info")
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap(),
+    );
+    let bridge_log = || std::fs::read_to_string(d.0.join("bridge.log")).unwrap_or_default();
+    until("reviewer advertised", 20, &bridge_log, || {
+        out(&hgl(&p, &["hosts"]).output().unwrap()).contains("r1 reviewer/codex")
+    });
+    let send = |issue: &str, high: bool| {
+        let mut args = vec![
+            "note", "send", "--from", "claude", "--to", "r1", "--kind", "review", "--repo", "demo",
+            "--issue", issue, "--head", &head, "--body", "review",
+        ];
+        if high {
+            args.extend(["--priority", "high"]);
+        }
+        let o = hgl(&p, &args).output().unwrap();
+        assert!(o.status.success(), "{}", err(&o));
+    };
+    send("1", false);
+    until("first turn started", 30, &bridge_log, || calls.exists());
+    send("2", false);
+    send("3", false);
+    send("4", true);
+    // Allow the bridge to receive all three while the first turn is busy.
+    std::thread::sleep(Duration::from_secs(2));
+    std::fs::write(release, "go").unwrap();
+    until("four turns", 60, &bridge_log, || {
+        std::fs::read_to_string(&calls).is_ok_and(|s| s.lines().count() == 4)
+    });
+    let got = std::fs::read_to_string(calls).unwrap();
+    let order: Vec<_> = got
+        .lines()
+        .map(|line| line.split('/').rev().nth(1).unwrap())
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "demo-1-review",
+            "demo-4-review",
+            "demo-2-review",
+            "demo-3-review"
+        ]
+    );
+}
+
+#[test]
+fn startup_drains_live_backlog_before_dispatch() {
+    let d = Scratch::new("priority-startup");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let g = git(&d.0);
+    let (_, seed) = remote(&g, &d.0, "demo");
+    let head = g
+        .run(&seed, ["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let token = d.0.join("hub.token");
+    std::fs::write(&token, format!("{}\n", hub.token)).unwrap();
+    let (mut cfg, p) = config(&d.0, &hub.url, &token);
+    cfg.seats.push(SeatConfig {
+        name: Seat::new("r1").unwrap(),
+        role: Role::Reviewer,
+        binding: Binding {
+            runtime: Runtime::Codex,
+            family: None,
+            tier: Some(Tier::Fast),
+            model: None,
+            effort: None,
+        },
+        fallback: vec![],
+        memcap_gb: Some(4),
+        headless: false,
+    });
+    cfg.save(&p).unwrap();
+    assert!(hgl(&p, &["init"]).output().unwrap().status.success());
+    let send = |kind: &str, issue: &str, high: bool| {
+        let mut args = vec![
+            "note", "send", "--from", "claude", "--to", "r1", "--kind", kind, "--repo", "demo",
+            "--issue", issue, "--body", "test",
+        ];
+        if kind == "review" {
+            args.extend(["--head", &head]);
+        }
+        if high {
+            args.extend(["--priority", "high"]);
+        }
+        let o = hgl(&p, &args).output().unwrap();
+        assert!(o.status.success(), "{}", err(&o));
+    };
+    // Simulate a bridge crash with the high note delivered but unacknowledged.
+    send("review", "99", true);
+    // Exceed JetStream's default max_ack_pending as well as the bridge channel.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let bus = hgl_ai_bus::Bus::connect(&cfg).await.unwrap();
+        let mut old = bus
+            .inbox_with(
+                &Seat::new("r1").unwrap(),
+                hgl_ai_bus::InboxOptions {
+                    ack_wait: Duration::from_secs(4),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let held = old.fetch(1, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(held[0].note.issue, 99);
+        // Release it later, as JetStream does when a crashed holder's timer expires.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            held[0].nak(Duration::ZERO).await.unwrap();
+        });
+        drop(old);
+        for i in 10000..11002 {
+            let mut n = hgl_ai_proto::Note::new(
+                Seat::new("claude").unwrap(),
+                Seat::new("r1").unwrap(),
+                hgl_ai_proto::Kind::Review,
+                "normal",
+            );
+            n.repo = Some("demo".into());
+            n.issue = i;
+            n.head = Some(head.clone());
+            bus.send(&n).await.unwrap();
+        }
+    });
+    send("review", "88", true);
+    send("closed", "88", false);
+    let bin = d.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let calls = d.0.join("calls");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bridge/fixtures/codex-ok.jsonl");
+    let script = format!(
+        "#!/bin/sh\npwd >> '{}'\ncat '{}'\n",
+        calls.display(),
+        fixture.display()
+    );
+    std::fs::write(bin.join("codex"), script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut bridge = hgl(&p, &["bridge", "run", "--seat", "r1"]);
+    isolate(&mut bridge, &d.0);
+    let log = std::fs::File::create(d.0.join("bridge.log")).unwrap();
+    let _daemon = Daemon(
+        bridge
+            .env("PATH", path)
+            .env("HGL_AI_LOG", "info")
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap(),
+    );
+    let bridge_log = || std::fs::read_to_string(d.0.join("bridge.log")).unwrap_or_default();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !calls.exists(),
+        "started while the older delivery was outstanding: {}",
+        bridge_log()
+    );
+    until("first queued turn", 90, &bridge_log, || calls.exists());
+    let got = std::fs::read_to_string(calls).unwrap();
+    assert!(
+        got.lines().next().unwrap().contains("demo-99-review"),
+        "{got}\n{}",
+        bridge_log()
+    );
+    assert!(!got.contains("demo-88-review"), "{got}");
+}
+
+#[test]
+fn bridge_shuts_down_when_the_hub_stops() {
+    let d = Scratch::new("shutdown-offline");
+    let Some(mut hub) = Hub::start(&d.0) else {
+        return;
+    };
+    let token = d.0.join("hub.token");
+    std::fs::write(&token, format!("{}\n", hub.token)).unwrap();
+    let (dir, p) = seat_host(&d.0, &hub, &token, "offline", "exit 0");
+    assert!(hgl(&p, &["init"]).output().unwrap().status.success());
+    let bridge = start_bridge(&d.0, &dir, &p);
+    let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
+    until("seat advertised", 20, &log, || {
+        out(&hgl(&p, &["hosts"]).output().unwrap()).contains("w1 implementor/codex")
+    });
+    hub.child.kill().unwrap();
+    hub.child.wait().unwrap();
+    stop_bridge(bridge, &log);
 }
