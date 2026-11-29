@@ -336,10 +336,10 @@ async fn resume_recorded<G: Gh>(
         gate::Confirm::AsIntended(m) => m,
         c => {
             let line = format!(
-                "{repo} #{number}: its landing record says merged at {} as {}, but GitHub shows it {}; left BLOCKED",
+                "{repo} #{number}: its landing record says merged at {} as {}: {}; left BLOCKED",
                 short(&p.head),
                 short(&recorded),
-                c.otherwise(&p.head)
+                c.why()
             );
             let outcome = Outcome::new(Kind::Blocked, line, false, &p.head);
             return Ok(Some((
@@ -384,10 +384,10 @@ async fn landed_earlier<G: Gh>(
         gate::Confirm::AsIntended(m) => m,
         c => {
             let line = format!(
-                "{repo} #{number}: {} has it landed as {}, but GitHub shows it {} BLOCKED",
+                "{repo} #{number}: {} has it landed as {}: {} BLOCKED",
                 state::KEY_LANDED,
                 short(&logged),
-                c.otherwise(asked)
+                c.why()
             );
             let outcome = Outcome::new(Kind::Blocked, line, false, &pr.head);
             return Ok(Some((

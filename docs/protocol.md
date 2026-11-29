@@ -362,8 +362,14 @@ dry run reads the same claims, so it says what the run does. Anything else, anot
 head, another base or another merge commit, is `BLOCKED` naming what GitHub shows and
 the hub has, never `MERGED`, with the record and `landed.log` left as they are; a head
 other than the one asked for is not adopted, and asking with the merged head finds it.
-No step after a merge runs without that confirmation (the claims are read again right
-before the first step), and a record's `merge` is written only from it.
+No merge is requested while a claim disagrees: a pull request GitHub shows open with a
+merge recorded or logged is `BLOCKED` before any merge request, in the dry run as in the
+run. After a merge request the claims are read again before the merge is written: one
+that appeared meanwhile keeps the intent and blocks. No step after a merge runs without
+that confirmation (the claims are read again right before the first step), and a
+record's `merge` is written only from it. A pin landing whose claims disagree is not
+finished and the pins are not reported current over it: the source landing stays
+`PARTIAL`.
 
 Each step after the merge (`landed.log`, `main`, the `landed` notes, the comment;
 then, for `gh land`, the pins) is recorded in `landing.<repo>.<pr>` as it is done.

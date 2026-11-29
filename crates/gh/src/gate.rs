@@ -522,82 +522,93 @@ impl LandedOutcome {
     }
 }
 
-/// What a pull request read says of the merge a landing intended ([`confirm_merge`]).
+/// What a pull request read and the hub's claims say together of the merge a landing
+/// intended ([`confirm_merge`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Confirm {
+    /// Merged into `main` at the intended head, and every claim names that merge commit.
     AsIntended(LandedMerge),
-    /// Not merged, or merged with no merge commit shown yet.
+    /// Not merged, and nothing on the hub claims a merge: a merge may be requested.
     NotMerged,
-    /// Merged other than intended: another head, another base, or another merge commit
-    /// than the one recorded.
-    Otherwise {
-        head: String,
-        base: String,
-        merge: Option<String>,
-        /// The hub's claims it was held to ([`progress::Claims::merges`]).
-        recorded: Vec<String>,
-    },
+    /// Merged at the intended head into `main`, its merge commit not shown yet, and no
+    /// claim against it: wait.
+    Pending,
+    /// GitHub and the hub disagree (a claim with GitHub not merged, or merged at another
+    /// head, base or merge commit than claimed): block, every record kept. The reason.
+    Disagrees(String),
 }
 
 impl Confirm {
-    /// Why it is not as intended, for a BLOCKED line.
-    pub fn otherwise(&self, intended: &str) -> String {
+    /// What it says, for a line: the reason for `Disagrees`.
+    pub fn why(&self) -> String {
         match self {
-            Confirm::Otherwise {
-                head,
-                base,
-                merge,
-                recorded,
-            } => {
-                let mut why = format!(
-                    "merged at {} into {base}{}, not as intended at {} into main",
-                    short(head),
-                    merge
-                        .as_deref()
-                        .map(|m| format!(" as {}", short(m)))
-                        .unwrap_or_default(),
-                    short(intended)
-                );
-                let other: Vec<&str> = recorded
-                    .iter()
-                    .filter(|r| merge.as_deref().is_none_or(|m| !m.eq_ignore_ascii_case(r)))
-                    .map(|r| short(r))
-                    .collect();
-                if !other.is_empty() {
-                    why.push_str(&format!(" as the hub has it ({})", other.join(", ")));
-                }
-                why
-            }
+            Confirm::AsIntended(m) => format!("merged as intended as {}", short(m.merge())),
             Confirm::NotMerged => "not merged".into(),
-            Confirm::AsIntended(_) => "merged as intended".into(),
+            Confirm::Pending => "merged, its merge commit not shown yet".into(),
+            Confirm::Disagrees(why) => why.clone(),
         }
     }
 }
 
-/// The one decision of whether `pr` is merged as a landing intended (hgl-ai#123): merged,
-/// into `main`, at `intended` (the head the merge request named: the record's, or else the
-/// head the caller asked for), with a merge commit, equal to every one in `recorded` (the
-/// hub's claims: the record's and each `landed.log` line's, [`progress::Claims`]). `pr` must
-/// be read in the same invocation.
+/// The one decision of whether GitHub and the hub agree on a landing's merge
+/// (hgl-ai#123), for the dry run, the merge request, its read back and every resume alike.
+/// `pr` must be read in the same invocation; `intended` is the head the merge request names
+/// (the record's intent, else the head asked for); `recorded` is every merge commit the hub
+/// claims for the pull request ([`progress::Claims::merges`]: the record's and each
+/// `landed.log` line's). Confirmed only when all of them and GitHub agree.
 pub fn confirm_merge(pr: &Pr, intended: &str, recorded: &[String]) -> Confirm {
-    let merge = pr.merge_commit.clone().filter(|m| !m.is_empty());
+    let claims = || {
+        recorded
+            .iter()
+            .map(|r| short(r).to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     if !pr.merged {
-        return Confirm::NotMerged;
+        if recorded.is_empty() {
+            return Confirm::NotMerged;
+        }
+        return Confirm::Disagrees(format!(
+            "GitHub shows it {} and not merged, but the hub has it merged as {}",
+            pr.state,
+            claims()
+        ));
     }
+    let merge = pr.merge_commit.clone().filter(|m| !m.is_empty());
     let as_intended = pr.base == "main" && pr.head.eq_ignore_ascii_case(intended);
-    let same_merge = |m: &str| recorded.iter().all(|r| r.eq_ignore_ascii_case(m));
+    let disagree: Vec<&String> = recorded
+        .iter()
+        .filter(|r| merge.as_deref().is_some_and(|m| !m.eq_ignore_ascii_case(r)))
+        .collect();
     match merge {
-        Some(m) if as_intended && same_merge(&m) => Confirm::AsIntended(LandedMerge {
+        Some(m) if as_intended && disagree.is_empty() => Confirm::AsIntended(LandedMerge {
             head: pr.head.clone(),
             merge: m,
         }),
-        None if as_intended => Confirm::NotMerged,
-        merge => Confirm::Otherwise {
-            head: pr.head.clone(),
-            base: pr.base.clone(),
-            merge,
-            recorded: recorded.to_vec(),
-        },
+        None if as_intended => Confirm::Pending,
+        merge => {
+            let mut why = format!(
+                "merged at {} into {}{}, not as intended at {} into main",
+                short(&pr.head),
+                pr.base,
+                merge
+                    .as_deref()
+                    .map(|m| format!(" as {}", short(m)))
+                    .unwrap_or_default(),
+                short(intended)
+            );
+            if !disagree.is_empty() {
+                why.push_str(&format!(
+                    " as the hub has it ({})",
+                    disagree
+                        .iter()
+                        .map(|r| short(r))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            Confirm::Disagrees(why)
+        }
     }
 }
 
@@ -741,25 +752,28 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let done =
         |kind: Kind, line: String, retry: bool| Step::Done(Outcome::new(kind, line, retry, head));
     let prefix = format!("{repo} #{} {}", pr.number, pr.branch);
-    if pr.merged {
-        let intended = f.intended.as_deref().unwrap_or(asked);
-        return match confirm_merge(pr, intended, &f.recorded) {
-            Confirm::AsIntended(m) => Step::Done(Outcome::landed(
+    // GitHub and every claim on the hub first, merged or not: the dry run and the run
+    // decide alike, and no merge is requested while a claim disagrees.
+    let intended = f.intended.as_deref().unwrap_or(asked);
+    match confirm_merge(pr, intended, &f.recorded) {
+        Confirm::AsIntended(m) => {
+            return Step::Done(Outcome::landed(
                 Kind::AlreadyMerged,
                 format!("{repo} #{} already MERGED", pr.number),
                 &m,
-            )),
-            Confirm::NotMerged => done(
+            ));
+        }
+        Confirm::Pending => {
+            return done(
                 Kind::Wait,
                 format!("{prefix} merged, its merge commit not shown yet WAIT"),
                 true,
-            ),
-            c => done(
-                Kind::Blocked,
-                format!("{prefix} {} BLOCKED", c.otherwise(intended)),
-                false,
-            ),
-        };
+            );
+        }
+        Confirm::Disagrees(why) => {
+            return done(Kind::Blocked, format!("{prefix} {why} BLOCKED"), false);
+        }
+        Confirm::NotMerged => {}
     }
     if pr.state != "open" {
         return done(
@@ -1566,9 +1580,19 @@ pub async fn evaluate<G: Gh>(
                     }
                     Err(e) => return Err(e),
                 };
-                // GitHub's word on this request's merge: the hub's older claims are
-                // reconciled before any step after it ([`crate::land`]).
-                match confirm_merge(&after, &f.pr.head, &[]) {
+                // The claims read again before the merge is written: a claim that appeared
+                // during the request (a `landed.log` line) disagrees, and the intent stays.
+                let recorded = match bus {
+                    Some(b) => match progress::claims(b, repo, number).await {
+                        Ok(c) => c.merges(),
+                        Err(e) => {
+                            let left = left_of(None, opts.after, &s.wrapper);
+                            return Outcome::partial(repo, number, &f.pr.head, None, &left, e);
+                        }
+                    },
+                    None => Vec::new(),
+                };
+                match confirm_merge(&after, &f.pr.head, &recorded) {
                     Confirm::AsIntended(m) => {
                         if let Some(b) = bus
                             && let Err(e) =
@@ -1590,22 +1614,17 @@ pub async fn evaluate<G: Gh>(
                             &m,
                         ));
                     }
-                    // Merged, but not as this request named it (another head or base): not
-                    // this landing's merge, and its intent no longer stands.
-                    c @ Confirm::Otherwise { .. } => {
-                        if let Some(b) = bus
-                            && let Err(e) = progress::delete(b, repo, number).await
-                        {
-                            eprintln!("{repo} #{number}: removing the landing record: {e}");
-                        }
+                    // GitHub and the hub disagree on it (merged at another head or base, or
+                    // another merge claimed): blocked, the intent and every claim kept.
+                    Confirm::Disagrees(why) => {
                         return Ok(Outcome::new(
                             Kind::Blocked,
-                            format!("{line} {} BLOCKED", c.otherwise(&f.pr.head)),
+                            format!("{line} {why} BLOCKED"),
                             false,
                             &f.pr.head,
                         ));
                     }
-                    Confirm::NotMerged => {}
+                    Confirm::NotMerged | Confirm::Pending => {}
                 }
                 let why = match res {
                     Merge::Refused(why) => why,
@@ -1852,11 +1871,8 @@ mod tests {
             ),
         ] {
             let c = confirm_merge(&p, HEAD, &recorded);
-            assert!(matches!(c, Confirm::Otherwise { .. }), "{what}: {c:?}");
-            assert!(
-                c.otherwise(HEAD).contains("not as intended at 1f461fa7"),
-                "{what}"
-            );
+            assert!(matches!(c, Confirm::Disagrees(_)), "{what}: {c:?}");
+            assert!(c.why().contains("not as intended at 1f461fa7"), "{what}");
         }
         assert_eq!(
             confirm_merge(&pr(HEAD, "main", Some(m), false), HEAD, &[]),
@@ -1864,9 +1880,19 @@ mod tests {
         );
         assert_eq!(
             confirm_merge(&pr(HEAD, "main", Some(""), true), HEAD, &[]),
-            Confirm::NotMerged,
+            Confirm::Pending,
             "no merge commit shown yet"
         );
+        // r6 at fcbcd22f: not merged on GitHub with a merge claimed on the hub (a record's
+        // or a logged one) disagrees: no merge is requested over it.
+        for claimed in [vec![m.to_string()], vec![other.clone()]] {
+            let c = confirm_merge(&pr(HEAD, "main", None, false), HEAD, &claimed);
+            assert!(matches!(c, Confirm::Disagrees(_)), "{c:?}");
+            assert!(
+                c.why().contains("not merged, but the hub has it merged"),
+                "{c:?}"
+            );
+        }
     }
 
     /// hgl-ai#123, part 1, `gate::decide`: a pull request merged other than intended is

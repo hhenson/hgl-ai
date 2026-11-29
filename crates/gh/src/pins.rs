@@ -250,7 +250,22 @@ pub async fn sync<G: Gh>(
     // finish it first, or the pins read current and its landing is never finished.
     let mut resumed = None;
     if let Some(b) = bus {
-        for (n, head) in unfinished(gh, s, b).await? {
+        let u = unfinished(gh, s, b).await?;
+        // A pin landing whose claims and GitHub disagree is not finished, and the pins are
+        // not taken for current over it: the source landing stays PARTIAL, all kept.
+        if !u.conflicts.is_empty() {
+            let line = format!(
+                "pin landing not reconciled: {} BLOCKED",
+                u.conflicts.join("; ")
+            );
+            return Ok(Synced::NotLanded(Outcome::new(
+                Kind::Blocked,
+                line,
+                false,
+                "",
+            )));
+        }
+        for (n, head) in u.landings {
             if dry_run {
                 return Ok(Synced::Would(format!(
                     "would finish the landing of the pin pull request {}#{n}",
@@ -419,19 +434,22 @@ fn land_opts(o: &PinOpts, what: Option<String>) -> LandOpts {
     }
 }
 
+/// [`unfinished`]: the pin landings to finish, and those whose claims and GitHub disagree.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Unfinished {
+    pub landings: Vec<(u64, String)>,
+    pub conflicts: Vec<String>,
+}
+
 /// The wrapper's pin pull requests with a landing record that are merged and not finished,
 /// as (number, head): a record with the merge commit, or only the intent of a pull request
 /// GitHub shows merged. An intent whose pull request is not merged is left to the sync
 /// itself; any other wrapper pull request's landing to its own command, which knows its
 /// notes and comment.
-pub(crate) async fn unfinished<G: Gh>(
-    gh: &G,
-    s: &Settings,
-    bus: &Bus,
-) -> Result<Vec<(u64, String)>> {
+pub(crate) async fn unfinished<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Unfinished> {
     let prefix = progress::key(&s.wrapper, 0);
     let prefix = prefix.trim_end_matches('0');
-    let mut out = Vec::new();
+    let mut out = Unfinished::default();
     for key in bus.state_keys(prefix).await? {
         let Some(n) = key.strip_prefix(prefix).and_then(|n| n.parse::<u64>().ok()) else {
             continue;
@@ -447,13 +465,13 @@ pub(crate) async fn unfinished<G: Gh>(
         // anything else is no pin landing to finish.
         let claims = progress::claims(bus, &s.wrapper, n).await?;
         match gate::confirm_merge(&pr, &p.head, &claims.merges()) {
-            gate::Confirm::AsIntended(m) => out.push((n, m.head().to_string())),
-            c if pr.merged => tracing::warn!(
-                "{}#{n}: a pin landing record, but the pull request is {}; left",
-                s.wrapper,
-                c.otherwise(&p.head)
-            ),
-            _ => {}
+            gate::Confirm::AsIntended(m) => out.landings.push((n, m.head().to_string())),
+            gate::Confirm::Disagrees(why) => {
+                out.conflicts.push(format!("{}#{n}: {why}", s.wrapper))
+            }
+            // Not merged yet (the intent of a sync in flight), or its merge commit not shown:
+            // the sync itself, or a later one.
+            gate::Confirm::NotMerged | gate::Confirm::Pending => {}
         }
     }
     Ok(out)

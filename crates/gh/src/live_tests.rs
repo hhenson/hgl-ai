@@ -3442,7 +3442,7 @@ async fn a_pin_record_merged_otherwise_is_not_unfinished() {
     .unwrap();
     let gh = pins_current_gh(60, pin_merge);
     assert_eq!(
-        crate::pins::unfinished(&gh, &s, &b).await.unwrap(),
+        crate::pins::unfinished(&gh, &s, &b).await.unwrap().landings,
         [(60, head.clone())],
         "merged as intended"
     );
@@ -3465,13 +3465,9 @@ async fn a_pin_record_merged_otherwise_is_not_unfinished() {
             assert!(r.1.stdout.contains(&from), "{what}: the fixture's form");
             r.1.stdout = r.1.stdout.replace(&from, &to);
         }
-        assert!(
-            crate::pins::unfinished(&gh, &s, &b)
-                .await
-                .unwrap()
-                .is_empty(),
-            "{what}"
-        );
+        let u = crate::pins::unfinished(&gh, &s, &b).await.unwrap();
+        assert!(u.landings.is_empty(), "{what}");
+        assert_eq!(u.conflicts.len(), 1, "{what}: {u:?}");
     }
 }
 
@@ -3625,4 +3621,205 @@ async fn the_dry_run_and_the_run_agree_on_a_wrong_claim() {
         );
         assert!(!plan.outcome.satisfied() && !run.outcome.satisfied());
     }
+}
+
+/// hgl-ai#123, part 1 (r6 at fcbcd22f, P1): GitHub shows the pull request open, and the hub
+/// claims a merge (a `landed.log` line, with or without an intent; or a merged record). No
+/// merge is requested, the dry run and the run both say BLOCKED, and every record is kept.
+#[tokio::test]
+async fn no_merge_is_requested_over_a_merge_the_hub_claims() {
+    let other = "c".repeat(40);
+    for what in ["intent and logged", "logged", "recorded"] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        authored_and_reviewed(&b).await;
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        s.pins = vec![];
+        let rec = match what {
+            "intent and logged" => Some(crate::progress::Progress::intent(HEAD)),
+            "recorded" => Some(crate::progress::Progress::recorded(HEAD, Some(&other))),
+            _ => None,
+        };
+        if let Some(p) = &rec {
+            put_alpha_record(&b, p).await;
+        }
+        if what != "recorded" {
+            log_line(&b, &other).await;
+        }
+        let gh = mergeable();
+        let o = land::LandOpts::default();
+        let plan = land::plan(&gh, &s, Some(&b), "alpha", 7, HEAD, &o)
+            .await
+            .unwrap();
+        let run = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o)
+            .await
+            .unwrap();
+        for l in [&plan, &run] {
+            assert_eq!(
+                l.outcome.kind(),
+                crate::gate::Kind::Blocked,
+                "{what}: {}",
+                l.outcome.line
+            );
+            assert!(
+                l.outcome.line.contains("cccccccc"),
+                "{what}: {}",
+                l.outcome.line
+            );
+        }
+        assert_eq!(posts(&gh, "merge-async"), 0, "{what}: no merge request");
+        assert_eq!(
+            crate::progress::read(&b, "alpha", 7).await.unwrap(),
+            rec,
+            "{what}: the record as it was"
+        );
+        let log = b
+            .state_get(state::KEY_LANDED)
+            .await
+            .unwrap()
+            .map(|e| e.value);
+        assert_eq!(
+            log.map(|l| l.lines().count()).unwrap_or(0),
+            usize::from(what != "recorded")
+        );
+    }
+}
+
+/// `gh` that writes a `landed.log` line for alpha #7 at `merge` while the merge request is
+/// made, as another lander might.
+struct LogRace {
+    gh: FakeGh,
+    bus: Bus,
+    merge: String,
+    raced: std::sync::atomic::AtomicBool,
+}
+
+impl crate::exec::Gh for LogRace {
+    async fn exec(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+    ) -> crate::Result<crate::exec::Output> {
+        if args.join(" ").contains("merge-async --input")
+            && !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            log_line(&self.bus, &self.merge).await;
+        }
+        self.gh.exec(args, stdin).await
+    }
+}
+
+/// hgl-ai#123, part 1 (r6 at fcbcd22f, P1): a `landed.log` line for the pull request at
+/// another merge appears during the merge request. The read back re-reads the claims before
+/// the merge is written: BLOCKED, the intent kept as it was, no merged record, no step.
+#[tokio::test]
+async fn a_claim_written_during_the_merge_request_keeps_the_intent() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins = vec![];
+    let gh = LogRace {
+        gh: landing_gh(|g| g),
+        bus: bus(&h).await,
+        merge: "c".repeat(40),
+        raced: Default::default(),
+    };
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default())
+        .await
+        .unwrap();
+    assert!(
+        gh.raced.load(std::sync::atomic::Ordering::SeqCst),
+        "the race ran"
+    );
+    assert_eq!(
+        l.outcome.kind(),
+        crate::gate::Kind::Blocked,
+        "{}",
+        l.outcome.line
+    );
+    assert!(l.outcome.line.contains("cccccccc"), "{}", l.outcome.line);
+    let rec = crate::progress::read(&b, "alpha", 7)
+        .await
+        .unwrap()
+        .expect("the intent kept");
+    assert_eq!(
+        (rec.head.as_str(), rec.merge()),
+        (HEAD, None),
+        "the intent, not merged"
+    );
+    let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(landed_notes(&b).await.is_empty());
+    assert_eq!(posts(&gh.gh, "issues/7/comments"), 0);
+}
+
+/// hgl-ai#123, part 1 (r6 at fcbcd22f, P2): a pin pull request whose record and GitHub
+/// agree but whose `landed.log` line names another merge. The pins read current, but the
+/// sync does not say so: the source landing stays PARTIAL, both records and the log kept.
+#[tokio::test]
+async fn a_pin_landing_the_log_disagrees_with_keeps_the_source_partial() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["hgl-compiler".into()];
+    let pin_merge = "02e99ea5e46457bac035ca8a2699b6b6575b32ed";
+    let pin_head = "d".repeat(40);
+    let mut src = crate::progress::Progress::recorded(HEAD, Some(MERGE));
+    for step in [
+        crate::progress::LANDED_LOG,
+        crate::progress::MAIN,
+        crate::progress::NOTES,
+        crate::progress::COMMENT,
+    ] {
+        src.mark(step);
+    }
+    crate::progress::write(&b, "hgl-compiler", 7, &src)
+        .await
+        .unwrap();
+    let pin = crate::progress::Progress::recorded(&pin_head, Some(pin_merge));
+    crate::progress::write(&b, "hgl-project", 50, &pin)
+        .await
+        .unwrap();
+    let line = state::landed_line("20261128T000000Z", "hgl-project", 50, &"c".repeat(40));
+    store::append_bounded(&b, state::KEY_LANDED, &line, 100)
+        .await
+        .unwrap();
+    let gh = pins_current_gh(50, pin_merge);
+    let sync = crate::pins::sync(&gh, &s, Some(&b), &crate::pins::PinOpts::default(), false)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&sync, crate::pins::Synced::NotLanded(o) if o.line.contains("hgl-project#50")),
+        "{sync:?}"
+    );
+    let l = land::land(
+        &gh,
+        &s,
+        &b,
+        "hgl-compiler",
+        7,
+        HEAD,
+        &land::LandOpts::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        l.outcome.kind(),
+        crate::gate::Kind::Partial,
+        "{}",
+        l.outcome.line
+    );
+    assert!(!l.outcome.satisfied());
+    for (repo, n) in [("hgl-compiler", 7), ("hgl-project", 50)] {
+        assert!(
+            crate::progress::read(&b, repo, n).await.unwrap().is_some(),
+            "{repo} #{n} kept"
+        );
+    }
+    let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert_eq!(posts(&gh, "merge-async"), 0, "nothing merged");
 }
