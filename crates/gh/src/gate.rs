@@ -1227,8 +1227,9 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
     if pr.head != head {
         return Ok(false);
     }
-    let issue = state::issue_from_branch(&pr.branch, &s.branch_prefix).unwrap_or(number);
-    let authors = state::author_families(&bus.trees().await?, repo, &pr.branch, issue);
+    let trees = bus.trees().await?;
+    let issue = state::pr_task(&trees, repo, &pr.branch, number);
+    let authors = state::author_families(&trees, repo, issue);
     let mut facts = Facts {
         pr,
         ..Facts::default()
