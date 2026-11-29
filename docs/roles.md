@@ -120,6 +120,12 @@ Open decisions are issues in this repository.
   (ROLE-9). A fix beyond the findings gets a full review. This follows the owner's
   decision (HPH, 2026-11-28: "4. Yes to both", hgl-ai#118); ROLE-10, ROLE-11 and
   ROLE-20 also remain in force.
+- **Review rounds for hgl-ai.** The first review of a pull request is exhaustive: it
+  reports every finding at once. A focused re-review checks only the named findings and
+  any regression their fix causes. A new finding outside that delta is filed as a
+  follow-up issue (ROLE-13) unless it is P1; a P3 found in a focused re-review is filed
+  too and does not hold the pull request (HPH 2026-11-29: "Agree to the review
+  changes").
 
 ## 3. Model assignment
 
