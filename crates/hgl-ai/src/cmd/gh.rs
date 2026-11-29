@@ -214,6 +214,7 @@ impl GateArgs {
     fn opts(&self) -> LandOpts {
         LandOpts {
             gate: Opts {
+                train: false,
                 triaged: self.triaged,
                 hygiene_read: self.hygiene_read,
                 no_update: self.no_update,

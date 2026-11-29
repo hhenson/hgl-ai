@@ -368,6 +368,8 @@ pub(super) async fn push_reset(
     from: &str,
     own: &str,
     merges: &[super::ToolMerge],
+    guard: Option<(&hgl_ai_bus::Bus, &crate::lock::LandLock)>,
+    token: Option<&str>,
 ) -> Result<()> {
     hgl_ai_proto::build::check_base(branch)
         .map_err(|_| Error::Invalid("invalid branch name".into()))?;
@@ -405,11 +407,27 @@ pub(super) async fn push_reset(
         None,
     )
     .await?;
+    if let Some((bus, lock)) = guard {
+        if super::hold_now(bus).await?.is_some() {
+            return Err(Error::Locked(
+                "train deferred while GitHub is on hold".into(),
+            ));
+        }
+        lock.confirm("train branch reset").await?;
+    }
     let target = format!("refs/heads/{branch}");
     let lease = format!("--force-with-lease={target}:{from}");
     let refspec = format!("{own}:{target}");
     // Fetch and push use host authentication; errors deliberately omit Git's output and URL.
     let mut cmd = tokio::process::Command::new("git");
+    if let Some(token) = token {
+        cmd.env("GH_TOKEN", token).args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.helper=!gh auth git-credential",
+        ]);
+    }
     let result = tokio::time::timeout(
         Duration::from_secs(60),
         cmd.current_dir(path)
@@ -603,7 +621,7 @@ mod tests {
         let foreign = repo.commit("foreign", "foreign");
         repo.git(&["push", "-q", remote_url, "car"]);
         assert!(
-            push_reset(remote_url, "car", &merged, &own, &ledger)
+            push_reset(remote_url, "car", &merged, &own, &ledger, None, None)
                 .await
                 .is_err()
         );
@@ -685,10 +703,18 @@ mod tests {
     #[tokio::test]
     async fn untrusted_branch_and_remote_errors_are_not_echoed() {
         let sha = "a".repeat(40);
-        let error = push_reset("unused", "branch\nprivate-value", &sha, &sha, &[])
-            .await
-            .unwrap_err()
-            .to_string();
+        let error = push_reset(
+            "unused",
+            "branch\nprivate-value",
+            &sha,
+            &sha,
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(!error.contains("private-value"));
         let missing = tempfile::tempdir().unwrap().path().join("private-value");
         let error = predict(missing.to_str().unwrap(), &sha, &sha)

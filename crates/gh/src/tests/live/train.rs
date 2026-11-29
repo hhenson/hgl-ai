@@ -1085,7 +1085,7 @@ async fn dry_run_predicts_three_car_train_without_writes() {
 }
 
 #[tokio::test]
-async fn failed_car_is_not_removed_if_gate_changes_after_comment() {
+async fn failed_car_finishes_removal_if_gate_changes_after_comment() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Changes(AtomicUsize);
     impl train::Inspect for Changes {
@@ -1150,15 +1150,15 @@ async fn failed_car_is_not_removed_if_gate_changes_after_comment() {
             &Changes(AtomicUsize::new(0))
         )
         .await
-        .is_err()
+        .is_ok()
     );
-    assert_eq!(snap.train.cars.len(), 3);
-    assert!(snap.train.pending.is_some());
+    assert_eq!(snap.train.cars.len(), 2);
+    assert!(snap.train.pending.is_none());
     let (notes, _) = b
         .read_page(std::slice::from_ref(&s.controller), 1, 100)
         .await
         .unwrap();
-    assert!(!notes.iter().any(|n| n.note.kind == Kind::Note));
+    assert!(notes.iter().any(|n| n.note.kind == Kind::Note));
     lock.release().await;
 }
 
@@ -1194,7 +1194,7 @@ async fn inactive_middle_car_leaves_and_followers_rebuild() {
         });
     }
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
-    train::retire_inactive(&gh, &s, &b, "alpha", &lock, &mut snap, 1)
+    train::retire_inactive(&gh, &s, &b, "alpha", &lock, &mut snap, 1, "unused")
         .await
         .unwrap();
     assert_eq!(
@@ -1586,7 +1586,7 @@ async fn author_merge_keeps_position_only_after_new_ready() {
         branch: "car".into(),
         base: "main".into(),
         note: Some(NoteState::Ready),
-        ready_at: Some("20261129T010000Z".into()),
+        ready_at: None,
         ready_cleared: None,
         url: String::new(),
         review_url: None,
@@ -1625,7 +1625,7 @@ async fn author_merge_keeps_position_only_after_new_ready() {
         .await
         .unwrap()
     );
-    info.ready_at = Some("20261129T010001Z".into());
+    info.ready_at = Some("20261129T010000Z".into());
     assert!(
         train::adopt_author(
             &gh,

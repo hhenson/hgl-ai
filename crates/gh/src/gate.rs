@@ -355,6 +355,8 @@ pub(crate) const RECEIPT_CARRY_REPO: &str = "hgl-ai";
 /// bound to the head asked for.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Opts {
+    /// Evaluate explicit failures even while review or receipt carry is pending.
+    pub train: bool,
     pub triaged: bool,
     pub hygiene_read: bool,
     pub no_update: bool,
@@ -735,6 +737,44 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let unresolved = *need!(f.unresolved, Need::Unresolved);
     let mut behind = *need!(f.behind, Need::Behind);
     let bot = need!(f.bot, Need::BotComments);
+    if opts.train {
+        if unresolved != 0 || bot.findings_on(head) {
+            return done(
+                Kind::Blocked,
+                format!("{prefix} review findings BLOCKED"),
+                false,
+            );
+        }
+        if !rules.verdicts.is_empty()
+            && need!(f.verdicts, Need::Verdicts)
+                .iter()
+                .any(|(_, v)| matches!(v, VerdictState::Fail(_)))
+        {
+            return done(
+                Kind::Blocked,
+                format!("{prefix} local build failed BLOCKED"),
+                false,
+            );
+        }
+        if need!(f.checks, Need::Checks).iter().any(CheckRun::failed) {
+            return done(
+                Kind::Blocked,
+                format!("{prefix} checks failed BLOCKED"),
+                false,
+            );
+        }
+        if rules.receipt {
+            let _ = need!(f.authors, Need::Authors);
+            let _ = need!(f.receipts, Need::Receipts);
+            if carry_verdicts(f).get(head) == Some(&Verdict::Findings) {
+                return done(
+                    Kind::Blocked,
+                    format!("{prefix} review receipt has findings BLOCKED"),
+                    false,
+                );
+            }
+        }
+    }
     let mut reviewed = "no";
     // Why the reviewed parent does not count: `main` moved in what the review did not see.
     let mut parent_stale = None;
@@ -1671,6 +1711,26 @@ mod tests {
         assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
         assert!(o.line.contains(word), "{}", o.line);
         assert!(o.line.ends_with("BLOCKED"));
+    }
+
+    #[test]
+    fn train_detects_failed_checks_before_review_completes() {
+        let mut f = allowed();
+        f.bot = Some(BotView::default());
+        f.checks = Some(vec![CheckRun {
+            id: 1,
+            name: "ci".into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+        }]);
+        let opts = Opts {
+            train: true,
+            ..Default::default()
+        };
+        let o = outcome(&f, &rules(), &opts);
+        assert_eq!(o.kind(), Kind::Blocked);
+        assert!(!o.retry);
+        assert!(o.line.contains("checks failed"));
     }
 
     /// The fencing design's section 5 (r5's findings 4 and 5, 6 and 10 on hgl-ai#241): a
