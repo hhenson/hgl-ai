@@ -114,6 +114,16 @@ struct PullHistory {
     sent_back: bool,
 }
 
+impl PullHistory {
+    /// A request is answered only by its reviewer's receipt at its head sent after it:
+    /// a renewed request at a head the seat reviewed before is still out.
+    fn answered(&self, review: &(String, Seat), request: u64) -> bool {
+        self.receipts
+            .get(review)
+            .is_some_and(|(receipt, _)| *receipt > request)
+    }
+}
+
 struct EarlierReview {
     seq: u64,
     focused_head: Option<String>,
@@ -210,9 +220,7 @@ impl History {
             past.outstanding = previous.and_then(|previous| {
                 past.reviews
                     .iter()
-                    .filter(|(review, _)| {
-                        review.0 == previous && !past.receipts.contains_key(*review)
-                    })
+                    .filter(|(review, seq)| review.0 == previous && !past.answered(review, **seq))
                     .max_by_key(|(_, seq)| **seq)
                     .map(|((sha, seat), _)| (seat.clone(), sha.clone()))
             });
@@ -251,8 +259,8 @@ impl History {
             .values()
             .map(|p| {
                 p.reviews
-                    .keys()
-                    .filter(|review| &review.1 == seat && !p.receipts.contains_key(*review))
+                    .iter()
+                    .filter(|(review, seq)| &review.1 == seat && !p.answered(review, **seq))
                     .count()
             })
             .sum()
@@ -846,7 +854,9 @@ async fn execute<G: Gh>(
             } else {
                 branch
             };
-            if branch.is_empty() {
+            // A replayed outbox after the pool was removed: the controller handles the
+            // receipt, with no GitHub read that could fail and hold the cursor.
+            if branch.is_empty() || !automatic(s, repo) {
                 return deliver(bus, lease, item.seq, None, forward(fallback, item)).await;
             }
             let trees = bus.trees().await?;
@@ -878,7 +888,7 @@ async fn execute<G: Gh>(
             };
             match posting {
                 // The push answers the findings: the receipt is superseded, as above.
-                Posting::Moved(to) if automatic(s, repo) => {
+                Posting::Moved(to) => {
                     return Ok((Some(superseded_line(n, *pr, &to)), None));
                 }
                 Posting::Posted => {
@@ -894,7 +904,7 @@ async fn execute<G: Gh>(
                         forward(fallback, item)
                     }
                 }
-                Posting::Moved(_) | Posting::Refused => {
+                Posting::Refused => {
                     line = None;
                     forward(fallback, item)
                 }

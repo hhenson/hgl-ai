@@ -3020,7 +3020,8 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     let closed = at(&newer).replace("\"state\": \"open\"", "\"state\": \"closed\"");
     assert_ne!(closed, at(&newer));
     let gh = FakeGh::default().on("pulls/7", &closed);
-    let mut replacement = ready("alpha", &"e".repeat(40));
+    let replaced = "e".repeat(40);
+    let mut replacement = ready("alpha", &replaced);
     let seq = b.send(&replacement).await.unwrap().seq;
     crate::routing::round(&gh, &s, &b, &read(&newer))
         .await
@@ -3076,6 +3077,96 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert_eq!(notes[0].note, late);
     assert!(gh.calls().is_empty());
+
+    // r6, second round: r1 answered head D, then the controller asked r1 again (main
+    // moved) and r2 for a second opinion; r2 answers. r1's renewed request is still out,
+    // since its only receipt came before the request: the next head retargets it to r1.
+    let request = |to: &Seat, body: &str| Note {
+        sender: s.controller.clone(),
+        recipient: to.clone(),
+        ..note(Kind::Review, &s.controller, "alpha", 7, &latest, body)
+    };
+    let answer = |by: &Seat, family, body: &str| {
+        let receipt = ReviewReceipt {
+            repo: "alpha".into(),
+            pr: 7,
+            head: latest.clone(),
+            main: "a".repeat(40),
+            reviewer: by.clone(),
+            family,
+            model: family.to_string(),
+            verdict: Verdict::Clean,
+            evidence: body.into(),
+            limitations: String::new(),
+        };
+        Note {
+            recipient: s.controller.clone(),
+            ..note(
+                Kind::Receipt,
+                by,
+                "alpha",
+                7,
+                &latest,
+                &serde_json::to_string(&receipt).unwrap(),
+            )
+        }
+    };
+    for n in [
+        request(&r1, "Review D"),
+        answer(&r1, Family::Claude, "First look at D."),
+        request(&r1, "Review D again on the new main"),
+        request(&r2, "Second opinion on D"),
+        answer(&r2, Family::Gemini, "Second opinion on D."),
+    ] {
+        assert!(!b.send(&n).await.unwrap().duplicate);
+    }
+    let renewed = "f".repeat(40);
+    let seq = b.send(&ready("alpha", &renewed)).await.unwrap().seq;
+    crate::routing::round(&no_gh, &s, &b, &read(&renewed))
+        .await
+        .unwrap();
+    let notes = after(seq).await;
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert_eq!(
+        (notes[0].note.kind, &notes[0].note.recipient),
+        (Kind::Review, &r1)
+    );
+    assert!(notes[1].note.body.contains(&format!(
+        "alpha#7 at {renewed} → review by r1, retargeted from r1 at {}",
+        &latest[..8]
+    )));
+
+    // r6, second round: findings at the batch's head take the sendback path, whose head
+    // check fails (HTTP 502) and leaves the sendback in the outbox. With the pool then
+    // removed, the replay forwards the receipt as sent without reading GitHub, so a
+    // second 502 cannot hold the cursor.
+    let mut findings = receipt(&renewed);
+    findings.body = findings.body.replace(
+        "The retry loses a checkpoint.",
+        "The replay loses a digest line.",
+    );
+    let failing = FakeGh::default()
+        .on("comments?per_page", "[]")
+        .push_fail_once("pulls/7", "HTTP 502: Bad Gateway");
+    let seq = b.send(&findings).await.unwrap().seq;
+    assert!(
+        crate::routing::round(&failing, &s, &b, &read(&renewed))
+            .await
+            .is_err()
+    );
+    assert_eq!(failing.calls().len(), 2, "{:?}", failing.calls());
+    assert!(after(seq).await.is_empty());
+    let down = FakeGh::default()
+        .fail("comments", "HTTP 502: Bad Gateway")
+        .fail("pulls/7", "HTTP 502: Bad Gateway");
+    crate::routing::round(&down, &manual, &b, &read(&latest))
+        .await
+        .unwrap();
+    findings.recipient = s.controller.clone();
+    let notes = after(seq).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].note, findings);
+    assert!(down.calls().is_empty());
 }
 
 #[tokio::test]
