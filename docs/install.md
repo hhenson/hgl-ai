@@ -277,19 +277,23 @@ hgl-ai doctor
 
 On Linux, the first install over a bridge without handover support restarts it
 normally. Later installs alternate between `hgl-ai-bridge.service` and
-`hgl-ai-bridge-next.service`. The replacement starts in its own service cgroup and
-waits for the seat leases. SIGHUP tells the old bridge to stop taking work. It
+`hgl-ai-bridge-next.service`. The replacement starts in its own service cgroup,
+signals readiness after connecting to the hub, and waits for the seat leases.
+SIGHUP tells the old bridge to stop taking work. It
 hands back unacknowledged notes and releases each seat as soon as that seat's
 turn finishes. Once all seats are released, the old service exits cleanly.
-`hgl-ai bridge status`, `hgl-ai hosts`, and the telemetry page show the bridge PID
-for each seat, and how many turns the outgoing bridge is waiting for.
+`hgl-ai bridge status`, `hgl-ai hosts`, `hgl-ai doctor`, and telemetry show the
+bridge PID for each seat and how many turns the outgoing bridge is waiting for.
+Doctor also reports the selected service unit. If an install is attempted during
+handover, retry it after the outgoing bridge exits.
 
 For bridges managed outside these systemd units, start the replacement with the
 same configuration and seats under a separate supervisor job and send SIGHUP to
 the old bridge PID. Use separate jobs on macOS too. `bridge run` waits up to
 `limits.turn_timeout` after SIGHUP by default. Set `--handover-timeout` when
 starting a bridge to override that wait. At the deadline the old bridge stops
-remaining turns and makes their unacknowledged notes available for redelivery.
+remaining turns, makes their unacknowledged notes available for redelivery, and
+alerts the controller.
 
 After starting the upgraded bridge, retire the interim usage schedule on Linux with
 `systemctl --user disable --now hgl-usage.timer` wherever that timer was installed.

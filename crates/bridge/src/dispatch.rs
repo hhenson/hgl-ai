@@ -107,7 +107,7 @@ impl<B: BusApi> Bridge<B> {
                 st.pending.push(d);
                 return;
             }
-            self.end_task(seat, d, st).await;
+            self.end_task(seat, d, st, control).await;
         } else {
             st.pending.push(d);
         }
@@ -139,6 +139,7 @@ impl<B: BusApi> Bridge<B> {
         seat: &Arc<SeatRt>,
         d: Arc<B::Delivery>,
         st: &mut SeatState<B::Delivery>,
+        control: &watch::Receiver<RunState>,
     ) {
         let note = d.note().clone();
         let Some(task) = note.task() else {
@@ -162,7 +163,7 @@ impl<B: BusApi> Bridge<B> {
                 let _ = r.stop.send(Stop::Now);
                 let out = (&mut r.handle).await;
                 let r = st.running.take().expect("checked");
-                self.finish(seat, r, out, st, Some(end)).await;
+                self.finish(seat, r, out, st, Some(end), control).await;
                 stopped = true;
             } else {
                 kept = Some(r.target.clone());

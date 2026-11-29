@@ -225,6 +225,7 @@ impl<B: BusApi> Bridge<B> {
         out: std::result::Result<TurnOut, JoinError>,
         st: &mut SeatState<B::Delivery>,
         end: Option<u64>,
+        control: &watch::Receiver<RunState>,
     ) {
         let ds: Vec<Arc<B::Delivery>> = lock(&r.deliveries).clone();
         let out = match out {
@@ -276,7 +277,12 @@ impl<B: BusApi> Bridge<B> {
             }
             Outcome::Quota(msg) => {
                 // Held, not naked: a quota refusal is no failure of the notes.
-                if !self.failover(seat, out.binding_idx, &msg, &r.target).await {
+                let retiring = *control.borrow() != RunState::Serving;
+                if !retiring
+                    && !self
+                        .failover(seat, out.binding_idx, &msg, &r.target, control)
+                        .await
+                {
                     *lock(&seat.quota_until) = Some(Instant::now() + self.opts.quota_retry);
                 }
                 st.pending.splice(0..0, newest(ds));
@@ -398,7 +404,14 @@ impl<B: BusApi> Bridge<B> {
     /// PROTO-17: move the seat to its next binding after a quota refusal on `used`, skipping
     /// one whose family would break ROLE-11 for the refused turn's task. Whether it moved
     /// (or another refusal moved it already).
-    async fn failover(&self, seat: &Arc<SeatRt>, used: usize, msg: &str, target: &Target) -> bool {
+    async fn failover(
+        &self,
+        seat: &Arc<SeatRt>,
+        used: usize,
+        msg: &str,
+        target: &Target,
+        control: &watch::Receiver<RunState>,
+    ) -> bool {
         let cur = self
             .cfg
             .resolve(&seat.binding_at(used))
@@ -424,6 +437,10 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         {
+            let state = control.borrow();
+            if *state != RunState::Serving {
+                return true;
+            }
             let mut b = lock(&seat.binding);
             if *b != used {
                 return true;

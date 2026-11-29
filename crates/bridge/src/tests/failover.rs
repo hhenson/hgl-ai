@@ -628,3 +628,73 @@ async fn refusal_after_checkout_change_keeps_the_author() {
     assert!(f.families.contains(&Family::Gpt));
     stop(tx, j).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handover_stops_periodic_probes_and_returns_quota_work_without_failover() {
+    let mut h = harness();
+    h.opts.report_every = Duration::from_millis(100);
+    h.opts.usage_every = Duration::from_millis(100);
+    h.opts.usage_min_every = Duration::from_millis(50);
+    let agy_home = h.opts.usage_sources.agy_home.as_ref().unwrap();
+    std::fs::create_dir_all(agy_home.join("log")).unwrap();
+    std::fs::write(
+        agy_home.join("log/cli-test.log"),
+        "applyAuthResult: email=example@example.test\n",
+    )
+    .unwrap();
+    let probe = &h.opts.usage_sources.agy;
+    std::fs::write(probe, "#!/bin/sh\nprintf 'Gemini Models\\tFive Hour Limit Remaining\\t80%%\\t1970-01-01T00:00:00Z\\n'\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let release = h.root.join("release");
+    h.script(
+        "codex",
+        &format!(
+            "while [ ! -e '{}' ]; do sleep 0.05; done\ncat '{}'; exit 1",
+            release.display(),
+            fixture("codex-quota.synthetic.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let seq = h.bus.push(
+        "w1",
+        Note::new(seat("claude"), seat("w1"), Kind::Note, "hello"),
+    );
+    let counts = || {
+        (
+            h.bus.sent_containing("work_root uses").len(),
+            h.bus.usage().len(),
+        )
+    };
+    eventually("turn and periodic probes", || {
+        let (reports, probes) = counts();
+        h.calls("codex").len() == 1 && reports >= 2 && probes >= 2
+    })
+    .await;
+    tx.send(RunState::Handover(
+        tokio::time::Instant::now() + Duration::from_secs(10),
+    ))
+    .unwrap();
+    eventually("upgrading heartbeat", || {
+        h.bus
+            .last_host()
+            .and_then(|host| host.bridge)
+            .is_some_and(|bridge| bridge.upgrading)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let at = counts();
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert_eq!(counts(), at);
+    std::fs::write(release, "").unwrap();
+    tokio::time::timeout(Duration::from_secs(10), j)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let events = h.bus.events(seq);
+    assert!(events.contains(&Ev::Nak(Duration::ZERO)), "{events:?}");
+    assert!(h.bus.sent_containing("Failover").is_empty());
+    assert!(h.bus.sent_containing("quota refusal").is_empty());
+    assert!(h.calls("agy").is_empty());
+}

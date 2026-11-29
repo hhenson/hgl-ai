@@ -366,6 +366,14 @@ impl BusApi for FakeBus {
         g(&self.0.deleted_hosts).push(host.to_string());
         Ok(())
     }
+    async fn host_del_if_unchanged(&self, rec: &HostRecord) -> Result<()> {
+        let key = rec.key();
+        let mut hosts = g(&self.0.hosts);
+        if hosts.iter().rev().find(|h| h.key() == key) == Some(rec) {
+            hosts.retain(|h| h.key() != key);
+        }
+        Ok(())
+    }
     async fn bridge_host(&self, seat: &Seat) -> Result<Option<String>> {
         let hosts = g(&self.0.hosts);
         let mut latest = BTreeMap::new();

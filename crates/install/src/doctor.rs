@@ -172,6 +172,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     let builder_only = cfg
         .as_ref()
         .is_some_and(|c| c.seats.is_empty() && c.server.is_none() && client_user.is_none());
+    let mut live_hosts = Err("the hub is unreachable".into());
     if let Some(c) = cfg.as_ref().filter(|_| client_user.is_none()) {
         let shown = if builder_only {
             c.builder.credential.as_ref().unwrap_or(&c.hub.token_file)
@@ -406,6 +407,9 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 },
             )),
         }
+        if reached {
+            live_hosts = hub.hosts(&health_cfg).await;
+        }
         if hub_host {
             let rerender = "render nats.conf from the registry again (`hgl-ai server \
                             install`); do not edit its accounts by hand";
@@ -451,9 +455,9 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 },
             }
             // Hosts whose client cannot use role accounts yet: the cutover waits for them.
-            out.push(match hub.hosts(&health_cfg).await {
+            out.push(match &live_hosts {
                 Ok(hosts) => {
-                    let old: Vec<&str> = hosts
+                    let old: std::collections::BTreeSet<&str> = hosts
                         .iter()
                         .filter(|h| !h.accounts_capable)
                         .map(|h| h.host.as_str())
@@ -463,7 +467,11 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                             "hub clients",
                             format!(
                                 "every live host's client can use role accounts ({} live)",
-                                hosts.len()
+                                hosts
+                                    .iter()
+                                    .map(|h| &h.host)
+                                    .collect::<std::collections::BTreeSet<_>>()
+                                    .len()
                             ),
                         )
                     } else {
@@ -471,7 +479,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                             "hub clients",
                             format!(
                                 "live hosts whose client predates role accounts: {}",
-                                old.join(", ")
+                                old.into_iter().collect::<Vec<_>>().join(", ")
                             ),
                             "upgrade hgl-ai on each and rerun `hgl-ai client install` there, \
                              which restarts its bridge",
@@ -736,7 +744,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 };
                 format!("{start}; logs: {}", service::system_log_hint(env.os, s))
             } else {
-                format!("`{}`", service::start_hint(env, s))
+                format!("`{}`", service::start_hint(sys, s))
             };
             out.push(match st {
                 State::Running => Check::ok(
@@ -748,6 +756,12 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                             }
                             _ => "running (system)".to_string(),
                         }
+                    } else if s == Service::Bridge {
+                        bridge_running_detail(
+                            sys,
+                            live_hosts.as_deref().unwrap_or_default(),
+                            &c.host,
+                        )
                     } else {
                         "running".to_string()
                     },
@@ -947,6 +961,37 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         },
     });
     out
+}
+
+fn bridge_running_detail(
+    sys: &dyn System,
+    hosts: &[hgl_ai_proto::HostRecord],
+    local_host: &str,
+) -> String {
+    let mut detail = "running".to_string();
+    if let Some(unit) = service::bridge_service_detail(sys) {
+        detail.push_str(&format!(" ({unit})"));
+    }
+    for record in hosts.iter().filter(|h| h.host == local_host) {
+        let Some(bridge) = &record.bridge else {
+            continue;
+        };
+        let seats = record
+            .seats
+            .iter()
+            .map(|s| s.seat.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let turns = record.seats.iter().filter(|s| s.turn.is_some()).count();
+        detail.push_str(&format!(". Bridge PID {}", bridge.pid));
+        if bridge.upgrading {
+            detail.push_str(&format!(" upgrading, {turns} turns left"));
+        }
+        if !seats.is_empty() {
+            detail.push_str(&format!(" serves {seats}"));
+        }
+    }
+    detail
 }
 
 #[cfg(test)]
@@ -2143,6 +2188,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bridge_doctor_identifies_the_selected_unit_and_outgoing_seats() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), crate::Os::Linux);
+        let unit = service::unit_path(&f.env, Service::Bridge);
+        f.write(&unit.with_file_name("hgl-ai-bridge.slot"), b"b\n", 0o600)
+            .unwrap();
+        f.on(|cmd| {
+            assert!(cmd.line().ends_with("hgl-ai-bridge-next.service"));
+            Output::success("34\n")
+        });
+        let mut old = host("example", true);
+        old.bridge = Some(hgl_ai_proto::BridgeInstance {
+            id: "old".into(),
+            pid: 12,
+            upgrading: true,
+        });
+        old.seats.push(hgl_ai_proto::SeatRecord {
+            seat: hgl_ai_proto::Seat::new("w1").unwrap(),
+            role: hgl_ai_proto::Role::Implementor,
+            runtime: hgl_ai_proto::Runtime::Codex,
+            family: hgl_ai_proto::Family::Gpt,
+            model: String::new(),
+            turn: Some(hgl_ai_proto::SeatTurn {
+                task: None,
+                review: false,
+                started_at: String::new(),
+            }),
+        });
+        let detail = bridge_running_detail(&f, &[old], "example");
+        assert!(
+            detail.contains("hgl-ai-bridge-next.service, PID 34"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("Bridge PID 12 upgrading, 1 turns left serves w1"),
+            "{detail}"
+        );
+    }
+
     /// On the hub's host: `hub accounts` reads `nats.conf` against the registry, and
     /// `hub clients` lists the live hosts too old for role accounts (hgl-ai#146).
     #[tokio::test]
@@ -2239,6 +2324,7 @@ mod tests {
             hosts: vec![
                 host("hub", true),
                 host("build-2", false),
+                host("build-2", false),
                 host("lab1", false),
             ],
             ..FakeHub::up()
@@ -2250,6 +2336,17 @@ mod tests {
             .unwrap();
         assert_eq!(c.level, Level::Warn, "{c:?}");
         assert!(c.detail.ends_with(": build-2, lab1"), "{c:?}");
+        let hub = FakeHub {
+            hosts: vec![host("hub", true), host("hub", true)],
+            ..FakeHub::up()
+        };
+        let cs = run(&f, &hub).await;
+        assert!(
+            check(&cs, "hub clients")
+                .unwrap()
+                .detail
+                .ends_with("(1 live)")
+        );
 
         // A shared token: `hub auth` warns; no account verdict.
         conf(&crate::nats::Auth::Token("t"));

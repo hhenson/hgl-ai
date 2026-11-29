@@ -99,11 +99,39 @@ async fn serve(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         });
         bridge.run_screen(screen, controller, rx).await?;
     } else {
-        bridge
-            .run(&a.seats, control.expect("seat bridge signals"))
-            .await?;
+        let control = control.expect("seat bridge signals");
+        #[cfg(target_os = "linux")]
+        if let Some(socket) = std::env::var_os("NOTIFY_SOCKET") {
+            let empty = bridge.select(&a.seats)?.is_empty();
+            // The manager can hand over only after the replacement has a hub
+            // connection and has installed its signal handlers.
+            notify_ready(&socket)?;
+            if empty {
+                // Client installation starts the unit before the user adds seats.
+                tracing::info!("no seats configured; waiting for a service restart or handover");
+                let mut control = control;
+                let _ = control.wait_for(|state| *state != RunState::Serving).await;
+                return Ok(EXIT_OK);
+            }
+        }
+        bridge.run(&a.seats, control).await?;
     }
     Ok(EXIT_OK)
+}
+
+#[cfg(target_os = "linux")]
+fn notify_ready(socket: &std::ffi::OsStr) -> std::io::Result<()> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+    let client = UnixDatagram::unbound()?;
+    if let Some(name) = socket.as_bytes().strip_prefix(b"@") {
+        client.send_to_addr(b"READY=1", &SocketAddr::from_abstract_name(name)?)?;
+    } else {
+        client.send_to(b"READY=1", socket)?;
+    }
+    Ok(())
 }
 
 fn bridge_signals(timeout: Duration) -> std::io::Result<watch::Receiver<RunState>> {
@@ -219,6 +247,25 @@ pub async fn issue_title<G: Gh>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn announces_readiness_to_the_systemd_socket() {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+        let name = format!("hgl-bridge-ready-test-{}", std::process::id());
+        let server =
+            UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(name.as_bytes()).unwrap())
+                .unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        notify_ready(std::ffi::OsStr::new(&format!("@{name}"))).unwrap();
+        let mut msg = [0; 16];
+        let len = server.recv(&mut msg).unwrap();
+        assert_eq!(&msg[..len], b"READY=1");
+    }
 
     /// A fake `gh` in `dir` that records its arguments and environment, then runs `body`.
     fn fake_gh(dir: &std::path::Path, body: &str) -> GhCli {

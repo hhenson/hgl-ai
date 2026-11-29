@@ -215,6 +215,14 @@ fn a_handover_timeout_stops_the_stuck_turn_and_a_restart_takes_its_note() {
     );
     assert!(log(&a).contains("handover timed out"), "{}", logs());
     assert!(status(&cfg).is_empty());
+    let alerts = hgl(&cfg, &["note", "peek", "claude"]).output().unwrap();
+    assert!(alerts.status.success(), "{}", err(&alerts));
+    assert_eq!(
+        out(&alerts)
+            .matches("[bridge] host-a/w1: handover timed out")
+            .count(),
+        1
+    );
 
     // Restart after A has returned the note and released its seat. No B was needed
     // to finish A's shutdown, and the durable inbox still carries the note.
@@ -225,4 +233,35 @@ fn a_handover_timeout_stops_the_stuck_turn_and_a_restart_takes_its_note() {
     stop_bridge(new, &logs);
     assert_eq!(lines(&a.join("calls")), 1, "{}", logs());
     assert_eq!(lines(&b.join("calls")), 1, "{}", logs());
+}
+
+#[test]
+fn a_replacement_removes_the_sigkilled_bridge_heartbeat_before_serving() {
+    let d = Scratch::new("handover-crash");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let (a, b, cfg) = deploy_paths(&d.0, &hub, ":");
+    let logs = || format!("old:\n{}\nnew:\n{}", log(&a), log(&b));
+    let mut old = start_bridge_with(&d.0, &a, &cfg, &[]);
+    until("the old bridge owns w1", 20, &logs, || {
+        status(&cfg).iter().any(|h| h.seats.len() == 1)
+    });
+    let old_pid = old.0.id();
+    old.0.kill().unwrap();
+    old.0.wait().unwrap();
+    assert!(
+        status(&cfg)
+            .iter()
+            .any(|h| h.bridge.as_ref().is_some_and(|b| b.pid == old_pid))
+    );
+    let new = start_bridge_with(&d.0, &b, &cfg, &[]);
+    let new_pid = new.0.id();
+    until("the replacement owns w1", 20, &logs, || {
+        status(&cfg)
+            .iter()
+            .any(|h| h.bridge.as_ref().is_some_and(|b| b.pid == new_pid) && h.seats.len() == 1)
+    });
+    let hosts = status(&cfg);
+    assert_eq!(hosts.len(), 1, "{hosts:?}");
+    assert_eq!(hosts[0].bridge.as_ref().unwrap().pid, new_pid);
+    stop_bridge(new, &logs);
 }

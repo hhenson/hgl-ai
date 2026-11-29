@@ -230,6 +230,23 @@ describe("host records", () => {
     ]);
   });
 
+  it("uses the latest heartbeat for a seat and clears a dead bridge's running turn", () => {
+    const { s } = store();
+    s.put("HGL_STATE", "tasks", tree("w1", 7));
+    s.put("HGL_HOSTS", "bridge.lab1.z", JSON.stringify({
+      host: "lab1", bridge: { pid: 12 },
+      seats: [{ seat: "w1", turn: { task: { repo: "alpha", issue: 7 } } }],
+    }), NOW, false, 10);
+    s.flush();
+    expect(s.rows("tasks")[0].turn).toBe("running");
+    s.put("HGL_HOSTS", "bridge.lab1.a", JSON.stringify({
+      host: "lab1", bridge: { pid: 34 }, seats: [{ seat: "w1" }],
+    }), NOW, false, 11);
+    s.flush();
+    expect(s.rows("hosts").map((r) => [r.id, r.bridge, r.doing])).toEqual([["lab1/w1", 34, "idle"]]);
+    expect(s.rows("tasks")[0].turn).not.toBe("running");
+  });
+
   it("go when their heartbeat lapses, though expiry sends no delete", () => {
     let now = NOW;
     const s = new Store({ staleAfterMs: 86_400_000, hostsTtlMs: 120_000 }, () => now, 1);

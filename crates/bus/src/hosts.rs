@@ -17,6 +17,31 @@ impl Bus {
             .map_err(|e| nats(&format!("deleting host record {key}"), e))
     }
 
+    /// Remove the heartbeat observed by a peer only while it is still that write.
+    pub async fn host_del_if_unchanged(&self, observed: &HostRecord) -> Result<()> {
+        let key = observed.key();
+        check_kv_key(&key)?;
+        let store = self.store(&self.hosts, KV_HOSTS).await?;
+        let Some(entry) = live_entry(store, &key).await? else {
+            return Ok(());
+        };
+        if serde_json::from_slice::<HostRecord>(&entry.value)
+            .ok()
+            .as_ref()
+            != Some(observed)
+        {
+            return Ok(());
+        }
+        match store
+            .purge_expect_revision(&key, Some(entry.revision))
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => Ok(()),
+            Err(e) => Err(nats("retiring a stale bridge heartbeat", e)),
+        }
+    }
+
     /// Every live host record, ordered by host label (builder records are apart:
     /// [`Bus::builders`]).
     pub async fn hosts(&self) -> Result<Vec<HostRecord>> {

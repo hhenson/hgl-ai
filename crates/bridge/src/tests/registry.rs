@@ -249,7 +249,7 @@ async fn report_checks_tree_after_taking_registry_file_lock() {
     ));
     let reporting = {
         let bridge = bridge.clone();
-        tokio::spawn(async move { bridge.report().await })
+        tokio::spawn(async move { bridge.report(None).await })
     };
     eventually("report waits on the second tree's file lock", || {
         crate::lock(&bridge.registry)

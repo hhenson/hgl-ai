@@ -128,6 +128,32 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
+    /// Reap only instances of this machine that have exited. Other machines can
+    /// use the same process IDs, and an outgoing bridge may still hold a busy seat.
+    pub(crate) async fn retire_dead_heartbeats(&self) {
+        let cleanup = async {
+            let hosts = self.bus.hosts().await?;
+            let dead = hosts.iter().filter(|h| {
+                h.host == self.cfg.host
+                    && h.bridge.as_ref().is_some_and(|b| {
+                        b.pid > 0
+                            && b.id
+                                .split_once('.')
+                                .is_some_and(|(machine, _)| machine == self.host_id)
+                            && !crate::holder::process_alive(b.pid)
+                    })
+            });
+            futures::future::try_join_all(dead.map(|record| self.bus.host_del_if_unchanged(record)))
+                .await
+                .map(drop)
+        };
+        match tokio::time::timeout(FETCH_STOP_TIMEOUT, cleanup).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => tracing::warn!("could not retire stale bridge heartbeats"),
+            Err(_) => tracing::warn!("timed out retiring stale bridge heartbeats"),
+        }
+    }
+
     /// The seat leases' refresh, on its own: other hub calls that hang in a partition do
     /// not delay it past its deadline (PROTO-6).
     pub(crate) async fn lease_loop(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
@@ -142,9 +168,11 @@ impl<B: BusApi> Bridge<B> {
 
     pub(crate) async fn report_loop(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         loop {
+            let stopped = shutdown.clone();
             tokio::select! {
+                biased;
                 _ = down(&mut shutdown) => return,
-                _ = self.report() => {}
+                _ = self.report(Some(stopped)) => {}
             }
             tokio::select! {
                 _ = tokio::time::sleep(self.opts.report_every) => {}
@@ -165,7 +193,7 @@ impl<B: BusApi> Bridge<B> {
     }
 
     /// Measure the trees, refresh their records, and post the stale ones and disk use.
-    pub(crate) async fn report(&self) {
+    pub(crate) async fn report(&self, stopped: Option<watch::Receiver<bool>>) {
         let hold = self.bus.state_get("hold").await.ok().flatten();
         let trees = self.trees.clone();
         let closed: Arc<dyn IsClosed + Send + Sync> = if hold.is_some() {
@@ -177,7 +205,13 @@ impl<B: BusApi> Bridge<B> {
         let job = tokio::task::spawn_blocking(move || {
             let list = trees.list()?;
             let records: Vec<_> = list.iter().map(|t| t.record.clone()).collect();
-            let stale = stale::stale(&records, chrono::Utc::now(), after, &*closed);
+            let is_closed = |repo: &str, issue, pr| {
+                if stopped.as_ref().is_some_and(|stop| *stop.borrow()) {
+                    return None;
+                }
+                closed.is_closed(repo, issue, pr)
+            };
+            let stale = stale::stale(&records, chrono::Utc::now(), after, &is_closed);
             let used = hgl_ai_tree::dir_size(trees.layout().root());
             Ok::<_, hgl_ai_tree::TreeError>((list, stale, used))
         });

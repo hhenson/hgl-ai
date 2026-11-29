@@ -57,6 +57,7 @@ fn absolute(p: PathBuf) -> PathBuf {
 /// skill into each agent CLI found, and install and start the bridge service.
 pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ClientOpts) -> Result<ClientOutcome> {
     check_url(&o.hub)?;
+    let _bridge_install = service::prepare_bridge_install(sys)?;
     let env = sys.env();
     let existing = load_config(sys, env)?;
     let created = existing.is_none();

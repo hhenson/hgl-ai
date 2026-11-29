@@ -27,7 +27,7 @@ impl<B: BusApi> Bridge<B> {
                             }
                             format!("the bridge of host {h} still advertises this seat")
                         }
-                        _ => {
+                        advertised => {
                             seat.lost.send_replace(false);
                             self.leases.lock().await.insert(
                                 seat.name().clone(),
@@ -37,6 +37,9 @@ impl<B: BusApi> Bridge<B> {
                                     ok_at: Instant::now(),
                                 },
                             );
+                            if matches!(advertised, Ok(Some(_))) {
+                                self.retire_dead_heartbeats().await;
+                            }
                             if told.is_some() {
                                 tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), "seat lock and lease taken; serving");
                             }

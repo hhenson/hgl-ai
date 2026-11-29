@@ -358,6 +358,7 @@ impl SeatRt {
 struct LoopEnd {
     /// The seat lease was lost; whether a turn was running then.
     lost: Option<bool>,
+    timed_out: bool,
 }
 
 /// What a seat loop holds between deliveries.
@@ -420,9 +421,10 @@ impl<B: BusApi> Bridge<B> {
             hgl_ai_bus::LOCKS_MAX_AGE,
             opts.heartbeat_every,
         ));
+        let instance = format!("{host_id}.{}", holder::random_id());
         Arc::new(Bridge {
             host_id,
-            instance: holder::random_id(),
+            instance,
             heartbeat: tokio::sync::Mutex::default(),
             lease_timing,
             cfg,
@@ -492,6 +494,7 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         let data = self.cfg.data_dir()?;
+        self.retire_dead_heartbeats().await;
         match self.bus.lease_max_age().await {
             Ok(max_age) => {
                 let t = LeaseTiming::of(max_age, self.opts.heartbeat_every);
@@ -505,13 +508,21 @@ impl<B: BusApi> Bridge<B> {
         }
         let (stop, stopped) = watch::channel(false);
         let mut services = tokio::task::JoinSet::new();
-        let (usage, refusal_tasks) = self.start_usage(&mut services, stopped.clone());
+        let (probes_stop, probes_stopped) = watch::channel(false);
+        let mut probes_control = control.clone();
+        services.spawn(async move {
+            let _ = probes_control
+                .wait_for(|state| *state != RunState::Serving)
+                .await;
+            probes_stop.send_replace(true);
+        });
+        let (usage, refusal_tasks) = self.start_usage(&mut services, probes_stopped.clone());
         services.spawn(
             self.clone()
                 .heartbeat_loop(stopped.clone(), control.clone()),
         );
         services.spawn(self.clone().lease_loop(stopped.clone()));
-        services.spawn(self.clone().report_loop(stopped));
+        services.spawn(self.clone().report_loop(probes_stopped));
         let mut set = tokio::task::JoinSet::new();
         for s in seats {
             set.spawn(self.clone().seat_main(
@@ -565,7 +576,10 @@ impl<B: BusApi> Bridge<B> {
                 return;
             };
             // Advertise the seat before taking notes, so `note wait` refuses it (PROTO-6).
-            let mut ended = LoopEnd { lost: None };
+            let mut ended = LoopEnd {
+                lost: None,
+                timed_out: false,
+            };
             if *control.borrow() == RunState::Serving {
                 seat.load_state(&data);
                 lock(&self.served).insert(seat.name().clone(), seat.clone());
@@ -588,6 +602,22 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
             drop(held);
+            if ended.timed_out {
+                let body = format!(
+                    "[bridge] {}/{}: handover timed out with a turn still running. The seat was stopped and unacknowledged notes will be redelivered.",
+                    self.cfg.host,
+                    seat.name()
+                );
+                if tokio::time::timeout(
+                    FETCH_STOP_TIMEOUT,
+                    self.tell(seat.name(), Kind::Note, None, body),
+                )
+                .await
+                .is_err()
+                {
+                    tracing::warn!(seat = %seat.name(), "reporting the handover timeout did not complete");
+                }
+            }
             let Some(stopped) = ended.lost else { return };
             let why = lock(&seat.lost_why).clone();
             let body = format!(
@@ -613,7 +643,10 @@ impl<B: BusApi> Bridge<B> {
         mut control: watch::Receiver<RunState>,
     ) -> LoopEnd {
         let mut lost = seat.lost.subscribe();
-        let mut end = LoopEnd { lost: None };
+        let mut end = LoopEnd {
+            lost: None,
+            timed_out: false,
+        };
         let (tx, mut rx) = mpsc::channel::<Option<B::Delivery>>(64);
         let (sync_tx, sync_rx) = mpsc::unbounded_channel();
         let (fetch_stop, fetch_stop_rx) = watch::channel(false);
@@ -657,6 +690,7 @@ impl<B: BusApi> Bridge<B> {
                     end.lost = Some(st.running.is_some());
                     Duration::ZERO
                 } else if expired {
+                    end.timed_out = st.running.is_some();
                     tracing::warn!(seat = %seat.name(), "handover timed out; stopping the seat");
                     Duration::ZERO
                 } else {
@@ -735,7 +769,7 @@ impl<B: BusApi> Bridge<B> {
                 }
                 out = join(&mut st.running) => {
                     let r = st.running.take().expect("a running turn");
-                    self.finish(seat, r, out, &mut st, None).await;
+                    self.finish(seat, r, out, &mut st, None, &control).await;
                 }
                 _ = tick.tick(), if !forced => self.keep_alive(&st).await,
                 _ = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {

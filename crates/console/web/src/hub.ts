@@ -29,6 +29,7 @@ export interface Entry {
   operation: string;
   created: Date;
   isUpdate: boolean;
+  revision?: number;
   string(): string;
 }
 
@@ -52,7 +53,7 @@ export async function follow(
   let quiet: ReturnType<typeof setTimeout> | undefined = setTimeout(() => store.synced(source), QUIET_MS);
   try {
     for await (const e of iter) {
-      store.put(source.bucket, e.key, e.operation === "PUT" ? e.string() : null, e.created.getTime(), e.isUpdate);
+      store.put(source.bucket, e.key, e.operation === "PUT" ? e.string() : null, e.created.getTime(), e.isUpdate, e.revision);
       clearTimeout(quiet);
       quiet = undefined;
       if (e.isUpdate) store.synced(source);

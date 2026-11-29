@@ -85,6 +85,15 @@ async fn hosts_and_trees_round_trip(layout: Layout) {
     );
     bus.host_del("build-0").await.unwrap();
     assert_eq!(bus.hosts().await.unwrap(), vec![host.clone()]);
+    let refreshed = HostRecord {
+        memcap_gb: 32,
+        ..host.clone()
+    };
+    bus.host_put(&refreshed).await.unwrap();
+    bus.host_del_if_unchanged(&host).await.unwrap();
+    assert_eq!(bus.hosts().await.unwrap(), vec![refreshed.clone()]);
+    bus.host_del_if_unchanged(&refreshed).await.unwrap();
+    assert!(bus.hosts().await.unwrap().is_empty());
 
     let tree = |s: &str, issue: u64, review: bool| TreeRecord {
         host: "build-1".into(),

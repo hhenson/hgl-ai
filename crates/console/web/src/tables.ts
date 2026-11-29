@@ -307,6 +307,7 @@ export interface Context {
   /** When each `HGL_HOSTS` key was last written, on this page's clock. Its expiry sends
    *  a watch nothing, so an older record is dropped here. */
   hostsAt?: Map<string, number>;
+  hostsRevisions?: Map<string, number>;
   /** `[github] owner`, for links (from the console's API). */
   githubOwner?: string;
   /** `[github] repos` (from the console's API): a landing of another is no row; none are
@@ -345,6 +346,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const gh = github(ctx.githubOwner);
   /** Running turns by `host/seat`. */
   const turns = new Map<string, Json>();
+  const seatRows = new Map<string, { revision?: number; written: number; row: Row; turn: Json }>();
   out.hosts = [];
   out.builders = [];
   for (const key of sortedKeys(raw.HGL_HOSTS)) {
@@ -379,8 +381,14 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     const none = { seat: null, doing: null, doing_url: null, since: null, role: null, runtime: null, model: null };
     if (!seats.length) out.hosts.push({ id: key, ...host, ...none });
     for (const s of seats) {
+      const id = `${v.host}/${s.seat}`;
+      const written = at ?? stampMs(v.updated_at) ?? 0;
+      const revision = ctx.hostsRevisions?.get(key);
+      const existing = seatRows.get(id);
+      if (existing && (existing.revision !== undefined && revision !== undefined
+        ? existing.revision > revision
+        : existing.written > written)) continue;
       const t = s.turn as Json;
-      if (t) turns.set(`${v.host}/${s.seat}`, t);
       let doing = "idle";
       let url: string | null = null;
       if (t?.task) {
@@ -389,8 +397,8 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       } else if (t) {
         doing = "inbox: notes outside a task";
       }
-      out.hosts.push({
-        id: `${key}/${s.seat}`,
+      seatRows.set(id, { revision, written, turn: t, row: {
+        id,
         ...host,
         seat: s.seat,
         doing,
@@ -399,8 +407,12 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
         role: s.role,
         runtime: s.runtime,
         model: s.model,
-      });
+      } });
     }
+  }
+  for (const [id, seat] of seatRows) {
+    out.hosts.push(seat.row);
+    if (seat.turn) turns.set(id, seat.turn);
   }
 
   out.tasks = [];
