@@ -119,10 +119,13 @@ pub async fn append_once(
     Err(last.expect("at least one attempt").into())
 }
 
-/// Set `key` to a value read after the revision it replaces: the revision read first, then
-/// `read` (GitHub), then a compare-and-set at that revision. Every value written comes from
-/// a reading that began after the value it replaces was written, so an older reading never
-/// overwrites a newer one (the design's rule for `main`). A conflict reads both again.
+/// Set `key` to a value read after the revision it replaces: the revision read first (the
+/// key's newest message, a delete marker included: [`Bus::state_last`]), then `read`
+/// (GitHub), then a strict compare-and-set at that revision ([`Bus::state_replace`]; an
+/// absent key is not read again at the write, r6's finding 9 on #254). Every value written
+/// comes from a reading that began after the value it replaces was written, so an older
+/// reading never overwrites a newer one (the design's rule for `main`). A conflict reads
+/// both again.
 pub async fn put_fresh<F, Fut>(bus: &Bus, key: &str, read: F) -> Result<u64>
 where
     F: Fn() -> Fut,
@@ -130,9 +133,9 @@ where
 {
     let mut last = None;
     for attempt in 0..ATTEMPTS {
-        let rev = bus.state_get(key).await?.map(|e| e.revision).unwrap_or(0);
+        let (_, rev) = bus.state_last(key).await?;
         let value = read().await?;
-        match bus.state_update(key, &value, rev).await {
+        match bus.state_replace(key, &value, rev).await {
             Ok(r) => return Ok(r),
             Err(e @ BusError::Conflict { .. }) => {
                 last = Some(e);

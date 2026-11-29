@@ -151,6 +151,44 @@ fn js_api(url: &str, subject: &str, payload: &str) -> String {
     }
 }
 
+/// A scripted GitHub that runs `then` once, right before the first call whose arguments
+/// contain `pattern`: a write another process makes while a request is in flight.
+struct Before {
+    gh: FakeGh,
+    pattern: &'static str,
+    then: std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>,
+}
+
+impl Before {
+    fn new(
+        gh: FakeGh,
+        pattern: &'static str,
+        then: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Before {
+        Before {
+            gh,
+            pattern,
+            then: std::sync::Mutex::new(Some(Box::pin(then))),
+        }
+    }
+}
+
+impl crate::exec::Gh for Before {
+    async fn exec(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+    ) -> crate::Result<crate::exec::Output> {
+        if args.join(" ").contains(self.pattern) {
+            let then = self.then.lock().unwrap().take();
+            if let Some(then) = then {
+                then.await;
+            }
+        }
+        self.gh.exec(args, stdin).await
+    }
+}
+
 const MERGE: &str = "01e99ea5e46457bac035ca8a2699b6b6575b32ed";
 
 async fn register_pr_author(b: &Bus, repo: &str) {

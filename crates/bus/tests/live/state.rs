@@ -524,14 +524,20 @@ async fn state_exists_does_not_decode(layout: Layout) {
 /// The landing fence (hgl-ai#123, the fencing design, section 1; the spike's cases): once
 /// a second holder writes its epoch, the first holder's update, create of an absent key and
 /// purge are each refused; the current holder's pass and return its next token; a write
-/// outside the filter does not move it.
+/// outside the filter does not move it, a dotted repository's (`landing.alpha.docs.<pr>`,
+/// r6's finding 4 on #254) included. No fenced write before the check passed.
 async fn the_fence_refuses_a_former_holder(layout: Layout) {
     let Some(hub) = Hub::start(layout) else {
         return;
     };
     let bus = hub.ready().await;
     let filter = Bus::state_filter("landing.alpha.");
-    let first = bus.state_put("landing.alpha.epoch", "first").await.unwrap();
+    let first = bus.state_put("landing.alpha.e", "first").await.unwrap();
+    let r = bus
+        .fenced_write("landing.alpha.7", Some("intent"), &filter, first)
+        .await;
+    assert!(matches!(r, Err(BusError::FenceUnsupported(_))), "{r:?}");
+    bus.fence_check(&filter, "landing.alpha.p").await.unwrap();
     let t1 = bus
         .fenced_write("landing.alpha.7", Some("intent"), &filter, first)
         .await
@@ -539,16 +545,15 @@ async fn the_fence_refuses_a_former_holder(layout: Layout) {
     assert!(t1 > first);
     // A write outside the filter does not move it.
     bus.state_put("landing.beta.7", "x").await.unwrap();
+    bus.state_put("landing.alpha.docs.e", "x").await.unwrap();
+    bus.state_put("landing.alpha.docs.7", "x").await.unwrap();
     bus.state_put("main", "x").await.unwrap();
     let t2 = bus
         .fenced_write("landing.alpha.7", Some("sent"), &filter, t1)
         .await
         .unwrap();
     // A second holder's epoch.
-    let second = bus
-        .state_put("landing.alpha.epoch", "second")
-        .await
-        .unwrap();
+    let second = bus.state_put("landing.alpha.e", "second").await.unwrap();
     for (what, key, value) in [
         ("update", "landing.alpha.7", Some("stale")),
         ("create", "landing.alpha.8", Some("stale")),
@@ -588,39 +593,84 @@ async fn the_fence_refuses_a_former_holder(layout: Layout) {
     bus.fenced_write("landing.beta.7", Some("y"), &b, rev)
         .await
         .unwrap();
-    // The check passes on this server, once per connection.
-    bus.fence_check(&filter, "landing.alpha.probe1")
-        .await
-        .unwrap();
-    bus.fence_check(&filter, "landing.alpha.probe2")
-        .await
-        .unwrap();
-    assert_eq!(bus.state_get("landing.alpha.probe1").await.unwrap(), None);
+    // The check passes on this server, and is kept; its refused probe wrote nothing.
+    bus.fence_check(&filter, "landing.alpha.p").await.unwrap();
+    assert_eq!(bus.state_last("landing.alpha.p").await.unwrap(), (None, 0));
 }
 
 /// [`Bus::fence_check`] fails closed when its stale write is accepted: here a filter with
-/// no message, where asserting 0 is not stale (as an old server would treat any filter).
-/// The probe is removed; a failure is not cached; a filter with its epoch passes.
+/// no message, where asserting the probe key's own sequence is not stale (as an old server
+/// would treat any filter). The probe is removed; a failure is not kept (a second check
+/// fails too, and no fenced write is made); a filter with its epoch passes.
 async fn the_fence_check_fails_closed(layout: Layout) {
     let Some(hub) = Hub::start(layout) else {
         return;
     };
     let bus = hub.ready().await;
     let empty = Bus::state_filter("landing.gamma.");
-    let r = bus.fence_check(&empty, "landing.gamma.probe").await;
+    for _ in 0..2 {
+        let r = bus.fence_check(&empty, "landing.gamma.p").await;
+        assert!(matches!(r, Err(BusError::FenceUnsupported(_))), "{r:?}");
+        assert_eq!(bus.state_get("landing.gamma.p").await.unwrap(), None);
+        let r = bus
+            .fenced_write("landing.gamma.7", Some("x"), &empty, 0)
+            .await;
+        assert!(matches!(r, Err(BusError::FenceUnsupported(_))), "{r:?}");
+    }
+    bus.state_put("landing.gamma.e", "e").await.unwrap();
+    bus.fence_check(&empty, "landing.gamma.p").await.unwrap();
+}
+
+/// r6's finding 3 on #254: the check is kept for the server it passed on. After the hub is
+/// replaced at the same address (a new server id) and the connection reconnects, a fenced
+/// write is refused until the check passes again, on the new server.
+async fn a_reconnect_checks_the_fence_again(layout: Layout) {
+    let Some(mut hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let filter = Bus::state_filter("landing.alpha.");
+    let epoch = bus.state_put("landing.alpha.e", "first").await.unwrap();
+    bus.fence_check(&filter, "landing.alpha.p").await.unwrap();
+    hub.restart_same_port();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while bus.state_get("landing.alpha.e").await.is_err() {
+        assert!(Instant::now() < deadline, "no reconnect");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let r = bus
+        .fenced_write("landing.alpha.7", Some("x"), &filter, epoch)
+        .await;
     assert!(matches!(r, Err(BusError::FenceUnsupported(_))), "{r:?}");
-    assert_eq!(bus.state_get("landing.gamma.probe").await.unwrap(), None);
-    // A failure is not cached: the purge left a marker under the filter, so the check made
-    // again now sees a stale write refused, and passes.
-    bus.fence_check(&empty, "landing.gamma.probe2")
+    assert_eq!(bus.state_get("landing.alpha.7").await.unwrap(), None);
+    bus.fence_check(&filter, "landing.alpha.p").await.unwrap();
+    bus.fenced_write("landing.alpha.7", Some("x"), &filter, epoch)
         .await
         .unwrap();
-    let other = hub.ready().await;
-    other.state_put("landing.delta.epoch", "e").await.unwrap();
-    other
-        .fence_check(&Bus::state_filter("landing.delta."), "landing.delta.probe")
-        .await
-        .unwrap();
+}
+
+/// [`Bus::state_last`] keeps a deleted key's revision, and [`Bus::state_replace`] asserts
+/// it strictly: at 0 only while the key has no message at all (r6's finding 9 on #254), at
+/// a delete marker's revision only while that marker is the newest.
+async fn state_replace_is_strict(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let key = "strict.k";
+    assert_eq!(bus.state_last(key).await.unwrap(), (None, 0));
+    let r1 = bus.state_replace(key, "a", 0).await.unwrap();
+    let (e, rev) = bus.state_last(key).await.unwrap();
+    assert_eq!((e.unwrap().value.as_str(), rev), ("a", r1));
+    bus.state_del(key).await.unwrap();
+    let (e, marker) = bus.state_last(key).await.unwrap();
+    assert!(e.is_none() && marker > r1, "{marker}");
+    let r = bus.state_replace(key, "b", 0).await;
+    assert!(matches!(r, Err(BusError::Conflict { .. })), "{r:?}");
+    let r = bus.state_replace(key, "b", r1).await;
+    assert!(matches!(r, Err(BusError::Conflict { .. })), "{r:?}");
+    bus.state_replace(key, "b", marker).await.unwrap();
+    assert_eq!(bus.state_get(key).await.unwrap().unwrap().value, "b");
 }
 
 live_cases! { deployed_single_account: OldUsers; { coordination_reads_use_granted_subjects } }
@@ -630,6 +680,8 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     state_exists_does_not_decode,
     the_fence_refuses_a_former_holder,
     the_fence_check_fails_closed,
+    a_reconnect_checks_the_fence_again,
+    state_replace_is_strict,
     hosts_and_trees_round_trip,
     compare_and_set,
     concurrent_tree_merges_lose_nothing,
