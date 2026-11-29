@@ -8,7 +8,8 @@ this repository.
 - **PROTO-1 — GitHub is the record.** Issues, pull requests, reviews, checks
   and merges live on GitHub. A `ready`, `blocked`, `sendback`, `approved` or
   `landed` note also gets one GitHub comment, posted once by its sender. Only
-  comments by `[github] note_authors` and `owner` are read as these notes.
+  comments by `[github] note_authors` and `owner` are read as these notes. A
+  `blocked` note the bridge sends (a stale tree, hgl-ai#55) stays on the bus.
 - **PROTO-2 — The bus is transport.** NATS JetStream carries notes and shared
   state between agents and hosts. History is bounded (14 days); nothing that
   decides something lives only on the bus.
@@ -236,8 +237,8 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
 - **PROTO-14 — Removal is the bridge's.** The startup drain is bounded as above;
   a later ending note still removes the task and drops its older queued notes.
   On `landed` or `closed` for an
-  issue, the bridge stops any turn in that task, saves uncommitted changes as
-  a patch under `<work_root>/salvage/` if there are any, removes the worktree
+  issue, the bridge stops any turn in that task, salvages (below) its uncommitted changes and
+  the commits origin lacks of its `HEAD` and of the branch it deletes, removes the worktree
   and its branch, deletes the task directory, deregisters it, and sends a
   `done` cleanup receipt to the controller. Agents do not remove trees. Before
   acknowledging the note it records the end in `HGL_ENDED` (§8); a note of that
@@ -249,10 +250,26 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   lower sequence than its own (`task.json` records it) and on that tree's turn;
   a tree made for a later note is a restart of the task and is left alone. Of
   the notes of a turn it stops, the later ones are naked, not acknowledged. A
-  removal that fails (a salvage patch that cannot be written) does not undo the
-  end: it is kept in `<data_dir>/bridge/cleanup/<seat>.json`, said in the cleanup
+  removal that fails (a salvage patch that cannot be written, a local branch git
+  refuses to delete: the task directory then stays, its record set aside before the
+  checkout goes, so no turn reuses it) does not undo the end: it is kept in `<data_dir>/bridge/cleanup/<seat>.json`, said in the cleanup
   receipt, tried again every 5 min until it works, and reported then; a later note
-  of the task that runs a turn there takes the tree over instead.
+  of the task that runs a turn there takes the tree over instead. A tree whose removal
+  stopped part way (`task.removing.json` left) is no tree: the next create finishes the
+  removal first, its local branch included unless a live tree has it now; refused, the
+  note is held. Every create makes the tree at the task head fetched from origin in that
+  create, else at the base when the branch is not on origin (TREE-START); nothing local
+  chooses the commit. A local branch is never adopted: one left over is salvaged of the
+  commits origin lacks, then set to that head in the step that makes the checkout. Local
+  branches are matched by full name (`refs/heads/<name>`). A fetch of the task branch
+  that fails fails the create, and the note is held. Salvage is one step, taken before
+  anything deletes or resets a ref: under `<work_root>/salvage/`, a patch (the commits as
+  `format-patch` shows them, and the uncommitted changes) and, when there are commits, a
+  git bundle of the same name holding every commit origin lacks, merges whole, so origin
+  alone can read it (a review tree's own merge counts only as an ancestor of later
+  commits). A ref is absent only on an exact lookup's word (`show-ref --exists` exit 2); any git error reading
+  one fails the step, so nothing is reset or deleted unsalvaged. A salvage
+  unchanged since the last try is not written again.
 - **PROTO-15 — Leftovers are visible.** `hgl-ai tree list --stale` lists
   trees whose issue is closed or that are older than `stale_after` (default
   3 days). The bridge posts that list and the disk use of `work_root` to the
@@ -276,11 +293,17 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   reaches takes the class set last, if newer than its own (hgl-ai#55). When another tree
   took a handoff in between, the first newer one moved the task back, and its class, if
   any, is the task's. Two trees of a host never share a local branch: a tree made while
-  another has the task's branch checked out takes `<branch>@<seat>`, which pushes to
-  `<branch>` and goes with the tree. A kept tree fast-forwards to the pushed branch,
-  keeping its uncommitted changes; when its branch has diverged, or such a change is in a
-  file the pushed commits change, no turn runs: the notes are held and retried, and the
-  bridge sends the controller one `blocked` note naming the tree and the files. Each `HGL_TREES` record carries the
+  a live tree (the branch checked out, or named in its `task.json`) has the task's branch
+  takes `<branch>@<seat>`, which pushes to `<branch>` and goes with the tree. It starts at
+  the pushed task head like any new tree (PROTO-14); the other tree's unpushed work stays
+  there until that tree pushes or its removal salvages it. Before every turn of an
+  implementor tree, new or kept, `HEAD` must be on the tree's own branch and the pushed
+  task head an ancestor of it. The branch counts as not pushed only when origin says it
+  has no such branch; any other failure to read or fetch it holds the notes. A kept tree fast-forwards to the pushed branch, keeping its
+  uncommitted changes; when `HEAD` is detached or on another branch, its branch has
+  diverged, or such a change is in a file the pushed commits change, no turn runs: the
+  notes are held and retried, and the bridge sends the controller one `blocked` note
+  naming the tree and the files. Each `HGL_TREES` record carries the
   stream sequence of the note that made its tree (`seq`) and of the newest `assign` or
   `sendback` a turn in it ran (`handoff_seq`; a reused tree takes the later one, hgl-ai#44):
   the seat of the task's implementor tree with the newest handoff (else `seq`) is its current

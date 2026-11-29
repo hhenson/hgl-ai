@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use hgl_ai_bus::{BusError, Result};
 use hgl_ai_proto::{
-    HostRecord, Note, QuotaRefusal, Seat, TaskKey, TreeRecord, UsageRecord, ended_key,
+    HostRecord, Kind, Note, QuotaRefusal, Seat, TaskKey, TreeRecord, UsageRecord, ended_key,
 };
 use hgl_ai_tree::Registry;
 use tokio::sync::Notify;
@@ -71,6 +71,8 @@ struct Inner {
     refresh_hangs: AtomicBool,
     /// `HGL_LOCKS` max_age in milliseconds; 0 is the protocol's.
     lease_max_age_ms: AtomicU64,
+    /// Sends of these kinds fail, each the given number of times more.
+    send_failures: Mutex<HashMap<Kind, u64>>,
 }
 
 #[derive(Clone, Default)]
@@ -242,6 +244,11 @@ impl FakeBus {
             .copied()
     }
 
+    /// The next `n` sends of `kind` fail as if the hub did not answer; nothing is sent.
+    pub fn fail_sends(&self, kind: Kind, n: u64) {
+        g(&self.0.send_failures).insert(kind, n);
+    }
+
     /// `HGL_ENDED` reads, and writes, fail (`true`) or work.
     pub fn ended_down(&self, reads: bool, writes: bool) {
         self.0.ended_reads_down.store(reads, Ordering::SeqCst);
@@ -352,6 +359,16 @@ impl BusApi for FakeBus {
     }
     async fn send(&self, note: &Note) -> Result<()> {
         note.validate().map_err(BusError::Proto)?;
+        if let Some(n) = g(&self.0.send_failures)
+            .get_mut(&note.kind)
+            .filter(|n| **n > 0)
+        {
+            *n -= 1;
+            return Err(BusError::Unreachable {
+                url: "fake".into(),
+                reason: "send failed".into(),
+            });
+        }
         g(&self.0.sent).push(note.clone());
         Ok(())
     }

@@ -252,7 +252,15 @@ impl<B: BusApi> Bridge<B> {
         }
         if !matches!(out.outcome, Outcome::PrepFailed(_) | Outcome::Blocked(_)) {
             st.prep_failures.remove(&r.target);
+        }
+        // `Busy` comes before the refresh, so it says nothing of whether the tree healed:
+        // the notice already delivered stands (hgl-ai#89).
+        if !matches!(
+            out.outcome,
+            Outcome::PrepFailed(_) | Outcome::Blocked(_) | Outcome::Busy(_)
+        ) {
             lock(&seat.prep_told).remove(&r.target);
+            lock(&seat.blocked_told).remove(&r.target);
         }
         match out.outcome {
             Outcome::Clean => {
@@ -295,7 +303,13 @@ impl<B: BusApi> Bridge<B> {
                 let wait = self.opts.prep_retry * (1u32 << (*n - 1).min(4));
                 st.busy.insert(r.target.clone(), Instant::now() + wait);
                 st.pending.splice(0..0, newest(ds));
-                if lock(&seat.prep_told).insert(r.target.clone()) {
+                let told = match out.outcome {
+                    Outcome::Blocked(_) => &seat.blocked_told,
+                    _ => &seat.prep_told,
+                };
+                // Marked told only once the hub has the notice: a failed send is tried
+                // again on the next preparation (hgl-ai#89).
+                if !lock(told).contains(&r.target) {
                     let (kind, what) = match out.outcome {
                         Outcome::Blocked(_) => {
                             (Kind::Blocked, "blocked: a turn would run on a stale tree")
@@ -309,7 +323,9 @@ impl<B: BusApi> Bridge<B> {
                         r.target,
                         self.opts.prep_retry * 16
                     );
-                    self.tell(seat.name(), kind, r.target.task(), body).await;
+                    if self.tell(seat.name(), kind, r.target.task(), body).await {
+                        lock(told).insert(r.target.clone());
+                    }
                 }
             }
             Outcome::CannotStart(msg) => {
