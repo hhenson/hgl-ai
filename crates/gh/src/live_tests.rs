@@ -1446,7 +1446,7 @@ async fn a_landing_cut_off_after_the_merge_is_finished_by_its_retry() {
     let again = land::land(&gh, &s, &b, "alpha", 7, HEAD, &o).await.unwrap();
     assert_eq!(again.outcome.kind(), crate::gate::Kind::AlreadyMerged);
     assert_eq!(again.outcome.head(), HEAD);
-    assert_eq!(again.outcome.merge_commit().as_deref(), Some(MERGE));
+    assert_eq!(again.outcome.merge_commit(), Some(MERGE));
     assert!(
         again.outcome.line.ends_with(" MERGED")
             && again
@@ -1491,7 +1491,7 @@ async fn a_landing_that_could_not_read_main_resumes_there() {
     });
     let l = land::land(&gh, &s, &b, "alpha", 7, HEAD, &o).await.unwrap();
     assert_eq!(l.outcome.kind(), crate::gate::Kind::Partial);
-    assert_eq!(l.outcome.merge_commit().as_deref(), Some(MERGE));
+    assert_eq!(l.outcome.merge_commit(), Some(MERGE));
     assert!(
         l.outcome.line.starts_with(&format!(
             "alpha #7 is merged at {}, but main, the landed notes and the comment are not done (",
@@ -1558,7 +1558,7 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
         .unwrap();
     assert_eq!(l.outcome.kind(), crate::gate::Kind::Partial);
     assert!(!l.outcome.satisfied(), "exit 3");
-    assert_eq!(l.outcome.merge_commit().as_deref(), Some(MERGE));
+    assert_eq!(l.outcome.merge_commit(), Some(MERGE));
     assert!(
         l.outcome.line.starts_with(&format!(
             "alpha #7 is merged at {}, but the comment is not done (",

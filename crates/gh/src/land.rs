@@ -170,7 +170,7 @@ pub async fn land<G: Gh>(
     if !outcome.is_landed() {
         return Ok(Landing { outcome, after });
     }
-    let merge = outcome.merge_commit().clone();
+    let merge = outcome.merge_commit();
     if pinned {
         let po = pins::PinOpts {
             what: format!("{what} ({}#{number})", s.full(repo)),
@@ -183,8 +183,7 @@ pub async fn land<G: Gh>(
             Ok(r) => r,
             Err(e) => {
                 let left = format!("the {} pins are", s.wrapper);
-                let outcome =
-                    Outcome::partial(repo, number, &outcome.head(), merge.as_deref(), &left, e)?;
+                let outcome = Outcome::partial(repo, number, outcome.head(), merge, &left, e)?;
                 return Ok(Landing { outcome, after });
             }
         };
@@ -192,7 +191,6 @@ pub async fn land<G: Gh>(
         if !r.ok() {
             // The record stays with the pins not done: the same command finishes them.
             let at = merge
-                .as_deref()
                 .filter(|m| !m.is_empty())
                 .map(|m| format!(" at {}", short(m)))
                 .unwrap_or_default();
@@ -220,8 +218,8 @@ async fn drop_record(
         let outcome = Outcome::partial(
             repo,
             number,
-            &outcome.head(),
-            outcome.merge_commit().as_deref(),
+            outcome.head(),
+            outcome.merge_commit(),
             &format!("its record {} is", progress::key(repo, number)),
             e,
         )?;
@@ -494,8 +492,8 @@ fn stopped(
     let outcome = Outcome::partial(
         repo,
         number,
-        &outcome.head(),
-        outcome.merge_commit().as_deref(),
+        outcome.head(),
+        outcome.merge_commit(),
         left,
         e,
     )?;
@@ -685,7 +683,7 @@ async fn finish<G: Gh>(
         Ok(what) => Ok((Landing { outcome, after }, what)),
         Err(e) => {
             let left = left_of(s, repo, Some(&p), o);
-            let outcome = Outcome::partial(repo, number, &outcome.head(), Some(&merge), &left, e)?;
+            let outcome = Outcome::partial(repo, number, outcome.head(), Some(&merge), &left, e)?;
             Ok((Landing { outcome, after }, String::new()))
         }
     }
@@ -791,7 +789,7 @@ pub(crate) async fn after_merge<G: Gh>(
                 repo,
                 number,
                 issue,
-                &outcome.head(),
+                outcome.head(),
                 &merge,
                 &body,
                 &seats,
@@ -1203,7 +1201,7 @@ mod tests {
         let out = Outcome::partial("alpha", 7, HEAD, Some(merge), "main is", e).unwrap();
         assert_eq!(out.kind(), Kind::Partial);
         assert!(!out.satisfied() && !out.is_landed() && !out.retry);
-        assert_eq!(out.merge_commit().as_deref(), Some(merge));
+        assert_eq!(out.merge_commit(), Some(merge));
         assert_eq!(
             out.line,
             "alpha #7 is merged at 01e99ea5, but main is not done (unexpected GitHub response from x: HTTP 502); run the same command again to finish PARTIAL"

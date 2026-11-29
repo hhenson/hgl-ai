@@ -272,7 +272,7 @@ pub async fn sync<G: Gh>(
                 // Finished meanwhile by another sync: done; the plan says what is left.
                 Ok(_) if finished_meanwhile => {}
                 Ok(landed) => resumed = Some(landed),
-                Err(o) => return Ok(Synced::NotLanded(o)),
+                Err(o) => return Ok(Synced::NotLanded(*o)),
             }
         }
     }
@@ -396,7 +396,7 @@ pub async fn sync<G: Gh>(
     // waited): only on a confirmed merge.
     Ok(match l.outcome.into_landed() {
         Ok(landed) => Synced::Landed(landed),
-        Err(o) => Synced::NotLanded(o),
+        Err(o) => Synced::NotLanded(*o),
     })
 }
 

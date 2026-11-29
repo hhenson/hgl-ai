@@ -665,11 +665,11 @@ impl Outcome {
         }
     }
     /// A landed outcome as such, or the outcome back when it is none.
-    pub fn into_landed(self) -> std::result::Result<LandedOutcome, Outcome> {
+    pub fn into_landed(self) -> std::result::Result<LandedOutcome, Box<Outcome>> {
         if self.landed_merge().is_some() {
             Ok(LandedOutcome(self))
         } else {
-            Err(self)
+            Err(Box::new(self))
         }
     }
     /// The merge a landed outcome stands on; `None` for any other.
