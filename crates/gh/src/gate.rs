@@ -633,13 +633,13 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let done =
         |kind: Kind, line: String, retry: bool| Step::Done(Outcome::new(kind, line, retry, head));
     let prefix = format!("{repo} #{} {}", pr.number, pr.branch);
-    // Merged after the landing's entry read ([`crate::landing`]) decided it may merge:
-    // not this gate's to judge; the next attempt's verdict says what it is.
+    // The gate decides only on a read the landing's verdict was MERGE on ([`evaluate`]),
+    // never a merged one: a merge is the verdict's to judge, not the gate's.
     if pr.merged {
         return done(
-            Kind::Wait,
-            format!("{prefix} merged since the landing's read WAIT"),
-            true,
+            Kind::Blocked,
+            format!("{prefix} merged; the landing's verdict judges a merge, not the gate BLOCKED"),
+            false,
         );
     }
     if pr.state != "open" {
@@ -1345,10 +1345,12 @@ async fn fill<G: Gh>(
     Ok(())
 }
 
-/// Run the gate on `repo#number` for the head `asked`. With `act`, bring the branch up to
+/// Run the gate on `repo#number` for the head `asked`, deciding on `pr`: the pull request
+/// read the landing's verdict was MERGE on ([`landing::assess`]), not a read of its own, so
+/// a merge between two reads never reaches the gate. With `act`, bring the branch up to
 /// date or merge where the gate says so, and ask `builds` for the local build verdicts it
 /// lacks; without, say what it would do. Under a landing lock, the lock is confirmed ours
-/// right before the merge ([`LandLock::confirm`]).
+/// right before the merge and again after the read back ([`LandLock::confirm`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn evaluate<G: Gh>(
     gh: &G,
@@ -1357,6 +1359,7 @@ pub async fn evaluate<G: Gh>(
     repo: &str,
     number: u64,
     asked: &str,
+    pr: Pr,
     opts: &Opts,
     act: bool,
     lock: Option<&LandLock>,
@@ -1366,7 +1369,7 @@ pub async fn evaluate<G: Gh>(
     let builds = builds.filter(|_| act);
     let rules = s.gate_rules(repo);
     let mut f = Facts {
-        pr: fetch_pr(gh, s, repo, number).await?,
+        pr,
         ..Facts::default()
     };
     let issue = opts
@@ -1424,7 +1427,7 @@ pub async fn evaluate<G: Gh>(
                 )
                 .await
                 {
-                    Landing::Merge => {}
+                    Landing::Merge(_) => {}
                     v => return v.outcome(repo, number, &f.pr.head),
                 }
                 // The intent first: a failure from here on leaves a record a retry resumes.
@@ -1451,9 +1454,17 @@ pub async fn evaluate<G: Gh>(
                     Merge::Pending(_) => Put::Accepted,
                     Merge::Refused(why) => Put::Refused(why.clone()),
                 };
-                // Read point 3: the pull request, then the record and `landed.log`, then the
-                // verdict, then the write of the merge; nothing read or awaited between.
+                // Read point 3: the pull request, then the lease confirmed ours, then the
+                // record and `landed.log`, then the verdict, then the write of the merge;
+                // nothing else read or awaited between. A lease lost by now writes nothing:
+                // the record may be the next holder's.
                 let after = read_back(gh, s, repo, number, res == Merge::Merged).await;
+                if let Some(l) = lock {
+                    l.confirm(&format!(
+                        "recording the merge request's result for {repo} #{number}"
+                    ))
+                    .await?;
+                }
                 match landing::assess_read(bus, repo, number, &f.pr.head, after, put).await {
                     Landing::Confirmed(m, _) => {
                         if let Some(b) = bus
@@ -1476,8 +1487,6 @@ pub async fn evaluate<G: Gh>(
                             &m,
                         ));
                     }
-                    // Refused, still open, nothing claimed: nothing can merge from it, so its
-                    // intent goes.
                     // Refused, still open, nothing claimed: nothing can merge from it, so its
                     // intent goes; the outcome is the verdict's.
                     v @ Landing::Refused(_) => {
@@ -1653,17 +1662,22 @@ mod tests {
         blocked(&f, "closed");
     }
 
-    /// hgl-ai#123, part 1 (one verdict): the gate does not decide a merge. A pull request
-    /// merged since the landing's entry read is WAIT, at any head or base; the next
-    /// attempt's verdict ([`crate::landing`]) says what it is.
+    /// hgl-ai#123, part 1 (one verdict): the gate does not judge a merge. It decides on the
+    /// read the landing's verdict was MERGE on, never a merged one; given one, at any head or
+    /// base, it is BLOCKED with nothing landed, not a WAIT to retry.
     #[test]
-    fn a_pull_request_merged_since_the_entry_read_waits() {
+    fn the_gate_does_not_judge_a_merged_read() {
         let mut f = allowed();
         f.pr.merged = true;
         for base in ["main", "release"] {
             f.pr.base = base.into();
             let o = outcome(&f, &rules(), &Opts::default());
-            assert_eq!((o.kind, o.retry), (Kind::Wait, true), "{base}: {}", o.line);
+            assert_eq!(
+                (o.kind, o.retry),
+                (Kind::Blocked, false),
+                "{base}: {}",
+                o.line
+            );
             assert!(o.landed_merge().is_none());
         }
     }
@@ -2457,7 +2471,7 @@ mod tests {
             .on("check-runs", r#"{"check_runs":[]}"#);
         let gh = fake_with(gh, &["pr-open.json"]);
         let gh = crate::exec::ReadOnly(gh);
-        let o = evaluate(
+        let o = read_then_evaluate(
             &gh,
             &s,
             None,
@@ -2625,7 +2639,7 @@ mod tests {
         let gh = fake()
             .once("pulls/7", &fixture("pr-open.json"))
             .on("pulls/7", &other);
-        let o = evaluate(
+        let o = read_then_evaluate(
             &gh,
             &s,
             None,
@@ -2648,6 +2662,25 @@ mod tests {
         assert!(o.landed_merge().is_none() && o.merge_commit.is_none());
     }
 
+    /// The pull request read as the landing's entry read takes it, then the gate on it.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_then_evaluate<G: Gh>(
+        gh: &G,
+        s: &Settings,
+        bus: Option<&Bus>,
+        repo: &str,
+        number: u64,
+        asked: &str,
+        opts: &Opts,
+        act: bool,
+        lock: Option<&LandLock>,
+        builds: Option<&GateBuilds>,
+    ) -> Result<Outcome> {
+        hgl_ai_proto::check_head(asked)?;
+        let pr = fetch_pr(gh, s, repo, number).await?;
+        evaluate(gh, s, bus, repo, number, asked, pr, opts, act, lock, builds).await
+    }
+
     fn fake() -> FakeGh {
         FakeGh::default()
             .on("pulls/7/merge-async", MERGED_ASYNC)
@@ -2666,7 +2699,7 @@ mod tests {
         let s = without_receipts(settings(), &[REPO]);
         // A dry run on a read-only runner: the decision, and no write.
         let gh = crate::exec::ReadOnly(fake().on("pulls/7", &fixture("pr-open.json")));
-        let o = evaluate(
+        let o = read_then_evaluate(
             &gh,
             &s,
             None,
@@ -2686,7 +2719,7 @@ mod tests {
         let gh = fake()
             .once("pulls/7", &fixture("pr-open.json"))
             .on("pulls/7", &fixture("pr-merged.json"));
-        let o = evaluate(
+        let o = read_then_evaluate(
             &gh,
             &s,
             None,
@@ -2722,11 +2755,11 @@ mod tests {
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body, merge::body(HEAD));
         assert_eq!(body["bypass_rules"], Value::Bool(true));
-        // A merged pull request is not the gate's to judge (the landing's verdict is): WAIT; a
-        // short head is refused before any call.
+        // A merged pull request is not the gate's to judge (the landing's verdict is):
+        // BLOCKED; a short head is refused before any call.
         let gh = fake().on("pulls/7", &fixture("pr-merged.json"));
         assert_eq!(
-            evaluate(
+            read_then_evaluate(
                 &gh,
                 &s,
                 None,
@@ -2741,10 +2774,10 @@ mod tests {
             .await
             .unwrap()
             .kind,
-            Kind::Wait
+            Kind::Blocked
         );
         assert!(
-            evaluate(
+            read_then_evaluate(
                 &gh,
                 &s,
                 None,
@@ -2785,7 +2818,7 @@ mod tests {
                 merge_until: until,
                 ..Opts::default()
             };
-            let out = evaluate(&gh, s, None, REPO, 7, HEAD, &o, true, None, None)
+            let out = read_then_evaluate(&gh, s, None, REPO, 7, HEAD, &o, true, None, None)
                 .await
                 .unwrap();
             (out, gh)
@@ -2872,7 +2905,7 @@ mod tests {
                 "graphql",
                 &fixture("threads-page2.json").replace("false", "true"),
             );
-        let o = evaluate(
+        let o = read_then_evaluate(
             &gh,
             &s,
             None,

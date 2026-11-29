@@ -260,15 +260,14 @@ async fn land_locked<G: Gh>(
             let after = Vec::new();
             return Ok((Landing { outcome, after }, String::new()));
         }
-        // Read point 1, each attempt: what GitHub and the hub say together.
-        match landing::assess(gh, s, Some(bus), repo, number, head)
-            .await
-            .verdict
-        {
+        // Read point 1, each attempt: what GitHub and the hub say together. The gate decides
+        // on this pull request read, the one the verdict was MERGE on.
+        let a = landing::assess(gh, s, Some(bus), repo, number, head).await;
+        let pr = match a.verdict {
             Verdict::Confirmed(m, found) => {
                 return confirmed(gh, s, bus, repo, number, m, found, o, lock).await;
             }
-            Verdict::Merge => {}
+            Verdict::Merge(pr) => pr,
             Verdict::Unread(Error::RateLimited(m)) if Instant::now() + o.interval < deadline => {
                 eprintln!("{repo} #{number}: GitHub rate limit ({m}); trying again");
                 tokio::time::sleep(o.interval).await;
@@ -286,7 +285,7 @@ async fn land_locked<G: Gh>(
                 tokio::time::sleep(o.interval).await;
                 continue;
             }
-        }
+        };
         if !table_read {
             table_read = true;
             if let Some(outcome) =
@@ -295,24 +294,9 @@ async fn land_locked<G: Gh>(
                 let after = Vec::new();
                 return Ok((Landing { outcome, after }, String::new()));
             }
-        }
-        if let Some(until) = wait_for_hold(bus, deadline).await? {
-            // The time is up under the hold: stop, and do not spend the call it defers.
-            let outcome = Outcome::new(
-                Kind::Hold,
-                format!(
-                    "{repo} #{number}: hold still active at the deadline (hold until {until}) HOLD"
-                ),
-                false,
-                head,
-            );
-            return Ok((
-                Landing {
-                    outcome,
-                    after: Vec::new(),
-                },
-                String::new(),
-            ));
+            // The table may have taken a while: the hold and the entry read again, so the
+            // gate decides on a read just made.
+            continue;
         }
         let out = match gate::evaluate(
             gh,
@@ -321,6 +305,7 @@ async fn land_locked<G: Gh>(
             repo,
             number,
             head,
+            pr,
             &gate_opts,
             true,
             Some(lock),
@@ -493,39 +478,37 @@ pub(crate) async fn merge_locked<G: Gh>(
         sync_pins: false,
         ..o.clone()
     };
-    let (Landing { outcome, mut after }, _) =
-        match landing::assess(gh, s, Some(bus), repo, number, head)
-            .await
-            .verdict
-        {
-            Verdict::Confirmed(m, found) => {
-                confirmed(gh, s, bus, repo, number, m, found, o, lock).await?
-            }
-            Verdict::Merge => {
-                let gate_opts = with_deadline(s, repo, o, Instant::now() + o.timeout);
-                let outcome = gate::evaluate(
-                    gh,
-                    s,
-                    Some(bus),
-                    repo,
-                    number,
-                    head,
-                    &gate_opts,
-                    true,
-                    Some(lock),
-                    o.builds.as_deref(),
-                )
-                .await?;
-                settle(gh, s, bus, repo, number, outcome, o, lock).await?
-            }
-            v => (
-                Landing {
-                    outcome: v.outcome(repo, number, head)?,
-                    after: Vec::new(),
-                },
-                String::new(),
-            ),
-        };
+    let a = landing::assess(gh, s, Some(bus), repo, number, head).await;
+    let (Landing { outcome, mut after }, _) = match a.verdict {
+        Verdict::Confirmed(m, found) => {
+            confirmed(gh, s, bus, repo, number, m, found, o, lock).await?
+        }
+        Verdict::Merge(pr) => {
+            let gate_opts = with_deadline(s, repo, o, Instant::now() + o.timeout);
+            let outcome = gate::evaluate(
+                gh,
+                s,
+                Some(bus),
+                repo,
+                number,
+                head,
+                pr,
+                &gate_opts,
+                true,
+                Some(lock),
+                o.builds.as_deref(),
+            )
+            .await?;
+            settle(gh, s, bus, repo, number, outcome, o, lock).await?
+        }
+        v => (
+            Landing {
+                outcome: v.outcome(repo, number, head)?,
+                after: Vec::new(),
+            },
+            String::new(),
+        ),
+    };
     if outcome.is_landed() {
         if s.pin_sources().contains(&repo) {
             after.push(format!(
@@ -763,12 +746,14 @@ pub async fn plan<G: Gh>(
     hgl_ai_proto::check_head(head)?;
     // The verdict the run would have on entry, then (on MERGE) the gate's dry run.
     let mut after = Vec::new();
-    let outcome = match landing::assess(gh, s, bus, repo, number, head)
-        .await
-        .verdict
-    {
-        Verdict::Merge => {
-            gate::evaluate(gh, s, bus, repo, number, head, &o.gate, false, None, None).await?
+    let a = landing::assess(gh, s, bus, repo, number, head).await;
+    let read = a.pr.clone();
+    let outcome = match a.verdict {
+        Verdict::Merge(pr) => {
+            gate::evaluate(
+                gh, s, bus, repo, number, head, pr, &o.gate, false, None, None,
+            )
+            .await?
         }
         Verdict::Confirmed(m, found) => {
             match &found {
@@ -804,8 +789,9 @@ pub async fn plan<G: Gh>(
         }
         v => v.outcome(repo, number, head)?,
     };
-    if outcome.kind() == Kind::WouldMerge {
-        let pr = gate::fetch_pr(gh, s, repo, number).await?;
+    if outcome.kind() == Kind::WouldMerge
+        && let Some(pr) = read
+    {
         let issue = o
             .closes
             .or_else(|| state::issue_from_branch(&pr.branch, &s.branch_prefix));

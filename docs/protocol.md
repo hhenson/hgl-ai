@@ -367,9 +367,11 @@ the merge, `landed.log`, `main` and the `landed` notes are done.
 One landing verdict decides what a landing may do (`landing::verdict`, the rules in
 crates/gh/src/landing.rs). It is made from the pull request, the landing record and
 `landed.log`, read at three points under the landing lock: on entry to each attempt (the
-dry run reads the same, so it says what the run does); right before the intent is written
-(the record and the log again); and after the merge request (the pull request, then the
-record and the log, then the write of the merge, nothing between). `I` is the head the
+dry run reads the same, so it says what the run does; the gate decides on this pull
+request read, with no read of its own); right before the intent is written (the record and
+the log again); and after the merge request (the pull request, then the lease confirmed,
+then the record and the log, then the write of the merge, nothing between). A lease lost by
+then writes nothing: the record may be the next holder's. `I` is the head the
 record's intent names, else the head asked for; the claims are the record's merge and
 every `landed.log` line for the pull request. A failed read is `PARTIAL` only with a merge
 evidenced, else the error. A record that cannot be read, or two different merges claimed,

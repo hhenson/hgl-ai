@@ -89,8 +89,9 @@ pub enum Found {
 /// The one landing verdict.
 #[derive(Debug)]
 pub enum Verdict {
-    /// Not merged and nothing claimed: the gate may go on to a merge request (rule 8).
-    Merge,
+    /// Not merged and nothing claimed: the gate may go on to a merge request (rule 8),
+    /// deciding on this pull request read, the one the verdict was made on.
+    Merge(Pr),
     /// Not yet: tried again (rules 3, 10).
     Wait(String),
     /// GitHub and the hub disagree, or it is closed, or merged otherwise: every record kept
@@ -150,7 +151,7 @@ impl Verdict {
                 merge,
             } => Outcome::partial(repo, number, &evidenced, merge.as_deref(), left, error),
             Verdict::Unread(e) => Err(e),
-            Verdict::Merge => Err(Error::Invalid(format!(
+            Verdict::Merge(_) => Err(Error::Invalid(format!(
                 "{repo} #{number}: a merge may be asked for; no outcome yet"
             ))),
         }
@@ -343,7 +344,7 @@ pub fn verdict(
     }
     match put {
         // Rule 8.
-        Put::NotSent => Verdict::Merge,
+        Put::NotSent => Verdict::Merge(pr),
         // Rule 9.
         Put::Refused(why) => Verdict::Refused(why),
         // Rule 10.
@@ -394,7 +395,7 @@ mod tests {
     }
     fn word(v: &Verdict) -> String {
         match v {
-            Verdict::Merge => "MERGE".into(),
+            Verdict::Merge(_) => "MERGE".into(),
             Verdict::Wait(_) => "WAIT".into(),
             Verdict::Blocked(_) => "BLOCKED".into(),
             Verdict::Refused(_) => "REFUSED".into(),
@@ -707,7 +708,7 @@ mod tests {
         let r = o(Verdict::Refused("x".into())).unwrap();
         assert!(r.line.contains("merge refused") && r.kind() == Kind::Blocked);
         assert!(o(Verdict::Unread(fail())).is_err());
-        assert!(o(Verdict::Merge).is_err());
+        assert!(o(Verdict::Merge(open())).is_err());
         // The head the evidence is about, not the one the caller asked with (r6 at 8b13d48e).
         let p = o(Verdict::Partial {
             error: fail(),

@@ -517,7 +517,7 @@ pub(crate) async fn unfinished<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result
             }
             // Its record gone meanwhile: finished by another sync.
             Verdict::Confirmed(..) => {}
-            Verdict::Merge => {}
+            Verdict::Merge(_) => {}
             Verdict::Unread(e) => return Err(e),
             v => {
                 if out.stopped.is_none() {

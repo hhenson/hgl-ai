@@ -1226,8 +1226,20 @@ async fn authored_and_reviewed(b: &Bus) {
 /// pull request reads `open` once (the gate), then `merged`. `after` goes first, so it can
 /// fail a call once.
 fn landing_gh(after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
+    entry_reads_gh(2, after)
+}
+
+/// [`landing_gh`] for `merge-if-clean`, whose one attempt reads the pull request open once
+/// (the entry read the gate decides on) before the merge request.
+fn merge_once_gh(after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
+    entry_reads_gh(1, after)
+}
+
+/// The pull request read open `open` times, then merged. `land` reads it twice before its
+/// first merge request: the entry read, then the entry read again after the table.
+fn entry_reads_gh(open: usize, after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
     let main = "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}";
-    let gh = FakeGh::default()
+    let mut gh = FakeGh::default()
         .on("pulls/7/merge-async", MERGED_ASYNC)
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on(
@@ -1241,10 +1253,10 @@ fn landing_gh(after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
         .on(
             "graphql",
             "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"nodes\":[]}}}}}",
-        )
-        // Open twice: the landing's entry read, then the gate's.
-        .once("pulls/7", &fixture("pr-open.json"))
-        .once("pulls/7", &fixture("pr-open.json"));
+        );
+    for _ in 0..open {
+        gh = gh.once("pulls/7", &fixture("pr-open.json"));
+    }
     after(gh)
         .once("git/ref/heads/main", main)
         .on("pulls/7", &fixture("pr-merged.json"))
@@ -1323,7 +1335,7 @@ async fn a_merge_still_pending_keeps_its_record() {
         .release()
         .await;
     // GitHub merged it meanwhile: the next run finishes the landing without merging again.
-    let gh = landing_gh(|g| g);
+    let gh = merge_once_gh(|g| g);
     gh.rules
         .lock()
         .unwrap()
@@ -1542,7 +1554,7 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
     s.repos = vec!["alpha".into()];
     s.pins = vec![];
     let o = land::LandOpts::default();
-    let gh = landing_gh(|g| {
+    let gh = merge_once_gh(|g| {
         g.push_fail_once("issues/7/comments -f body", "gh: Server Error (HTTP 502)")
     });
     // Ahead of the rule that answers every comments call.
@@ -1725,6 +1737,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         b.send(&note).await.unwrap();
     };
     let run = async || {
+        let pr = crate::gate::fetch_pr(&gh, &s, repo, 7).await.unwrap();
         evaluate(
             &gh,
             &s,
@@ -1732,6 +1745,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
             repo,
             7,
             &head,
+            pr,
             &Opts::default(),
             false,
             None,
@@ -3688,9 +3702,9 @@ async fn a_logged_merge_that_disagrees_stops_the_landing() {
         }
         // GitHub: with no record it reads open, the others merged at HEAD as MERGE.
         let gh = if what == "no record" {
-            landing_gh(|g| g)
+            merge_once_gh(|g| g)
         } else {
-            let gh = landing_gh(|g| g);
+            let gh = merge_once_gh(|g| g);
             put_first(
                 &gh,
                 FakeGh::default().on("pulls/7", &fixture("pr-merged.json")),
@@ -3870,7 +3884,7 @@ async fn a_claim_written_during_the_merge_request_keeps_the_intent() {
     s.repos = vec!["alpha".into()];
     s.pins = vec![];
     let gh = LogRace {
-        gh: landing_gh(|g| g),
+        gh: merge_once_gh(|g| g),
         bus: bus(&h).await,
         merge: "c".repeat(40),
         raced: Default::default(),
@@ -3986,7 +4000,7 @@ async fn a_claim_logged_during_the_gate_stops_it_before_the_intent() {
     s.repos = vec!["alpha".into()];
     s.pins = vec![];
     let gh = LogRace {
-        gh: landing_gh(|g| g),
+        gh: merge_once_gh(|g| g),
         bus: bus(&h).await,
         merge: "c".repeat(40),
         raced: Default::default(),
@@ -4109,7 +4123,7 @@ async fn a_refused_request_then_a_merge_with_no_commit_waits() {
     let mut s = settings();
     s.repos = vec!["alpha".into()];
     s.pins = vec![];
-    let gh = landing_gh(|g| g);
+    let gh = merge_once_gh(|g| g);
     put_first(
         &gh,
         FakeGh::default().fail(
@@ -4500,4 +4514,212 @@ async fn bot_two_concurrent_requests_contend_on_one_lease() {
             .count(),
         1
     );
+}
+
+/// `gh` that, at the first read of the pull request after the merge request (the read
+/// back), lets the landing's lease expire and has the next holder take the lock and act on
+/// the record: `next` writes its accepted intent (`Some`) or finishes the merge, deleting
+/// the record and logging the merge (`None`).
+struct LeaseRace {
+    gh: FakeGh,
+    bus: Bus,
+    next: Option<crate::progress::Progress>,
+    put: std::sync::atomic::AtomicBool,
+    raced: std::sync::atomic::AtomicBool,
+    held: tokio::sync::Mutex<Option<LandLock>>,
+}
+
+impl crate::exec::Gh for LeaseRace {
+    async fn exec(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+    ) -> crate::Result<crate::exec::Output> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let call = args.join(" ");
+        if call.contains("pulls/7/merge-async") {
+            self.put.store(true, SeqCst);
+        } else if call.contains("pulls/7")
+            && !call.contains("pulls/7/")
+            && self.put.load(SeqCst)
+            && !self.raced.swap(true, SeqCst)
+        {
+            let end = Instant::now() + Duration::from_secs(20);
+            let lock = loop {
+                match LandLock::acquire(&self.bus, "alpha", "next", Duration::ZERO).await {
+                    Ok(l) => break l,
+                    Err(Error::Locked(_)) if Instant::now() < end => {
+                        tokio::time::sleep(Duration::from_millis(100)).await
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            match &self.next {
+                Some(p) => crate::progress::write(&self.bus, "alpha", 7, p)
+                    .await
+                    .unwrap(),
+                None => {
+                    log_line(&self.bus, MERGE).await;
+                    crate::progress::delete(&self.bus, "alpha", 7)
+                        .await
+                        .unwrap();
+                }
+            }
+            *self.held.lock().await = Some(lock);
+        }
+        self.gh.exec(args, stdin).await
+    }
+}
+
+/// r6 at 8b13d48e (supplement), P1: the landing's lease expires during the read back after
+/// the merge request and the next holder acts on the record. The former holder confirms
+/// the lease after the read and, having lost it, writes nothing: refused, it does not
+/// delete the next holder's intent; merged, it does not recreate a record the next holder
+/// finished and removed.
+#[tokio::test]
+async fn a_lease_lost_during_the_read_back_writes_nothing() {
+    for refused in [true, false] {
+        let Some(h) = hub() else { return };
+        let a = Bus::connect_url(&h.url, None).await.unwrap();
+        a.provision_with(ProvisionOptions {
+            locks_max_age: Duration::from_secs(1),
+        })
+        .await
+        .unwrap();
+        authored_and_reviewed(&a).await;
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        s.pins = vec![];
+        let open = fixture("pr-open.json");
+        let gh = merge_once_gh(|g| if refused { g.once("pulls/7", &open) } else { g });
+        if refused {
+            put_first(
+                &gh,
+                FakeGh::default().fail(
+                    "pulls/7/merge-async",
+                    "gh: Pull Request is not mergeable (HTTP 405)",
+                ),
+            );
+        }
+        let next = crate::progress::Progress::intent(HEAD);
+        let gh = LeaseRace {
+            gh,
+            bus: Bus::connect_url(&h.url, None).await.unwrap(),
+            next: refused.then(|| next.clone()),
+            put: Default::default(),
+            raced: Default::default(),
+            held: Default::default(),
+        };
+        // Never refreshed in the background: it expires after the bucket's max_age.
+        let held = LandLock::acquire_every(
+            &a,
+            "lock.land.alpha",
+            "former",
+            Duration::ZERO,
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+        let r = land::merge_locked(
+            &gh,
+            &s,
+            &a,
+            "alpha",
+            7,
+            HEAD,
+            &land::LandOpts::default(),
+            &held,
+        )
+        .await;
+        assert!(
+            gh.raced.load(std::sync::atomic::Ordering::SeqCst),
+            "refused {refused}: the race ran"
+        );
+        assert!(
+            matches!(&r, Err(Error::LeaseLost(m))
+                if m.ends_with("stopped before recording the merge request's result for alpha #7")),
+            "refused {refused}: {:?}",
+            r.as_ref().map(|l| l.outcome.line.clone())
+        );
+        assert_eq!(posts(&gh.gh, "pulls/7/merge-async"), 1, "refused {refused}");
+        let rec = crate::progress::read(&a, "alpha", 7).await.unwrap();
+        if refused {
+            assert_eq!(rec, Some(next), "the next holder's intent kept");
+        } else {
+            assert_eq!(rec, None, "no record recreated over the finished landing");
+        }
+        held.release().await;
+        if let Some(l) = gh.held.lock().await.take() {
+            l.release().await;
+        }
+    }
+}
+
+/// r6 at 8b13d48e (supplement), P2: the pull request reads open at the landing's entry and
+/// merged at every read after. The gate decides on the entry read (no read of its own), so
+/// the merge is judged by the shared verdict at the read back: merged as intended with its
+/// commit, CONFIRMED and landed; merged into another base, BLOCKED and not retried. Neither
+/// is a WAIT.
+#[tokio::test]
+async fn a_merge_after_the_entry_read_is_judged_by_the_verdict() {
+    for base in ["main", "release"] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        authored_and_reviewed(&b).await;
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        s.pins = vec![];
+        let gh = merge_once_gh(|g| g);
+        if base == "release" {
+            for r in gh
+                .rules
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .filter(|r| r.0 == "pulls/7" && !r.2)
+            {
+                r.1.stdout = merged_otherwise("another base");
+            }
+        }
+        // Merged already: GitHub refuses the merge request.
+        put_first(
+            &gh,
+            FakeGh::default().fail(
+                "pulls/7/merge-async",
+                "gh: Pull Request is not mergeable (HTTP 405)",
+            ),
+        );
+        let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default())
+            .await
+            .unwrap();
+        let rec = crate::progress::read(&b, "alpha", 7).await.unwrap();
+        if base == "main" {
+            assert_eq!(
+                l.outcome.kind(),
+                crate::gate::Kind::Merged,
+                "{}",
+                l.outcome.line
+            );
+            assert!(l.outcome.satisfied(), "{}", l.outcome.line);
+            let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
+            assert!(
+                log.trim_end().ends_with(&format!("alpha #7 {MERGE}")),
+                "{log}"
+            );
+            assert_eq!(rec, None, "finished");
+        } else {
+            assert_eq!(
+                (l.outcome.kind(), l.outcome.retry),
+                (crate::gate::Kind::Blocked, false),
+                "{}",
+                l.outcome.line
+            );
+            assert!(
+                l.outcome.line.contains("into release"),
+                "{}",
+                l.outcome.line
+            );
+            nothing_landed(&b, &gh, base).await;
+        }
+    }
 }
