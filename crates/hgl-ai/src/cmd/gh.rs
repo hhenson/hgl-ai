@@ -82,6 +82,7 @@ enum BotCmd {
     },
     /// Request one review per exact head.
     Request {
+        #[arg(value_parser = crate::cmd::repo_arg)]
         repo: String,
         pr: u64,
         head: String,
@@ -92,6 +93,7 @@ enum BotCmd {
 
 #[derive(clap::Args)]
 struct TierArgs {
+    #[arg(value_parser = crate::cmd::repo_arg)]
     repo: String,
     pr: u64,
     /// The full 40-character head to classify.
@@ -103,6 +105,7 @@ struct TierArgs {
 
 #[derive(clap::Args)]
 struct PrecheckArgs {
+    #[arg(value_parser = crate::cmd::repo_arg)]
     repo: String,
     pr: u64,
     head: String,
@@ -114,6 +117,7 @@ struct PrecheckArgs {
 #[derive(clap::Args)]
 #[command(group = clap::ArgGroup::new("text").required(true).args(["body", "body_file"]))]
 struct VerdictArgs {
+    #[arg(value_parser = crate::cmd::repo_arg)]
     repo: String,
     pr: u64,
     /// The full 40-character head the verdict is for.
@@ -172,6 +176,7 @@ enum CoordCmd {
 
 #[derive(clap::Args)]
 struct GateArgs {
+    #[arg(value_parser = crate::cmd::repo_arg)]
     repo: String,
     pr: u64,
     /// The full 40-character head the merge is for.
@@ -277,7 +282,7 @@ enum ReleaseCmd {
     Watch {
         sha: String,
         /// Default: `github.release.repo`.
-        #[arg(long)]
+        #[arg(long, value_parser = crate::cmd::repo_arg)]
         repo: Option<String>,
         /// Default: `github.release.event`.
         #[arg(long)]

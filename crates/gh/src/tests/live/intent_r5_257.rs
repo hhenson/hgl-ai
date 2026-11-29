@@ -928,3 +928,409 @@ async fn f16_a_landing_reports_the_record_as_it_is_at_the_end() {
         r.after
     );
 }
+
+// r5's second round on #257 (review 6102568885, at b8b0ef2b): its cases for the eight
+// findings left, each asserting the rule.
+
+/// `gh` that, at the `n`th call whose arguments end with `suffix`: takes `lock`'s landing
+/// lock as a second lander (waiting out the first holder's lease), writes `record`; then
+/// answers as `gh`.
+struct NthCall {
+    gh: FakeGh,
+    bus: Bus,
+    suffix: &'static str,
+    n: usize,
+    lock: Option<&'static str>,
+    record: Option<(&'static str, u64, Progress)>,
+    seen: std::sync::atomic::AtomicUsize,
+    held: tokio::sync::Mutex<Option<LandLock>>,
+}
+
+impl NthCall {
+    fn new(gh: FakeGh, bus: Bus, suffix: &'static str, n: usize) -> NthCall {
+        NthCall {
+            gh,
+            bus,
+            suffix,
+            n,
+            lock: None,
+            record: None,
+            seen: Default::default(),
+            held: Default::default(),
+        }
+    }
+    fn fired(&self) -> bool {
+        self.seen.load(std::sync::atomic::Ordering::SeqCst) >= self.n
+    }
+}
+
+impl crate::exec::Gh for NthCall {
+    async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> crate::Result<Output> {
+        if args.join(" ").ends_with(self.suffix)
+            && self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == self.n
+        {
+            if let Some(repo) = self.lock {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    match LandLock::acquire(&self.bus, repo, "second", Duration::ZERO).await {
+                        Ok(l) => {
+                            *self.held.lock().await = Some(l);
+                            break;
+                        }
+                        Err(Error::Locked(_)) if Instant::now() < deadline => {
+                            tokio::time::sleep(Duration::from_millis(100)).await
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            }
+            if let Some((repo, n, p)) = &self.record {
+                crate::progress::put_for_test(&self.bus, repo, *n, p)
+                    .await
+                    .unwrap();
+            }
+        }
+        self.gh.exec(args, stdin).await
+    }
+}
+
+/// Settings from a configuration whose names differ in case only from the ones used.
+fn mixed_case_settings(f: impl FnOnce(&mut hgl_ai_config::Config)) -> crate::Settings {
+    let mut cfg = hgl_ai_config::Config::new("test");
+    cfg.paths.data_dir = "/nonexistent/hgl-ai-test".into();
+    cfg.github.repos = vec!["alpha".into()];
+    f(&mut cfg);
+    let mut s = crate::Settings::from_config(&cfg).unwrap();
+    s.api_retry = Duration::from_millis(5);
+    s.note_authors.push("octo".into());
+    s
+}
+
+/// F5: a pin source and a gate table spelled `Alpha` are `alpha`'s: its required checks
+/// stay required, whatever spelling asks.
+#[test]
+fn f5_r2_mixed_case_configuration_keeps_checks_and_pins() {
+    let s = mixed_case_settings(|cfg| {
+        cfg.github.pins = vec![hgl_ai_config::github::Pin {
+            path: "hgl-compiler".into(),
+            repo: Some("Alpha".into()),
+            from: None,
+            submodule: None,
+        }];
+        cfg.github.gate.entry("Alpha".into()).or_default().checks = vec!["integration".into()];
+    });
+    assert_eq!(s.pin_sources(), ["alpha"]);
+    for r in ["alpha", "Alpha", "ALPHA"] {
+        assert_eq!(s.gate_rules(r).required_checks, ["integration"], "{r}");
+    }
+    // Two entries that differ only by case are one repository: refused.
+    let mut cfg = hgl_ai_config::Config::new("test");
+    cfg.github.repos = vec!["alpha".into(), "Alpha".into()];
+    assert!(crate::Settings::from_config(&cfg).is_err());
+}
+
+/// F5: with the pin source configured `Alpha`, a merge request that got no answer leaves
+/// the intent owing the pins.
+#[tokio::test]
+async fn f5_r2_a_mixed_case_pin_source_owes_the_pins() {
+    let Some((_h, b, _)) = setup().await else {
+        return;
+    };
+    let s = mixed_case_settings(|cfg| {
+        cfg.github.pins = vec![hgl_ai_config::github::Pin {
+            path: "hgl-compiler".into(),
+            repo: Some("Alpha".into()),
+            from: None,
+            submodule: None,
+        }];
+    });
+    let gh = scripted(answer(false, "", EOF), None, &open());
+    let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+        .await
+        .unwrap();
+    assert_eq!(r.outcome.kind(), G::Wait, "{}", r.outcome.line);
+    let p = record(&b).await.unwrap();
+    assert!(p.sent && p.pins, "{p:?}");
+}
+
+/// F5: a record under the old spelling (`landing.Alpha.7`, NOTES marked) stops the landing
+/// before anything is sent: BLOCKED, no notes, the old record as it was.
+#[tokio::test]
+async fn f5_r2_a_record_under_the_old_spelling_is_blocked() {
+    let Some((_h, b, s)) = setup().await else {
+        return;
+    };
+    let mut old = Progress::recorded(HEAD, Some(MERGE));
+    for k in [
+        crate::progress::LANDED_LOG,
+        crate::progress::MAIN,
+        crate::progress::NOTES,
+    ] {
+        old.mark(k);
+    }
+    crate::progress::put_for_test(&b, "Alpha", 7, &old)
+        .await
+        .unwrap();
+    for asked in ["Alpha", "alpha"] {
+        let gh = merged_late();
+        let r = land::merge_once(&gh, &s, &b, asked, 7, HEAD, &opts(Lander::Controller))
+            .await
+            .unwrap();
+        assert_eq!(r.outcome.kind(), G::Blocked, "{asked}: {}", r.outcome.line);
+        assert!(
+            r.outcome.line.contains("landing.Alpha.7"),
+            "{}",
+            r.outcome.line
+        );
+        assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+    }
+    assert!(landed_notes(&b).await.is_empty());
+    assert_eq!(rec(&b, "Alpha", 7).await, Some(old));
+    assert!(record(&b).await.is_none());
+    assert!(
+        crate::progress::record_exists(&b, "alpha", 7)
+            .await
+            .unwrap()
+    );
+}
+
+/// F5: a `landed.log` line under the old spelling is the same landing's: no second line.
+#[tokio::test]
+async fn f5_r2_a_log_line_under_the_old_spelling_is_not_written_again() {
+    let Some((_h, b, s)) = setup().await else {
+        return;
+    };
+    let line = format!("20260101T000000Z Alpha #7 {MERGE}");
+    store::put_latest(&b, state::KEY_LANDED, &line)
+        .await
+        .unwrap();
+    let r = land::merge_once(
+        &merged_late(),
+        &s,
+        &b,
+        "Alpha",
+        7,
+        HEAD,
+        &opts(Lander::Controller),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.outcome.kind(), G::AlreadyMerged, "{}", r.outcome.line);
+    let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
+    assert_eq!(log.matches(" #7 ").count(), 1, "{log}");
+}
+
+/// F2: the final scan under the wrapper's lock finds a pin pull request closed meanwhile,
+/// and its obsolete intent's delete is fenced by a concurrent write: the sync's error
+/// (LeaseLost), not a WAIT; the record kept.
+#[tokio::test]
+async fn f2_r2_a_fenced_delete_in_the_final_scan_is_the_error() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let head = "d".repeat(40);
+    let mut p = Progress::intent(&head);
+    p.branch = Some("codex/pins-compiler-cccccccc".into());
+    crate::progress::put_for_test(&b, &s.wrapper, 61, &p)
+        .await
+        .unwrap();
+    let pr = |state: &str| {
+        let mut v = crate::testutil::json("pr-open.json");
+        v["number"] = 61.into();
+        v["state"] = state.into();
+        v["head"]["sha"] = head.clone().into();
+        v["head"]["ref"] = "codex/pins-compiler-cccccccc".into();
+        v.to_string()
+    };
+    let gh = pins_current_gh(60, MERGE)
+        .once("hgl-project/pulls/61", &pr("open"))
+        .on("hgl-project/pulls/61", &pr("closed"));
+    let mut gh = NthCall::new(gh, bus(&h).await, "hgl-project/pulls/61", 2);
+    gh.record = Some(("hgl-project", 62, Progress::intent(&head)));
+    let r = crate::pins::sync(&gh, &s, Some(&b), &Default::default(), false).await;
+    assert!(gh.fired());
+    assert!(matches!(r, Err(Error::LeaseLost(_))), "{r:?}");
+    assert_eq!(rec(&b, &s.wrapper, 61).await, Some(p));
+}
+
+/// F12: the hold unreadable right before the hygiene diff: the hub's error, not a BLOCKED
+/// "diff not readable"; the diff is not asked for, no intent written.
+#[tokio::test]
+async fn f12_r2_an_unreadable_hold_is_not_an_unreadable_diff() {
+    let Some((h, b, s)) = setup().await else {
+        return;
+    };
+    let gh = InvalidHoldAt {
+        url: h.url.clone(),
+        gh: entry_reads_gh(1, |g| g),
+        trigger: "pulls/7/files",
+    };
+    let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller)).await;
+    assert!(
+        matches!(r, Err(Error::Bus(_))),
+        "{:?}",
+        r.map(|l| l.outcome.line)
+    );
+    assert!(!gh.gh.calls().iter().any(|c| c.contains("v3.diff")));
+    assert!(record(&b).await.is_none());
+}
+
+/// `gh` that makes the hold unreadable (not UTF-8) at the first call containing `trigger`.
+struct InvalidHoldAt {
+    url: String,
+    gh: FakeGh,
+    trigger: &'static str,
+}
+
+impl crate::exec::Gh for InvalidHoldAt {
+    async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> crate::Result<Output> {
+        if args.join(" ").contains(self.trigger) {
+            let raw = async_nats::connect(&self.url).await.unwrap();
+            async_nats::jetstream::new(raw)
+                .get_key_value(hgl_ai_proto::KV_STATE)
+                .await
+                .unwrap()
+                .put(state::KEY_HOLD, vec![0xff].into())
+                .await
+                .unwrap();
+        }
+        self.gh.exec(args, stdin).await
+    }
+}
+
+/// F13: the merge request got no answer; the read back shows the merge, its commit with it;
+/// the lease is lost during that read: PARTIAL with the commit shown, not a bare error.
+#[tokio::test]
+async fn f13_r2_a_merge_the_read_back_shows_survives_a_lost_lease() {
+    let Some((h, b, s)) = short_lease_hub().await else {
+        return;
+    };
+    let mut gh = NthCall::new(
+        scripted(answer(false, "", EOF), None, &fixture("pr-merged.json")),
+        Bus::connect_url(&h.url, None).await.unwrap(),
+        "repos/hhenson/alpha/pulls/7",
+        2,
+    );
+    gh.lock = Some("alpha");
+    let l = LandLock::acquire_every(
+        &b,
+        "lock.land.alpha",
+        "first",
+        Duration::ZERO,
+        Duration::from_secs(100),
+    )
+    .await
+    .unwrap();
+    let r = land::merge_locked(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller), &l).await;
+    assert!(gh.fired());
+    let r = r.expect("evidenced: an outcome");
+    assert_eq!(r.outcome.kind(), G::Partial, "{}", r.outcome.line);
+    assert_eq!(r.outcome.merge_commit(), Some(MERGE), "{}", r.outcome.line);
+    l.release().await;
+    if let Some(l) = gh.held.lock().await.take() {
+        l.release().await;
+    }
+}
+
+/// F13: merged as intended with its commit not shown, then a read that fails (HTTP 503):
+/// PARTIAL, not the bare 503.
+#[tokio::test]
+async fn f13_r2_a_merge_seen_before_a_failed_read_is_partial() {
+    let Some((_h, b, s)) = setup().await else {
+        return;
+    };
+    let mut pr = crate::testutil::json("pr-merged.json");
+    pr["merge_commit_sha"] = serde_json::Value::Null;
+    let gh = FakeGh::default()
+        .once("pulls/7", &pr.to_string())
+        .fail("pulls/7", "gh: Service Unavailable (HTTP 503)");
+    let mut o = opts(Lander::Controller);
+    o.interval = Duration::from_millis(2);
+    o.timeout = Duration::from_millis(300);
+    let l = land::land(&gh, &s, &b, "alpha", 7, HEAD, &o).await.unwrap();
+    assert_eq!(l.outcome.kind(), G::Partial, "{}", l.outcome.line);
+    assert!(l.outcome.line.contains("503"), "{}", l.outcome.line);
+}
+
+/// F13: asked for head B, the stored intent and the merged pull request naming A, a hold to
+/// the deadline: PARTIAL about A, the head the evidence is about.
+#[tokio::test]
+async fn f13_r2_the_evidence_names_the_head_merged() {
+    let Some((h, b, s)) = setup().await else {
+        return;
+    };
+    put(&b, &Progress::intent(HEAD)).await;
+    let mut pr = crate::testutil::json("pr-merged.json");
+    pr["merge_commit_sha"] = serde_json::Value::Null;
+    let gh = HoldAt {
+        gh: FakeGh::default().on("pulls/7", &pr.to_string()),
+        bus: bus(&h).await,
+        trigger: "pulls/7",
+        fired: Default::default(),
+    };
+    let asked = "b".repeat(40);
+    let mut o = opts(Lander::Controller);
+    o.interval = Duration::from_millis(2);
+    o.timeout = Duration::from_millis(250);
+    let l = land::land(&gh, &s, &b, "alpha", 7, &asked, &o)
+        .await
+        .unwrap();
+    assert_eq!(l.outcome.kind(), G::Partial, "{}", l.outcome.line);
+    assert_eq!(l.outcome.head(), HEAD);
+}
+
+/// F14: a checkpoint made before bodies were recorded (`notes_at`, no `landed_body`), its
+/// notes delivered, then the title changed: the retry finds the delivered body and sends
+/// no copies.
+#[tokio::test]
+async fn f14_r2_a_legacy_checkpoint_resends_the_delivered_body() {
+    let Some((_h, b, s)) = setup().await else {
+        return;
+    };
+    let mut p = Progress::recorded(HEAD, Some(MERGE));
+    for k in [crate::progress::LANDED_LOG, crate::progress::MAIN] {
+        p.mark(k);
+    }
+    put(&b, &p).await;
+    fault(&b, "notes-done", true).await;
+    let r = land::merge_once(
+        &merged_late(),
+        &s,
+        &b,
+        "alpha",
+        7,
+        HEAD,
+        &opts(Lander::Controller),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.outcome.kind(), G::Partial, "{}", r.outcome.line);
+    let n = landed_notes(&b).await.len();
+    assert!(n > 0);
+    fault(&b, "notes-done", false).await;
+    // The checkpoint as `main` writes it: the stamp, no body.
+    let mut legacy = record(&b).await.unwrap();
+    assert!(legacy.notes_at.is_some());
+    legacy.landed_body = None;
+    put(&b, &legacy).await;
+    let mut pr = crate::testutil::json("pr-merged.json");
+    pr["title"] = "Changed after first delivery".into();
+    let gh = entry_reads_gh(0, |gh| gh.on("pulls/7", &pr.to_string()));
+    let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+        .await
+        .unwrap();
+    assert!(r.outcome.is_landed(), "{}", r.outcome.line);
+    assert_eq!(landed_notes(&b).await.len(), n, "no copies");
+    let inputs = gh.inputs.lock().unwrap().clone();
+    assert!(
+        !inputs
+            .iter()
+            .any(|(_, i)| i.contains("Changed after first delivery"))
+            && !gh
+                .calls()
+                .iter()
+                .any(|c| c.contains("Changed after first delivery")),
+        "{:?}",
+        gh.calls()
+    );
+}

@@ -115,3 +115,11 @@ impl<G: Gh> Gh for Checked<'_, G> {
 pub fn stopped(e: &Error) -> bool {
     matches!(e, Error::Held { .. } | Error::LeaseLost(_))
 }
+
+/// Whether `e` is no answer of GitHub's: a call the guard stopped, or the hub failing while
+/// the guard read the hold or the lease (`gh` itself never gives a hub error). A caller that
+/// turns GitHub's failures into a verdict propagates these instead (r5's F12 at b8b0ef2b on
+/// #257).
+pub fn not_github(e: &Error) -> bool {
+    stopped(e) || matches!(e, Error::Bus(_))
+}

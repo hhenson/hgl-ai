@@ -84,6 +84,24 @@ mod tests {
         Seat::new(s).unwrap()
     }
 
+    /// hgl-ai#257: a note's repository, a task's and a receipt's are read and written as
+    /// their one key, so `Alpha` and `alpha` are one repository wherever they are compared.
+    #[test]
+    fn repository_names_have_one_key() {
+        let mut n = Note::new(seat("w1"), seat("controller"), Kind::Ready, "x");
+        n.repo = Some("Alpha".into());
+        let j = serde_json::to_string(&n).unwrap();
+        assert!(j.contains("\"repo\":\"alpha\""), "{j}");
+        let back: Note = serde_json::from_str(&j.replace("\"alpha\"", "\"ALPHA\"")).unwrap();
+        assert_eq!(back.repo.as_deref(), Some("alpha"));
+        let mut lower = n.clone();
+        lower.repo = Some("alpha".into());
+        assert_eq!(n.msg_id(), lower.msg_id());
+        let t: TaskKey = serde_json::from_str(r#"{"repo":"HGL-AI","issue":7}"#).unwrap();
+        assert_eq!(t.repo, "hgl-ai");
+        assert_eq!(repo_key("Hgl_Spec"), "hgl_spec");
+    }
+
     #[test]
     fn lock_records_without_a_token_still_parse() {
         let old: LockRecord =

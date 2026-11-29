@@ -56,7 +56,7 @@ struct SendArgs {
     #[arg(long, default_value = "normal")]
     priority: NotePriority,
     /// Repository name, such as hgl-compiler.
-    #[arg(long, value_name = "REPO")]
+    #[arg(long, value_name = "REPO", value_parser = crate::cmd::repo_arg)]
     repo: Option<String>,
     /// Issue or pull request number.
     #[arg(long, value_name = "N")]

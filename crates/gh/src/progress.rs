@@ -179,7 +179,19 @@ pub async fn read(bus: &Bus, repo: &str, pr: u64) -> Result<Option<Progress>> {
 /// that cannot be read, its bytes UTF-8 or not ([`Bus::state_exists`], not decoded). Reads
 /// that key only and changes nothing; only a store failure is `Err`.
 pub async fn record_exists(bus: &Bus, repo: &str, pr: u64) -> Result<bool> {
-    Ok(bus.state_exists(&key(repo, pr)).await?)
+    Ok(bus.state_exists(&key(repo, pr)).await? || legacy_key(bus, repo, pr).await?.is_some())
+}
+
+/// A landing record of `repo #pr` under another spelling of `repo` (`landing.Alpha.7`,
+/// written before repository names had one key): the same pull request's, never adopted or
+/// rewritten by a tool. Its landing is BLOCKED until it is moved by hand (hgl-ai#257).
+pub async fn legacy_key(bus: &Bus, repo: &str, pr: u64) -> Result<Option<String>> {
+    let want = key(repo, pr);
+    Ok(bus
+        .state_keys("landing.")
+        .await?
+        .into_iter()
+        .find(|k| *k != want && k.eq_ignore_ascii_case(&want)))
 }
 
 /// Write the record, fenced by the landing lock ([`LandLock::record_write`]): refused once
@@ -241,7 +253,7 @@ pub(crate) async fn delete_for_test(bus: &Bus, repo: &str, pr: u64) -> Result<()
 
 /// Whether `landed.log` holds a line for `repo #pr` (at `merge`, when given).
 pub fn log_has(log: &str, repo: &str, pr: u64, merge: Option<&str>) -> bool {
-    log_merges(log, repo, pr).any(|m| merge.is_none_or(|want| m == want))
+    log_merges(log, repo, pr).any(|m| merge.is_none_or(|want| m.eq_ignore_ascii_case(want)))
 }
 
 /// The merge commit of the newest `landed.log` line for `repo #pr`.
@@ -254,12 +266,13 @@ pub fn log_merges_of(log: &str, repo: &str, pr: u64) -> Vec<String> {
     log_merges(log, repo, pr).map(String::from).collect()
 }
 
-/// The merge commits of the `landed.log` lines for `repo #pr`, oldest first.
+/// The merge commits of the `landed.log` lines for `repo #pr`, oldest first. A line written
+/// before repository names had one key (`Alpha #7`) is `alpha #7`'s (hgl-ai#257).
 fn log_merges<'a>(log: &'a str, repo: &'a str, pr: u64) -> impl Iterator<Item = &'a str> {
     let number = format!("#{pr}");
     log.lines().filter_map(move |l| {
         let w: Vec<&str> = l.split_whitespace().collect();
-        (w.len() >= 4 && w[1] == repo && w[2] == number).then(|| w[3])
+        (w.len() >= 4 && w[1].eq_ignore_ascii_case(repo) && w[2] == number).then(|| w[3])
     })
 }
 

@@ -182,7 +182,10 @@ fn regexes(what: &str, v: &[String]) -> Result<Vec<Regex>> {
 
 impl Settings {
     pub fn from_config(cfg: &Config) -> Result<Settings> {
-        let g = &cfg.github;
+        // Every repository name in its one key, whatever built `cfg` (hgl-ai#257).
+        let mut canonical = cfg.github.clone();
+        canonical.canonicalise().map_err(invalid)?;
+        let g = &canonical;
         let dur = |what: &str, s: &str| {
             parse_duration(s).ok_or_else(|| invalid(format!("{what}: duration {s:?}")))
         };
@@ -266,6 +269,7 @@ impl Settings {
 
     /// The compiled gate rules of `repo`.
     pub fn gate_rules(&self, repo: &str) -> GateRules {
+        let repo = &self.repo_name(repo);
         let r = self.gates.get(repo).cloned().unwrap_or_default();
         let mut global_paths = self.global_paths.clone();
         global_paths.extend(r.global_paths.iter().cloned());
@@ -291,6 +295,7 @@ impl Settings {
     /// coordinator_lands`). Never for a repository the owner merges (a specification
     /// repository, `github.spec_repos` included), whatever the configuration says.
     pub fn coordinator_lands(&self, repo: &str) -> bool {
+        let repo = &self.repo_name(repo);
         !hgl_ai_config::github::owner_merged(repo, &self.spec_repos)
             && self.gates.get(repo).is_some_and(|g| g.coordinator_lands)
     }
@@ -318,17 +323,11 @@ impl Settings {
         out
     }
 
-    /// The one spelling of `repo` its records, locks and pins are keyed by. GitHub resolves
-    /// a repository's name whatever its case, so `ALPHA` is `alpha`: the configured spelling
-    /// (the wrapper, `repos`, a pin's source), else the name in lower case (r5's finding 5 on
-    /// #257).
+    /// `repo`'s one key ([`hgl_ai_proto::repo_key`]), as every configured name already is
+    /// ([`hgl_ai_config::Github::canonicalise`]): records, locks, pins and gate rules are
+    /// keyed by it (r5's finding 5 on #257).
     pub fn repo_name(&self, repo: &str) -> String {
-        std::iter::once(self.wrapper.as_str())
-            .chain(self.repos.iter().map(String::as_str))
-            .chain(self.pins.iter().filter_map(|p| p.repo.as_deref()))
-            .find(|r| r.eq_ignore_ascii_case(repo))
-            .map(String::from)
-            .unwrap_or_else(|| repo.to_ascii_lowercase())
+        hgl_ai_proto::repo_key(repo)
     }
 }
 

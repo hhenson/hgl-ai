@@ -3,6 +3,7 @@ use super::*;
 /// A repository and issue (or pull request) number: the unit a worktree belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TaskKey {
+    #[serde(with = "crate::repo_serde")]
     pub repo: String,
     pub issue: u64,
 }
@@ -16,6 +17,7 @@ impl fmt::Display for TaskKey {
 /// Review receipt (PROTO-19), carried as JSON in a `receipt` note's body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewReceipt {
+    #[serde(with = "crate::repo_serde")]
     pub repo: String,
     pub pr: u64,
     pub head: String,

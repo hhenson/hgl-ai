@@ -428,9 +428,20 @@ pub async fn get_pages<G: Gh>(gh: &G, path: &str) -> Result<Vec<Value>> {
         let t = text(gh, s(&["api", "--include", &p])).await?;
         let (headers, body) = split_included(&t);
         pages.extend(parse_stream(path, body)?);
-        next = headers
-            .and_then(next_link)
-            .filter(|n| origin_of(n) == Some(origin.as_str()));
+        next = headers.and_then(next_link);
+        // A next page that is not followed leaves the read incomplete: a failed read, never
+        // the pages so far as the whole (r5's F11 at b8b0ef2b on #257).
+        if let Some(n) = &next
+            && origin_of(n) != Some(origin.as_str())
+        {
+            return Err(Error::Response {
+                what: path.into(),
+                msg: format!(
+                    "the next page is elsewhere ({}); not followed",
+                    n.chars().take(80).collect::<String>()
+                ),
+            });
+        }
     }
     Ok(pages)
 }
@@ -567,6 +578,12 @@ pub async fn graphql<G: Gh>(
     // 11 on #257): `$endCursor` from the page before.
     let mut all = Vec::new();
     let mut cursor: Option<String> = None;
+    // The cursors asked for, the caller's first one included.
+    let mut seen: Vec<String> = vars
+        .iter()
+        .filter(|(k, _)| *k == "endCursor")
+        .map(|(_, c)| c.clone())
+        .collect();
     loop {
         if all.len() >= MAX_PAGES {
             return Err(Error::Response {
@@ -582,8 +599,28 @@ pub async fn graphql<G: Gh>(
         let pages = graphql_page(gh, query, &vars).await?;
         let next = pages.last().and_then(page_info);
         all.extend(pages);
+        // A next page that cannot be asked for (no cursor, or one already asked) leaves the
+        // read incomplete: a failed read (r5's F11 at b8b0ef2b on #257).
         match next {
-            Some((true, Some(c))) if paginate && cursor.as_ref() != Some(&c) => cursor = Some(c),
+            Some((true, c)) if paginate => match c {
+                Some(c) if !seen.contains(&c) => {
+                    seen.push(c.clone());
+                    cursor = Some(c);
+                }
+                c => {
+                    return Err(Error::Response {
+                        what: "graphql".into(),
+                        msg: format!(
+                            "hasNextPage with {}; the read is incomplete",
+                            if c.is_some() {
+                                "a cursor already read"
+                            } else {
+                                "no cursor"
+                            }
+                        ),
+                    });
+                }
+            },
             _ => return Ok(all),
         }
     }
@@ -762,14 +799,30 @@ mod tests {
                 "--include https://api.github.com/repositories/5/issues?page=2",
                 &included("[2]", Some("https://elsewhere.example/issues?page=3")),
             );
-        let pages = get_pages(&gh, "repos/o/r/issues").await.unwrap();
-        assert_eq!(pages, vec![serde_json::json!([1]), serde_json::json!([2])]);
+        // r5's F11 at b8b0ef2b: a next page off GitHub is not followed, and the read is
+        // incomplete: an error, not the pages so far.
+        let e = get_pages(&gh, "repos/o/r/issues").await.unwrap_err();
+        assert!(e.to_string().contains("not followed"), "{e}");
         assert_eq!(
             gh.calls().len(),
             2,
             "not followed off GitHub: {:?}",
             gh.calls()
         );
+        let gh = fake::FakeGh::default()
+            .once(
+                "--include repos/o/r/issues",
+                &included(
+                    "[1]",
+                    Some("https://api.github.com/repositories/5/issues?page=2"),
+                ),
+            )
+            .once(
+                "--include https://api.github.com/repositories/5/issues?page=2",
+                &included("[2]", None),
+            );
+        let pages = get_pages(&gh, "repos/o/r/issues").await.unwrap();
+        assert_eq!(pages, vec![serde_json::json!([1]), serde_json::json!([2])]);
         // A runner that prints no headers: one page.
         let gh = fake::FakeGh::default().on("--include", "[1][2]");
         assert_eq!(get_list(&gh, "p").await.unwrap().len(), 2);
@@ -790,6 +843,16 @@ mod tests {
         let calls = gh.calls();
         assert_eq!(calls.len(), 3, "{calls:?}");
         assert!(calls[0].contains("endCursor=c0") && !calls[1].contains("endCursor=c0"));
+        // A next page with no cursor, or one already asked for: incomplete, an error.
+        let gh = fake::FakeGh::default().on(
+            "graphql",
+            "{\"data\":{\"r\":{\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":null}}}}",
+        );
+        assert!(graphql(&gh, "query Q{x}", &[], true).await.is_err());
+        let gh = fake::FakeGh::default().on("graphql", &page(true, "c1"));
+        let e = graphql(&gh, "query Q{x}", &[], true).await.unwrap_err();
+        assert!(e.to_string().contains("already read"), "{e}");
+        assert_eq!(gh.calls().len(), 2, "no page twice: {:?}", gh.calls());
         // Not paginated: one request.
         let gh = fake::FakeGh::default().on("graphql", &page(true, "c1"));
         assert_eq!(

@@ -1467,7 +1467,7 @@ async fn fill<G: Gh>(
             // A read the guard stopped is no answer of GitHub's: not a diff that cannot be
             // read (r5's finding 12 on #257).
             match d {
-                Err(e) if crate::guard::stopped(&e) => return Err(e),
+                Err(e) if crate::guard::not_github(&e) => return Err(e),
                 d => f.diff = Some(d.map_err(|e| e.to_string())),
             }
         }
@@ -1763,15 +1763,30 @@ async fn merge_step<G: Gh>(
     // read that failed (the hold's own included): reported merged, the merge is evidenced
     // (rule 0a): PARTIAL; else a hold is HOLD (r5's finding 13 on #257).
     let reported = matches!(res, Merge::Merged { .. });
-    let evidenced = |e: Error| {
+    // The merge evidenced so far: GitHub reported it (at this head, no commit yet), or the
+    // read back shows the pull request merged as intended (its head, its commit). It is
+    // carried into every failure after it: PARTIAL about that head (r5's F13 at b8b0ef2b on
+    // #257).
+    let evidenced = |seen: Option<(String, Option<String>)>, e: Error| {
         let left = left_of(None, opts.after, &s.wrapper);
-        Outcome::partial(repo, number, head, None, &left, e)
+        let (h, m) = seen.unwrap_or((head.to_string(), None));
+        Outcome::partial(repo, number, &h, m.as_deref(), &left, e)
     };
     let after = match read_back(gh, s, bus, repo, number, reported).await {
-        Err(e) if reported => return evidenced(e),
+        Err(e) if reported => return evidenced(None, e),
         Err(Error::Held { until, .. }) => return held(&until),
         after => after,
     };
+    let shown = after
+        .as_ref()
+        .ok()
+        .filter(|p| p.merged && p.base == "main" && p.head.eq_ignore_ascii_case(head))
+        .map(|p| {
+            (
+                p.head.clone(),
+                p.merge_commit.clone().filter(|m| !m.is_empty()),
+            )
+        });
     // Read point 3: the pull request, then the lease confirmed ours, then the record and
     // `landed.log`, then the verdict, then the change (fenced).
     if let Some(l) = lock
@@ -1781,7 +1796,11 @@ async fn merge_step<G: Gh>(
             ))
             .await
     {
-        return if reported { evidenced(e) } else { Err(e) };
+        return if reported || shown.is_some() {
+            evidenced(shown, e)
+        } else {
+            Err(e)
+        };
     }
     let (v, record) = landing::assess_read(bus, repo, number, head, after, put).await;
     let (v, obsolete) = intent::resolve(opts.by, v, record.as_ref(), None);
@@ -3417,7 +3436,8 @@ mod tests {
             )
             .on(
                 "graphql",
-                &fixture("threads-page2.json").replace("false", "true"),
+                &fixture("threads-page2.json")
+                    .replace("\"isResolved\": false", "\"isResolved\": true"),
             );
         let o = read_then_evaluate(
             &gh,

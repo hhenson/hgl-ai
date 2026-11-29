@@ -245,7 +245,8 @@ pub async fn request<G: Gh>(
     let (out, shown) = match g.gh_send_json(gh, "PUT", &path, &body(head)).await? {
         Ok(r) => r,
         // Stopped by the check before the call: not sent.
-        Err(e) if crate::guard::stopped(&e) => return Err(e),
+        // Or the guard's hub read failed: not sent either.
+        Err(e) if crate::guard::not_github(&e) => return Err(e),
         // `gh` did not start, or gave no answer in time: the request may have left.
         Err(e) => {
             return done(Merge::NoAnswer {
@@ -407,7 +408,7 @@ pub async fn poll<G: Gh>(
                     until,
                 };
             }
-            Err(e @ Error::LeaseLost(_)) => {
+            Err(e @ (Error::LeaseLost(_) | Error::Bus(_))) => {
                 return pending(format!("{poll}: {}", bounded(&e.to_string())), None);
             }
             // Not retried: waiting does not cure them; the merge may still happen.

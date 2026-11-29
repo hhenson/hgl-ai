@@ -113,3 +113,39 @@ pub const CONSOLE: &str = "console";
 
 /// Names no configured seat may take.
 pub const RESERVED_SEATS: [&str; 4] = [BROADCAST, OWNER, CONSOLE, SCREEN];
+
+/// A repository's one key: its name in lower case. GitHub resolves a repository's name
+/// whatever its case, so every record, lock, pin and comparison takes this spelling, made
+/// where the name comes in (the configuration, a command line, a note, GitHub's answer).
+pub fn repo_key(repo: &str) -> String {
+    repo.to_ascii_lowercase()
+}
+
+/// Serde for a repository name field: read and written as its [`repo_key`].
+pub mod repo_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &str, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&super::repo_key(v))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        String::deserialize(d).map(|r| super::repo_key(&r))
+    }
+
+    /// The same for an optional name.
+    pub mod opt {
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        pub fn serialize<S: Serializer>(v: &Option<String>, s: S) -> Result<S::Ok, S::Error> {
+            match v {
+                Some(r) => s.serialize_some(&super::super::repo_key(r)),
+                None => s.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+            Option::<String>::deserialize(d).map(|r| r.map(|r| super::super::repo_key(&r)))
+        }
+    }
+}

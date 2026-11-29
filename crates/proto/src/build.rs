@@ -220,6 +220,7 @@ pub struct Tests {
 pub struct Summary {
     pub v: u32,
     pub id: String,
+    #[serde(with = "crate::repo_serde")]
     pub repo: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
@@ -273,6 +274,7 @@ pub struct Summary {
 pub struct BuildJob {
     pub v: u32,
     pub id: String,
+    #[serde(with = "crate::repo_serde")]
     pub repo: String,
     pub head: String,
     /// Merge `head` onto this branch or commit first.
