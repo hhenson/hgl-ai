@@ -893,7 +893,7 @@ pub fn access_table() -> Vec<Row> {
         ),
         row(
             keys(KV_SCREEN, SCREEN_LOG_KEYS),
-            [No, No, No, No, No, W, R, No],
+            [No, No, No, No, No, RW, R, No],
         ),
         row(keys(KV_PRECHECK, "rules"), [R, R, R, No, No, R, No, RW]),
         row(

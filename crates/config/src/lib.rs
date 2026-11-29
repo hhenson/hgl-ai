@@ -64,6 +64,9 @@ pub struct Config {
     pub models: BTreeMap<Family, TierModels>,
     #[serde(default, rename = "seat")]
     pub seats: Vec<SeatConfig>,
+    /// Tool-free controller screen, served by `bridge run --seat screen`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<Screen>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<Server>,
     /// The owner's console (hub host only; docs/owner.md).
@@ -205,6 +208,9 @@ pub struct Github {
         skip_serializing_if = "github::is_controller"
     )]
     pub controller: String,
+    /// Attach the screen's durable inbox to this controller's note subjects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_intake: Option<Seat>,
     /// How long the oldest unread controller note may wait before the coordinator alerts.
     #[serde(
         default = "default_controller_inbox_overdue",
@@ -335,6 +341,7 @@ impl Default for Github {
             review_bot: github::review_bot(),
             note_authors: Vec::new(),
             controller: github::controller(),
+            screen_intake: None,
             controller_inbox_overdue: default_controller_inbox_overdue(),
             coord_seat: github::coord_seat(),
             coord_interval: github::coord_interval(),
@@ -426,6 +433,33 @@ pub struct SeatConfig {
     /// without it a controller is interactive (PROTO-6). Only for role `controller`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub headless: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Screen {
+    pub credential_file: String,
+    #[serde(default = "screen_bindings")]
+    pub bindings: Vec<Binding>,
+}
+
+fn screen_bindings() -> Vec<Binding> {
+    vec![
+        Binding {
+            runtime: Runtime::Codex,
+            family: None,
+            tier: None,
+            model: Some("gpt-6.1-terra".into()),
+            effort: Some("low".into()),
+        },
+        Binding {
+            runtime: Runtime::Claude,
+            family: None,
+            tier: Some(Tier::Fast),
+            model: None,
+            effort: None,
+        },
+    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -597,6 +631,7 @@ impl Config {
             github: Github::default(),
             models: default_models(),
             seats: Vec::new(),
+            screen: None,
             server: None,
             console: None,
             slack: None,
@@ -703,6 +738,26 @@ impl Config {
             }
         }
         self.controller()?;
+        if self
+            .github
+            .screen_intake
+            .as_ref()
+            .is_some_and(|s| !s.is_screen())
+        {
+            return Err(ConfigError::Invalid(
+                "github.screen_intake: expected `screen`".into(),
+            ));
+        }
+        if let Some(screen) = &self.screen {
+            if screen.credential_file.trim().is_empty() || screen.bindings.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "screen needs a credential file and at least one binding".into(),
+                ));
+            }
+            for binding in &screen.bindings {
+                self.resolve(binding).map_err(ConfigError::Invalid)?;
+            }
+        }
         github::validate_pins(&self.github.pins).map_err(ConfigError::Invalid)?;
         github::validate_gates(&self.github.gate).map_err(ConfigError::Invalid)?;
         if !parse_duration(&self.github.controller_inbox_overdue).is_some_and(|d| !d.is_zero()) {
@@ -783,6 +838,15 @@ impl Config {
             return Err(invalid(format!("`{s}` is reserved by the protocol")));
         }
         Ok(s)
+    }
+
+    /// Whose original inbox subjects the shadow screen receives.
+    pub fn screen_controller(&self) -> Result<Option<Seat>> {
+        self.github
+            .screen_intake
+            .as_ref()
+            .map(|_| self.controller())
+            .transpose()
     }
 
     pub fn controller_inbox_overdue(&self) -> Duration {

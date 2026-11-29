@@ -504,6 +504,15 @@ impl Bus {
 
     /// [`Bus::provision`] with explicit settings.
     pub async fn provision_with(&self, opts: ProvisionOptions) -> Result<()> {
+        self.provision_for(opts, None).await
+    }
+
+    /// Provision the hub and its optional shadow subscription in one pass.
+    pub async fn provision_for(
+        &self,
+        opts: ProvisionOptions,
+        screen_controller: Option<&Seat>,
+    ) -> Result<()> {
         self.js
             .create_or_update_stream(stream::Config {
                 name: STREAM_NOTES.to_string(),
@@ -520,8 +529,7 @@ impl Bus {
             })
             .await
             .map_err(|e| nats(&format!("provisioning stream {STREAM_NOTES}"), e))?;
-        self.create_inbox_consumer(&Seat::screen(), InboxOptions::default())
-            .await?;
+        self.provision_screen_inbox(screen_controller).await?;
         self.js
             .create_or_update_stream(stream::Config {
                 name: STREAM_OWNER.to_string(),
@@ -738,9 +746,21 @@ impl Bus {
 
     /// Send a note keyed by its source event when the note contents alone are not unique.
     pub async fn send_with_id(&self, note: &Note, msg_id: &str) -> Result<SendReceipt> {
+        self.publish_note(note, msg_id, None).await
+    }
+
+    async fn publish_note(
+        &self,
+        note: &Note,
+        msg_id: &str,
+        expected: Option<u64>,
+    ) -> Result<SendReceipt> {
         let payload = encode_note(note)?;
         let subject = note.subject();
-        let publish = Publish::build().payload(payload.into()).message_id(msg_id);
+        let mut publish = Publish::build().payload(payload.into()).message_id(msg_id);
+        if let Some(seq) = expected {
+            publish = publish.expected_last_subject_sequence(seq);
+        }
         let ack = self
             .guarded(&subject, async {
                 self.js
@@ -794,6 +814,32 @@ impl Bus {
         seat: &Seat,
         opts: InboxOptions,
     ) -> Result<jetstream::consumer::Consumer<pull::Config>> {
+        self.configure_inbox(seat, opts, None).await
+    }
+
+    /// A second durable consumer of the controller's original notes. The two inboxes
+    /// consume the same stored message independently, including during a screen outage.
+    pub async fn provision_screen_inbox(&self, controller: Option<&Seat>) -> Result<()> {
+        self.configure_inbox(&Seat::screen(), InboxOptions::default(), controller)
+            .await
+            .map(drop)
+    }
+
+    async fn configure_inbox(
+        &self,
+        seat: &Seat,
+        opts: InboxOptions,
+        controller: Option<&Seat>,
+    ) -> Result<jetstream::consumer::Consumer<pull::Config>> {
+        let mut filters = vec![
+            seat.subject(),
+            seat.owner_subject(),
+            seat.screen_subject(),
+            Seat::broadcast().subject(),
+        ];
+        if let Some(controller) = controller {
+            filters.extend([controller.subject(), controller.owner_subject()]);
+        }
         let stream = self
             .js
             .get_stream(STREAM_NOTES)
@@ -807,12 +853,9 @@ impl Bus {
                 ack_policy: AckPolicy::Explicit,
                 ack_wait: opts.ack_wait,
                 max_deliver: opts.max_deliver,
-                filter_subjects: vec![
-                    seat.subject(),
-                    seat.owner_subject(),
-                    seat.screen_subject(),
-                    Seat::broadcast().subject(),
-                ],
+                filter_subjects: filters,
+                // One outstanding note makes the intake cursor restartable.
+                max_ack_pending: if seat.is_screen() { 1 } else { 0 },
                 ..Default::default()
             })
             .await
@@ -1739,13 +1782,22 @@ impl Inbox {
                 seq,
                 delivered,
                 note,
+                published_at: chrono::DateTime::from_timestamp(
+                    info.published.unix_timestamp(),
+                    info.published.nanosecond(),
+                )
+                .expect("JetStream timestamp is in range"),
                 handle: Some(Handle {
                     msg,
                     client: self.client.clone(),
                 }),
             })),
             Err(reason) => {
-                tracing::warn!(seat = %self.seat, seq, subject = %msg.subject, "terminating a malformed note: {reason}");
+                if self.seat.is_screen() {
+                    tracing::warn!(seq, "terminating malformed screen intake");
+                } else {
+                    tracing::warn!(seat = %self.seat, seq, subject = %msg.subject, "terminating a malformed note: {reason}");
+                }
                 msg.ack_with(AckKind::Term)
                     .await
                     .map_err(|e| nats("terminating a malformed note", e))?;
@@ -1880,6 +1932,7 @@ pub struct Delivery {
     /// How many times JetStream has delivered it, this one included.
     pub delivered: u64,
     pub note: Note,
+    pub published_at: chrono::DateTime<chrono::Utc>,
     handle: Option<Handle>,
 }
 
@@ -1891,6 +1944,7 @@ impl Delivery {
             seq,
             delivered,
             note,
+            published_at: chrono::Utc::now(),
             handle: None,
         }
     }

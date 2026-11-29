@@ -192,6 +192,17 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   bridge labels these messages “From the screen, not a ruling.” Hub provisioning
   creates `inbox-screen` so the screen can pull and acknowledge its intake.
 
+  Set `[github] screen_intake = "screen"` on the hub and provision it to attach
+  that inbox to the controller's ordinary and owner note subjects. Each inbox
+  acknowledges independently. The original keeps its recipient and stream
+  sequence, including when the screen is offline.
+
+  In shadow the screen records `log.<sequence>` and sends a digest to the
+  controller after ten items or ten minutes. Each row carries the original
+  sequence, kind, sender, and proposed action. A hub outbox recovers a digest
+  interrupted during publication. The screen forwards receipts, sensitive
+  requests, replies on previously answered matters, notes ten minutes old,
+  and issue notes without a recent complete non-security label observation.
 ## 5. Worktrees
 
 - **PROTO-12 — The bridge owns worktrees.** On `assign` or `review` the

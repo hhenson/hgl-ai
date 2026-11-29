@@ -1,6 +1,75 @@
 use super::*;
 
 #[tokio::test]
+async fn shadow_intake_and_digest_use_scoped_grants_on_both_layouts() {
+    for accounts in [false, true] {
+        let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
+            return;
+        };
+        let admin = hub.bus("hub-admin").await;
+        let controller = seat("tier-two");
+        admin.provision().await.unwrap();
+        admin
+            .provision_screen_inbox(Some(&controller))
+            .await
+            .unwrap();
+        let screen = hub.bus("screen").await;
+        let seat_bus = hub.bus("build-1").await;
+        let mut original_inbox = seat_bus.inbox(&controller).await.unwrap();
+        let mut intake = screen.inbox(&Seat::screen()).await.unwrap();
+        let original = Note::new(seat("w5"), controller.clone(), Kind::Note, "Progress");
+        let seq = seat_bus.send(&original).await.unwrap().seq;
+        let found = intake
+            .fetch(1, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(found.seq, seq);
+        assert_eq!(found.note, original);
+        found.ack().await.unwrap();
+        let unchanged = original_inbox
+            .fetch(1, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(unchanged.seq, seq);
+        assert_eq!(unchanged.note, original);
+        unchanged.ack().await.unwrap();
+
+        let log = hgl_ai_proto::screen::ScreenLog {
+            seq,
+            rule: None,
+            action: hgl_ai_proto::screen::ScreenAction::Forward,
+            reply: String::new(),
+            mode: hgl_ai_proto::screen::ScreenMode::Shadow,
+            model: "none".into(),
+        };
+        screen.screen_log_put(&log).await.unwrap();
+        assert_eq!(screen.screen_log_get(seq).await.unwrap(), Some(log));
+        let digest = Note::new(Seat::screen(), controller, Kind::Note, format!("seq {seq}"));
+        assert!(matches!(
+            seat_bus.send(&digest).await,
+            Err(BusError::Denied { .. })
+        ));
+        for _ in 0..2 {
+            screen
+                .screen_send_digest(&seat_bus, &digest, "shadow-recovery")
+                .await
+                .unwrap();
+        }
+        let sent = original_inbox
+            .fetch(2, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].note, digest);
+        assert!(intake.fetch(1, Duration::ZERO).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn single_account_screen_rules_direct_permissions() {
     let Some(hub) = Hub::start() else { return };
     let admin = seeded(&hub).await;
