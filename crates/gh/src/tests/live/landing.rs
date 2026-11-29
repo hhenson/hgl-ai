@@ -494,7 +494,9 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
 
     let mut s = settings();
     s.receipt_carry_url = path.to_str().unwrap().into();
-    s.gates.entry(repo.into()).or_default().checks = vec!["lint".into()];
+    let gate = s.gates.entry(repo.into()).or_default();
+    gate.checks = vec!["lint".into()];
+    gate.verdicts.clear();
     let gh = FakeGh::default()
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))

@@ -881,11 +881,14 @@ fn turn_term_build(
     } else {
         ""
     };
+    let step = if interrupt_first {
+        "trap 'trap - TERM; echo cancelled; exec sleep 60' TERM; echo started; while :; do sleep 60; done"
+    } else {
+        "echo started; sleep 60"
+    };
     std::fs::write(
         &recipe,
-        format!(
-            "repo = \"demo\"\n{first}[[step]]\nname = \"test\"\nrun = \"echo started; sleep 60\"\n"
-        ),
+        format!("repo = \"demo\"\n{first}[[step]]\nname = \"test\"\nrun = \"{step}\"\n"),
     )
     .unwrap();
     let logs = dir.0.join("logs");
@@ -942,7 +945,32 @@ fn turn_term_build(
     // Signal the whole group, as turn cleanup does.
     if interrupt_first {
         assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
-        std::thread::sleep(Duration::from_millis(20));
+        // The step traps cancellation's SIGTERM and stays alive. Its marker
+        // proves the runner handled SIGINT before the group's SIGTERM.
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                let output = child.wait_with_output().unwrap();
+                panic!("build exited before SIGINT cancellation: {}", text(&output));
+            }
+            let cancelled = std::fs::read_dir(&logs)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| {
+                    std::fs::read_to_string(e.path().join("test.log"))
+                        .is_ok_and(|s| s.contains("cancelled"))
+                });
+            if cancelled {
+                break;
+            }
+            if Instant::now() >= deadline {
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                let output = child.wait_with_output().unwrap();
+                panic!("build did not cancel after SIGINT: {}", text(&output));
+            }
+            std::thread::sleep(poll);
+        }
     }
     assert_eq!(unsafe { libc::kill(-pid, libc::SIGTERM) }, 0);
     while child.try_wait().unwrap().is_none() {

@@ -2295,6 +2295,7 @@ mod tests {
             compare_files(&json("compare-docs.json")).unwrap(),
         ));
         let mut rules = settings().gate_rules(RECEIPT_CARRY_REPO);
+        rules.verdicts.clear();
         rules.required_checks = vec!["lint".into()];
         let step =
             |f: &Facts, asked, opts: &Opts| decide(f, RECEIPT_CARRY_REPO, asked, &rules, opts);
@@ -2679,6 +2680,27 @@ mod tests {
                 VerdictState::Fail(v)
             },
         )
+    }
+
+    #[test]
+    fn hgl_ai_requires_macos_build_verdict() {
+        let r = settings().gate_rules("hgl-ai");
+        let mut f = allowed();
+        f.verdicts = Some(vec![("macos".into(), VerdictState::Missing(None))]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(o.kind, Kind::Wait);
+        assert!(
+            o.line.contains("no-local-build-verdict (macos)"),
+            "{}",
+            o.line
+        );
+        f.verdicts = Some(vec![verdict("macos", false)]);
+        assert_eq!(outcome(&f, &r, &Opts::default()).kind, Kind::Blocked);
+        f.verdicts = Some(vec![verdict("macos", true)]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(o.kind, Kind::Wait);
+        assert!(o.line.contains("local-build-pass-on-main"), "{}", o.line);
+        assert!(o.line.contains("required-checks-missing"), "{}", o.line);
     }
 
     #[test]
