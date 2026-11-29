@@ -8,7 +8,8 @@ use hgl_ai_config::Config;
 use hgl_ai_proto::build::{KV_BUILD, KV_VERDICTS};
 use hgl_ai_proto::{
     HUB_API_PREFIX, HostRecord, KV_CANARY, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS,
-    KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
+    KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, STREAM_NOTES, STREAM_OWNER,
+    STREAM_USAGE,
 };
 
 use crate::users::Role;
@@ -165,7 +166,7 @@ async fn jetstream_of(cfg: &Config) -> Result<async_nats::jetstream::Context, St
 
 /// Every stream `doctor` looks for, and every bucket.
 const STREAMS: [&str; 3] = [STREAM_NOTES, STREAM_OWNER, STREAM_USAGE];
-const BUCKETS: [&str; 13] = [
+const BUCKETS: [&str; 14] = [
     KV_STATE,
     KV_HOSTS,
     KV_TREES,
@@ -179,6 +180,7 @@ const BUCKETS: [&str; 13] = [
     KV_SLACK,
     KV_VERDICTS,
     KV_CANARY,
+    KV_SCREEN,
 ];
 
 /// The streams and buckets `who` may look up, of [`STREAMS`] and [`BUCKETS`]: by the access
@@ -719,32 +721,25 @@ mod live {
         let missing = BusHub.health(&cfg).await.unwrap();
         assert_eq!(missing, [&STREAMS[..], &BUCKETS[..]].concat());
 
+        // A provisioned hub has every one, and `doctor` looks for every stream it has
+        // (HGL_VERDICTS and HGL_SCREEN were missed, r6 on #192).
+        BusHub.provision(&cfg).await.unwrap();
         let client = async_nats::ConnectOptions::with_token(token.clone())
             .connect(cfg.hub.url.as_str())
             .await
             .unwrap();
         let js = async_nats::jetstream::new(client);
-        for (name, subject) in [
-            (STREAM_NOTES, "hgl.notes.>"),
-            (STREAM_OWNER, "hgl.owner.>"),
-            (STREAM_USAGE, "hgl.usage.>"),
-        ] {
-            js.create_stream(async_nats::jetstream::stream::Config {
-                name: name.into(),
-                subjects: vec![subject.into()],
-                ..Default::default()
-            })
+        let mut names: Vec<String> = futures::TryStreamExt::try_collect(js.stream_names())
             .await
             .unwrap();
-        }
-        for b in BUCKETS {
-            js.create_key_value(async_nats::jetstream::kv::Config {
-                bucket: b.into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        }
+        names.sort();
+        let mut want: Vec<String> = STREAMS
+            .map(String::from)
+            .into_iter()
+            .chain(BUCKETS.map(|b| format!("KV_{b}")))
+            .collect();
+        want.sort();
+        assert_eq!(names, want);
         assert!(BusHub.health(&cfg).await.unwrap().is_empty());
         // A shared token writes anything, the canary too, by either route.
         assert_eq!(

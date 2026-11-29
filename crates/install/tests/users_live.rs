@@ -2466,6 +2466,36 @@ async fn doctor_boundary_fails_on_one_account_and_passes_on_accounts() {
             left.next().await.is_none(),
             "a consumer survived provisioning"
         );
+        // Concurrent provisions: each lists the same left-over consumers and one retires
+        // each first; on a fresh canary all race to create it. Every call succeeds (r6 on
+        // #192: 3 of 4 failed with 10014).
+        for fresh in [false, true] {
+            if fresh {
+                admin.delete_stream(&canary).await.unwrap();
+            } else {
+                let stream = admin.get_stream(&canary).await.unwrap();
+                for n in 0..8 {
+                    stream
+                        .create_consumer(consumer::pull::Config {
+                            durable_name: Some(format!("left-over-{n}")),
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap();
+                }
+            }
+            let mut buses = Vec::new();
+            for _ in 0..4 {
+                buses.push(hub.bus("hub-admin").await);
+            }
+            let runs = futures::future::join_all(buses.iter().map(|b| b.provision())).await;
+            for r in &runs {
+                assert!(r.is_ok(), "fresh {fresh}: {runs:?}");
+            }
+            effective().await;
+            let mut left = admin.get_stream(&canary).await.unwrap().consumer_names();
+            assert!(left.next().await.is_none(), "fresh {fresh}");
+        }
         let before = count().await;
         let doctors: Vec<&str> = ROLE_USERS
             .iter()

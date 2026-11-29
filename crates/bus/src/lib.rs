@@ -625,22 +625,24 @@ impl Bus {
         let config = match self.js.get_stream(&name).await {
             Ok(s) => s.cached_info().config.clone(),
             Err(_) => {
-                self.js
+                // Another provision may have made it meanwhile, and set it so: a create
+                // that fails on a stream that is there is that one's (r6 on #192).
+                let created = self
+                    .js
                     .create_key_value(kv::Config {
                         bucket: KV_CANARY.to_string(),
                         storage: stream::StorageType::File,
                         history: 1,
                         ..Default::default()
                     })
-                    .await
-                    .map_err(|e| nats(&format!("provisioning bucket {KV_CANARY}"), e))?;
-                self.js
-                    .get_stream(&name)
-                    .await
-                    .map_err(|e| missing(&format!("stream {name}"), e))?
-                    .cached_info()
-                    .config
-                    .clone()
+                    .await;
+                match (self.js.get_stream(&name).await, created) {
+                    (Ok(s), _) => s.cached_info().config.clone(),
+                    (Err(_), Err(e)) => {
+                        return Err(nats(&format!("provisioning bucket {KV_CANARY}"), e));
+                    }
+                    (Err(e), Ok(_)) => return Err(missing(&format!("stream {name}"), e)),
+                }
             }
         };
         let mut want = config.clone();
@@ -669,11 +671,13 @@ impl Bus {
         while let Some(n) = names.next().await {
             stale.push(n.map_err(|e| nats(&format!("listing the consumers of {name}"), e))?);
         }
+        // One another provision retired meanwhile is retired (r6 on #192).
         for n in stale {
-            stream
-                .delete_consumer(&n)
-                .await
-                .map_err(|e| nats(&format!("retiring the consumer {name}/{n}"), e))?;
+            match stream.delete_consumer(&n).await {
+                Ok(_) => {}
+                Err(e) if consumer_gone(&e) => {}
+                Err(e) => return Err(nats(&format!("retiring the consumer {name}/{n}"), e)),
+            }
         }
         Ok(())
     }
@@ -2081,6 +2085,15 @@ fn check_kv_key(key: &str) -> Result<()> {
 
 fn nats(what: &str, e: impl std::fmt::Display) -> BusError {
     BusError::Nats(format!("{what}: {e}"))
+}
+
+/// A consumer delete refused because the consumer is gone (JetStream 10014).
+fn consumer_gone(e: &async_nats::jetstream::stream::ConsumerError) -> bool {
+    matches!(
+        e.kind(),
+        async_nats::jetstream::stream::ConsumerErrorKind::JetStream(j)
+            if j.error_code() == async_nats::jetstream::ErrorCode::CONSUMER_NOT_FOUND
+    )
 }
 
 /// A lookup error, with a hint when the stream or bucket was never provisioned.

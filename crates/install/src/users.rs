@@ -338,6 +338,30 @@ fn viewer() -> Permissions {
     }
 }
 
+/// The streams the one-account roles direct-get from (the denies below narrow some per
+/// role): every stream and bucket but `HGL_SCREEN` (the screen roles') and the canary.
+fn direct_streams() -> Vec<String> {
+    let buckets = [
+        KV_STATE,
+        KV_HOSTS,
+        KV_TREES,
+        KV_LOCKS,
+        KV_ENDED,
+        KV_THREADS,
+        KV_METRICS,
+        KV_CONSOLE,
+        KV_USAGE,
+        KV_BUILD,
+        KV_SLACK,
+        KV_VERDICTS,
+    ];
+    [STREAM_NOTES, STREAM_OWNER, STREAM_USAGE]
+        .map(String::from)
+        .into_iter()
+        .chain(buckets.map(kv))
+        .collect()
+}
+
 /// What `hub boundary` needs of `HGL_CANARY` on one account, as on role accounts
 /// ([`Target::Canary`]): its state, a lookup by sequence or subject (the reply route's
 /// try), and its keys by direct get. No consumer, no write.
@@ -385,19 +409,26 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             publish_deny: Vec::new(),
         });
     }
-    // Reads everyone needs: stream and bucket lookups, direct gets, consumer state,
-    // and flow control for older clients' ordered consumers.
+    // Reads everyone needs: stream and bucket lookups, consumer state, and flow control
+    // for older clients' ordered consumers.
     let mut allow: Vec<String> = [
         "$JS.API.INFO",
         "$JS.API.STREAM.INFO.*",
         "$JS.API.STREAM.NAMES",
         "$JS.API.STREAM.MSG.GET.*",
-        "$JS.API.DIRECT.GET.>",
         "$JS.API.CONSUMER.INFO.*.*",
         "$JS.FC.>",
     ]
     .map(String::from)
     .to_vec();
+    // Direct gets by stream, never the canary's (its keys only, `canary_legacy`): a
+    // deny cannot carve the bare form out of a wildcard without the keys too (r6 on #192).
+    for s in direct_streams() {
+        allow.extend([
+            format!("$JS.API.DIRECT.GET.{s}"),
+            format!("$JS.API.DIRECT.GET.{s}.>"),
+        ]);
+    }
     let buckets = [
         KV_STATE,
         KV_HOSTS,
@@ -1223,6 +1254,7 @@ mod tests {
     use super::*;
     use crate::Os;
     use crate::sys::fake::Fake;
+    use std::collections::BTreeSet;
 
     #[test]
     fn roles_and_names() {
@@ -2062,6 +2094,184 @@ mod tests {
             assert!(
                 !p.publish_allow.iter().any(|a| a.contains("HGL_CANARY")),
                 "{role}"
+            );
+        }
+    }
+
+    /// NATS subject matching: `*` is one token, a final `>` one or more.
+    fn nats_match(pattern: &str, subject: &str) -> bool {
+        let p: Vec<&str> = pattern.split('.').collect();
+        let s: Vec<&str> = subject.split('.').collect();
+        for (i, t) in p.iter().enumerate() {
+            match *t {
+                ">" => return s.len() > i,
+                "*" if i < s.len() => {}
+                t if s.get(i) == Some(&t) => {}
+                _ => return false,
+            }
+        }
+        p.len() == s.len()
+    }
+
+    /// Whether `subject` acts on the canary's stream: a write to its keys, an ack of its
+    /// consumer, or a JetStream API request whose stream is the canary. Not `$JS.FC`, the
+    /// reply to a consumer's flow control, which no role can create on the canary.
+    fn addresses_canary(subject: &str) -> bool {
+        const OPS: [&str; 21] = [
+            "STREAM", "CONSUMER", "DIRECT", "GET", "MSG", "DELETE", "INFO", "CREATE", "DURABLE",
+            "UPDATE", "PURGE", "SNAPSHOT", "RESTORE", "LEADER", "STEPDOWN", "PEER", "REMOVE",
+            "NEXT", "LIST", "NAMES", "PAUSE",
+        ];
+        let s = kv(KV_CANARY);
+        if subject.starts_with(&format!("$KV.{KV_CANARY}."))
+            || subject.starts_with(&format!("$JS.ACK.{s}."))
+        {
+            return true;
+        }
+        subject
+            .strip_prefix("$JS.API.")
+            .is_some_and(|rest| rest.split('.').find(|t| !OPS.contains(t)) == Some(s.as_str()))
+    }
+
+    /// The subjects acting on the canary that `allow` less `deny` lets through: each pattern's
+    /// wildcards filled with canary tokens and tails, and every JetStream API form on the
+    /// canary's stream (a stream create, purge, consumer, direct get by body or by any
+    /// subject, a write).
+    fn effective_canary(allow: &[String], deny: &[String]) -> BTreeSet<String> {
+        let s = kv(KV_CANARY);
+        let b = KV_CANARY;
+        let one = [s.clone(), b.to_string(), "$KV".into(), "x".into()];
+        let tails = [
+            "x".to_string(),
+            s.clone(),
+            format!("{s}.x"),
+            format!("{s}.x.y.z"),
+            format!("{s}.$KV.{b}.k"),
+            format!("{s}.$KV.{b}.a.b"),
+            format!("{s}.$KV.HGL_STATE.k"),
+            format!("{s}.c"),
+            format!("{s}.c.$KV.{b}.k"),
+            format!("$KV.{b}.k"),
+            format!("{b}.k"),
+        ];
+        let mut candidates: BTreeSet<String> = [
+            "STREAM.CREATE",
+            "STREAM.UPDATE",
+            "STREAM.DELETE",
+            "STREAM.PURGE",
+            "STREAM.INFO",
+            "STREAM.MSG.GET",
+            "STREAM.MSG.DELETE",
+            "STREAM.SNAPSHOT",
+            "STREAM.RESTORE",
+            "STREAM.LEADER.STEPDOWN",
+            "DIRECT.GET",
+            "CONSUMER.CREATE",
+            "CONSUMER.DURABLE.CREATE",
+            "CONSUMER.LIST",
+            "CONSUMER.NAMES",
+        ]
+        .into_iter()
+        .flat_map(|api| {
+            let base = format!("$JS.API.{api}.{s}");
+            let more: Vec<String> = tails[2..9]
+                .iter()
+                .map(|t| format!("$JS.API.{api}.{t}"))
+                .collect();
+            std::iter::once(base).chain(more)
+        })
+        .chain(
+            ["INFO", "DELETE", "MSG.NEXT", "PAUSE", "LEADER.STEPDOWN"]
+                .map(|api| format!("$JS.API.CONSUMER.{api}.{s}.c")),
+        )
+        .chain([
+            format!("$JS.ACK.{s}.c.1.1.1.1.1"),
+            format!("$KV.{b}.k"),
+            format!("$KV.{b}.a.b"),
+        ])
+        .collect();
+        for a in allow {
+            let mut subjects = vec![String::new()];
+            for t in a.split('.') {
+                let fill: Vec<String> = match t {
+                    "*" => one.to_vec(),
+                    ">" => tails.to_vec(),
+                    t => vec![t.to_string()],
+                };
+                subjects = subjects
+                    .iter()
+                    .flat_map(|p| {
+                        fill.iter().map(move |f| {
+                            if p.is_empty() {
+                                f.clone()
+                            } else {
+                                format!("{p}.{f}")
+                            }
+                        })
+                    })
+                    .collect();
+            }
+            candidates.extend(subjects);
+        }
+        candidates
+            .into_iter()
+            .filter(|c| addresses_canary(c))
+            .filter(|c| allow.iter().any(|a| nats_match(a, c)))
+            .filter(|c| !deny.iter().any(|d| nats_match(d, c)))
+            .collect()
+    }
+
+    /// Every role's effective canary subjects, on one account and on role accounts: each
+    /// reaches only the three reads (state, a lookup by sequence, its keys by direct get),
+    /// and all three where it runs `doctor` (ROLE-15, r6 on #192). Fails on a wildcard
+    /// that reaches the canary's bare direct get or any other form.
+    #[test]
+    fn every_roles_effective_canary_subjects_are_the_three_reads() {
+        assert!(nats_match(
+            "$JS.API.DIRECT.GET.>",
+            "$JS.API.DIRECT.GET.KV_HGL_CANARY"
+        ));
+        assert!(!nats_match(
+            "$JS.API.DIRECT.GET.*",
+            "$JS.API.DIRECT.GET.A.B"
+        ));
+        assert!(!nats_match("$JS.API.DIRECT.GET.>", "$JS.API.DIRECT.GET"));
+        // Each effective subject falls under one of the three grants, and each grant is
+        // reached where the role runs `doctor`; none where it does not.
+        let grants = canary_legacy();
+        let check = |who: String, allow: &[String], deny: &[String], runs: bool| {
+            let got = effective_canary(allow, deny);
+            let mut reached = BTreeSet::new();
+            for c in &got {
+                let g = grants.iter().find(|g| nats_match(g, c));
+                assert!(g.is_some(), "{who}: {c} is outside the canary's grants");
+                reached.extend(g);
+            }
+            let want: BTreeSet<&String> = if runs {
+                grants.iter().collect()
+            } else {
+                BTreeSet::new()
+            };
+            assert_eq!(reached, want, "{who}: {got:?}");
+        };
+        for role in Role::ALL.into_iter().filter(|r| *r != Role::Admin) {
+            let p = permissions(role).unwrap();
+            let runs = DOCTOR_ROLES.contains(&role) || role == Role::Viewer;
+            check(
+                format!("{role} on one account"),
+                &p.publish_allow,
+                &p.publish_deny,
+                runs,
+            );
+        }
+        for role in ACCOUNT_ROLES {
+            let services: Vec<String> =
+                role_services(role).into_iter().map(|s| s.subject).collect();
+            check(
+                format!("{role} on its account"),
+                &services,
+                &[],
+                DOCTOR_ROLES.contains(&role),
             );
         }
     }
