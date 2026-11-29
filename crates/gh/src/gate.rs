@@ -412,6 +412,8 @@ pub(crate) const RECEIPT_CARRY_REPO: &str = "hgl-ai";
 /// bound to the head asked for.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Opts {
+    /// Main pinned by the fixed-command helper. Its requested head can advance by a verified update.
+    pub pinned_main: Option<[u8; 40]>,
     /// Evaluate explicit failures even while review or receipt carry is pending.
     pub train: bool,
     pub triaged: bool,
@@ -1129,9 +1131,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     if behind != 0 {
         return Step::Update(line);
     }
-    // ROLE-20. The merge bypasses the rulesets (`merge_by_admin` leaves every pull request
-    // `BLOCKED`), so GitHub's `mergeable_state` decides nothing here and the gate judges
-    // the checks itself.
+    // ROLE-20. Judge the checks before submitting the approval that GitHub requires.
     let checks = need!(f.checks, Need::Checks);
     let failed: Vec<&str> = checks
         .iter()
@@ -1704,6 +1704,19 @@ pub async fn evaluate<G: Gh>(
     lock: Option<&LandLock>,
     builds: Option<&GateBuilds>,
 ) -> Result<Outcome> {
+    if let Some(pin) = opts.pinned_main
+        && pr.head != asked
+    {
+        let main = std::str::from_utf8(&pin).map_err(|_| crate::invalid("invalid pinned main"))?;
+        if !Box::pin(matches_branch_update(gh, s, repo, asked, main, &pr.head)).await? {
+            return Ok(Outcome::new(
+                Kind::Blocked,
+                "helper target changed after dispatch BLOCKED".into(),
+                false,
+                asked,
+            ));
+        }
+    }
     evaluate_with(
         gh, s, bus, repo, number, asked, pr, opts, act, lock, builds, None,
     )
@@ -1746,6 +1759,46 @@ pub(crate) async fn evaluate_train<G: Gh>(
     .await
 }
 
+/// GitHub's update-branch response has no new SHA. Verify the observed commit against
+/// both dispatched parents and Git's clean merge tree before accepting it on retry.
+async fn matches_branch_update<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    repo: &str,
+    asked: &str,
+    main: &str,
+    observed: &str,
+) -> Result<bool> {
+    for sha in [asked, main, observed] {
+        hgl_ai_proto::check_head(sha)
+            .map_err(|_| crate::invalid("invalid branch update target"))?;
+    }
+    let path = format!("repos/{}/git/commits/{observed}", s.full(repo));
+    let raw = gh.read_bounded(&path, false, 256 * 1024).await?;
+    let commit: Value = serde_json::from_str(&raw)
+        .map_err(|_| crate::invalid("unreadable branch update commit"))?;
+    let Some(parents) = commit["parents"].as_array() else {
+        return Ok(false);
+    };
+    if commit["sha"] != observed
+        || parents.len() != 2
+        || parents[0]["sha"] != asked
+        || parents[1]["sha"] != main
+    {
+        return Ok(false);
+    }
+    let expected = crate::train::history::predict_with_token(
+        &s.clone_url_for(repo),
+        asked,
+        main,
+        gh.git_read_token(),
+    )
+    .await?;
+    Ok(
+        matches!(expected, crate::train::history::Prediction::Clean(tree) if commit["tree"]["sha"] == tree),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn evaluate_with<G: Gh>(
     gh: &G,
@@ -1776,6 +1829,16 @@ async fn evaluate_with<G: Gh>(
     };
     let repo = tier::landing_repo(repo)?;
     loop {
+        if let Some(main) = opts.pinned_main
+            && f.main.as_ref().is_some_and(|m| m.as_bytes() != main)
+        {
+            return Ok(Outcome::new(
+                Kind::Blocked,
+                "helper target changed after dispatch BLOCKED".into(),
+                false,
+                asked,
+            ));
+        }
         match decide(&f, repo, asked, &rules, opts) {
             Step::Need(n) => {
                 fill(gh, s, bus, repo, &mut f, n, opts.closes, requests).await?;
@@ -1907,11 +1970,13 @@ async fn evaluate_with<G: Gh>(
                         _ => None,
                     };
                     let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
-                    let res = merge::merge(
+                    let target = exec::MergeRequest::new(&s.full(repo), number, &f.pr.head)?;
+                    let res = merge::approve_and_merge(
                         gh,
-                        &s.full(repo),
-                        number,
-                        &f.pr.head,
+                        &target,
+                        f.main.as_deref().expect("the gate read main"),
+                        bus,
+                        lock,
                         until,
                         merge::POLL_EVERY,
                     )
@@ -3383,6 +3448,7 @@ mod tests {
 
     fn fake() -> FakeGh {
         FakeGh::default()
+            .approved_landing("hhenson/alpha", HEAD, "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", &fixture("pr-open.json"))
             .on("pulls/7/merge-async", MERGED_ASYNC)
             .on("pulls/7/files", &fixture("pr-files.json"))
             .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
@@ -3392,6 +3458,47 @@ mod tests {
             .on("check-runs", "{\"check_runs\":[]}")
             .on("/status?per_page", "{\"statuses\":[]}")
             .on("graphql", "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"nodes\":[{\"isResolved\":true}]}}}}}")
+    }
+
+    #[tokio::test]
+    async fn delegated_gate_refuses_moved_head_or_main_before_writes() {
+        let s = settings();
+        let other = "b".repeat(40);
+        for (asked, pinned) in [(other.as_str(), MAIN), (HEAD, other.as_str())] {
+            let gh = tier_gh(FakeGh::default(), "docs/help.md", false).on(
+                "pulls/7",
+                &tiered_pr(&s, HEAD, MAIN, &["tier-1"]).to_string(),
+            );
+            let gh = gh.on(
+                "git/commits/",
+                &serde_json::json!({"sha":HEAD, "parents":[{"sha": MAIN}]}).to_string(),
+            );
+            let opts = Opts {
+                pinned_main: Some(pinned.as_bytes().try_into().unwrap()),
+                ..Opts::default()
+            };
+            let outcome = read_then_evaluate(
+                &gh,
+                &s,
+                None,
+                tier::LANDING_REPO,
+                7,
+                asked,
+                &opts,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.kind(), Kind::Blocked, "{}", outcome.line);
+            assert!(
+                outcome.line.contains("helper target changed"),
+                "{}",
+                outcome.line
+            );
+            assert!(gh.inputs.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -3766,7 +3873,7 @@ mod tests {
         let (_, body) = gh.inputs.lock().unwrap()[0].clone();
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body, merge::body(HEAD));
-        assert_eq!(body["bypass_rules"], Value::Bool(true));
+        assert!(body.get("bypass_rules").is_none());
         // A merged pull request is not the gate's to judge (the landing's verdict is):
         // BLOCKED; a short head is refused before any call.
         let gh = fake().on("pulls/7", &fixture("pr-merged.json"));
@@ -3891,10 +3998,7 @@ mod tests {
         );
         let (o, _) = run(gh, None).await;
         assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
-        assert!(
-            o.line
-                .contains("merge refused (asynchronous merge failed: conflict)")
-        );
+        assert!(o.line.contains("merge refused (asynchronous merge failed)"));
     }
 
     #[tokio::test]

@@ -117,8 +117,8 @@ Open decisions are issues in this repository.
   no author and needs none. An agent never reviews work it wrote, paired on or
   coordinated. When a receipt is required, the change waits for another family.
   Failover preserves access to an independent family (PROTO-17).
-- **ROLE-20 — Checks.** The merge bypasses the rulesets, so `gh land` and
-  `gh merge-if-clean` judge GitHub's checks (check runs and commit statuses) themselves.
+- **ROLE-20 — Checks.** `gh land` and `gh merge-if-clean` judge check runs and commit
+  statuses before approving the head. GitHub enforces its rules at merge time.
   A merge needs: GitHub computed the pull request `mergeable`; no check failed; every
   check in `[github.gate.<repo>] checks` is present and passed; every other check present
   is done and passed, apart from the `relax_optional` ones where the relaxation applies;
