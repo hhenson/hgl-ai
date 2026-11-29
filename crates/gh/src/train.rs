@@ -1614,6 +1614,71 @@ pub async fn resume<G: crate::exec::Gh>(
         .iter()
         .position(|car| car.pr == pending.pr)
         .ok_or_else(|| Error::Invalid("pending train car is missing".into()))?;
+    if pending.op == Operation::Merge {
+        let car = snapshot.train.cars[index].clone();
+        let pr = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
+        let remote = history::branch_head(url, &pr.branch, gh.git_read_token()).await?;
+        let Some(remote) = remote else {
+            return Ok(true);
+        };
+        if remote == pending.from {
+            if pending.result.is_some() {
+                return Ok(true);
+            }
+            // The branch read is authoritative, but allow an in-flight POST a
+            // bounded interval to become visible before cancelling its intent.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            lock.confirm("train merge settlement").await?;
+            if history::branch_head(url, &pr.branch, gh.git_read_token())
+                .await?
+                .as_deref()
+                == Some(pending.from.as_str())
+            {
+                snapshot.train.pending = None;
+                write(bus, repo, lock, snapshot).await?;
+            }
+            return Ok(true);
+        }
+        let result = pending.result.as_deref().unwrap_or(&remote);
+        hgl_ai_proto::check_head(result).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+        let commit = crate::exec::get(
+            gh,
+            &format!("repos/{}/git/commits/{result}", settings.full(repo)),
+        )
+        .await?;
+        let parents = commit.get("parents").and_then(serde_json::Value::as_array);
+        let matches = commit
+            .pointer("/tree/sha")
+            .and_then(serde_json::Value::as_str)
+            == pending.tree.as_deref()
+            && parents.is_some_and(|p| {
+                p.len() == 2
+                    && p[0]["sha"].as_str() == Some(pending.from.as_str())
+                    && p[1]["sha"].as_str() == Some(pending.to.as_str())
+            });
+        if !matches && pending.result.is_none() {
+            return Ok(true);
+        }
+        let saved = &mut snapshot.train.cars[index];
+        if matches && pending.result.is_some() {
+            saved.tool_merges.push(ToolMerge {
+                from: pending.from.clone(),
+                ahead: pending.to.clone(),
+                head: result.to_string(),
+            });
+        } else {
+            saved.unproven = true;
+            if !matches {
+                saved.rebuild = true;
+            }
+        }
+        saved.head = result.to_string();
+        saved.ahead = Some(pending.to.clone());
+        saved.merge.get_or_insert(MergeKind::Tool);
+        snapshot.train.pending = None;
+        write(bus, repo, lock, snapshot).await?;
+        return Ok(true);
+    }
     // Cancel intents that can no longer be performed. An already-visible
     // comment must instead be finished with its original durable envelopes.
     let car = snapshot.train.cars[index].clone();
@@ -1633,37 +1698,7 @@ pub async fn resume<G: crate::exec::Gh>(
         }
     };
     let stale = match pending.op {
-        Operation::Merge if pr.head != pending.from => {
-            let v = crate::exec::get(
-                gh,
-                &format!("repos/{}/git/commits/{}", settings.full(repo), pr.head),
-            )
-            .await?;
-            let parents = v.get("parents").and_then(serde_json::Value::as_array);
-            v.pointer("/tree/sha").and_then(serde_json::Value::as_str) != pending.tree.as_deref()
-                || !parents.is_some_and(|p| {
-                    p.len() == 2
-                        && p[0]["sha"].as_str() == Some(pending.from.as_str())
-                        && p[1]["sha"].as_str() == Some(pending.to.as_str())
-                })
-        }
-        Operation::Merge if pending.result.is_none() => {
-            if !open || ahead.await? != pending.to {
-                true
-            } else {
-                let inspector = GateAdapter {
-                    gh,
-                    settings,
-                    bus,
-                    repo,
-                };
-                !matches!(
-                    inspector.inspect(&car).await?,
-                    CarGate::Ready | CarGate::Position
-                )
-            }
-        }
-        Operation::Merge => true,
+        Operation::Merge => unreachable!("merge settled above"),
         Operation::Reset => !open || (pr.head != pending.from && pr.head != pending.to),
         Operation::Review => !open || pr.head != pending.to,
         Operation::RebuildLeave | Operation::ExternalLeave => false,
@@ -1903,6 +1938,13 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
     for index in 0..snapshot.train.cars.len() {
         let car = snapshot.train.cars[index].clone();
         let pr = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
+        if pr.head != car.head {
+            let remote = history::branch_head(url, &pr.branch, gh.git_read_token()).await?;
+            if remote.as_deref() != Some(pr.head.as_str()) {
+                lines.push(format!("#{}: waiting for PR head read-back", car.pr));
+                break;
+            }
+        }
         if pr.state != "open" || pr.draft || pr.merged {
             if dry_run {
                 lines.push(format!("#{}: would leave (inactive)", car.pr));
@@ -2069,6 +2111,11 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                         if snapshot.train.pending.is_none()
                             && snapshot.train.cars[index].head != car.head =>
                     {
+                        let current = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
+                        if current.head != snapshot.train.cars[index].head {
+                            lines.push(format!("#{}: waiting for PR head read-back", car.pr));
+                            break;
+                        }
                         continue;
                     }
                     Ok(_) if snapshot.train.pending.is_none() => break,
@@ -2235,6 +2282,16 @@ pub async fn step<G: crate::exec::Gh>(
         let mut cars: Vec<(u64, String)> = Vec::new();
         for (index, car) in snapshot.train.cars.into_iter().enumerate() {
             let pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
+            if pr.head != car.head
+                && history::branch_head(url, &pr.branch, gh.git_read_token())
+                    .await?
+                    .as_deref()
+                    != Some(pr.head.as_str())
+            {
+                lines.push(format!("#{}: waiting for PR head read-back", car.pr));
+                stopped_at = Some(index);
+                break;
+            }
             if pr.state != "open" || pr.draft || pr.merged {
                 lines.push(format!("#{}: would leave (inactive)", car.pr));
                 stopped_at = Some(index);

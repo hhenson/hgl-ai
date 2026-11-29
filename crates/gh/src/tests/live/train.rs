@@ -44,38 +44,79 @@ async fn train_state_survives_restart_and_rejects_stale_writers() {
 }
 
 #[tokio::test]
-async fn recorded_merge_with_unchanged_head_settles_after_restart() {
+async fn recorded_merge_survives_lag_and_settles_without_rebuilding_followers() {
     let Some(h) = hub() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dir.path().join("none"))
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().into()
+    };
+    git(&["init", "-q", "--template=", "-b", "main"]);
+    std::fs::write(dir.path().join("base"), "base").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    git(&["switch", "-qc", "car"]);
+    std::fs::write(dir.path().join("own"), "own").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "own"]);
+    let from = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "main"]);
+    std::fs::write(dir.path().join("ahead"), "ahead").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "ahead"]);
+    let ahead = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "car"]);
+    git(&["merge", "--no-ff", "-qm", "merge", &ahead]);
+    let result = git(&["rev-parse", "HEAD"]);
+    let tree = git(&["rev-parse", "HEAD^{tree}"]);
+    git(&["reset", "--hard", "-q", &from]);
+    let url = dir.path().to_str().unwrap();
     let b = bus(&h).await;
     let s = settings();
-    let from = "a".repeat(40);
-    let gh = FakeGh::default().on("pulls/7", &serde_json::json!({"number":7,"state":"closed","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":from,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string());
+    let pr = |head: &str| {
+        serde_json::json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string()
+    };
+    let commit =
+        serde_json::json!({"tree":{"sha":tree},"parents":[{"sha":from},{"sha":ahead}]}).to_string();
+    let gh = FakeGh::default()
+        .on("pulls/7", &pr(&from))
+        .on("git/commits/", &commit);
     let lock = LandLock::acquire(&b, "alpha", "setup", Duration::ZERO)
         .await
         .unwrap();
     let mut snap = train::read(&b, "alpha").await.unwrap();
-    snap.train.cars.push(train::Car {
-        pr: 7,
-        own: from.clone(),
-        ready_at: "20261129T000000Z".into(),
-        head: from.clone(),
-        ahead: None,
-        merge: None,
-        asked: None,
-        asked_at: None,
-        review_asked: None,
-        rebuild: false,
-        unproven: false,
-        tool_merges: vec![],
-    });
+    for n in [7, 8] {
+        snap.train.cars.push(train::Car {
+            pr: n,
+            own: from.clone(),
+            ready_at: "20261129T000000Z".into(),
+            head: from.clone(),
+            ahead: None,
+            merge: None,
+            asked: None,
+            asked_at: None,
+            review_asked: None,
+            rebuild: false,
+            unproven: false,
+            tool_merges: vec![],
+        });
+    }
     snap.train.pending = Some(train::Pending {
         op: train::Operation::Merge,
         pr: 7,
-        from,
-        to: "b".repeat(40),
+        from: from.clone(),
+        to: ahead.clone(),
         notes: vec![],
-        result: Some("c".repeat(40)),
-        tree: Some("d".repeat(40)),
+        result: Some(result.clone()),
+        tree: Some(tree.clone()),
     });
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     lock.release().await;
@@ -83,14 +124,59 @@ async fn recorded_merge_with_unchanged_head_settles_after_restart() {
         .await
         .unwrap();
     let mut snap = train::read(&b, "alpha").await.unwrap();
-    assert!(
-        train::resume(&gh, &s, &b, "alpha", &lock, &mut snap, "unused")
-            .await
-            .unwrap()
+    train::resume(&gh, &s, &b, "alpha", &lock, &mut snap, url)
+        .await
+        .unwrap();
+    assert_eq!(
+        snap.train.pending.as_ref().unwrap().result.as_deref(),
+        Some(result.as_str())
     );
+    git(&["update-ref", "refs/heads/car", &result]);
+    train::resume(&gh, &s, &b, "alpha", &lock, &mut snap, url)
+        .await
+        .unwrap();
+    assert!(snap.train.pending.is_none());
+    assert_eq!(snap.train.cars[0].head, result);
+    let lines = train::step_existing(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snap,
+        &AllowMerge,
+        &[],
+        url,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(lines, ["#7: waiting for PR head read-back"]);
+    assert_eq!(snap.train.cars.len(), 2);
+    assert!(!snap.train.cars[1].rebuild);
+    // Without a recorded result, an unexpected remote head must stay pending.
+    snap.train.cars[0].head = from.clone();
+    snap.train.pending = Some(train::Pending {
+        op: train::Operation::Merge,
+        pr: 7,
+        from: from.clone(),
+        to: ahead,
+        notes: vec![],
+        result: None,
+        tree: Some("d".repeat(40)),
+    });
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    train::resume(&gh, &s, &b, "alpha", &lock, &mut snap, url)
+        .await
+        .unwrap();
+    assert!(snap.train.pending.is_some());
+    // Only a confirmed unchanged remote head after the bounded settle cancels it.
+    git(&["update-ref", "refs/heads/car", &from]);
+    train::resume(&gh, &s, &b, "alpha", &lock, &mut snap, url)
+        .await
+        .unwrap();
     assert!(snap.train.pending.is_none());
     lock.release().await;
-    assert!(train::drop_car(&b, "alpha", 7, false).await.unwrap());
 }
 
 #[tokio::test]
@@ -1455,7 +1541,7 @@ async fn three_car_step_builds_then_detects_conflict_after_restart() {
     let s = settings();
     let url = dir.path().to_str().unwrap();
     let pr = |n: u64, sha: &str| {
-        serde_json::json!({"number":n,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":sha,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
+        serde_json::json!({"number":n,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":sha,"ref":match n {1=>"one",2=>"two",_=>"three"},"repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
     };
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
     let first = FakeGh::default()

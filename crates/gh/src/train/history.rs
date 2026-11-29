@@ -84,6 +84,54 @@ pub(super) async fn predict_with_token(
     }
 }
 
+/// Read the exact remote branch head without relying on the PR cache.
+pub(super) async fn branch_head(
+    url: &str,
+    branch: &str,
+    token: Option<&str>,
+) -> Result<Option<String>> {
+    hgl_ai_proto::build::check_base(branch)
+        .map_err(|_| Error::Invalid("invalid branch name".into()))?;
+    let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
+    let path = dir.path();
+    success(
+        path,
+        &[
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            "--object-format=sha1",
+        ],
+        None,
+    )
+    .await?;
+    let target = format!("refs/heads/{branch}");
+    let output = run_authenticated(
+        path,
+        &["ls-remote", "--heads", "--", url, &target],
+        None,
+        token,
+    )
+    .await?;
+    if !output.status.success() {
+        return Err(Error::Invalid("git ls-remote failed".into()));
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|_| Error::Invalid("invalid remote branch response".into()))?;
+    let mut lines = text.lines();
+    let Some(line) = lines.next() else {
+        return Ok(None);
+    };
+    let Some((sha, name)) = line.split_once('\t') else {
+        return Err(Error::Invalid("invalid remote branch response".into()));
+    };
+    if name != target || lines.next().is_some() || hgl_ai_proto::check_head(sha).is_err() {
+        return Err(Error::Invalid("invalid remote branch response".into()));
+    }
+    Ok(Some(sha.to_string()))
+}
+
 /// Predict a whole ordered train in one scratch repository. Clean merges become
 /// synthetic commits so the next car is merged against the complete predicted history.
 pub async fn predict_chain(
@@ -559,7 +607,7 @@ async fn run_authenticated(
             "credential.helper=!gh auth git-credential",
         ]);
     }
-    if args[0] != "fetch" {
+    if args[0] != "fetch" && args[0] != "ls-remote" {
         cmd.args(["-c", "core.attributesFile=/dev/null"])
             .env_remove("GIT_CONFIG_PARAMETERS")
             .env_remove("GIT_CONFIG_COUNT")
