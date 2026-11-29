@@ -38,6 +38,7 @@ pub mod pins;
 pub mod precheck;
 pub mod progress;
 pub mod release;
+pub mod review_record;
 pub mod routing;
 pub mod state;
 pub mod store;
@@ -45,6 +46,7 @@ pub mod table;
 pub mod tap;
 pub mod tasks;
 pub mod tier;
+pub mod train;
 pub mod verdict;
 
 use std::collections::BTreeMap;
@@ -67,13 +69,20 @@ pub enum Error {
     /// The landing lock expired or was taken while held; the landing stopped.
     #[error("{0}")]
     LeaseLost(String),
+    /// `HGL_STATE/hold` holds (ROLE-19): a GitHub request was not made.
+    #[error("{0}")]
+    Hold(String),
     /// `gh` is missing or not signed in; waiting does not change it.
     #[error("{0}")]
     Auth(String),
+    #[error("GitHub response exceeds the size limit")]
+    ResponseTooLarge,
     #[error("unexpected GitHub response from {what}: {msg}")]
     Response { what: String, msg: String },
     #[error("{0}")]
     Invalid(String),
+    #[error("cannot verify the landing tier: comparison reached GitHub's 300-file limit")]
+    TierComparisonLimit,
     #[error(transparent)]
     Bus(#[from] hgl_ai_bus::BusError),
     #[error(transparent)]
@@ -92,6 +101,14 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) fn invalid(msg: impl Into<String>) -> Error {
     Error::Invalid(msg.into())
+}
+
+// Keep quota signals actionable without publishing raw GitHub diagnostics.
+pub(crate) fn redacted_gh_error(context: &'static str) -> impl FnOnce(Error) -> Error {
+    move |error| match error {
+        Error::RateLimited(_) => Error::RateLimited(context.into()),
+        _ => invalid(context),
+    }
 }
 
 pub(crate) fn io_err(what: impl Into<String>) -> impl FnOnce(std::io::Error) -> Error {
@@ -146,6 +163,7 @@ pub struct Settings {
     pub(crate) screen_intake: bool,
     pub coord_seat: Seat,
     pub coord_interval: Duration,
+    pub precheck_bot_wait: Duration,
     pub hold_below: u64,
     /// `github.queue_priority`: repositories first in the backlog's queue.
     pub queue_priority: Vec<String>,
@@ -238,6 +256,7 @@ impl Settings {
             controller,
             screen_intake: g.screen_intake.is_some(),
             coord_seat,
+            precheck_bot_wait: dur("precheck.bot_wait", &cfg.precheck.bot_wait)?,
             coord_interval: dur("github.coord_interval", &g.coord_interval)?,
             hold_below: g.hold_below,
             queue_priority: g.queue_priority.clone(),
@@ -261,6 +280,7 @@ impl Settings {
 
     /// The compiled gate rules of `repo`.
     pub fn gate_rules(&self, repo: &str) -> GateRules {
+        let repo = tier::canonical_repo(repo);
         let r = self.gates.get(repo).cloned().unwrap_or_default();
         let mut global_paths = self.global_paths.clone();
         global_paths.extend(r.global_paths.iter().cloned());
@@ -288,6 +308,14 @@ impl Settings {
     pub fn coordinator_lands(&self, repo: &str) -> bool {
         !hgl_ai_config::github::owner_merged(repo)
             && self.gates.get(repo).is_some_and(|g| g.coordinator_lands)
+    }
+
+    /// Whether the train is allowed to operate on this configured repository.
+    pub fn train_allowed(&self, repo: &str) -> bool {
+        self.repos.iter().any(|r| r == repo)
+            && self.gates.get(repo).is_some_and(|g| g.train)
+            && !hgl_ai_config::github::owner_merged(repo)
+            && !self.spec_repos.iter().any(|r| r.eq_ignore_ascii_case(repo))
     }
 
     /// `owner/name`
@@ -323,6 +351,21 @@ pub(crate) mod testutil {
         // The fleet account of the fixtures.
         s.note_authors.push("octo".into());
         s
+    }
+
+    pub fn tiered_pr(s: &Settings, head: &str, main: &str, labels: &[&str]) -> serde_json::Value {
+        let full = s.full("hgl-ai");
+        let mut pr = json("pr-open.json");
+        pr["head"]["sha"] = head.into();
+        pr["head"]["repo"]["full_name"] = full.clone().into();
+        pr["base"]["sha"] = main.into();
+        pr["base"]["repo"]["full_name"] = full.into();
+        pr["changed_files"] = 1.into();
+        pr["labels"] = labels
+            .iter()
+            .map(|name| serde_json::json!({"name": name}))
+            .collect();
+        pr
     }
 
     /// `s` with the review receipt (ROLE-11) turned off for `repos`, as `[github.gate.<repo>]
@@ -384,6 +427,23 @@ pub(crate) mod testutil {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn train_requires_explicit_repo_opt_in() {
+        let mut s = testutil::settings();
+        let repo = s
+            .repos
+            .iter()
+            .find(|r| {
+                !hgl_ai_config::github::owner_merged(r)
+                    && !s.spec_repos.iter().any(|spec| spec.eq_ignore_ascii_case(r))
+            })
+            .unwrap()
+            .clone();
+        assert!(!s.train_allowed(&repo));
+        s.gates.entry(repo.clone()).or_default().train = true;
+        assert!(s.train_allowed(&repo));
+    }
 
     #[test]
     fn settings_from_defaults() {

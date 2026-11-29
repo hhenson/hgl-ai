@@ -10,7 +10,10 @@ use hgl_ai_bus::Bus;
 use serde::{Deserialize, Serialize};
 
 use crate::gate::LandedMerge;
-use crate::{Result, state, store};
+use crate::lock::LandLock;
+#[cfg(test)]
+use crate::store;
+use crate::{Result, state};
 
 /// The steps after a merge, in order. `pins` only for `gh land` of a repository the
 /// wrapper's pins follow; it runs after the landing lock is released.
@@ -35,6 +38,9 @@ pub struct Progress {
     /// hub drops the copies (PROTO-9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes_at: Option<String>,
+    /// Task resolved before notifying its trees, which may disappear before a retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<u64>,
     pub updated_at: String,
 }
 
@@ -46,6 +52,7 @@ impl Progress {
             merge: None,
             done: Vec::new(),
             notes_at: None,
+            task: None,
             updated_at: hgl_ai_proto::utc_now_stamp(),
         }
     }
@@ -120,15 +127,31 @@ pub async fn read(bus: &Bus, repo: &str, pr: u64) -> Result<Option<Progress>> {
     }
 }
 
-pub async fn write(bus: &Bus, repo: &str, pr: u64, p: &Progress) -> Result<()> {
+/// Write the record, fenced by the landing lock ([`LandLock::record_write`]): refused once
+/// another holder's epoch (or any other write under `landing.<repo>.`) came since this
+/// holder's last write.
+pub async fn write(bus: &Bus, lock: &LandLock, repo: &str, pr: u64, p: &Progress) -> Result<()> {
     let text = serde_json::to_string(p).expect("a landing record encodes");
-    store::put_latest(bus, &key(repo, pr), &text).await?;
+    lock.record_write(bus, &key(repo, pr), Some(&text)).await
+}
+
+/// Delete the record, fenced (the landing is complete, or its merge was refused).
+pub async fn delete(bus: &Bus, lock: &LandLock, repo: &str, pr: u64) -> Result<()> {
+    lock.record_write(bus, &key(repo, pr), None).await
+}
+
+/// A blind delete, for a test to set the hub up.
+#[cfg(test)]
+pub(crate) async fn delete_for_test(bus: &Bus, repo: &str, pr: u64) -> Result<()> {
+    bus.state_del(&key(repo, pr)).await?;
     Ok(())
 }
 
-/// Delete the record: the landing is complete (or its merge was refused).
-pub async fn delete(bus: &Bus, repo: &str, pr: u64) -> Result<()> {
-    bus.state_del(&key(repo, pr)).await?;
+/// A blind write, for a test to set the hub up (a record another process left).
+#[cfg(test)]
+pub(crate) async fn put_for_test(bus: &Bus, repo: &str, pr: u64, p: &Progress) -> Result<()> {
+    let text = serde_json::to_string(p).expect("a landing record encodes");
+    store::put_latest(bus, &key(repo, pr), &text).await?;
     Ok(())
 }
 

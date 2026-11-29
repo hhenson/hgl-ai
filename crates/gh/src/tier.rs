@@ -2,10 +2,30 @@
 
 use std::collections::BTreeSet;
 
+use chrono::{DateTime, Utc};
+use hgl_ai_bus::Bus;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
+use crate::lock::LandLock;
+use crate::table::PrInfo;
 use crate::{Error, GateRules, Result, Settings, exec, invalid, state};
+
+pub(crate) const LANDING_REPO: &str = "hgl-ai";
+const TIER_LABELS: [(u8, &str); 3] = [(3, "tier-3"), (2, "tier-2"), (1, "tier-1")];
+
+pub(crate) fn landing_repo(repo: &str) -> Result<&str> {
+    hgl_ai_proto::build::check_repo(repo).map_err(|_| invalid("invalid repository name"))?;
+    Ok(canonical_repo(repo))
+}
+
+pub(crate) fn canonical_repo(repo: &str) -> &str {
+    if repo.eq_ignore_ascii_case(LANDING_REPO) {
+        LANDING_REPO
+    } else {
+        repo
+    }
+}
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Assessment {
@@ -35,6 +55,8 @@ struct Head {
 #[derive(Deserialize, PartialEq, Eq)]
 struct Base {
     sha: String,
+    #[serde(rename = "ref")]
+    branch: String,
     repo: Repository,
 }
 
@@ -49,10 +71,29 @@ struct Label {
     name: String,
 }
 
-fn has_label(labels: &[Label], name: &str) -> bool {
+fn find_label<'a>(labels: &'a [Label], name: &str) -> Option<&'a str> {
     labels
         .iter()
-        .any(|label| label.name.eq_ignore_ascii_case(name))
+        .find(|label| label.name.eq_ignore_ascii_case(name))
+        .map(|label| label.name.as_str())
+}
+
+fn has_label(labels: &[Label], name: &str) -> bool {
+    find_label(labels, name).is_some()
+}
+
+fn highest_tier(labels: &[Label]) -> Option<u8> {
+    TIER_LABELS
+        .into_iter()
+        .find_map(|(tier, name)| has_label(labels, name).then_some(tier))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandingTier {
+    Labeled(u8),
+    Missing(u8),
+    TooLow { label: u8, minimum: u8 },
+    Moved,
 }
 
 #[derive(Deserialize)]
@@ -144,8 +185,8 @@ fn classify<'a>(
     }
 }
 
-fn decode<T: DeserializeOwned>(what: &str, value: Value) -> Result<T> {
-    serde_json::from_value(value).map_err(|e| Error::Response {
+fn decode<T: DeserializeOwned>(what: &str, value: &Value) -> Result<T> {
+    T::deserialize(value).map_err(|e| Error::Response {
         what: what.into(),
         msg: e.to_string(),
     })
@@ -168,9 +209,86 @@ struct LinkedIssue {
 
 #[derive(Deserialize)]
 struct Issue {
+    number: u64,
     labels: Vec<Label>,
     pull_request: Option<Value>,
     repository_url: String,
+}
+
+#[derive(Deserialize)]
+struct LabelActor {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct LabelEvent {
+    id: u64,
+    created_at: DateTime<Utc>,
+    actor: Option<LabelActor>,
+}
+
+/// A missing label clears the risk only if GitHub attributes its removal to the owner.
+async fn risk_high<G: exec::Gh>(
+    gh: &G,
+    owner: &str,
+    full: &str,
+    number: u64,
+    labels: &[Label],
+) -> Result<bool> {
+    if has_label(labels, "risk-high") {
+        return Ok(true);
+    }
+    let endpoint = format!("repos/{full}/issues/{number}/events?per_page=100");
+    let mut latest = None;
+    let pages = exec::get_pages(gh, &endpoint)
+        .await
+        .map_err(landing_read_error)?;
+    if pages.is_empty() {
+        return Err(invalid("missing GitHub issue events page"));
+    }
+    for page in pages {
+        let events = page
+            .as_array()
+            .ok_or_else(|| invalid("invalid GitHub issue events page"))?;
+        for value in events {
+            let event = value
+                .get("event")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("invalid GitHub issue event"))?;
+            if !matches!(event, "labeled" | "unlabeled") {
+                continue;
+            }
+            let label = value
+                .pointer("/label/name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("GitHub label event has no label name"))?;
+            if !label.eq_ignore_ascii_case("risk-high") {
+                continue;
+            }
+            let change: LabelEvent = LabelEvent::deserialize(value)
+                .map_err(|_| invalid("invalid GitHub risk-high event"))?;
+            let removed_by_owner = event == "unlabeled"
+                && change
+                    .actor
+                    .is_some_and(|actor| actor.login.eq_ignore_ascii_case(owner));
+            let order = (change.created_at, change.id);
+            if latest.is_none_or(|(previous, _)| order > previous) {
+                latest = Some((order, removed_by_owner));
+            }
+        }
+    }
+    Ok(latest.is_some_and(|(_, removed_by_owner)| !removed_by_owner))
+}
+
+fn issue_repo(url: &str) -> Result<&str> {
+    if let Some(repo) = url.strip_prefix("https://api.github.com/repos/")
+        && let Some((owner, name)) = repo.split_once('/')
+        && hgl_ai_proto::build::check_repo(owner).is_ok()
+        && hgl_ai_proto::build::check_repo(name).is_ok()
+    {
+        return Ok(repo);
+    }
+    Err(invalid("invalid GitHub issue repository"))
 }
 
 async fn issue_labels<G: exec::Gh>(
@@ -179,6 +297,8 @@ async fn issue_labels<G: exec::Gh>(
     repo: &str,
     number: u64,
     pr: &Pull,
+    landing_task: Option<u64>,
+    use_branch_task: bool,
 ) -> Result<(bool, bool)> {
     let args = [("owner", s.owner.clone()), ("name", repo.to_string())];
     let query = CLOSING_ISSUES.replace("PR_NUMBER", &number.to_string());
@@ -189,7 +309,7 @@ async fn issue_labels<G: exec::Gh>(
             .pointer("/data/repository/pullRequest/closingIssuesReferences/nodes")
             .cloned()
             .unwrap_or(Value::Null);
-        for issue in decode::<Vec<LinkedIssue>>("linked issues", issues)? {
+        for issue in decode::<Vec<LinkedIssue>>("linked issues", &issues)? {
             linked.insert((
                 issue.repository.full_name.to_ascii_lowercase(),
                 issue.number,
@@ -203,11 +323,17 @@ async fn issue_labels<G: exec::Gh>(
         .as_ref()
         .is_some_and(|source| source.full_name.eq_ignore_ascii_case(&full));
     let task = if same_repo {
-        state::issue_from_branch(&pr.head.branch, &s.branch_prefix).map(|n| (full.clone(), n))
+        landing_task
+            .or_else(|| {
+                use_branch_task
+                    .then(|| state::issue_from_branch(&pr.head.branch, &s.branch_prefix))
+                    .flatten()
+            })
+            .map(|n| (full.clone(), n))
     } else {
         None
     };
-    let mut risk_high = false;
+    let mut issue_risk = false;
     let mut bug = same_repo && (!linked.is_empty() || task.is_some());
     for key in linked
         .iter()
@@ -215,7 +341,7 @@ async fn issue_labels<G: exec::Gh>(
     {
         let path = format!("repos/{}/issues/{}", key.0, key.1);
         let issue = match exec::get(gh, &path).await {
-            Ok(value) => decode::<Issue>(&path, value)?,
+            Ok(value) => decode::<Issue>(&path, &value)?,
             Err(e) if !linked.contains(key) && exec::is_not_found(&e) => {
                 bug = false;
                 continue;
@@ -226,17 +352,17 @@ async fn issue_labels<G: exec::Gh>(
             bug = false;
             continue;
         }
-        risk_high |= has_label(&issue.labels, "risk-high");
         // The issue endpoint can return the target of a redirection.
-        let returned_repo = issue
-            .repository_url
-            .rsplit_once("/repos/")
-            .map(|(_, name)| name);
+        let returned_repo = issue_repo(&issue.repository_url)?;
+        if !issue_risk {
+            issue_risk =
+                risk_high(gh, &s.owner, returned_repo, issue.number, &issue.labels).await?;
+        }
         bug &= key.0 == full
-            && returned_repo.is_some_and(|name| name.eq_ignore_ascii_case(&full))
+            && returned_repo.eq_ignore_ascii_case(&full)
             && has_label(&issue.labels, "bug");
     }
-    Ok((risk_high, bug))
+    Ok((issue_risk, bug))
 }
 
 /// Classify GitHub's PR diff at `head` without changing labels or coordinator state.
@@ -248,23 +374,44 @@ pub async fn evaluate<G: exec::Gh>(
     head: &str,
 ) -> Result<Assessment> {
     hgl_ai_proto::check_head(head)?;
+    assess(gh, s, repo, number, head, None, None)
+        .await?
+        .map(|(assessment, _, _)| assessment)
+        .ok_or_else(|| {
+            invalid(format!(
+                "{repo} #{number} moved while checking {head}; refresh its head and base"
+            ))
+        })
+}
+
+async fn assess<G: exec::Gh>(
+    gh: &G,
+    s: &Settings,
+    repo: &str,
+    number: u64,
+    head: &str,
+    main: Option<&str>,
+    landing_task: Option<u64>,
+) -> Result<Option<(Assessment, Pull, Value)>> {
     let full = s.full(repo);
     let path = format!("repos/{full}/pulls/{number}");
-    let pr: Pull = decode(&path, exec::get(gh, &path).await?)?;
-    let moved = || {
-        invalid(format!(
-            "{repo} #{number} moved while checking {head}; refresh its head and base"
-        ))
-    };
+    let pr: Pull = decode(&path, &exec::get(gh, &path).await?)?;
     if pr.head.sha != head {
-        return Err(moved());
+        return Ok(None);
     }
-    hgl_ai_proto::check_head(&pr.base.sha)?;
+    let base = main.unwrap_or(&pr.base.sha);
+    hgl_ai_proto::check_head(base)?;
     // Immutable SHAs keep the files bound to the requested head even if the branch is
     // force-pushed away and back. The first page holds the entire file list, up to 300.
-    let compare = format!("repos/{full}/compare/{}...{head}?per_page=1", pr.base.sha);
-    let Comparison { files } = decode("comparison", exec::get(gh, &compare).await?)?;
-    if files.len() != pr.changed_files {
+    let compare = format!("repos/{full}/compare/{base}...{head}?per_page=1");
+    let Comparison { files } = decode("comparison", &exec::get(gh, &compare).await?)?;
+    // When main advanced, the PR's older file count cannot prove completeness.
+    if files.len() >= crate::gate::COMPARE_FILE_LIMIT
+        && (base != pr.base.sha || files.len() != pr.changed_files)
+    {
+        return Err(Error::TierComparisonLimit);
+    }
+    if base == pr.base.sha && files.len() != pr.changed_files {
         return Err(invalid(format!(
             "{repo} #{number} has an incomplete comparison at {head} ({} of {} files)",
             files.len(),
@@ -280,22 +427,177 @@ pub async fn evaluate<G: exec::Gh>(
             "{repo} #{number} has a comparison file without a path"
         )));
     }
-    let (issue_risk, bug) = issue_labels(gh, s, repo, number, &pr).await?;
-    let current: Pull = decode(&path, exec::get(gh, &path).await?)?;
+    let (issue_risk, bug) =
+        issue_labels(gh, s, repo, number, &pr, landing_task, main.is_none()).await?;
+    let raw = exec::get(gh, &path).await?;
+    let current: Pull = decode(&path, &raw)?;
     if current.head != pr.head
-        || current.base != pr.base
-        || current.changed_files != pr.changed_files
+        || current.base.repo != pr.base.repo
+        || current.base.branch != pr.base.branch
+        || (main.is_none()
+            && (current.base != pr.base || current.changed_files != pr.changed_files))
     {
-        return Err(moved());
+        return Ok(None);
     }
-    let risk_high = issue_risk || has_label(&current.labels, "risk-high");
+    let risk_high = issue_risk || risk_high(gh, &s.owner, &full, number, &current.labels).await?;
     let (tier, paths) = classify(repo, &s.gate_rules(repo), &files, risk_high, bug);
-    Ok(Assessment {
+    let assessment = Assessment {
         head: head.to_string(),
         tier,
         paths: paths.into_iter().map(String::from).collect(),
         risk_high,
+    };
+    Ok(Some((assessment, current, raw)))
+}
+
+/// Apply the minimum for a Ready head under the coordinator's lease. `false` leaves
+/// the Ready pending for the next round's snapshot.
+pub(crate) async fn label_ready<G: exec::Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    lock: &LandLock,
+    ready: &PrInfo,
+) -> Result<bool> {
+    let repo = &ready.row.repo;
+    let number = ready.row.number;
+    let head = &ready.row.head;
+    let full = s.full(repo);
+    let pull_path = format!("repos/{full}/pulls/{number}");
+    let labels_path = format!("repos/{full}/issues/{number}/labels");
+    let result = async {
+        check_ready_hold(bus).await?;
+        let main = crate::gate::main_head(gh, s, repo).await?;
+        let trees = bus.trees().await?;
+        let task = state::registered_pr_task(&trees, repo, &ready.branch, number);
+        let Some((assessment, assessed, _)) =
+            assess(gh, s, repo, number, head, Some(&main), task).await?
+        else {
+            return Ok(false);
+        };
+
+        // At most one add and two deletes. Refresh after each write so a retry can
+        // finish removing lower tiers if a previous round already added the new one.
+        for writes in 0..=TIER_LABELS.len() {
+            check_ready_hold(bus).await?;
+            lock.confirm("checking Ready labels").await?;
+            if crate::gate::main_head(gh, s, repo).await? != main {
+                return Ok(false);
+            }
+            let raw = exec::get(gh, &pull_path).await?;
+            let pr: Pull = decode("Ready pull request", &raw)?;
+            if pr.head != assessed.head
+                || pr.base != assessed.base
+                || pr.head.branch != ready.branch
+                || pr.base.branch != "main"
+                || !pr.base.repo.full_name.eq_ignore_ascii_case(&full)
+                || raw["number"].as_u64() != Some(number)
+                || raw["state"].as_str() != Some("open")
+                || raw["draft"].as_bool() != Some(false)
+            {
+                return Ok(false);
+            }
+            let minimum = if has_label(&pr.labels, "risk-high") {
+                3
+            } else {
+                assessment.tier
+            };
+            let highest = highest_tier(&pr.labels).unwrap_or(0);
+            let add = highest < minimum;
+            let label = TIER_LABELS.into_iter().find_map(|(tier, name)| {
+                if add {
+                    (tier == minimum).then_some(name)
+                } else if tier < highest {
+                    find_label(&pr.labels, name)
+                } else {
+                    None
+                }
+            });
+            let Some(label) = label else { return Ok(true) };
+            if writes == TIER_LABELS.len() {
+                return Ok(false);
+            }
+            if add {
+                let body = serde_json::json!({"labels": [label]});
+                exec::write_json(gh, "POST", &labels_path, &body).await?;
+            } else {
+                exec::write(gh, "DELETE", &format!("{labels_path}/{label}"), &[]).await?;
+            }
+        }
+        Ok(false)
+    }
+    .await;
+    result.map_err(|e| match e {
+        Error::RateLimited(_) => Error::RateLimited("applying Ready review tiers".into()),
+        Error::Hold(_) | Error::LeaseLost(_) | Error::Bus(_) => e,
+        _ => invalid(format!(
+            "{repo}#{number}: could not verify or apply the Ready review tier"
+        )),
     })
+}
+
+async fn check_ready_hold(bus: &Bus) -> Result<()> {
+    if bus
+        .state_get(state::KEY_HOLD)
+        .await?
+        .is_some_and(|h| crate::table::hold_active(&h.value, Utc::now()))
+    {
+        return Err(Error::Hold(
+            "Ready review tiers deferred while GitHub is on hold".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Compare against the gate's main SHA and read the labels at that PR head.
+/// The highest label is the stricter choice.
+pub(crate) async fn for_landing<G: exec::Gh>(
+    gh: &G,
+    s: &Settings,
+    repo: &str,
+    pr: &crate::gate::Pr,
+    main: &str,
+    bus: Option<&hgl_ai_bus::Bus>,
+    closes: Option<u64>,
+) -> Result<LandingTier> {
+    let trees = match bus {
+        Some(bus) => bus.trees().await?,
+        None => Vec::new(),
+    };
+    let task = closes.or_else(|| state::registered_pr_task(&trees, repo, &pr.branch, pr.number));
+    let Some((assessment, current, raw)) =
+        assess(gh, s, repo, pr.number, &pr.head, Some(main), task)
+            .await
+            .map_err(landing_read_error)?
+    else {
+        return Ok(LandingTier::Moved);
+    };
+    let latest = crate::gate::Pr::from_rest(&raw).map_err(landing_read_error)?;
+    if latest.number != pr.number
+        || latest.branch != pr.branch
+        || latest.head_repo != pr.head_repo
+        || latest.base != "main"
+        || latest.state != "open"
+        || latest.draft
+    {
+        return Ok(LandingTier::Moved);
+    }
+    let minimum = assessment.tier;
+    Ok(match highest_tier(&current.labels) {
+        Some(label) if label >= minimum => LandingTier::Labeled(label),
+        Some(label) => LandingTier::TooLow { label, minimum },
+        None => LandingTier::Missing(minimum),
+    })
+}
+
+pub(crate) fn landing_read_error(error: Error) -> Error {
+    // GitHub diagnostics can include arbitrary response text or paths. The gate only
+    // needs to distinguish a rate limit or the landing guard from a failed tier read.
+    match error {
+        Error::RateLimited(_) => Error::RateLimited("reading the landing tier".into()),
+        Error::Hold(_) | Error::LeaseLost(_) | Error::Bus(_) | Error::TierComparisonLimit => error,
+        _ => invalid("could not verify the landing tier at the current head and main"),
+    }
 }
 
 #[cfg(test)]
@@ -418,7 +720,7 @@ mod tests {
         let full = settings().full("hgl-ai");
         json!({
             "head": {"sha": head, "ref": "codex/q41-fix", "repo": {"full_name": full}},
-            "base": {"sha": BASE, "repo": {"full_name": full}},
+            "base": {"sha": BASE, "ref": "main", "repo": {"full_name": full}},
             "changed_files": count,
             "labels": labels,
         })
@@ -430,6 +732,7 @@ mod tests {
             .map(|(repo, number)| json!({"number": number, "repository": {"nameWithOwner": repo}}))
             .collect();
         FakeGh::default()
+            .on("/events?per_page=100", "[]")
             .on(
                 &format!("compare/{BASE}...{HEAD}?per_page=1"),
                 r#"{"files":[{"filename":"src/lib.rs","status":"modified","additions":2,"deletions":1}]}"#,
@@ -442,12 +745,13 @@ mod tests {
             )
     }
 
-    fn issue(repo: &str, label: Option<&str>) -> String {
+    fn issue(repo: &str, number: u64, label: Option<&str>) -> String {
         let labels: Vec<_> = label
             .into_iter()
             .map(|name| json!({"name": name}))
             .collect();
         json!({
+            "number": number,
             "labels": labels,
             "repository_url": format!("https://api.github.com/repos/{repo}"),
         })
@@ -461,24 +765,22 @@ mod tests {
         let uppercase = repo.to_ascii_uppercase();
         let plain = pr(HEAD, 1, &[json!({"name":"tier-1"}), json!({"name":"bug"})]);
         let risk = pr(HEAD, 1, &[json!({"name":"risk-high"})]);
-        let none = issue(&repo, None);
-        let bug = issue(&repo, Some("bug"));
-        let high = issue(&repo, Some("risk-high"));
+        let bug = Some("bug");
         let mut local = plain.clone();
         local["head"]["repo"]["full_name"] = json!(uppercase);
         for (pr, task, linked, expected) in [
-            (&local, &bug, &bug, 1),
-            (&plain, &bug, &none, 2),
-            (&plain, &none, &bug, 2),
-            (&plain, &bug, &high, 3),
-            (&risk, &none, &none, 3),
+            (&local, bug, bug, 1),
+            (&plain, bug, None, 2),
+            (&plain, None, bug, 2),
+            (&plain, bug, Some("risk-high"), 3),
+            (&risk, None, None, 3),
         ] {
             let gh = ReadOnly(
                 fake(&[(&uppercase, 53), (&repo, 54)])
                     .on(PR_PATH, &pr.to_string())
-                    .on("issues/41", task)
-                    .on("issues/53", linked)
-                    .on("issues/54", &bug),
+                    .on("issues/41", &issue(&repo, 41, task))
+                    .on("issues/53", &issue(&repo, 53, linked))
+                    .on("issues/54", &issue(&repo, 54, bug)),
             );
             let a = evaluate(&gh, &s, "hgl-ai", 7, HEAD).await.unwrap();
             assert_eq!(a.head, HEAD);
@@ -497,7 +799,7 @@ mod tests {
             let gh = ReadOnly(
                 fake(&[(linked_repo, 53)])
                     .on(PR_PATH, &without_task.to_string())
-                    .on("issues/53", &issue(returned_repo, Some(label))),
+                    .on("issues/53", &issue(returned_repo, 53, Some(label))),
             );
             assert_eq!(
                 evaluate(&gh, &s, "hgl-ai", 7, HEAD).await.unwrap().tier,
@@ -509,11 +811,58 @@ mod tests {
         let gh = ReadOnly(
             fake(&[(&repo, 53)])
                 .on(PR_PATH, &fork.to_string())
-                .on("issues/41", &bug)
-                .on("issues/53", &bug),
+                .on("issues/41", &issue(&repo, 41, bug))
+                .on("issues/53", &issue(&repo, 53, bug)),
         );
         assert_eq!(evaluate(&gh, &s, "hgl-ai", 7, HEAD).await.unwrap().tier, 2);
         assert!(gh.0.calls().iter().all(|call| !call.contains("issues/41")));
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_can_clear_risk_high_on_a_pr_or_issue() {
+        let s = settings();
+        let repo = s.full("hgl-ai");
+        let task = issue(&repo, 41, Some("bug"));
+        let pr = pr(HEAD, 1, &[json!({"name":"tier-1"})]);
+        for endpoint in ["issues/7/events?", "issues/41/events?"] {
+            for (actor, expected) in [
+                (Some("someone-else"), 3),
+                (None, 3),
+                (Some(s.owner.as_str()), 1),
+            ] {
+                let event = |id, kind, login: Option<&str>| {
+                    json!({
+                        "id": id,
+                        "event": kind,
+                        "created_at": "2026-11-28T17:18:39Z",
+                        "actor": login.map(|login| json!({"login": login})),
+                        "label": {"name": "risk-high"}
+                    })
+                };
+                // Pages are intentionally out of order with tied timestamps. A prior owner
+                // removal cannot clear a more recent application and foreign removal.
+                let pages = format!(
+                    "{}{}",
+                    json!([
+                        event(4, "unlabeled", actor),
+                        event(2, "unlabeled", Some(&s.owner))
+                    ]),
+                    json!([
+                        event(3, "labeled", Some("someone-else")),
+                        event(1, "labeled", Some("someone-else"))
+                    ])
+                );
+                let gh = FakeGh::default().on(endpoint, &pages);
+                gh.rules
+                    .lock()
+                    .unwrap()
+                    .extend(fake(&[]).rules.into_inner().unwrap());
+                let gh = gh.on(PR_PATH, &pr.to_string()).on("issues/41", &task);
+                let result = evaluate(&gh, &s, "hgl-ai", 7, HEAD).await.unwrap();
+                assert_eq!(result.tier, expected, "{endpoint} {actor:?}");
+                assert_eq!(result.risk_high, expected == 3);
+            }
+        }
     }
 
     #[tokio::test]
@@ -539,13 +888,120 @@ mod tests {
         let race = fake(&[])
             .once(PR_PATH, &pr(HEAD, 1, &[]).to_string())
             .on(PR_PATH, &pr(BASE, 1, &[]).to_string())
-            .on("issues/41", &issue(&s.full("hgl-ai"), None));
+            .on("issues/41", &issue(&s.full("hgl-ai"), 41, None));
         assert!(
             evaluate(&race, &s, "hgl-ai", 7, HEAD)
                 .await
                 .unwrap_err()
                 .to_string()
                 .contains("moved")
+        );
+    }
+
+    #[tokio::test]
+    async fn landing_tier_refuses_a_lagging_pr_comparison_at_the_file_limit() {
+        let s = settings();
+        let main = "b".repeat(40);
+        let files: Vec<_> = (0..crate::gate::COMPARE_FILE_LIMIT)
+            .map(|i| json!({"filename": format!("docs/{i}.md"), "status": "modified", "additions": 1, "deletions": 0}))
+            .collect();
+        let gh = fake(&[]).on(PR_PATH, &pr(HEAD, 1, &[]).to_string()).on(
+            &format!("compare/{main}...{HEAD}?per_page=1"),
+            &json!({"files": files}).to_string(),
+        );
+        let error = assess(&gh, &s, "hgl-ai", 7, HEAD, Some(&main), None)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("300-file limit"));
+        assert!(matches!(
+            landing_read_error(error),
+            Error::TierComparisonLimit
+        ));
+    }
+
+    #[tokio::test]
+    async fn landing_task_overrides_the_issue_encoded_in_the_branch() {
+        let s = settings();
+        let repo = s.full("hgl-ai");
+        let gh = fake(&[])
+            .on(
+                PR_PATH,
+                &pr(HEAD, 1, &[json!({"name":"tier-1"})]).to_string(),
+            )
+            .on("issues/41", &issue(&repo, 41, Some("bug")))
+            .on("issues/53", &issue(&repo, 53, Some("risk-high")));
+        let (assessment, _, _) = assess(&gh, &s, "hgl-ai", 7, HEAD, Some(BASE), Some(53))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(assessment.tier, 3);
+        assert!(gh.calls().iter().all(|call| !call.contains("issues/41")));
+    }
+
+    #[tokio::test]
+    async fn landing_uses_explicit_and_linked_issues_without_pr_fallback() {
+        let s = settings();
+        let repo = s.full("hgl-ai");
+        let mut raw = pr(HEAD, 1, &[json!({"name":"tier-1"})]);
+        for (key, value) in [
+            ("number", json!(7)),
+            ("state", json!("open")),
+            ("merged", json!(false)),
+            ("merge_commit_sha", Value::Null),
+            ("draft", json!(false)),
+            ("mergeable", json!(true)),
+            ("mergeable_state", json!("clean")),
+        ] {
+            raw[key] = value;
+        }
+        let pr = crate::gate::Pr::from_rest(&raw).unwrap();
+        let gh = fake(&[(&repo, 54)])
+            .on(PR_PATH, &raw.to_string())
+            .on("issues/41", &issue(&repo, 41, Some("bug")))
+            .on("issues/53", &issue(&repo, 53, Some("risk-high")))
+            .on("issues/54", &issue(&repo, 54, Some("bug")))
+            .on("issues/7", &json!({"number":7,"labels":[], "repository_url":format!("https://api.github.com/repos/{repo}"), "pull_request": {}}).to_string());
+        assert_eq!(
+            for_landing(&gh, &s, "hgl-ai", &pr, BASE, None, Some(53))
+                .await
+                .unwrap(),
+            LandingTier::TooLow {
+                label: 1,
+                minimum: 3
+            }
+        );
+        assert_eq!(
+            for_landing(&gh, &s, "hgl-ai", &pr, BASE, None, None)
+                .await
+                .unwrap(),
+            LandingTier::Labeled(1)
+        );
+        assert!(gh.calls().iter().all(|call| !call.contains("issues/41")));
+        assert!(gh.calls().iter().all(|call| !call.ends_with("/issues/7")));
+
+        let gh = fake(&[(&repo, 54)])
+            .on(PR_PATH, &raw.to_string())
+            .on("issues/54", &issue(&repo, 54, None));
+        assert_eq!(
+            for_landing(&gh, &s, "hgl-ai", &pr, BASE, None, None)
+                .await
+                .unwrap(),
+            LandingTier::TooLow {
+                label: 1,
+                minimum: 2
+            }
+        );
+
+        let gh = fake(&[]).on(PR_PATH, &raw.to_string());
+        assert_eq!(
+            for_landing(&gh, &s, "hgl-ai", &pr, BASE, None, None)
+                .await
+                .unwrap(),
+            LandingTier::TooLow {
+                label: 1,
+                minimum: 2
+            }
         );
     }
 }

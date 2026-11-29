@@ -22,12 +22,12 @@ use crate::landing::{self, Found, Verdict};
 use crate::lock::{LandLock, holder};
 use crate::progress::{self, Progress};
 use crate::table::{self, TableWord, hold_active};
-use crate::{Error, Result, Settings, pins, short, state, store};
+use crate::{Error, Result, Settings, pins, review_record, short, state, store};
 
 #[derive(Debug, Clone)]
 pub struct LandOpts {
     pub gate: Opts,
-    /// The issue the pull request closes; else the issue in its branch name.
+    /// Override the registered PR task for landed notes and their comment.
     pub closes: Option<u64>,
     /// What `main` gained, for the note and the pin pull request; else the title.
     pub what: Option<String>,
@@ -156,13 +156,26 @@ pub async fn land<G: Gh>(
     o: &LandOpts,
 ) -> Result<Landing> {
     hgl_ai_proto::check_head(head)?;
+    let repo = crate::tier::landing_repo(repo)?;
     let who = holder(s, &format!("land {repo}#{number}"));
     let lock = LandLock::acquire(bus, repo, &who, o.lock_wait).await?;
-    let held = land_locked(gh, s, bus, repo, number, head, o, &lock).await;
+    let pinned = o.sync_pins && s.pin_sources().contains(&repo);
+    let held = match land_locked(gh, s, bus, repo, number, head, o, &lock).await {
+        // No pins: nothing needs the lock released, so the record goes under it, not
+        // under a second wait for it (r6's finding 10 on #254).
+        Ok((l, what)) if !pinned && l.outcome.is_landed() => {
+            drop_record(bus, repo, number, l.outcome, l.after, &lock)
+                .await
+                .map(|l| (l, what))
+        }
+        other => other,
+    };
     lock.release().await;
     let (Landing { outcome, mut after }, what) = held?;
-    let pinned = o.sync_pins && s.pin_sources().contains(&repo);
-    if outcome.kind() == Kind::Partial && pinned {
+    if !pinned {
+        return Ok(Landing { outcome, after });
+    }
+    if outcome.kind() == Kind::Partial {
         after.push(format!(
             "the {} pins are not raised: the same command raises them once the landing is finished",
             s.wrapper
@@ -172,40 +185,59 @@ pub async fn land<G: Gh>(
         return Ok(Landing { outcome, after });
     }
     let merge = outcome.merge_commit();
-    if pinned {
-        let po = pins::PinOpts {
-            what: format!("{what} ({}#{number})", s.full(repo)),
-            trailer: o.trailer.clone(),
-            footer: o.footer.clone(),
-            ..pins::PinOpts::default()
-        };
-        // Boxed: a pin pull request is landed by `land` itself.
-        let r = match Box::pin(pins::sync(gh, s, Some(bus), &po, false)).await {
-            Ok(r) => r,
-            Err(e) => {
-                let left = format!("the {} pins are", s.wrapper);
-                let approved = outcome.approved();
-                let outcome = Outcome::partial(repo, number, outcome.head(), merge, &left, e)?
-                    .approve_if(approved);
-                return Ok(Landing { outcome, after });
-            }
-        };
-        after.push(r.line());
-        if !r.ok() {
-            // The record stays with the pins not done: the same command finishes them.
-            let at = merge
-                .filter(|m| !m.is_empty())
-                .map(|m| format!(" at {}", short(m)))
-                .unwrap_or_default();
-            let outcome = outcome.into_partial(format!(
-                "{repo} #{number} is merged{at}, but the {} pins are not raised ({}); run the same `hgl-ai gh land` again to finish PARTIAL",
-                s.wrapper,
-                r.line()
-            ));
+    let po = pins::PinOpts {
+        what: format!("{what} ({}#{number})", s.full(repo)),
+        trailer: o.trailer.clone(),
+        footer: o.footer.clone(),
+        ..pins::PinOpts::default()
+    };
+    // Boxed: a pin pull request is landed by `land` itself.
+    let r = match Box::pin(pins::sync(gh, s, Some(bus), &po, false)).await {
+        Ok(r) => r,
+        Err(e) => {
+            let left = format!("the {} pins are", s.wrapper);
+            let approved = outcome.approved();
+            let outcome = Outcome::partial(repo, number, outcome.head(), merge, &left, e)?
+                .approve_if(approved);
             return Ok(Landing { outcome, after });
         }
+    };
+    after.push(r.line());
+    if !r.ok() {
+        // The record stays with the pins not done: the same command finishes them.
+        let at = merge
+            .filter(|m| !m.is_empty())
+            .map(|m| format!(" at {}", short(m)))
+            .unwrap_or_default();
+        let outcome = outcome.into_partial(format!(
+            "{repo} #{number} is merged{at}, but the {} pins are not raised ({}); run the same `hgl-ai gh land` again to finish PARTIAL",
+            s.wrapper,
+            r.line()
+        ));
+        return Ok(Landing { outcome, after });
     }
-    drop_record(bus, repo, number, outcome, after).await
+    // The pins ran without the landing lock: it is taken again (a new epoch), so the record
+    // is deleted under the fence, and only while it is still this landing's.
+    let who = holder(s, &format!("land {repo}#{number}: finishing"));
+    let lock = match LandLock::acquire(bus, repo, &who, o.lock_wait).await {
+        Ok(l) => l,
+        Err(e @ (Error::Locked(_) | Error::LeaseLost(_))) => {
+            let outcome = Outcome::partial(
+                repo,
+                number,
+                outcome.head(),
+                merge,
+                &format!("its record {} is", progress::key(repo, number)),
+                e,
+            )?
+            .approve_if(outcome.approved());
+            return Ok(Landing { outcome, after });
+        }
+        Err(e) => return Err(e),
+    };
+    let r = drop_record(bus, repo, number, outcome, after, &lock).await;
+    lock.release().await;
+    r
 }
 
 /// Every step after the merge is done: delete the landing's record. A failed delete is
@@ -215,9 +247,23 @@ async fn drop_record(
     repo: &str,
     number: u64,
     outcome: Outcome,
-    after: Vec<String>,
+    mut after: Vec<String>,
+    lock: &LandLock,
 ) -> Result<Landing> {
-    if let Err(e) = progress::delete(bus, repo, number).await {
+    // Read under this lock's epoch: a record of another landing (another merge) is left.
+    let gone = match progress::read(bus, repo, number).await {
+        Ok(None) => Ok(()),
+        Ok(Some(p)) if p.merge() != outcome.merge_commit() => {
+            after.push(format!(
+                "its record {} is another landing's now; left to it",
+                progress::key(repo, number)
+            ));
+            return Ok(Landing { outcome, after });
+        }
+        Ok(Some(_)) => progress::delete(bus, lock, repo, number).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = gone {
         let outcome = Outcome::partial(
             repo,
             number,
@@ -247,6 +293,7 @@ async fn land_locked<G: Gh>(
 ) -> Result<(Landing, String)> {
     let deadline = Instant::now() + o.timeout;
     let gate_opts = with_deadline(s, repo, o, deadline);
+    let mut updating_head: Option<String> = None;
     let mut table_read = false;
     let mut shown = String::new();
     let outcome = loop {
@@ -301,21 +348,33 @@ async fn land_locked<G: Gh>(
             // gate decides on a read just made.
             continue;
         }
-        let out = match gate::evaluate(
-            gh,
-            s,
-            Some(bus),
-            repo,
-            number,
-            head,
-            pr,
-            &gate_opts,
-            true,
-            Some(lock),
-            o.builds.as_deref(),
-        )
-        .await
-        {
+        // GitHub accepted the update but may still show the old head. Poll without
+        // submitting it twice; the original requested head still identifies its receipts.
+        let result = if updating_head.as_deref() == Some(pr.head.as_str()) {
+            Ok(Outcome::new(
+                Kind::Wait,
+                format!("{repo} #{number} waiting for branch update WAIT"),
+                true,
+                head,
+            ))
+        } else {
+            updating_head = None;
+            gate::evaluate(
+                gh,
+                s,
+                Some(bus),
+                repo,
+                number,
+                head,
+                pr,
+                &gate_opts,
+                true,
+                Some(lock),
+                o.builds.as_deref(),
+            )
+            .await
+        };
+        let out = match result {
             Ok(out) => out,
             Err(Error::RateLimited(m)) if Instant::now() + o.interval < deadline => {
                 eprintln!("{repo} #{number}: GitHub rate limit ({m}); trying again");
@@ -324,6 +383,9 @@ async fn land_locked<G: Gh>(
             }
             Err(e) => return Err(e),
         };
+        if out.kind() == Kind::Updated && gate_opts.pinned_main.is_some() {
+            updating_head = Some(out.head().to_owned());
+        }
         if out.line != shown {
             eprintln!("{}", out.line);
             shown = out.line.clone();
@@ -458,6 +520,7 @@ pub async fn merge_once<G: Gh>(
     o: &LandOpts,
 ) -> Result<Landing> {
     hgl_ai_proto::check_head(head)?;
+    let repo = crate::tier::landing_repo(repo)?;
     let who = holder(s, &format!("merge-if-clean {repo}#{number}"));
     let lock = LandLock::acquire(bus, repo, &who, o.lock_wait).await?;
     let held = merge_locked(gh, s, bus, repo, number, head, o, &lock).await;
@@ -519,7 +582,7 @@ pub(crate) async fn merge_locked<G: Gh>(
                 s.wrapper
             ));
         }
-        return drop_record(bus, repo, number, outcome, after).await;
+        return drop_record(bus, repo, number, outcome, after, lock).await;
     }
     Ok(Landing { outcome, after })
 }
@@ -589,30 +652,33 @@ pub(crate) async fn after_merge<G: Gh>(
     let merged = format!("{repo} #{number} is merged at {}", short(&merge));
     let mut recorded = false;
     if !p.has(progress::LANDED_LOG) {
-        lock.confirm(&format!(
-            "writing {}: {merged}; {}, {} and the landed notes are not written",
-            state::KEY_LANDED,
-            state::KEY_LANDED,
-            state::KEY_MAIN
-        ))
-        .await?;
-        append_landed(bus, repo, number, &merge).await?;
+        if !progress::landed(bus, repo, number, Some(&merge)).await? {
+            let line = review_record::landed_line(gh, s, bus, repo, number, m).await?;
+            lock.confirm(&format!(
+                "writing {}: {merged}; {}, {} and the landed notes are not written",
+                state::KEY_LANDED,
+                state::KEY_LANDED,
+                state::KEY_MAIN
+            ))
+            .await?;
+            append_landed(bus, repo, number, &merge, &line).await?;
+        }
         p.mark(progress::LANDED_LOG);
-        progress::write(bus, repo, number, p).await?;
+        progress::write(bus, lock, repo, number, p).await?;
         recorded = true;
     }
     if !p.has(progress::MAIN) {
-        let text = main_text(gh, s).await?;
-        lock.confirm(&format!(
+        let step = format!(
             "writing {}: {merged} and in {}; {} and the landed notes are not written",
             state::KEY_MAIN,
             state::KEY_LANDED,
             state::KEY_MAIN
-        ))
-        .await?;
-        store::put_latest(bus, state::KEY_MAIN, &text).await?;
+        );
+        // The key's revision, then GitHub (the lease confirmed before each request), then
+        // a compare-and-set: no older reading overwrites a newer one.
+        put_main(gh, s, bus, Some(lock), &step).await?;
         p.mark(progress::MAIN);
-        progress::write(bus, repo, number, p).await?;
+        progress::write(bus, lock, repo, number, p).await?;
         recorded = true;
     }
     if recorded {
@@ -625,32 +691,51 @@ pub(crate) async fn after_merge<G: Gh>(
     }
     let pr = gate::fetch_pr(gh, s, repo, number).await?;
     let what = o.what.clone().unwrap_or_else(|| pr.title.clone());
-    let issue = o
-        .closes
-        .or_else(|| state::issue_from_branch(&pr.branch, &s.branch_prefix));
+    let notify = o.notify && !p.has(progress::NOTES);
+    let comment = o.comment && !p.has(progress::COMMENT);
+    if !notify && !comment {
+        return Ok(what);
+    }
+    let task = p.task.or(o.closes);
+    let trees = if task.is_none() || (notify && o.seats.is_empty()) {
+        bus.trees().await?
+    } else {
+        Vec::new()
+    };
+    let task = task.unwrap_or_else(|| state::pr_task(&trees, repo, &pr.branch, number));
     let body = state::landed_body(
         &s.controller_runtime,
         repo,
         number,
         &merge,
         &what,
-        issue.filter(|i| *i != number),
+        (task != number).then_some(task),
     );
-    if o.notify && !p.has(progress::NOTES) {
+    if notify {
         let seats = if o.seats.is_empty() {
-            author_seats(gh, s, bus, repo, &pr.branch, number, issue, false).await?
+            author_seats(
+                gh,
+                s,
+                bus,
+                &trees,
+                repo,
+                &pr.branch,
+                number,
+                Some(task),
+                false,
+            )
+            .await?
         } else {
             o.seats.clone()
         };
-        let at = match &p.notes_at {
-            Some(at) => at.clone(),
-            None => {
-                let at = utc_now_stamp();
-                p.notes_at = Some(at.clone());
-                progress::write(bus, repo, number, p).await?;
-                at
-            }
-        };
+        let at = p.notes_at.clone().unwrap_or_else(utc_now_stamp);
+        if p.task.is_none() || p.notes_at.is_none() {
+            lock.confirm("recording the task for the landed notes")
+                .await?;
+            p.task = Some(task);
+            p.notes_at = Some(at.clone());
+            progress::write(bus, lock, repo, number, p).await?;
+        }
         lock.confirm(&format!(
             "sending the landed notes: {merged} and recorded in {} and {}",
             state::KEY_LANDED,
@@ -663,7 +748,7 @@ pub(crate) async fn after_merge<G: Gh>(
                 bus,
                 repo,
                 number,
-                issue,
+                task,
                 outcome.head(),
                 &merge,
                 &body,
@@ -673,9 +758,9 @@ pub(crate) async fn after_merge<G: Gh>(
             .await?,
         );
         p.mark(progress::NOTES);
-        progress::write(bus, repo, number, p).await?;
+        progress::write(bus, lock, repo, number, p).await?;
     }
-    if o.comment && !p.has(progress::COMMENT) {
+    if comment {
         let first = body.lines().next().unwrap_or_default();
         if resumed && commented(gh, s, repo, number, first).await? {
             after.push(format!("commented on {repo}#{number} earlier"));
@@ -685,7 +770,7 @@ pub(crate) async fn after_merge<G: Gh>(
             after.push(format!("commented on {repo}#{number}"));
         }
         p.mark(progress::COMMENT);
-        progress::write(bus, repo, number, p).await?;
+        progress::write(bus, lock, repo, number, p).await?;
     }
     Ok(what)
 }
@@ -726,12 +811,14 @@ fn note_signers(comments: &[serde_json::Value], authors: &[String]) -> Vec<Strin
 }
 
 /// Append the landing to `landed.log`, unless the line is there already (a resumed landing).
-async fn append_landed(bus: &Bus, repo: &str, number: u64, merge: &str) -> Result<()> {
-    if progress::landed(bus, repo, number, Some(merge)).await? {
-        return Ok(());
-    }
-    let line = state::landed_line(&utc_now_stamp(), repo, number, merge);
-    store::append_bounded(bus, state::KEY_LANDED, &line, state::LANDED_KEEP).await
+async fn append_landed(bus: &Bus, repo: &str, number: u64, merge: &str, line: &str) -> Result<()> {
+    // One write: the line and the trim together, or nothing when the line is there. The
+    // line comes from a confirmed merge, so it is true whoever writes it.
+    store::append_once(bus, state::KEY_LANDED, line, state::LANDED_KEEP, |log| {
+        progress::log_has(log, repo, number, Some(merge))
+    })
+    .await?;
+    Ok(())
 }
 
 /// What `land` would do now, without changing anything: the gate's dry run and the steps
@@ -748,6 +835,7 @@ pub async fn plan<G: Gh>(
 ) -> Result<Landing> {
     // The head as the run takes it: 40 hex, before any read.
     hgl_ai_proto::check_head(head)?;
+    let repo = crate::tier::landing_repo(repo)?;
     // The verdict the run would have on entry, then (on MERGE) the gate's dry run.
     let mut after = Vec::new();
     let a = landing::assess(gh, s, bus, repo, number, head).await;
@@ -796,9 +884,6 @@ pub async fn plan<G: Gh>(
     if outcome.kind() == Kind::WouldMerge
         && let Some(pr) = read
     {
-        let issue = o
-            .closes
-            .or_else(|| state::issue_from_branch(&pr.branch, &s.branch_prefix));
         after.push(format!(
             "would append {repo} #{number} to {} and rewrite {}",
             state::KEY_LANDED,
@@ -814,10 +899,14 @@ pub async fn plan<G: Gh>(
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            let task = issue
-                .map(|i| format!("{repo}-{i}"))
-                .unwrap_or_else(|| format!("{repo}-{number}"));
-            after.push(format!("would send landed for {task} to {to} and to all"));
+            let task = match (o.closes, bus) {
+                (Some(task), _) => task,
+                (None, Some(bus)) => state::pr_task(&bus.trees().await?, repo, &pr.branch, number),
+                (None, None) => number,
+            };
+            after.push(format!(
+                "would send landed for {repo}-{task} to {to} and to all"
+            ));
         }
         if o.comment {
             after.push(format!("would comment on {repo}#{number}"));
@@ -851,18 +940,15 @@ pub async fn record<G: Gh>(
         ))
         .await?;
     }
-    append_landed(bus, repo, number, merge).await?;
-    let text = main_text(gh, s).await?;
-    if let Some(l) = lock {
-        l.confirm(&format!(
-            "writing {}: {merged} and in {}; {} and the landed notes are not written",
-            state::KEY_MAIN,
-            state::KEY_LANDED,
-            state::KEY_MAIN
-        ))
-        .await?;
-    }
-    store::put_latest(bus, state::KEY_MAIN, &text).await?;
+    let line = state::landed_line(&utc_now_stamp(), repo, number, merge);
+    append_landed(bus, repo, number, merge, &line).await?;
+    let step = format!(
+        "writing {}: {merged} and in {}; {} and the landed notes are not written",
+        state::KEY_MAIN,
+        state::KEY_LANDED,
+        state::KEY_MAIN
+    );
+    put_main(gh, s, bus, lock, &step).await?;
     Ok(format!(
         "recorded {repo} #{number} at {} in {} and {}",
         short(merge),
@@ -879,14 +965,24 @@ const MAIN_TRIES: u32 = 3;
 /// a timeout, an unreadable answer) is tried again, then the whole text fails. Only a
 /// repository with no `main` at all (HTTP 404) is left out, with a warning.
 pub async fn main_text<G: Gh>(gh: &G, s: &Settings) -> Result<String> {
+    main_text_guarded(gh, s, &async || Ok(())).await
+}
+
+/// [`main_text`], with `guard` passed before each GitHub request, a retry's included.
+async fn main_text_guarded<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    guard: &impl AsyncFn() -> Result<()>,
+) -> Result<String> {
     let mut mains = Vec::new();
     for repo in &s.repos {
-        if let Some(sha) = main_of(gh, s, repo).await? {
+        if let Some(sha) = main_of(gh, s, repo, guard).await? {
             mains.push((repo.clone(), sha));
         }
     }
     let mut pinned = Vec::new();
     for p in &s.pins {
+        guard().await?;
         if let Some(sha) = pins::submodule_at(gh, s, &s.wrapper, &p.path, "main").await? {
             pinned.push((p.path.clone(), sha));
         }
@@ -899,11 +995,44 @@ pub async fn main_text<G: Gh>(gh: &G, s: &Settings) -> Result<String> {
     ))
 }
 
-async fn main_of<G: Gh>(gh: &G, s: &Settings, repo: &str) -> Result<Option<String>> {
+/// Write `main` from GitHub ([`store::put_fresh`]) under the landing's guard: before each
+/// GitHub request, a retry's included, no hold (ROLE-19) and, under a landing lock, the
+/// lease still ours (r6's finding 8 on #254). A hold or a lost lease stops the step.
+async fn put_main<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    lock: Option<&LandLock>,
+    step: &str,
+) -> Result<u64> {
+    let guard = async || {
+        if let Some(h) = bus.state_get(state::KEY_HOLD).await?
+            && hold_active(&h.value, chrono::Utc::now())
+        {
+            return Err(Error::Hold(format!(
+                "hold until {}: no GitHub request; stopped before {step}",
+                h.value.trim().chars().take(64).collect::<String>()
+            )));
+        }
+        if let Some(l) = lock {
+            l.confirm(step).await?;
+        }
+        Ok(())
+    };
+    store::put_fresh(bus, state::KEY_MAIN, || main_text_guarded(gh, s, &guard)).await
+}
+
+async fn main_of<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    repo: &str,
+    guard: &impl AsyncFn() -> Result<()>,
+) -> Result<Option<String>> {
     let mut pause = s.api_retry;
     let mut tries = 0;
     loop {
         tries += 1;
+        guard().await?;
         match gate::main_head(gh, s, repo).await {
             Ok(sha) => return Ok(Some(sha)),
             Err(e @ (Error::RateLimited(_) | Error::Auth(_))) => return Err(e),
@@ -930,13 +1059,13 @@ pub(crate) async fn author_seats<G: Gh>(
     gh: &G,
     s: &Settings,
     bus: &Bus,
+    trees: &[hgl_ai_proto::TreeRecord],
     repo: &str,
     branch: &str,
     number: u64,
     issue: Option<u64>,
     current: bool,
 ) -> Result<Vec<Seat>> {
-    let trees = bus.trees().await?;
     let known: Vec<String> = bus
         .hosts()
         .await?
@@ -957,7 +1086,7 @@ pub(crate) async fn author_seats<G: Gh>(
         state::author_seats
     };
     Ok(pick(
-        &trees,
+        trees,
         repo,
         branch,
         issue.unwrap_or(number),
@@ -972,7 +1101,7 @@ async fn send_landed(
     bus: &Bus,
     repo: &str,
     number: u64,
-    issue: Option<u64>,
+    task: u64,
     head: &str,
     merge: &str,
     body: &str,
@@ -981,8 +1110,8 @@ async fn send_landed(
 ) -> Result<Vec<String>> {
     let mut sent = Vec::new();
     // The issue's worktrees, and the review trees named by the pull request's number.
-    let mut tasks = vec![issue.unwrap_or(number)];
-    if !tasks.contains(&number) {
+    let mut tasks = vec![task];
+    if task != number {
         tasks.push(number);
     }
     for (i, task) in tasks.iter().enumerate() {
@@ -1197,7 +1326,7 @@ mod tests {
         assert_eq!(l.outcome.kind(), Kind::WouldMerge, "{}", l.outcome.line);
         assert_eq!(l.after.len(), 3, "{:?}", l.after);
         assert!(
-            l.after[1].contains("landed for hgl_spec-980"),
+            l.after[1].contains("landed for hgl_spec-7"),
             "{:?}",
             l.after
         );

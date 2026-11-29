@@ -99,7 +99,7 @@ describe("Store", () => {
     s.put("HGL_HOSTS", "lab1", JSON.stringify({
       host: "lab1",
       seats: [
-        { seat: "w1", role: "implementor", runtime: "claude", family: "claude", model: "m", turn },
+        { seat: "w1", role: "implementor", runtime: "claude", family: "claude", model: "m", effort: "high", turn },
         { seat: "w2", role: "implementor", runtime: "codex", family: "gpt", model: "g" },
         { seat: "r1", role: "reviewer", runtime: "codex", family: "gpt", model: "g", turn: { started_at: "20261128T095900Z" } },
       ],
@@ -125,6 +125,7 @@ describe("Store", () => {
       ["w2", "idle", null, null],
       ["r1", "inbox: notes outside a task", null, "20261128T095900Z"],
     ]);
+    expect(s.rows("hosts").map((r) => r.effort)).toEqual(["high", null, null]);
     const tasks = Object.fromEntries(s.rows("tasks").map((r) => [r.id, [r.task, r.stage, r.turn]]));
     expect(tasks).toEqual({
       "lab1.w1.alpha-7": ["alpha #7", "sent back", "running"],

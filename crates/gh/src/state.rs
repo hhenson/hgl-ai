@@ -53,8 +53,32 @@ pub fn issue_from_branch(branch: &str, prefix: &str) -> Option<u64> {
     ISSUE_IN_BRANCH.captures(rest)?[1].parse().ok()
 }
 
+/// The implementor task of a PR. A tree keyed to the PR wins even if it still
+/// has a title-derived branch. Otherwise reuse a task bound to the exact ref.
+pub(crate) fn pr_task(trees: &[TreeRecord], repo: &str, branch: &str, pr: u64) -> u64 {
+    registered_pr_task(trees, repo, branch, pr).unwrap_or(pr)
+}
+
+/// A matching registered task, without the synthetic PR-number fallback.
+pub(crate) fn registered_pr_task(
+    trees: &[TreeRecord],
+    repo: &str,
+    branch: &str,
+    pr: u64,
+) -> Option<u64> {
+    trees
+        .iter()
+        .filter(|t| {
+            t.task.repo == repo
+                && !t.review
+                && (t.task.issue == pr || t.branch.as_deref() == Some(branch))
+        })
+        .max_by_key(|t| (t.task.issue == pr, handoff(t), t.task.issue))
+        .map(|t| t.task.issue)
+}
+
 /// The seats a `landed` note should reach besides `all`: the implementor trees registered
-/// for this branch or issue; else a known seat named as the branch's last part
+/// for this issue; else a known seat named as the branch's last part
 /// (`codex/q695-helper-w5`); else the seat that signed the `Ready` comment.
 pub fn author_seats(
     trees: &[TreeRecord],
@@ -73,10 +97,11 @@ pub fn author_seats(
         }
     }
     let mut out: Vec<Seat> = Vec::new();
-    for t in trees.iter().filter(|t| t.task.repo == repo && !t.review) {
-        if t.branch.as_deref() == Some(branch) || t.task.issue == issue {
-            add(&mut out, t.seat.as_str());
-        }
+    for t in trees
+        .iter()
+        .filter(|t| t.task.repo == repo && t.task.issue == issue && !t.review)
+    {
+        add(&mut out, t.seat.as_str());
     }
     if out.is_empty()
         && let Some(last) = branch.rsplit(['-', '/']).next()
@@ -107,9 +132,9 @@ pub fn current_seats(
     known: &[String],
     signers: &[String],
 ) -> Vec<Seat> {
-    let current = current_trees(trees, repo, branch, issue);
-    if current.iter().all(|t| handoff(t).is_none()) {
-        return author_seats(trees, repo, branch, issue, known, signers);
+    let current = current_trees(trees, repo, issue);
+    if current.is_empty() {
+        return author_seats(&[], repo, branch, issue, known, signers);
     }
     let mut out = Vec::new();
     for t in current {
@@ -120,21 +145,18 @@ pub fn current_seats(
     out
 }
 
-/// The registered recipient and task of an automatic verdict. A tie across hosts
-/// is safe only when every winning record names the same seat and task key.
+/// The registered recipient and task of an automatic verdict. Every winning
+/// record must name the same seat.
 pub(crate) fn current_implementor<'a>(
     trees: &'a [TreeRecord],
     repo: &str,
-    branch: &str,
     issue: u64,
 ) -> Option<&'a TreeRecord> {
-    let current = current_trees(trees, repo, branch, issue);
+    let current = current_trees(trees, repo, issue);
     let first = *current.first()?;
     (!first.seat.is_reserved()
         && first.task.issue != 0
-        && current
-            .iter()
-            .all(|t| t.seat == first.seat && t.task == first.task))
+        && current.iter().all(|t| t.seat == first.seat))
     .then_some(first)
 }
 
@@ -142,17 +164,8 @@ fn handoff(tree: &TreeRecord) -> Option<u64> {
     tree.handoff_seq.max(tree.seq)
 }
 
-fn current_trees<'a>(
-    trees: &'a [TreeRecord],
-    repo: &str,
-    branch: &str,
-    issue: u64,
-) -> Vec<&'a TreeRecord> {
-    let mine = |t: &&TreeRecord| {
-        t.task.repo == repo
-            && !t.review
-            && (t.branch.as_deref() == Some(branch) || t.task.issue == issue)
-    };
+fn current_trees<'a>(trees: &'a [TreeRecord], repo: &str, issue: u64) -> Vec<&'a TreeRecord> {
+    let mine = |t: &&TreeRecord| t.task.repo == repo && !t.review && t.task.issue == issue;
     let newest = trees.iter().filter(mine).filter_map(handoff).max();
     trees
         .iter()
@@ -162,12 +175,11 @@ fn current_trees<'a>(
 }
 
 /// The task's author families (ROLE-11): the families recorded in the implementor trees of
-/// `repo` registered for this branch or issue (`HGL_TREES`, written by the bridges).
-pub fn author_families(trees: &[TreeRecord], repo: &str, branch: &str, issue: u64) -> Vec<Family> {
+/// `repo` registered for this issue (`HGL_TREES`, written by the bridges).
+pub fn author_families(trees: &[TreeRecord], repo: &str, issue: u64) -> Vec<Family> {
     let mut out: Vec<Family> = trees
         .iter()
-        .filter(|t| t.task.repo == repo && !t.review)
-        .filter(|t| t.branch.as_deref() == Some(branch) || t.task.issue == issue)
+        .filter(|t| t.task.repo == repo && t.task.issue == issue && !t.review)
         .flat_map(|t| t.families.iter().copied())
         .collect();
     out.sort();
@@ -319,11 +331,11 @@ mod tests {
         other.families = vec![Family::Gemini];
         let trees = vec![a, b, r, other];
         assert_eq!(
-            author_families(&trees, "alpha", "codex/q980-x", 980),
+            author_families(&trees, "alpha", 980),
             [Family::Claude, Family::Gpt],
             "the implementor trees of the task; a review tree is not an author"
         );
-        assert!(author_families(&trees, "alpha", "codex/q7-y", 7).is_empty());
+        assert!(author_families(&trees, "alpha", 7).is_empty());
 
         let json = r#"{"repo":"alpha","pr":7,"head":"h","main":"m","reviewer":"r1","family":"gemini","model":"gemini-4-neon","verdict":"clean","evidence":"e"}"#;
         let r = parse_receipt(json).unwrap();
@@ -450,11 +462,44 @@ mod tests {
             ["w2"]
         );
         assert_eq!(
-            current_implementor(&two, "alpha", "codex/q17-x", 17).map(|tree| tree.task.issue),
+            current_implementor(&two, "alpha", 17).map(|tree| tree.task.issue),
             Some(17)
         );
-        two[2].task.issue = 18;
-        assert!(current_implementor(&two, "alpha", "codex/q17-x", 17).is_none());
+        two[2].seat = Seat::new("w3").unwrap();
+        assert!(current_implementor(&two, "alpha", 17).is_none());
+    }
+
+    #[test]
+    fn split_pr_verdicts_use_the_pr_tree_even_when_the_parent_has_the_exact_ref() {
+        let landing = "codex/q231-automate-the-train";
+        let mut trees = vec![
+            tree("w4", "alpha", 231, landing, false),
+            tree("w6", "alpha", 238, "codex/q238-build-the-train", false),
+            tree("w4", "alpha", 241, "codex/q241-parent", false),
+            tree("w4", "alpha", 254, "codex/q254-title-derived", false),
+            tree("r1", "alpha", 257, "codex/q241c-intent-table", true),
+        ];
+        trees[0].handoff_seq = Some(100);
+        for (pr, branch, seat) in [
+            (238, landing, Some("w6")),
+            (254, "codex/q241b-landing-fence", Some("w4")),
+            (257, "codex/q241c-intent-table", None),
+        ] {
+            let issue = pr_task(&trees, "alpha", branch, pr);
+            assert_eq!(issue, pr);
+            assert_eq!(
+                current_implementor(&trees, "alpha", issue).map(|t| t.seat.as_str()),
+                seat
+            );
+            assert_eq!(
+                current_seats(&trees, "alpha", branch, issue, &[], &[])
+                    .iter()
+                    .map(Seat::as_str)
+                    .collect::<Vec<_>>(),
+                seat.into_iter().collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(pr_task(&trees, "alpha", "codex/q241-parent", 243), 241);
     }
 
     /// hgl-ai#44: a task moved from w1 to w2 and back reuses w1's older tree; the verdict

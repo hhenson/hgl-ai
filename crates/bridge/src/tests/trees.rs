@@ -1,5 +1,145 @@
 use super::*;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn split_sendbacks_bind_each_tree_to_its_pr_and_preserve_local_work() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+    let fence = "codex/q241b-landing-fence";
+    let intent = "codex/q241c-intent-table";
+    let push_branch = |branch, file, message| {
+        h.git
+            .run(
+                &h.seed,
+                ["checkout", "--quiet", "-B", branch, "origin/main"],
+            )
+            .unwrap();
+        let head = commit(&h.git, &h.seed, file, message, message);
+        h.git
+            .run(&h.seed, ["push", "--quiet", "origin", branch])
+            .unwrap();
+        head
+    };
+    let fence_head = push_branch(fence, "fence.txt", "fence");
+    let intent_head = push_branch(intent, "intent.txt", "intent");
+    let (tx, j) = h.start(&["w1", "r1"]);
+    let assign = h
+        .bus
+        .push("w1", note(Kind::Assign, "w1", 254, "Title derived"));
+    eventually("legacy assign acked", || h.bus.events(assign) == [Ev::Ack]).await;
+    let dir = h.work().join("w1/demo-254");
+    let src = dir.join("src");
+    let legacy = hgl_ai_tree::read_task(&dir).unwrap();
+    assert_eq!(legacy.local(), Some("codex/q254-title-derived"));
+    // A legacy checkout may already contain the PR head and unpublished changes.
+    h.git
+        .run(&src, ["merge", "--ff-only", &fence_head])
+        .unwrap();
+    let local_head = commit(&h.git, &src, "local.txt", "local commit", "local");
+    std::fs::write(src.join("staged.txt"), "staged").unwrap();
+    h.git.run(&src, ["add", "staged.txt"]).unwrap();
+    std::fs::write(src.join("loose.txt"), "untracked").unwrap();
+    let status = h.git.run(&src, ["status", "--porcelain"]).unwrap();
+
+    let sendback = |pr, branch: &str, head: &str| {
+        let mut n = note(Kind::Sendback, "w1", pr, "Findings");
+        n.branch = Some(branch.into());
+        n.head = Some(head.into());
+        n
+    };
+    let f = sendback(254, fence, &fence_head);
+    let mut foreign = f.clone();
+    foreign.sender = seat("w2");
+    let foreign = h.bus.push("w1", foreign);
+    eventually("the foreign branch verdict is terminated", || {
+        h.bus.events(foreign) == [Ev::Term]
+    })
+    .await;
+    assert_eq!(hgl_ai_tree::read_task(&dir).unwrap(), legacy);
+    let first = h.bus.push("w1", f.clone());
+    let second = h.bus.push("w1", sendback(257, intent, &intent_head));
+    eventually("both split sendbacks acked", || {
+        h.bus.events(first) == [Ev::Ack] && h.bus.events(second) == [Ev::Ack]
+    })
+    .await;
+    let sibling = hgl_ai_tree::read_task(&h.work().join("w1/demo-257")).unwrap();
+    assert_eq!(sibling.branch.as_deref(), Some(intent));
+    assert_eq!(sibling.start, intent_head);
+    assert!(!h.work().join("w1/demo-241").exists());
+
+    let mut review = note(Kind::Review, "r1", 257, "Review the requested commit");
+    // Ask for the older commit after the PR's branch has moved.
+    h.git.run(&h.seed, ["checkout", "--quiet", intent]).unwrap();
+    let newer = commit(&h.git, &h.seed, "newer.txt", "new head", "new head");
+    h.git
+        .run(&h.seed, ["push", "--quiet", "origin", intent])
+        .unwrap();
+    review.head = Some(intent_head.clone());
+    let requested = h.bus.push("r1", review);
+    eventually("requested review acked", || {
+        h.bus.events(requested) == [Ev::Ack]
+    })
+    .await;
+    let review_dir = h.work().join("r1/demo-257-review");
+    let reviewed = hgl_ai_tree::read_task(&review_dir).unwrap();
+    assert_eq!(reviewed.head.as_deref(), Some(intent_head.as_str()));
+    assert_eq!(reviewed.start, intent_head);
+    assert_ne!(reviewed.start, newer);
+    stop(tx, j).await;
+
+    // A fresh bridge repeats the binding without resetting HEAD, the index or the session.
+    let (tx, j) = h.start(&["w1"]);
+    let replay = h.bus.push("w1", f);
+    eventually("replayed split sendback acked", || {
+        h.bus.events(replay) == [Ev::Ack]
+    })
+    .await;
+    let bound = hgl_ai_tree::read_task(&dir).unwrap();
+    assert_eq!(bound.seq, legacy.seq);
+    assert_eq!(bound.sessions, legacy.sessions);
+    assert_eq!(bound.branch.as_deref(), Some(fence));
+    assert_eq!(bound.local(), legacy.local());
+    assert_eq!(
+        h.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(),
+        local_head
+    );
+    assert_eq!(h.git.run(&src, ["status", "--porcelain"]).unwrap(), status);
+    assert_eq!(
+        h.git
+            .run(&src, ["rev-parse", "--symbolic-full-name", "@{u}"])
+            .unwrap()
+            .trim(),
+        format!("refs/remotes/origin/{fence}")
+    );
+    assert_eq!(
+        h.bus.trees()["build-1.w1.demo-254"].branch.as_deref(),
+        Some(fence)
+    );
+    assert!(
+        h.calls("codex")
+            .last()
+            .unwrap()
+            .stdin
+            .contains(&format!("git push origin HEAD:{fence}"))
+    );
+
+    let stale = h.bus.push("w1", sendback(257, intent, &intent_head));
+    let before = h.calls("codex").len();
+    eventually("stale verdict blocks before a turn", || {
+        !h.bus
+            .sent_containing("the pushed PR head has moved")
+            .is_empty()
+    })
+    .await;
+    assert_eq!(h.calls("codex").len(), before);
+    assert!(!h.bus.events(stale).contains(&Ev::Ack));
+    assert_eq!(
+        hgl_ai_tree::read_task(&h.work().join("w1/demo-257")).unwrap(),
+        sibling
+    );
+    stop(tx, j).await;
+}
+
 /// hgl-ai#27: a new branch is named from the issue's GitHub title (trimmed, every word
 /// kept), not the note's first line; a pushed `codex/q<issue>-*` branch is resumed with no
 /// title asked for; with the title unknown (the reason logged), empty, or during a hold

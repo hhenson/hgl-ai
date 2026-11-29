@@ -16,7 +16,7 @@ use crate::table::Table;
 use crate::testutil::{empty_intake, fixture, intake_node, settings, without_receipts};
 use crate::{Error, land, state, store};
 
-struct Hub {
+pub(super) struct Hub {
     child: Child,
     _dir: tempfile::TempDir,
     url: String,
@@ -35,48 +35,74 @@ fn on_path(name: &str) -> Option<std::path::PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn hub() -> Option<Hub> {
+pub(super) fn hub() -> Option<Hub> {
     let Some(bin) = on_path("nats-server") else {
         eprintln!("skipped: nats-server is not on PATH");
         return None;
     };
     let dir = tempfile::tempdir().unwrap();
-    let child = Command::new(bin)
-        .args(["-js", "-a", "127.0.0.1", "-p", "-1"])
-        .arg("-sd")
-        .arg(dir.path().join("store"))
-        .arg("--ports_file_dir")
-        .arg(dir.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let ports = dir.path().join(format!("nats-server_{}.ports", child.id()));
+    let child = spawn_hub(&bin, dir.path(), "-1");
     let mut h = Hub {
         child,
         _dir: dir,
         url: String::new(),
     };
+    h.url = hub_url(&h);
+    Some(h)
+}
+
+fn spawn_hub(bin: &std::path::Path, dir: &std::path::Path, port: &str) -> Child {
+    Command::new(bin)
+        .args(["-js", "-a", "127.0.0.1", "-p", port])
+        .arg("-sd")
+        .arg(dir.join("store"))
+        .arg("--ports_file_dir")
+        .arg(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// The URL the hub's server reports in its ports file.
+fn hub_url(h: &Hub) -> String {
+    let ports = h
+        ._dir
+        .path()
+        .join(format!("nats-server_{}.ports", h.child.id()));
     let deadline = Instant::now() + Duration::from_secs(15);
-    h.url = loop {
+    loop {
         let found = std::fs::read_to_string(&ports)
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
             .and_then(|v| v["nats"][0].as_str().map(String::from));
         if let Some(u) = found {
-            break u;
+            return u;
         }
         assert!(
             Instant::now() < deadline,
             "nats-server did not report its port"
         );
         std::thread::sleep(Duration::from_millis(50));
-    };
-    Some(h)
+    }
 }
 
-async fn bus(h: &Hub) -> Bus {
+impl Hub {
+    /// Stop the server, remove its store, and start another on the same port: a fresh store
+    /// at the same endpoint, which a connected client reconnects to.
+    fn restart_fresh(&mut self) {
+        let port = self.url.rsplit(':').next().unwrap().to_string();
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        std::fs::remove_dir_all(self._dir.path().join("store")).unwrap();
+        let bin = on_path("nats-server").unwrap();
+        self.child = spawn_hub(&bin, self._dir.path(), &port);
+        assert_eq!(hub_url(self), self.url);
+    }
+}
+
+pub(super) async fn bus(h: &Hub) -> Bus {
     let b = Bus::connect_url(&h.url, None).await.unwrap();
     b.provision().await.unwrap();
     b
@@ -98,6 +124,12 @@ const MERGED_ASYNC: &str = "{\"status\":\"merged\",\"details\":{\"message\":\"me
 /// A scripted GitHub under which the gate merges `alpha#7` at `HEAD`.
 fn mergeable() -> FakeGh {
     FakeGh::default()
+        .approved_landing(
+            "hhenson/alpha",
+            HEAD,
+            "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            &fixture("pr-open.json"),
+        )
         .on("pulls/7/merge-async", MERGED_ASYNC)
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on(
@@ -148,6 +180,45 @@ fn js_api(url: &str, subject: &str, payload: &str) -> String {
             return line.trim().to_string();
         }
         assert!(!line.starts_with("-ERR"), "{line}");
+    }
+}
+
+/// A scripted GitHub that runs `then` once, right before the first call whose arguments
+/// contain `pattern`: a write another process makes while a request is in flight.
+struct Before {
+    gh: FakeGh,
+    pattern: &'static str,
+    then: std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>,
+}
+
+impl Before {
+    fn new(
+        gh: FakeGh,
+        pattern: &'static str,
+        then: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Before {
+        Before {
+            gh,
+            pattern,
+            then: std::sync::Mutex::new(Some(Box::pin(then))),
+        }
+    }
+}
+
+impl crate::exec::Gh for Before {
+    crate::exec::fake::scripted_landing!();
+    async fn exec(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+    ) -> crate::Result<crate::exec::Output> {
+        if args.join(" ").contains(self.pattern) {
+            let then = self.then.lock().unwrap().take();
+            if let Some(then) = then {
+                then.await;
+            }
+        }
+        self.gh.exec(args, stdin).await
     }
 }
 
@@ -222,6 +293,12 @@ async fn authored_and_reviewed(b: &Bus) {
 fn entry_reads_gh(open: usize, after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
     let main = "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}";
     let mut gh = FakeGh::default()
+        .approved_landing(
+            "hhenson/alpha",
+            HEAD,
+            "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            &fixture("pr-open.json"),
+        )
         .on("pulls/7/merge-async", MERGED_ASYNC)
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on(
@@ -515,6 +592,7 @@ async fn bot_limit_row(b: &Bus, n: u64) {
 }
 
 impl crate::exec::Gh for Racing {
+    crate::exec::fake::scripted_landing!();
     async fn exec(
         &self,
         args: Vec<String>,
@@ -527,7 +605,7 @@ impl crate::exec::Gh for Racing {
             store::append_bounded(&self.bus, state::KEY_LANDED, &line, 100)
                 .await
                 .unwrap();
-            crate::progress::delete(&self.bus, "hgl-project", self.n)
+            crate::progress::delete_for_test(&self.bus, "hgl-project", self.n)
                 .await
                 .unwrap();
         }
@@ -553,9 +631,15 @@ mod lock;
 mod pins;
 #[path = "tests/live/precheck.rs"]
 mod precheck;
+#[path = "tests/live/ready_checks.rs"]
+mod ready_checks;
 #[path = "tests/live/retarget.rs"]
 mod retarget;
 #[path = "tests/live/routing.rs"]
 mod routing;
 #[path = "tests/live/table.rs"]
 mod table;
+#[path = "tests/live/tiers.rs"]
+mod tiers;
+#[path = "tests/live/train.rs"]
+mod train;

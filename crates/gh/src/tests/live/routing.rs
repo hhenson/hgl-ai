@@ -1,6 +1,65 @@
 use super::*;
 
 #[tokio::test]
+async fn manual_sendback_carries_the_split_pr_branch_and_refuses_an_intervening_push() {
+    use hgl_ai_proto::{Kind, TaskKey};
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    register_pr_author(&b, "alpha").await;
+    let mut child = b.trees().await.unwrap().pop().unwrap();
+    child.seat = Seat::new("w6").unwrap();
+    child.task = TaskKey {
+        repo: "alpha".into(),
+        issue: 7,
+    };
+    child.branch = Some("codex/q7-title-derived".into());
+    b.tree_put(&child).await.unwrap();
+    let pr = fixture("pr-open.json");
+    let opts = crate::verdict::VerdictOpts {
+        kind: Kind::Sendback,
+        to: Vec::new(),
+        issue: None,
+        body: "Fix the regression.".into(),
+        class: None,
+        comment: false,
+        dry_run: false,
+    };
+    let moved = pr.replace(HEAD, &"b".repeat(40));
+    let gh = FakeGh::default()
+        .once("pulls/7", &pr)
+        .on("pulls/7", &moved)
+        .on("issues/7/comments", "[]");
+    let result = crate::verdict::verdict(&gh, &s, Some(&b), "alpha", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert!(matches!(result, crate::verdict::VerdictOutcome::Refused(_)));
+    let gh = FakeGh::default()
+        .on("pulls/7", &pr)
+        .on("issues/7/comments", "[]");
+    let result = crate::verdict::verdict(&gh, &s, Some(&b), "alpha", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert!(matches!(result, crate::verdict::VerdictOutcome::Sent(_)));
+    let notes = b
+        .read_notes(
+            &[child.seat, Seat::new("w1").unwrap()],
+            1,
+            10,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 1);
+    let note = &notes[0].note;
+    assert_eq!(note.recipient.as_str(), "w6");
+    assert_eq!(note.issue, 7);
+    assert_eq!(note.head.as_deref(), Some(HEAD));
+    assert_eq!(note.branch.as_deref(), Some("codex/980-format-patterns"));
+}
+
+#[tokio::test]
 async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller() {
     use hgl_ai_config::ReviewPool;
     use hgl_ai_proto::{
@@ -12,6 +71,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
     let b = bus(&h).await;
     let mut s = settings();
     s.repos = vec!["alpha".into()];
+    s.note_authors = vec!["fleet".into()];
     let seat = |name| Seat::new(name).unwrap();
     let (r1, r2, r3, w1, w2) = (seat("r1"), seat("r2"), seat("r3"), seat("w1"), seat("w2"));
     s.review_pools.insert(
@@ -35,6 +95,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
             runtime: Runtime::Agy,
             family,
             model: family.to_string(),
+            effort: None,
             turn: None,
         })
         .collect(),
@@ -151,9 +212,14 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
 
     // GitHub accepts the comment but loses its response, leaving a pending sendback.
     let sequence = b.send(&receipt(HEAD, Verdict::Findings)).await.unwrap().seq;
+    let pr = fixture("pr-open.json").replace("codex/980-format-patterns", "codex/q980-fix");
+    let foreign = serde_json::json!([{
+        "user": {"login": "foreign"},
+        "body": format!("[coord] Sent back: alpha#7\n\n<!-- hgl-ai coordinator sendback {HEAD} {sequence} -->")
+    }]);
     let gh = FakeGh::default()
-        .on("comments?per_page", "[]")
-        .on("pulls/7", &fixture("pr-open.json"))
+        .on("comments?per_page", &foreign.to_string())
+        .on("pulls/7", &pr)
         .fail("-X POST", "connection reset after sending the request");
     assert!(
         crate::routing::round(&gh, &s, &b, &read(HEAD))
@@ -162,7 +228,8 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
     );
     let inputs = gh.inputs.lock().unwrap().clone();
     assert_eq!(inputs.len(), 1);
-    let posted: serde_json::Value = serde_json::from_str(&inputs[0].1).unwrap();
+    let mut posted: serde_json::Value = serde_json::from_str(&inputs[0].1).unwrap();
+    posted["user"] = serde_json::json!({"login": "fleet"});
     assert!(
         posted["body"]
             .as_str()
@@ -179,7 +246,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
             "comments?per_page",
             &serde_json::json!([posted]).to_string(),
         )
-        .on("pulls/7", &fixture("pr-open.json"));
+        .on("pulls/7", &pr);
     // The accepted comment is recoverable when the PR is still open at the same head,
     // even if the PR is missing from the batch.
     crate::routing::round(&recovered, &s, &b, &[])
@@ -204,6 +271,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
     assert_eq!((sendback.kind, &sendback.recipient), (Kind::Sendback, &w2));
     assert_eq!(sendback.task().as_ref(), Some(&moved.task));
     assert_eq!(sendback.head.as_deref(), Some(HEAD));
+    assert_eq!(sendback.branch.as_deref(), Some("codex/q980-fix"));
     assert_eq!(sendback.class, None);
     assert!(
         notes[1]
@@ -412,6 +480,7 @@ async fn routing_replans_unsent_reviews_on_recovery() {
             runtime: Runtime::Agy,
             family: Family::Claude,
             model: "test".into(),
+            effort: None,
             turn: None,
         }],
         memcap_gb: 64,

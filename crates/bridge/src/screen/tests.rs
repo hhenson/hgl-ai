@@ -557,10 +557,19 @@ async fn live_screen_recovers_a_dead_lease_and_naks_on_shutdown_or_lease_loss() 
         let replacement = if lease_loss {
             let held = holder::holder(&bridge.cfg.host, &bridge.host_id, "bridge");
             Some(
-                admin
-                    .lock_take_over(&key, "replacement", &held)
-                    .await
-                    .unwrap(),
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        match admin.lock_take_over(&key, "replacement", &held).await {
+                            Ok(lease) => break lease,
+                            Err(hgl_ai_bus::BusError::Held { holder, .. }) if holder == held => {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            Err(error) => panic!("unexpected takeover error: {error}"),
+                        }
+                    }
+                })
+                .await
+                .expect("replacement did not acquire the lease before the deadline"),
             )
         } else {
             shutdown.send_replace(true);
@@ -742,6 +751,7 @@ fn overlapping_bridge_snapshots_do_not_make_the_same_sender_ambiguous() {
             family: hgl_ai_proto::Family::Gpt,
             runtime: Runtime::Codex,
             model: "example".into(),
+            effort: None,
             turn: None,
         }],
         memcap_gb: 1,

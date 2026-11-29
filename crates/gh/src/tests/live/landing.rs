@@ -1,4 +1,126 @@
 use super::*;
+use crate::testutil::tiered_pr;
+
+#[tokio::test]
+async fn split_pr_landing_tier_uses_registered_task_and_closes() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    register_pr_author(&b, "hgl-ai").await;
+    let mut tree = b.trees().await.unwrap().pop().unwrap();
+    b.tree_del(&tree.key()).await.unwrap();
+    tree.task.issue = 53;
+    tree.branch = Some("codex/980-format-patterns".into());
+    b.tree_put(&tree).await.unwrap();
+
+    let s = settings();
+    let main = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
+    let raw = tiered_pr(&s, HEAD, main, &["tier-1"]);
+    let pr = crate::gate::Pr::from_rest(&raw).unwrap();
+    let full = s.full("hgl-ai");
+    let issue = |number, label| {
+        serde_json::json!({"number":number,"labels":[{"name":label}],"repository_url":format!("https://api.github.com/repos/{full}")}).to_string()
+    };
+    let gh = FakeGh::default()
+        .on("pulls/7", &raw.to_string())
+        .on("/events?per_page=100", "[]")
+        .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
+        .on("issues/53", &issue(53, "risk-high"))
+        .on("issues/54", &issue(54, "bug"))
+        .on("issues/980", &issue(980, "bug"))
+        .on(&format!("compare/{main}...{HEAD}?per_page=1"), r#"{"files":[{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":0}]}"#);
+    assert_eq!(
+        crate::tier::for_landing(&gh, &s, "hgl-ai", &pr, main, Some(&b), None)
+            .await
+            .unwrap(),
+        crate::tier::LandingTier::TooLow {
+            label: 1,
+            minimum: 3
+        }
+    );
+    assert_eq!(
+        crate::tier::for_landing(&gh, &s, "hgl-ai", &pr, main, Some(&b), Some(54))
+            .await
+            .unwrap(),
+        crate::tier::LandingTier::Labeled(1)
+    );
+    assert!(gh.calls().iter().all(|call| !call.contains("issues/980")));
+}
+
+#[tokio::test]
+async fn both_landing_commands_merge_tier_one_without_a_receipt() {
+    let repo = "hgl-ai";
+    let main = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
+    let mut s = settings();
+    s.repos = vec![repo.into()];
+    s.pins.clear();
+    let gate = s.gates.get_mut(repo).unwrap();
+    gate.checks = vec!["lint".into()];
+    gate.verdicts.clear();
+    // GitHub may still report the previous base SHA after another PR lands.
+    let pr = tiered_pr(&s, HEAD, &"b".repeat(40), &["tier-1"]).to_string();
+    let o = land::LandOpts {
+        timeout: Duration::ZERO,
+        comment: false,
+        notify: false,
+        ..land::LandOpts::default()
+    };
+    for full_landing in [false, true] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let gh = FakeGh::default()
+            .approved_landing(&s.full(repo), HEAD, main, &pr)
+            .on("pulls/7/merge-async", MERGED_ASYNC)
+            .on("pulls/7/files", &fixture("pr-files.json"))
+            .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
+            .on("issues/7/comments", &fixture("comments-clean.json"))
+            .on("/events?per_page=100", "[]")
+            .on("issues/7", &format!(r#"{{"number":7,"labels":[],"pull_request":{{}},"repository_url":"https://api.github.com/repos/{}"}}"#, s.full(repo)))
+            .on("issues/980", &format!(r#"{{"number":980,"labels":[],"repository_url":"https://api.github.com/repos/{}"}}"#, s.full(repo)))
+            .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
+            .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#)
+            .on(&format!("compare/{main}...{HEAD}?per_page=1"), r#"{"files":[{"filename":"docs/help.md","status":"modified","additions":1,"deletions":0}]}"#)
+            .on("compare/", r#"{"ahead_by":0}"#)
+            .once("check-runs", r#"{"check_runs":[]}"#)
+            .on("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
+            .on("/status?per_page", r#"{"statuses":[]}"#)
+            .on("git/ref/heads/main", &format!(r#"{{"object":{{"sha":"{main}"}}}}"#));
+        // Each tier assessment reads the PR twice, in addition to the landing entry reads.
+        let open_reads = if full_landing { 9 } else { 8 };
+        let gh = (0..open_reads)
+            .fold(gh, |gh, _| gh.once("pulls/7", &pr))
+            .on("pulls/7", &fixture("pr-merged.json"));
+        let waiting = land::plan(&gh, &s, Some(&b), repo, 7, HEAD, &o)
+            .await
+            .unwrap();
+        assert_eq!(
+            waiting.outcome.kind(),
+            crate::gate::Kind::Wait,
+            "{}",
+            waiting.outcome.line
+        );
+        assert!(
+            waiting
+                .outcome
+                .line
+                .contains("required-checks-missing: lint")
+        );
+        let landed = if full_landing {
+            land::land(&gh, &s, &b, repo, 7, HEAD, &o).await
+        } else {
+            land::merge_once(&gh, &s, &b, repo, 7, HEAD, &o).await
+        }
+        .unwrap();
+        assert_eq!(
+            landed.outcome.kind(),
+            crate::gate::Kind::Merged,
+            "{}",
+            landed.outcome.line
+        );
+        assert_eq!(posts(&gh, "pulls/7/merge-async"), 1);
+        let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
+        assert_eq!(crate::progress::log_merges_of(&log, repo, 7), [MERGE]);
+    }
+}
 
 #[tokio::test]
 async fn a_landing_is_recorded() {
@@ -28,6 +150,325 @@ async fn a_landing_is_recorded() {
     assert!(main.starts_with("updated "), "{main}");
     assert!(main.contains("alpha main cccccccccccccccccccccccccccccccccccccccc\n"));
     assert!(main.contains("hgl-project pins hgl_spec 5555555555555555555555555555555555555555\n"));
+}
+
+#[tokio::test]
+async fn review_record_survives_a_landing_retry() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins.clear();
+    let at = chrono::Utc::now() + chrono::Duration::minutes(1);
+    let mut pr: serde_json::Value = serde_json::from_str(&fixture("pr-merged.json")).unwrap();
+    pr["merged_at"] = serde_json::json!(at.to_rfc3339());
+    pr["labels"] = serde_json::json!([{"name":"tier-2"}]);
+
+    let mut receipt: hgl_ai_proto::ReviewReceipt =
+        serde_json::from_str(&fixture("receipt.json")).unwrap();
+    receipt.head = "a".repeat(40); // A turn on an earlier revision still belongs to this PR.
+    let mut note = Note::new(
+        receipt.reviewer.clone(),
+        s.controller.clone(),
+        Kind::Receipt,
+        serde_json::to_string(&receipt).unwrap(),
+    );
+    note.repo = Some("alpha".into());
+    note.issue = 7;
+    note.head = Some(receipt.head.clone());
+    b.send(&note).await.unwrap();
+    note.recipient = s.coord_seat.clone();
+    b.send(&note).await.unwrap();
+    note.sender = Seat::new("foreign").unwrap();
+    b.send(&note).await.unwrap();
+
+    let mut comments: Vec<serde_json::Value> =
+        serde_json::from_str(&fixture("comments-clean.json")).unwrap();
+    comments.push(serde_json::json!({
+        "user":{"login":"octo"}, "created_at": (at - chrono::Duration::minutes(2)).to_rfc3339(),
+        "body": format!("[codex] Ready: alpha#7 at {HEAD}")
+    }));
+    comments.push(serde_json::json!({
+        "user":{"login":"octo"}, "created_at": (at - chrono::Duration::minutes(1)).to_rfc3339(),
+        "body": "[claude] Sent back: two findings"
+    }));
+    let gh = FakeGh::default()
+        .on("pulls/7/reviews", "[]")
+        .on("pulls/7", &pr.to_string())
+        .on(
+            "issues/7/comments",
+            &serde_json::to_string(&comments).unwrap(),
+        )
+        .fail("git/ref/heads/main", "gh: Server Error (HTTP 502)");
+    let opts = land::LandOpts {
+        comment: false,
+        notify: false,
+        sync_pins: false,
+        ..Default::default()
+    };
+    let failed_read = FakeGh::default()
+        .on("pulls/7/reviews", "[]")
+        .on("pulls/7", &pr.to_string())
+        .fail(
+            "issues/7/comments",
+            "secret-in-untrusted-github-diagnostic\nforged row",
+        );
+    let stopped = land::land(&failed_read, &s, &b, "alpha", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(stopped.outcome.kind(), crate::gate::Kind::Partial);
+    assert!(stopped.outcome.line.contains("could not read PR comments"));
+    assert!(!stopped.outcome.line.contains("secret-in-untrusted"));
+    assert!(b.state_get(state::KEY_LANDED).await.unwrap().is_none());
+
+    let partial = land::land(&gh, &s, &b, "alpha", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(partial.outcome.kind(), crate::gate::Kind::Partial);
+    let before = b.state_get(state::KEY_LANDED).await.unwrap().unwrap();
+    let (_, record) = before.value.split_once('\t').unwrap();
+    let record: serde_json::Value = serde_json::from_str(record).unwrap();
+    assert_eq!(
+        record,
+        serde_json::json!({
+            "tier": 2, "batch": null, "rounds": 1, "reviewer_turns": 1,
+            "bot_rounds": 1, "ready_to_landed": 120, "dropped": false
+        })
+    );
+
+    // Simulate losing the writer between appending the line and marking the step done.
+    let mut progress = crate::progress::read(&b, "alpha", 7)
+        .await
+        .unwrap()
+        .unwrap();
+    progress.done.clear();
+    crate::progress::put_for_test(&b, "alpha", 7, &progress)
+        .await
+        .unwrap();
+
+    let retry = FakeGh::default().on("pulls/7", &pr.to_string()).on(
+        "git/ref/heads/main",
+        &format!(r#"{{"object":{{"sha":"{MERGE}"}}}}"#),
+    );
+    let landed = land::land(&retry, &s, &b, "alpha", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert!(landed.outcome.is_landed(), "{}", landed.outcome.line);
+    let after = b.state_get(state::KEY_LANDED).await.unwrap().unwrap();
+    assert_eq!(
+        (before.revision, before.value),
+        (after.revision, after.value)
+    );
+}
+
+#[tokio::test]
+async fn review_status_reports_each_window_once_across_writers() {
+    use crate::review_record::{ReviewRecord, post_status};
+
+    let Some(h) = hub() else { return };
+    let (a, b) = (bus(&h).await, bus(&h).await);
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    // GitHub's merge times can be ahead of the hub's status-event timestamps.
+    let stamp = hgl_ai_proto::utc_stamp(chrono::Utc::now() + chrono::Duration::hours(1));
+    let row = |pr| {
+        ReviewRecord {
+            tier: Some(2),
+            batch: (pr == 1).then_some(1),
+            dropped: pr == 2,
+            rounds: (pr > 10) as usize,
+            reviewer_turns: 2,
+            ..Default::default()
+        }
+        .line(&stamp, "alpha", pr, MERGE)
+    };
+    let mut log = format!("{}\n", state::landed_line(&stamp, "alpha", 100, MERGE));
+    for pr in 1..25 {
+        log.push_str(&format!("{}\n", row(pr)));
+    }
+    store::put_latest(&a, state::KEY_LANDED, &log)
+        .await
+        .unwrap();
+    post_status::<FakeGh>(&a, &s, &s.controller, "Before the threshold", || {
+        panic!("GitHub read early")
+    })
+    .await
+    .unwrap();
+    log.push_str(&format!("{}\n", row(25)));
+    store::put_latest(&a, state::KEY_LANDED, &log)
+        .await
+        .unwrap();
+
+    let github = || {
+        Some(FakeGh::default().on("issues?state=all&labels=escaped", &serde_json::json!([
+        {"number":100, "user":{"login":"OCTO"}, "title":"An escape from #1", "body":"Records alpha#1 twice. Other: foreign/alpha#2."},
+        {"number":101, "user":{"login":s.owner}, "title":"Revert", "body":format!("Reverts https://github.com/{}/alpha/pull/1", s.owner)},
+        {"number":102, "user":{"login":"outside"}, "title":"Edited to name #1", "body":"[octo] Escape from #2"},
+        {"number":103, "title":"Unknown author names #3"},
+    ]).to_string()))
+    };
+    let (first, second) = tokio::join!(
+        post_status(&a, &s, &s.controller, "First status", github),
+        post_status(&b, &s, &s.controller, "Second status", github)
+    );
+    assert_ne!(first.unwrap(), second.unwrap());
+    let author = Seat::new("w1").unwrap();
+    let first = hgl_ai_owner::status_post(&b, &author, "Ordinary status")
+        .await
+        .unwrap();
+    let second = hgl_ai_owner::status_post(&b, &author, "Ordinary status")
+        .await
+        .unwrap();
+    assert_ne!(first, second);
+    b.send(&Note::new(
+        author,
+        s.controller.clone(),
+        Kind::Note,
+        "waiting",
+    ))
+    .await
+    .unwrap();
+    crate::tasks::inbox_watch::check(&b, &s.controller, &s.coord_seat, Duration::ZERO)
+        .await
+        .unwrap();
+    post_status::<FakeGh>(&a, &s, &s.controller, "Restarted", || {
+        panic!("report already posted")
+    })
+    .await
+    .unwrap();
+    let statuses = hgl_ai_owner::statuses(&a, chrono::DateTime::UNIX_EPOCH, 10)
+        .await
+        .unwrap();
+    assert_eq!(statuses.len(), 7);
+    let reports: Vec<_> = statuses
+        .iter()
+        .filter(|(_, status)| status.body.contains("Median rounds"))
+        .collect();
+    assert_eq!(reports.len(), 1);
+    assert!(
+        reports[0]
+            .1
+            .body
+            .contains("| 2 | 25 | 1 | 2.00 | 0.00 | 2 | 2 | 1/2 |"),
+        "{}",
+        reports[0].1.body
+    );
+    assert_eq!(
+        reports[0].1.review_checkpoint,
+        Some(hgl_ai_owner::ReviewCheckpoint {
+            controller: s.controller.clone(),
+            through: format!("alpha#25@{MERGE}"),
+        })
+    );
+    for (_, status) in &statuses[..4] {
+        assert_eq!(status.review_checkpoint, reports[0].1.review_checkpoint);
+    }
+}
+
+#[tokio::test]
+async fn split_pr_gate_and_landing_use_the_registered_task() {
+    use hgl_ai_proto::{Family, ReviewReceipt};
+
+    for (pr, branch, task, parent) in [
+        (254, "codex/q241b-landing-fence", 254, Some(241)),
+        (257, "codex/q241c-intent-table-on-the-fence", 257, Some(241)),
+        (
+            238,
+            "codex/q231-automate-the-landing-train-in-gh-land",
+            238,
+            Some(231),
+        ),
+        (7, "codex/980-format-patterns", 980, None),
+    ] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        register_pr_author(&b, "alpha").await;
+        if let Some(parent) = parent {
+            let mut author = b.trees().await.unwrap().pop().unwrap();
+            b.tree_del(&author.key()).await.unwrap();
+            author.task.issue = task;
+            author.branch = Some(format!("codex/q{task}-title-derived"));
+            b.tree_put(&author).await.unwrap();
+
+            author.task.issue = parent;
+            author.seat = Seat::new("w2").unwrap();
+            author.branch = Some(branch.into());
+            author.families = vec![Family::Claude];
+            author.handoff_seq = Some(100);
+            b.tree_put(&author).await.unwrap();
+        }
+
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        s.pins.clear();
+        let o = land::LandOpts::default();
+        let fake = |open_reads| {
+            let gh = entry_reads_gh(open_reads, |g| g);
+            for (path, response, _) in gh.rules.lock().unwrap().iter_mut() {
+                *path = path
+                    .replace("pulls/7", &format!("pulls/{pr}"))
+                    .replace("issues/7", &format!("issues/{pr}"));
+                response.stdout = response
+                    .stdout
+                    .replace("\"number\": 7", &format!("\"number\": {pr}"))
+                    .replace("codex/980-format-patterns", branch);
+            }
+            gh
+        };
+        let mut receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
+        receipt.pr = pr;
+        let mut note = Note::new(
+            receipt.reviewer.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&receipt).unwrap(),
+        );
+        note.repo = Some("alpha".into());
+        note.issue = pr;
+        note.head = Some(HEAD.into());
+        b.send(&note).await.unwrap();
+
+        let plan = land::plan(&fake(1), &s, Some(&b), "alpha", pr, HEAD, &o)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.outcome.kind(),
+            crate::gate::Kind::WouldMerge,
+            "{}",
+            plan.outcome.line
+        );
+        assert!(
+            plan.after
+                .iter()
+                .any(|line| line.starts_with(&format!("would send landed for alpha-{task} ")))
+        );
+
+        let gh = fake(1);
+        let run = land::merge_once(&gh, &s, &b, "alpha", pr, HEAD, &o)
+            .await
+            .unwrap();
+        assert_eq!(
+            run.outcome.kind(),
+            crate::gate::Kind::Merged,
+            "{}",
+            run.outcome.line
+        );
+        assert!(
+            crate::progress::landed(&b, "alpha", pr, Some(MERGE))
+                .await
+                .unwrap()
+        );
+        let mut expected = vec![("w1".into(), task), ("all".into(), task)];
+        if task != pr {
+            expected.push(("all".into(), pr));
+        }
+        assert_eq!(landed_notes(&b).await, expected);
+        assert!(
+            !run.after.iter().any(|line| line.ends_with("to w2")),
+            "{:?}",
+            run.after
+        );
+    }
 }
 
 /// An accepted `merge-async` still pending at the deadline (#21): not refused, the landing
@@ -148,11 +589,26 @@ async fn a_landing_cut_off_after_the_merge_is_finished_by_its_retry() {
         l.outcome.line
     );
     assert!(l.outcome.satisfied());
+    // r6's finding 10 on #254: no pins, so the record went under the landing's own lock,
+    // not under a second one taken for it.
+    let epoch = b
+        .state_get(&crate::lock::epoch_key("alpha"))
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert!(
+        epoch.contains("(land alpha#7)") && !epoch.contains("finishing"),
+        "{epoch}"
+    );
     assert_eq!(posts(&gh, "pulls/7/merge-async"), 1, "not merged again");
     let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
     assert_eq!(log.lines().count(), 1, "{log}");
     assert!(
-        log.trim_end().ends_with(&format!("alpha #7 {MERGE}")),
+        log.split_once('\t')
+            .unwrap()
+            .0
+            .ends_with(&format!("alpha #7 {MERGE}")),
         "{log}"
     );
     let main = b.state_get(state::KEY_MAIN).await.unwrap().unwrap().value;
@@ -348,6 +804,10 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
         ]
     );
     assert_eq!(landed_notes(&b).await.len(), 3);
+    assert_eq!(rec.task, Some(980));
+    // The bridge can remove the task's tree as soon as it receives its landed note.
+    let tree = b.trees().await.unwrap().pop().unwrap();
+    b.tree_del(&tree.key()).await.unwrap();
 
     let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o)
         .await
@@ -367,6 +827,13 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
         "the failed post and one more"
     );
     assert_eq!(posts(&gh, "pulls/7/merge-async"), 1, "not merged again");
+    assert!(
+        gh.calls()
+            .iter()
+            .rfind(|call| call.contains("POST") && call.contains("issues/7/comments"))
+            .unwrap()
+            .contains("Closes #980.")
+    );
     assert_eq!(landed_notes(&b).await.len(), 3, "no note sent again");
     assert!(
         crate::progress::read(&b, "alpha", 7)
@@ -397,8 +864,16 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         git(path, &["rev-parse", "HEAD"])
     };
     commit("base");
+    commit("guide.md");
     git(path, &["switch", "-c", "pr"]);
-    let reviewed = commit("pr");
+    std::fs::write(path.join("guide.md"), "reviewed").unwrap();
+    git(path, &["commit", "-am", "reviewed"]);
+    let reviewed = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["switch", "main"]);
+    std::fs::write(path.join("guide.md"), "main").unwrap();
+    git(path, &["commit", "-am", "main change"]);
+    git(path, &["switch", "pr"]);
+    git(path, &["merge", "--no-ff", "--no-edit", "-Xours", "main"]);
     let update = |file: &str| {
         git(path, &["switch", "main"]);
         let main = commit(file);
@@ -411,13 +886,19 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
 
     let mut s = settings();
     s.receipt_carry_url = path.to_str().unwrap().into();
-    s.gates.entry(repo.into()).or_default().checks = vec!["lint".into()];
+    let gate = s.gates.entry(repo.into()).or_default();
+    gate.checks = vec!["lint".into()];
+    gate.verdicts.clear();
     let gh = FakeGh::default()
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
-        .on("pulls/7", &fixture("pr-open.json").replace(HEAD, &head))
+        .on("pulls/7", &tiered_pr(&s, &head, &main, &["tier-2"]).to_string())
         .on("git/ref/heads/main", &json!({"object": {"sha": main}}).to_string())
+        .on(&format!("compare/{main}...{head}?per_page=1"), r#"{"files":[{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":0}]}"#)
         .on("compare/", r#"{"ahead_by":0}"#)
+        .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
+        .on("/events?per_page=100", "[]")
+        .on("issues/980", &json!({"number": 980, "labels": [], "repository_url": format!("https://api.github.com/repos/{}", s.full(repo))}).to_string())
         .on(
             "graphql",
             r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
@@ -473,6 +954,83 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         .unwrap()
     };
     send(&reviewed, Family::Claude, Verdict::Clean).await;
+    assert!(
+        crate::gate::has_carried_receipt(&gh, &s, &b, repo, 7, &head, &main)
+            .await
+            .unwrap()
+    );
+    // Both public landing entry points must reach the merge request using the carried
+    // receipt; use separate hubs so their durable landing records cannot interfere.
+    for use_land in [false, true] {
+        let hub = hub().unwrap();
+        let bus = bus(&hub).await;
+        register_pr_author(&bus, repo).await;
+        let mut carried = receipt.clone();
+        carried.repo = repo.into();
+        carried.head.clone_from(&reviewed);
+        carried.main.clone_from(&main);
+        carried.family = Family::Claude;
+        carried.verdict = Verdict::Clean;
+        let mut note = Note::new(
+            carried.reviewer.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&carried).unwrap(),
+        );
+        note.repo = Some(repo.into());
+        note.issue = 7;
+        note.head = Some(reviewed.clone());
+        bus.send(&note).await.unwrap();
+        let mut scripted = FakeGh::default()
+            .approved_landing(&s.full(repo), &head, &main, &tiered_pr(&s, &head, &main, &["tier-2"]).to_string())
+            .on("pulls/7/merge-async", MERGED_ASYNC)
+            .on("pulls/7/files", &fixture("pr-files.json"))
+            .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
+            .on("issues/7/comments", &fixture("comments-clean.json").replace(HEAD, &head).replace(&HEAD[..10], &head[..10]))
+            .on(&format!("compare/{main}...{head}?per_page=1"), r#"{"files":[{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":0}]}"#)
+            .on("compare/", r#"{"ahead_by":0,"files":[]}"#)
+            .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
+            .on("/events?per_page=100", "[]")
+            .on("issues/980", &json!({"number":980,"labels":[],"repository_url":format!("https://api.github.com/repos/{}",s.full(repo))}).to_string())
+            .on("graphql", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#)
+            .on(&format!("git/commits/{head}"), &json!({"parents": [{"sha": middle}, {"sha": main}]}).to_string())
+            .on("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
+            .on("/status?", r#"{"statuses":[]}"#)
+            .on("git/ref/heads/main", &json!({"object":{"sha":main}}).to_string());
+        // The entry and pre-merge tier checks each read the PR twice.
+        for _ in 0..if use_land { 6 } else { 5 } {
+            scripted = scripted.once(
+                "pulls/7",
+                &tiered_pr(&s, &head, &main, &["tier-2"]).to_string(),
+            );
+        }
+        scripted = scripted.on("pulls/7", &fixture("pr-merged.json").replace(HEAD, &head));
+        let opts = land::LandOpts {
+            timeout: Duration::from_secs(1),
+            interval: Duration::from_millis(1),
+            comment: false,
+            notify: false,
+            sync_pins: false,
+            ..Default::default()
+        };
+        let result = if use_land {
+            land::land(&scripted, &s, &bus, repo, 7, &head, &opts)
+                .await
+                .unwrap()
+        } else {
+            land::merge_once(&scripted, &s, &bus, repo, 7, &head, &opts)
+                .await
+                .unwrap()
+        };
+        assert!(
+            scripted
+                .calls()
+                .iter()
+                .any(|c| c.contains("merge-async --input")),
+            "{}",
+            result.outcome.line
+        );
+    }
     let o = run().await;
     assert_eq!(o.kind(), GateKind::WouldMerge, "{}", o.line);
     assert!(
@@ -1005,6 +1563,7 @@ struct LogRace {
 }
 
 impl crate::exec::Gh for LogRace {
+    crate::exec::fake::scripted_landing!();
     async fn exec(
         &self,
         args: Vec<String>,
@@ -1086,11 +1645,11 @@ async fn a_pin_landing_the_log_disagrees_with_keeps_the_source_partial() {
     ] {
         src.mark(step);
     }
-    crate::progress::write(&b, "hgl-compiler", 7, &src)
+    crate::progress::put_for_test(&b, "hgl-compiler", 7, &src)
         .await
         .unwrap();
     let pin = crate::progress::Progress::recorded(&pin_head, Some(pin_merge));
-    crate::progress::write(&b, "hgl-project", 50, &pin)
+    crate::progress::put_for_test(&b, "hgl-project", 50, &pin)
         .await
         .unwrap();
     let line = state::landed_line("20261128T000000Z", "hgl-project", 50, &"c".repeat(40));
@@ -1206,10 +1765,10 @@ async fn a_pin_merge_with_no_commit_shown_keeps_the_source_partial() {
     ] {
         src.mark(step);
     }
-    crate::progress::write(&b, "hgl-compiler", 7, &src)
+    crate::progress::put_for_test(&b, "hgl-compiler", 7, &src)
         .await
         .unwrap();
-    crate::progress::write(
+    crate::progress::put_for_test(
         &b,
         "hgl-project",
         50,
@@ -1304,6 +1863,53 @@ async fn a_refused_request_then_a_merge_with_no_commit_waits() {
     assert_eq!((rec.head.as_str(), rec.merge()), (HEAD, None));
 }
 
+/// r6's finding 7 on #254: a merge refused (HTTP 405) with the pull request still open
+/// deletes the intent, fenced; when another write under the fence came during the merge
+/// request, the delete is refused, and that is the error (the intent stays), not the 405's
+/// BLOCKED.
+#[tokio::test]
+async fn a_refused_merge_reports_a_failed_fenced_delete() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins = vec![];
+    let gh = merge_once_gh(|g| g);
+    put_first(
+        &gh,
+        FakeGh::default().fail(
+            "pulls/7/merge-async",
+            "gh: Pull Request is not mergeable (HTTP 405)",
+        ),
+    );
+    // Still open after the refusal: nothing claimed.
+    for r in gh
+        .rules
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .filter(|r| r.0 == "pulls/7" && !r.2)
+    {
+        r.1.stdout = fixture("pr-open.json");
+    }
+    let other = bus(&h).await;
+    let gh = Before::new(gh, "pulls/7/merge-async", async move {
+        other.state_put("landing.alpha.9", "{}").await.unwrap();
+    });
+    let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default()).await;
+    assert!(
+        matches!(r, Err(Error::LeaseLost(_))),
+        "{:?}",
+        r.map(|l| l.outcome.line)
+    );
+    let rec = crate::progress::read(&b, "alpha", 7)
+        .await
+        .unwrap()
+        .expect("the intent stays");
+    assert_eq!((rec.head.as_str(), rec.merge()), (HEAD, None));
+}
+
 /// hgl-ai#123, part 1, one verdict (r6 at c209b33d, probe 4; rules 1 and 3): with no merge
 /// commit shown, a recorded or logged commit is WAIT in the dry run and the run alike; a
 /// record and log that disagree are BLOCKED in both, whatever GitHub shows.
@@ -1361,6 +1967,7 @@ struct PinRace {
 }
 
 impl crate::exec::Gh for PinRace {
+    crate::exec::fake::scripted_landing!();
     async fn exec(
         &self,
         args: Vec<String>,
@@ -1377,7 +1984,7 @@ impl crate::exec::Gh for PinRace {
                 &"d".repeat(40),
                 Some("02e99ea5e46457bac035ca8a2699b6b6575b32ed"),
             );
-            crate::progress::write(&self.bus, "hgl-project", 50, &p)
+            crate::progress::put_for_test(&self.bus, "hgl-project", 50, &p)
                 .await
                 .unwrap();
             if self.keep {
@@ -1413,10 +2020,10 @@ async fn a_pin_landing_during_the_pins_read_keeps_the_source_partial() {
         ] {
             src.mark(step);
         }
-        crate::progress::write(&b, "hgl-compiler", 7, &src)
+        crate::progress::put_for_test(&b, "hgl-compiler", 7, &src)
             .await
             .unwrap();
-        crate::progress::write(
+        crate::progress::put_for_test(
             &b,
             "hgl-project",
             50,
@@ -1507,6 +2114,7 @@ struct LeaseRace {
 }
 
 impl crate::exec::Gh for LeaseRace {
+    crate::exec::fake::scripted_landing!();
     async fn exec(
         &self,
         args: Vec<String>,
@@ -1532,12 +2140,12 @@ impl crate::exec::Gh for LeaseRace {
                 }
             };
             match &self.next {
-                Some(p) => crate::progress::write(&self.bus, "alpha", 7, p)
+                Some(p) => crate::progress::put_for_test(&self.bus, "alpha", 7, p)
                     .await
                     .unwrap(),
                 None => {
                     log_line(&self.bus, MERGE).await;
-                    crate::progress::delete(&self.bus, "alpha", 7)
+                    crate::progress::delete_for_test(&self.bus, "alpha", 7)
                         .await
                         .unwrap();
                 }
@@ -1680,7 +2288,10 @@ async fn a_merge_after_the_entry_read_is_judged_by_the_verdict() {
             assert!(l.outcome.satisfied(), "{}", l.outcome.line);
             let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
             assert!(
-                log.trim_end().ends_with(&format!("alpha #7 {MERGE}")),
+                log.split_once('\t')
+                    .unwrap()
+                    .0
+                    .ends_with(&format!("alpha #7 {MERGE}")),
                 "{log}"
             );
             assert_eq!(rec, None, "finished");
@@ -1713,6 +2324,7 @@ struct PinLeaseRace {
 }
 
 impl crate::exec::Gh for PinLeaseRace {
+    crate::exec::fake::scripted_landing!();
     async fn exec(
         &self,
         args: Vec<String>,
@@ -1741,7 +2353,7 @@ impl crate::exec::Gh for PinLeaseRace {
             let merge = "03e99ea5e46457bac035ca8a2699b6b6575b32ed";
             let mut p = crate::progress::Progress::recorded(&"e".repeat(40), Some(merge));
             p.mark(crate::progress::LANDED_LOG);
-            crate::progress::write(&self.bus, "hgl-project", 51, &p)
+            crate::progress::put_for_test(&self.bus, "hgl-project", 51, &p)
                 .await
                 .unwrap();
             let line = state::landed_line("20261128T000000Z", "hgl-project", 51, merge);
@@ -1780,11 +2392,11 @@ async fn a_lease_lost_during_the_final_pin_scan_keeps_the_source_partial() {
     ] {
         src.mark(step);
     }
-    crate::progress::write(&b, "hgl-compiler", 7, &src)
+    crate::progress::put_for_test(&b, "hgl-compiler", 7, &src)
         .await
         .unwrap();
     // A pin intent whose pull request is open: listed by the scan, no landing in flight.
-    crate::progress::write(
+    crate::progress::put_for_test(
         &b,
         "hgl-project",
         50,
@@ -1955,6 +2567,7 @@ struct RecordRace {
 }
 
 impl crate::exec::Gh for RecordRace {
+    crate::exec::fake::scripted_landing!();
     async fn exec(
         &self,
         args: Vec<String>,
@@ -2047,6 +2660,7 @@ struct WriteRefused {
 }
 
 impl crate::exec::Gh for WriteRefused {
+    crate::exec::fake::scripted_landing!();
     async fn exec(
         &self,
         args: Vec<String>,
@@ -2121,5 +2735,256 @@ async fn a_refused_merged_write_after_a_replaced_intent_is_not_approved() {
             l.outcome.line
         );
         assert_eq!(l.outcome.approved(), !replaced, "{}", l.outcome.line);
+    }
+}
+
+/// Kill the landing between exact-head approval and merge. A fresh landing process
+/// reads the owner's submitted review and completes the durable intent once.
+#[tokio::test]
+async fn land_reuses_approval_after_interruption_before_put() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins.clear();
+    let opts = land::LandOpts::default();
+    let gh = landing_gh(|g| g);
+    let pull = "--hostname github.com -- repos/hhenson/alpha/pulls/7";
+    let review = serde_json::json!({"id":12,"user":{"login":"hhenson"}, "state":"APPROVED", "commit_id":HEAD});
+    let foreign = serde_json::json!([{"user":{"login":"outside"}, "state":"APPROVED", "commit_id":HEAD, "body":"hhenson APPROVED"}]);
+    put_first(
+        &gh,
+        FakeGh::default().once(
+            "POST repos/hhenson/alpha/pulls/7/reviews",
+            &review.to_string(),
+        ),
+    );
+    put_first(
+        &gh,
+        FakeGh::default().once(
+            "--paginate -- repos/hhenson/alpha/pulls/7/reviews",
+            &foreign.to_string(),
+        ),
+    );
+    put_first(
+        &gh,
+        FakeGh::default().push_fail_once(pull, "private upstream diagnostic"),
+    );
+    put_first(&gh, FakeGh::default().once(pull, &fixture("pr-open.json")));
+    let error = land::land(&gh, &s, &b, "alpha", 7, HEAD, &opts)
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains("private"));
+    assert_eq!(posts(&gh, "/reviews"), 1);
+    assert_eq!(posts(&gh, "/merge-async"), 0);
+    assert_eq!(
+        crate::progress::read(&b, "alpha", 7)
+            .await
+            .unwrap()
+            .unwrap()
+            .head,
+        HEAD
+    );
+
+    let gh = landing_gh(|g| g);
+    let resumed = land::land(&gh, &s, &bus(&h).await, "alpha", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert!(resumed.outcome.satisfied(), "{}", resumed.outcome.line);
+    assert_eq!(resumed.outcome.merge_commit(), Some(MERGE));
+    assert_eq!(posts(&gh, "/reviews"), 0);
+    assert_eq!(posts(&gh, "/merge-async"), 1);
+    assert_eq!(posts(&gh, "issues/7/comments"), 1);
+    assert_eq!(
+        b.state_get(state::KEY_LANDED)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .lines()
+            .count(),
+        1
+    );
+    assert!(
+        crate::progress::read(&b, "alpha", 7)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// GitHub's update-branch is asynchronous. Serve the old head once after acceptance,
+/// then the update; report the PR merged only after the SHA-pinned PUT.
+struct BehindPr {
+    gh: FakeGh,
+    open: String,
+    updated: String,
+    merged: String,
+    lagged: std::sync::atomic::AtomicBool,
+}
+
+impl crate::exec::Gh for BehindPr {
+    crate::exec::fake::scripted_landing!();
+    async fn exec(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+    ) -> crate::Result<crate::exec::Output> {
+        if args.iter().any(|a| a.contains("issues/7/comments?")) {
+            let response = if posts(&self.gh, "update-branch") > 0 {
+                &self.updated
+            } else {
+                &self.open
+            };
+            let pr: serde_json::Value = serde_json::from_str(response).unwrap();
+            return Ok(crate::exec::Output {
+                ok: true,
+                stdout: fixture("comments-clean.json")
+                    .replace(HEAD, pr["head"]["sha"].as_str().unwrap()),
+                stderr: String::new(),
+            });
+        }
+        if args
+            .last()
+            .is_some_and(|a| a == "repos/hhenson/hgl-ai/pulls/7")
+            && !args.iter().any(|a| a.contains("v3.diff"))
+        {
+            let body = if posts(&self.gh, "merge-async") != 0 {
+                &self.merged
+            } else if posts(&self.gh, "update-branch") != 0
+                && self.lagged.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                &self.updated
+            } else {
+                &self.open
+            };
+            return Ok(crate::exec::Output {
+                ok: true,
+                stdout: body.clone(),
+                stderr: String::new(),
+            });
+        }
+        self.gh.exec(args, stdin).await
+    }
+}
+
+#[tokio::test]
+async fn delegated_landing_finishes_its_own_branch_update() {
+    let repo = "hgl-ai";
+    let checkout = tempfile::tempdir().unwrap();
+    let path = checkout.path();
+    git(path, &["init", "-q", "-b", "main"]);
+    git(path, &["commit", "--allow-empty", "-qm", "base"]);
+    git(path, &["checkout", "-qb", "pr"]);
+    std::fs::write(path.join("pr"), "pr").unwrap();
+    git(path, &["add", "pr"]);
+    git(path, &["commit", "-qm", "pr"]);
+    let head = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["checkout", "-q", "main"]);
+    std::fs::write(path.join("base"), "base").unwrap();
+    git(path, &["add", "base"]);
+    git(path, &["commit", "-qm", "main"]);
+    let main = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["checkout", "-q", "pr"]);
+    git(path, &["merge", "--no-edit", "main"]);
+    let updated = git(path, &["rev-parse", "HEAD"]);
+    // Same parents, but a tree containing additional changes.
+    std::fs::write(path.join("pr"), "changed").unwrap();
+    git(path, &["commit", "-qam", "changed", "--amend"]);
+    let unrelated = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["branch", "clean-update", &updated]);
+
+    let mut s = settings();
+    s.clone_url = path.to_str().unwrap().into();
+    s.repos = vec![repo.into()];
+    s.pins.clear();
+    let gate = s.gates.get_mut(repo).unwrap();
+    gate.checks = vec!["lint".into()];
+    gate.verdicts.clear();
+    let opts = land::LandOpts {
+        gate: crate::gate::Opts {
+            pinned_main: Some(main.as_bytes().try_into().unwrap()),
+            ..Default::default()
+        },
+        interval: Duration::from_millis(5),
+        timeout: Duration::from_secs(30),
+        notify: false,
+        comment: false,
+        ..Default::default()
+    };
+    for (candidate, restart) in [(&updated, false), (&unrelated, false), (&updated, true)] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let pr = |sha: &str| tiered_pr(&s, sha, &main, &["tier-1"]).to_string();
+        let files = r#"{"ahead_by":1,"files":[{"filename":"docs/help.md","status":"modified","additions":1,"deletions":0}]}"#;
+        let approval = serde_json::json!({"user":{"login":"hhenson"},"state":"APPROVED","commit_id":candidate,"id":12});
+        let tree = git(path, &["rev-parse", &format!("{candidate}^{{tree}}")]);
+        let gh = FakeGh::default()
+            .on("git/ref/heads/main", &serde_json::json!({"object":{"sha":main}}).to_string())
+            .on("git/commits/", &serde_json::json!({"sha":candidate, "tree":{"sha":tree}, "parents":[{"sha":head},{"sha":main}]}).to_string())
+            .on("pulls/7/files", &fixture("pr-files.json"))
+            .on("v3.diff", &fixture("pr.diff"))
+            .on("/events?per_page=100", "[]")
+            .on("issues/980", r#"{"number":980,"labels":[],"repository_url":"https://api.github.com/repos/hhenson/hgl-ai"}"#)
+            .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
+            .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#)
+            .on(&format!("compare/{candidate}...{main}"), r#"{"ahead_by":0}"#)
+            .on("compare/", files)
+            .on(&format!("commits/{candidate}/check-runs"), r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
+            .on("/status?per_page", r#"{"statuses":[]}"#)
+            .on("update-branch", "{}")
+            .on("reviews?per_page", "[]")
+            .on("-X POST repos/hhenson/hgl-ai/pulls/7/reviews", &approval.to_string())
+            .on("merge-async", MERGED_ASYNC);
+        let gh = BehindPr {
+            gh,
+            open: pr(&head),
+            updated: pr(candidate),
+            merged: fixture("pr-merged.json").replace(HEAD, candidate),
+            lagged: restart.into(),
+        };
+        let result = if restart {
+            let first = land::merge_once(&gh, &s, &b, repo, 7, &head, &opts)
+                .await
+                .unwrap();
+            assert_eq!(first.outcome.kind(), crate::gate::Kind::Updated);
+            land::merge_once(&gh, &s, &bus(&h).await, repo, 7, &head, &opts).await
+        } else {
+            land::land(&gh, &s, &b, repo, 7, &head, &opts).await
+        }
+        .unwrap();
+        assert_eq!(posts(&gh.gh, "update-branch"), 1, "{}", result.outcome.line);
+        if candidate == &unrelated {
+            assert_eq!(result.outcome.kind(), crate::gate::Kind::Blocked);
+            assert!(
+                result.outcome.line.contains("helper target changed"),
+                "{}",
+                result.outcome.line
+            );
+            assert_eq!(posts(&gh.gh, "/reviews"), 0);
+            assert_eq!(posts(&gh.gh, "merge-async"), 0);
+            continue;
+        }
+        assert_eq!(
+            result.outcome.kind(),
+            crate::gate::Kind::Merged,
+            "{}",
+            result.outcome.line
+        );
+        assert_eq!(result.outcome.head(), updated);
+        assert_eq!(result.outcome.merge_commit(), Some(MERGE));
+        let inputs = gh.gh.inputs.lock().unwrap();
+        for (endpoint, field) in [("/reviews", "commit_id"), ("merge-async", "sha")] {
+            let sent: Vec<_> = inputs
+                .iter()
+                .filter(|(path, _)| path.contains(endpoint))
+                .collect();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&sent[0].1).unwrap()[field],
+                updated
+            );
+        }
     }
 }

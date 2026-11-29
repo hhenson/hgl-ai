@@ -8,11 +8,13 @@
 //!   merges the present `main` into it and `main` moved since that parent only in files the
 //!   pull request does not touch and in none of the global paths, or (`--triaged`) reviewed
 //!   the head with findings the controller triaged;
-//! - (unless the repository turns it off) a clean review receipt (PROTO-19),
+//! - for hgl-ai, the tier label meets the minimum at the head being landed, and
+//!   tier 1 has a clean bot review at that head;
+//! - (except tier 1, or when the repository turns it off) a clean review receipt (PROTO-19),
 //!   from a model family none of the task's authors used (ROLE-11), sent to the controller
 //!   and read from the notes stream on the hub; the authors' families come from the
 //!   implementor trees the bridges registered (`HGL_TREES`). For hgl-ai the receipt is for
-//!   the actual head, or carries through a conflict-free series of merges from main with
+//!   the actual head, or carries through merges from main with documentation-only resolutions and
 //!   a clean bot review and passing checks at the actual head;
 //! - where the repository names local build verdicts, each passed for this head on this
 //!   `main`; then the branch is not brought up to date;
@@ -37,12 +39,14 @@ use hgl_ai_proto::{Family, Kind as NoteKind, ReviewReceipt, Verdict};
 use serde_json::Value;
 
 use crate::bot::{BotView, Comment, Review};
+use crate::builds::Requests;
 pub use crate::builds::{GateBuilds, VerdictState};
 use crate::exec::{self, Gh};
 use crate::landing::{self, Put, Verdict as Landing};
 use crate::lock::LandLock;
 use crate::merge::{self, Merge};
 use crate::progress::{self, Progress};
+use crate::tier::{self, LandingTier};
 use crate::{Error, GateRules, Result, Settings, short, state};
 
 /// The pull request fields the gate reads (REST `pulls/N`).
@@ -57,11 +61,14 @@ pub struct Pr {
     pub mergeable: Option<bool>,
     pub head: String,
     pub branch: String,
+    pub head_repo: Option<String>,
     pub base: String,
     pub draft: bool,
     pub title: String,
     pub merge_commit: Option<String>,
     pub url: String,
+    pub(crate) review_tier: Option<u8>,
+    pub(crate) merged_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 fn resp(what: &str, msg: &str) -> Error {
@@ -84,6 +91,12 @@ const MERGEABLE_STATES: [&str; 8] = [
 ];
 
 impl Pr {
+    pub(crate) fn head_is_on(&self, full_repo: &str) -> bool {
+        self.head_repo
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(full_repo))
+    }
+
     /// A pull request read, parsed (hgl-ai#123, the fencing design's section 5): built only
     /// when every field a verdict uses is present and well formed. `state` is `open` or
     /// `closed`, `merged` a boolean (only when closed), `head.sha` 40 hex, `head.ref` and
@@ -158,11 +171,16 @@ impl Pr {
             mergeable,
             head,
             branch,
+            head_repo: s(&["head", "repo", "full_name"]),
             base,
             draft,
             title: s(&["title"]).unwrap_or_default(),
             merge_commit,
             url: s(&["html_url"]).unwrap_or_default(),
+            review_tier: crate::review_record::label_tier(v),
+            merged_at: s(&["merged_at"])
+                .as_deref()
+                .and_then(crate::table::parse_time),
         })
     }
 }
@@ -256,7 +274,10 @@ pub fn latest_checks(pages: &[Value]) -> Vec<CheckRun> {
     by.into_values().collect()
 }
 
-/// Files of a comparison; the API lists at most 300, so a list that long is not whole.
+/// GitHub's first comparison page lists at most this many files.
+pub const COMPARE_FILE_LIMIT: usize = 300;
+
+/// Files of a comparison; a list at the API limit may have been truncated.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FileList {
     pub files: Vec<String>,
@@ -281,7 +302,7 @@ pub fn compare_files(v: &Value) -> Result<FileList> {
             .ok_or_else(|| bad("a file with no filename"))?;
         files.push(name.to_string());
     }
-    let whole = files.len() < 300;
+    let whole = files.len() < COMPARE_FILE_LIMIT;
     files.sort();
     files.dedup();
     Ok(FileList { files, whole })
@@ -334,6 +355,10 @@ pub struct SeenReceipt {
 pub struct Facts {
     pub pr: Pr,
     pub main: Option<String>,
+    /// The proposed main for a train evaluation.
+    pub verdict_base: Option<String>,
+    /// Git's prediction for the exact train pair, when checked before a build or after a refusal.
+    pub train_conflict: bool,
     pub unresolved: Option<u64>,
     /// How many commits `main` has that the head does not.
     pub behind: Option<u64>,
@@ -358,11 +383,13 @@ pub struct Facts {
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
     /// The first reviewed ancestor a receipt can carry from, or why Git could not check.
     pub receipt_carry: Option<std::result::Result<Option<String>, String>>,
+    pub tier: Option<LandingTier>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
     Main,
+    Tier,
     Unresolved,
     Behind,
     BotComments,
@@ -385,11 +412,14 @@ pub(crate) const RECEIPT_CARRY_REPO: &str = "hgl-ai";
 /// bound to the head asked for.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Opts {
+    /// Main pinned by the fixed-command helper. Its requested head can advance by a verified update.
+    pub pinned_main: Option<[u8; 40]>,
+    /// Evaluate explicit failures even while review or receipt carry is pending.
+    pub train: bool,
     pub triaged: bool,
     pub hygiene_read: bool,
     pub no_update: bool,
-    /// The issue the pull request closes (its task, for the authors' families); else the
-    /// issue in its branch name, else its number.
+    /// Override the task used to find author families. Defaults to the registered PR task.
     pub closes: Option<u64>,
     /// A pull request the tool made, not an agent (the wrapper's pin pull requests): it has
     /// no author family for a review receipt to differ from, so none is asked for.
@@ -531,6 +561,7 @@ pub struct Outcome {
     /// what is left is position (behind, conflicts), checks, builds and the merge
     /// ([`Outcome::approved`]).
     approved: bool,
+    pub(crate) waiting_for_verdict: bool,
 }
 
 pub use crate::landing::LandedMerge;
@@ -590,6 +621,7 @@ impl Outcome {
             head: head.to_string(),
             landed: None,
             approved: false,
+            waiting_for_verdict: false,
         }
     }
 
@@ -624,6 +656,7 @@ impl Outcome {
             head: m.head().to_string(),
             landed: Some(m.clone()),
             approved: false,
+            waiting_for_verdict: false,
         }
     }
 
@@ -659,6 +692,7 @@ impl Outcome {
             head: self.head,
             landed: None,
             approved: self.approved,
+            waiting_for_verdict: false,
         }
     }
     /// A landed outcome as such, or the outcome back when it is none.
@@ -738,7 +772,12 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let head = pr.head.as_str();
     let done =
         |kind: Kind, line: String, retry: bool| Step::Done(Outcome::new(kind, line, retry, head));
-    let prefix = format!("{repo} #{} {}", pr.number, pr.branch);
+    let tiered = repo.eq_ignore_ascii_case(tier::LANDING_REPO);
+    let prefix = if tiered {
+        format!("{repo} #{}", pr.number)
+    } else {
+        format!("{repo} #{} {}", pr.number, pr.branch)
+    };
     // The gate decides only on a read the landing's verdict was MERGE on ([`evaluate`]),
     // never a merged one: a merge is the verdict's to judge, not the gate's.
     if pr.merged {
@@ -757,6 +796,9 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     }
     let main = need!(f.main, Need::Main).as_str();
     if head != asked {
+        if f.verdict_base.is_some() {
+            return done(Kind::Blocked, format!("{prefix} head moved BLOCKED"), false);
+        }
         let parents = need!(f.parents, Need::Parents);
         if !(parents.len() == 2 && parents[0] == asked && parents[1] == main) {
             let line = format!(
@@ -768,15 +810,88 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             return done(Kind::Blocked, line, false);
         }
     }
+    let tier_one = if tiered && pr.base == "main" && !pr.draft {
+        let reason = match *need!(f.tier, Need::Tier) {
+            LandingTier::Labeled(tier) => Ok(tier == 1),
+            LandingTier::Missing(minimum) => {
+                Err(format!("missing tier label (minimum tier-{minimum})"))
+            }
+            LandingTier::TooLow { label, minimum } => {
+                Err(format!("tier-{label} is below computed tier-{minimum}"))
+            }
+            LandingTier::Moved => {
+                return done(
+                    Kind::Wait,
+                    format!("{prefix} pull request or main moved while checking the tier WAIT"),
+                    true,
+                );
+            }
+        };
+        match reason {
+            Ok(tier_one) => tier_one,
+            Err(why) => return done(Kind::Blocked, format!("{prefix} {why} BLOCKED"), false),
+        }
+    } else {
+        false
+    };
+    let needs_receipt = rules.receipt && !tier_one;
     let unresolved = *need!(f.unresolved, Need::Unresolved);
     let mut behind = *need!(f.behind, Need::Behind);
     let bot = need!(f.bot, Need::BotComments);
+    if opts.train {
+        let bot_findings = !bot.clean_on(head)
+            && (bot.findings_on(head)
+                || need!(f.bot_reviews, Need::BotReviews)
+                    .iter()
+                    .any(|r| r.commit.as_deref() == Some(head)));
+        if unresolved != 0 || bot_findings {
+            return done(
+                Kind::Blocked,
+                format!("{prefix} review findings BLOCKED"),
+                false,
+            );
+        }
+        if !rules.verdicts.is_empty()
+            && let Some(reason) =
+                need!(f.verdicts, Need::Verdicts)
+                    .iter()
+                    .find_map(|(_, v)| match v {
+                        VerdictState::Fail(_) => Some("failed"),
+                        VerdictState::NotRun(_) if !f.train_conflict => Some("did not run"),
+                        _ => None,
+                    })
+        {
+            return done(
+                Kind::Blocked,
+                format!("{prefix} local build {reason} BLOCKED"),
+                false,
+            );
+        }
+        if need!(f.checks, Need::Checks).iter().any(CheckRun::failed) {
+            return done(
+                Kind::Blocked,
+                format!("{prefix} checks failed BLOCKED"),
+                false,
+            );
+        }
+        if needs_receipt {
+            let _ = need!(f.authors, Need::Authors);
+            let _ = need!(f.receipts, Need::Receipts);
+            if carry_verdicts(f).get(head) == Some(&Verdict::Findings) {
+                return done(
+                    Kind::Blocked,
+                    format!("{prefix} review receipt has findings BLOCKED"),
+                    false,
+                );
+            }
+        }
+    }
     let mut reviewed = "no";
     // Why the reviewed parent does not count: `main` moved in what the review did not see.
     let mut parent_stale = None;
     if bot.clean_on(head) {
         reviewed = "head";
-    } else {
+    } else if !tier_one {
         let parents = need!(f.parents, Need::Parents);
         if parents.len() == 2 && parents[1] == main && bot.clean_on(&parents[0]) {
             let (mine, theirs) = need!(f.update_files, Need::UpdateFiles);
@@ -788,7 +903,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             }
         }
     }
-    if reviewed == "no" && opts.triaged {
+    if reviewed == "no" && opts.triaged && !tier_one {
         let reviews = need!(f.bot_reviews, Need::BotReviews);
         if reviews.iter().any(|r| r.commit.as_deref() == Some(head)) {
             reviewed = "triaged";
@@ -838,8 +953,34 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     if pr.draft {
         return done(Kind::Blocked, format!("{line} draft BLOCKED"), false);
     }
+    if tier_one {
+        if need!(f.receipts, Need::Receipts).is_err() {
+            return done(
+                Kind::Blocked,
+                format!("{line} ROLE-11: receipts not read BLOCKED"),
+                false,
+            );
+        }
+        let verdicts = carry_verdicts(f);
+        if let Some(blocked) = [head, asked]
+            .into_iter()
+            .find(|sha| verdicts.get(sha) == Some(&Verdict::Findings))
+        {
+            let _ = need!(f.authors, Need::Authors);
+            let at = if blocked == head {
+                "the head"
+            } else {
+                "the requested head"
+            };
+            return done(
+                Kind::Blocked,
+                format!("{line} ROLE-11: the receipts at {at} have findings BLOCKED"),
+                false,
+            );
+        }
+    }
     let mut carried = None;
-    if rules.receipt && !opts.tool_made {
+    if needs_receipt && !opts.tool_made {
         let authors = need!(f.authors, Need::Authors);
         let receipts = need!(f.receipts, Need::Receipts);
         let receipt_head = if repo == RECEIPT_CARRY_REPO {
@@ -902,7 +1043,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let done = |kind: Kind, line: String, retry: bool| {
         Step::Done(Outcome::new(kind, line, retry, head).approve())
     };
-    if ms == "DIRTY" {
+    if ms == "DIRTY" || f.train_conflict {
         return done(Kind::Conflict, format!("{line} conflicts CONFLICT"), false);
     }
     if !rules.verdicts.is_empty() {
@@ -954,18 +1095,23 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             } else {
                 format!(" [{}]", details.join("; "))
             };
-            return done(
+            let mut outcome = Outcome::new(
                 Kind::Wait,
                 format!(
                     "{line} no-local-build-verdict ({}){details} WAIT",
                     names.join(",")
                 ),
                 true,
-            );
+                head,
+            )
+            .approve();
+            outcome.waiting_for_verdict = true;
+            return Step::Done(outcome);
         }
         // The verdicts are in addition to GitHub's checks (ROLE-20), judged below; the
         // build ran on the present `main`, so the branch is not brought up to date.
-        line.push_str(&format!(" local-build-pass-on-main-{}", short(main)));
+        let base = f.verdict_base.as_deref().unwrap_or(main);
+        line.push_str(&format!(" local-build-pass-on-main-{}", short(base)));
         behind = 0;
     }
     if behind != 0 {
@@ -985,9 +1131,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     if behind != 0 {
         return Step::Update(line);
     }
-    // ROLE-20. The merge bypasses the rulesets (`merge_by_admin` leaves every pull request
-    // `BLOCKED`), so GitHub's `mergeable_state` decides nothing here and the gate judges
-    // the checks itself.
+    // ROLE-20. Judge the checks before submitting the approval that GitHub requires.
     let checks = need!(f.checks, Need::Checks);
     let failed: Vec<&str> = checks
         .iter()
@@ -1060,9 +1204,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         checks.len()
     ));
     if let Some(from) = carried {
-        line.push_str(&format!(
-            " receipt carried from {from} (conflict-free merge)"
-        ));
+        line.push_str(&format!(" receipt carried from {from} (verified merge)"));
     }
     let files = need!(f.pr_files, Need::PrFiles);
     let diff = need!(f.diff, Need::Diff);
@@ -1138,24 +1280,62 @@ fn independent_clean(r: &SeenReceipt, authors: &[Family]) -> bool {
 /// An independent clean receipt clears findings at the same commit.
 fn carry_verdicts(f: &Facts) -> BTreeMap<&str, Verdict> {
     let mut verdicts = BTreeMap::new();
-    let (Some(Ok(authors)), Some(Ok(receipts))) = (&f.authors, &f.receipts) else {
+    let Some(Ok(receipts)) = &f.receipts else {
         return verdicts;
     };
-    if authors.is_empty() {
-        return verdicts;
-    }
+    let authors = f.authors.as_ref().and_then(|result| result.as_ref().ok());
     for r in receipts {
         let head = r.receipt.head.as_str();
         if r.receipt.reviewer.as_str() != r.sender || hgl_ai_proto::check_head(head).is_err() {
             continue;
         }
-        if independent_clean(r, authors) {
+        if authors.is_some_and(|authors| !authors.is_empty() && independent_clean(r, authors)) {
             verdicts.insert(head, Verdict::Clean);
         } else if r.receipt.verdict == Verdict::Findings {
             verdicts.entry(head).or_insert(Verdict::Findings);
         }
     }
     verdicts
+}
+
+/// Whether the current head has an independently reviewed ancestor whose receipt carries.
+/// Used by the train before requesting a merge-only review, including while CI or the bot
+/// is still pending. The landing gate remains authoritative for those other checks.
+pub(crate) async fn has_carried_receipt<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    head: &str,
+    ahead: &str,
+) -> Result<bool> {
+    if repo != RECEIPT_CARRY_REPO || !s.gate_rules(repo).receipt {
+        return Ok(false);
+    }
+    let pr = fetch_pr(gh, s, repo, number).await?;
+    if pr.head != head {
+        return Ok(false);
+    }
+    let trees = bus.trees().await?;
+    let issue = state::pr_task(&trees, repo, &pr.branch, number);
+    let authors = state::author_families(&trees, repo, issue);
+    let mut facts = Facts {
+        pr,
+        ..Facts::default()
+    };
+    facts.authors = Some(Ok(authors));
+    facts.receipts = Some(Ok(receipts(bus, s, repo, number).await?));
+    let verdicts = carry_verdicts(&facts);
+    if verdicts.get(head) == Some(&Verdict::Findings) {
+        return Ok(false);
+    }
+    Ok(
+        carry::from_remote(&s.receipt_carry_url, head, ahead, &verdicts)
+            .await
+            .map_err(Error::Invalid)?
+            .is_some(),
+    )
 }
 
 /// ROLE-11 over what was read: a clean receipt for the given head, sent by the reviewer it
@@ -1272,8 +1452,9 @@ pub async fn main_head<G: Gh>(gh: &G, s: &Settings, repo: &str) -> Result<String
     let v = exec::get(gh, &format!("repos/{}/git/ref/heads/main", s.full(repo))).await?;
     v.pointer("/object/sha")
         .and_then(Value::as_str)
+        .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
         .map(String::from)
-        .ok_or_else(|| resp("git/ref/heads/main", "no object.sha"))
+        .ok_or_else(|| resp("git/ref/heads/main", "no object.sha of 40 hex"))
 }
 
 /// Notes read per pass over the controller's notes for receipts.
@@ -1332,14 +1513,18 @@ async fn fill<G: Gh>(
     repo: &str,
     f: &mut Facts,
     need: Need,
-    issue: u64,
-    builds: Option<&GateBuilds>,
+    closes: Option<u64>,
+    requests: Requests<'_>,
 ) -> Result<()> {
     let r = s.full(repo);
     let n = f.pr.number;
     let head = f.pr.head.clone();
+    let main = f.main.as_deref().unwrap_or_default();
     match need {
         Need::Main => f.main = Some(main_head(gh, s, repo).await?),
+        Need::Tier => {
+            f.tier = Some(tier::for_landing(gh, s, repo, &f.pr, main, bus, closes).await?)
+        }
         Need::Unresolved => {
             let vars = [
                 ("owner", s.owner.clone()),
@@ -1354,7 +1539,7 @@ async fn fill<G: Gh>(
             f.unresolved = Some(unresolved_threads(&pages));
         }
         Need::Behind => {
-            let v = exec::get(gh, &format!("repos/{r}/compare/{head}...main")).await?;
+            let v = exec::get(gh, &format!("repos/{r}/compare/{head}...{main}")).await?;
             f.behind = Some(
                 v.get("ahead_by")
                     .and_then(Value::as_u64)
@@ -1385,11 +1570,16 @@ async fn fill<G: Gh>(
             f.parents = Some(parents);
         }
         Need::Verdicts => {
-            let main = f.main.clone().unwrap_or_default();
+            let main = f
+                .verdict_base
+                .as_deref()
+                .or(f.main.as_deref())
+                .unwrap_or_default();
             let mut out = Vec::new();
             for name in &s.gate_rules(repo).verdicts {
                 let st =
-                    crate::builds::verdict_state(bus, builds, repo, n, name, &head, &main).await?;
+                    crate::builds::verdict_state_with(bus, requests, repo, n, name, &head, main)
+                        .await?;
                 out.push((name.clone(), st));
             }
             f.verdicts = Some(out);
@@ -1408,10 +1598,10 @@ async fn fill<G: Gh>(
         }
         Need::CompareFiles => {
             f.mine = Some(compare_files(
-                &exec::get(gh, &format!("repos/{r}/compare/main...{head}")).await?,
+                &exec::get(gh, &format!("repos/{r}/compare/{main}...{head}")).await?,
             )?);
             f.theirs = Some(compare_files(
-                &exec::get(gh, &format!("repos/{r}/compare/{head}...main")).await?,
+                &exec::get(gh, &format!("repos/{r}/compare/{head}...{main}")).await?,
             )?);
         }
         Need::PrFiles => {
@@ -1436,10 +1626,10 @@ async fn fill<G: Gh>(
                 .cloned()
                 .ok_or_else(|| resp("git/commits", "no parent"))?;
             let mine = compare_files(
-                &exec::get(gh, &format!("repos/{r}/compare/main...{parent}")).await?,
+                &exec::get(gh, &format!("repos/{r}/compare/{main}...{parent}")).await?,
             )?;
             let theirs = compare_files(
-                &exec::get(gh, &format!("repos/{r}/compare/{parent}...main")).await?,
+                &exec::get(gh, &format!("repos/{r}/compare/{parent}...{main}")).await?,
             )?;
             f.update_files = Some((mine, theirs));
         }
@@ -1451,12 +1641,12 @@ async fn fill<G: Gh>(
         }
         Need::Authors => {
             f.authors = Some(match bus {
-                Some(b) => Ok(state::author_families(
-                    &b.trees().await?,
-                    repo,
-                    &f.pr.branch,
-                    issue,
-                )),
+                Some(b) => {
+                    let trees = b.trees().await?;
+                    let issue =
+                        closes.unwrap_or_else(|| state::pr_task(&trees, repo, &f.pr.branch, n));
+                    Ok(state::author_families(&trees, repo, issue))
+                }
                 None => Err(NO_HUB.into()),
             });
         }
@@ -1471,6 +1661,69 @@ async fn fill<G: Gh>(
         }
     }
     Ok(())
+}
+
+/// The landing record written (`None`: deleted), fenced by the landing lock
+/// ([`LandLock::record_write`]). Without the hub nothing is recorded (a dry run); with it,
+/// never without the lock.
+async fn record(
+    bus: Option<&Bus>,
+    lock: Option<&LandLock>,
+    repo: &str,
+    number: u64,
+    p: Option<&Progress>,
+) -> Result<()> {
+    match (bus, lock) {
+        (None, _) => Ok(()),
+        (Some(b), Some(l)) => match p {
+            Some(p) => progress::write(b, l, repo, number, p).await,
+            None => progress::delete(b, l, repo, number).await,
+        },
+        (Some(_), None) => Err(Error::Invalid(format!(
+            "{repo} #{number}: a landing record is written only under the landing lock"
+        ))),
+    }
+}
+
+/// Confirm the tier and its comparison base before a GitHub write.
+async fn recheck_tier<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    repo: &str,
+    f: &Facts,
+    bus: Option<&Bus>,
+    closes: Option<u64>,
+) -> Result<Option<Outcome>> {
+    let (Some(tier), Some(main)) = (f.tier, f.main.as_deref()) else {
+        return Ok(None);
+    };
+    let current = tier::for_landing(gh, s, repo, &f.pr, main, bus, closes).await?;
+    if current == tier
+        && main_head(gh, s, repo)
+            .await
+            .map_err(tier::landing_read_error)?
+            == main
+    {
+        return Ok(None);
+    }
+    let moved = current == LandingTier::Moved || current == tier;
+    let (kind, why) = if moved {
+        (
+            Kind::Wait,
+            "pull request or main moved after the gate read WAIT",
+        )
+    } else {
+        (
+            Kind::Blocked,
+            "tier label or minimum changed after the gate read BLOCKED",
+        )
+    };
+    Ok(Some(Outcome::new(
+        kind,
+        format!("{repo} #{}: {why}", f.pr.number),
+        moved,
+        &f.pr.head,
+    )))
 }
 
 /// Run the gate on `repo#number` for the head `asked`, deciding on `pr`: the pull request
@@ -1493,20 +1746,201 @@ pub async fn evaluate<G: Gh>(
     lock: Option<&LandLock>,
     builds: Option<&GateBuilds>,
 ) -> Result<Outcome> {
+    if let Some(pin) = opts.pinned_main
+        && pr.head != asked
+    {
+        let main = std::str::from_utf8(&pin).map_err(|_| crate::invalid("invalid pinned main"))?;
+        if !Box::pin(matches_branch_update(gh, s, repo, asked, main, &pr.head)).await? {
+            return Ok(Outcome::new(
+                Kind::Blocked,
+                "helper target changed after dispatch BLOCKED".into(),
+                false,
+                asked,
+            ));
+        }
+    }
+    evaluate_with(
+        gh, s, bus, repo, number, asked, pr, opts, act, lock, builds, None,
+    )
+    .await
+}
+
+/// Evaluate a train car or candidate without changing GitHub. Reviews and checks
+/// use the pull request and GitHub's main. Local builds use the proposed main.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn evaluate_train<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    asked: &str,
+    pr: Pr,
+    position: crate::train::BuildPosition<'_>,
+    builds: Option<(&GateBuilds, &LandLock)>,
+) -> Result<Outcome> {
+    hgl_ai_proto::check_head(position.base)?;
+    let opts = Opts {
+        train: true,
+        ..Opts::default()
+    };
+    evaluate_with(
+        gh,
+        s,
+        Some(bus),
+        repo,
+        number,
+        asked,
+        pr,
+        &opts,
+        false,
+        builds.map(|(_, lock)| lock),
+        builds.map(|(builds, _)| builds),
+        Some(position),
+    )
+    .await
+}
+
+/// GitHub's update-branch response has no new SHA. Verify the observed commit against
+/// both dispatched parents and Git's clean merge tree before accepting it on retry.
+async fn matches_branch_update<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    repo: &str,
+    asked: &str,
+    main: &str,
+    observed: &str,
+) -> Result<bool> {
+    for sha in [asked, main, observed] {
+        hgl_ai_proto::check_head(sha)
+            .map_err(|_| crate::invalid("invalid branch update target"))?;
+    }
+    let path = format!("repos/{}/git/commits/{observed}", s.full(repo));
+    let raw = gh.read_bounded(&path, false, 256 * 1024).await?;
+    let commit: Value = serde_json::from_str(&raw)
+        .map_err(|_| crate::invalid("unreadable branch update commit"))?;
+    let Some(parents) = commit["parents"].as_array() else {
+        return Ok(false);
+    };
+    if commit["sha"] != observed
+        || parents.len() != 2
+        || parents[0]["sha"] != asked
+        || parents[1]["sha"] != main
+    {
+        return Ok(false);
+    }
+    let expected = crate::train::history::predict_with_token(
+        &s.clone_url_for(repo),
+        asked,
+        main,
+        gh.git_read_token(),
+    )
+    .await?;
+    Ok(
+        matches!(expected, crate::train::history::Prediction::Clean(tree) if commit["tree"]["sha"] == tree),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_with<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: Option<&Bus>,
+    repo: &str,
+    number: u64,
+    asked: &str,
+    pr: Pr,
+    opts: &Opts,
+    act: bool,
+    lock: Option<&LandLock>,
+    builds: Option<&GateBuilds>,
+    position: Option<crate::train::BuildPosition<'_>>,
+) -> Result<Outcome> {
     hgl_ai_proto::check_head(asked)?;
-    let builds = builds.filter(|_| act);
+    let mut train_builds = position.and(builds.zip(lock));
+    let requests = if opts.train {
+        Requests::Train(None)
+    } else {
+        Requests::Landing(builds.filter(|_| act))
+    };
     let rules = s.gate_rules(repo);
     let mut f = Facts {
         pr,
+        verdict_base: position.map(|p| p.base.to_owned()),
         ..Facts::default()
     };
-    let issue = opts
-        .closes
-        .or_else(|| state::issue_from_branch(&f.pr.branch, &s.branch_prefix))
-        .unwrap_or(number);
+    let repo = tier::landing_repo(repo)?;
     loop {
+        if let Some(main) = opts.pinned_main
+            && f.main.as_ref().is_some_and(|m| m.as_bytes() != main)
+        {
+            return Ok(Outcome::new(
+                Kind::Blocked,
+                "helper target changed after dispatch BLOCKED".into(),
+                false,
+                asked,
+            ));
+        }
         match decide(&f, repo, asked, &rules, opts) {
-            Step::Need(n) => fill(gh, s, bus, repo, &mut f, n, issue, builds).await?,
+            Step::Need(n) => {
+                fill(gh, s, bus, repo, &mut f, n, opts.closes, requests).await?;
+                if n == Need::Verdicts
+                    && let Some(position) = position
+                    && f.verdicts
+                        .iter()
+                        .flatten()
+                        .any(|(_, v)| matches!(v, VerdictState::NotRun(_)))
+                {
+                    // A checkout can fail because the pair conflicts. Verify it in
+                    // Git so a recorded refusal cannot displace merge-only sendback.
+                    f.train_conflict = position.conflicts(gh, &f.pr.head).await?;
+                }
+            }
+            Step::Done(ref o) if o.waiting_for_verdict && train_builds.is_some() => {
+                // A train requests builds only after review approval. Its initial
+                // read still catches failed builds even while review is pending.
+                if let Some(position) = position
+                    && position.conflicts(gh, &f.pr.head).await?
+                {
+                    f.train_conflict = true;
+                    continue;
+                }
+                let latest = fetch_pr(gh, s, repo, number).await?;
+                if latest.head != f.pr.head
+                    || latest.state != "open"
+                    || latest.draft
+                    || latest.merged
+                    || !latest.head_is_on(&s.full(repo))
+                    || latest.base != f.pr.base
+                    || f.main.as_deref() != Some(main_head(gh, s, repo).await?.as_str())
+                {
+                    return Ok(Outcome::new(
+                        Kind::Wait,
+                        format!("{repo} #{number} changed before build request WAIT"),
+                        true,
+                        &f.pr.head,
+                    ));
+                }
+                if let (Some(bus), Some(lock)) = (bus, lock) {
+                    if crate::train::hold_now(bus).await?.is_some() {
+                        return Err(Error::Locked(
+                            "train deferred while GitHub is on hold".into(),
+                        ));
+                    }
+                    lock.confirm("train build request").await?;
+                }
+                fill(
+                    gh,
+                    s,
+                    bus,
+                    repo,
+                    &mut f,
+                    Need::Verdicts,
+                    opts.closes,
+                    Requests::Train(train_builds.take()),
+                )
+                .await?;
+            }
             Step::Done(o) => return Ok(o),
             Step::Update(line) if !act => {
                 return Ok(Outcome::new(
@@ -1527,6 +1961,9 @@ pub async fn evaluate<G: Gh>(
                 .approve());
             }
             Step::Update(line) => {
+                if let Some(outcome) = recheck_tier(gh, s, repo, &f, bus, opts.closes).await? {
+                    return Ok(outcome);
+                }
                 let path = format!("repos/{}/pulls/{number}/update-branch", s.full(repo));
                 let res = exec::write(gh, "PUT", &path, &[("expected_head_sha", &f.pr.head)]).await;
                 return Ok(match res {
@@ -1543,6 +1980,9 @@ pub async fn evaluate<G: Gh>(
                 .approve());
             }
             Step::Merge(line) => {
+                if let Some(outcome) = recheck_tier(gh, s, repo, &f, bus, opts.closes).await? {
+                    return Ok(outcome);
+                }
                 // Every outcome of the merge step is the approved gate's.
                 let r: Result<Outcome> = async {
                     if let Some(l) = lock {
@@ -1564,9 +2004,7 @@ pub async fn evaluate<G: Gh>(
                         v => return v.outcome(repo, number, &f.pr.head),
                     }
                     // The intent first: a failure from here on leaves a record a retry resumes.
-                    if let Some(b) = bus {
-                        progress::write(b, repo, number, &Progress::intent(&f.pr.head)).await?;
-                    }
+                    record(bus, lock, repo, number, Some(&Progress::intent(&f.pr.head))).await?;
                     // The lease as it is now, just confirmed: not as it was when the landing
                     // began.
                     let lease = match (lock, bus) {
@@ -1574,11 +2012,13 @@ pub async fn evaluate<G: Gh>(
                         _ => None,
                     };
                     let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
-                    let res = merge::merge(
+                    let target = exec::MergeRequest::new(&s.full(repo), number, &f.pr.head)?;
+                    let res = merge::approve_and_merge(
                         gh,
-                        &s.full(repo),
-                        number,
-                        &f.pr.head,
+                        &target,
+                        f.main.as_deref().expect("the gate read main"),
+                        bus,
+                        lock,
                         until,
                         merge::POLL_EVERY,
                     )
@@ -1601,9 +2041,8 @@ pub async fn evaluate<G: Gh>(
                     }
                     match landing::assess_read(bus, repo, number, &f.pr.head, after, put).await {
                         Landing::Confirmed(m, _) => {
-                            if let Some(b) = bus
-                                && let Err(e) =
-                                    progress::write(b, repo, number, &Progress::merged(&m)).await
+                            if let Err(e) =
+                                record(bus, lock, repo, number, Some(&Progress::merged(&m))).await
                             {
                                 let left = left_of(None, opts.after, &s.wrapper);
                                 // The head GitHub shows merged, not the one asked for: a
@@ -1624,13 +2063,11 @@ pub async fn evaluate<G: Gh>(
                             ))
                         }
                         // Refused, still open, nothing claimed: nothing can merge from it, so
-                        // its intent goes; the outcome is the verdict's.
+                        // its intent goes; the outcome is the verdict's. A delete that fails
+                        // (a lost fence, the hub) is the error: the intent stays, and the
+                        // caller is told (r6's finding 7 on #254).
                         v @ Landing::Refused(_) => {
-                            if let Some(b) = bus
-                                && let Err(e) = progress::delete(b, repo, number).await
-                            {
-                                eprintln!("{repo} #{number}: removing the landing record: {e}");
-                            }
+                            record(bus, lock, repo, number, None).await?;
                             v.outcome(repo, number, &f.pr.head)
                         }
                         // Every other verdict keeps the intent: WAIT, BLOCKED, PARTIAL, the
@@ -1658,7 +2095,7 @@ pub async fn evaluate<G: Gh>(
 mod tests {
     use super::*;
     use crate::exec::fake::FakeGh;
-    use crate::testutil::{fixture, json, settings, without_receipts};
+    use crate::testutil::{fixture, json, settings, tiered_pr, without_receipts};
 
     const HEAD: &str = "1f461fa77bba922fe81383df4c475feb58b7c233";
     const MAIN: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
@@ -1679,6 +2116,8 @@ mod tests {
         Facts {
             pr: Pr::from_rest(&json("pr-open.json")).unwrap(),
             main: Some(MAIN.into()),
+            verdict_base: None,
+            train_conflict: false,
             unresolved: Some(0),
             behind: Some(0),
             bot: Some(bot_clean()),
@@ -1694,6 +2133,7 @@ mod tests {
             receipts: Some(Ok(vec![seen("r1", receipt())])),
             authors: Some(Ok(vec![Family::Gpt])),
             receipt_carry: None,
+            tier: Some(LandingTier::Labeled(3)),
         }
     }
 
@@ -1725,6 +2165,27 @@ mod tests {
         assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
         assert!(o.line.contains(word), "{}", o.line);
         assert!(o.line.ends_with("BLOCKED"));
+    }
+
+    #[test]
+    fn train_detects_failed_checks_before_review_completes() {
+        let mut f = allowed();
+        f.bot = Some(BotView::default());
+        f.bot_reviews = Some(vec![]);
+        f.checks = Some(vec![CheckRun {
+            id: 1,
+            name: "ci".into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+        }]);
+        let opts = Opts {
+            train: true,
+            ..Default::default()
+        };
+        let o = outcome(&f, &rules(), &opts);
+        assert_eq!(o.kind(), Kind::Blocked);
+        assert!(!o.retry);
+        assert!(o.line.contains("checks failed"));
     }
 
     /// The fencing design's section 5 (r5's findings 4 and 5, 6 and 10 on hgl-ai#241): a
@@ -2151,6 +2612,7 @@ mod tests {
             compare_files(&json("compare-docs.json")).unwrap(),
         ));
         let mut rules = settings().gate_rules(RECEIPT_CARRY_REPO);
+        rules.verdicts.clear();
         rules.required_checks = vec!["lint".into()];
         let step =
             |f: &Facts, asked, opts: &Opts| decide(f, RECEIPT_CARRY_REPO, asked, &rules, opts);
@@ -2226,7 +2688,7 @@ mod tests {
         for asked in [head.as_str(), HEAD] {
             assert!(matches!(
                 step(&f, asked, &normal),
-                Step::Merge(l) if l.contains(&format!("receipt carried from {HEAD} (conflict-free merge)"))
+                Step::Merge(l) if l.contains(&format!("receipt carried from {HEAD} (verified merge)"))
             ));
         }
         f.authors = Some(Ok(vec![Family::Gpt, Family::Claude]));
@@ -2535,6 +2997,27 @@ mod tests {
                 VerdictState::Fail(v)
             },
         )
+    }
+
+    #[test]
+    fn hgl_ai_requires_macos_build_verdict() {
+        let r = settings().gate_rules("hgl-ai");
+        let mut f = allowed();
+        f.verdicts = Some(vec![("macos".into(), VerdictState::Missing(None))]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(o.kind, Kind::Wait);
+        assert!(
+            o.line.contains("no-local-build-verdict (macos)"),
+            "{}",
+            o.line
+        );
+        f.verdicts = Some(vec![verdict("macos", false)]);
+        assert_eq!(outcome(&f, &r, &Opts::default()).kind, Kind::Blocked);
+        f.verdicts = Some(vec![verdict("macos", true)]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(o.kind, Kind::Wait);
+        assert!(o.line.contains("local-build-pass-on-main"), "{}", o.line);
+        assert!(o.line.contains("required-checks-missing"), "{}", o.line);
     }
 
     #[test]
@@ -3007,6 +3490,7 @@ mod tests {
 
     fn fake() -> FakeGh {
         FakeGh::default()
+            .approved_landing("hhenson/alpha", HEAD, "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", &fixture("pr-open.json"))
             .on("pulls/7/merge-async", MERGED_ASYNC)
             .on("pulls/7/files", &fixture("pr-files.json"))
             .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
@@ -3016,6 +3500,361 @@ mod tests {
             .on("check-runs", "{\"check_runs\":[]}")
             .on("/status?per_page", "{\"statuses\":[]}")
             .on("graphql", "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"nodes\":[{\"isResolved\":true}]}}}}}")
+    }
+
+    #[tokio::test]
+    async fn delegated_gate_refuses_moved_head_or_main_before_writes() {
+        let s = settings();
+        let other = "b".repeat(40);
+        for (asked, pinned) in [(other.as_str(), MAIN), (HEAD, other.as_str())] {
+            let gh = tier_gh(FakeGh::default(), "docs/help.md", false).on(
+                "pulls/7",
+                &tiered_pr(&s, HEAD, MAIN, &["tier-1"]).to_string(),
+            );
+            let gh = gh.on(
+                "git/commits/",
+                &serde_json::json!({"sha":HEAD, "parents":[{"sha": MAIN}]}).to_string(),
+            );
+            let opts = Opts {
+                pinned_main: Some(pinned.as_bytes().try_into().unwrap()),
+                ..Opts::default()
+            };
+            let outcome = read_then_evaluate(
+                &gh,
+                &s,
+                None,
+                tier::LANDING_REPO,
+                7,
+                asked,
+                &opts,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.kind(), Kind::Blocked, "{}", outcome.line);
+            assert!(
+                outcome.line.contains("helper target changed"),
+                "{}",
+                outcome.line
+            );
+            assert!(gh.inputs.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn tier_gate_requires_the_label_and_receipts_above_tier_one() {
+        let s = settings();
+        let repo = tier::LANDING_REPO;
+        for (labels, path, issue_risk, want) in [
+            (&[][..], "docs/help.md", false, "missing tier label"),
+            (
+                &["tier-1"][..],
+                "src/feature.rs",
+                false,
+                "below computed tier-2",
+            ),
+            (
+                &["tier-1"][..],
+                "crates/gh/src/gate.rs",
+                false,
+                "below computed tier-3",
+            ),
+            (
+                &["tier-1", "risk-high"][..],
+                "docs/help.md",
+                false,
+                "below computed tier-3",
+            ),
+            (
+                &["tier-1"][..],
+                "docs/help.md",
+                true,
+                "below computed tier-3",
+            ),
+            (
+                &["tier-1", "tier-2"][..],
+                "docs/help.md",
+                false,
+                "authors' families not read",
+            ),
+            (
+                &["tier-3"][..],
+                "docs/help.md",
+                false,
+                "authors' families not read",
+            ),
+        ] {
+            let gh = tier_gh(FakeGh::default(), path, issue_risk)
+                .on("pulls/7", &tiered_pr(&s, HEAD, MAIN, labels).to_string());
+            let outcome = read_then_evaluate(
+                &gh,
+                &s,
+                None,
+                repo,
+                7,
+                HEAD,
+                &Opts::default(),
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.kind(), Kind::Blocked, "{}", outcome.line);
+            assert!(outcome.line.contains(want), "{}", outcome.line);
+        }
+    }
+
+    fn tier_gh(first: FakeGh, file: &str, issue_risk: bool) -> FakeGh {
+        let labels = if issue_risk {
+            vec![serde_json::json!({"name": "risk-high"})]
+        } else {
+            vec![]
+        };
+        let gh = first
+            .on("closingIssuesReferences", &serde_json::json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[{"number":980,"repository":{"nameWithOwner":settings().full("hgl-ai")}}]}}}}}).to_string())
+            .on("/events?per_page=100", "[]")
+            .on("issues/7/comments", &fixture("comments-clean.json"))
+            .on("issues/7", &serde_json::json!({"number": 7, "labels": [], "pull_request": {}, "repository_url": format!("https://api.github.com/repos/{}", settings().full("hgl-ai"))}).to_string())
+            .on("issues/980", &serde_json::json!({"number": 980, "labels": labels, "repository_url": format!("https://api.github.com/repos/{}", settings().full("hgl-ai"))}).to_string())
+            .on(&format!("compare/{MAIN}...{HEAD}?per_page=1"), &serde_json::json!({"files": [{"filename": file, "status": "modified", "additions": 1, "deletions": 0}]}).to_string());
+        gh.rules
+            .lock()
+            .unwrap()
+            .extend(fake().rules.into_inner().unwrap());
+        gh
+    }
+
+    #[tokio::test]
+    async fn tier_gate_refuses_a_push_moved_main_or_relabel_before_the_merge() {
+        let Some(hub) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&hub).await;
+        let mut s = settings();
+        let repo = tier::LANDING_REPO;
+        let gate = s.gates.get_mut(repo).unwrap();
+        gate.checks.clear();
+        gate.verdicts.clear();
+        let pr = tiered_pr(&s, HEAD, MAIN, &["tier-1"]);
+        let other = "b".repeat(40);
+        for (latest, main, kind) in [
+            (tiered_pr(&s, &other, MAIN, &["tier-1"]), MAIN, Kind::Wait),
+            (
+                tiered_pr(&s, HEAD, MAIN, &["tier-1", "risk-high"]),
+                MAIN,
+                Kind::Blocked,
+            ),
+            (pr.clone(), &other, Kind::Wait),
+        ] {
+            let gh = tier_gh(
+                FakeGh::default()
+                    .once(
+                        "git/ref/heads/main",
+                        &serde_json::json!({"object": {"sha": MAIN}}).to_string(),
+                    )
+                    .on(
+                        "git/ref/heads/main",
+                        &serde_json::json!({"object": {"sha": main}}).to_string(),
+                    ),
+                "docs/help.md",
+                false,
+            );
+            let gh = (0..3)
+                .fold(gh, |gh, _| gh.once("pulls/7", &pr.to_string()))
+                .on("pulls/7", &latest.to_string());
+            let outcome = read_then_evaluate(
+                &gh,
+                &s,
+                Some(&bus),
+                repo,
+                7,
+                HEAD,
+                &Opts::default(),
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.kind(), kind, "{}", outcome.line);
+            assert_eq!(outcome.retry, kind == Kind::Wait);
+            assert!(
+                outcome.line.contains("after the gate read"),
+                "{}",
+                outcome.line
+            );
+            assert!(gh.inputs.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lagging_pr_base_uses_current_main_for_tier_and_can_update() {
+        let Some(hub) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&hub).await;
+        let mut s = settings();
+        let repo = tier::LANDING_REPO;
+        s.gates.get_mut(repo).unwrap().verdicts.clear();
+        let mut pr = tiered_pr(&s, HEAD, &"b".repeat(40), &["tier-1"]);
+        pr["changed_files"] = 2.into();
+        let gh = tier_gh(
+            FakeGh::default()
+                .on(&format!("compare/{MAIN}...{HEAD}"), r#"{"files":[{"filename":"docs/help.md","status":"modified","additions":1,"deletions":0}]}"#)
+                .on(&format!("compare/{HEAD}...{MAIN}"), r#"{"ahead_by":1,"files":[{"filename":"docs/help.md"}]}"#)
+                .on("update-branch", "{}"),
+            "docs/help.md",
+            false,
+        ).on("pulls/7", &pr.to_string());
+        let out = read_then_evaluate(
+            &gh,
+            &s,
+            Some(&bus),
+            repo,
+            7,
+            HEAD,
+            &Opts::default(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.kind(), Kind::Updated, "{}", out.line);
+        let calls = gh.calls();
+        let tier_compare = format!("compare/{MAIN}...{HEAD}?per_page=1");
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.contains(&tier_compare))
+                .count(),
+            2
+        );
+        let expected_head = format!("expected_head_sha={HEAD}");
+        assert!(calls.iter().any(|call| call.contains("-X PUT")
+            && call.contains("update-branch")
+            && call.contains(&expected_head)));
+    }
+
+    #[test]
+    fn tier_one_blocks_authenticated_findings_for_the_exact_head() {
+        let repo = tier::LANDING_REPO;
+        let mut rules = settings().gate_rules(repo);
+        rules.required_checks.clear();
+        rules.verdicts.clear();
+        let mut clean = receipt();
+        clean.repo = repo.into();
+        let mut findings = clean.clone();
+        findings.verdict = Verdict::Findings;
+        for train in [false, true] {
+            let opts = Opts {
+                train,
+                ..Opts::default()
+            };
+            let mut f = allowed();
+            f.tier = Some(LandingTier::Labeled(1));
+            f.receipts = None;
+            f.authors = Some(Ok(vec![]));
+            assert!(matches!(
+                decide(&f, repo, HEAD, &rules, &opts),
+                Step::Need(Need::Receipts)
+            ));
+            f.receipts = Some(Ok(vec![seen("r1", findings.clone())]));
+            assert!(
+                matches!(decide(&f, repo, HEAD, &rules, &opts), Step::Done(out) if out.kind() == Kind::Blocked && out.line.contains("receipts at the head have findings"))
+            );
+
+            let mut stale = findings.clone();
+            stale.head = "b".repeat(40);
+            f.receipts = Some(Ok(vec![
+                seen("r1", stale),
+                seen("foreign", findings.clone()),
+            ]));
+            assert!(matches!(
+                decide(&f, repo, HEAD, &rules, &opts),
+                Step::Merge(_)
+            ));
+
+            f.authors = Some(Ok(vec![Family::Gpt]));
+            f.receipts = Some(Ok(vec![
+                seen("r1", findings.clone()),
+                seen("r1", clean.clone()),
+            ]));
+            assert!(matches!(
+                decide(&f, repo, HEAD, &rules, &opts),
+                Step::Merge(_)
+            ));
+
+            let merged = "a".repeat(40);
+            f.pr.head.clone_from(&merged);
+            f.parents = Some(vec![HEAD.into(), MAIN.into()]);
+            for comment in &mut f.bot.as_mut().unwrap().comments {
+                comment.body = comment
+                    .body
+                    .replace(HEAD, &merged)
+                    .replace(&HEAD[..10], &merged[..10]);
+            }
+            f.receipts = Some(Ok(vec![]));
+            assert!(matches!(
+                decide(&f, repo, HEAD, &rules, &opts),
+                Step::Merge(_)
+            ));
+            f.receipts = Some(Ok(vec![seen("r1", findings.clone())]));
+            assert!(
+                matches!(decide(&f, repo, HEAD, &rules, &opts), Step::Done(out) if out.kind() == Kind::Blocked && out.line.contains("receipts at the requested head have findings"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tier_gate_does_not_echo_untrusted_diagnostics_or_accept_a_foreign_review() {
+        let mut s = settings();
+        let repo = tier::LANDING_REPO;
+        s.gates.get_mut(repo).unwrap().checks.clear();
+        let marker = "private-marker";
+        let mut pr = tiered_pr(&s, HEAD, MAIN, &["tier-1"]);
+        pr["title"] = marker.into();
+        pr["head"]["ref"] = format!("{marker}\nforged output").into();
+        let comments = fixture("comments-clean.json")
+            .replace("chatgpt-codex-connector[bot]", "foreign")
+            .replace("Didn't find", &format!("{marker} Didn't find"));
+        let gh = tier_gh(
+            FakeGh::default().on("issues/7/comments", &comments),
+            "docs/help.md",
+            false,
+        )
+        .on("pulls/7", &pr.to_string());
+        let opts = Opts {
+            triaged: true,
+            ..Opts::default()
+        };
+        let out = read_then_evaluate(&gh, &s, None, repo, 7, HEAD, &opts, true, None, None)
+            .await
+            .unwrap();
+        assert!(out.line.contains("no clean review at the head"));
+        assert!(!out.line.contains(marker));
+        assert!(gh.inputs.lock().unwrap().is_empty());
+
+        for endpoint in ["closingIssuesReferences", "issues/7/events?"] {
+            let gh = tier_gh(
+                FakeGh::default().fail(endpoint, &format!("{marker}\n{}", "x".repeat(4096))),
+                "docs/help.md",
+                false,
+            )
+            .on("pulls/7", &pr.to_string());
+            let error = read_then_evaluate(&gh, &s, None, repo, 7, HEAD, &opts, true, None, None)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                "could not verify the landing tier at the current head and main"
+            );
+            assert!(gh.inputs.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -3078,7 +3917,7 @@ mod tests {
         let (_, body) = gh.inputs.lock().unwrap()[0].clone();
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body, merge::body(HEAD));
-        assert_eq!(body["bypass_rules"], Value::Bool(true));
+        assert!(body.get("bypass_rules").is_none());
         // A merged pull request is not the gate's to judge (the landing's verdict is):
         // BLOCKED; a short head is refused before any call.
         let gh = fake().on("pulls/7", &fixture("pr-merged.json"));
@@ -3203,10 +4042,7 @@ mod tests {
         );
         let (o, _) = run(gh, None).await;
         assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
-        assert!(
-            o.line
-                .contains("merge refused (asynchronous merge failed: conflict)")
-        );
+        assert!(o.line.contains("merge refused (asynchronous merge failed)"));
     }
 
     #[tokio::test]
@@ -3219,8 +4055,14 @@ mod tests {
             )
             .on("pulls/7", &fixture("pr-open.json"))
             .on("issues/7/comments", &fixture("comments-clean.json"))
-            .on(&format!("compare/{HEAD}...main"), &fixture("compare.json"))
-            .on(&format!("compare/main...{HEAD}"), &fixture("compare.json"))
+            .on(
+                &format!("compare/{HEAD}...{MAIN}"),
+                &fixture("compare.json"),
+            )
+            .on(
+                &format!("compare/{MAIN}...{HEAD}"),
+                &fixture("compare.json"),
+            )
             .on(
                 "git/ref/heads/main",
                 &format!("{{\"object\":{{\"sha\":\"{MAIN}\"}}}}"),

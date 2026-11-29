@@ -166,9 +166,19 @@ async fn controller_inbox_report_recovers_on_each_side_of_the_status_write() {
 
     update_owner(&info["config"]);
     let bus = Bus::connect_url(&h.url, None).await.unwrap();
-    owner::status_post(&bus, &s.controller, "A concurrent status report")
-        .await
-        .unwrap();
+    let checkpoint = Some(owner::ReviewCheckpoint {
+        controller: s.controller.clone(),
+        through: format!("alpha#25@{HEAD}"),
+    });
+    owner::status_post_after(
+        &bus,
+        &s.controller,
+        "A concurrent status report",
+        checkpoint.clone(),
+        0,
+    )
+    .await
+    .unwrap();
     check(&bus).await.unwrap();
     assert_eq!(owner_reports(&bus).await.len(), 2);
 
@@ -191,6 +201,11 @@ async fn controller_inbox_report_recovers_on_each_side_of_the_status_write() {
     let reports = owner_reports(&restarted).await;
     assert_eq!(reports.len(), 3, "the persisted report was already sent");
     assert!(reports[1].body.starts_with("Controller inbox overdue"));
+    assert!(
+        reports
+            .iter()
+            .all(|report| report.review_checkpoint == checkpoint)
+    );
 
     // Simulate the end of the hourly window while the inbox remains overdue.
     let entry = restarted.state_get(&key).await.unwrap().unwrap();

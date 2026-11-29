@@ -4,7 +4,7 @@ use hgl_ai_bus::{Bus, BusError, MAX_VALUE_BYTES};
 use hgl_ai_proto::precheck::{RuleList, StoredRules};
 use std::path::PathBuf;
 
-mod judgement;
+pub(super) mod judgement;
 
 #[derive(clap::Args)]
 pub struct Args {

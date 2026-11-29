@@ -16,13 +16,16 @@ impl Bus {
         let value: bytes::Bytes = serde_json::to_vec(&record)
             .map_err(|e| nats(&format!("encoding lease {name}"), e))?
             .into();
+        let identity = stream_identity(store, &self.url).await?;
         match store.create(name, value.clone()).await {
             Ok(revision) => Ok(Lease {
                 store: store.clone(),
+                url: self.url.clone(),
                 name: name.to_string(),
                 record,
                 value,
                 revision,
+                identity: same_identity(store, &self.url, name, identity).await?,
             }),
             Err(e) if e.kind() == kv::CreateErrorKind::AlreadyExists => {
                 let held = live_entry(store, name)
@@ -71,13 +74,16 @@ impl Bus {
         let value: bytes::Bytes = serde_json::to_vec(&record)
             .map_err(|e| nats(&format!("encoding lease {name}"), e))?
             .into();
+        let identity = stream_identity(store, &self.url).await?;
         match store.update(name, value.clone(), entry.revision).await {
             Ok(revision) => Ok(Lease {
                 store: store.clone(),
+                url: self.url.clone(),
                 name: name.to_string(),
                 record,
                 value,
                 revision,
+                identity: same_identity(store, &self.url, name, identity).await?,
             }),
             Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {
                 let now = live_entry(store, name)
@@ -87,6 +93,15 @@ impl Bus {
             }
             Err(e) => Err(nats(&format!("taking over lease {name}"), e)),
         }
+    }
+
+    /// The identity of `HGL_LOCKS` now: the creation time of its stream (nanoseconds),
+    /// read fresh. A bucket made again (or a fresh store) has another, though its revisions
+    /// start again and may repeat a lease's.
+    /// No answer in time is the hub unreachable (exit 10).
+    pub async fn locks_identity(&self) -> Result<i128> {
+        let store = self.store(&self.locks, KV_LOCKS).await?;
+        stream_identity(store, &self.url).await
     }
 
     /// How long a lease in `HGL_LOCKS` lives without a refresh: the bucket's `max_age`.
@@ -180,6 +195,35 @@ impl Bus {
     }
 }
 
+/// The creation time of a bucket's stream, read fresh ([`Bus::locks_identity`]).
+async fn stream_identity(store: &kv::Store, url: &str) -> Result<i128> {
+    use async_nats::jetstream::context::RequestErrorKind;
+
+    // A request, not `Store::status`, which answers from the info cached at open.
+    let mut stream = store.stream.clone();
+    let info = stream.info().await.map_err(|e| match e.kind() {
+        RequestErrorKind::TimedOut | RequestErrorKind::NoResponders => BusError::Unreachable {
+            url: url.to_owned(),
+            reason: format!("reading bucket {}: {e}", store.name),
+        },
+        _ => nats(&format!("reading bucket {}", store.name), e),
+    })?;
+    Ok(info.created.unix_timestamp_nanos())
+}
+
+/// `before`, the identity read before a lease was written, still the bucket's after: the
+/// write landed in that bucket. Otherwise the bucket was made again meanwhile, and the
+/// lease is not known to be ours.
+async fn same_identity(store: &kv::Store, url: &str, name: &str, before: i128) -> Result<i128> {
+    if stream_identity(store, url).await? == before {
+        Ok(before)
+    } else {
+        Err(BusError::LeaseLost {
+            name: name.to_string(),
+        })
+    }
+}
+
 impl Lease {
     pub fn name(&self) -> &str {
         &self.name
@@ -194,6 +238,21 @@ impl Lease {
         self.revision
     }
 
+    /// The identity of the `HGL_LOCKS` the lease was taken in ([`Bus::locks_identity`]).
+    pub fn identity(&self) -> i128 {
+        self.identity
+    }
+
+    /// [`Lease::lost`] unless `HGL_LOCKS` is still the bucket the lease was taken in: its
+    /// revision, even an equal one, is never ours in another (r6 at a29ab713 on #254).
+    async fn same_bucket(&self) -> Result<()> {
+        if stream_identity(&self.store, &self.url).await? == self.identity {
+            Ok(())
+        } else {
+            Err(self.lost())
+        }
+    }
+
     /// Write the lease again at its revision (compare-and-set), so it lives another
     /// `max_age`. Fails with [`BusError::LeaseLost`] when it expired or was taken.
     ///
@@ -202,15 +261,20 @@ impl Lease {
     /// finds the key moved re-reads it, and when the latest value is still ours (the same
     /// record, token included, which no other lease writes) takes that revision and
     /// writes again; only a value that is not ours, or none, is a lost lease.
+    ///
+    /// Only in the bucket the lease was taken in: its identity is read before the write and
+    /// after it, and another is [`BusError::LeaseLost`].
     pub async fn refresh(&mut self) -> Result<()> {
         let mut adopted = false;
         loop {
+            self.same_bucket().await?;
             match self
                 .store
                 .update(&self.name, self.value.clone(), self.revision)
                 .await
             {
                 Ok(revision) => {
+                    self.same_bucket().await?;
                     self.revision = revision;
                     return Ok(());
                 }
@@ -224,6 +288,12 @@ impl Lease {
                 }
                 Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {
                     return Err(self.lost());
+                }
+                Err(e) if e.kind() == kv::UpdateErrorKind::TimedOut => {
+                    return Err(BusError::Unreachable {
+                        url: self.url.clone(),
+                        reason: format!("refreshing lease {}: {e}", self.name),
+                    });
                 }
                 Err(e) => return Err(nats(&format!("refreshing lease {}", self.name), e)),
             }
@@ -246,6 +316,9 @@ impl Lease {
     /// [`Lease::refresh`], it takes the later revision of a write of ours whose answer it
     /// never saw, once.
     pub async fn release(self) -> Result<bool> {
+        if stream_identity(&self.store, &self.url).await? != self.identity {
+            return Ok(false);
+        }
         let mut revision = self.revision;
         let mut adopted = false;
         loop {

@@ -181,6 +181,67 @@ fn text(o: &Output) -> String {
     )
 }
 
+#[test]
+fn build_log_finds_retained_run_from_another_task() {
+    let Some(hub) = Hub::start("task-log") else {
+        return;
+    };
+    let o = hub.run(&["init"]);
+    assert!(o.status.success(), "{}", text(&o));
+
+    let work = hub.dir.0.join("work");
+    let owner = work.join("w1/demo-1");
+    let requester = work.join("w2/_inbox");
+    std::fs::create_dir_all(owner.join("src")).unwrap();
+    std::fs::create_dir_all(&requester).unwrap();
+    let recipe = hub.dir.0.join("demo.toml");
+    std::fs::write(
+        &recipe,
+        "repo = 'demo'\n[[step]]\nname = 'test'\nrun = 'printf abcdef'\n",
+    )
+    .unwrap();
+    let o = hub
+        .cmd(&["--json", "build", "run", "demo", "--recipe"])
+        .arg(&recipe)
+        .env("HGL_AI_TASK_DIR", &owner)
+        .env("HGL_AI_SEAT", "w1")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let s: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let id = s["id"].as_str().unwrap();
+    let read = || {
+        let mut cmd = hub.cmd(&["build", "log", id, "test", "--bytes", "1-4"]);
+        cmd.current_dir(&requester)
+            .env("HGL_AI_TASK_DIR", &requester)
+            .env("HGL_AI_SEAT", "w2");
+        cmd
+    };
+    let explicit = read()
+        .arg("--log-dir")
+        .arg(owner.join("build-logs"))
+        .output()
+        .unwrap();
+    assert!(explicit.status.success(), "{}", text(&explicit));
+    let o = read().output().unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(o.stdout, b"bcd\n");
+    assert_eq!(o.stdout, explicit.stdout);
+
+    // A symlink to a moved task outside the work root is not auto-discovered.
+    let moved = hub.dir.0.join("moved");
+    std::fs::rename(&owner, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &owner).unwrap();
+    let started = Instant::now();
+    let o = read().output().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(25));
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(o.stdout.is_empty(), "{}", text(&o));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains(&format!("reading build {id} log")), "{err}");
+    assert!(err.contains("--log-dir"), "{err}");
+}
+
 const RECIPE: &str = r#"
 repo = "demo"
 
@@ -820,11 +881,14 @@ fn turn_term_build(
     } else {
         ""
     };
+    let step = if interrupt_first {
+        "trap 'trap - TERM; echo cancelled; exec sleep 60' TERM; echo started; while :; do sleep 60; done"
+    } else {
+        "echo started; sleep 60"
+    };
     std::fs::write(
         &recipe,
-        format!(
-            "repo = \"demo\"\n{first}[[step]]\nname = \"test\"\nrun = \"echo started; sleep 60\"\n"
-        ),
+        format!("repo = \"demo\"\n{first}[[step]]\nname = \"test\"\nrun = \"{step}\"\n"),
     )
     .unwrap();
     let logs = dir.0.join("logs");
@@ -881,7 +945,32 @@ fn turn_term_build(
     // Signal the whole group, as turn cleanup does.
     if interrupt_first {
         assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
-        std::thread::sleep(Duration::from_millis(20));
+        // The step traps cancellation's SIGTERM and stays alive. Its marker
+        // proves the runner handled SIGINT before the group's SIGTERM.
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                let output = child.wait_with_output().unwrap();
+                panic!("build exited before SIGINT cancellation: {}", text(&output));
+            }
+            let cancelled = std::fs::read_dir(&logs)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| {
+                    std::fs::read_to_string(e.path().join("test.log"))
+                        .is_ok_and(|s| s.contains("cancelled"))
+                });
+            if cancelled {
+                break;
+            }
+            if Instant::now() >= deadline {
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                let output = child.wait_with_output().unwrap();
+                panic!("build did not cancel after SIGINT: {}", text(&output));
+            }
+            std::thread::sleep(poll);
+        }
     }
     assert_eq!(unsafe { libc::kill(-pid, libc::SIGTERM) }, 0);
     while child.try_wait().unwrap().is_none() {
@@ -950,6 +1039,122 @@ fn local_build_from_subdirectory_discovers_dirty_checkout() {
     let s: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(s["head"], head);
     assert_eq!(s["dirty"], true);
+}
+
+#[test]
+fn local_build_selects_integration_by_pr_paths_and_event() {
+    let dir = Scratch::new("path-selection");
+    let src = dir.0.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    git(&src, &["init", "--quiet"]);
+    std::fs::create_dir_all(src.join("integration/nested")).unwrap();
+    let case = "integration/nested/case1.rs";
+    std::fs::write(src.join(case), "fixture").unwrap();
+    git(&src, &["add", case]);
+    git(&src, &["commit", "--quiet", "-m", "base"]);
+    let base = git(&src, &["rev-parse", "HEAD"]);
+    std::fs::create_dir_all(src.join("other/integration/nested")).unwrap();
+    std::fs::write(src.join("other").join(case), "unrelated").unwrap();
+    git(&src, &["add", "other"]);
+    git(&src, &["commit", "--quiet", "-m", "unrelated change"]);
+
+    let recipe = dir.0.join("r.toml");
+    std::fs::write(
+        &recipe,
+        r#"repo = "demo"
+[[step]]
+name = "prepare"
+paths = ["tools/**"]
+run = 'touch "$HGL_AI_BUILD_DIR/prepared"'
+[[step]]
+name = "integration"
+paths = ["integration/**/case?.rs", "Cargo.lock"]
+needs = ["step:prepare"]
+run = 'test -f "$HGL_AI_BUILD_DIR/prepared" && rm "$HGL_AI_BUILD_DIR/prepared"'
+"#,
+    )
+    .unwrap();
+    let run = |event: &str, git_ref: &str, base: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai"));
+        cmd.args(["--json", "build", "run", "demo", "--recipe"])
+            .arg(&recipe)
+            .arg("--build-dir")
+            .arg(dir.0.join("build"))
+            .arg("--log-dir")
+            .arg(dir.0.join("logs"))
+            .current_dir(&src)
+            .env("HGL_AI_CONFIG", dir.0.join("none.toml"))
+            .env_remove("HGL_AI_TASK_DIR")
+            .env_remove("HGL_AI_TURN")
+            .env("GITHUB_EVENT_NAME", event)
+            .env("GITHUB_REF", git_ref)
+            .env("GIT_LITERAL_PATHSPECS", "1");
+        if let Some(base) = base {
+            cmd.args(["--pr-base", base]);
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let unrelated = run("pull_request", "refs/pull/7/merge", Some(&base));
+    assert_eq!(unrelated["status"], "pass");
+    let step = &unrelated["steps"][1];
+    assert_eq!(step["status"], "skipped");
+    assert_eq!(step["selection"], "unrelated");
+    assert!(step.get("log").is_none());
+    assert_eq!(unrelated["steps"][0]["status"], "skipped");
+
+    let missing = "0".repeat(40);
+    for (event, git_ref, pr_base, reason) in [
+        ("push", "refs/tags/v1.0", Some(base.as_str()), "release-tag"),
+        ("push", "refs/heads/main", Some(base.as_str()), "full"),
+        (
+            "workflow_dispatch",
+            "refs/heads/main",
+            Some(base.as_str()),
+            "workflow-dispatch",
+        ),
+        (
+            "schedule",
+            "refs/heads/main",
+            Some(base.as_str()),
+            "nightly",
+        ),
+        ("pull_request", "refs/pull/7/merge", None, "unavailable"),
+        (
+            "pull_request",
+            "refs/pull/7/merge",
+            Some(missing.as_str()),
+            "unavailable",
+        ),
+    ] {
+        let s = run(event, git_ref, pr_base);
+        assert_eq!(s["steps"][1]["status"], "pass");
+        assert_eq!(s["steps"][1]["selection"], reason);
+    }
+
+    // A checkout with uncommitted work cannot use a commit-only comparison.
+    std::fs::write(src.join("scratch"), "dirty").unwrap();
+    let dirty = run("pull_request", "refs/pull/7/merge", Some(&base));
+    assert_eq!(dirty["steps"][1]["status"], "pass");
+    assert_eq!(dirty["steps"][1]["selection"], "unavailable");
+    std::fs::remove_file(src.join("scratch")).unwrap();
+
+    let malformed = run(
+        "pull_request",
+        "refs/pull/7/merge",
+        Some("fixture-sensitive\x1b\n"),
+    );
+    assert_eq!(malformed["steps"][1]["selection"], "unavailable");
+    assert!(!malformed.to_string().contains("fixture-sensitive"));
+
+    // A move out of the matching directory changes its old path.
+    git(&src, &["mv", case, "moved.rs"]);
+    git(&src, &["commit", "--quiet", "-m", "move matching file"]);
+    let matched = run("pull_request", "refs/pull/7/merge", Some(&base));
+    assert_eq!(matched["steps"][0]["selection"], "required");
+    assert_eq!(matched["steps"][1]["status"], "pass");
+    assert_eq!(matched["steps"][1]["selection"], "matched");
 }
 
 /// Carbon's finding 10 on #12: a range in an XML report is read from that report, which

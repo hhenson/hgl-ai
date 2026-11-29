@@ -95,6 +95,8 @@ fn harness() -> H {
     opts.fetch_wait = Duration::from_millis(100);
     opts.nak_delay = Duration::from_millis(50);
     opts.busy_retry = Duration::from_millis(200);
+    // A transient checkout failure must have time to retry within eventually().
+    opts.prep_retry = Duration::from_millis(300);
     opts.in_progress_every = Duration::from_millis(100);
     opts.heartbeat_every = Duration::from_millis(100);
     opts.report_every = Duration::from_secs(3600);

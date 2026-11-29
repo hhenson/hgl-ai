@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
-use hgl_ai_build::driver::{self, Meta, Options};
+use hgl_ai_build::driver::{self, Meta, Options, Trigger};
 use hgl_ai_build::exec::local::Local;
 use hgl_ai_build::exec::{Cancel, Checkout, Executor, Prep, Workspace, ssh};
 use hgl_ai_build::recipe::{Recipe, sdk_var};
@@ -21,6 +21,7 @@ use hgl_ai_proto::build::{
     new_build_id, reply_seat,
 };
 use hgl_ai_tree::Git;
+use hgl_ai_tree::layout::{CLONES, INBOX, SALVAGE, parse_task_dir_name};
 
 use super::note::{duration, read_bounded};
 use super::{Ctx, EXIT_FAIL, EXIT_OK, NotReady};
@@ -35,7 +36,7 @@ pub struct Args {
 enum Cmd {
     /// Run the recipe's steps here (or, with --platform, on a builder of that platform)
     /// and print the bounded summary. Exit 0 pass, 1 fail, 3 not run.
-    Run(RunArgs),
+    Run(Box<RunArgs>),
     /// Where a build is: its steps so far, or its summary.
     Status {
         id: String,
@@ -138,6 +139,9 @@ struct RunArgs {
     /// With --platform: merge the head onto this branch or commit first.
     #[arg(long, value_name = "REF", requires = "platform")]
     base: Option<String>,
+    /// For a local pull request merge checkout: the exact base commit to compare.
+    #[arg(long, value_name = "SHA", conflicts_with = "platform")]
+    pr_base: Option<String>,
     /// With --platform: the pull request, to fetch refs/pull/N/head.
     #[arg(long, value_name = "N", default_value_t = 0)]
     issue: u64,
@@ -201,9 +205,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     match args.cmd {
         Cmd::Run(a) => {
             if a.platform.is_some() {
-                run_remote(ctx, a).await
+                run_remote(ctx, *a).await
             } else {
-                run_local(ctx, a).await
+                run_local(ctx, *a).await
             }
         }
         Cmd::Status { id, log_dir } => status(ctx, &id, log_dir).await,
@@ -255,6 +259,24 @@ fn task_dir() -> Option<PathBuf> {
 fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
     let o = Git::default().output(dir, args).ok()?;
     o.ok.then(|| o.stdout.trim().to_string())
+}
+
+fn local_trigger(base: Option<String>, clean: bool) -> Trigger {
+    let event = std::env::var("GITHUB_EVENT_NAME").ok();
+    if std::env::var("GITHUB_REF").is_ok_and(|r| r.starts_with("refs/tags/v")) {
+        return Trigger::ReleaseTag;
+    }
+    match event.as_deref() {
+        Some("workflow_dispatch") => Trigger::WorkflowDispatch,
+        Some("schedule") => Trigger::Nightly,
+        Some("pull_request") => Trigger::PullRequest {
+            base: base.filter(|_| clean),
+        },
+        None if base.is_some() => Trigger::PullRequest {
+            base: base.filter(|_| clean),
+        },
+        _ => Trigger::Full,
+    }
 }
 
 /// The checkout: --dir, the task's `src/`, the git top level here, or here.
@@ -608,7 +630,16 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     std::fs::create_dir_all(&run_dir)?;
     write_pid(&run_dir, std::process::id())?;
     let head = git_out(&src, &["rev-parse", "HEAD"]);
-    let dirty = git_out(&src, &["status", "--porcelain"]).is_some_and(|s| !s.is_empty());
+    let status = git_out(
+        &src,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ],
+    );
+    let dirty = status.as_ref().is_some_and(|s| !s.is_empty());
     let build = a
         .build_dir
         .clone()
@@ -652,6 +683,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let opts = Options {
         only: a.steps.clone(),
         keep_going: a.keep_going,
+        trigger: local_trigger(a.pr_base, status.as_deref() == Some("")),
         env: driver::build_env(&id, &ws),
         log_dir: run_dir.clone(),
     };
@@ -948,6 +980,49 @@ fn find_local(id: &str, arg: Option<PathBuf>, cfg: Option<&Config>) -> Option<Pa
     dirs.into_iter().find(|d| found(d))
 }
 
+fn read_task_log(
+    cfg: &Config,
+    id: &str,
+    step: Option<&str>,
+    bytes: Option<&str>,
+) -> Option<Result<Vec<u8>, String>> {
+    let root = cfg.work_root().ok()?.canonicalize().ok()?;
+    for seat in std::fs::read_dir(&root).ok()?.flatten() {
+        let seat_name = seat.file_name();
+        let Some(name) = seat_name.to_str() else {
+            continue;
+        };
+        if [CLONES, SALVAGE].contains(&name)
+            || name.parse::<Seat>().is_err()
+            || !seat.file_type().is_ok_and(|t| t.is_dir())
+        {
+            continue;
+        }
+        let Ok(tasks) = std::fs::read_dir(seat.path()) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            let task_name = task.file_name();
+            if !task_name
+                .to_str()
+                .is_some_and(|n| n == INBOX || parse_task_dir_name(n).is_some())
+            {
+                continue;
+            }
+            let run = Path::new(&seat_name)
+                .join(task_name)
+                .join("build-logs")
+                .join(id);
+            if let Some(data) =
+                hgl_ai_build::log::read_retained(&root, &run, id, &cfg.host, step, bytes)
+            {
+                return Some(data);
+            }
+        }
+    }
+    None
+}
+
 /// The local status, marked stopped when its process is gone before the end.
 /// A run of `build run` on this host keeps its process id in `pid`; a builder's runs do
 /// not (the builder service runs them), and their end is read from the hub.
@@ -1100,19 +1175,31 @@ async fn log(
 ) -> anyhow::Result<i32> {
     check_build_id(id)?;
     let cfg = ctx.load_config().ok();
+    let hint = || {
+        format!(
+            "reading build {id} log (use --log-dir DIR on the build host for moved logs, or rerun the build if they expired)"
+        )
+    };
     let data = if let Some(dir) = find_local(id, log_dir, cfg.as_ref()) {
-        let s = local_status(&dir).ok_or_else(|| anyhow::anyhow!("build {id} has no summary"))?;
+        let s = local_status(&dir)
+            .context("build has no summary")
+            .with_context(hint)?;
         hgl_ai_build::log::read(&dir, &s, step.as_deref(), bytes.as_deref())
-            .map_err(anyhow::Error::msg)?
+    } else if let Some(data) = cfg
+        .as_ref()
+        .and_then(|cfg| read_task_log(cfg, id, step.as_deref(), bytes.as_deref()))
+    {
+        data
     } else {
         let (cfg, bus) = connect(ctx).await?;
         let s = store::run_get(&bus, id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("build {id} not found"))?;
-        hgl_ai_build::log::request(&bus, sender(&cfg)?, &s.host, id, step, bytes)
-            .await
-            .map_err(anyhow::Error::msg)?
-    };
+            .context("build log is unavailable")
+            .with_context(hint)?;
+        hgl_ai_build::log::request(&bus, sender(&cfg)?, &s.host, id, step, bytes).await
+    }
+    .map_err(anyhow::Error::msg)
+    .with_context(hint)?;
     use std::io::Write;
     std::io::stdout().write_all(&data)?;
     if !data.ends_with(b"\n") {

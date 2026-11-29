@@ -43,6 +43,7 @@
 
 pub mod cred;
 mod feed;
+mod fence;
 mod kv_read;
 mod screen;
 mod startup;
@@ -54,6 +55,7 @@ use std::time::{Duration, Instant};
 
 pub use cred::{Credential, parse_credential, read_credential};
 pub use feed::{Feed, StreamMsg};
+pub use fence::{FENCE_MIN_SERVER, fence_supported, server_version};
 pub use screen::{ScreenAnswer, ScreenRuleEntry};
 pub use usage::UsagePut;
 
@@ -111,6 +113,18 @@ pub enum BusError {
     Denied { subject: String, who: String },
     #[error("no responder for {0}")]
     NoRoute(String),
+    /// [`Bus::fenced_write`]: another writer moved the fence (a later holder's epoch, or any
+    /// write under it) since the token was taken; nothing was written (error 10071).
+    #[error("{key} is fenced: a write under {filter} since sequence {token}; not written")]
+    Fenced {
+        key: String,
+        filter: String,
+        token: u64,
+    },
+    /// The hub cannot fence (nats-server below 2.11.7, a stale fenced write it did not
+    /// refuse, or a server the check has not passed on): nothing fenced is written.
+    #[error("the hub cannot fence the landing record: {0}")]
+    FenceUnsupported(String),
     #[error("{0}")]
     Nats(String),
 }
@@ -294,6 +308,9 @@ pub struct Bus {
     slack: OnceCell<kv::Store>,
     usage: OnceCell<kv::Store>,
     build: OnceCell<kv::Store>,
+    /// The id of the server [`Bus::fence_check`] last passed on; a fenced write is made
+    /// only while the connection is on it (a reconnect may land on another server).
+    fence_checked: Mutex<Option<String>>,
 }
 
 mod connect;
@@ -373,6 +390,7 @@ impl Bus {
             denied_tick,
             scoped_api: OnceCell::new(),
             state: OnceCell::new(),
+            fence_checked: Mutex::new(None),
             verdicts: OnceCell::new(),
             hosts: OnceCell::new(),
             trees: OnceCell::new(),
@@ -904,10 +922,14 @@ pub struct Delivery {
 /// call [`Lease::release`], or the lease expires after the bucket's `max_age`.
 pub struct Lease {
     store: kv::Store,
+    url: String,
     name: String,
     record: LockRecord,
     value: bytes::Bytes,
     revision: u64,
+    /// The identity of the `HGL_LOCKS` the lease was taken in ([`Bus::locks_identity`]): a
+    /// bucket made again restarts its revisions, so a revision is ours only under it.
+    identity: i128,
 }
 
 impl Lease {

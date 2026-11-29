@@ -15,7 +15,7 @@ pub struct VerdictOpts {
     pub kind: Kind,
     /// Seats to send to; else the author's, found as for `landed`.
     pub to: Vec<Seat>,
-    /// The task's issue; else the one in the branch name, else the pull request's number.
+    /// The task's issue; else the one registered for the head branch, else the PR number.
     pub issue: Option<u64>,
     pub body: String,
     /// A `sendback`'s new class (ROLE-15).
@@ -93,10 +93,25 @@ pub async fn verdict<G: Gh>(
             short(head)
         )));
     }
+    let full_repo = s.full(repo);
+    if !pr.head_is_on(&full_repo) {
+        return Ok(VerdictOutcome::Refused(
+            "the PR head branch is outside the task repository".into(),
+        ));
+    }
+    hgl_ai_proto::check_branch(&pr.branch)?;
+    if crate::precheck::sensitive(&pr.branch) {
+        return Ok(VerdictOutcome::Refused(
+            "PR head branch contains sensitive text".into(),
+        ));
+    }
+    let trees = match bus {
+        Some(bus) => bus.trees().await?,
+        None => Vec::new(),
+    };
     let issue = o
         .issue
-        .or_else(|| state::issue_from_branch(&pr.branch, &s.branch_prefix))
-        .unwrap_or(number);
+        .unwrap_or_else(|| state::pr_task(&trees, repo, &pr.branch, number));
     let body = with_first_line(&o.body, &s.controller_runtime, o.kind, repo, number, head);
     let bus = match bus {
         Some(b) if !o.dry_run => b,
@@ -123,14 +138,37 @@ pub async fn verdict<G: Gh>(
         }
     };
     let to = if o.to.is_empty() {
-        land::author_seats(gh, s, bus, repo, &pr.branch, number, Some(issue), true).await?
+        land::author_seats(
+            gh,
+            s,
+            bus,
+            &trees,
+            repo,
+            &pr.branch,
+            number,
+            Some(issue),
+            true,
+        )
+        .await?
     } else {
         o.to.clone()
     };
     if to.is_empty() {
         return Err(invalid(format!(
-            "no seat found for {repo}#{number} ({}); give --to",
-            pr.branch
+            "no seat found for {repo}#{number}; give --to"
+        )));
+    }
+    // Recipient resolution may have read the registry, hosts and GitHub comments.
+    // Check the PR again before publishing the verdict.
+    let current = gate::fetch_pr(gh, s, repo, number).await?;
+    if current.head != head
+        || current.branch != pr.branch
+        || !current.head_is_on(&full_repo)
+        || current.state != "open"
+        || current.merged
+    {
+        return Ok(VerdictOutcome::Refused(format!(
+            "{repo} #{number} changed while resolving its verdict"
         )));
     }
     if o.comment {
@@ -148,6 +186,7 @@ pub async fn verdict<G: Gh>(
         n.repo = Some(repo.to_string());
         n.issue = issue;
         n.head = Some(head.to_string());
+        n.branch = Some(pr.branch.clone());
         n.class = o.class;
         bus.send(&n).await?;
         sent.push(seat.to_string());
@@ -215,7 +254,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             r,
-            VerdictOutcome::Would("would comment on alpha#7 and send approved for alpha-980 at 1f461fa7 to the author's seat".into())
+            VerdictOutcome::Would("would comment on alpha#7 and send approved for alpha-7 at 1f461fa7 to the author's seat".into())
         );
         let moved = verdict(
             &gh,
@@ -244,11 +283,27 @@ mod tests {
         );
         let mut up = opts(Kind::Sendback);
         up.class = Some(TaskClass::Complex);
+        up.issue = Some(980);
         assert_eq!(
             verdict(&gh, &s, None, "alpha", 7, HEAD, &up).await.unwrap(),
             VerdictOutcome::Would("would comment on alpha#7 and send sendback (class complex) for alpha-980 at 1f461fa7 to the author's seat".into())
         );
         up.kind = Kind::Approved;
         assert!(verdict(&gh, &s, None, "alpha", 7, HEAD, &up).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_sensitive_head_branch_is_refused_without_echoing_it() {
+        let s = settings();
+        let secret = format!("ghp_{}", "z".repeat(36));
+        let pr = fixture("pr-open.json").replace("codex/980-format-patterns", &secret);
+        let gh = FakeGh::default().on("pulls/7", &pr);
+        let outcome = verdict(&gh, &s, None, "alpha", 7, HEAD, &opts(Kind::Sendback))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            VerdictOutcome::Refused("PR head branch contains sensitive text".into())
+        );
     }
 }

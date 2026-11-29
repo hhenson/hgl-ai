@@ -6,6 +6,7 @@
 //! [`backlog::BACKLOG_EVERY`], the backlog round: `HGL_STATE/backlog` and the day's
 //! `HGL_METRICS` samples. Intake for triage runs on the same cadence and under the same
 //! `hold`, with its own cursor in `HGL_STATE/coord.intake`.
+//! The round also applies the review tier of an hgl-ai pull request at Ready.
 //!
 //! Alerts are stored in `HGL_STATE/coord.alerts` before the table advances. Delivery
 //! is retried even while GitHub reads are paused or failing.
@@ -25,6 +26,7 @@ use crate::table::{self, Alert, HoldChange, PrInfo, RateLimit, Row, Table};
 use crate::{Error, Result, Settings, intake, state, store};
 
 mod alerts;
+mod tiers;
 
 /// The shortest interval between rounds (docs/protocol.md §8).
 pub const MIN_INTERVAL: Duration = Duration::from_secs(300);
@@ -150,6 +152,19 @@ async fn on_rate_limit<G: Gh>(
     v
 }
 
+/// Apply the same coordinator hold when its independent shadow worker is throttled.
+pub async fn hold_shadow_on_rate_limit(gh: &impl Gh, bus: &Bus) {
+    on_rate_limit(
+        gh,
+        Some(bus),
+        None,
+        "shadow judgement",
+        Utc::now(),
+        &mut std::io::sink(),
+    )
+    .await;
+}
+
 /// The backlog round: read every repository's issues, then write `backlog` and the day's
 /// samples (or print them in a dry run). `hold` and `last_rate` follow its allowance.
 async fn backlog_round<G: Gh>(
@@ -251,6 +266,17 @@ pub async fn run<G: Gh>(
     o: &CoordOpts,
     out: &mut impl Write,
 ) -> Result<()> {
+    run_with_judgement(gh, s, bus, o, out, &()).await
+}
+
+pub async fn run_with_judgement<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: Option<&Bus>,
+    o: &CoordOpts,
+    out: &mut impl Write,
+    judgement: &impl routing::Judgement,
+) -> Result<()> {
     let bus = if o.dry_run { None } else { bus };
     if let Err(auth) = exec::check_auth(gh).await {
         if let Err(e) = retry_alerts(bus, s).await {
@@ -308,7 +334,7 @@ pub async fn run<G: Gh>(
         let drained = if let Some(b) = bus
             && s.review_pools.is_empty()
         {
-            routing::round(gh, s, b, &[]).await
+            routing::round_with(gh, s, b, &[], judgement).await
         } else {
             Ok(())
         };
@@ -367,12 +393,33 @@ pub async fn run<G: Gh>(
                     HoldChange::Keep => {}
                 }
                 if let Some(b) = bus
+                    && !hold
+                        .as_deref()
+                        .is_some_and(|h| table::hold_active(h, Utc::now()))
+                {
+                    match tiers::round(gh, s, b, &infos).await {
+                        Err(Error::RateLimited(m)) => {
+                            hold = Some(
+                                on_rate_limit(gh, bus, last_rate.as_ref(), &m, Utc::now(), out)
+                                    .await,
+                            );
+                            if o.once {
+                                return Err(Error::RateLimited(m));
+                            }
+                        }
+                        Err(Error::Hold(m)) => tracing::info!("{m}"),
+                        Err(e) if o.once => return Err(e),
+                        Err(e) => tracing::warn!("applying Ready review tiers: {e}"),
+                        Ok(()) => {}
+                    }
+                }
+                if let Some(b) = bus
                     && !s.review_pools.is_empty()
                     && !hold
                         .as_deref()
                         .is_some_and(|h| table::hold_active(h, Utc::now()))
                 {
-                    match routing::round(gh, s, b, &infos).await {
+                    match routing::round_with(gh, s, b, &infos, judgement).await {
                         Err(Error::RateLimited(m)) => {
                             hold = Some(
                                 on_rate_limit(gh, bus, last_rate.as_ref(), &m, Utc::now(), out)

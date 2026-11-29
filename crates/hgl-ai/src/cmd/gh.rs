@@ -14,6 +14,8 @@ use hgl_ai_proto::Seat;
 
 use super::{Ctx, EXIT_OK, NotReady};
 
+mod crossing;
+
 fn duration(s: &str) -> Result<Duration, String> {
     hgl_ai_config::parse_duration(s).ok_or_else(|| format!("{s:?}: use 30s, 90m, 2h or 3d"))
 }
@@ -43,9 +45,26 @@ enum Cmd {
     Precheck(PrecheckArgs),
     /// Merge a pull request at HEAD if every gate holds (one attempt).
     MergeIfClean(GateArgs),
+    /// Private entry of the owner-installed fixed-command helper.
+    #[command(hide = true)]
+    ApproveAndMerge {
+        repo: String,
+        pr: u64,
+        head: String,
+        main: String,
+    },
     /// Land a pull request: the gate until it decides, then `main`, `landed.log`, notes and pins.
     /// A pull request an earlier attempt merged has the steps it left finished.
     Land(LandArgs),
+    /// Build the landing train, or inspect or drop a car.
+    Train {
+        /// Repository to advance.
+        repo: Option<String>,
+        #[arg(long, global = true)]
+        dry_run: bool,
+        #[command(subcommand)]
+        cmd: Option<TrainCmd>,
+    },
     /// The wrapper's submodule pins.
     Pins {
         #[command(subcommand)]
@@ -65,6 +84,14 @@ enum Cmd {
     Approve(VerdictArgs),
     /// Send findings back on an exact head: one GitHub comment, then a `sendback` note.
     Sendback(VerdictArgs),
+}
+
+#[derive(clap::Subcommand)]
+enum TrainCmd {
+    /// Show each car and its gate result.
+    Status { repo: String },
+    /// Remove a car and mark following cars for rebuild.
+    Drop { repo: String, pr: u64 },
 }
 
 #[derive(clap::Subcommand)]
@@ -121,7 +148,7 @@ struct VerdictArgs {
     /// Seat to send to (default: the author's, from the trees, branch or Ready comment).
     #[arg(long = "to")]
     to: Vec<Seat>,
-    /// The task's issue (default: the one in the branch name, else PR).
+    /// The task's issue (default: the tree registered for the PR head branch, else PR).
     #[arg(long)]
     issue: Option<u64>,
     #[arg(long)]
@@ -170,7 +197,8 @@ enum CoordCmd {
     },
 }
 
-#[derive(clap::Args)]
+#[derive(clap::Args, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GateArgs {
     repo: String,
     pr: u64,
@@ -209,6 +237,8 @@ impl GateArgs {
     fn opts(&self) -> LandOpts {
         LandOpts {
             gate: Opts {
+                pinned_main: None,
+                train: false,
                 triaged: self.triaged,
                 hygiene_read: self.hygiene_read,
                 no_update: self.no_update,
@@ -228,7 +258,8 @@ impl GateArgs {
     }
 }
 
-#[derive(clap::Args)]
+#[derive(clap::Args, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LandArgs {
     #[command(flatten)]
     gate: GateArgs,
@@ -351,11 +382,15 @@ pub(crate) async fn gh_client(cfg: &hgl_ai_config::Config) -> anyhow::Result<GhC
 }
 
 pub(super) fn configured_gh(cfg: &hgl_ai_config::Config) -> anyhow::Result<GhCli> {
+    let gh = GhCli {
+        merge_token_file: cfg.github.merge_token_file.clone(),
+        ..GhCli::default()
+    };
     Ok(match &cfg.github.token_file {
-        Some(p) => GhCli::default()
+        Some(p) => gh
             .with_token_file(&hgl_ai_config::expand(p)?)
             .map_err(lift)?,
-        None => GhCli::default(),
+        None => gh,
     })
 }
 
@@ -378,7 +413,9 @@ pub(crate) fn gate_builds(
 pub(crate) fn lift(e: hgl_ai_gh::Error) -> anyhow::Error {
     match e {
         hgl_ai_gh::Error::Bus(b) => b.into(),
-        hgl_ai_gh::Error::Locked(m) | hgl_ai_gh::Error::LeaseLost(m) => NotReady(m).into(),
+        hgl_ai_gh::Error::Locked(m)
+        | hgl_ai_gh::Error::LeaseLost(m)
+        | hgl_ai_gh::Error::Hold(m) => NotReady(m).into(),
         other => other.into(),
     }
 }
@@ -391,6 +428,17 @@ fn bot_error(e: hgl_ai_gh::Error) -> anyhow::Error {
             NotReady("bot request deferred".into()).into()
         }
         _ => anyhow::anyhow!("bot request failed; check GitHub access and the PR state"),
+    }
+}
+
+// Train errors may contain untrusted GitHub bodies, branch names, or logs.
+fn train_error(e: hgl_ai_gh::Error) -> anyhow::Error {
+    match e {
+        hgl_ai_gh::Error::Bus(b) => b.into(),
+        hgl_ai_gh::Error::Locked(_) | hgl_ai_gh::Error::LeaseLost(_) => {
+            NotReady("train deferred; check its status".into()).into()
+        }
+        _ => anyhow::anyhow!("train operation failed; check the gate and repository state"),
     }
 }
 
@@ -463,7 +511,7 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let s = Settings::from_config(&cfg)?;
     let gh = if matches!(args.cmd.as_ref(), Cmd::Bot { .. }) {
         GhCli::default()
-    } else if matches!(*args.cmd, Cmd::Coord { .. }) {
+    } else if matches!(*args.cmd, Cmd::Coord { .. } | Cmd::Train { .. }) {
         // The coordinator can deliver durable alerts even when GitHub auth fails.
         configured_gh(&cfg)?
     } else {
@@ -607,49 +655,89 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     .map_err(lift)?;
             } else {
                 let bus = Bus::connect(&cfg).await?;
-                let round = coord::run(&gh, &s, Some(&bus), &o, &mut out);
+                let judgement = super::precheck::judgement::Coordinator::new(&cfg)?;
+                let round =
+                    coord::run_with_judgement(&gh, &s, Some(&bus), &o, &mut out, &judgement);
                 if once {
                     round.await.map_err(lift)?;
+                    judgement.shadow_pass(&gh, &bus, &s).await?;
                 } else {
                     // Beside the rounds, every few seconds: each task's last note.
                     tokio::select! {
                         r = round => r.map_err(lift)?,
                         () = hgl_ai_gh::tasks::run(&bus) => {}
+                        () = judgement.shadow_worker(&gh,&bus,&s) => {}
                     }
                 }
             }
             Ok(EXIT_OK)
         }
         Cmd::MergeIfClean(a) => {
-            let mut o = a.opts();
-            o.builds = Some(gate_builds(&cfg)?);
-            let l = if a.dry_run {
-                let bus = dry_run_bus(&cfg, "verdicts and receipts are").await;
-                land::plan(&ReadOnly(gh), &s, bus.as_ref(), &a.repo, a.pr, &a.head, &o).await
-            } else {
-                let bus = Bus::connect(&cfg).await?;
-                land::merge_once(&gh, &s, &bus, &a.repo, a.pr, &a.head, &o).await
-            };
-            report(ctx, l.map_err(lift)?)
+            crossing::run(ctx, &cfg, &s, &gh, crossing::Operation::Once(a)).await
         }
-        Cmd::Land(a) => {
-            let mut o = a.gate.opts();
-            o.timeout = a.timeout;
-            o.interval = a.interval;
-            o.sync_pins = !a.no_pins;
-            o.trailer = a.trailer.clone();
-            o.footer = a.footer.clone();
-            o.lock_wait = a.gate.lock_wait.unwrap_or(LandOpts::default().lock_wait);
-            o.builds = Some(gate_builds(&cfg)?);
-            let g = &a.gate;
-            let l = if g.dry_run {
-                let bus = dry_run_bus(&cfg, "verdicts and receipts are").await;
-                land::plan(&ReadOnly(gh), &s, bus.as_ref(), &g.repo, g.pr, &g.head, &o).await
-            } else {
-                let bus = Bus::connect(&cfg).await?;
-                land::land(&gh, &s, &bus, &g.repo, g.pr, &g.head, &o).await
-            };
-            report(ctx, l.map_err(lift)?)
+        Cmd::Land(a) => crossing::run(ctx, &cfg, &s, &gh, crossing::Operation::Land(a)).await,
+        Cmd::ApproveAndMerge {
+            repo,
+            pr,
+            head,
+            main,
+        } => crossing::receive(&cfg, &s, &gh, &repo, pr, &head, &main).await,
+        Cmd::Train { repo, dry_run, cmd } => {
+            if repo.is_some() && cmd.is_some() {
+                anyhow::bail!("give a repository or train subcommand, not both");
+            }
+            let bus = Bus::connect(&cfg).await?;
+            match cmd {
+                None => {
+                    let repo = repo
+                        .ok_or_else(|| anyhow::anyhow!("give a repository or train subcommand"))?;
+                    let url = cfg.github.clone_url_for(&repo);
+                    let lines = if dry_run {
+                        hgl_ai_gh::train::step(&ReadOnly(gh), &s, &bus, &repo, &url, true, None)
+                            .await
+                    } else {
+                        let builds = gate_builds(&cfg)?;
+                        hgl_ai_gh::train::step(&gh, &s, &bus, &repo, &url, false, Some(&builds))
+                            .await
+                    }
+                    .map_err(train_error)?;
+                    if lines.is_empty() {
+                        println!("{repo}: train is empty");
+                    }
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Some(TrainCmd::Status { repo }) => {
+                    let lines = hgl_ai_gh::train::status(&ReadOnly(gh), &s, &bus, &repo)
+                        .await
+                        .map_err(train_error)?;
+                    if lines.is_empty() {
+                        println!("{repo}: train is empty");
+                    }
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Some(TrainCmd::Drop { repo, pr }) => {
+                    let url = cfg.github.clone_url_for(&repo);
+                    let dropped = if dry_run {
+                        hgl_ai_gh::train::drop_car(&ReadOnly(gh), &s, &bus, &repo, pr, &url, true)
+                            .await
+                    } else {
+                        hgl_ai_gh::train::drop_car(&gh, &s, &bus, &repo, pr, &url, false).await
+                    }
+                    .map_err(train_error)?;
+                    if !dropped {
+                        return Err(NotReady(format!("{repo}#{pr} is not in the train")).into());
+                    }
+                    println!(
+                        "{} {repo}#{pr}; following cars require rebuild",
+                        if dry_run { "would drop" } else { "dropped" }
+                    );
+                }
+            }
+            Ok(EXIT_OK)
         }
         Cmd::Pins {
             cmd:
@@ -865,6 +953,42 @@ mod tests {
             crate::cmd::exit_code_for(&lifted),
             crate::cmd::EXIT_UNREACHABLE
         );
+    }
+
+    #[test]
+    fn train_dry_run_applies_before_and_after_subcommands() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Root {
+            #[command(flatten)]
+            args: Args,
+        }
+        for argv in [
+            vec!["test", "train", "--dry-run", "drop", "alpha", "7"],
+            vec!["test", "train", "drop", "alpha", "7", "--dry-run"],
+        ] {
+            let parsed = Root::try_parse_from(argv).unwrap();
+            assert!(matches!(
+                *parsed.args.cmd,
+                Cmd::Train {
+                    dry_run: true,
+                    cmd: Some(TrainCmd::Drop { .. }),
+                    ..
+                }
+            ));
+        }
+        assert!(Root::try_parse_from(["test", "train", "status", "alpha", "--dry-run"]).is_ok());
+    }
+
+    #[test]
+    fn train_error_does_not_echo_untrusted_command_or_log() {
+        let error = hgl_ai_gh::Error::Command {
+            args: "branch-secret".into(),
+            msg: "log-secret\nother-secret".into(),
+        };
+        let shown = train_error(error).to_string();
+        assert!(!shown.contains("secret"));
+        assert!(shown.len() < 200);
     }
 
     /// hgl-ai#133: a `PARTIAL` at the command line keeps the lines of the steps done.
