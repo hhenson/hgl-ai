@@ -2225,6 +2225,7 @@ mod tests {
             compare_files(&json("compare-docs.json")).unwrap(),
         ));
         let mut rules = settings().gate_rules(RECEIPT_CARRY_REPO);
+        rules.verdicts.clear();
         rules.required_checks = vec!["lint".into()];
         let step =
             |f: &Facts, asked, opts: &Opts| decide(f, RECEIPT_CARRY_REPO, asked, &rules, opts);
