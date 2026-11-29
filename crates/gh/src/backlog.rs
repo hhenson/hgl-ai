@@ -251,7 +251,7 @@ fragment Q on IssueConnection {{
     )
 }
 
-/// The later pages of one repository's issues with `label` (`gh api --paginate`).
+/// The later pages of one repository's issues with `label`, page by page.
 pub fn page_query() -> String {
     "query Page($owner: String!, $name: String!, $label: String!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
@@ -641,8 +641,8 @@ mod tests {
         );
     }
 
-    /// A class with a second page: the rest comes by `gh api --paginate` from after the
-    /// first page's cursor, and joins the queue in order.
+    /// A class with a second page: the rest comes page by page from after the first page's
+    /// cursor, and joins the queue in order.
     #[tokio::test]
     async fn a_long_queue_is_read_to_the_end() {
         let mut first = json("backlog-batch.json");
@@ -656,7 +656,7 @@ mod tests {
         let mut s = settings();
         s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
         let gh = crate::exec::fake::FakeGh::default()
-            .on("--paginate", &page2.to_string())
+            .on("query=query Page", &page2.to_string())
             .on("graphql", &first.to_string());
         let r = read(&gh, &s, chrono::Utc::now()).await.unwrap();
         assert_eq!(
@@ -666,7 +666,10 @@ mod tests {
         let last = r.backlog.queue.last().unwrap();
         assert_eq!((last.repo.as_str(), last.number), ("alpha", 999));
         let calls = gh.calls();
-        let page = calls.iter().find(|c| c.contains("--paginate")).unwrap();
+        let page = calls
+            .iter()
+            .find(|c| c.contains("query=query Page"))
+            .unwrap();
         assert!(
             page.contains("-f endCursor=Y3Vyc29y") && page.contains("-f label=codex"),
             "{page}"

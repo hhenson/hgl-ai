@@ -79,12 +79,13 @@ async fn a_pin_landing_cut_off_after_its_merge_is_finished_by_the_retry() {
     crate::progress::put_for_test(&b, "hgl-project", 51, &pin)
         .await
         .unwrap();
-    // An intent whose pull request is not merged is the gate's, not resumed here.
+    // An intent whose pull request is open at its head is the gate's, not resumed here.
     crate::progress::put_for_test(&b, "hgl-project", 52, &pin)
         .await
         .unwrap();
     let open = fixture("pr-open.json")
         .replace("\"number\": 7", "\"number\": 52")
+        .replace(HEAD, &pin_head)
         .replace("codex/980-format-patterns", "codex/pins-compiler-cccccccc");
     // A wrapper pull request that is not a pin one, merged, its notes and comment left:
     // its own command finishes it, with them; the sync does not.
