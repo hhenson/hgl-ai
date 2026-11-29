@@ -1,9 +1,174 @@
 use super::*;
 use crate::train;
 
+/// Build each Ready head onto its own proposed main, then rebuild admitted cars
+/// when the recipe changes. The second branch needs a file from the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn train_requests_gate_builds_for_candidates_and_cars() {
+    use crate::builds::{VerdictState, verdict_state};
+    use serde_json::json;
+
+    let Some(r) = GateRig::start(true).await else {
+        return;
+    };
+    let follower = commit_on(&r.seed, "follower", &r.m1, "h.txt", "h\n");
+    let mut s = without_receipts(settings(), &["demo"]);
+    s.repos = vec!["demo".into()];
+    let rules = s.gates.get_mut("demo").unwrap();
+    rules.train = true;
+    rules.verdicts = vec![r.name.into()];
+    let node = |number: u64, head: &str, author: &str| {
+        json!({
+            "number": number, "headRefOid": head, "baseRefName": "main",
+            "late": {"nodes": [{
+                "author": {"login": author},
+                "body": format!("[codex] Ready: demo#{number} at {head}"),
+                "createdAt": format!("2026-11-29T00:00:0{}Z", number - 7)
+            }]}
+        })
+    };
+    let batch = json!({
+        "data": {
+            "rateLimit": {"remaining": 4900, "resetAt":"2100-01-01T00:00:00Z"},
+            "r0": {"pullRequests": {"nodes": [
+                node(7, &r.head, "octo"),
+                node(8, &follower, "octo"),
+                node(9, &follower, "foreign"),
+                node(10, &follower, "octo")
+            ]}}
+        }
+    });
+    let pr = |number, head: &str, branch| {
+        json!({
+            "number": number, "state": "open", "merged": false, "merge_commit_sha": null,
+            "mergeable": true, "mergeable_state": "clean",
+            "head": {"sha": head, "ref": branch, "repo": {"full_name": s.full("demo")}},
+            "base": {"ref": "main"}, "draft": false
+        })
+        .to_string()
+    };
+    let comments = fixture("comments-clean.json");
+    let reviewed = |head: &str| comments.replace(HEAD, head).replace(&HEAD[..9], &head[..9]);
+    let gh = FakeGh::default()
+        .on(
+            "pullRequest(number:",
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+        )
+        .on("api graphql", &batch.to_string())
+        .on("pulls/7/files", "[]")
+        .on("pulls/8/files", "[]")
+        .on("Accept: application/vnd.github.v3.diff", "")
+        .on("pulls/7", &pr(7, &r.head, "feature"))
+        .on("pulls/8", &pr(8, &follower, "follower"))
+        // A dry run reads this PR three times. The live read-back sees a push
+        // after its first two reads and must refuse to request the old head.
+        .once("pulls/10", &pr(10, &follower, "follower"))
+        .once("pulls/10", &pr(10, &follower, "follower"))
+        .once("pulls/10", &pr(10, &follower, "follower"))
+        .once("pulls/10", &pr(10, &follower, "follower"))
+        .once("pulls/10", &pr(10, &follower, "follower"))
+        .on("pulls/10", &pr(10, &r.m1, "follower"))
+        .on(
+            "git/ref/heads/main",
+            &json!({"object": {"sha": r.m1}}).to_string(),
+        )
+        .on("issues/7/comments?", &reviewed(&r.head))
+        .on("issues/8/comments?", &reviewed(&follower))
+        .on("issues/10/comments?", &reviewed(&follower))
+        .on("compare/", r#"{"ahead_by":0}"#)
+        .on("/check-runs?", r#"{"check_runs":[]}"#)
+        .on("/status?", r#"{"statuses":[]}"#);
+    let origin = r.seed.parent().unwrap().join("origin.git");
+    let url = origin.to_str().unwrap();
+    let builds = controller_builds();
+    let read_verdict =
+        |pr, head, base| verdict_state(Some(&r.b), None, "demo", pr, r.name, head, base);
+    let planned = train::step(&gh, &s, &r.b, "demo", url, true, Some(&builds))
+        .await
+        .unwrap();
+    assert!(planned.iter().any(|line| line == "#7: would enter train"));
+    assert!(
+        train::read(&r.b, "demo")
+            .await
+            .unwrap()
+            .train
+            .cars
+            .is_empty()
+    );
+    assert!(
+        hgl_ai_build::store::runs(&r.b, None, false, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let lines = train::step(&gh, &s, &r.b, "demo", url, false, Some(&builds))
+        .await
+        .unwrap();
+    assert_eq!(lines, ["#7: entered train", "#8: entered train"]);
+    assert_eq!(
+        hgl_ai_build::store::runs(&r.b, None, false, 3)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    let wait_for_passes = async || {
+        for (pr, head, base) in [(7, r.head.as_str(), r.m1.as_str()), (8, &follower, &r.head)] {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    match read_verdict(pr, head, base).await.unwrap() {
+                        VerdictState::Pass(_) => break,
+                        VerdictState::Fail(v) => panic!("unexpected verdict: {v}"),
+                        _ => tokio::time::sleep(Duration::from_millis(100)).await,
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no passing verdict for #{pr} at {head} on {base}"));
+        }
+    };
+    wait_for_passes().await;
+    assert_eq!(
+        read_verdict(8, &follower, &r.m1).await.unwrap(),
+        VerdictState::Missing(None)
+    );
+
+    hgl_ai_build::store::recipe_put(&r.b, &format!("{GATE_RECIPE}# updated\n"), None)
+        .await
+        .unwrap();
+    let lines = train::step(
+        &gh,
+        &s,
+        &r.b,
+        "demo",
+        url,
+        false,
+        Some(&controller_builds()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(lines, ["#7: gate waiting", "#8: gate waiting"]);
+    assert!(
+        train::read(&r.b, "demo")
+            .await
+            .unwrap()
+            .train
+            .pending
+            .is_none()
+    );
+    assert!(
+        !gh.calls()
+            .iter()
+            .any(|c| c.contains("-X POST") || c.contains("pulls/9"))
+    );
+    wait_for_passes().await;
+    r.stop().await;
+}
+
 struct AllowMerge;
 impl train::Inspect for AllowMerge {
-    async fn inspect(&self, _: &train::Car) -> crate::Result<train::CarGate> {
+    async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
         Ok(train::CarGate::Ready)
     }
 }
@@ -1019,7 +1184,7 @@ async fn admission_appends_and_refuses_intervening_push() {
     use crate::{bot::NoteState, candidates::Candidate};
     struct Yes;
     impl train::Admission for Yes {
-        async fn approved(&self, _: &Candidate) -> crate::Result<bool> {
+        async fn approved(&self, _: &Candidate, _: &str) -> crate::Result<bool> {
             Ok(true)
         }
     }
@@ -1071,6 +1236,7 @@ async fn admission_appends_and_refuses_intervening_push() {
         [1]
     );
     let gh = FakeGh::default()
+        .on("pulls/1", &pr(1, &head))
         .on("pulls/2", &pr(2, &head))
         .on("git/ref/heads/main", &main);
     let added = train::admit(
@@ -1170,7 +1336,7 @@ async fn merge_review_retry_reuses_persisted_note() {
 async fn driver_reports_built_car_without_writes() {
     struct Ready;
     impl train::Inspect for Ready {
-        async fn inspect(&self, _: &train::Car) -> crate::Result<train::CarGate> {
+        async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
             Ok(train::CarGate::Ready)
         }
     }
@@ -1250,7 +1416,7 @@ async fn train_step_does_not_call_github_while_held() {
         .await
         .unwrap();
     let gh = FakeGh::default();
-    let result = train::step(&gh, &s, &b, "alpha", "unused", false).await;
+    let result = train::step(&gh, &s, &b, "alpha", "unused", false, None).await;
     assert!(matches!(result, Err(Error::Locked(_))));
     assert!(gh.calls().is_empty());
 }
@@ -1259,7 +1425,7 @@ async fn train_step_does_not_call_github_while_held() {
 async fn asked_car_with_failed_gate_would_leave() {
     struct Failed;
     impl train::Inspect for Failed {
-        async fn inspect(&self, _: &train::Car) -> crate::Result<train::CarGate> {
+        async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
             Ok(train::CarGate::Failed("failed".into()))
         }
     }
@@ -1267,7 +1433,7 @@ async fn asked_car_with_failed_gate_would_leave() {
     let b = bus(&h).await;
     let s = settings();
     let head = "a".repeat(40);
-    let gh = FakeGh::default().on("pulls/7", &serde_json::json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string());
+    let gh = FakeGh::default().on("pulls/7", &serde_json::json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string()).on("git/ref/heads/main", &serde_json::json!({"object":{"sha":head}}).to_string());
     let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
         .await
         .unwrap();
@@ -1308,7 +1474,7 @@ async fn asked_car_with_failed_gate_would_leave() {
 async fn failed_middle_car_comments_once_and_marks_followers_for_rebuild() {
     struct Failed;
     impl train::Inspect for Failed {
-        async fn inspect(&self, _: &train::Car) -> crate::Result<train::CarGate> {
+        async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
             Ok(train::CarGate::Failed(
                 "untrusted secret in a check log".into(),
             ))
@@ -1332,6 +1498,7 @@ async fn failed_middle_car_comments_once_and_marks_followers_for_rebuild() {
         .on("-X POST", "{}")
         .once("issues/2/comments?", "[]")
         .on("issues/2/comments?", &comment)
+        .on("pulls/1", &pr.replace(r#""number":2"#, r#""number":1"#))
         .on("pulls/2", &pr)
         .on("git/ref/heads/main", &main_json);
     let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
@@ -1406,7 +1573,7 @@ async fn failed_car_removal_resumes_after_comment() {
         serde_json::json!([{"user":{"login":s.note_authors[0]},"body":body}]).to_string();
     struct Failed;
     impl train::Inspect for Failed {
-        async fn inspect(&self, _: &train::Car) -> crate::Result<train::CarGate> {
+        async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
             Ok(train::CarGate::Failed(String::new()))
         }
     }
@@ -1548,9 +1715,17 @@ async fn dry_run_predicts_three_car_train_without_writes() {
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     lock.release().await;
     let before = b.state_get("train.alpha").await.unwrap().unwrap();
-    let lines = train::step(&gh, &s, &b, "alpha", dir.path().to_str().unwrap(), true)
-        .await
-        .unwrap();
+    let lines = train::step(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        dir.path().to_str().unwrap(),
+        true,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         lines,
         [
@@ -1571,9 +1746,17 @@ async fn dry_run_predicts_three_car_train_without_writes() {
     snap.train.cars[0].asked = Some(main.clone());
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     lock.release().await;
-    let lines = train::step(&gh, &s, &b, "alpha", dir.path().to_str().unwrap(), true)
-        .await
-        .unwrap();
+    let lines = train::step(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        dir.path().to_str().unwrap(),
+        true,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         lines,
         [
@@ -1589,7 +1772,7 @@ async fn failed_car_finishes_removal_if_gate_changes_after_comment() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Changes(AtomicUsize);
     impl train::Inspect for Changes {
-        async fn inspect(&self, _: &train::Car) -> crate::Result<train::CarGate> {
+        async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
             if self.0.fetch_add(1, Ordering::SeqCst) < 2 {
                 Ok(train::CarGate::Failed("blocked".into()))
             } else {
@@ -1615,6 +1798,7 @@ async fn failed_car_finishes_removal_if_gate_changes_after_comment() {
         .on("-X POST", "{}")
         .once("issues/2/comments?", "[]")
         .on("issues/2/comments?", &comment)
+        .on("pulls/1", &pr.replace(r#""number":2"#, r#""number":1"#))
         .on("pulls/2", &pr)
         .on("git/ref/heads/main", &main_json);
     let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
@@ -1724,9 +1908,17 @@ async fn inactive_changed_head_with_deleted_branch_leaves_in_live_and_dry_run() 
         }
         train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
         lock.release().await;
-        let dry = train::step(&gh, &s, &b, "alpha", dir.path().to_str().unwrap(), true)
-            .await
-            .unwrap();
+        let dry = train::step(
+            &gh,
+            &s,
+            &b,
+            "alpha",
+            dir.path().to_str().unwrap(),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
         assert!(
             dry.contains(&"#7: would leave (inactive)".to_string()),
             "{state}: {dry:?}"
@@ -1797,7 +1989,7 @@ async fn dry_runs_do_not_acquire_the_landing_lock() {
     });
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     let before = b.state_get("train.alpha").await.unwrap().unwrap();
-    let lines = train::step(&gh, &s, &b, "alpha", "unused", true)
+    let lines = train::step(&gh, &s, &b, "alpha", "unused", true, None)
         .await
         .unwrap();
     assert_eq!(lines, ["#7: would settle RetireInactive"]);
@@ -1884,13 +2076,13 @@ async fn inactive_middle_car_leaves_and_followers_rebuild() {
 async fn three_car_step_builds_then_detects_conflict_after_restart() {
     struct Ready;
     impl train::Inspect for Ready {
-        async fn inspect(&self, _: &train::Car) -> crate::Result<train::CarGate> {
+        async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
             Ok(train::CarGate::Ready)
         }
     }
     struct WaitFront;
     impl train::Inspect for WaitFront {
-        async fn inspect(&self, car: &train::Car) -> crate::Result<train::CarGate> {
+        async fn inspect(&self, car: &train::Car, _: &str) -> crate::Result<train::CarGate> {
             Ok(if car.pr == 1 {
                 train::CarGate::Wait
             } else {
@@ -2027,7 +2219,7 @@ async fn changed_gate_refuses_merge_before_post() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Changes(AtomicUsize);
     impl train::Inspect for Changes {
-        async fn inspect(&self, _: &train::Car) -> crate::Result<train::CarGate> {
+        async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
             if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
                 Ok(train::CarGate::Ready)
             } else {
