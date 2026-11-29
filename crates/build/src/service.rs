@@ -915,6 +915,13 @@ async fn run_job(
         let opts = Options {
             only: job.steps.clone(),
             keep_going: job.keep_going,
+            trigger: if job.verdict.is_some() {
+                driver::Trigger::PullRequest {
+                    base: ws.base_sha.clone(),
+                }
+            } else {
+                driver::Trigger::Full
+            },
             env,
             log_dir: log_dir.clone(),
         };

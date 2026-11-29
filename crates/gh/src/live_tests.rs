@@ -615,11 +615,15 @@ mod lock;
 mod pins;
 #[path = "tests/live/precheck.rs"]
 mod precheck;
+#[path = "tests/live/ready_checks.rs"]
+mod ready_checks;
 #[path = "tests/live/retarget.rs"]
 mod retarget;
 #[path = "tests/live/routing.rs"]
 mod routing;
 #[path = "tests/live/table.rs"]
 mod table;
+#[path = "tests/live/tiers.rs"]
+mod tiers;
 #[path = "tests/live/train.rs"]
 mod train;

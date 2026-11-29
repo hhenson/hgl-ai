@@ -74,6 +74,8 @@ pub enum Error {
     /// `gh` is missing or not signed in; waiting does not change it.
     #[error("{0}")]
     Auth(String),
+    #[error("GitHub response exceeds the size limit")]
+    ResponseTooLarge,
     #[error("unexpected GitHub response from {what}: {msg}")]
     Response { what: String, msg: String },
     #[error("{0}")]
@@ -98,6 +100,14 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) fn invalid(msg: impl Into<String>) -> Error {
     Error::Invalid(msg.into())
+}
+
+// Keep quota signals actionable without publishing raw GitHub diagnostics.
+pub(crate) fn redacted_gh_error(context: &'static str) -> impl FnOnce(Error) -> Error {
+    move |error| match error {
+        Error::RateLimited(_) => Error::RateLimited(context.into()),
+        _ => invalid(context),
+    }
 }
 
 pub(crate) fn io_err(what: impl Into<String>) -> impl FnOnce(std::io::Error) -> Error {
@@ -152,6 +162,7 @@ pub struct Settings {
     pub(crate) screen_intake: bool,
     pub coord_seat: Seat,
     pub coord_interval: Duration,
+    pub precheck_bot_wait: Duration,
     pub hold_below: u64,
     /// `github.queue_priority`: repositories first in the backlog's queue.
     pub queue_priority: Vec<String>,
@@ -244,6 +255,7 @@ impl Settings {
             controller,
             screen_intake: g.screen_intake.is_some(),
             coord_seat,
+            precheck_bot_wait: dur("precheck.bot_wait", &cfg.precheck.bot_wait)?,
             coord_interval: dur("github.coord_interval", &g.coord_interval)?,
             hold_below: g.hold_below,
             queue_priority: g.queue_priority.clone(),
