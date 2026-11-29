@@ -148,26 +148,32 @@ export function realStamp(at: string): boolean {
   );
 }
 
+/** ASCII letters only lowered: GitHub's repository names are ASCII and case-insensitive,
+ *  and `toLowerCase` would also fold a non-ASCII letter (the Kelvin sign) onto one. */
+const asciiLower = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+
 /** `HGL_STATE/landed.log`, newest first: `<UTC> <repo> #<pr> <merge sha>`. Only those four
- *  fields are read, each checked: a real UTC time, one of `repos` (`[github] repos`), a pull
- *  request number from 1, a hex sha. Anything after them (a title, a path) is never kept, and
- *  a line that fails a check is skipped, so it never counts toward the newest shown. `line` is
- *  the four fields again. */
+ *  fields are read, each checked: a real UTC time, one of `repos` (`[github] repos`, matched
+ *  ignoring ASCII case, so a renamed case keeps its history; `repo` is the configured name),
+ *  a pull request number from 1, a hex sha. Anything after them (a title, a path) is never
+ *  kept, and a line that fails a check is skipped, so it never counts toward the newest
+ *  shown. `line` is the four fields as the log has them. */
 export function parseLanded(text: string, repos: readonly string[]): Landing[] {
-  const known = new Set(repos);
+  const known = new Map(repos.map((r) => [asciiLower(r), r]));
   const out: Landing[] = [];
   for (const raw of text.split("\n")) {
     const w = raw.trim().split(/\s+/);
     if (w.length < 4) continue;
-    const [at, repo, pr, sha] = w;
+    const [at, logged, pr, sha] = w;
+    const repo = known.get(asciiLower(logged));
     if (
       !realStamp(at) ||
-      !known.has(repo) ||
+      repo === undefined ||
       !/^#[1-9]\d{0,9}$/.test(pr) ||
       !/^[0-9a-f]{7,64}$/.test(sha)
     )
       continue;
-    out.push({ at, repo, pr, sha, line: `${at} ${repo} ${pr} ${sha}` });
+    out.push({ at, repo, pr, sha, line: `${at} ${logged} ${pr} ${sha}` });
   }
   return out.reverse();
 }

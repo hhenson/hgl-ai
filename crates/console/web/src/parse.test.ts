@@ -56,6 +56,14 @@ describe("parsers", () => {
       ["alpha", "beta"],
     );
     expect(odd).toEqual([{ at: "20261127T040000Z", repo: "alpha", pr: "#5", sha: "0123abcd", line: "20261127T040000Z alpha #5 0123abcd" }]);
+    // A case-only rename of a configured repository keeps its history, under the configured
+    // name; only ASCII case folds (the Kelvin sign is not k) (r6 on #235).
+    const cased = parseLanded("20261127T040000Z Alpha #5 0123abcd\n20261128T010000Z ALPHA #6 abcdef01\n20261128T020000Z \u212Aappa #7 abcdef01\n", ["alpha", "kappa"]);
+    expect(cased.map((x) => [x.repo, x.pr, x.line])).toEqual([
+      ["alpha", "#6", "20261128T010000Z ALPHA #6 abcdef01"],
+      ["alpha", "#5", "20261127T040000Z Alpha #5 0123abcd"],
+    ]);
+    expect(parseLanded("20261127T040000Z alpha #5 0123abcd\n", ["Alpha"]).map((x) => x.repo)).toEqual(["Alpha"]);
     // No repositories known yet: no landings.
     expect(parseLanded("20261127T040000Z alpha #5 0123abcd\n", [])).toEqual([]);
     expect([realStamp("20240229T235959Z"), realStamp("20250229T000000Z"), realStamp("20261131T000000Z")]).toEqual([true, false, false]);
