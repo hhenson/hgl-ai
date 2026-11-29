@@ -2419,7 +2419,8 @@ async fn bot_request_repeated_passes_use_hub_lease_and_scripted_github() {
     ));
     assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
     held.release().await;
-    store::put_latest(&b, state::KEY_PRS, &format!("# read 20261128T000000Z\nalpha\t7\t{head}\topen\tnone\t0\tpending\t20261128T000000Z\nalpha\t8\t{head}\tdraft\tnone\t0\tpending\t20261128T000000Z\nalpha\t9\t{head}\topen\trequested\t0\tpending\t20261128T000000Z\n")).await.unwrap();
+    let now = hgl_ai_proto::utc_now_stamp();
+    store::put_latest(&b, state::KEY_PRS, &format!("# read {now}\nalpha\t7\t{head}\topen\tnone\t0\tpending\t20261128T000000Z\nalpha\t8\t{head}\tdraft\tnone\t0\tpending\t20261128T000000Z\nalpha\t9\t{head}\topen\trequested\t0\tpending\t20261128T000000Z\n")).await.unwrap();
     let pass = bot_request::pass(&gh, &s, &b, false).await.unwrap();
     assert_eq!(pass.len(), 1);
     assert!(matches!(pass[0].3, Ok(Request::Posted)));
@@ -2574,9 +2575,15 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
                 ]}}
             }
         });
-        crate::table::parse_batch(&response, &s.repos, &s.review_bot, &utc_now_stamp())
-            .unwrap()
-            .0
+        crate::table::parse_batch(
+            &response,
+            &s.repos,
+            &s.review_bot,
+            &s.owner,
+            &utc_now_stamp(),
+        )
+        .unwrap()
+        .0
     };
     let ready = |from, head| {
         note(
@@ -3171,4 +3178,174 @@ async fn an_open_pin_pull_request_landed_by_another_sync_is_done() {
     assert_eq!(posts(&gh.gh, "merge-async"), 0, "not merged again");
     let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
     assert_eq!(log.lines().count(), 1, "landed once: {log}");
+}
+
+#[tokio::test]
+async fn bot_intents_are_cleaned_after_pr_moves_or_bot_reviews_without_table() {
+    use crate::bot_request::{self, Request};
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.owner = "owner".into();
+    s.repos = vec!["alpha".into()];
+    s.review_bot = "chatgpt-codex-connector".into();
+    let head = "1f461fa77bba922fe81383df4c475feb58b7c233";
+    for outcome in ["moved", "draft", "closed", "reviewed"] {
+        let gh = FakeGh::default()
+            .on("api user", r#"{"login":"owner"}"#)
+            .on("pulls/7/reviews", "[]")
+            .on("pulls/7", &fixture("pr-open.json"))
+            .on("--paginate", "[]")
+            .fail("-X POST", "failed before posting");
+        assert!(
+            bot_request::request(&gh, &s, &b, "alpha", 7, head)
+                .await
+                .is_err()
+        );
+        assert_eq!(b.state_keys("botreq.").await.unwrap().len(), 1);
+        let pr = match outcome {
+            "moved" => {
+                fixture("pr-open.json").replace(head, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            }
+            "draft" => fixture("pr-open.json").replace("\"draft\": false", "\"draft\": true"),
+            "closed" => {
+                fixture("pr-open.json").replace("\"state\": \"open\"", "\"state\": \"closed\"")
+            }
+            _ => fixture("pr-open.json"),
+        };
+        let reviews = if outcome == "reviewed" {
+            serde_json::json!([{"user":{"login":"chatgpt-codex-connector[bot]"},"commit_id":head}])
+                .to_string()
+        } else {
+            "[]".into()
+        };
+        let gh = FakeGh::default()
+            .on("api user", r#"{"login":"owner"}"#)
+            .on("pulls/7/reviews", &reviews)
+            .on("pulls/7", &pr)
+            .on("--paginate", "[]");
+        let result = bot_request::pass(&gh, &s, &b, false).await.unwrap();
+        assert_eq!(result.len(), 1, "{outcome}");
+        if outcome == "reviewed" {
+            assert!(matches!(result[0].3, Ok(Request::Already)));
+        } else {
+            assert!(
+                matches!(result[0].3, Ok(Request::Refused(_))),
+                "{outcome}: {:?}",
+                result[0].3
+            );
+        }
+        assert!(
+            b.state_keys("botreq.").await.unwrap().is_empty(),
+            "{outcome}"
+        );
+        assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
+        assert!(b.state_get("decisions.log").await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn bot_pass_obeys_hold_and_ignores_stale_table() {
+    use crate::bot_request;
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.owner = "owner".into();
+    s.repos = vec!["alpha".into()];
+    let head = "1f461fa77bba922fe81383df4c475feb58b7c233";
+    let row = |stamp: &str| {
+        format!("# read {stamp}\nalpha\t7\t{head}\topen\tnone\t0\tpending\t{stamp}\n")
+    };
+    store::put_latest(&b, state::KEY_PRS, &row("20200101T000000Z"))
+        .await
+        .unwrap();
+    let gh = FakeGh::default();
+    assert!(
+        bot_request::pass(&gh, &s, &b, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(gh.calls().is_empty());
+    store::put_latest(&b, state::KEY_PRS, &row(&hgl_ai_proto::utc_now_stamp()))
+        .await
+        .unwrap();
+    store::put_latest(&b, state::KEY_HOLD, "2100-01-01T00:00:00Z")
+        .await
+        .unwrap();
+    assert!(matches!(
+        bot_request::pass(&gh, &s, &b, false).await,
+        Err(Error::Locked(_))
+    ));
+    assert!(matches!(
+        bot_request::request(&gh, &s, &b, "alpha", 7, head).await,
+        Err(Error::Locked(_))
+    ));
+    assert!(gh.calls().is_empty());
+}
+
+#[tokio::test]
+async fn bot_two_concurrent_requests_contend_on_one_lease() {
+    use crate::{
+        bot_request::{self, Request},
+        exec::{Gh, Output},
+    };
+    struct PausePost {
+        inner: FakeGh,
+        started: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+    impl Gh for PausePost {
+        async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> crate::Result<Output> {
+            if args.iter().any(|a| a == "POST") {
+                self.started.notify_one();
+                self.resume.notified().await;
+            }
+            self.inner.exec(args, stdin).await
+        }
+    }
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.owner = "owner".into();
+    s.repos = vec!["alpha".into()];
+    let head = "1f461fa77bba922fe81383df4c475feb58b7c233";
+    let gh = PausePost {
+        inner: FakeGh::default()
+            .on("api user", r#"{"login":"owner"}"#)
+            .on("pulls/7/reviews", "[]")
+            .on("pulls/7", &fixture("pr-open.json"))
+            .on("--paginate", "[]")
+            .on("-X POST", r#"{"created_at":"2026-01-01T00:00:00Z"}"#),
+        started: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+    };
+    let first = bot_request::request(&gh, &s, &b, "alpha", 7, head);
+    let other = async {
+        gh.started.notified().await;
+        let result = bot_request::request(&gh, &s, &b, "alpha", 7, head).await;
+        gh.resume.notify_one();
+        result
+    };
+    let (first, second) = tokio::join!(first, other);
+    assert_eq!(first.unwrap(), Request::Posted);
+    assert!(matches!(second, Err(Error::Locked(_))));
+    assert_eq!(
+        gh.inner
+            .calls()
+            .iter()
+            .filter(|c| c.contains("-X POST"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        b.state_get("decisions.log")
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .lines()
+            .count(),
+        1
+    );
 }

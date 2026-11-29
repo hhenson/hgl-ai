@@ -371,6 +371,17 @@ pub(crate) fn lift(e: hgl_ai_gh::Error) -> anyhow::Error {
     }
 }
 
+// GitHub error text and response fields are untrusted; never echo them from the bot loop.
+fn bot_error(e: hgl_ai_gh::Error) -> anyhow::Error {
+    match e {
+        hgl_ai_gh::Error::Bus(b) => b.into(),
+        hgl_ai_gh::Error::Locked(_) | hgl_ai_gh::Error::LeaseLost(_) => {
+            NotReady("bot request deferred".into()).into()
+        }
+        _ => anyhow::anyhow!("bot request failed; check GitHub access and the PR state"),
+    }
+}
+
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     if let Cmd::Tap {
         cmd:
@@ -394,9 +405,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
     let s = Settings::from_config(&cfg)?;
     let gh = if matches!(args.cmd.as_ref(), Cmd::Bot { .. }) {
-        let gh = GhCli::default();
-        hgl_ai_gh::exec::check_auth(&gh).await.map_err(lift)?;
-        gh
+        GhCli::default()
     } else if matches!(*args.cmd, Cmd::Coord { .. }) {
         // The coordinator can deliver durable alerts even when GitHub auth fails.
         configured_gh(&cfg)?
@@ -415,20 +424,35 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             if interval.is_zero() {
                 anyhow::bail!("interval must be positive");
             }
-            hgl_ai_gh::bot_request::verify_owner(&gh, &s)
-                .await
-                .map_err(lift)?;
             let bus = Bus::connect(&cfg).await?;
             loop {
-                let results = hgl_ai_gh::bot_request::pass(&gh, &s, &bus, dry_run)
-                    .await
-                    .map_err(lift)?;
+                let results = match hgl_ai_gh::bot_request::pass(&gh, &s, &bus, dry_run).await {
+                    Ok(results) => results,
+                    Err(hgl_ai_gh::Error::Locked(_)) if !once => {
+                        eprintln!("bot requests deferred while GitHub is on hold");
+                        tokio::time::sleep(interval).await;
+                        continue;
+                    }
+                    Err(e) => return Err(bot_error(e)),
+                };
                 let mut failed = false;
                 for (repo, pr, head, result) in results {
                     match result {
-                        Ok(outcome) => println!("{repo}#{pr} at {head}: {outcome:?}"),
-                        Err(e) => {
-                            eprintln!("{repo}#{pr} at {head}: {e}");
+                        Ok(hgl_ai_gh::bot_request::Request::Needed) => {
+                            println!("would request bot review of {repo}#{pr} at {head}")
+                        }
+                        Ok(
+                            hgl_ai_gh::bot_request::Request::Recorded(_)
+                            | hgl_ai_gh::bot_request::Request::Already,
+                        ) => println!("{repo}#{pr} at {head}: already requested or reviewed"),
+                        Ok(hgl_ai_gh::bot_request::Request::Posted) => {
+                            println!("{repo}#{pr} at {head}: requested bot review")
+                        }
+                        Ok(hgl_ai_gh::bot_request::Request::Refused(_)) => {
+                            println!("{repo}#{pr}: request refused because the PR changed")
+                        }
+                        Err(_) => {
+                            eprintln!("{repo}#{pr}: bot request failed");
                             failed = true;
                         }
                     }
@@ -454,15 +478,17 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         } => {
             use hgl_ai_gh::bot_request::{self, Request};
             let outcome = if dry_run {
-                bot_request::verify_owner(&gh, &s).await.map_err(lift)?;
+                bot_request::verify_owner(&gh, &s)
+                    .await
+                    .map_err(bot_error)?;
                 bot_request::check(&ReadOnly(gh), &s, &repo, pr, &head)
                     .await
-                    .map_err(lift)?
+                    .map_err(bot_error)?
             } else {
                 let bus = Bus::connect(&cfg).await?;
                 bot_request::request(&gh, &s, &bus, &repo, pr, &head)
                     .await
-                    .map_err(lift)?
+                    .map_err(bot_error)?
             };
             match outcome {
                 Request::Needed => println!("would request bot review of {repo}#{pr} at {head}"),

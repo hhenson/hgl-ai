@@ -94,12 +94,6 @@ pub async fn check<G: Gh>(
         }
         return Ok(Request::Recorded(c.created_at.clone()));
     }
-    let pull = gate::fetch_pr(gh, s, repo, pr).await?;
-    if pull.merged || pull.state != "open" || pull.draft || pull.head != head {
-        return Ok(Request::Refused(format!(
-            "{repo}#{pr} is closed, merged, a draft, or its head moved"
-        )));
-    }
     let path = format!("repos/{}/pulls/{pr}/reviews?per_page=100", s.full(repo));
     let reviews: Vec<Review> = exec::get_list(gh, &path)
         .await?
@@ -110,7 +104,27 @@ pub async fn check<G: Gh>(
     if view.clean_on(head) || view.findings_on(head) || view.running_on(head) {
         return Ok(Request::Already);
     }
+    let pull = gate::fetch_pr(gh, s, repo, pr).await?;
+    if pull.merged || pull.state != "open" || pull.draft || pull.head != head {
+        return Ok(Request::Refused(format!(
+            "{repo}#{pr} is closed, merged, a draft, or its head moved"
+        )));
+    }
     Ok(Request::Needed)
+}
+
+/// Do not use GitHub while the coordinator's rate-limit hold is active.
+async fn check_hold(bus: &Bus) -> Result<()> {
+    if bus
+        .state_get(crate::state::KEY_HOLD)
+        .await?
+        .is_some_and(|h| crate::table::hold_active(&h.value, chrono::Utc::now()))
+    {
+        return Err(crate::Error::Locked(
+            "GitHub hold is active; bot requests deferred".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The lease spans the check, post, and decision record. A failed post never logs an action.
@@ -123,6 +137,7 @@ pub async fn request<G: Gh>(
     head: &str,
 ) -> Result<Request> {
     validate(s, repo, pr, head)?;
+    check_hold(bus).await?;
     verify_owner(gh, s).await?;
     let lock = LandLock::acquire_named(
         bus,
@@ -132,25 +147,27 @@ pub async fn request<G: Gh>(
     )
     .await?;
     let result = async {
+        check_hold(bus).await?;
         let state = check(gh, s, repo, pr, head).await?;
         let (created, outcome) = match state {
             Request::Recorded(created) => (created, Request::Already),
             Request::Needed => {
-                let pull = gate::fetch_pr(gh, s, repo, pr).await?;
-                if pull.merged || pull.state != "open" || pull.draft || pull.head != head {
-                    return Ok(Request::Refused(format!("{repo}#{pr} is closed, merged, a draft, or its head moved")));
-                }
                 lock.confirm("bot review request intent").await?;
                 let intent = Intent { repo: repo.into(), pr, head: head.into() };
                 let encoded = serde_json::to_string(&intent).map_err(|e| invalid(format!("encoding bot request intent: {e}")))?;
                 crate::store::put_latest(bus, &intent_key(repo, pr, head), &encoded).await?;
+                check_hold(bus).await?;
                 lock.confirm("bot review request").await?;
                 let posted = exec::write(gh, "POST", &format!("repos/{}/issues/{pr}/comments", s.full(repo)), &[("body", &body(head))]).await?;
                 let created = posted["created_at"].as_str().filter(|s| !s.is_empty())
                     .ok_or_else(|| invalid("request posted but response lacks created_at; retry to recover its decision record"))?;
                 (created.to_string(), Request::Posted)
             }
-            other => return Ok(other),
+            other => {
+                lock.confirm("obsolete bot request intent removal").await?;
+                bus.state_del(&intent_key(repo, pr, head)).await?;
+                return Ok(other);
+            }
         };
         lock.confirm("bot request decision record").await?;
         let line = format!("{created} {}: bot review request for {repo}#{pr} at {head} (owner action)", s.controller);
@@ -173,11 +190,7 @@ pub async fn pass<G: Gh>(
     dry_run: bool,
 ) -> Result<Vec<(String, u64, String, Result<Request>)>> {
     use crate::{bot::BotState, state, table::Table};
-    let entry = bus
-        .state_get(state::KEY_PRS)
-        .await?
-        .ok_or_else(|| invalid("no coordinator PR table; wait for a coordinator round"))?;
-    let table = Table::parse(&entry.value);
+    check_hold(bus).await?;
     let mut outcomes = Vec::new();
     let mut pending = std::collections::HashSet::new();
     for key in bus.state_keys(INTENT_PREFIX).await? {
@@ -193,6 +206,7 @@ pub async fn pass<G: Gh>(
             )));
         }
         pending.insert((intent.repo.clone(), intent.pr, intent.head.clone()));
+        check_hold(bus).await?;
         let result = if dry_run {
             match verify_owner(gh, s).await {
                 Ok(()) => check(gh, s, &intent.repo, intent.pr, &intent.head).await,
@@ -203,6 +217,15 @@ pub async fn pass<G: Gh>(
         };
         outcomes.push((intent.repo, intent.pr, intent.head, result));
     }
+    let Some(entry) = bus.state_get(state::KEY_PRS).await? else {
+        return Ok(outcomes);
+    };
+    let table = Table::parse(&entry.value);
+    let fresh = crate::table::parse_time(&table.read)
+        .is_some_and(|read| chrono::Utc::now() - read <= crate::table::STALE_AFTER);
+    if !fresh {
+        return Ok(outcomes);
+    }
     for row in table
         .rows
         .into_iter()
@@ -211,6 +234,7 @@ pub async fn pass<G: Gh>(
         if pending.contains(&(row.repo.clone(), row.number, row.head.clone())) {
             continue;
         }
+        check_hold(bus).await?;
         let result = if dry_run {
             match verify_owner(gh, s).await {
                 Ok(()) => check(gh, s, &row.repo, row.number, &row.head).await,
@@ -289,6 +313,7 @@ mod tests {
         let draft = fixture("pr-open.json").replace("\"draft\": false", "\"draft\": true");
         let gh = FakeGh::default()
             .on("issues/7/comments", "[]")
+            .on("pulls/7/reviews", "[]")
             .on("pulls/7", &draft);
         assert!(matches!(
             check(&gh, &s, "alpha", 7, HEAD).await.unwrap(),
