@@ -1165,7 +1165,7 @@ impl Bus {
         check_state_key(key)?;
         check_value_size(key, value.len())?;
         let store = self.store(&self.verdicts, KV_VERDICTS).await?;
-        self.guarded(&format!("$KV.{KV_VERDICTS}.{key}"), async {
+        self.guarded(&self.kv_subject(KV_VERDICTS, key), async {
             store
                 .put(key, value.as_bytes().to_vec().into())
                 .await
@@ -1185,7 +1185,7 @@ impl Bus {
         }
         check_value_size(key, value.len())?;
         let store = self.store(&self.verdicts, KV_VERDICTS).await?;
-        self.guarded(&format!("$KV.{KV_VERDICTS}.{key}"), async {
+        self.guarded(&self.kv_subject(KV_VERDICTS, key), async {
             store
                 .create(key, value.as_bytes().to_vec().into())
                 .await
@@ -1223,7 +1223,7 @@ impl Bus {
             },
             _ => nats(&format!("writing verdict {key}"), e),
         };
-        self.guarded(&format!("$KV.{KV_VERDICTS}.{key}"), async {
+        self.guarded(&self.kv_subject(KV_VERDICTS, key), async {
             if value.is_empty() {
                 store
                     .purge_expect_revision(key, Some(expected_revision))
@@ -1242,7 +1242,7 @@ impl Bus {
     pub async fn verdict_del(&self, key: &str) -> Result<()> {
         check_state_key(key)?;
         let store = self.store(&self.verdicts, KV_VERDICTS).await?;
-        self.guarded(&format!("$KV.{KV_VERDICTS}.{key}"), async {
+        self.guarded(&self.kv_subject(KV_VERDICTS, key), async {
             store
                 .purge(key)
                 .await
@@ -1254,20 +1254,7 @@ impl Bus {
     /// The live keys of `HGL_VERDICTS` that start with `prefix`, sorted.
     pub async fn verdict_keys(&self, prefix: &str) -> Result<Vec<String>> {
         let store = self.store(&self.verdicts, KV_VERDICTS).await?;
-        let mut keys = store
-            .keys()
-            .await
-            .map_err(|e| nats("listing verdict keys", e))?;
-        let mut out = Vec::new();
-        while let Some(k) = keys.next().await {
-            let k = k.map_err(|e| nats("listing verdict keys", e))?;
-            if k.starts_with(prefix) {
-                out.push(k);
-            }
-        }
-        out.sort();
-        out.dedup();
-        Ok(out)
+        keys(self, store, |key| key.starts_with(prefix)).await
     }
 
     /// Write `HGL_HOSTS/<host>`; it expires [`HOSTS_TTL`] after the last write.

@@ -3,7 +3,10 @@
 //! `HGL_THREADS` and `HGL_METRICS` buckets. The meaning of the events is the `owner`
 //! crate's; this module moves bytes.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Duration,
+};
 
 use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
 use async_nats::jetstream::{
@@ -11,7 +14,9 @@ use async_nats::jetstream::{
     context::{Publish, PublishErrorKind},
     message::StreamMessage,
     response::Response,
-    stream::{DirectGetErrorKind, RawMessage, RawMessageErrorKind, Stream},
+    stream::{
+        DirectGetErrorKind, LastRawMessageErrorKind, RawMessage, RawMessageErrorKind, Stream,
+    },
 };
 use futures::StreamExt;
 use hgl_ai_proto::{
@@ -145,6 +150,23 @@ impl Bus {
             })
     }
 
+    /// Read the last event on a subject from the owner stream leader.
+    pub async fn owner_event_last(&self, subject: &str) -> Result<Option<StreamMsg>> {
+        let stream = self
+            .js
+            .get_stream_no_info(STREAM_OWNER)
+            .await
+            .map_err(|e| nats("opening the owner stream", e))?;
+        self.guarded(&self.api_subject(OWNER_GET), async {
+            match stream.get_last_raw_message_by_subject(subject).await {
+                Ok(message) => Ok(Some(raw_msg(message))),
+                Err(e) if e.kind() == LastRawMessageErrorKind::NoMessageFound => Ok(None),
+                Err(e) => Err(nats("reading the last owner event", e)),
+            }
+        })
+        .await
+    }
+
     async fn owner_raw<I>(
         &self,
         stream: &Stream<I>,
@@ -224,25 +246,43 @@ impl Bus {
         payload: &[u8],
         msg_id: &str,
     ) -> Result<SendReceipt> {
-        self.publish_owner_event(subject, payload, Some(msg_id))
+        self.publish_owner_event(subject, payload, Publish::build().message_id(msg_id), None)
             .await
     }
 
     /// Publish an owner event once on a subject unique to its source reply or action.
     /// Returns false if the subject has already been used, even after the dedup window.
     pub async fn publish_slack_event(&self, subject: &str, payload: &[u8]) -> Result<bool> {
-        match self.publish_owner_event(subject, payload, None).await {
+        match self.publish_event_after(subject, payload, 0).await {
             Ok(_) => Ok(true),
             Err(BusError::Conflict { .. }) => Ok(false),
             Err(e) => Err(e),
         }
     }
 
+    /// Compare-and-append an owner event with the previous sequence on its subject.
+    /// Use zero when creating the first event on the subject.
+    pub async fn publish_event_after(
+        &self,
+        subject: &str,
+        payload: &[u8],
+        previous: u64,
+    ) -> Result<SendReceipt> {
+        self.publish_owner_event(
+            subject,
+            payload,
+            Publish::build().expected_last_subject_sequence(previous),
+            Some(previous),
+        )
+        .await
+    }
+
     async fn publish_owner_event(
         &self,
         subject: &str,
         payload: &[u8],
-        msg_id: Option<&str>,
+        publish: Publish,
+        previous: Option<u64>,
     ) -> Result<SendReceipt> {
         let ok = [OWNER_PREFIX, CONSOLE_PREFIX]
             .iter()
@@ -258,11 +298,7 @@ impl Bus {
                 payload.len()
             )));
         }
-        let publish = Publish::build().payload(payload.to_vec().into());
-        let publish = match msg_id {
-            Some(id) => publish.message_id(id),
-            None => publish.expected_last_subject_sequence(0),
-        };
+        let publish = publish.payload(payload.to_vec().into());
         let ack = self
             .guarded(subject, async {
                 self.js
@@ -271,10 +307,12 @@ impl Bus {
                     .map_err(|e| publish_error(subject, e))?
                     .await
                     .map_err(|e| {
-                        if msg_id.is_none() && e.kind() == PublishErrorKind::WrongLastSequence {
+                        if let Some(expected) = previous
+                            && e.kind() == PublishErrorKind::WrongLastSequence
+                        {
                             return BusError::Conflict {
                                 key: subject.into(),
-                                expected: 0,
+                                expected,
                             };
                         }
                         publish_error(subject, e)
@@ -337,13 +375,53 @@ impl Bus {
         if max == 0 {
             return Ok(Vec::new());
         }
+        let mut out = VecDeque::new();
+        self.scan_history(stream, filters, since, |message| {
+            out.push_back(message);
+            if out.len() > max {
+                out.pop_front();
+            }
+            true
+        })
+        .await?;
+        Ok(out.into())
+    }
+
+    /// Visit owner events stored in `[since, before)` in sequence order, without
+    /// holding the full event history in memory.
+    pub async fn owner_window(
+        &self,
+        filters: Vec<String>,
+        since: chrono::DateTime<chrono::Utc>,
+        before: chrono::DateTime<chrono::Utc>,
+        mut visit: impl FnMut(StreamMsg),
+    ) -> Result<()> {
+        self.scan_history(STREAM_OWNER, filters, since, |message| {
+            if message.time >= before {
+                return false;
+            }
+            if message.time >= since {
+                visit(message);
+            }
+            true
+        })
+        .await
+    }
+
+    async fn scan_history(
+        &self,
+        stream: &str,
+        filters: Vec<String>,
+        since: chrono::DateTime<chrono::Utc>,
+        mut visit: impl FnMut(StreamMsg) -> bool,
+    ) -> Result<()> {
         let s = self
             .js
             .get_stream(stream)
             .await
             .map_err(|e| missing(&format!("stream {stream}"), e))?;
         if stream == STREAM_OWNER {
-            return self.owner_history(&s, &filters, since, max).await;
+            return self.scan_owner_history(&s, &filters, since, visit).await;
         }
         let start = time::OffsetDateTime::from_unix_timestamp(since.timestamp())
             .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
@@ -362,7 +440,6 @@ impl Bus {
             .create_consumer(config)
             .await
             .map_err(|e| nats(&format!("reading {stream}"), e))?;
-        let mut out: std::collections::VecDeque<StreamMsg> = std::collections::VecDeque::new();
         loop {
             let mut batch = consumer
                 .fetch()
@@ -377,58 +454,60 @@ impl Bus {
                 let m = m.map_err(|e| nats(&format!("reading {stream}"), e))?;
                 pending = m.info().map(|i| i.pending).unwrap_or(0);
                 got += 1;
-                out.push_back(to_msg(m, false)?);
-                if out.len() > max {
-                    out.pop_front();
+                if !visit(to_msg(m, false)?) {
+                    return Ok(());
                 }
             }
             if got == 0 || pending == 0 {
                 break;
             }
         }
-        Ok(out.into())
+        Ok(())
     }
 
-    async fn owner_history(
+    async fn scan_owner_history(
         &self,
         stream: &Stream,
         filters: &[String],
         since: chrono::DateTime<chrono::Utc>,
-        max: usize,
-    ) -> Result<Vec<StreamMsg>> {
+        mut visit: impl FnMut(StreamMsg) -> bool,
+    ) -> Result<()> {
         let state = &stream.cached_info().state;
         if state.messages == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        // JetStream jumps to matching subjects, skipping holes and unrelated payloads.
-        // Keep only the newest unique sequences from the snapshot, even if filters overlap.
-        let mut newest = BTreeMap::new();
-        let cutoff = (since.timestamp(), since.timestamp_subsec_nanos());
+        // Merge one pending match per filter to visit the snapshot in sequence order.
+        let mut pending = BTreeMap::new();
         for filter in filters
             .iter()
             .map(String::as_str)
             .chain(filters.is_empty().then_some(">"))
         {
             let filter = if filter.is_empty() { ">" } else { filter };
-            let mut next = self.first_owner_match(stream, filter, since).await?;
-            while let Some(message) = next {
-                let seq = message.sequence;
-                if seq > state.last_sequence {
-                    break;
-                }
-                if (message.time.unix_timestamp(), message.time.nanosecond()) >= cutoff {
-                    newest.insert(seq, message);
-                    if newest.len() > max {
-                        newest.pop_first();
-                    }
-                }
-                if seq == state.last_sequence {
-                    break;
-                }
-                next = self.owner_raw(stream, seq + 1, Some(filter)).await?;
+            if let Some(message) = self.first_owner_match(stream, filter, since).await?
+                && message.sequence <= state.last_sequence
+            {
+                pending.insert((message.sequence, filter), message);
             }
         }
-        Ok(newest.into_values().map(raw_msg).collect())
+        let mut last = 0;
+        let cutoff = (since.timestamp(), since.timestamp_subsec_nanos());
+        while let Some(((seq, filter), message)) = pending.pop_first() {
+            if seq != last
+                && (message.time.unix_timestamp(), message.time.nanosecond()) >= cutoff
+                && !visit(raw_msg(message))
+            {
+                break;
+            }
+            last = seq;
+            if seq < state.last_sequence
+                && let Some(message) = self.owner_raw(stream, seq + 1, Some(filter)).await?
+                && message.sequence <= state.last_sequence
+            {
+                pending.insert((message.sequence, filter), message);
+            }
+        }
+        Ok(())
     }
 
     /// One thread record and its revision.

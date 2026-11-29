@@ -1628,6 +1628,67 @@ async fn deployed_single_account_kv_grants_still_work() {
     kv_snapshots(Layout::OldUsers).await;
 }
 
+#[tokio::test]
+async fn accounts_verdict_keys_lists_live_matches_in_order() {
+    let Some(hub) = Hub::start(Layout::Accounts) else {
+        return;
+    };
+    let seat = hub.ready().await;
+    let builder = hub.as_role(HubRole::Builder).await;
+    for key in ["verdict.test.z", "verdict.other.a", "verdict.test.a"] {
+        builder.verdict_put(key, "present").await.unwrap();
+    }
+    builder
+        .verdict_put("verdict.test.deleted", "present")
+        .await
+        .unwrap();
+    builder.verdict_del("verdict.test.deleted").await.unwrap();
+
+    assert_eq!(
+        seat.verdict_keys("verdict.test.").await.unwrap(),
+        ["verdict.test.a", "verdict.test.z"],
+    );
+}
+
+#[tokio::test]
+async fn accounts_verdict_writes_report_permission_denied() {
+    use hgl_ai_proto::build::KV_VERDICTS;
+
+    let Some(hub) = Hub::start(Layout::Accounts) else {
+        return;
+    };
+    let seat = hub.ready().await;
+    let coord = hub.as_role(HubRole::Coord).await;
+    let builder = hub.as_role(HubRole::Builder).await;
+    let revision = builder
+        .verdict_put("verdict.test.update", "present")
+        .await
+        .unwrap();
+    builder
+        .verdict_put("verdict.test.delete", "present")
+        .await
+        .unwrap();
+
+    let (put, create, update, delete) = tokio::join!(
+        seat.verdict_put("verdict.test.put", "forbidden"),
+        seat.verdict_create("verdict.test.create", "forbidden"),
+        seat.verdict_update("verdict.test.update", "forbidden", revision),
+        coord.verdict_del("verdict.test.delete"),
+    );
+    for (key, error) in [
+        ("verdict.test.put", put.unwrap_err()),
+        ("verdict.test.create", create.unwrap_err()),
+        ("verdict.test.update", update.unwrap_err()),
+        ("verdict.test.delete", delete.unwrap_err()),
+    ] {
+        let expected = format!("{HUB_API_PREFIX}.$KV.{KV_VERDICTS}.{key}");
+        assert!(
+            matches!(&error, BusError::Denied { subject, .. } if subject == &expected),
+            "{error:?}"
+        );
+    }
+}
+
 async fn owner_history_and_durable_feeds(layout: Layout) {
     let Some(hub) = Hub::start(layout) else {
         return;
@@ -1740,6 +1801,14 @@ async fn owner_history_and_durable_feeds(layout: Layout) {
         count, 24,
         "six matching reads per role, regardless of unrelated events"
     );
+    let latest = console.owner_event_last(status).await.unwrap().unwrap();
+    assert_eq!(latest.seq, last);
+    let mut window = Vec::new();
+    console
+        .owner_window(filters, epoch, latest.time, |m| window.push(m.seq))
+        .await
+        .unwrap();
+    assert_eq!(window, [first, reply]);
     assert_eq!(stream.info().await.unwrap().state.consumer_count, 0);
 
     let mut owner_feed = console
