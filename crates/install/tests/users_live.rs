@@ -665,8 +665,17 @@ async fn only_builders_write_verdicts() {
         .state_put(key, &format!("{h} {h} pass 20261127-120000-aaaaaa lab1"))
         .await
         .unwrap();
+    builder.verdict_put(key, "new verdict").await.unwrap();
     for who in ["build-1", "hub-coord", "console"] {
         let b = hub.bus(who).await;
+        assert_eq!(
+            b.verdict_get(key).await.unwrap().unwrap().value,
+            "new verdict"
+        );
+        denied(b.verdict_put(key, "forged").await);
+        denied(b.verdict_create("verdict.other.1.linux", "forged").await);
+        denied(b.verdict_update(key, "forged", 1).await);
+        denied(b.verdict_del(key).await);
         denied(b.state_put(key, &format!("{h} {h} pass forged")).await);
         denied(
             b.state_update(key, &format!("{h} {h} pass forged"), 1)
@@ -716,7 +725,7 @@ async fn only_builders_write_verdicts() {
     }
     assert!(
         admin
-            .state_get("verdict._probe.0.lab1")
+            .verdict_get("verdict._probe.0.lab1")
             .await
             .unwrap()
             .is_none()
@@ -1462,7 +1471,7 @@ async fn own_inboxes_work_on_an_older_hub() {
 //
 // Raw JetStream requests under the hub's API prefix: `bus` uses it from hgl-ai#144.
 
-use async_nats::jetstream::{self, consumer, kv};
+use async_nats::jetstream::{self, consumer};
 use hgl_ai_install::users::{Target, access_table, local_subject};
 
 /// The user of each role with an account.
@@ -1736,13 +1745,6 @@ impl Hub {
 async fn seeded(hub: &Hub) -> jetstream::Context {
     hub.bus("hub-admin").await.provision().await.unwrap();
     let js = hub.admin_js().await;
-    js.create_key_value(kv::Config {
-        bucket: hgl_ai_install::users::KV_VERDICTS.into(),
-        history: 5,
-        ..Default::default()
-    })
-    .await
-    .unwrap();
     let buckets: std::collections::BTreeSet<String> = access_table()
         .into_iter()
         .filter_map(|r| match r.target {
@@ -2433,7 +2435,7 @@ async fn doctor_boundary_fails_on_one_account_and_passes_on_accounts() {
         effective().await;
         admin.delete_stream(&canary).await.unwrap();
         admin
-            .create_key_value(kv::Config {
+            .create_key_value(async_nats::jetstream::kv::Config {
                 bucket: hgl_ai_proto::KV_CANARY.into(),
                 max_age: Duration::from_secs(7 * 86_400),
                 ..Default::default()
