@@ -95,6 +95,7 @@ impl Flow {
 struct Judge {
     calls: AtomicUsize,
     clean: bool,
+    out_of_scope: bool,
 }
 
 struct Pending;
@@ -119,8 +120,15 @@ impl Judgement for Judge {
         _: CheckRequest,
     ) -> crate::Result<JudgementResult> {
         self.calls.fetch_add(1, Ordering::Relaxed);
+        if self.out_of_scope {
+            return Ok(JudgementResult::Finished(JudgementEvaluation {
+                out_of_scope: ["PC-10".into()].into(),
+                ..JudgementEvaluation::default()
+            }));
+        }
         Ok(JudgementResult::Finished(JudgementEvaluation {
             checked_rules: ["PC-10".into(), "PC-11".into()].into(),
+            out_of_scope: Default::default(),
             findings: if self.clean {
                 Default::default()
             } else {
@@ -292,6 +300,46 @@ async fn mechanical_sendback_carries_a_judgement_fix_until_evaluated() {
     .unwrap();
     assert_eq!(report["rules"]["PC-10"]["fires"], 1);
     assert_eq!(report["rules"]["PC-10"]["catches"], 1);
+}
+
+#[tokio::test]
+async fn verified_scope_exit_clears_a_judgement_fix_before_sendback_cap() {
+    let Some(mut f) = Flow::new(&[("PC-10", "judgement", "active")]).await else {
+        return;
+    };
+    f.settings.precheck_bot_wait = Duration::ZERO;
+    f.ready("gpt-6.2-astra unit tests passed").await;
+    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
+    f.run(&gh, &Judge::default()).await.unwrap();
+    f.comment("fleet", &post(&gh));
+
+    let seq = f
+        .ready(&format!(
+            "gpt-6.2-astra unit tests passed\nPC-10 fixed in {HEAD}"
+        ))
+        .await;
+    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
+    let judge = Judge {
+        out_of_scope: true,
+        ..Judge::default()
+    };
+    f.run(&gh, &judge).await.unwrap();
+    let delivered = f.outputs(seq).await;
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].kind, Kind::Review);
+    assert!(gh.inputs.lock().unwrap().is_empty());
+
+    let key = f
+        .bus
+        .state_keys("precheck.ready.")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|key| key.ends_with(&format!(".{seq}")))
+        .unwrap();
+    let observation: Value =
+        serde_json::from_str(&f.bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(observation["fixed"], json!(["PC-10"]));
 }
 
 #[tokio::test]

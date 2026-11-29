@@ -1,7 +1,7 @@
 //! Shadow judgement pre-checks. The coordinator can call this without routing a PR.
 
 use hgl_ai_gh::precheck::{redact, redact_patch};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::ops::Range;
 use std::time::Duration;
@@ -114,6 +114,8 @@ pub struct Report {
     pub checked_rules: Vec<String>,
     pub runs: Vec<Run>,
     pub dry_run: bool,
+    #[serde(skip)]
+    out_of_scope: Option<(hgl_ai_gh::routing::CheckRequest, BTreeSet<String>)>,
 }
 
 impl Report {
@@ -132,6 +134,11 @@ impl Report {
         }
         let mut evaluation = JudgementEvaluation::default();
         if !shadow {
+            if let Some((scope_request, excluded)) = &self.out_of_scope
+                && scope_request == req
+            {
+                evaluation.out_of_scope.clone_from(excluded);
+            }
             for run in self.runs.iter().filter(|r| {
                 r.status == RunStatus::Complete
                     && r.repo == req.repo
@@ -719,6 +726,7 @@ pub(super) async fn evaluate_at(
         })
         .collect();
     let mut rules = Vec::new();
+    let mut excluded = BTreeSet::new();
     for rule in candidates {
         let scopes: Vec<_> = rule
             .applies
@@ -729,12 +737,14 @@ pub(super) async fn evaluate_at(
             .iter()
             .filter(|e| scopes.iter().any(|scope| scope.matches(e.source)))
             .collect();
-        if !files.is_empty() {
+        if files.is_empty() {
+            excluded.insert(rule.id.clone());
+        } else {
             rules.push(Applicable { rule, files });
         }
     }
     report.checked_rules = rules.iter().map(|a| a.rule.id.clone()).collect();
-    if rules.is_empty() {
+    if rules.is_empty() && expected.is_none() {
         return Ok(report);
     }
     let authors = &settings.note_authors;
@@ -755,7 +765,10 @@ pub(super) async fn evaluate_at(
     if !revision_matches(gh, &full, req, main).await? {
         return Err(revised());
     }
-    if req.dry_run {
+    if let Some(request) = expected {
+        report.out_of_scope = Some((request.clone(), excluded));
+    }
+    if rules.is_empty() || req.dry_run {
         return Ok(report);
     }
 

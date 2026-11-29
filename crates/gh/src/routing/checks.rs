@@ -9,7 +9,7 @@ use hgl_ai_proto::precheck::{Kind as RuleKind, Status};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckRequest {
     pub repo: String,
     pub pr: u64,
@@ -30,6 +30,8 @@ pub enum JudgementResult {
 pub struct JudgementEvaluation {
     /// Rules covered by a completed check of the requested Ready snapshot.
     pub checked_rules: BTreeSet<String>,
+    /// Rules excluded by the complete comparison for that snapshot.
+    pub out_of_scope: BTreeSet<String>,
     pub findings: BTreeMap<String, String>,
 }
 
@@ -83,7 +85,7 @@ type Findings = BTreeMap<String, Finding>;
 struct Assessment {
     fired: BTreeSet<String>,
     findings: Findings,
-    judgement_checked: BTreeSet<String>,
+    judgement_verified: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -260,7 +262,7 @@ fn answers(
     ready: &str,
     findings: &mut Findings,
     enabled: impl Fn(&str, bool) -> bool,
-    evaluated: impl Fn(&str, bool) -> bool,
+    verified: impl Fn(&str, bool) -> bool,
     mut fixed: impl FnMut(&str, &str),
 ) -> Vec<String> {
     enum Answer<'a> {
@@ -286,7 +288,7 @@ fn answers(
             (can_dispute && !reason.is_empty()).then_some(Answer::Disputed(reason))
         });
         match response {
-            Some(Answer::Fixed(sha)) if evaluated(id, prior.mechanical) => {
+            Some(Answer::Fixed(sha)) if verified(id, prior.mechanical) => {
                 if !findings.contains_key(id) {
                     fixed(id, sha);
                 }
@@ -507,7 +509,7 @@ impl<G: Gh> Job<'_, G> {
         let Some(Assessment {
             fired,
             mut findings,
-            judgement_checked,
+            judgement_verified,
         }) = self
             .assess(rules.as_ref(), &request, evaluator, book.rounds.len() >= 2)
             .await?
@@ -539,7 +541,7 @@ impl<G: Gh> Job<'_, G> {
                             .is_some_and(|r| self.active(r, id, mechanical))
                             && (mechanical || evaluator.enforces())
                     },
-                    |id, mechanical| mechanical || judgement_checked.contains(id),
+                    |id, mechanical| mechanical || judgement_verified.contains(id),
                     |id, sha| {
                         if head.eq_ignore_ascii_case(sha) {
                             observation.mark_fixed(id);
@@ -725,7 +727,8 @@ impl<G: Gh> Job<'_, G> {
                 {
                     JudgementResult::Pending => return Ok(None),
                     JudgementResult::Finished(judged) if evaluator.enforces() => {
-                        assessment.judgement_checked = judged.checked_rules;
+                        assessment.judgement_verified = judged.checked_rules;
+                        assessment.judgement_verified.extend(judged.out_of_scope);
                         for (rule, detail) in judged.findings {
                             let Some(status @ (Status::Active | Status::Trial)) =
                                 self.rule_status(rules, &rule, false)
