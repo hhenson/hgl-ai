@@ -313,12 +313,11 @@ fn default_gates() -> BTreeMap<String, RepoGate> {
         ("hgl-compiler".to_string(), compiler),
         (
             "hgl-ai".to_string(),
-            checks(&[
-                "lint",
-                "lint (macos-latest)",
-                "test (ubuntu-latest)",
-                "test (macos-latest)",
-            ]),
+            RepoGate {
+                checks: strings(&["lint", "test (ubuntu-latest)"]),
+                verdicts: strings(&["macos"]),
+                ..RepoGate::default()
+            },
         ),
         (
             "hgl-project".to_string(),
@@ -407,15 +406,8 @@ mod tests {
         assert!(RepoGate::default().checks.is_empty());
         let all = gates();
         let of = |r: &str| all.get(r).map(|g| g.checks.clone()).unwrap_or_default();
-        assert_eq!(
-            of("hgl-ai"),
-            [
-                "lint",
-                "lint (macos-latest)",
-                "test (ubuntu-latest)",
-                "test (macos-latest)"
-            ]
-        );
+        assert_eq!(of("hgl-ai"), ["lint", "test (ubuntu-latest)"]);
+        assert_eq!(all["hgl-ai"].verdicts, ["macos"]);
         assert_eq!(of("hgl-project"), ["docs/readthedocs.org:hgl-project"]);
         assert_eq!(of("homebrew-hgraph"), ["linux-formula"]);
         assert!(of("hgl_spec").is_empty() && of("hgl_core").is_empty());
