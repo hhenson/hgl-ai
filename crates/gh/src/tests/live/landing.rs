@@ -1086,11 +1086,11 @@ async fn a_pin_landing_the_log_disagrees_with_keeps_the_source_partial() {
     ] {
         src.mark(step);
     }
-    crate::progress::write(&b, "hgl-compiler", 7, &src)
+    crate::progress::put_for_test(&b, "hgl-compiler", 7, &src)
         .await
         .unwrap();
     let pin = crate::progress::Progress::recorded(&pin_head, Some(pin_merge));
-    crate::progress::write(&b, "hgl-project", 50, &pin)
+    crate::progress::put_for_test(&b, "hgl-project", 50, &pin)
         .await
         .unwrap();
     let line = state::landed_line("20261128T000000Z", "hgl-project", 50, &"c".repeat(40));
@@ -1206,10 +1206,10 @@ async fn a_pin_merge_with_no_commit_shown_keeps_the_source_partial() {
     ] {
         src.mark(step);
     }
-    crate::progress::write(&b, "hgl-compiler", 7, &src)
+    crate::progress::put_for_test(&b, "hgl-compiler", 7, &src)
         .await
         .unwrap();
-    crate::progress::write(
+    crate::progress::put_for_test(
         &b,
         "hgl-project",
         50,
@@ -1377,7 +1377,7 @@ impl crate::exec::Gh for PinRace {
                 &"d".repeat(40),
                 Some("02e99ea5e46457bac035ca8a2699b6b6575b32ed"),
             );
-            crate::progress::write(&self.bus, "hgl-project", 50, &p)
+            crate::progress::put_for_test(&self.bus, "hgl-project", 50, &p)
                 .await
                 .unwrap();
             if self.keep {
@@ -1413,10 +1413,10 @@ async fn a_pin_landing_during_the_pins_read_keeps_the_source_partial() {
         ] {
             src.mark(step);
         }
-        crate::progress::write(&b, "hgl-compiler", 7, &src)
+        crate::progress::put_for_test(&b, "hgl-compiler", 7, &src)
             .await
             .unwrap();
-        crate::progress::write(
+        crate::progress::put_for_test(
             &b,
             "hgl-project",
             50,
@@ -1532,12 +1532,12 @@ impl crate::exec::Gh for LeaseRace {
                 }
             };
             match &self.next {
-                Some(p) => crate::progress::write(&self.bus, "alpha", 7, p)
+                Some(p) => crate::progress::put_for_test(&self.bus, "alpha", 7, p)
                     .await
                     .unwrap(),
                 None => {
                     log_line(&self.bus, MERGE).await;
-                    crate::progress::delete(&self.bus, "alpha", 7)
+                    crate::progress::delete_for_test(&self.bus, "alpha", 7)
                         .await
                         .unwrap();
                 }
@@ -1741,7 +1741,7 @@ impl crate::exec::Gh for PinLeaseRace {
             let merge = "03e99ea5e46457bac035ca8a2699b6b6575b32ed";
             let mut p = crate::progress::Progress::recorded(&"e".repeat(40), Some(merge));
             p.mark(crate::progress::LANDED_LOG);
-            crate::progress::write(&self.bus, "hgl-project", 51, &p)
+            crate::progress::put_for_test(&self.bus, "hgl-project", 51, &p)
                 .await
                 .unwrap();
             let line = state::landed_line("20261128T000000Z", "hgl-project", 51, merge);
@@ -1780,11 +1780,11 @@ async fn a_lease_lost_during_the_final_pin_scan_keeps_the_source_partial() {
     ] {
         src.mark(step);
     }
-    crate::progress::write(&b, "hgl-compiler", 7, &src)
+    crate::progress::put_for_test(&b, "hgl-compiler", 7, &src)
         .await
         .unwrap();
     // A pin intent whose pull request is open: listed by the scan, no landing in flight.
-    crate::progress::write(
+    crate::progress::put_for_test(
         &b,
         "hgl-project",
         50,

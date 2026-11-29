@@ -4,6 +4,13 @@
 //! A holder that dies stops refreshing, and the lease expires after the bucket's `max_age`.
 //! Before each step the lock protects (the merge, `landed.log`, `main`) the holder confirms
 //! the lease is still its own ([`LandLock::confirm`]) and stops when it is not.
+//!
+//! A landing lock is also the landing record's fence (hgl-ai#123, the fencing design,
+//! section 1): once the lease is ours, `HGL_STATE/landing.<repo>.epoch` is written, and the
+//! sequence of that write is the holder's token. Every write of a record under
+//! `landing.<repo>.` asserts the token ([`LandLock::record_write`]) and takes the next one
+//! from its answer. A later holder's epoch moves the sequence, so every write of a former
+//! holder is refused by the store. The lease is the queue; the fence is the safety.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +35,24 @@ pub struct LandLock {
     shared: Arc<Shared>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
+    /// A landing lock's fence; `None` for another named lease.
+    fence: Option<Fence>,
+}
+
+/// The holder's fence over `landing.<repo>.`.
+struct Fence {
+    /// `landing.<repo>.`
+    prefix: String,
+    /// [`Bus::state_filter`] of `prefix`.
+    filter: String,
+    /// The sequence of the holder's last write under the filter; `None` once a write got
+    /// no answer, so it is unknown and nothing more is written (the design's retry rule 2).
+    token: std::sync::Mutex<Option<u64>>,
+}
+
+/// `landing.<repo>.epoch`: a landing lock's fence write.
+pub fn epoch_key(repo: &str) -> String {
+    format!("landing.{repo}.epoch")
 }
 
 /// The lease, shared by the holder's checks and the background refresher.
@@ -79,7 +104,57 @@ impl LandLock {
         Self::acquire_every(bus, name, holder, wait, REFRESH).await
     }
 
+    /// [`LandLock::acquire_named`] every `refresh`; a landing lock (`lock.land.<repo>`)
+    /// also writes its epoch and checks the hub fences, failing closed when it does not.
     pub(crate) async fn acquire_every(
+        bus: &Bus,
+        name: &str,
+        holder: &str,
+        wait: Duration,
+        refresh: Duration,
+    ) -> Result<LandLock> {
+        let mut lock = Self::lease_every(bus, name, holder, wait, refresh).await?;
+        let Some(repo) = name.strip_prefix("lock.land.") else {
+            return Ok(lock);
+        };
+        match Self::fence(bus, repo, holder).await {
+            Ok(f) => {
+                lock.fence = Some(f);
+                Ok(lock)
+            }
+            Err(e) => {
+                lock.release().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// The epoch of a landing lock just taken, then the hub's fence checked (nats-server
+    /// 2.11.0 or later, and a stale fenced write refused), before any record is read or
+    /// written.
+    async fn fence(bus: &Bus, repo: &str, holder: &str) -> Result<Fence> {
+        let prefix = format!("landing.{repo}.");
+        let filter = Bus::state_filter(&prefix);
+        let epoch = serde_json::json!({
+            "holder": holder,
+            "at": hgl_ai_proto::utc_now_stamp(),
+        })
+        .to_string();
+        let token = bus.state_put(&epoch_key(repo), &epoch).await?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        bus.fence_check(&filter, &format!("{prefix}probe{nanos}"))
+            .await?;
+        Ok(Fence {
+            prefix,
+            filter,
+            token: std::sync::Mutex::new(Some(token)),
+        })
+    }
+
+    async fn lease_every(
         bus: &Bus,
         name: &str,
         holder: &str,
@@ -115,7 +190,49 @@ impl LandLock {
             shared,
             stop: Some(stop),
             task: Some(task),
+            fence: None,
         })
+    }
+
+    /// Write `value` to the landing record `key` (`None`: delete it), fenced: only while no
+    /// other write under `landing.<repo>.` came since this holder's last. A refusal is
+    /// [`Error::LeaseLost`]: a later holder's epoch (or a manual write) moved the fence, and
+    /// nothing was written. Never retried; a write that got no answer leaves the token
+    /// unknown, so it is the error and every later write is refused too.
+    pub async fn record_write(&self, bus: &Bus, key: &str, value: Option<&str>) -> Result<()> {
+        let Some(f) = &self.fence else {
+            return Err(Error::Invalid(format!(
+                "{key}: {} is not a landing lock; a landing record is written only under one",
+                self.name
+            )));
+        };
+        if !key.starts_with(&f.prefix) || key == format!("{}epoch", f.prefix) {
+            return Err(Error::Invalid(format!(
+                "{key} is not a landing record under {}",
+                self.name
+            )));
+        }
+        let token = f.token.lock().expect("the token lock").take();
+        let Some(token) = token else {
+            return Err(Error::LeaseLost(format!(
+                "{}: an earlier fenced write got no answer, so the fence is unknown; stopped before writing {key}",
+                self.name
+            )));
+        };
+        match bus.fenced_write(key, value, &f.filter, token).await {
+            Ok(next) => {
+                *f.token.lock().expect("the token lock") = Some(next);
+                Ok(())
+            }
+            Err(e @ BusError::Fenced { .. }) => {
+                // The fence moved for good: leave the token unknown, nothing more written.
+                Err(Error::LeaseLost(format!(
+                    "{e}; the landing lock {} is another holder's (or the record was changed by hand)",
+                    self.name
+                )))
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn name(&self) -> &str {

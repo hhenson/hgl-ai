@@ -228,3 +228,167 @@ async fn a_hold_at_the_deadline_stops_the_landing() {
         .release()
         .await;
 }
+
+/// The landing fence (hgl-ai#123, the fencing design; review check I1): once a second
+/// holder has written its epoch, no write of the first under `landing.alpha.` succeeds,
+/// update, create of an absent record or delete; the second holder's do. Two connections,
+/// a one-second lease.
+#[tokio::test]
+async fn a_former_holder_is_fenced() {
+    let Some(h) = hub() else { return };
+    let (a, b) = (bus(&h).await, bus(&h).await);
+    a.provision_with(ProvisionOptions {
+        locks_max_age: Duration::from_secs(1),
+    })
+    .await
+    .unwrap();
+    let p = |head: &str| crate::progress::Progress::intent(head);
+    let first = LandLock::acquire_every(
+        &a,
+        "lock.land.alpha",
+        "first",
+        Duration::ZERO,
+        Duration::from_secs(100),
+    )
+    .await
+    .unwrap();
+    crate::progress::write(&a, &first, "alpha", 7, &p(HEAD))
+        .await
+        .unwrap();
+    // The lease expires; a second holder takes it and writes its epoch.
+    let second = LandLock::acquire(&b, "alpha", "second", Duration::from_secs(10))
+        .await
+        .unwrap();
+    let stale = [
+        crate::progress::write(&a, &first, "alpha", 7, &p(&"b".repeat(40))).await,
+        crate::progress::write(&a, &first, "alpha", 8, &p(HEAD)).await,
+        crate::progress::delete(&a, &first, "alpha", 7).await,
+    ];
+    for r in &stale {
+        assert!(matches!(r, Err(Error::LeaseLost(_))), "{r:?}");
+    }
+    let rec = crate::progress::read(&b, "alpha", 7)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.head, HEAD, "untouched");
+    assert_eq!(crate::progress::read(&b, "alpha", 8).await.unwrap(), None);
+    crate::progress::write(&b, &second, "alpha", 7, &p(&"c".repeat(40)))
+        .await
+        .unwrap();
+    crate::progress::delete(&b, &second, "alpha", 7)
+        .await
+        .unwrap();
+    assert_eq!(crate::progress::read(&b, "alpha", 7).await.unwrap(), None);
+    first.release().await;
+    second.release().await;
+}
+
+/// A landing lock writes its epoch and checks the fence (the probe leaves nothing); a
+/// record is written only under a landing lock and only under its own repository; a
+/// write made by hand under the filter stops the landing, and so does everything after.
+#[tokio::test]
+async fn record_writes_need_the_fence() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let lock = LandLock::acquire(&b, "alpha", "x", Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(
+        b.state_get(&crate::lock::epoch_key("alpha"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let keys = b.state_keys("landing.alpha.").await.unwrap();
+    assert_eq!(keys, ["landing.alpha.epoch"], "no probe left");
+    let p = crate::progress::Progress::intent(HEAD);
+    crate::progress::write(&b, &lock, "alpha", 7, &p)
+        .await
+        .unwrap();
+    let r = crate::progress::write(&b, &lock, "beta", 7, &p).await;
+    assert!(
+        matches!(r, Err(Error::Invalid(_))),
+        "another repository: {r:?}"
+    );
+    let other = LandLock::acquire_named(&b, "lock.bot.alpha.7", "x", Duration::ZERO)
+        .await
+        .unwrap();
+    let r = crate::progress::write(&b, &other, "alpha", 7, &p).await;
+    assert!(
+        matches!(r, Err(Error::Invalid(_))),
+        "not a landing lock: {r:?}"
+    );
+    other.release().await;
+    // A manual delete moves the fence: the landing stops, for good.
+    b.state_del(&crate::progress::key("alpha", 7))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let r = crate::progress::write(&b, &lock, "alpha", 7, &p).await;
+        assert!(matches!(r, Err(Error::LeaseLost(_))), "{r:?}");
+    }
+    lock.release().await;
+}
+
+/// `landed.log`: the line and the trim in one write, none when the line is there; two
+/// writers racing keep the line once. `main`: a value read after the revision it replaces;
+/// a write between the revision read and GitHub's answer makes it read both again.
+#[tokio::test]
+async fn landed_log_and_main_rules() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    store::put_latest(&b, state::KEY_LANDED, "l1\nl2\nl3\n")
+        .await
+        .unwrap();
+    let rev = b
+        .state_get(state::KEY_LANDED)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let has = |l: &str| l.lines().any(|x| x == "l4");
+    assert!(
+        store::append_once(&b, state::KEY_LANDED, "l4", 3, has)
+            .await
+            .unwrap()
+    );
+    let e = b.state_get(state::KEY_LANDED).await.unwrap().unwrap();
+    assert_eq!(
+        (e.value.as_str(), e.revision),
+        ("l2\nl3\nl4\n", rev + 1),
+        "one write"
+    );
+    assert!(
+        !store::append_once(&b, state::KEY_LANDED, "l4", 3, has)
+            .await
+            .unwrap()
+    );
+    let (x, y) = tokio::join!(
+        store::append_once(&b, state::KEY_LANDED, "l5", 10, |l: &str| l.contains("l5")),
+        store::append_once(&b, state::KEY_LANDED, "l5", 10, |l: &str| l.contains("l5")),
+    );
+    assert_eq!([x.unwrap(), y.unwrap()].iter().filter(|w| **w).count(), 1);
+    let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
+    assert_eq!(log.matches("l5").count(), 1, "{log}");
+    // `main`: the first reading is overtaken by a write made while it was read.
+    store::put_latest(&b, state::KEY_MAIN, "old").await.unwrap();
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    store::put_fresh(&b, state::KEY_MAIN, || async {
+        let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == 0 {
+            store::put_latest(&b, state::KEY_MAIN, "newer")
+                .await
+                .unwrap();
+        }
+        Ok(format!("reading {n}"))
+    })
+    .await
+    .unwrap();
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(
+        b.state_get(state::KEY_MAIN).await.unwrap().unwrap().value,
+        "reading 1",
+        "the reading made after the newer value"
+    );
+}
