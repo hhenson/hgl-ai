@@ -116,22 +116,41 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     Ok(EXIT_OK)
 }
 
+fn grant_warning(created: &[&str]) -> Option<String> {
+    (!created.is_empty()).then(|| {
+        format!(
+            "warning: created {}. If the deployed role grants predate these buckets, \
+         rerun `hgl-ai server install` on the hub to refresh the grants.",
+            created.join(" ")
+        )
+    })
+}
+
 pub async fn init(ctx: &Ctx) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
     let bus = connect(ctx).await?;
     let who = bus.who().to_string();
-    bus.provision_for(Default::default(), cfg.screen_controller()?.as_ref())
-        .await
-        .with_context(|| {
-            if who.ends_with("(admin)") || who == "shared token" {
-                "provisioning the hub".to_string()
-            } else {
-                format!(
-                    "provisioning the hub as {who}: it takes an admin hub user, \
+    let mut created = Vec::new();
+    let result = bus
+        .provision_reporting(
+            Default::default(),
+            cfg.screen_controller()?.as_ref(),
+            |bucket| created.push(bucket),
+        )
+        .await;
+    if let Some(warning) = grant_warning(&created) {
+        eprintln!("{warning}");
+    }
+    result.with_context(|| {
+        if who.ends_with("(admin)") || who == "shared token" {
+            "provisioning the hub".to_string()
+        } else {
+            format!(
+                "provisioning the hub as {who}: it takes an admin hub user, \
                  `HGL_AI_HUB_CREDENTIAL=~/.config/hgl-ai/hub-users/<hub>-admin.cred hgl-ai init`"
-                )
-            }
-        })?;
+            )
+        }
+    })?;
     // What an upgrade must undo too, the same on every provisioning path (hgl-ai#173):
     // the viewer's tree consumers.
     for line in hgl_ai_install::hub::upgrade_cleanup(&cfg)
@@ -226,6 +245,13 @@ fn host_line(h: &HostRecord) -> String {
 mod tests {
     use super::*;
     use hgl_ai_proto::{Family, Role, Runtime, Seat, SeatRecord};
+
+    #[test]
+    fn init_warns_when_granted_buckets_are_created_and_is_quiet_on_repeat() {
+        let warning = grant_warning(&[KV_VERDICTS]).unwrap();
+        assert!(warning.contains(KV_VERDICTS) && warning.contains("hgl-ai server install"));
+        assert_eq!(grant_warning(&[]), None);
+    }
 
     #[test]
     fn host_lines() {

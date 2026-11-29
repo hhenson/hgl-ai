@@ -719,10 +719,16 @@ impl Bus {
         bucket: &str,
     ) -> Result<&'a kv::Store> {
         cell.get_or_try_init(|| async {
-            self.js
-                .get_key_value(bucket)
-                .await
-                .map_err(|e| missing(&format!("bucket {bucket}"), e))
+            self.guarded(
+                &self.api_subject(&format!("STREAM.INFO.KV_{bucket}")),
+                async {
+                    self.js
+                        .get_key_value(bucket)
+                        .await
+                        .map_err(|e| missing(&format!("bucket {bucket}"), e))
+                },
+            )
+            .await
         })
         .await
     }
