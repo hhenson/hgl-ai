@@ -347,12 +347,11 @@ async fn in_progress_holds_a_note_past_ack_wait(layout: Layout) {
     );
     held[0].ack().await.unwrap();
 
-    // Without in_progress, the same wait lets it go to another fetch.
+    // Without in_progress, the waiting fetch receives the redelivery when ack_wait expires.
     bus.send(&note("claude", "w5", "abandoned turn"))
         .await
         .unwrap();
     let dropped = a.fetch(1, LONG).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(1600)).await;
     let again = b.fetch(1, LONG).await.unwrap();
     assert_eq!((again[0].seq, again[0].delivered), (dropped[0].seq, 2));
     again[0].ack().await.unwrap();

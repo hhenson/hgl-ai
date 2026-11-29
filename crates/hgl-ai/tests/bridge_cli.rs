@@ -1193,8 +1193,9 @@ fn pending_review_priority_orders_live_turns() {
     send("2", false);
     send("3", false);
     send("4", true);
-    // Allow the bridge to receive all three while the first turn is busy.
-    std::thread::sleep(Duration::from_secs(2));
+    until("all four reviews received", 20, &bridge_log, || {
+        bridge_log().matches("kind=review from=claude").count() == 4
+    });
     std::fs::write(release, "go").unwrap();
     until("four turns", 60, &bridge_log, || {
         std::fs::read_to_string(&calls).is_ok_and(|s| s.lines().count() == 4)
