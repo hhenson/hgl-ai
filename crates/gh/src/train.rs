@@ -75,6 +75,7 @@ pub enum Operation {
     Review,
     Leave,
     Retire,
+    Moved,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -922,7 +923,7 @@ pub async fn adopt_author<G: crate::exec::Gh>(
             "train head changed before author adoption".into(),
         ));
     }
-    if !history::author_merge_valid(url, &car.own, &pr.head, ahead).await? {
+    if !history::author_merge_valid(url, &car.own, &car.head, &pr.head, ahead).await? {
         return Ok(false);
     }
     // Confirm the current head again after fetching Git history, before recording it.
@@ -1247,6 +1248,110 @@ pub async fn retire_inactive<G: crate::exec::Gh>(
     Ok(())
 }
 
+/// A changed branch that is not the requested merge leaves the train without
+/// rewriting the author's branch. Following cars must be rebuilt.
+#[allow(clippy::too_many_arguments)]
+pub async fn retire_moved<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    index: usize,
+) -> Result<()> {
+    use hgl_ai_proto::{Kind, Note};
+    key(repo)?;
+    if lock.name() != hgl_ai_proto::land_lock_key(repo) {
+        return Err(Error::Invalid("wrong landing lock for train".into()));
+    }
+    if index == 0 {
+        return Err(Error::Invalid(
+            "front car cannot leave until its landing state is checked".into(),
+        ));
+    }
+    let car = snapshot
+        .train
+        .cars
+        .get(index)
+        .cloned()
+        .ok_or_else(|| Error::Invalid("train car missing".into()))?;
+    hgl_ai_proto::check_head(&car.head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    let pr = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
+    hgl_ai_proto::check_head(&pr.head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    if pr.state != "open" || pr.draft || pr.merged || pr.head == car.head {
+        return Err(Error::Invalid(
+            "train car state changed before removal".into(),
+        ));
+    }
+    if let Some(p) = &snapshot.train.pending {
+        if p.op != Operation::Moved
+            || p.pr != car.pr
+            || p.from != car.head
+            || p.to != pr.head
+            || p.notes.len() != 1
+        {
+            return Err(Error::Invalid("another train operation is pending".into()));
+        }
+    } else {
+        let behind = following_summary(&snapshot.train.cars[index + 1..]);
+        let body = format!(
+            "[{}] Train: {}#{} left after its branch changed.\n\nCars to rebuild: {}.\n",
+            settings.controller_runtime, repo, car.pr, behind
+        );
+        let mut note = Note::new(
+            settings.controller.clone(),
+            settings.controller.clone(),
+            Kind::Note,
+            body,
+        );
+        note.repo = Some(repo.to_string());
+        note.issue = car.pr;
+        note.head = Some(pr.head.clone());
+        snapshot.train.pending = Some(Pending {
+            op: Operation::Moved,
+            pr: car.pr,
+            from: car.head.clone(),
+            to: pr.head.clone(),
+            notes: vec![note],
+            result: None,
+            tree: None,
+        });
+        write(bus, repo, lock, snapshot).await?;
+    }
+    let latest = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
+    if latest.head != pr.head || latest.state != "open" || latest.draft {
+        return Err(Error::Invalid("train branch changed before removal".into()));
+    }
+    if crate::intent::hold_now(bus).await?.is_some() {
+        return Err(Error::Locked(
+            "train deferred while GitHub is on hold".into(),
+        ));
+    }
+    lock.confirm("train changed car note").await?;
+    bus.send(
+        &snapshot
+            .train
+            .pending
+            .as_ref()
+            .expect("intent recorded")
+            .notes[0],
+    )
+    .await?;
+    snapshot.train.cars.remove(index);
+    for following in &mut snapshot.train.cars[index..] {
+        following.rebuild = true;
+    }
+    snapshot.train.left.push(Left {
+        pr: car.pr,
+        why: "head changed".into(),
+        at: hgl_ai_proto::utc_now_stamp(),
+    });
+    snapshot.train.pending = None;
+    write(bus, repo, lock, snapshot).await?;
+    Ok(())
+}
+
 /// Settle a previously recorded operation before the train makes another decision.
 /// Returns false when there is no pending operation.
 pub async fn resume<G: crate::exec::Gh>(
@@ -1290,6 +1395,7 @@ pub async fn resume<G: crate::exec::Gh>(
             sendback(gh, settings, bus, repo, lock, snapshot, index, &pending.to).await?
         }
         Operation::Review => request_review(gh, settings, bus, repo, lock, snapshot, index).await?,
+        Operation::Moved => retire_moved(gh, settings, bus, repo, lock, snapshot, index).await?,
         Operation::Retire => {
             retire_inactive(gh, settings, bus, repo, lock, snapshot, index).await?
         }
@@ -1373,17 +1479,29 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             let info = infos
                 .iter()
                 .find(|i| i.row.repo == repo && i.row.number == car.pr);
-            if !dry_run
-                && car.asked.is_some()
-                && let Some(info) = info
-                && adopt_author(gh, settings, bus, repo, lock, snapshot, index, info, url).await?
-            {
-                lines.push(format!("#{}: adopted author merge", car.pr));
+            let merge_only = match &car.asked {
+                Some(ahead) => {
+                    history::author_merge_valid(url, &car.own, &car.head, &pr.head, ahead).await?
+                }
+                None => false,
+            };
+            if merge_only {
+                if !dry_run
+                    && let Some(info) = info
+                    && adopt_author(gh, settings, bus, repo, lock, snapshot, index, info, url)
+                        .await?
+                {
+                    lines.push(format!("#{}: adopted author merge", car.pr));
+                } else {
+                    lines.push(format!("#{}: waiting for author Ready", car.pr));
+                }
+            } else if index == 0 {
+                lines.push(format!("#{}: front landing state must be checked", car.pr));
+            } else if dry_run {
+                lines.push(format!("#{}: would leave after branch change", car.pr));
             } else {
-                lines.push(format!(
-                    "#{}: head changed; awaiting verified author response",
-                    car.pr
-                ));
+                retire_moved(gh, settings, bus, repo, lock, snapshot, index).await?;
+                lines.push(format!("#{}: left after branch change", car.pr));
             }
             break;
         }

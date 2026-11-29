@@ -177,8 +177,14 @@ pub async fn predict_chain(
 
 /// A merge-only author response retains own, contains the requested predecessor,
 /// and introduces no non-merge commits outside that predecessor's history.
-pub async fn author_merge_valid(url: &str, own: &str, head: &str, ahead: &str) -> Result<bool> {
-    for sha in [own, head, ahead] {
+pub async fn author_merge_valid(
+    url: &str,
+    own: &str,
+    from: &str,
+    head: &str,
+    ahead: &str,
+) -> Result<bool> {
+    for sha in [own, from, head, ahead] {
         hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     }
     let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
@@ -206,13 +212,14 @@ pub async fn author_merge_valid(url: &str, own: &str, head: &str, ahead: &str) -
             "--",
             url,
             own,
+            from,
             head,
             ahead,
         ],
         None,
     )
     .await?;
-    for parent in [own, ahead] {
+    for parent in [own, from, ahead] {
         match run(path, &["merge-base", "--is-ancestor", parent, head], None)
             .await?
             .status
@@ -575,13 +582,28 @@ mod tests {
         let merged = repo.git(&["rev-parse", "HEAD"]);
         let url = repo.0.path().to_str().unwrap();
         assert!(
-            author_merge_valid(url, &own, &merged, &ahead)
+            author_merge_valid(url, &own, &own, &merged, &ahead)
                 .await
                 .unwrap()
         );
-        assert!(!author_merge_valid(url, &own, &own, &ahead).await.unwrap());
+        assert!(
+            !author_merge_valid(url, &own, &own, &own, &ahead)
+                .await
+                .unwrap()
+        );
         let extra = repo.commit("extra", "extra");
-        assert!(!author_merge_valid(url, &own, &extra, &ahead).await.unwrap());
+        assert!(
+            !author_merge_valid(url, &own, &own, &extra, &ahead)
+                .await
+                .unwrap()
+        );
+        // Both own and ahead are ancestors of merged, but it has discarded the
+        // expected previous head: an unauthorized force-push must not be adopted.
+        assert!(
+            !author_merge_valid(url, &own, &extra, &merged, &ahead)
+                .await
+                .unwrap()
+        );
     }
     #[tokio::test]
     async fn dry_run_predicts_conflict_against_synthetic_car_ahead() {

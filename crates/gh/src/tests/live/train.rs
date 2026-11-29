@@ -1292,3 +1292,53 @@ async fn three_car_step_builds_then_detects_conflict_after_restart() {
     assert!(!second.calls().iter().any(|c| c.contains("-X POST")));
     lock.release().await;
 }
+
+#[tokio::test]
+async fn changed_nonfront_car_leaves_without_rewriting_its_branch() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let old = "a".repeat(40);
+    let new = "b".repeat(40);
+    let pr=serde_json::json!({"number":2,"state":"open","head":{"sha":new,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+    let gh = FakeGh::default().on("pulls/2", &pr);
+    let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    for pr in 1..=3 {
+        snap.train.cars.push(train::Car {
+            pr,
+            own: old.clone(),
+            head: old.clone(),
+            ready_at: "20261129T000000Z".into(),
+            ahead: None,
+            merge: None,
+            asked: None,
+            asked_at: None,
+            review_asked: None,
+            rebuild: false,
+            unproven: false,
+            tool_merges: vec![],
+        });
+    }
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    train::retire_moved(&gh, &s, &b, "alpha", &lock, &mut snap, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        snap.train
+            .cars
+            .iter()
+            .map(|c| (c.pr, c.rebuild))
+            .collect::<Vec<_>>(),
+        [(1, false), (3, true)]
+    );
+    assert_eq!(snap.train.left[0].why, "head changed");
+    assert!(
+        !gh.calls()
+            .iter()
+            .any(|c| c.contains("-X POST") || c.contains("-X PATCH"))
+    );
+    lock.release().await;
+}
