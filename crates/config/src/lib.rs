@@ -60,10 +60,15 @@ pub struct Config {
     pub limits: Limits,
     #[serde(default)]
     pub github: Github,
+    #[serde(default, skip_serializing_if = "Precheck::is_default")]
+    pub precheck: Precheck,
     #[serde(default = "default_models")]
     pub models: BTreeMap<Family, TierModels>,
     #[serde(default, rename = "seat")]
     pub seats: Vec<SeatConfig>,
+    /// Tool-free controller screen, served by `bridge run --seat screen`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<Screen>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<Server>,
     /// The owner's console (hub host only; docs/owner.md).
@@ -78,6 +83,30 @@ pub struct Config {
     pub server_user: Option<ServerUser>,
     #[serde(default, skip_serializing_if = "Builder::is_default")]
     pub builder: Builder,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Precheck {
+    /// Local seats whose primary model bindings run the judgement rules.
+    pub models: Vec<Seat>,
+    /// Reserved for coordinator enforcement. The judgement command always records only.
+    pub shadow: bool,
+}
+
+impl Default for Precheck {
+    fn default() -> Self {
+        Self {
+            models: Vec::new(),
+            shadow: true,
+        }
+    }
+}
+
+impl Precheck {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// The OS user the hub, coordinator and console run as (docs/install.md).
@@ -205,6 +234,9 @@ pub struct Github {
         skip_serializing_if = "github::is_controller"
     )]
     pub controller: String,
+    /// Attach the screen's durable inbox to this controller's note subjects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_intake: Option<Seat>,
     /// How long the oldest unread controller note may wait before the coordinator alerts.
     #[serde(
         default = "default_controller_inbox_overdue",
@@ -335,6 +367,7 @@ impl Default for Github {
             review_bot: github::review_bot(),
             note_authors: Vec::new(),
             controller: github::controller(),
+            screen_intake: None,
             controller_inbox_overdue: default_controller_inbox_overdue(),
             coord_seat: github::coord_seat(),
             coord_interval: github::coord_interval(),
@@ -426,6 +459,33 @@ pub struct SeatConfig {
     /// without it a controller is interactive (PROTO-6). Only for role `controller`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub headless: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Screen {
+    pub credential_file: String,
+    #[serde(default = "screen_bindings")]
+    pub bindings: Vec<Binding>,
+}
+
+fn screen_bindings() -> Vec<Binding> {
+    vec![
+        Binding {
+            runtime: Runtime::Codex,
+            family: None,
+            tier: None,
+            model: Some("gpt-6.1-terra".into()),
+            effort: Some("low".into()),
+        },
+        Binding {
+            runtime: Runtime::Claude,
+            family: None,
+            tier: Some(Tier::Fast),
+            model: None,
+            effort: None,
+        },
+    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -595,8 +655,10 @@ impl Config {
             paths: Paths::default(),
             limits: Limits::default(),
             github: Github::default(),
+            precheck: Precheck::default(),
             models: default_models(),
             seats: Vec::new(),
+            screen: None,
             server: None,
             console: None,
             slack: None,
@@ -702,7 +764,35 @@ impl Config {
                     .map_err(|e| ConfigError::Invalid(format!("seat {}: {e}", s.name)))?;
             }
         }
+        let mut precheck = std::collections::BTreeSet::new();
+        for seat in &self.precheck.models {
+            if !seen.contains(seat) || !precheck.insert(seat) {
+                return Err(ConfigError::Invalid(format!(
+                    "precheck.models: {seat} must name a configured seat once"
+                )));
+            }
+        }
         self.controller()?;
+        if self
+            .github
+            .screen_intake
+            .as_ref()
+            .is_some_and(|s| !s.is_screen())
+        {
+            return Err(ConfigError::Invalid(
+                "github.screen_intake: expected `screen`".into(),
+            ));
+        }
+        if let Some(screen) = &self.screen {
+            if screen.credential_file.trim().is_empty() || screen.bindings.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "screen needs a credential file and at least one binding".into(),
+                ));
+            }
+            for binding in &screen.bindings {
+                self.resolve(binding).map_err(ConfigError::Invalid)?;
+            }
+        }
         github::validate_pins(&self.github.pins).map_err(ConfigError::Invalid)?;
         github::validate_gates(&self.github.gate, &self.github.spec_repos)
             .map_err(ConfigError::Invalid)?;
@@ -784,6 +874,15 @@ impl Config {
             return Err(invalid(format!("`{s}` is reserved by the protocol")));
         }
         Ok(s)
+    }
+
+    /// Whose original inbox subjects the shadow screen receives.
+    pub fn screen_controller(&self) -> Result<Option<Seat>> {
+        self.github
+            .screen_intake
+            .as_ref()
+            .map(|_| self.controller())
+            .transpose()
     }
 
     pub fn controller_inbox_overdue(&self) -> Duration {

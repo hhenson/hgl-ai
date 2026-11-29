@@ -24,6 +24,10 @@ Open decisions are issues in this repository.
   pins. Judges receipts, adds a few probes of its own, sends back or approves,
   lands one change at a time against the current `main`, and updates `main`
   and `landed.log`.
+- **Screen** (seat and hub role `screen`). The bridge checks a fast model's
+  shadow decisions against active rules, the note kind, the sender role and
+  the decision log. It forwards sensitive or uncertain notes and records
+  would-be closes and answers. Only the controller receives a digest.
 - **ROLE-3 — Triage** (seat `triage`). Owns intake: labels and slices new
   issues, folds duplicates, keeps the claimable backlog ordered, and batches
   questions for the owner into one labelled list. Gives every task its class

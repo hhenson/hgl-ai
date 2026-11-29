@@ -340,7 +340,7 @@ pub(crate) async fn gh_client(cfg: &hgl_ai_config::Config) -> anyhow::Result<GhC
     Ok(gh)
 }
 
-fn configured_gh(cfg: &hgl_ai_config::Config) -> anyhow::Result<GhCli> {
+pub(super) fn configured_gh(cfg: &hgl_ai_config::Config) -> anyhow::Result<GhCli> {
     Ok(match &cfg.github.token_file {
         Some(p) => GhCli::default()
             .with_token_file(&hgl_ai_config::expand(p)?)

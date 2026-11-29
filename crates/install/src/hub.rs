@@ -353,7 +353,10 @@ impl Hub for BusHub {
 
     /// Then [`upgrade_cleanup`]; a failure there fails the provisioning.
     async fn provision(&self, cfg: &Config) -> Result<(), BusError> {
-        Bus::connect(cfg).await?.provision().await?;
+        Bus::connect(cfg)
+            .await?
+            .provision_for(Default::default(), cfg.screen_controller()?.as_ref())
+            .await?;
         for line in upgrade_cleanup(cfg).await.map_err(BusError::Nats)? {
             eprintln!("{line}");
         }

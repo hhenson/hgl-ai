@@ -145,6 +145,7 @@ pub struct Settings {
     /// Logins whose comments are read as note comments: `github.note_authors` and `owner`.
     pub note_authors: Vec<String>,
     pub controller: Seat,
+    pub(crate) screen_intake: bool,
     pub coord_seat: Seat,
     pub coord_interval: Duration,
     pub hold_below: u64,
@@ -236,6 +237,7 @@ impl Settings {
                 .cloned()
                 .collect(),
             controller,
+            screen_intake: g.screen_intake.is_some(),
             coord_seat,
             coord_interval: dur("github.coord_interval", &g.coord_interval)?,
             hold_below: g.hold_below,
