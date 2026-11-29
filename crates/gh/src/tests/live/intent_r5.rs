@@ -5,6 +5,9 @@
 use super::*;
 use crate::lock::LandLock;
 
+#[path = "intent_r5_257.rs"]
+mod r257;
+
 async fn fault(b: &Bus, what: &str, on: bool) {
     let key = format!("test.fault.{what}");
     if on {
@@ -1486,27 +1489,37 @@ async fn r11_partial_keeps_the_approval() {
     assert_eq!(l.outcome.to_json()["approved"], true);
 }
 
-/// The bot's thread on 7f7a88d: a fresh intent whose request GitHub answered `failed`
-/// with its id, the pull request still open: deleted (row 6); a recovered one is kept.
+/// r5's finding 8 on #257 (its probe `failed_success_response_no_poll`, inverted): a
+/// request GitHub answered with success and `failed` for an id is accepted as that id, not
+/// refused: the fresh intent is kept `sent` with the id, and only that id's poll failing,
+/// the pull request read open after it, deletes it (row 6). The bot's thread on 7f7a88d
+/// had it deleted with no poll.
 #[tokio::test]
 async fn a_fresh_intent_whose_request_failed_at_once_goes() {
     let Some((_h, b, s)) = setup().await else {
         return;
     };
-    let failed = r#"{"status":"failed","details":{"uuid":"u-9","message":"conflict"}}"#;
+    let failed = r#"{"status":"failed","details":{"uuid":"u-1","message":"conflict"}}"#;
+    // No poll answer: the id is asked about until the deadline; the intent kept.
     let gh = scripted(answer(true, failed, ""), None, &open());
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+        .await
+        .unwrap();
+    assert_eq!(l.outcome.kind(), G::Wait, "{}", l.outcome.line);
+    let p = record(&b).await.expect("kept: only a poll retires it");
+    assert_eq!((p.sent, p.uuid.as_deref()), (true, Some("u-1")));
+    assert!(
+        gh.calls().iter().any(|c| c.contains("merge-async/u-1")),
+        "polled: {:?}",
+        gh.calls()
+    );
+    // Its poll says failed, the pull request open: deleted.
+    let gh = scripted(answer(true, failed, ""), Some(failed), &open());
     let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
         .await
         .unwrap();
     assert_eq!(l.outcome.kind(), G::Blocked, "{}", l.outcome.line);
     assert!(record(&b).await.is_none(), "{}", l.outcome.line);
-    let recovered = Progress::intent(HEAD);
-    put(&b, &recovered).await;
-    let gh = scripted(answer(true, failed, ""), None, &open());
-    land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
-        .await
-        .unwrap();
-    assert_eq!(record(&b).await, Some(recovered), "recovered: kept");
 }
 
 /// r5 at 7f7a88d, finding 13: a holder whose lease a successor took before the landed

@@ -59,6 +59,11 @@ pub struct Progress {
     /// hub drops the copies (PROTO-9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes_at: Option<String>,
+    /// The `landed` notes' and comment's body as first made: a resend carries it, not one
+    /// made again from a title that may have changed, so its message ids and the comment's
+    /// first line stay (r5's finding 14 on #257).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_body: Option<String>,
     pub updated_at: String,
 }
 
@@ -76,6 +81,7 @@ impl Progress {
             branch: None,
             pins: false,
             notes_at: None,
+            landed_body: None,
             updated_at: hgl_ai_proto::utc_now_stamp(),
         }
     }
@@ -141,8 +147,19 @@ pub fn key(repo: &str, pr: u64) -> String {
 pub async fn read(bus: &Bus, repo: &str, pr: u64) -> Result<Option<Progress>> {
     #[cfg(test)]
     fault(bus, "read").await?;
-    let Some(e) = bus.state_get(&key(repo, pr)).await? else {
-        return Ok(None);
+    let e = match bus.state_get(&key(repo, pr)).await {
+        Ok(Some(e)) => e,
+        Ok(None) => return Ok(None),
+        // Obtained, but its bytes are not UTF-8: unreadable as malformed JSON is (row 17),
+        // not a failed read (r5's finding 15 on #257). A store failure stays the error.
+        Err(hgl_ai_bus::BusError::Undecodable { .. }) => {
+            tracing::warn!(
+                "{}: a landing record that is not UTF-8; left as it is",
+                key(repo, pr)
+            );
+            return Ok(Some(Progress::default()));
+        }
+        Err(e) => return Err(e.into()),
     };
     match serde_json::from_str(&e.value) {
         Ok(p) => Ok(Some(p)),
@@ -244,6 +261,15 @@ fn log_merges<'a>(log: &'a str, repo: &'a str, pr: u64) -> impl Iterator<Item = 
         let w: Vec<&str> = l.split_whitespace().collect();
         (w.len() >= 4 && w[1] == repo && w[2] == number).then(|| w[3])
     })
+}
+
+/// [`log_merges_of`] over the hub's `landed.log`.
+pub async fn logged_merges(bus: &Bus, repo: &str, pr: u64) -> Result<Vec<String>> {
+    Ok(bus
+        .state_get(state::KEY_LANDED)
+        .await?
+        .map(|e| log_merges_of(&e.value, repo, pr))
+        .unwrap_or_default())
 }
 
 /// [`log_has`] over the hub's `landed.log`.

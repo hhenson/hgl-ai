@@ -1647,7 +1647,8 @@ impl crate::exec::Gh for LeaseRace {
 /// the merge request and the next holder acts on the record. The former holder confirms
 /// the lease after the read and, having lost it, writes nothing: refused, it does not
 /// delete the next holder's intent; merged, it does not recreate a record the next holder
-/// finished and removed.
+/// finished and removed. GitHub reported the merge (not refused): the merge is evidenced,
+/// so it is PARTIAL naming the lost lock, not a bare error (r5's finding 13 on #257).
 #[tokio::test]
 async fn a_lease_lost_during_the_read_back_writes_nothing() {
     for refused in [true, false] {
@@ -1707,12 +1708,30 @@ async fn a_lease_lost_during_the_read_back_writes_nothing() {
             gh.raced.load(std::sync::atomic::Ordering::SeqCst),
             "refused {refused}: the race ran"
         );
-        assert!(
-            matches!(&r, Err(Error::LeaseLost(m))
-                if m.ends_with("stopped before recording the merge request's result for alpha #7")),
-            "refused {refused}: {:?}",
-            r.as_ref().map(|l| l.outcome.line.clone())
-        );
+        if refused {
+            assert!(
+                matches!(&r, Err(Error::LeaseLost(m))
+                    if m.ends_with("stopped before recording the merge request's result for alpha #7")),
+                "refused {refused}: {:?}",
+                r.as_ref().map(|l| l.outcome.line.clone())
+            );
+        } else {
+            let l = r.as_ref().expect("evidenced: an outcome");
+            assert_eq!(
+                l.outcome.kind(),
+                crate::gate::Kind::Partial,
+                "{}",
+                l.outcome.line
+            );
+            assert!(
+                l.outcome
+                    .line
+                    .contains("stopped before recording the merge request's result")
+                    && l.outcome.line.contains("the landing lock was lost"),
+                "{}",
+                l.outcome.line
+            );
+        }
         assert_eq!(posts(&gh.gh, "pulls/7/merge-async"), 1, "refused {refused}");
         let rec = crate::progress::read(&a, "alpha", 7).await.unwrap();
         if refused {
@@ -2069,7 +2088,8 @@ impl crate::exec::Gh for RecordRace {
 
 /// r5's finding 2 on #252: the record replaced by one for head B during the merge request
 /// for A, then the read back failing. Under the fence (part c) the foreign write stops the
-/// landing: an error, no outcome to approve, B's record left as written.
+/// landing, B's record left as written. GitHub reported A merged, so the outcome is
+/// PARTIAL about A, naming the lost lock (r5's finding 13 on #257), never about B.
 #[tokio::test]
 async fn a_record_replaced_during_the_merge_is_not_approved() {
     let Some(h) = hub() else { return };
@@ -2090,7 +2110,20 @@ async fn a_record_replaced_during_the_merge_is_not_approved() {
         gh.raced.load(std::sync::atomic::Ordering::SeqCst),
         "the race ran"
     );
-    assert!(matches!(r, Err(Error::LeaseLost(_))), "{r:?}");
+    let l = r.expect("evidenced: an outcome");
+    assert_eq!(
+        l.outcome.kind(),
+        crate::gate::Kind::Partial,
+        "{}",
+        l.outcome.line
+    );
+    assert_eq!(l.outcome.head(), HEAD, "about A, the head that passed");
+    assert!(
+        l.outcome.line.contains("is fenced")
+            && l.outcome.line.contains("the landing lock was lost"),
+        "{}",
+        l.outcome.line
+    );
     let rec = crate::progress::read(&b, "alpha", 7)
         .await
         .unwrap()

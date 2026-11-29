@@ -15,11 +15,11 @@ use serde_json::{Value, json};
 
 use crate::exec::{self, Gh};
 use crate::gate::{self, Kind, Outcome};
-use crate::guard::Guard;
+use crate::guard::{Checked, Guard};
 use crate::intent::Lander;
 use crate::land::{self, LandOpts};
 use crate::landing::{self, Found, Verdict};
-use crate::progress;
+use crate::progress::{self, Progress};
 use crate::{Error, Result, Settings, invalid, short};
 
 #[derive(Debug, Clone)]
@@ -250,12 +250,29 @@ pub async fn sync<G: Gh>(
     o: &PinOpts,
     dry_run: bool,
 ) -> Result<Synced> {
-    let r = sync_pins(gh, s, bus, o, dry_run).await?;
+    // The hold read before every GitHub call, a dry run's and the plan's reads included
+    // (r5's finding 10 on #257); a stopped call stops the sync: HOLD.
+    let checked = Checked::new(gh, Guard::new(bus, None));
+    let r = match sync_pins(gh, &checked, s, bus, o, dry_run).await {
+        Err(Error::Held { until, before }) => {
+            return Ok(Synced::NotLanded(Outcome::new(
+                Kind::Hold,
+                format!(
+                    "{}: hold until {until}; stopped before {before}; the pins are not synced HOLD",
+                    s.wrapper
+                ),
+                true,
+                "",
+            )));
+        }
+        r => r?,
+    };
     if let (Some(b), false, Synced::Current(_) | Synced::Landed(_)) = (bus, dry_run, &r) {
+        // Each source once; a failure (a fenced or failed write, the lock, a read) is the
+        // sync's, at once: nothing more is written (r5's finding 1 on #257).
         for repo in s.pin_sources() {
-            match discharge(gh, s, b, repo, o.timeout).await {
-                Ok(lines) => lines.iter().for_each(|l| eprintln!("{l}")),
-                Err(e) => eprintln!("{repo}: the records that owe the pins are kept ({e})"),
+            for l in discharge(gh, s, b, repo, o.timeout).await? {
+                eprintln!("{l}");
             }
         }
     }
@@ -265,7 +282,10 @@ pub async fn sync<G: Gh>(
 /// The fencing design, section 4: each record of `repo` that is finished but for the pins
 /// is discharged under `repo`'s landing lock: `PINS` marked on evidence read now (the
 /// wrapper's `main` pins `repo` at the record's merge or a descendant), then retired when
-/// the stored record says it may go. Nothing is done (no lock taken) when none owes them.
+/// the stored record says it may go. A record marked before a crash is retired (r5's
+/// finding 4 on #257). Nothing is done (no lock taken) when none owes them. Only a valid
+/// Merged record of the controller's with every step done, whose merge `landed.log` does
+/// not contradict, is marked or retired (rows 16 to 18; r5's finding 3).
 pub(crate) async fn discharge<G: Gh>(
     gh: &G,
     s: &Settings,
@@ -282,7 +302,7 @@ pub(crate) async fn discharge<G: Gh>(
         };
         if progress::read(bus, repo, n)
             .await?
-            .is_some_and(|p| p.pins && !p.has(progress::PINS) && p.merge().is_some())
+            .is_some_and(|p| dischargeable(&p))
         {
             owing.push(n);
         }
@@ -293,29 +313,38 @@ pub(crate) async fn discharge<G: Gh>(
     let who = crate::lock::holder(s, &format!("pins sync: discharge {repo}"));
     let lock = crate::lock::LandLock::acquire(bus, repo, &who, wait).await?;
     let r = async {
-        let gh = &crate::guard::Checked::new(gh, Guard::new(Some(bus), Some(&lock)));
+        let gh = &Checked::new(gh, Guard::new(Some(bus), Some(&lock)));
         let mut lines = Vec::new();
         for n in owing {
-            // Read again under this lock's epoch.
+            // Read again under this lock's epoch, `landed.log` with it.
             let Some(mut p) = progress::read(bus, repo, n).await? else {
                 continue;
             };
-            let Some(merge) = p.merge().map(String::from) else {
-                continue;
-            };
-            if !p.pins || p.has(progress::PINS) {
+            if !dischargeable(&p) {
                 continue;
             }
-            if !pinned_at(gh, s, repo, &merge).await? {
+            let merge = p.merge().map(String::from).unwrap_or_default();
+            let logged = progress::logged_merges(bus, repo, n).await?;
+            if logged.iter().any(|m| !m.eq_ignore_ascii_case(&merge)) {
                 lines.push(format!(
-                    "{repo} #{n}: the {} pins are not at {} yet; its record still owes them",
-                    s.wrapper,
+                    "{repo} #{n}: {} has it merged as another commit than its record's {}; left as it is",
+                    crate::state::KEY_LANDED,
                     short(&merge)
                 ));
                 continue;
             }
-            p.mark(progress::PINS);
-            crate::intent::step(bus, &lock, repo, n, &p).await?;
+            if !p.has(progress::PINS) {
+                if !pinned_at(gh, s, repo, &merge).await? {
+                    lines.push(format!(
+                        "{repo} #{n}: the {} pins are not at {} yet; its record still owes them",
+                        s.wrapper,
+                        short(&merge)
+                    ));
+                    continue;
+                }
+                p.mark(progress::PINS);
+                crate::intent::step(bus, &lock, repo, n, &p).await?;
+            }
             match crate::intent::retire(bus, &lock, repo, n).await? {
                 crate::intent::Retired::Deleted => lines.push(format!(
                     "{repo} #{n}: the {} pins are at {}; its landing is finished",
@@ -335,16 +364,39 @@ pub(crate) async fn discharge<G: Gh>(
     r
 }
 
+/// A record [`discharge`] may mark or retire: a valid Merged record (row 17), the
+/// controller's (row 16: `gh pins sync` and `gh land` are its commands), owing the pins, every
+/// other step done.
+fn dischargeable(p: &Progress) -> bool {
+    p.pins && p.by == Lander::Controller && crate::intent::finished_but_pins(p)
+}
+
 /// Whether the wrapper's `main` pins `repo` at `merge` or a descendant: every pin whose
-/// source is `repo`, read now (a submodule pin equal to `merge`, or one GitHub compares as
-/// `identical` to or `ahead` of it).
+/// source is `repo`, read at one commit of the wrapper's `main` (read once, so every path
+/// is of the same revision: r5's finding 6 on #257). A submodule pin equal to `merge`, or one
+/// GitHub compares as `identical` to or `ahead` of it; every commit a full id, or it is no
+/// evidence.
 async fn pinned_at<G: Gh>(gh: &G, s: &Settings, repo: &str, merge: &str) -> Result<bool> {
+    if hgl_ai_proto::check_head(merge).is_err() {
+        return Ok(false);
+    }
+    let at = gate::main_head(gh, s, &s.wrapper).await?;
+    if hgl_ai_proto::check_head(&at).is_err() {
+        return Err(invalid(format!(
+            "{} main is not a commit id: {:?}",
+            s.wrapper,
+            at.chars().take(40).collect::<String>()
+        )));
+    }
     let mut any = false;
     for p in s.pins.iter().filter(|p| p.repo.as_deref() == Some(repo)) {
         any = true;
-        let Some(sha) = submodule_at(gh, s, &s.wrapper, &p.path, "main").await? else {
+        let Some(sha) = submodule_at(gh, s, &s.wrapper, &p.path, &at).await? else {
             return Ok(false);
         };
+        if hgl_ai_proto::check_head(&sha).is_err() {
+            return Ok(false);
+        }
         if sha.eq_ignore_ascii_case(merge) {
             continue;
         }
@@ -361,8 +413,11 @@ async fn pinned_at<G: Gh>(gh: &G, s: &Settings, repo: &str, merge: &str) -> Resu
     Ok(any)
 }
 
+/// `gh` checks the hold before each of the sync's own calls; `raw` is given to `land`, which
+/// checks its own (and must not wrap a wrapped runner again: `land` calls back here).
 async fn sync_pins<G: Gh>(
-    gh: &G,
+    raw: &G,
+    gh: &Checked<'_, G>,
     s: &Settings,
     bus: Option<&Bus>,
     o: &PinOpts,
@@ -414,7 +469,7 @@ async fn sync_pins<G: Gh>(
                 )));
             }
             let l = Box::pin(land::land(
-                gh,
+                raw,
                 s,
                 b,
                 &s.wrapper,
@@ -572,7 +627,7 @@ async fn sync_pins<G: Gh>(
         Err(e) => return Err(e),
     };
     let l = land::land(
-        gh,
+        raw,
         s,
         bus,
         &s.wrapper,
@@ -632,7 +687,11 @@ async fn unsettled<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Option<Outc
         Err(e) => return Err(e),
     };
     let r = async {
-        let u = unfinished(gh, s, bus, Some(&lock)).await?;
+        let u = match unfinished(gh, s, bus, Some(&lock)).await {
+            Ok(u) => u,
+            Err(Error::LeaseLost(m)) => return Ok(wait(m)),
+            Err(e) => return Err(e),
+        };
         if let Some(o) = u.stopped {
             return Ok(Some(o));
         }
@@ -680,6 +739,9 @@ pub(crate) async fn unfinished<G: Gh>(
     bus: &Bus,
     lock: Option<&crate::lock::LandLock>,
 ) -> Result<Unfinished> {
+    // Every read after the hold and, with the lock, the lease check (r5's finding 10 on
+    // #257): a lost lease stops the scan, its reads included.
+    let gh = &Checked::new(gh, Guard::new(Some(bus), lock));
     let prefix = progress::key(&s.wrapper, 0);
     let prefix = prefix.trim_end_matches('0');
     let mut out = Unfinished::default();
@@ -709,6 +771,10 @@ pub(crate) async fn unfinished<G: Gh>(
             return Ok(out);
         }
         let a = landing::assess(gh, s, Some(bus), &s.wrapper, n, &p.head).await;
+        if let Verdict::Unread(Error::Held { until, .. }) = &a.verdict {
+            out.stopped = Some(crate::intent::held(&s.wrapper, n, &p.head, until));
+            return Ok(out);
+        }
         if a.pr
             .as_ref()
             .is_some_and(|pr| !is_pin_branch(s, &pr.branch))
@@ -723,17 +789,9 @@ pub(crate) async fn unfinished<G: Gh>(
         match (lock, &change) {
             (_, crate::intent::Change::Keep) => {}
             (None, _) => out.obsolete.push(n),
-            (Some(l), c) => {
-                // Fenced by the wrapper's landing lock.
-                match crate::intent::change(bus, l, &s.wrapper, n, c).await {
-                    Ok(()) => {}
-                    Err(e @ Error::LeaseLost(_)) => return Err(e),
-                    Err(e) => eprintln!(
-                        "{} #{n}: removing an obsolete landing intent: {e}",
-                        s.wrapper
-                    ),
-                }
-            }
+            // Fenced by the wrapper's landing lock; a failure is the scan's (r5's finding 2
+            // on #257).
+            (Some(l), c) => crate::intent::change(bus, l, &s.wrapper, n, c).await?,
         }
         match verdict {
             Verdict::Confirmed(m, Found::Recorded(_)) => {
@@ -770,8 +828,10 @@ pub(crate) fn is_pin_branch(s: &Settings, branch: &str) -> bool {
         })
 }
 
-/// Point `refs/heads/<branch>` of `w` at `sha`: a branch left by an earlier attempt (or one
-/// whose pull request was closed) is moved there, forced; else it is made.
+/// Point `refs/heads/<branch>` of `w` at `sha`: a branch left by an earlier attempt is
+/// moved there only as a fast-forward, never forced, so an older sync cannot replace a newer
+/// tip (r5's finding 7 on #257); one that does not fast-forward (another sync moved it, or a
+/// closed attempt's) is refused, to be assessed again by the next sync. Else it is made.
 async fn point_branch<G: Gh>(
     gh: &G,
     g: &Guard<'_>,
@@ -781,13 +841,25 @@ async fn point_branch<G: Gh>(
 ) -> Result<()> {
     match exec::get(gh, &format!("repos/{w}/git/ref/heads/{branch}")).await {
         Ok(_) => {
-            g.gh_write_json(
-                gh,
-                "PATCH",
-                &format!("repos/{w}/git/refs/heads/{branch}"),
-                &json!({"sha": sha, "force": true}),
-            )
-            .await?;
+            match g
+                .gh_write_json(
+                    gh,
+                    "PATCH",
+                    &format!("repos/{w}/git/refs/heads/{branch}"),
+                    &json!({"sha": sha, "force": false}),
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if crate::guard::stopped(&e) => return Err(e),
+                Err(e) if exec::http_status(&e.to_string()) == Some(422) => {
+                    return Err(invalid(format!(
+                        "{w} branch {branch} does not fast-forward to {} (another sync's, or an earlier attempt's); not overwritten: delete it or land its pull request, then sync again ({e})",
+                        short(sha)
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
         }
         Err(e) if exec::is_not_found(&e) => {
             g.gh_write_json(
@@ -948,6 +1020,18 @@ mod tests {
             "{calls:?}"
         );
         assert!(!calls.iter().any(|c| c.contains("-X POST")), "{calls:?}");
+        // r5's finding 7 on #257: a fast-forward only, never forced.
+        let sent: Value = serde_json::from_str(&gh.inputs.lock().unwrap()[0].1).unwrap();
+        assert_eq!(sent["force"], false, "{sent}");
+        // One that does not fast-forward (a newer tip): refused, not overwritten.
+        let gh = FakeGh::default()
+            .on(&format!("{w}/git/ref/heads/{b}"), "{}")
+            .fail("-X PATCH", "gh: Update is not a fast forward (HTTP 422)");
+        let e = point_branch(&gh, &Guard::new(None, None), w, b, &sha('2'))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("does not fast-forward"), "{e}");
+        assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
         // Not there: made.
         let gh = FakeGh::default()
             .fail("git/ref/heads/", "gh: Not Found (HTTP 404)")

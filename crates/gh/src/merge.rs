@@ -321,6 +321,16 @@ pub async fn request<G: Gh>(
             stop: None,
         });
     }
+    // A success that says `failed` with an id: the request was accepted as that id, and
+    // only a poll of it says it failed (row 6; row 2 is a 4xx only: r5's finding 8 on #257).
+    if status(&v) == "failed"
+        && let Some(id) = &id
+    {
+        return Ok(Asked::Accepted {
+            uuid: id.clone(),
+            last: format!("failed in the request's answer ({})", message(&v)),
+        });
+    }
     if let Some(end) = terminal(&v, id.as_deref(), false) {
         return done(end);
     }

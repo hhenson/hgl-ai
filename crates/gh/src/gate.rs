@@ -696,11 +696,16 @@ impl Outcome {
             .filter(|m| !m.is_empty())
             .map(|m| format!(" at {}", short(m)))
             .unwrap_or_default();
+        // Fenced or the lease gone: another holder may have the landing now; said so, the
+        // merge evidence kept (r5's findings 2 and 13 on #257).
+        let then = if matches!(e, Error::LeaseLost(_)) {
+            "the landing lock was lost; its next holder finishes it, or the same command once the lock is free"
+        } else {
+            "run the same command again to finish"
+        };
         let mut o = Outcome::new(
             Kind::Partial,
-            format!(
-                "{repo} #{number} is merged{at}, but {left} not done ({e}); run the same command again to finish PARTIAL"
-            ),
+            format!("{repo} #{number} is merged{at}, but {left} not done ({e}); {then} PARTIAL"),
             false,
             head,
         );
@@ -721,6 +726,9 @@ impl Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     Need(Need),
+    /// A fact needed once the gate has approved (past the bot, the threads and the
+    /// receipt): a read stopped for it keeps the approval (r5's finding 12 on #257).
+    NeedApproved(Need),
     Done(Outcome),
     /// Bring the branch up to date; the line so far.
     Update(String),
@@ -907,6 +915,15 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let done = |kind: Kind, line: String, retry: bool| {
         Step::Done(Outcome::new(kind, line, retry, head).approve())
     };
+    // Every fact needed from here on is needed by an approved gate.
+    macro_rules! need {
+        ($e:expr, $n:expr) => {
+            match &$e {
+                Some(v) => v,
+                None => return Step::NeedApproved($n),
+            }
+        };
+    }
     if ms == "DIRTY" {
         return done(Kind::Conflict, format!("{line} conflicts CONFLICT"), false);
     }
@@ -1255,7 +1272,8 @@ const READ_BACK: (u32, std::time::Duration) = (5, std::time::Duration::from_secs
 
 /// The pull request after a merge; when the merge was reported done, read again a few
 /// times until it shows merged. With the hub, the hold is read right before each read
-/// (row 13): `Err(until)` once it holds, nothing more read.
+/// (row 13): [`Error::Held`] once it holds, nothing more read; a hold that cannot be read
+/// is a failed read too.
 async fn read_back<G: Gh>(
     gh: &G,
     s: &Settings,
@@ -1263,27 +1281,28 @@ async fn read_back<G: Gh>(
     repo: &str,
     number: u64,
     reported: bool,
-) -> Result<std::result::Result<Result<Pr>, String>> {
-    let held = async || -> Result<Option<String>> {
-        match bus {
-            Some(b) => intent::hold_now(b).await,
-            None => Ok(None),
+) -> Result<Pr> {
+    let unheld = async || -> Result<()> {
+        if let Some(b) = bus
+            && let Some(until) = intent::hold_now(b).await?
+        {
+            return Err(Error::Held {
+                until,
+                before: "reading the merge back".into(),
+            });
         }
+        Ok(())
     };
-    if let Some(until) = held().await? {
-        return Ok(Err(until));
-    }
+    unheld().await?;
     let mut pr = fetch_pr(gh, s, repo, number).await;
     let mut left = if reported { READ_BACK.0 } else { 0 };
     while pr.as_ref().is_ok_and(|p| !p.merged) && left > 0 {
         tokio::time::sleep(READ_BACK.1).await;
-        if let Some(until) = held().await? {
-            return Ok(Err(until));
-        }
+        unheld().await?;
         pr = fetch_pr(gh, s, repo, number).await;
         left -= 1;
     }
-    Ok(Ok(pr))
+    pr
 }
 
 /// The head of `main` of a repository.
@@ -1445,7 +1464,12 @@ async fn fill<G: Gh>(
                 "application/vnd.github.v3.diff",
             )
             .await;
-            f.diff = Some(d.map_err(|e| e.to_string()));
+            // A read the guard stopped is no answer of GitHub's: not a diff that cannot be
+            // read (r5's finding 12 on #257).
+            match d {
+                Err(e) if crate::guard::stopped(&e) => return Err(e),
+                d => f.diff = Some(d.map_err(|e| e.to_string())),
+            }
         }
         Need::UpdateFiles => {
             let parent = f
@@ -1526,6 +1550,14 @@ pub async fn evaluate<G: Gh>(
     loop {
         match decide(&f, repo, asked, &rules, opts) {
             Step::Need(n) => fill(gh, s, bus, repo, &mut f, n, issue, builds).await?,
+            // A hold before a read the approved gate needs: HOLD, still approved.
+            Step::NeedApproved(n) => match fill(gh, s, bus, repo, &mut f, n, issue, builds).await {
+                Ok(()) => {}
+                Err(Error::Held { until, .. }) => {
+                    return Ok(intent::held(repo, number, &f.pr.head, &until).approve());
+                }
+                Err(e) => return Err(e),
+            },
             Step::Done(o) => return Ok(o),
             Step::Update(line) if !act => {
                 return Ok(Outcome::new(
@@ -1641,12 +1673,29 @@ async fn merge_step<G: Gh>(
         (Some(_), Some(b)) => Some(b.locks_max_age().await?),
         _ => None,
     };
+    // Row 1: the hold read and the lease confirmed before the intent is written, so a hold
+    // writes no intent (r5's finding 12 on #257).
+    match g
+        .check(&format!("writing the intent of {repo} #{number}"))
+        .await
+    {
+        Ok(()) => {}
+        Err(Error::Held { until, .. }) => return held(&until),
+        Err(e) => return Err(e),
+    }
     // The intent first, fenced: no request when it cannot be written.
     change(&begun.change).await?;
     let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
     let asked = match merge::request(gh, &g, &s.full(repo), number, head).await {
         Ok(a) => a,
-        Err(Error::Held { until, .. }) => return held(&until),
+        // Stopped before it was sent: a fresh intent has no request in, and goes; one found
+        // there is kept as it was.
+        Err(Error::Held { until, .. }) => {
+            if begun.fresh {
+                change(&Change::Delete).await?;
+            }
+            return held(&until);
+        }
         Err(e) => return Err(e),
     };
     let first = match &asked {
@@ -1666,7 +1715,8 @@ async fn merge_step<G: Gh>(
         if c != Change::Keep {
             match change(&c).await {
                 Ok(()) => {}
-                Err(e @ Error::LeaseLost(_)) => return Err(e),
+                // Reported merged: the merge is evidenced, a lost lease included (r5's
+                // finding 13 on #257).
                 Err(e) if matches!(first, Merge::Merged { .. }) => {
                     let left = left_of(None, opts.after, &s.wrapper);
                     return Outcome::partial(repo, number, head, None, &left, e);
@@ -1709,43 +1759,36 @@ async fn merge_step<G: Gh>(
         Merge::Refused { why, stop } => (Put::Refused(why.clone()), stop.clone()),
         Merge::Failed { why, .. } => (Put::Refused(why.clone()), None),
     };
-    // The hold, read again before the read back (and before each read of it). Held: a
-    // failed read; reported merged, the merge is evidenced (rule 0a): PARTIAL.
+    // The hold, read again before the read back (and before each read of it). Held, or a
+    // read that failed (the hold's own included): reported merged, the merge is evidenced
+    // (rule 0a): PARTIAL; else a hold is HOLD (r5's finding 13 on #257).
     let reported = matches!(res, Merge::Merged { .. });
-    let after = match read_back(gh, s, bus, repo, number, reported).await? {
-        Ok(after) => after,
-        Err(until) if reported => {
-            let left = left_of(None, opts.after, &s.wrapper);
-            let e = Error::Held {
-                until,
-                before: "reading the merge back".into(),
-            };
-            return Outcome::partial(repo, number, head, None, &left, e);
-        }
-        Err(until) => return held(&until),
+    let evidenced = |e: Error| {
+        let left = left_of(None, opts.after, &s.wrapper);
+        Outcome::partial(repo, number, head, None, &left, e)
+    };
+    let after = match read_back(gh, s, bus, repo, number, reported).await {
+        Err(e) if reported => return evidenced(e),
+        Err(Error::Held { until, .. }) => return held(&until),
+        after => after,
     };
     // Read point 3: the pull request, then the lease confirmed ours, then the record and
     // `landed.log`, then the verdict, then the change (fenced).
-    if let Some(l) = lock {
-        l.confirm(&format!(
-            "recording the merge request's result for {repo} #{number}"
-        ))
-        .await?;
+    if let Some(l) = lock
+        && let Err(e) = l
+            .confirm(&format!(
+                "recording the merge request's result for {repo} #{number}"
+            ))
+            .await
+    {
+        return if reported { evidenced(e) } else { Err(e) };
     }
     let (v, record) = landing::assess_read(bus, repo, number, head, after, put).await;
     let (v, obsolete) = intent::resolve(opts.by, v, record.as_ref(), None);
-    // A record change after the verdict: a fenced one stops the attempt; any other failure
-    // is left for the next run.
-    let settle = async |c: &Change| -> Result<()> {
-        match change(c).await {
-            Ok(()) => Ok(()),
-            Err(e @ Error::LeaseLost(_)) => Err(e),
-            Err(e) => {
-                eprintln!("{repo} #{number}: changing the landing record: {e}");
-                Ok(())
-            }
-        }
-    };
+    // A record change after the verdict that fails (fenced, refused, unacknowledged) is the
+    // error, before anything else: no caller retries GitHub over a record it could not
+    // change (r5's finding 2 on #257).
+    let settle = change;
     match v {
         // Row 5: the owner records the merge.
         Landing::Confirmed(m, _) => {
@@ -2019,7 +2062,7 @@ mod tests {
         f.diff = None;
         assert_eq!(
             decide(&f, REPO, HEAD, &rules(), &Opts::default()),
-            Step::Need(Need::Diff)
+            Step::NeedApproved(Need::Diff)
         );
         let mut f = allowed();
         f.bot = None;
@@ -2540,7 +2583,7 @@ mod tests {
         f.checks = None;
         assert_eq!(
             decide(&f, REPO, HEAD, &rules(), &Opts::default()),
-            Step::Need(Need::Checks)
+            Step::NeedApproved(Need::Checks)
         );
         f.checks = Some(vec![CheckRun {
             id: 1,
@@ -2577,7 +2620,7 @@ mod tests {
         f.behind = Some(3);
         assert_eq!(
             decide(&f, REPO, HEAD, &rules(), &Opts::default()),
-            Step::Need(Need::CompareFiles)
+            Step::NeedApproved(Need::CompareFiles)
         );
         // Main moved in files the pull request does not touch, and in no global path.
         f.mine = Some(FileList {
@@ -2681,7 +2724,7 @@ mod tests {
         f.checks = None;
         assert_eq!(
             decide(&f, REPO, HEAD, &r, &Opts::default()),
-            Step::Need(Need::Verdicts)
+            Step::NeedApproved(Need::Verdicts)
         );
         f.verdicts = Some(vec![
             verdict("linux", true),
@@ -2752,7 +2795,7 @@ mod tests {
         ]);
         assert_eq!(
             decide(&f, REPO, HEAD, &r, &Opts::default()),
-            Step::Need(Need::Checks)
+            Step::NeedApproved(Need::Checks)
         );
         f.checks = Some(latest_checks(&[json("check-runs.json")]));
         let o = outcome(&f, &r, &Opts::default());
@@ -2837,7 +2880,7 @@ mod tests {
         let opts = Opts::default();
         assert_eq!(
             decide(&f, REPO, HEAD, &rules(), &opts),
-            Step::Need(Need::Checks)
+            Step::NeedApproved(Need::Checks)
         );
         // None required and none present (hgl_spec, hgl_core): merged on `mergeable`.
         f.checks = Some(vec![]);

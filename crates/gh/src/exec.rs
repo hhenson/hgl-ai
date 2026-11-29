@@ -400,15 +400,107 @@ pub async fn get_raw<G: Gh>(gh: &G, path: &str, accept: &str) -> Result<String> 
     text(gh, s(&["api", path, "-H", &format!("Accept: {accept}")])).await
 }
 
-/// `gh api --paginate PATH` (GET): every element of every page.
+/// Every page of a paginated read (GET): every element of every page.
 pub async fn get_list<G: Gh>(gh: &G, path: &str) -> Result<Vec<Value>> {
     Ok(flatten(get_pages(gh, path).await?))
 }
 
-/// `gh api --paginate PATH` (GET): each page as returned.
+/// The most pages one paginated read follows.
+const MAX_PAGES: usize = 1000;
+
+/// Every page of a paginated read (GET), each as returned: one `gh api --include` per page,
+/// the next named by the answer's `Link` header, so a runner that checks before each call
+/// ([`crate::guard::Checked`]) checks before each page (r5's finding 11 on #257). A next page
+/// elsewhere than GitHub's API (or the first page's origin) is not followed.
 pub async fn get_pages<G: Gh>(gh: &G, path: &str) -> Result<Vec<Value>> {
-    let t = text(gh, s(&["api", "--paginate", path])).await?;
-    parse_stream(path, &t)
+    let origin = origin_of(path).unwrap_or(API_ORIGIN).to_string();
+    let mut pages = Vec::new();
+    let mut next = Some(path.to_string());
+    let mut asked = 0;
+    while let Some(p) = next.take() {
+        asked += 1;
+        if asked > MAX_PAGES {
+            return Err(Error::Response {
+                what: path.into(),
+                msg: format!("more than {MAX_PAGES} pages"),
+            });
+        }
+        let t = text(gh, s(&["api", "--include", &p])).await?;
+        let (headers, body) = split_included(&t);
+        pages.extend(parse_stream(path, body)?);
+        next = headers
+            .and_then(next_link)
+            .filter(|n| origin_of(n) == Some(origin.as_str()));
+    }
+    Ok(pages)
+}
+
+/// GitHub's REST API, where a relative path goes.
+const API_ORIGIN: &str = "https://api.github.com";
+
+/// `scheme://host[:port]` of an absolute URL.
+fn origin_of(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let end = rest.find('/').unwrap_or(rest.len());
+    Some(&url[..url.len() - rest.len() + end])
+}
+
+/// The status line and headers `gh api --include` prints, and the body after them. Output
+/// without them (a runner that does not print them) is all body.
+fn split_included(t: &str) -> (Option<&str>, &str) {
+    if !t.starts_with("HTTP/") {
+        return (None, t);
+    }
+    let end = [("\r\n\r\n", 4), ("\n\n", 2)]
+        .iter()
+        .filter_map(|(sep, n)| t.find(sep).map(|i| (i, *n)))
+        .min();
+    match end {
+        Some((i, n)) => (Some(&t[..i]), &t[i + n..]),
+        None => (Some(t), ""),
+    }
+}
+
+/// The `rel="next"` target of a `Link` header among `headers`.
+fn next_link(headers: &str) -> Option<String> {
+    headers
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("link"))
+        .flat_map(|(_, v)| v.split(','))
+        .find_map(|part| {
+            let (url, params) = part.split_once(';')?;
+            params
+                .split(';')
+                .any(|p| p.trim().eq_ignore_ascii_case("rel=\"next\""))
+                .then(|| {
+                    url.trim()
+                        .trim_start_matches('<')
+                        .trim_end_matches('>')
+                        .to_string()
+                })
+        })
+}
+
+/// The first `pageInfo` of a GraphQL page: whether there is a next page, and its cursor.
+fn page_info(v: &Value) -> Option<(bool, Option<String>)> {
+    match v {
+        Value::Object(m) => {
+            if let Some(Value::Object(pi)) = m.get("pageInfo") {
+                return Some((
+                    pi.get("hasNextPage").and_then(Value::as_bool) == Some(true),
+                    pi.get("endCursor")
+                        .and_then(Value::as_str)
+                        .map(String::from),
+                ));
+            }
+            m.values().find_map(page_info)
+        }
+        Value::Array(a) => a.iter().find_map(page_info),
+        _ => None,
+    }
 }
 
 /// A request that changes something, with string fields (`-f`).
@@ -471,10 +563,35 @@ pub async fn graphql<G: Gh>(
     vars: &[(&str, String)],
     paginate: bool,
 ) -> Result<Vec<Value>> {
-    let mut args = s(&["api", "graphql"]);
-    if paginate {
-        args.push("--paginate".into());
+    // Page by page, one `gh` run each, so a checked runner checks before each (r5's finding
+    // 11 on #257): `$endCursor` from the page before.
+    let mut all = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        if all.len() >= MAX_PAGES {
+            return Err(Error::Response {
+                what: "graphql".into(),
+                msg: format!("more than {MAX_PAGES} pages"),
+            });
+        }
+        let mut vars: Vec<(&str, String)> = vars.to_vec();
+        if let Some(c) = &cursor {
+            vars.retain(|(k, _)| *k != "endCursor");
+            vars.push(("endCursor", c.clone()));
+        }
+        let pages = graphql_page(gh, query, &vars).await?;
+        let next = pages.last().and_then(page_info);
+        all.extend(pages);
+        match next {
+            Some((true, Some(c))) if paginate && cursor.as_ref() != Some(&c) => cursor = Some(c),
+            _ => return Ok(all),
+        }
     }
+}
+
+/// One GraphQL request ([`graphql`]).
+async fn graphql_page<G: Gh>(gh: &G, query: &str, vars: &[(&str, String)]) -> Result<Vec<Value>> {
+    let mut args = s(&["api", "graphql"]);
     args.push("-f".into());
     args.push(format!("query={query}"));
     for (k, v) in vars {
@@ -621,6 +738,65 @@ mod tests {
 
     fn a(v: &str) -> Vec<String> {
         v.split(' ').map(String::from).collect()
+    }
+
+    /// r5's finding 11 on #257: one request per page, the next from the `Link` header (only
+    /// on the same origin), GraphQL from `pageInfo`; output without headers is one page.
+    #[tokio::test]
+    async fn pages_one_request_each() {
+        let included = |body: &str, next: Option<&str>| {
+            let link = next
+                .map(|n| format!("Link: <{n}>; rel=\"next\", <https://api.github.com/x?page=9>; rel=\"last\"\r\n"))
+                .unwrap_or_default();
+            format!("HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n{link}\r\n{body}")
+        };
+        let gh = fake::FakeGh::default()
+            .once(
+                "--include repos/o/r/issues",
+                &included(
+                    "[1]",
+                    Some("https://api.github.com/repositories/5/issues?page=2"),
+                ),
+            )
+            .once(
+                "--include https://api.github.com/repositories/5/issues?page=2",
+                &included("[2]", Some("https://elsewhere.example/issues?page=3")),
+            );
+        let pages = get_pages(&gh, "repos/o/r/issues").await.unwrap();
+        assert_eq!(pages, vec![serde_json::json!([1]), serde_json::json!([2])]);
+        assert_eq!(
+            gh.calls().len(),
+            2,
+            "not followed off GitHub: {:?}",
+            gh.calls()
+        );
+        // A runner that prints no headers: one page.
+        let gh = fake::FakeGh::default().on("--include", "[1][2]");
+        assert_eq!(get_list(&gh, "p").await.unwrap().len(), 2);
+        // GraphQL: `endCursor` from the page before, once per page, the caller's replaced.
+        let page = |next: bool, c: &str| {
+            format!(
+                "{{\"data\":{{\"r\":{{\"pageInfo\":{{\"hasNextPage\":{next},\"endCursor\":\"{c}\"}}}}}}}}"
+            )
+        };
+        let gh = fake::FakeGh::default()
+            .once("endCursor=c1", &page(true, "c2"))
+            .once("endCursor=c2", &page(false, "c3"))
+            .once("graphql", &page(true, "c1"));
+        let pages = graphql(&gh, "query Q{x}", &[("endCursor", "c0".into())], true)
+            .await
+            .unwrap();
+        assert_eq!(pages.len(), 3);
+        let calls = gh.calls();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls[0].contains("endCursor=c0") && !calls[1].contains("endCursor=c0"));
+        // Not paginated: one request.
+        let gh = fake::FakeGh::default().on("graphql", &page(true, "c1"));
+        assert_eq!(
+            graphql(&gh, "query Q{x}", &[], false).await.unwrap().len(),
+            1
+        );
+        assert_eq!(gh.calls().len(), 1);
     }
 
     #[test]

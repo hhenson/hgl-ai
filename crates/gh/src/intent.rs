@@ -304,23 +304,26 @@ pub fn begin(
     match (state_of(record), record) {
         (State::None, _) => Ok(fresh(Progress::intent_by(head, by))),
         (State::New | State::Sent, Some(p)) if p.head.eq_ignore_ascii_case(head) => {
-            if p.by == by {
-                // Row 1: no fresh record; `sent` and `uuid` stay.
-                Ok(kept(Change::Keep))
-            } else if by == Lander::Controller {
-                // Row 12: `by` only; `sent` and `uuid` stay, so row 2a holds for it too.
-                let mut p = p.clone();
-                p.by = by;
-                p.updated_at = hgl_ai_proto::utc_now_stamp();
-                Ok(kept(Change::Write(p)))
-            } else {
-                Err(format!(
+            if p.by != by && by != Lander::Controller {
+                return Err(format!(
                     "the {}'s landing at {} is in flight; the {} never takes it over",
                     p.by.name(),
                     short(&p.head),
                     by.name()
-                ))
+                ));
             }
+            // Row 1: no fresh record; `sent` and `uuid` stay. Row 12: `by` only, so row 2a
+            // holds for it too. A pin source's obligation, when the record does not carry it
+            // (an intent written before it was configured), is written before the request,
+            // with the rest as it was (r5's finding 9 on #257).
+            let mut n = p.clone();
+            n.by = by;
+            n.pins |= pins;
+            if n == *p {
+                return Ok(kept(Change::Keep));
+            }
+            n.updated_at = hgl_ai_proto::utc_now_stamp();
+            Ok(kept(Change::Write(n)))
         }
         // Row 8: an intent at another head, the pull request open at this one: obsolete.
         (State::New | State::Sent, Some(_)) => Ok(fresh(Progress::intent_by(head, by))),
@@ -366,9 +369,9 @@ pub fn refused(p: &Progress, res: &Merge, fresh: bool) -> Change {
         Merge::Failed {
             uuid, polled: true, ..
         } if p.uuid.as_deref() == Some(uuid.as_str()) => Change::Delete,
-        // This invocation's own first request, failed in GitHub's answer to it: nothing of
-        // the intent is in (row 2; the bot's thread on #241).
-        Merge::Failed { polled: false, .. } if fresh && !p.sent => Change::Delete,
+        // Row 2: this invocation's own first request refused (HTTP 4xx): nothing of the
+        // intent is in. A success that says `failed` is no refusal: its id is recorded and
+        // only its poll's failure retires the intent (row 6; r5's finding 8 on #257).
         Merge::Refused { .. } if fresh && !p.sent => Change::Delete,
         _ => Change::Keep,
     }
@@ -413,8 +416,18 @@ pub const STEPS: [&str; 4] = [
 /// Whether a stored record may be retired (the fencing design, section 4): its merge set,
 /// every step done, and the pins done when it owes them. A pure function of the record: no
 /// caller can assert what the record does not say.
+/// Only a valid Merged record (a head and a merge commit of 40 hex digits) may go: an
+/// unreadable one is never deleted by a tool (row 17; r5's finding 3 on #257).
 pub fn retirable(p: &Progress) -> bool {
-    p.merge().is_some() && STEPS.iter().all(|s| p.has(s)) && (!p.pins || p.has(progress::PINS))
+    finished_but_pins(p) && (!p.pins || p.has(progress::PINS))
+}
+
+/// A valid Merged record with every step done ([`STEPS`]); the pins aside.
+pub fn finished_but_pins(p: &Progress) -> bool {
+    state_of(Some(p)) == State::Merged
+        && p.merge()
+            .is_some_and(|m| hgl_ai_proto::check_head(m).is_ok())
+        && STEPS.iter().all(|s| p.has(s))
 }
 
 /// What [`retire`] did.
@@ -434,7 +447,7 @@ pub async fn retire(bus: &Bus, lock: &LandLock, repo: &str, number: u64) -> Resu
         return Ok(Retired::Gone);
     };
     if !retirable(&p) {
-        let why = if p.merge().is_some() && STEPS.iter().all(|s| p.has(s)) {
+        let why = if finished_but_pins(&p) {
             "pins owed: `hgl-ai gh pins sync` or `hgl-ai gh land` raises them, then deletes it"
         } else {
             "its landing is not finished"
@@ -785,9 +798,9 @@ mod tests {
         // Row 2: refused, new and this attempt's: deleted. Recovered (not fresh): kept.
         // Row 2a: sent: kept. Row 6: its own poll failed: deleted.
         assert_eq!(super::refused(&new, &refused, true), Change::Delete);
-        // The fresh intent's own request answered failed with its id: deleted; the same
-        // answer for a recovered intent: kept.
-        assert_eq!(super::refused(&new, &failed_put, true), Change::Delete);
+        // r5's finding 8 on #257: an answer to the request (not a poll) that says `failed`
+        // is no refusal, fresh or not: kept, for its poll to decide.
+        assert_eq!(super::refused(&new, &failed_put, true), Change::Keep);
         assert_eq!(super::refused(&new, &failed_put, false), Change::Keep);
         assert_eq!(super::refused(&new, &failed, false), Change::Keep);
         assert_eq!(super::refused(&new, &refused, false), Change::Keep);

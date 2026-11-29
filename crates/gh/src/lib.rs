@@ -306,9 +306,29 @@ impl Settings {
             .replace("{repo}", repo)
     }
 
-    /// Repositories whose merges are followed by a pin update of the wrapper (ROLE-12).
+    /// Repositories whose merges are followed by a pin update of the wrapper (ROLE-12),
+    /// each once (two paths may follow one repository).
     pub fn pin_sources(&self) -> Vec<&str> {
-        self.pins.iter().filter_map(|p| p.repo.as_deref()).collect()
+        let mut out: Vec<&str> = Vec::new();
+        for r in self.pins.iter().filter_map(|p| p.repo.as_deref()) {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    /// The one spelling of `repo` its records, locks and pins are keyed by. GitHub resolves
+    /// a repository's name whatever its case, so `ALPHA` is `alpha`: the configured spelling
+    /// (the wrapper, `repos`, a pin's source), else the name in lower case (r5's finding 5 on
+    /// #257).
+    pub fn repo_name(&self, repo: &str) -> String {
+        std::iter::once(self.wrapper.as_str())
+            .chain(self.repos.iter().map(String::as_str))
+            .chain(self.pins.iter().filter_map(|p| p.repo.as_deref()))
+            .find(|r| r.eq_ignore_ascii_case(repo))
+            .map(String::from)
+            .unwrap_or_else(|| repo.to_ascii_lowercase())
     }
 }
 

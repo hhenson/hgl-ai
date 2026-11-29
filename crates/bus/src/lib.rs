@@ -124,6 +124,10 @@ pub enum BusError {
     /// refuse, or a server the check has not passed on): nothing fenced is written.
     #[error("the hub cannot fence the landing record: {0}")]
     FenceUnsupported(String),
+    /// A value read whole from the store that is not UTF-8: the read succeeded, the bytes
+    /// are what is wrong (unlike a store failure).
+    #[error("state {key} is not UTF-8")]
+    Undecodable { key: String },
     #[error("{0}")]
     Nats(String),
 }
