@@ -539,7 +539,7 @@ async fn submit<G: Gh>(gh: &G, target: &MergeRequest) -> Result<Asked> {
     let v = match answer {
         Some(v) if out.ok => v,
         // HTTP 409: a merge request is already pending; its uuid and options are the body.
-        Some(v) if code == Some(409) && request_id(&v).is_some() => {
+        Some(v) if code == Some(409) && detail(&v, "uuid").is_some() => {
             let sha = detail(&v, "expected_head_sha").unwrap_or("");
             let method = detail(&v, "merge_method").unwrap_or("");
             if sha != head
@@ -554,7 +554,11 @@ async fn submit<G: Gh>(gh: &G, target: &MergeRequest) -> Result<Asked> {
             }
             // Ours, pending: polled for its result, never decided from this body.
             let Some(id) = request_id(&v).map(String::from) else {
-                unreachable!("matched with a uuid");
+                return done(Merge::Pending {
+                    uuid: None,
+                    why: "already pending with no details.uuid suitable for polling".into(),
+                    stop: None,
+                });
             };
             return Ok(Asked::Accepted {
                 uuid: id,
@@ -1289,6 +1293,15 @@ mod tests {
             );
             assert_eq!(calls(&gh, POLL), 0, "not polled");
         }
+    }
+
+    #[tokio::test]
+    async fn a_matching_pending_request_with_an_unusable_id_stays_pending() {
+        let reply = pending().replace("u-1", "invalid/id");
+        let gh = refused(FakeGh::default(), PUT, &reply, "gh: busy (HTTP 409)");
+        let m = run(&gh, MS).await;
+        assert!(matches!(m, Merge::Pending { uuid: None, .. }), "{m:?}");
+        assert_eq!(calls(&gh, "merge-async/"), 0);
     }
 
     #[tokio::test(start_paused = true)]
