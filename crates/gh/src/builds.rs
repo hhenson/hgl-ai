@@ -329,7 +329,8 @@ pub async fn verdict_state(
                             "{} on {}: {}",
                             a.id,
                             a.builder,
-                            s.reason.unwrap_or_else(|| "no reason given".into())
+                            s.not_run_reason()
+                                .unwrap_or_else(|| "no reason given".into())
                         )));
                     }
                     st => Some((
