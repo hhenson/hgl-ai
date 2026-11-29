@@ -122,7 +122,7 @@ impl Report {
         req: &hgl_ai_gh::routing::CheckRequest,
         shadow: bool,
     ) -> hgl_ai_gh::routing::JudgementResult {
-        use hgl_ai_gh::routing::JudgementResult;
+        use hgl_ai_gh::routing::{JudgementEvaluation, JudgementResult};
         if self.rules_version == Some(req.rules_version)
             && !self.checked_rules.is_empty()
             && self.runs.len() != self.models.len()
@@ -130,22 +130,29 @@ impl Report {
         {
             return JudgementResult::Pending;
         }
-        let mut findings = std::collections::BTreeMap::new();
+        let mut evaluation = JudgementEvaluation::default();
         if !shadow {
             for run in self.runs.iter().filter(|r| {
                 r.status == RunStatus::Complete
+                    && r.repo == req.repo
+                    && r.pr == req.pr
                     && r.main == req.main
                     && r.head == req.head
                     && r.ready_comment == req.ready_comment
+                    && r.rules_version == req.rules_version
             }) {
+                evaluation
+                    .checked_rules
+                    .extend(run.checked_rules.iter().cloned());
                 for f in &run.findings {
-                    findings
+                    evaluation
+                        .findings
                         .entry(f.rule.clone())
                         .or_insert_with(|| format!("{}:{} {}", f.file, f.line, f.why));
                 }
             }
         }
-        JudgementResult::Finished(findings)
+        JudgementResult::Finished(evaluation)
     }
 }
 

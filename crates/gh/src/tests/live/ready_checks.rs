@@ -1,7 +1,7 @@
 use super::*;
 use crate::Settings;
 use crate::exec::Gh;
-use crate::routing::{CheckRequest, Judgement, JudgementResult};
+use crate::routing::{CheckRequest, Judgement, JudgementEvaluation, JudgementResult};
 use crate::table::PrInfo;
 use hgl_ai_config::ReviewPool;
 use serde_json::{Value, json};
@@ -92,7 +92,10 @@ impl Flow {
 }
 
 #[derive(Default)]
-struct Judge(AtomicUsize);
+struct Judge {
+    calls: AtomicUsize,
+    clean: bool,
+}
 
 struct Pending;
 impl Judgement for Pending {
@@ -115,14 +118,19 @@ impl Judgement for Judge {
         _: &Settings,
         _: CheckRequest,
     ) -> crate::Result<JudgementResult> {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Ok(JudgementResult::Finished(
-            [
-                ("PC-10".into(), "missing restart test".into()),
-                ("PC-11".into(), "trial only".into()),
-            ]
-            .into(),
-        ))
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(JudgementResult::Finished(JudgementEvaluation {
+            checked_rules: ["PC-10".into(), "PC-11".into()].into(),
+            findings: if self.clean {
+                Default::default()
+            } else {
+                [
+                    ("PC-10".into(), "missing restart test".into()),
+                    ("PC-11".into(), "trial only".into()),
+                ]
+                .into()
+            },
+        }))
     }
 }
 fn post(gh: &FakeGh) -> String {
@@ -157,7 +165,7 @@ async fn trial_mechanical_and_judgement_receipts_count_catches_without_misses() 
         assert!(!delivered[0].body.contains("PC-5"));
         assert!(!delivered[0].body.contains("PC-11"));
         assert!(gh.inputs.lock().unwrap().is_empty());
-        assert_eq!(judge.0.load(Ordering::Relaxed), 1);
+        assert_eq!(judge.calls.load(Ordering::Relaxed), 1);
 
         if let Some(main) = receipt_main {
             let reviewer = delivered[0].recipient.clone();
@@ -207,6 +215,86 @@ async fn trial_mechanical_and_judgement_receipts_count_catches_without_misses() 
 }
 
 #[tokio::test]
+async fn mechanical_sendback_carries_a_judgement_fix_until_evaluated() {
+    let Some(mut f) = Flow::new(&[
+        ("PC-5", "mechanical", "active"),
+        ("PC-10", "judgement", "active"),
+    ])
+    .await
+    else {
+        return;
+    };
+    f.settings.precheck_bot_wait = Duration::ZERO;
+    let judge = Judge::default();
+    f.ready("gpt-6.2-astra unit tests passed").await;
+    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
+    f.run(&gh, &judge).await.unwrap();
+    let first = post(&gh);
+    assert!(first.contains("PC-10"));
+    f.comment("fleet", &first);
+
+    let seq = f
+        .ready(&format!("missing validation\nPC-10 fixed in {HEAD}"))
+        .await;
+    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
+    f.run(&gh, &judge).await.unwrap();
+    assert_eq!(judge.calls.load(Ordering::Relaxed), 1);
+    let second = post(&gh);
+    assert!(second.contains("PC-5"));
+
+    let key = f
+        .bus
+        .state_keys("precheck.ready.")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|key| key.ends_with(&format!(".{seq}")))
+        .unwrap();
+    let observation: Value =
+        serde_json::from_str(&f.bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(observation["fixed"], json!([]));
+    assert_eq!(observation["sent"], json!(["PC-10", "PC-5"]));
+    assert!(second.contains("PC-10"));
+    f.comment("fleet", &second);
+
+    let seq = f
+        .ready(&format!(
+            "gpt-6.2-astra unit tests passed\nPC-5 fixed in {HEAD}\nPC-10 fixed in {HEAD}"
+        ))
+        .await;
+    let checked = Judge {
+        clean: true,
+        ..Judge::default()
+    };
+    let gh = f.gh(FakeGh::default());
+    f.run(&gh, &checked).await.unwrap();
+    assert_eq!(checked.calls.load(Ordering::Relaxed), 1);
+    let delivered = f.outputs(seq).await;
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].kind, Kind::Review);
+
+    let mut merged = crate::landing::LandedMerge::for_test(HEAD, &"c".repeat(40));
+    merged.merged_at = Some(chrono::Utc::now());
+    let lock = crate::lock::LandLock::acquire(&f.bus, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let line =
+        crate::review_record::landed_line(&gh, &f.settings, &f.bus, "alpha", 7, &merged, &lock)
+            .await
+            .unwrap();
+    lock.release().await;
+    f.bus.append_line(state::KEY_LANDED, &line).await.unwrap();
+    let report: Value = serde_json::from_str(
+        &crate::review_record::precheck_report(&f.bus, None, true)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["rules"]["PC-10"]["fires"], 1);
+    assert_eq!(report["rules"]["PC-10"]["catches"], 1);
+}
+
+#[tokio::test]
 async fn mechanical_lost_post_race_replay_and_two_round_limit() {
     let Some(mut f) = Flow::new(&[("PC-5", "mechanical", "active")]).await else {
         return;
@@ -215,7 +303,7 @@ async fn mechanical_lost_post_race_replay_and_two_round_limit() {
     let seq = f.ready("missing validation").await;
     let gh = f.gh(FakeGh::default().fail("-X POST", "lost response"));
     assert!(f.run(&gh, &judge).await.is_err());
-    assert_eq!(judge.0.load(Ordering::Relaxed), 0);
+    assert_eq!(judge.calls.load(Ordering::Relaxed), 0);
     assert!(!gh.calls().iter().any(|c| c.contains("/reviews")));
     let body = post(&gh);
     assert!(body.contains("PC-5"));
@@ -321,7 +409,7 @@ async fn pending_bot_survives_restart_then_routes_with_dispute() {
     let waiting = f.gh(FakeGh::default());
     f.run(&waiting, &judge).await.unwrap();
     f.run(&waiting, &judge).await.unwrap();
-    assert_eq!(judge.0.load(Ordering::Relaxed), 1);
+    assert_eq!(judge.calls.load(Ordering::Relaxed), 1);
     assert!(f.outputs(seq).await.is_empty());
 
     f.comment("testbot",&format!("codex-review-state:v1 {{\"first\":{{\"commit_sha\":\"{HEAD}\",\"has_any_findings\":false}}}}"));

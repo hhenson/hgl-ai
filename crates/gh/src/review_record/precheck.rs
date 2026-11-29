@@ -80,7 +80,7 @@ pub(crate) struct Observation {
     fired: BTreeSet<String>,
     pub(crate) known: BTreeSet<String>,
     pub(crate) sent: BTreeSet<String>,
-    pub(crate) fixed: BTreeSet<String>,
+    fixed: BTreeSet<String>,
     disputed: BTreeSet<String>,
     pub(crate) sendback: bool,
     #[serde(default)]
@@ -121,6 +121,12 @@ impl Observation {
     pub(crate) fn mark_disputed(&mut self, disputed: BTreeSet<String>) {
         self.fired.retain(|rule| !disputed.contains(rule));
         self.disputed = disputed;
+    }
+
+    pub(crate) fn mark_fixed(&mut self, rule: &str) {
+        if !self.fired.contains(rule) {
+            self.fixed.insert(rule.into());
+        }
     }
 
     pub(crate) fn expect(&mut self, kind: Kind, sender: &Seat, recipient: &Seat, issue: u64) {

@@ -13,7 +13,7 @@ use crate::exec::{self, Gh};
 use crate::lock::LandLock;
 use crate::table::PrInfo;
 use crate::{Error, Result, Settings, invalid, short, state, verdict};
-pub use checks::{CheckRequest, Judgement, JudgementResult, ready_digest};
+pub use checks::{CheckRequest, Judgement, JudgementEvaluation, JudgementResult, ready_digest};
 
 const CHECKPOINT: &str = "coord.routing";
 const LOCK: &str = "lock.coord.routing";

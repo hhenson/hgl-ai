@@ -23,7 +23,14 @@ pub struct CheckRequest {
 
 pub enum JudgementResult {
     Pending,
-    Finished(BTreeMap<String, String>),
+    Finished(JudgementEvaluation),
+}
+
+#[derive(Default)]
+pub struct JudgementEvaluation {
+    /// Rules covered by a completed check of the requested Ready snapshot.
+    pub checked_rules: BTreeSet<String>,
+    pub findings: BTreeMap<String, String>,
 }
 
 /// The CLI supplies local model execution. The router owns all enforcement.
@@ -51,7 +58,7 @@ impl Judgement for () {
         _: &Settings,
         _: CheckRequest,
     ) -> Result<JudgementResult> {
-        Ok(JudgementResult::Finished(BTreeMap::new()))
+        Ok(JudgementResult::Finished(Default::default()))
     }
 }
 
@@ -76,6 +83,7 @@ type Findings = BTreeMap<String, Finding>;
 struct Assessment {
     fired: BTreeSet<String>,
     findings: Findings,
+    judgement_checked: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -252,6 +260,7 @@ fn answers(
     ready: &str,
     findings: &mut Findings,
     enabled: impl Fn(&str, bool) -> bool,
+    evaluated: impl Fn(&str, bool) -> bool,
     mut fixed: impl FnMut(&str, &str),
 ) -> Vec<String> {
     enum Answer<'a> {
@@ -277,8 +286,14 @@ fn answers(
             (can_dispute && !reason.is_empty()).then_some(Answer::Disputed(reason))
         });
         match response {
-            Some(Answer::Fixed(sha)) if !findings.contains_key(id) => fixed(id, sha),
-            Some(Answer::Fixed(_)) => {}
+            Some(Answer::Fixed(sha)) if evaluated(id, prior.mechanical) => {
+                if !findings.contains_key(id) {
+                    fixed(id, sha);
+                }
+            }
+            Some(Answer::Fixed(_)) if enabled(id, prior.mechanical) => {
+                findings.entry(id.clone()).or_insert_with(|| prior.clone());
+            }
             Some(Answer::Disputed(reason)) => {
                 findings.remove(id);
                 disputes.push(format!("{id} disputed: {}", safe_detail(reason)));
@@ -492,6 +507,7 @@ impl<G: Gh> Job<'_, G> {
         let Some(Assessment {
             fired,
             mut findings,
+            judgement_checked,
         }) = self
             .assess(rules.as_ref(), &request, evaluator, book.rounds.len() >= 2)
             .await?
@@ -523,9 +539,10 @@ impl<G: Gh> Job<'_, G> {
                             .is_some_and(|r| self.active(r, id, mechanical))
                             && (mechanical || evaluator.enforces())
                     },
+                    |id, mechanical| mechanical || judgement_checked.contains(id),
                     |id, sha| {
                         if head.eq_ignore_ascii_case(sha) {
-                            observation.fixed.insert(id.into());
+                            observation.mark_fixed(id);
                         }
                     },
                 )
@@ -708,7 +725,8 @@ impl<G: Gh> Job<'_, G> {
                 {
                     JudgementResult::Pending => return Ok(None),
                     JudgementResult::Finished(judged) if evaluator.enforces() => {
-                        for (rule, detail) in judged {
+                        assessment.judgement_checked = judged.checked_rules;
+                        for (rule, detail) in judged.findings {
                             let Some(status @ (Status::Active | Status::Trial)) =
                                 self.rule_status(rules, &rule, false)
                             else {
@@ -934,7 +952,17 @@ mod tests {
             "- PC-1 Stale head — tested\n- PC-1 fixed in abc12345\n- PC-1 fixed in {}",
             "a".repeat(40)
         );
-        assert!(answers(&previous, &body, &mut findings, |_, _| true, |_, _| {}).is_empty());
+        assert!(
+            answers(
+                &previous,
+                &body,
+                &mut findings,
+                |_, _| true,
+                |_, _| true,
+                |_, _| {}
+            )
+            .is_empty()
+        );
         assert!(findings.is_empty());
     }
 
