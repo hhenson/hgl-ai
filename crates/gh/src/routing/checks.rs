@@ -25,6 +25,7 @@ pub enum JudgementResult {
     Finished(BTreeMap<String, String>),
 }
 
+/// The CLI supplies local model execution. The router owns all enforcement.
 pub trait Judgement: Sync {
     fn enforces(&self) -> bool {
         true
@@ -354,12 +355,20 @@ impl<G: Gh> Job<'_, G> {
             head,
         } = *self;
         let seq = item.seq;
-        if bus
-            .retained_note(None, seq + 1, &routed_id(seq))
-            .await?
-            .is_some()
-        {
-            return Ok(true);
+        if let Some(sent) = bus.retained_note(None, seq + 1, &routed_id(seq)).await? {
+            let n = &sent.note;
+            let ours = n.sender == s.coord_seat
+                && n.repo.as_deref() == Some(repo)
+                && n.head.as_deref() == Some(head)
+                && ((n.kind == Kind::Review && n.issue == pr)
+                    || (n.kind == Kind::Sendback
+                        && n.recipient == item.note.sender
+                        && n.sendback_class.is_some()));
+            let forwarded = n == &forward(&s.controller, item);
+            if ours || forwarded {
+                return Ok(true);
+            }
+            return Err(invalid("pre-check delivery ID belongs to a different note"));
         }
         if !automatic(s, repo) {
             deliver(bus, lease, seq, None, forward(&s.controller, item)).await?;
@@ -433,6 +442,11 @@ impl<G: Gh> Job<'_, G> {
             ready_digest: stamp.clone(),
             seq,
         };
+        if book.waiting_bot.as_ref().is_some_and(|waiting| {
+            waiting.seq == seq && waiting.ready_comment != 0 && waiting.ready_comment != id
+        }) {
+            return Ok(true);
+        }
         let may_wait = book.rounds.len() < 2
             && !bot_expired(&item.note, s.precheck_bot_wait, chrono::Utc::now());
         if may_wait
@@ -473,7 +487,13 @@ impl<G: Gh> Job<'_, G> {
         {
             return Ok(false);
         }
-        let mut bot_findings = false;
+        let mut bot_findings = immediate
+            && latest.entries.iter().any(|(_, c)| {
+                bot::is_bot(&c.author, &s.review_bot)
+                    && bot::state_records(&c.body).iter().any(|r| {
+                        r.commit_sha.as_deref() == Some(head) && r.has_any_findings == Some(true)
+                    })
+            });
         let mut bot_note = None;
         if !immediate {
             let bot = self.bot_state(&latest).await?;
@@ -776,4 +796,22 @@ pub(super) async fn drain(
         c.save(bus, lease, revision).await?;
     }
     error.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dispute_and_model_details_are_bounded_single_line_and_redacted() {
+        for text in [
+            format!("password={}", "x".repeat(20)),
+            format!("S{}{}", "U", "A".repeat(56)),
+            format!("/{}/{}/data", "home", "alice"),
+            "x".repeat(513),
+            "first\nsecond".into(),
+        ] {
+            assert!(!safe_detail(&text).contains(&text));
+        }
+        assert_eq!(safe_detail("@fleet <tag>"), " fleet  tag ");
+    }
 }

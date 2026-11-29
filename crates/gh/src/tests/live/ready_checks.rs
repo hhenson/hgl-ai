@@ -345,3 +345,28 @@ async fn bot_and_active_findings_share_one_comment_without_a_bot_rule() {
     assert!(!posted.contains("- BOT") && !posted.contains("PC-11"));
     assert_eq!(f.outputs(seq).await.len(), 1);
 }
+
+#[tokio::test]
+async fn parked_ready_allows_other_notes_and_requires_the_current_signer() {
+    let Some(mut f) = Flow::new(&[]).await else {
+        return;
+    };
+    let seq = f.ready("unit").await;
+    f.run(&f.gh(FakeGh::default()), &()).await.unwrap();
+    let other = Note::new(
+        Seat::new("w2").unwrap(),
+        f.settings.coord_seat.clone(),
+        Kind::Note,
+        "unrelated",
+    );
+    f.bus.send(&other).await.unwrap();
+    f.run(&f.gh(FakeGh::default()), &()).await.unwrap();
+    let outputs = f.outputs(seq).await;
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].body.trim(), "unrelated");
+
+    f.comments[0]["body"] = json!(format!("[codex] (w2) Ready: alpha#7 at {HEAD}"));
+    f.comment("testbot", "reached your Codex usage limits");
+    f.run(&f.gh(FakeGh::default()), &()).await.unwrap();
+    assert_eq!(f.outputs(seq).await.len(), 1);
+}
