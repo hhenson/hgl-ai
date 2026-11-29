@@ -13,12 +13,14 @@ use std::str::FromStr;
 
 use hgl_ai_bus::Credential;
 use hgl_ai_proto::build::KV_BUILD;
+/// The local build verdict bucket, exported independently of `HGL_STATE`.
+pub use hgl_ai_proto::build::KV_VERDICTS;
 use hgl_ai_proto::{
-    CONSOLE_PREFIX, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_SCREEN, KV_SLACK,
-    KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, OWNER_NOTES_PREFIX, OWNER_PREFIX, SCREEN_LOG_KEYS,
-    SCREEN_NOTES_PREFIX, SCREEN_RULE_KEYS, SLACK_FEED, SLACK_OWNER_FILTER, STREAM_NOTES,
-    STREAM_OWNER, STREAM_USAGE, SUBJECT_PREFIX, Seat, USAGE_PREFIX, VIEWER_INBOX,
-    VIEWER_STATE_KEYS,
+    CONSOLE_PREFIX, KEY_DECISIONS, KV_CANARY, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS,
+    KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, OWNER_NOTES_PREFIX,
+    OWNER_PREFIX, SCREEN_LOG_KEYS, SCREEN_NOTES_PREFIX, SCREEN_RULE_KEYS, SLACK_DIGEST_PREFIX,
+    SLACK_FEED, SLACK_OWNER_FILTER, SLACK_STATUS_FEED, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
+    SUBJECT_PREFIX, Seat, USAGE_PREFIX, VIEWER_INBOX, VIEWER_STATE_KEYS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -296,7 +298,8 @@ pub const VIEWER_BUCKETS: [&str; 6] =
 /// filter the server holds the body to (one filter, the subject's); never the bare or
 /// durable form. What subjects cannot stop (a `durable_name` in the body, any
 /// `deliver_subject`, an `inactive_threshold`) `doctor` reports (docs/design.md §9). Subscribes
-/// to [`VIEWER_INBOX`] only ([`subscribe_allow`]): no other client's replies.
+/// to [`VIEWER_INBOX`] only ([`subscribe_allow`]): no other client's replies. And the
+/// canary's three reads, as every role that runs `doctor` (`hub boundary`).
 fn viewer() -> Permissions {
     let mut allow = vec!["$JS.API.INFO".to_string(), "$JS.FC.>".to_string()];
     let mut deny = Vec::new();
@@ -327,10 +330,48 @@ fn viewer() -> Permissions {
             format!("$JS.API.CONSUMER.DURABLE.CREATE.{s}.>"),
         ]);
     }
+    // The canary's three reads, as every role that runs `doctor` (`hub boundary`).
+    allow.extend(canary_legacy());
     Permissions {
         publish_allow: allow,
         publish_deny: deny,
     }
+}
+
+/// The streams the one-account roles direct-get from (the denies below narrow some per
+/// role): every stream and bucket but `HGL_SCREEN` (the screen roles') and the canary.
+fn direct_streams() -> Vec<String> {
+    let buckets = [
+        KV_STATE,
+        KV_HOSTS,
+        KV_TREES,
+        KV_LOCKS,
+        KV_ENDED,
+        KV_THREADS,
+        KV_METRICS,
+        KV_CONSOLE,
+        KV_USAGE,
+        KV_BUILD,
+        KV_SLACK,
+        KV_VERDICTS,
+    ];
+    [STREAM_NOTES, STREAM_OWNER, STREAM_USAGE]
+        .map(String::from)
+        .into_iter()
+        .chain(buckets.map(kv))
+        .collect()
+}
+
+/// What `hub boundary` needs of `HGL_CANARY` on one account, as on role accounts
+/// ([`Target::Canary`]): its state, a lookup by sequence or subject (the reply route's
+/// try), and its keys by direct get. No consumer, no write.
+fn canary_legacy() -> Vec<String> {
+    let s = kv(KV_CANARY);
+    vec![
+        format!("$JS.API.STREAM.INFO.{s}"),
+        format!("$JS.API.STREAM.MSG.GET.{s}"),
+        format!("$JS.API.DIRECT.GET.{s}.$KV.{KV_CANARY}.>"),
+    ]
 }
 
 pub fn permissions(role: Role) -> Option<Permissions> {
@@ -347,39 +388,62 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     }
     let slack_bucket = kv(KV_SLACK);
     if role == Role::Slack {
+        let mut publish_allow = vec![
+            SLACK_OWNER_FILTER.into(),
+            format!("$KV.{KV_SLACK}.>"),
+            format!("$KV.{KV_STATE}.{}", hgl_ai_proto::SLACK_STARTUP_KEY),
+            format!("$JS.API.STREAM.INFO.{}", kv(KV_STATE)),
+            format!("$JS.API.STREAM.INFO.{slack_bucket}"),
+            format!("$JS.API.DIRECT.GET.{slack_bucket}.>"),
+            format!("$JS.API.STREAM.MSG.GET.{slack_bucket}"),
+            format!("$JS.API.STREAM.INFO.{STREAM_OWNER}"),
+            format!("$JS.API.STREAM.MSG.GET.{STREAM_OWNER}"),
+        ];
+        for feed in [SLACK_FEED, SLACK_STATUS_FEED] {
+            publish_allow.extend([
+                format!("$JS.API.CONSUMER.CREATE.{STREAM_OWNER}.{feed}"),
+                format!("$JS.API.CONSUMER.INFO.{STREAM_OWNER}.{feed}"),
+                format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.{feed}"),
+                format!("$JS.ACK.{STREAM_OWNER}.{feed}.>"),
+            ]);
+        }
         return Some(Permissions {
-            publish_allow: vec![
-                SLACK_OWNER_FILTER.into(),
-                format!("$KV.{KV_SLACK}.>"),
-                format!("$JS.API.STREAM.INFO.{slack_bucket}"),
-                format!("$JS.API.DIRECT.GET.{slack_bucket}.>"),
-                format!("$JS.API.STREAM.MSG.GET.{slack_bucket}"),
-                format!("$JS.API.STREAM.INFO.{STREAM_OWNER}"),
-                format!("$JS.API.STREAM.MSG.GET.{STREAM_OWNER}"),
-                format!("$JS.API.CONSUMER.CREATE.{STREAM_OWNER}.{SLACK_FEED}"),
-                format!("$JS.API.CONSUMER.INFO.{STREAM_OWNER}.{SLACK_FEED}"),
-                format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.{SLACK_FEED}"),
-                format!("$JS.ACK.{STREAM_OWNER}.{SLACK_FEED}.>"),
-            ],
+            // The role boundary canary (`doctor`, `hub boundary`).
+            publish_allow: publish_allow.into_iter().chain(canary_legacy()).collect(),
             publish_deny: Vec::new(),
         });
     }
-    // Reads everyone needs: stream and bucket lookups, direct gets, consumer state,
-    // flow control of the ordered consumers that list a bucket's keys.
+    // Reads everyone needs: stream and bucket lookups, consumer state, and flow control
+    // for older clients' ordered consumers.
     let mut allow: Vec<String> = [
         "$JS.API.INFO",
         "$JS.API.STREAM.INFO.*",
         "$JS.API.STREAM.NAMES",
         "$JS.API.STREAM.MSG.GET.*",
-        "$JS.API.DIRECT.GET.>",
         "$JS.API.CONSUMER.INFO.*.*",
         "$JS.FC.>",
     ]
     .map(String::from)
     .to_vec();
+    // Direct gets by stream, never the canary's (its keys only, `canary_legacy`): a
+    // deny cannot carve the bare form out of a wildcard without the keys too (r6 on #192).
+    for s in direct_streams() {
+        allow.extend([
+            format!("$JS.API.DIRECT.GET.{s}"),
+            format!("$JS.API.DIRECT.GET.{s}.>"),
+        ]);
+    }
     let buckets = [
-        KV_STATE, KV_HOSTS, KV_TREES, KV_LOCKS, KV_ENDED, KV_THREADS, KV_METRICS, KV_USAGE,
+        KV_STATE,
+        KV_HOSTS,
+        KV_TREES,
+        KV_LOCKS,
+        KV_ENDED,
+        KV_THREADS,
+        KV_METRICS,
+        KV_USAGE,
         KV_BUILD,
+        KV_VERDICTS,
     ];
     // The usage history (PROTO-24) is read by every role through short-lived consumers.
     let mut streams: Vec<String> = vec![STREAM_NOTES.to_string(), STREAM_USAGE.to_string()];
@@ -391,6 +455,11 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     for s in &streams {
         allow.extend(consumers_on(s));
     }
+    for b in buckets {
+        allow.push(format!("$JS.API.CONSUMER.MSG.NEXT.{}.*", kv(b)));
+    }
+    // The role boundary canary's probe, pulled through a consumer (`hub boundary`).
+    allow.extend(canary_legacy());
     // `doctor` lists the consumers on the telemetry streams (durables the viewer made).
     allow.extend(VIEWER_BUCKETS.map(|b| format!("$JS.API.CONSUMER.LIST.{}", kv(b))));
     allow.extend(pull_from(STREAM_NOTES));
@@ -415,14 +484,16 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             // which every builder runs, only the admin user writes: seats share their
             // host's credential, so no seat may (docs/build.md BUILD-1).
             allow.push(format!("$KV.{KV_BUILD}.run.>"));
+            if role == Role::Builder {
+                allow.push(format!("$KV.{KV_VERDICTS}.>"));
+            }
             if role == Role::Coord {
                 allow.push(format!("$KV.{KV_METRICS}.>"));
             }
             // The local build verdicts the merge gate reads: only a builder's user writes
             // them, from the builds it ran (BUILD-15); a seat's is refused (hgl-ai#16).
             let verdicts = format!("$KV.{KV_STATE}.{VERDICT_PREFIX}>");
-            // Read `HGL_OWNER` (`status list`) through short-lived consumers, which take no
-            // acknowledgement; the console's durable feed stays the console's.
+            // Legacy clients still read `HGL_OWNER` through short-lived consumers.
             allow.push(format!("$JS.API.CONSUMER.CREATE.{STREAM_OWNER}"));
             allow.push(format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.*"));
             deny.extend(owner);
@@ -445,6 +516,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                 format!("$JS.API.CONSUMER.DURABLE.CREATE.{STREAM_OWNER}.*"),
                 format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.console"),
                 format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.{SLACK_FEED}"),
+                format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.{SLACK_STATUS_FEED}"),
                 format!("$JS.ACK.{STREAM_OWNER}.>"),
             ]);
             // The console's own state (sessions) is not for agents to read.
@@ -463,10 +535,12 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             allow.push(format!("{SUBJECT_PREFIX}.*"));
             allow.extend([
                 format!("{OWNER_PREFIX}.thread.*"),
+                format!("{SLACK_DIGEST_PREFIX}.*.*"),
                 format!("{OWNER_NOTES_PREFIX}.>"),
                 format!("$KV.{KV_THREADS}.>"),
             ]);
             allow.extend(pull_from(STREAM_OWNER));
+            allow.push(format!("$JS.API.CONSUMER.MSG.NEXT.{}.*", kv(KV_CONSOLE)));
             allow.push(format!("$KV.{KV_STATE}.decisions.log"));
             allow.push(format!("$KV.{KV_CONSOLE}.>"));
         }
@@ -481,6 +555,9 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         format!("$JS.API.DIRECT.GET.{screen_bucket}"),
         format!("$JS.API.DIRECT.GET.{screen_bucket}.>"),
     ]);
+    // The canary: its three reads only (`canary_legacy`), not the wildcards' consumer
+    // state (r6 on #192).
+    deny.push(format!("$JS.API.CONSUMER.INFO.{}.*", kv(KV_CANARY)));
     deny.push(format!("$JS.API.DIRECT.GET.{slack_bucket}"));
     deny.push(format!("$JS.API.STREAM.MSG.GET.{slack_bucket}"));
     // The console can read the link index (links.<scope>.<id>), while the
@@ -555,10 +632,6 @@ pub fn render_authorization(reg: &Registry) -> String {
 /// The account that holds the streams and buckets, and the admin user.
 pub const HUB_ACCOUNT: &str = "HUB";
 
-/// The local build verdicts' own bucket (hgl-ai#145): an export cannot be "`HGL_STATE`
-/// but `verdict.*`".
-pub const KV_VERDICTS: &str = "HGL_VERDICTS";
-
 /// The console's durable `HGL_OWNER` feed (`hgl_ai_owner::FEED`).
 pub const CONSOLE_FEED: &str = "console";
 
@@ -614,6 +687,9 @@ impl Access {
 pub enum Target {
     /// `$JS.API.INFO`: the hub's JetStream use and limits.
     AccountInfo,
+    /// Stream metadata (including subject names, used to list the screen log), without
+    /// message or consumer access.
+    StreamInfo(String),
     /// The keys of `bucket` matching `keys` (`>`: all). Read: get by key (a direct get
     /// by subject), and, for all keys, the stream's state, by sequence and through pull
     /// consumers. Write: put, create, update, delete.
@@ -628,6 +704,9 @@ pub enum Target {
     BySequence(String),
     /// Publishing on `subject` (with wildcards), into whichever stream holds it.
     Subjects(String),
+    /// `hub boundary`'s canary bucket: its state, a lookup by sequence or subject, and its
+    /// keys by direct get; no consumer.
+    Canary(String),
 }
 
 /// One row: a target and each role's access to it, in [`ACCOUNT_ROLES`] order.
@@ -645,6 +724,17 @@ impl Row {
             .map_or(Access::No, |i| self.access[i])
     }
 }
+
+/// The roles a host's hub credential (`hub.token`) has, which `doctor` runs as: each reads
+/// the canary (`hub boundary`). The screen roles are services' own, with exact rights
+/// (hgl-ai#184), and no host's.
+pub const DOCTOR_ROLES: [Role; 5] = [
+    Role::Seat,
+    Role::Coord,
+    Role::Builder,
+    Role::Console,
+    Role::Slack,
+];
 
 /// The access map of hgl-ai#141: role → reads and writes. Stream create, update, delete
 /// and purge, and consumer deletion, are the admin's, who is in `HUB` itself.
@@ -693,6 +783,10 @@ pub fn access_table() -> Vec<Row> {
             subj(format!("{OWNER_PREFIX}.thread.*")),
             [No, No, No, W, No, No, No],
         ),
+        row(
+            subj(format!("{SLACK_DIGEST_PREFIX}.*.*")),
+            [No, No, No, W, No, No, No],
+        ),
         row(subj(SLACK_OWNER_FILTER.into()), [No, No, No, No, W, No, No]),
         row(
             Target::BySequence(STREAM_OWNER.into()),
@@ -712,9 +806,24 @@ pub fn access_table() -> Vec<Row> {
             },
             [No, No, No, No, R, No, No],
         ),
+        row(
+            Target::Feed {
+                stream: STREAM_OWNER.into(),
+                consumer: SLACK_STATUS_FEED.into(),
+            },
+            [No, No, No, No, R, No, No],
+        ),
         row(all(KV_THREADS), [R, R, R, RW, No, No, No]),
         row(all(KV_STATE), [RW, RW, RW, R, No, R, No]),
-        row(keys(KV_STATE, "decisions.log"), [No, No, No, W, No, No, No]),
+        row(
+            keys(KV_STATE, hgl_ai_proto::SLACK_STARTUP_KEY),
+            [No, No, No, No, W, No, No],
+        ),
+        row(
+            Target::StreamInfo(kv(KV_STATE)),
+            [No, No, No, No, R, No, No],
+        ),
+        row(keys(KV_STATE, KEY_DECISIONS), [No, No, No, W, No, No, RW]),
         // The local build verdicts the merge gate reads (BUILD-15).
         row(all(KV_VERDICTS), [R, R, RW, R, No, No, No]),
         row(all(KV_HOSTS), [RW, RW, RW, R, No, No, No]),
@@ -738,9 +847,15 @@ pub fn access_table() -> Vec<Row> {
         row(all(KV_SLACK), [No, No, No, No, RW, No, No]),
         row(
             keys(KV_SCREEN, SCREEN_RULE_KEYS),
-            [No, No, No, No, No, R, W],
+            [No, No, No, No, No, R, RW],
         ),
         row(keys(KV_SCREEN, SCREEN_LOG_KEYS), [No, No, No, No, No, W, R]),
+        row(
+            Target::StreamInfo(kv(KV_SCREEN)),
+            [No, No, No, No, No, No, R],
+        ),
+        // `hub boundary`: every role reads the canary; none writes it.
+        row(Target::Canary(KV_CANARY.into()), [R, R, R, R, R, No, No]),
     ]
 }
 
@@ -780,6 +895,7 @@ impl Target {
         if access.reads() {
             match self {
                 Target::AccountInfo => out.push(api("INFO")),
+                Target::StreamInfo(stream) => out.push(api(&format!("STREAM.INFO.{stream}"))),
                 Target::Keys { bucket, keys } => {
                     let s = kv(bucket);
                     out.push(api_stream(&format!("DIRECT.GET.{s}.$KV.{bucket}.{keys}")));
@@ -813,6 +929,12 @@ impl Target {
                 Target::BySequence(s) => {
                     out.push(api(&format!("STREAM.INFO.{s}")));
                     out.push(api(&format!("STREAM.MSG.GET.{s}")));
+                }
+                Target::Canary(bucket) => {
+                    let s = kv(bucket);
+                    out.push(api(&format!("STREAM.INFO.{s}")));
+                    out.push(api(&format!("STREAM.MSG.GET.{s}")));
+                    out.push(api_stream(&format!("DIRECT.GET.{s}.$KV.{bucket}.>")));
                 }
                 Target::Subjects(_) => {}
             }
@@ -967,6 +1089,187 @@ pub fn render_accounts(reg: &Registry) -> String {
     s
 }
 
+/// The streams `role` may look up (`STREAM.INFO`) by the access table, by stream name
+/// (a bucket's is `KV_<bucket>`): what `doctor` checks are there (`hub`).
+pub fn stream_reads(role: Role) -> std::collections::BTreeSet<String> {
+    role_services(role)
+        .into_iter()
+        .filter_map(|s| {
+            s.subject
+                .strip_prefix("$JS.API.STREAM.INFO.")
+                .map(String::from)
+        })
+        .collect()
+}
+
+/// How `nats.conf` lets users in, as `doctor` reads it (`hub accounts`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Layout {
+    /// No users: one shared token, or none.
+    Token,
+    /// Users with permissions, all in one account: role boundaries are not enforced.
+    OneAccount { users: usize },
+    /// One account per role (hgl-ai#141).
+    Accounts,
+}
+
+/// What [`audit`] finds: the layout, and on the account layout every way it is wider
+/// than [`render_accounts`] would make it from the registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Audit {
+    pub layout: Layout,
+    pub problems: Vec<String>,
+}
+
+/// Check a hub's `nats.conf` against the registry and the access table (hgl-ai#141):
+/// each role's users in its own account and nowhere else, the admin alone in `HUB`,
+/// JetStream in `HUB` only, no stream exports, and service exports from `HUB` only, each
+/// to no account the table does not give it. Exports the table has and the file lacks are
+/// not problems: they take nothing away from the boundary.
+pub fn audit(text: &str, reg: &Registry) -> std::result::Result<Audit, String> {
+    use crate::conf::Value;
+    let conf = crate::conf::parse(text)?;
+    let Some(accounts) = conf.get("accounts") else {
+        let users = conf
+            .get("authorization")
+            .and_then(|a| a.get("users"))
+            .map_or(0, |u| u.items().len());
+        return Ok(Audit {
+            layout: if users == 0 {
+                Layout::Token
+            } else {
+                Layout::OneAccount { users }
+            },
+            problems: Vec::new(),
+        });
+    };
+    let mut problems: Vec<String> = conf
+        .repeated_keys()
+        .into_iter()
+        .map(|k| format!("{k} is given more than once (by case): ambiguous"))
+        .collect();
+    if accounts.get(HUB_ACCOUNT).is_none() {
+        problems.push(format!("no {HUB_ACCOUNT} account"));
+    }
+    if conf.get("authorization").is_some() {
+        problems.push("an `authorization` block beside the accounts".to_string());
+    }
+    let by_key: BTreeMap<&str, &User> = reg.users.iter().map(|u| (u.nkey.as_str(), u)).collect();
+    let want = exports();
+    let mut placed: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let str_of = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_string);
+    for (name, acct) in accounts.entries() {
+        for u in acct.get("users").map(Value::items).unwrap_or_default() {
+            let Some(nkey) = u.get("nkey").and_then(Value::as_str) else {
+                problems.push(format!("{name} has a user without an NKey"));
+                continue;
+            };
+            match by_key.get(nkey) {
+                Some(user) => placed.entry(&user.nkey).or_default().push(name),
+                None => problems.push(format!(
+                    "{name} has a user the registry lacks ({})",
+                    fingerprint(nkey)
+                )),
+            }
+        }
+        let js = str_of(acct.get("jetstream"));
+        let js_on = acct.get("jetstream").is_some()
+            && !matches!(js.as_deref(), Some("disabled" | "false" | "disable"));
+        if js_on && name != HUB_ACCOUNT {
+            problems.push(format!("{name} has JetStream"));
+        }
+        // Imports: from `HUB` only, services only, each one the table gives the account's
+        // role, under the local name `render_accounts` gives it.
+        let role = ACCOUNT_ROLES.iter().find(|r| r.account() == name.as_str());
+        for i in acct.get("imports").map(Value::items).unwrap_or_default() {
+            let Some(svc) = i.get("service") else {
+                problems.push(format!("{name} has an import that is not a service"));
+                continue;
+            };
+            let from = str_of(svc.get("account")).unwrap_or_default();
+            let subject = str_of(svc.get("subject")).unwrap_or_default();
+            let Some(role) = role.filter(|_| from == HUB_ACCOUNT) else {
+                problems.push(format!("{name} imports {subject} from {from:?}"));
+                continue;
+            };
+            if !role_services(*role).iter().any(|s| s.subject == subject) {
+                problems.push(format!("{name} imports {subject}, beyond the access table"));
+                continue;
+            }
+            let to = str_of(i.get("to")).unwrap_or_else(|| subject.clone());
+            if to != local_subject(&subject) {
+                problems.push(format!("{name} imports {subject} as {to}"));
+            }
+        }
+        for e in acct.get("exports").map(Value::items).unwrap_or_default() {
+            if let Some(s) = str_of(e.get("stream")) {
+                problems.push(format!("{name} exports the stream {s}"));
+                continue;
+            }
+            let Some(subject) = str_of(e.get("service")) else {
+                problems.push(format!("{name} has an export that is not a service"));
+                continue;
+            };
+            if name != HUB_ACCOUNT {
+                problems.push(format!(
+                    "{name} exports {subject}: only {HUB_ACCOUNT} exports"
+                ));
+                continue;
+            }
+            // An export with no recipients, by omission or an empty list, is public.
+            let to: Vec<&str> = e
+                .get("accounts")
+                .map(Value::items)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(Value::as_str)
+                .collect();
+            if to.is_empty() {
+                problems.push(format!("{HUB_ACCOUNT} exports {subject} to every account"));
+                continue;
+            }
+            let allowed: Vec<&str> = want
+                .iter()
+                .find(|(svc, _)| svc.subject == subject)
+                .map(|(_, roles)| roles.iter().map(|r| r.account()).collect())
+                .unwrap_or_default();
+            if allowed.is_empty() {
+                problems.push(format!(
+                    "{HUB_ACCOUNT} exports {subject}, which the access table has not"
+                ));
+                continue;
+            }
+            let wider: Vec<&str> = to.into_iter().filter(|a| !allowed.contains(a)).collect();
+            if !wider.is_empty() {
+                problems.push(format!(
+                    "{HUB_ACCOUNT} exports {subject} to {}, beyond the access table",
+                    wider.join(", ")
+                ));
+            }
+        }
+    }
+    for u in &reg.users {
+        let at = placed.get(u.nkey.as_str()).cloned().unwrap_or_default();
+        let own = u.role.account();
+        match (u.role, at.as_slice()) {
+            // Not rendered until the viewer has its account (hgl-ai#148).
+            (Role::Viewer, []) => {}
+            (_, [a]) if *a == own => {}
+            (_, []) => problems.push(format!("{} ({}) is in no account", u.name, u.role)),
+            (_, _) => problems.push(format!(
+                "{} ({}) is in {}, not {own} alone",
+                u.name,
+                u.role,
+                at.join(", ")
+            )),
+        }
+    }
+    Ok(Audit {
+        layout: Layout::Accounts,
+        problems,
+    })
+}
+
 /// Write a credential (mode 0600, its directory 0700).
 pub fn write_cred(sys: &dyn System, path: &Path, text: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
@@ -984,6 +1287,7 @@ mod tests {
     use super::*;
     use crate::Os;
     use crate::sys::fake::Fake;
+    use std::collections::BTreeSet;
 
     #[test]
     fn roles_and_names() {
@@ -1049,6 +1353,14 @@ mod tests {
             assert!(seat.publish_allow.iter().any(|a| a == s), "{s}");
         }
         // The local build verdicts: a builder's user only (BUILD-15).
+        for role in Role::ALL.into_iter().filter(|role| *role != Role::Admin) {
+            let p = permissions(role).unwrap();
+            assert_eq!(
+                p.publish_allow.iter().any(|a| a == "$KV.HGL_VERDICTS.>"),
+                role == Role::Builder,
+                "{role:?}"
+            );
+        }
         let builder = permissions(Role::Builder).unwrap();
         for p in [&seat, &coord] {
             assert!(
@@ -1429,10 +1741,24 @@ mod tests {
                 "$KV.HGL_THREADS.>",
                 "hgl.notes.*",
                 "hgl.notes.owner.*",
+                "hgl.owner.digest.*.*",
                 "hgl.owner.thread.*",
             ]
         );
-        assert_eq!(writes(Role::Slack), ["$KV.HGL_SLACK.>", SLACK_OWNER_FILTER]);
+        assert_eq!(
+            writes(Role::Slack),
+            [
+                "$KV.HGL_SLACK.>",
+                "$KV.HGL_STATE.slack.startup",
+                SLACK_OWNER_FILTER
+            ]
+        );
+        assert!(has(Role::Slack, "$JS.API.STREAM.INFO.KV_HGL_STATE"));
+        assert!(
+            !role_services(Role::Slack)
+                .iter()
+                .any(|s| s.subject.starts_with("$JS.API.DIRECT.GET.KV_HGL_STATE"))
+        );
         assert_eq!(
             writes(Role::Screen),
             ["$KV.HGL_SCREEN.log.>", "hgl.notes.screen.*"]
@@ -1444,9 +1770,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "$JS.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.log.>",
+                "$JS.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.rule.>",
+                "$JS.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.decisions.log",
+                "$JS.API.STREAM.INFO.KV_HGL_SCREEN",
                 "$KV.HGL_SCREEN.rule.>",
+                "$KV.HGL_STATE.decisions.log",
             ]
         );
+
         // Seats read `HGL_OWNER` by sequence: no consumer, no feed, no ack.
         for r in [Role::Seat, Role::Coord, Role::Builder] {
             assert!(has(r, "$JS.API.STREAM.MSG.GET.HGL_OWNER"));
@@ -1477,6 +1808,10 @@ mod tests {
         assert!(has(
             Role::Slack,
             "$JS.API.CONSUMER.MSG.NEXT.HGL_OWNER.slack"
+        ));
+        assert!(has(
+            Role::Slack,
+            "$JS.API.CONSUMER.MSG.NEXT.HGL_OWNER.slack-status"
         ));
         assert!(!has(
             Role::Slack,
@@ -1585,6 +1920,418 @@ mod tests {
             let err = String::from_utf8_lossy(&o.stderr);
             assert!(o.status.success(), "{err}\n{conf}");
             assert!(!err.contains("[WRN]") && !err.contains("[ERR]"), "{err}");
+        }
+    }
+
+    /// `hub accounts` (hgl-ai#146): the rendered layouts read back as what they are, and
+    /// each way of widening the account layout is found.
+    #[test]
+    fn audit_finds_what_widens_the_accounts() {
+        let reg = every_role();
+        let conf = |auth: &crate::nats::Auth| {
+            crate::nats::render_conf("127.0.0.1", 4222, Path::new("/s"), auth)
+        };
+        let users = audit(&conf(&crate::nats::Auth::Users(&reg)), &reg).unwrap();
+        assert_eq!(users.layout, Layout::OneAccount { users: 9 });
+        let token = audit(&conf(&crate::nats::Auth::Token("t")), &reg).unwrap();
+        assert_eq!(token.layout, Layout::Token);
+        let text = conf(&crate::nats::Auth::Accounts(&reg));
+        let clean = audit(&text, &reg).unwrap();
+        assert_eq!(clean.layout, Layout::Accounts);
+        assert!(clean.problems.is_empty(), "{:?}", clean.problems);
+        // A viewer user is not rendered yet (hgl-ai#148): not a problem.
+        let mut with_viewer = reg.clone();
+        with_viewer.issue("viewer", Role::Viewer, false).unwrap();
+        assert!(audit(&text, &with_viewer).unwrap().problems.is_empty());
+
+        let seat_only = exports()
+            .into_iter()
+            .find(|(_, roles)| roles == &[Role::Seat, Role::Coord, Role::Builder])
+            .unwrap()
+            .0
+            .subject;
+        let seat_line = text
+            .lines()
+            .find(|l| l.contains(&format!("\"{seat_only}\"")) && l.contains("service:"))
+            .unwrap()
+            .to_string();
+        let hub_nkey = reg.get("hub").unwrap().nkey.clone();
+        let hub_line = text
+            .lines()
+            .find(|l| l.contains(&hub_nkey))
+            .unwrap()
+            .to_string();
+        let exports_at = "    exports: [\n";
+        // One more import in the SEAT account's own list.
+        let seat_import = |text: &str, entry: &str| {
+            let at = text.find("  SEAT {\n").unwrap();
+            let list = at + text[at..].find("    imports: [\n").unwrap() + "    imports: [\n".len();
+            format!("{}      {entry}\n{}", &text[..list], &text[list..])
+        };
+        let cases: Vec<(String, String)> = vec![
+            (
+                text.replacen(
+                    exports_at,
+                    &format!("{exports_at}      {{ stream: \"hgl.>\", accounts: [SEAT] }}\n"),
+                    1,
+                ),
+                "HUB exports the stream hgl.>".to_string(),
+            ),
+            (
+                text.replace(&seat_line, &seat_line.replace("BUILDER", "BUILDER, SLACK")),
+                format!("HUB exports {seat_only} to SLACK, beyond the access table"),
+            ),
+            (
+                text.replace(
+                    &seat_line,
+                    &seat_line.replace(", accounts: [SEAT, COORD, BUILDER]", ""),
+                ),
+                format!("HUB exports {seat_only} to every account"),
+            ),
+            (
+                text.replace(
+                    &seat_line,
+                    &seat_line.replace("accounts: [SEAT, COORD, BUILDER]", "accounts: []"),
+                ),
+                format!("HUB exports {seat_only} to every account"),
+            ),
+            (
+                text.replacen(
+                    exports_at,
+                    &format!(
+                        "{exports_at}      {{ service: \"$KV.HGL_CANARY.>\", accounts: [SEAT] }}\n"
+                    ),
+                    1,
+                ),
+                "HUB exports $KV.HGL_CANARY.>, which the access table has not".to_string(),
+            ),
+            (
+                text.replacen(
+                    "  SEAT {\n",
+                    "  SEAT {\n    jetstream: enabled\n    exports: [ { service: \"x\" } ]\n",
+                    1,
+                ),
+                "SEAT has JetStream".to_string(),
+            ),
+            (
+                text.replacen(
+                    "  SEAT {\n",
+                    "  SEAT {\n    exports: [ { service: \"x\" } ]\n",
+                    1,
+                ),
+                "SEAT exports x: only HUB exports".to_string(),
+            ),
+            (
+                seat_import(
+                    &text,
+                    "{ service: { account: HUB, subject: \"$KV.HGL_CONSOLE.>\" }, to: \"JS.HUB.API.$KV.HGL_CONSOLE.>\" }",
+                ),
+                "SEAT imports $KV.HGL_CONSOLE.>, beyond the access table".to_string(),
+            ),
+            (
+                seat_import(&text, "{ service: { account: COORD, subject: \"x\" } }"),
+                "SEAT imports x from \"COORD\"".to_string(),
+            ),
+            (
+                seat_import(&text, "{ stream: { account: HUB, subject: \"hgl.>\" } }"),
+                "SEAT has an import that is not a service".to_string(),
+            ),
+            (
+                seat_import(
+                    &text,
+                    "{ service: { account: HUB, subject: \"$JS.API.INFO\" }, to: \"$JS.API.INFO\" }",
+                ),
+                "SEAT imports $JS.API.INFO as $JS.API.INFO".to_string(),
+            ),
+            (
+                text.replacen(&hub_line, "", 1).replacen(
+                    "    users: [\n",
+                    &format!("    users: [\n{hub_line}\n"),
+                    1,
+                ),
+                "hub (seat) is in HUB, not SEAT alone".to_string(),
+            ),
+            (
+                text.replacen(
+                    &hub_line,
+                    &format!("{hub_line}\n{}", hub_line.replace(&hub_nkey, "UNKNOWN")),
+                    1,
+                ),
+                "SEAT has a user the registry lacks".to_string(),
+            ),
+            (
+                text.replacen(&hub_line, "", 1),
+                "hub (seat) is in no account".to_string(),
+            ),
+        ];
+        // An export or import list split over keys that differ by case: the server applies
+        // both, `get` would see one (r6 on #192).
+        let at = text.find("  HUB {\n").unwrap();
+        let split_exports = format!(
+            "{}  HUB {{\n    Exports: [ {{ service: \"$JS.API.STREAM.INFO.KV_HGL_CONSOLE\", accounts: [SEAT] }} ]\n{}",
+            &text[..at],
+            &text[at + "  HUB {\n".len()..]
+        );
+        let at = text.find("  SEAT {\n").unwrap();
+        let split_imports = format!(
+            "{}  SEAT {{\n    IMPORTS: [ {{ service: {{ account: HUB, subject: \"$KV.HGL_CONSOLE.>\" }} }} ]\n{}",
+            &text[..at],
+            &text[at + "  SEAT {\n".len()..]
+        );
+        let mut cases = cases;
+        cases.push((
+            split_exports,
+            "accounts.HUB.exports is given more than once".to_string(),
+        ));
+        cases.push((
+            split_imports,
+            "accounts.SEAT.imports is given more than once".to_string(),
+        ));
+        for (conf, want) in cases {
+            let a = audit(&conf, &reg).unwrap();
+            assert!(
+                a.problems.iter().any(|p| p.contains(&want)),
+                "{want}: {:?}",
+                a.problems
+            );
+        }
+        assert!(audit("accounts { HUB {", &reg).is_err());
+    }
+
+    /// `doctor`'s `hub` check looks up only what the role may (r1 on hgl-ai#152).
+    #[test]
+    fn stream_reads_follow_the_table() {
+        let seat = stream_reads(Role::Seat);
+        for s in [
+            "HGL_NOTES",
+            "HGL_OWNER",
+            "KV_HGL_STATE",
+            "KV_HGL_VERDICTS",
+            "KV_HGL_CANARY",
+        ] {
+            assert!(seat.contains(s), "{s}");
+        }
+        for s in ["KV_HGL_CONSOLE", "KV_HGL_SLACK"] {
+            assert!(!seat.contains(s), "{s}");
+        }
+        let slack: Vec<String> = stream_reads(Role::Slack).into_iter().collect();
+        assert_eq!(
+            slack,
+            ["HGL_OWNER", "KV_HGL_CANARY", "KV_HGL_SLACK", "KV_HGL_STATE"]
+        );
+        let console = stream_reads(Role::Console);
+        assert!(console.contains("KV_HGL_CONSOLE") && !console.contains("KV_HGL_SLACK"));
+    }
+
+    /// The canary's grants on one account, as ruled (seq 2068, r6 on #192): the three
+    /// reads for every role that runs `doctor` and the viewer, no consumer state through a
+    /// wildcard, and nothing for the screen roles.
+    #[test]
+    fn canary_grants_are_its_three_reads() {
+        let reads = canary_legacy();
+        for role in DOCTOR_ROLES.into_iter().chain([Role::Viewer]) {
+            let p = permissions(role).unwrap();
+            for r in &reads {
+                assert!(p.publish_allow.contains(r), "{role}: {r}");
+            }
+            assert!(
+                !p.publish_allow
+                    .iter()
+                    .any(|a| a.contains("HGL_CANARY") && !reads.contains(a)),
+                "{role}: {:?}",
+                p.publish_allow
+            );
+            let info = "$JS.API.CONSUMER.INFO.KV_HGL_CANARY.*".to_string();
+            let wildcard = p
+                .publish_allow
+                .iter()
+                .any(|a| a == "$JS.API.CONSUMER.INFO.*.*");
+            assert_eq!(p.publish_deny.contains(&info), wildcard, "{role}");
+        }
+        for role in [Role::Screen, Role::ScreenRules] {
+            let p = permissions(role).unwrap();
+            assert!(
+                !p.publish_allow.iter().any(|a| a.contains("HGL_CANARY")),
+                "{role}"
+            );
+        }
+    }
+
+    /// NATS subject matching: `*` is one token, a final `>` one or more.
+    fn nats_match(pattern: &str, subject: &str) -> bool {
+        let p: Vec<&str> = pattern.split('.').collect();
+        let s: Vec<&str> = subject.split('.').collect();
+        for (i, t) in p.iter().enumerate() {
+            match *t {
+                ">" => return s.len() > i,
+                "*" if i < s.len() => {}
+                t if s.get(i) == Some(&t) => {}
+                _ => return false,
+            }
+        }
+        p.len() == s.len()
+    }
+
+    /// Whether `subject` acts on the canary's stream: a write to its keys, an ack of its
+    /// consumer, or a JetStream API request whose stream is the canary. Not `$JS.FC`, the
+    /// reply to a consumer's flow control, which no role can create on the canary.
+    fn addresses_canary(subject: &str) -> bool {
+        const OPS: [&str; 21] = [
+            "STREAM", "CONSUMER", "DIRECT", "GET", "MSG", "DELETE", "INFO", "CREATE", "DURABLE",
+            "UPDATE", "PURGE", "SNAPSHOT", "RESTORE", "LEADER", "STEPDOWN", "PEER", "REMOVE",
+            "NEXT", "LIST", "NAMES", "PAUSE",
+        ];
+        let s = kv(KV_CANARY);
+        if subject.starts_with(&format!("$KV.{KV_CANARY}."))
+            || subject.starts_with(&format!("$JS.ACK.{s}."))
+        {
+            return true;
+        }
+        subject
+            .strip_prefix("$JS.API.")
+            .is_some_and(|rest| rest.split('.').find(|t| !OPS.contains(t)) == Some(s.as_str()))
+    }
+
+    /// The subjects acting on the canary that `allow` less `deny` lets through: each pattern's
+    /// wildcards filled with canary tokens and tails, and every JetStream API form on the
+    /// canary's stream (a stream create, purge, consumer, direct get by body or by any
+    /// subject, a write).
+    fn effective_canary(allow: &[String], deny: &[String]) -> BTreeSet<String> {
+        let s = kv(KV_CANARY);
+        let b = KV_CANARY;
+        let one = [s.clone(), b.to_string(), "$KV".into(), "x".into()];
+        let tails = [
+            "x".to_string(),
+            s.clone(),
+            format!("{s}.x"),
+            format!("{s}.x.y.z"),
+            format!("{s}.$KV.{b}.k"),
+            format!("{s}.$KV.{b}.a.b"),
+            format!("{s}.$KV.HGL_STATE.k"),
+            format!("{s}.c"),
+            format!("{s}.c.$KV.{b}.k"),
+            format!("$KV.{b}.k"),
+            format!("{b}.k"),
+        ];
+        let mut candidates: BTreeSet<String> = [
+            "STREAM.CREATE",
+            "STREAM.UPDATE",
+            "STREAM.DELETE",
+            "STREAM.PURGE",
+            "STREAM.INFO",
+            "STREAM.MSG.GET",
+            "STREAM.MSG.DELETE",
+            "STREAM.SNAPSHOT",
+            "STREAM.RESTORE",
+            "STREAM.LEADER.STEPDOWN",
+            "DIRECT.GET",
+            "CONSUMER.CREATE",
+            "CONSUMER.DURABLE.CREATE",
+            "CONSUMER.LIST",
+            "CONSUMER.NAMES",
+        ]
+        .into_iter()
+        .flat_map(|api| {
+            let base = format!("$JS.API.{api}.{s}");
+            let more: Vec<String> = tails[2..9]
+                .iter()
+                .map(|t| format!("$JS.API.{api}.{t}"))
+                .collect();
+            std::iter::once(base).chain(more)
+        })
+        .chain(
+            ["INFO", "DELETE", "MSG.NEXT", "PAUSE", "LEADER.STEPDOWN"]
+                .map(|api| format!("$JS.API.CONSUMER.{api}.{s}.c")),
+        )
+        .chain([
+            format!("$JS.ACK.{s}.c.1.1.1.1.1"),
+            format!("$KV.{b}.k"),
+            format!("$KV.{b}.a.b"),
+        ])
+        .collect();
+        for a in allow {
+            let mut subjects = vec![String::new()];
+            for t in a.split('.') {
+                let fill: Vec<String> = match t {
+                    "*" => one.to_vec(),
+                    ">" => tails.to_vec(),
+                    t => vec![t.to_string()],
+                };
+                subjects = subjects
+                    .iter()
+                    .flat_map(|p| {
+                        fill.iter().map(move |f| {
+                            if p.is_empty() {
+                                f.clone()
+                            } else {
+                                format!("{p}.{f}")
+                            }
+                        })
+                    })
+                    .collect();
+            }
+            candidates.extend(subjects);
+        }
+        candidates
+            .into_iter()
+            .filter(|c| addresses_canary(c))
+            .filter(|c| allow.iter().any(|a| nats_match(a, c)))
+            .filter(|c| !deny.iter().any(|d| nats_match(d, c)))
+            .collect()
+    }
+
+    /// Every role's effective canary subjects, on one account and on role accounts: each
+    /// reaches only the three reads (state, a lookup by sequence, its keys by direct get),
+    /// and all three where it runs `doctor` (ROLE-15, r6 on #192). Fails on a wildcard
+    /// that reaches the canary's bare direct get or any other form.
+    #[test]
+    fn every_roles_effective_canary_subjects_are_the_three_reads() {
+        assert!(nats_match(
+            "$JS.API.DIRECT.GET.>",
+            "$JS.API.DIRECT.GET.KV_HGL_CANARY"
+        ));
+        assert!(!nats_match(
+            "$JS.API.DIRECT.GET.*",
+            "$JS.API.DIRECT.GET.A.B"
+        ));
+        assert!(!nats_match("$JS.API.DIRECT.GET.>", "$JS.API.DIRECT.GET"));
+        // Each effective subject falls under one of the three grants, and each grant is
+        // reached where the role runs `doctor`; none where it does not.
+        let grants = canary_legacy();
+        let check = |who: String, allow: &[String], deny: &[String], runs: bool| {
+            let got = effective_canary(allow, deny);
+            let mut reached = BTreeSet::new();
+            for c in &got {
+                let g = grants.iter().find(|g| nats_match(g, c));
+                assert!(g.is_some(), "{who}: {c} is outside the canary's grants");
+                reached.extend(g);
+            }
+            let want: BTreeSet<&String> = if runs {
+                grants.iter().collect()
+            } else {
+                BTreeSet::new()
+            };
+            assert_eq!(reached, want, "{who}: {got:?}");
+        };
+        for role in Role::ALL.into_iter().filter(|r| *r != Role::Admin) {
+            let p = permissions(role).unwrap();
+            let runs = DOCTOR_ROLES.contains(&role) || role == Role::Viewer;
+            check(
+                format!("{role} on one account"),
+                &p.publish_allow,
+                &p.publish_deny,
+                runs,
+            );
+        }
+        for role in ACCOUNT_ROLES {
+            let services: Vec<String> =
+                role_services(role).into_iter().map(|s| s.subject).collect();
+            check(
+                format!("{role} on its account"),
+                &services,
+                &[],
+                DOCTOR_ROLES.contains(&role),
+            );
         }
     }
 }
