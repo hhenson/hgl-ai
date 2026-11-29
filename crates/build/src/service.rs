@@ -782,6 +782,21 @@ async fn run_job(
         Err(e) => return Some(driver::not_run(s0, format!("reading the recipe: {e}"))),
     };
     s0.recipe_rev = Some(stored.revision);
+    match store::verdict_exists(bus, job, stored.revision).await {
+        Ok(true) => return Some(driver::not_run(s0, "gate verdict already recorded")),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!("reading the existing verdict of {}: {e}", job.id);
+            return if transient(&e) {
+                None
+            } else {
+                Some(driver::not_run(
+                    s0,
+                    "reading the existing gate verdict failed",
+                ))
+            };
+        }
+    }
     let meta = Meta {
         recipe_rev: Some(stored.revision),
         ..meta

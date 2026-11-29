@@ -62,6 +62,8 @@ pub struct Note {
     /// the task up a class (ROLE-15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class: Option<TaskClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sendback_class: Option<SendbackClass>,
     pub body: String,
 }
 
@@ -110,6 +112,7 @@ impl Note {
             base: None,
             by: None,
             class: None,
+            sendback_class: None,
             body,
         }
     }
@@ -176,6 +179,11 @@ impl Note {
             }
             check_handle(h)?;
         }
+        if self.sendback_class.is_some() && (self.kind != Kind::Sendback || self.class.is_some()) {
+            return Err(ProtoError::Note(
+                "pre-check classification requires a sendback without reclassification".into(),
+            ));
+        }
         if self.class.is_some() && !matches!(self.kind, Kind::Assign | Kind::Sendback) {
             return Err(ProtoError::Note(format!(
                 "a `{}` note carries no class; only `assign` and `sendback` do",
@@ -231,6 +239,7 @@ impl Note {
         .chain(class.as_deref().map(Some))
         .chain(priority.as_deref().map(Some))
         .chain(branch.as_deref().map(Some))
+        .chain(self.sendback_class.map(|c| Some(c.as_str())))
         {
             // Tagged and length-prefixed: no two envelopes encode alike.
             match field {

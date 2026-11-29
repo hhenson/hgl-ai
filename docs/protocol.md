@@ -403,6 +403,7 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
 | `landing.<repo>.e` | the landing lock | The epoch: JSON `{"holder","at","generation","locks"}`, written when the lock is taken; its sequence is the holder's fence token. Never a record; scans skip it. |
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
 | `botreq.<digest>` | controller | A bot request intent (repository, PR and head), saved before posting and removed after the decision log is recorded. The bot loop retries intents independently of the PR table. |
+| `train.build.<repo>.<pr>.<name>` | train under the landing lock | Latest gate build request for the verdict. Records the head, base, recipe, job ID and builder before publishing the job. A later train pass resumes dispatch or waits for the recorded job. |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
 | `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev> [until=<UTC>] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |
@@ -617,3 +618,20 @@ It stores checked rule IDs, grounded findings, status and token counts when the 
 them. A timeout, failure, invalid response or stale snapshot carries no verdict.
 The hub lease serializes model requests for the same key. A create-only record
 lets a retry reuse completed runs, including failures.
+
+For an automatically routed Ready, the coordinator parks the source note
+sequence and PR number in `coord.routing`. Under the routing lease it checks
+the current implementor, PR head, main and standing Ready. The hub record
+`coord.precheck.<digest>` tracks the bot wait and at most two sendbacks per PR.
+A sendback reserves its slot before posting a marked PR comment. A retry
+recognizes the allowed author's marker and the retained note's message ID.
+
+A pre-check sendback carries `sendback_class: "precheck"`. It goes to the current
+author and carries no task difficulty. Review sendbacks omit this field and
+have their own ROLE-15 accounting. Answer each reported rule in the next Ready
+with `PC-n fixed in <full SHA>` or, for a judgement finding, `PC-n disputed:
+<reason>`. Reply to bot findings on the review threads. Disputes and findings
+remaining after the second sendback accompany the review request.
+
+`precheck.shadow.<sequence>` queues a judgement snapshot for the coordinator's
+shadow worker. The worker removes the matching revision after evaluation.
