@@ -61,7 +61,7 @@ impl<R: Runner> Coordinator<R> {
             },
             &self.models,
             &self.runner,
-            Some(request),
+            Some((request, self.shadow)),
         )
         .await;
         let error = match result {

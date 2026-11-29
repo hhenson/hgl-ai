@@ -292,7 +292,7 @@ impl History {
 }
 
 /// The `Nats-Msg-Id` of what the coordinator sends for the input at `seq`.
-fn routed_id(seq: u64) -> String {
+pub(crate) fn routed_id(seq: u64) -> String {
     format!("coord-routing-{seq}")
 }
 
@@ -1289,6 +1289,8 @@ mod tests {
             verdict: Verdict::Clean,
             evidence: String::new(),
             limitations: String::new(),
+            findings: Vec::new(),
+            disputes: Default::default(),
         };
         for (repo, issue) in [(None, 17), (Some("hgl-compiler".into()), 0), (None, 0)] {
             let mut note = Note::new(

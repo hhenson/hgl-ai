@@ -16,6 +16,12 @@ enum Command {
     Rules(RulesArgs),
     /// Record configured model results for an exact, trusted Ready on a PR.
     Judgement(judgement::Args),
+    /// Report landed pre-check results and rule upkeep candidates.
+    Report {
+        /// Include landings on or after this UTC date (YYYY-MM-DD).
+        #[arg(long)]
+        since: Option<chrono::NaiveDate>,
+    },
 }
 #[derive(clap::Args)]
 struct RulesArgs {
@@ -39,6 +45,12 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let args = match args.cmd {
         Command::Judgement(args) => return judgement::run(ctx, args).await,
         Command::Rules(args) => args,
+        Command::Report { since } => {
+            let bus = Bus::connect(&ctx.load_config()?).await?;
+            let report = hgl_ai_gh::review_record::precheck_report(&bus, since, ctx.json).await?;
+            println!("{}", report.trim_end());
+            return Ok(EXIT_OK);
+        }
     };
     match args.cmd {
         RulesCommand::Get => {

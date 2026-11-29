@@ -626,8 +626,9 @@ pub(super) async fn evaluate_at(
     req: &Request<'_>,
     models: &[Model],
     runner: &impl Runner,
-    expected: Option<&hgl_ai_gh::routing::CheckRequest>,
+    context: Option<(&hgl_ai_gh::routing::CheckRequest, bool)>,
 ) -> Result<Report> {
+    let expected = context.map(|(request, _)| request);
     let mut report = Report {
         dry_run: req.dry_run,
         models: models.iter().map(|model| model.seat.clone()).collect(),
@@ -771,6 +772,9 @@ pub(super) async fn evaluate_at(
         };
         let input = prompt(&run, body, &evidence, &rules)?;
         let key = run.key(&full, &ready);
+        if let Some((request, shadow)) = context {
+            hgl_ai_gh::review_record::index_judgement(bus, &full, request, &key, shadow).await?;
+        }
         let lease = match LandLock::acquire_named(
             bus,
             &key,

@@ -4,6 +4,7 @@ use super::*;
 use crate::bot::{BotState, BotView, Review};
 use crate::gate;
 use crate::precheck::{self, Rules};
+use crate::review_record::precheck::{self as ledger, Observation};
 use hgl_ai_proto::precheck::{Kind as RuleKind, Status};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -245,9 +246,10 @@ fn answers(
     ready: &str,
     findings: &mut Findings,
     enabled: impl Fn(&str, bool) -> bool,
+    mut fixed: impl FnMut(&str, &str),
 ) -> Vec<String> {
     enum Answer<'a> {
-        Fixed,
+        Fixed(&'a str),
         Disputed(&'a str),
     }
 
@@ -260,17 +262,17 @@ fn answers(
                 .strip_prefix(':')
                 .or_else(|| tail.strip_prefix(' '))?
                 .trim();
-            if answer
-                .strip_prefix("fixed in ")
-                .is_some_and(|sha| hgl_ai_proto::check_head(sha.trim()).is_ok())
+            if let Some(sha) = answer.strip_prefix("fixed in ").map(str::trim)
+                && hgl_ai_proto::check_head(sha).is_ok()
             {
-                return Some(Answer::Fixed);
+                return Some(Answer::Fixed(sha));
             }
             let reason = answer.strip_prefix("disputed:")?.trim();
             (can_dispute && !reason.is_empty()).then_some(Answer::Disputed(reason))
         });
         match response {
-            Some(Answer::Fixed) => {}
+            Some(Answer::Fixed(sha)) if !findings.contains_key(id) => fixed(id, sha),
+            Some(Answer::Fixed(_)) => {}
             Some(Answer::Disputed(reason)) => {
                 findings.remove(id);
                 disputes.push(format!("{id} disputed: {}", safe_detail(reason)));
@@ -381,6 +383,7 @@ impl<G: Gh> Job<'_, G> {
                         && n.sendback_class.is_some()));
             let forwarded = n == &forward(&s.controller, item);
             if ours || forwarded {
+                ledger::complete(bus, lease, &s.full(repo), pr, seq, &sent).await?;
                 return Ok(true);
             }
             return Err(invalid("pre-check delivery ID belongs to a different note"));
@@ -476,16 +479,41 @@ impl<G: Gh> Job<'_, G> {
         else {
             return Ok(false);
         };
+        let mut observation = Observation::new(
+            &request,
+            &item.note.created_at,
+            findings.keys().cloned().collect(),
+        );
+        if let Some(rules) = &rules {
+            let full = s.full(repo);
+            observation.known.extend(
+                rules
+                    .rules
+                    .iter()
+                    .filter(|r| r.applies_to_repo(repo, &full))
+                    .map(|r| r.id.clone()),
+            );
+        }
         let mut disputes = book
             .rounds
             .last()
             .map(|last| {
-                answers(&last.findings, ready, &mut findings, |id, mechanical| {
-                    rules
-                        .as_ref()
-                        .is_some_and(|r| self.active(r, id, mechanical))
-                        && (mechanical || evaluator.enforces())
-                })
+                answers(
+                    &last.findings,
+                    ready,
+                    &mut findings,
+                    |id, mechanical| {
+                        rules
+                            .as_ref()
+                            .is_some_and(|r| self.active(r, id, mechanical))
+                            && (mechanical || evaluator.enforces())
+                    },
+                    |id, sha| {
+                        if head.eq_ignore_ascii_case(sha) {
+                            observation.fixed.insert(id.into());
+                        }
+                    },
+                )
             })
             .unwrap_or_default();
         if let Some(previous) = book.rounds.last() {
@@ -501,6 +529,10 @@ impl<G: Gh> Job<'_, G> {
             disputes.sort();
             disputes.dedup();
         }
+        observation.disputed = disputes
+            .iter()
+            .filter_map(|line| line.split_once(" disputed: ").map(|(id, _)| id.into()))
+            .collect();
         let immediate = findings.values().any(|f| f.mechanical) && book.rounds.len() < 2;
         let latest = Comments::read(gh, &path).await?;
         let (latest_id, latest_body) = latest.snapshot(s, head, seq);
@@ -540,6 +572,9 @@ impl<G: Gh> Job<'_, G> {
             return Ok(false);
         }
         if (!findings.is_empty() || bot_findings) && book.rounds.len() < 2 {
+            observation.sendback = true;
+            observation.sent = findings.keys().cloned().collect();
+            ledger::save(bus, lease, &s.full(repo), &observation).await?;
             book.rounds.push(Back {
                 seq,
                 main,
@@ -562,12 +597,11 @@ impl<G: Gh> Job<'_, G> {
                 .iter()
                 .any(|i| i.row.repo == repo && i.row.number == pr && i.row.head == head)
         {
-            if self.main().await? != main {
+            ledger::save(bus, lease, &s.full(repo), &observation).await?;
+            if !self.still_current(&path, &request).await? {
                 return Ok(false);
             }
-            if self.owner().await?.is_some() {
-                deliver(bus, lease, seq, None, forward(&s.controller, item)).await?;
-            }
+            self.deliver_observed(forward(&s.controller, item)).await?;
             return Ok(true);
         }
         if !matches!(action,Action::Review {pr: planned,..} if planned==pr) {
@@ -592,18 +626,27 @@ impl<G: Gh> Job<'_, G> {
                 body.push_str(&format!("- {rule}: {}\n", f.detail));
             }
         }
-        let final_comments = Comments::read(gh, &path).await?;
-        let (id, body_now) = final_comments.snapshot(s, head, seq);
-        if ready_digest(id, body_now) != stamp
-            || final_comments.withdrawn(s, seq, &item.note.created_at)
-            || self.owner().await?.is_none()
-            || self.main().await? != main
-            || bus.precheck_rules_get().await?.map_or(0, |(_, rev)| rev) != version
-        {
+        ledger::save(bus, lease, &s.full(repo), &observation).await?;
+        if !self.still_current(&path, &request).await? {
             return Ok(false);
         }
-        deliver(bus, lease, seq, None, note).await?;
+        self.deliver_observed(note).await?;
         Ok(true)
+    }
+
+    async fn still_current(&self, path: &str, request: &CheckRequest) -> Result<bool> {
+        let comments = Comments::read(self.gh, path).await?;
+        let (id, body) = comments.snapshot(self.s, self.head, request.seq);
+        Ok(ready_digest(id, body) == request.ready_digest
+            && !comments.withdrawn(self.s, request.seq, &self.item.note.created_at)
+            && self.main().await? == request.main
+            && self
+                .bus
+                .precheck_rules_get()
+                .await?
+                .map_or(0, |(_, rev)| rev)
+                == request.rules_version
+            && self.owner().await?.is_some())
     }
 
     async fn assess(
@@ -756,8 +799,22 @@ impl<G: Gh> Job<'_, G> {
         if ready_digest(id, body) != delivered.ready || self.main().await? != delivered.main {
             return Ok(false);
         }
-        deliver(self.bus, self.lease, self.item.seq, None, note).await?;
+        self.deliver_observed(note).await?;
         Ok(true)
+    }
+
+    async fn deliver_observed(&self, note: Note) -> Result<()> {
+        let seq = self.item.seq;
+        let (_, sent) = deliver(self.bus, self.lease, seq, None, note).await?;
+        ledger::complete(
+            self.bus,
+            self.lease,
+            &self.s.full(self.repo),
+            self.pr,
+            seq,
+            &sent.expect("delivery returns the sent note"),
+        )
+        .await
     }
 }
 
@@ -833,7 +890,7 @@ mod tests {
             "- PC-1 Stale head — tested\n- PC-1 fixed in abc12345\n- PC-1 fixed in {}",
             "a".repeat(40)
         );
-        assert!(answers(&previous, &body, &mut findings, |_, _| true).is_empty());
+        assert!(answers(&previous, &body, &mut findings, |_, _| true, |_, _| {}).is_empty());
         assert!(findings.is_empty());
     }
 
