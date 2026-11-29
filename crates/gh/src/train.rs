@@ -1640,14 +1640,12 @@ pub async fn resume<G: crate::exec::Gh>(
             )
             .await?;
             let parents = v.get("parents").and_then(serde_json::Value::as_array);
-            let mismatched = v.pointer("/tree/sha").and_then(serde_json::Value::as_str)
-                != pending.tree.as_deref()
+            v.pointer("/tree/sha").and_then(serde_json::Value::as_str) != pending.tree.as_deref()
                 || !parents.is_some_and(|p| {
                     p.len() == 2
                         && p[0]["sha"].as_str() == Some(pending.from.as_str())
                         && p[1]["sha"].as_str() == Some(pending.to.as_str())
-                });
-            mismatched
+                })
         }
         Operation::Merge if pending.result.is_none() => {
             if !open || ahead.await? != pending.to {
