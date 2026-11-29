@@ -1,15 +1,17 @@
 //! `hgl-ai bridge run [--seat NAME ...]`: the bridge daemon (docs/design.md §2, §4).
 
+use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hgl_ai_bridge::{Bridge, Deps, IssueTitle, Options, Statvfs};
+use hgl_ai_bridge::{Bridge, Deps, IssueTitle, Options, RunState, Statvfs};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::Config;
 use hgl_ai_gh::exec::{self, Gh, GhCli};
 use hgl_ai_proto::Seat;
 use hgl_ai_tree::{Git, Trees};
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use super::{Ctx, EXIT_OK};
 
@@ -21,9 +23,10 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
-    /// Serve this host's seats until SIGTERM or SIGINT: create task trees, run one
-    /// headless agent turn per batch of notes, remove trees on `landed` and `closed`.
+    /// Serve this host's seats. SIGHUP drains them for a replacement bridge.
     Run(RunArgs),
+    /// Show the fleet's bridges, their seats and any handover in progress.
+    Status,
 }
 
 #[derive(clap::Args)]
@@ -32,16 +35,51 @@ struct RunArgs {
     /// controllers, which are interactive.
     #[arg(long = "seat", value_name = "NAME")]
     seats: Vec<Seat>,
+    /// Time to let running turns finish after SIGHUP (defaults to the turn timeout).
+    #[arg(long, value_name = "DURATION", value_parser = handover_timeout)]
+    handover_timeout: Option<Duration>,
+    /// Wait for systemd's readiness handshake when started as its managed unit.
+    #[arg(long, hide = true)]
+    systemd_notify: bool,
 }
 
-pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
+fn handover_timeout(s: &str) -> Result<Duration, String> {
+    hgl_ai_config::parse_duration(s)
+        .filter(|d| !d.is_zero() && Instant::now().checked_add(*d).is_some())
+        .ok_or_else(|| "expected a positive duration such as 30s or 2h".into())
+}
+
+pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
     match args.cmd {
-        Cmd::Run(a) => serve(ctx, a).await,
+        Cmd::Run(a) => serve(ctx, a, notify_socket).await,
+        Cmd::Status => super::state::hosts(ctx).await,
     }
 }
 
-async fn serve(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
+async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
+    let notify_socket = if a.systemd_notify {
+        anyhow::ensure!(
+            cfg!(target_os = "linux"),
+            "systemd bridge readiness requires Linux"
+        );
+        anyhow::ensure!(
+            !a.seats.iter().any(Seat::is_screen),
+            "the screen is a separate service"
+        );
+        Some(
+            notify_socket
+                .ok_or_else(|| anyhow::anyhow!("systemd did not supply a readiness socket"))?,
+        )
+    } else {
+        None
+    };
     let cfg = ctx.load_config()?;
+    let timeout = a.handover_timeout.unwrap_or_else(|| cfg.turn_timeout());
+    let control = if a.seats.iter().any(Seat::is_screen) {
+        None
+    } else {
+        Some(bridge_signals(timeout)?)
+    };
     let screen = if a.seats.iter().any(Seat::is_screen) {
         anyhow::ensure!(
             a.seats == [Seat::screen()],
@@ -73,18 +111,77 @@ async fn serve(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     };
     let opts = Options::from_config(&cfg);
     let bridge = Bridge::new(cfg, bus, trees, deps, opts);
-    let (tx, rx) = watch::channel(false);
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        tracing::info!("stopping: finishing running turns within the grace");
-        let _ = tx.send(true);
-    });
     if let Some((screen, controller)) = screen {
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            let _ = tx.send(true);
+        });
         bridge.run_screen(screen, controller, rx).await?;
     } else {
-        bridge.run(&a.seats, rx).await?;
+        let control = control.expect("seat bridge signals");
+        if let Some(socket) = notify_socket {
+            let empty = bridge.select(&a.seats)?.is_empty();
+            // The manager can hand over only after the replacement has a hub
+            // connection and has installed its signal handlers.
+            notify_ready(&socket)?;
+            if empty {
+                // Client installation starts the unit before the user adds seats.
+                tracing::info!("no seats configured; waiting for a service restart or handover");
+                let mut control = control;
+                let _ = control.wait_for(|state| *state != RunState::Serving).await;
+                return Ok(EXIT_OK);
+            }
+        }
+        bridge.run(&a.seats, control).await?;
     }
     Ok(EXIT_OK)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn notify_ready(_: &std::ffi::OsStr) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+#[cfg(target_os = "linux")]
+fn notify_ready(socket: &std::ffi::OsStr) -> std::io::Result<()> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+    let client = UnixDatagram::unbound()?;
+    if let Some(name) = socket.as_bytes().strip_prefix(b"@") {
+        client.send_to_addr(b"READY=1", &SocketAddr::from_abstract_name(name)?)?;
+    } else {
+        client.send_to(b"READY=1", socket)?;
+    }
+    Ok(())
+}
+
+fn bridge_signals(timeout: Duration) -> std::io::Result<watch::Receiver<RunState>> {
+    #[cfg(unix)]
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let (tx, rx) = watch::channel(RunState::Serving);
+    tokio::spawn(async move {
+        let shutdown = shutdown_signal();
+        tokio::pin!(shutdown);
+        #[cfg(unix)]
+        tokio::select! {
+            _ = &mut shutdown => {}
+            _ = hup.recv() => {
+                let now = Instant::now();
+                let deadline = now.checked_add(timeout).unwrap_or(now);
+                tx.send_replace(RunState::Handover(deadline));
+                tracing::info!(?timeout, "handover requested; draining seats");
+                shutdown.await;
+            }
+        }
+        #[cfg(not(unix))]
+        shutdown.await;
+        tracing::info!("stopping: finishing running turns within the grace");
+        tx.send_replace(RunState::Shutdown);
+    });
+    Ok(rx)
 }
 
 pub(super) async fn shutdown_signal() {
@@ -174,6 +271,25 @@ pub async fn issue_title<G: Gh>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn announces_readiness_to_the_systemd_socket() {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+        let name = format!("hgl-bridge-ready-test-{}", std::process::id());
+        let server =
+            UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(name.as_bytes()).unwrap())
+                .unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        notify_ready(std::ffi::OsStr::new(&format!("@{name}"))).unwrap();
+        let mut msg = [0; 16];
+        let len = server.recv(&mut msg).unwrap();
+        assert_eq!(&msg[..len], b"READY=1");
+    }
 
     /// A fake `gh` in `dir` that records its arguments and environment, then runs `body`.
     fn fake_gh(dir: &std::path::Path, body: &str) -> GhCli {

@@ -11,6 +11,7 @@ impl<B: BusApi> Bridge<B> {
         self: &Arc<Self>,
         seat: &Arc<SeatRt>,
         st: &mut SeatState<B::Delivery>,
+        control: &watch::Receiver<RunState>,
     ) -> Option<Running<B::Delivery>> {
         if st.pending.is_empty() {
             return None;
@@ -140,6 +141,15 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         let idx = best?.0;
+        let hold = self.bus.state_get("hold").await.ok().flatten();
+        let mode = self.bus.state_get("mode").await.ok().flatten();
+        // The signal writer and this dispatch commit share the watch lock. A
+        // handover during the lookups above leaves the entire group queued.
+        let state = control.borrow();
+        let lost = seat.lost.borrow();
+        if *state != RunState::Serving || *lost {
+            return None;
+        }
         let target = plans[idx].target.clone();
         let mut group = Vec::new();
         let mut creates = Vec::new();
@@ -173,8 +183,6 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
         };
-        let hold = self.bus.state_get("hold").await.ok().flatten();
-        let mode = self.bus.state_get("mode").await.ok().flatten();
         let (binding_idx, _) = seat.current();
         let notes = group
             .iter()
@@ -194,6 +202,8 @@ impl<B: BusApi> Bridge<B> {
             slot: slot.clone(),
         };
         let handle = tokio::spawn(self.clone().turn(job));
+        drop(lost);
+        drop(state);
         Some(Running {
             target,
             start,
@@ -215,6 +225,7 @@ impl<B: BusApi> Bridge<B> {
         out: std::result::Result<TurnOut, JoinError>,
         st: &mut SeatState<B::Delivery>,
         end: Option<u64>,
+        control: &watch::Receiver<RunState>,
     ) {
         let ds: Vec<Arc<B::Delivery>> = lock(&r.deliveries).clone();
         let out = match out {
@@ -274,7 +285,12 @@ impl<B: BusApi> Bridge<B> {
             }
             Outcome::Quota(msg) => {
                 // Held, not naked: a quota refusal is no failure of the notes.
-                if !self.failover(seat, out.binding_idx, &msg, &r.target).await {
+                let retiring = *control.borrow() != RunState::Serving;
+                if !retiring
+                    && !self
+                        .failover(seat, out.binding_idx, &msg, &r.target, control)
+                        .await
+                {
                     *lock(&seat.quota_until) = Some(Instant::now() + self.opts.quota_retry);
                 }
                 st.pending.splice(0..0, newest(ds));
@@ -404,7 +420,14 @@ impl<B: BusApi> Bridge<B> {
     /// PROTO-17: move the seat to its next binding after a quota refusal on `used`, skipping
     /// one whose family would break ROLE-11 for the refused turn's task. Whether it moved
     /// (or another refusal moved it already).
-    async fn failover(&self, seat: &Arc<SeatRt>, used: usize, msg: &str, target: &Target) -> bool {
+    async fn failover(
+        &self,
+        seat: &Arc<SeatRt>,
+        used: usize,
+        msg: &str,
+        target: &Target,
+        control: &watch::Receiver<RunState>,
+    ) -> bool {
         let cur = self
             .cfg
             .resolve(&seat.binding_at(used))
@@ -430,6 +453,10 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         {
+            let state = control.borrow();
+            if *state != RunState::Serving {
+                return true;
+            }
             let mut b = lock(&seat.binding);
             if *b != used {
                 return true;

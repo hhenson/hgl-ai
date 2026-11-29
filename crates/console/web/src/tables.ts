@@ -73,13 +73,14 @@ const c = (field: string, header: string, kind: Kind = "text", more: Partial<Col
 
 export const HOSTS: TableDef = {
   id: "hosts",
-  caption: "Live hosts and their seats (a host lapses two minutes after its bridge stops)",
+  caption: "Live bridges and their seats (heartbeats lapse after two minutes)",
   empty: "No live host.",
   columns: [
     c("seat", "Seat"),
     c("doing", "Doing now", "long", { href: "doing_url", tip: "Idle, or the task of the turn the seat runs now" }),
     c("since", "Turn started", "stamp"),
-    c("role", "Role"), c("host", "Host"), c("runtime", "Runtime"), c("model", "Model"),
+    c("role", "Role"), c("host", "Host"), c("bridge", "Bridge PID", "num"), c("handover", "Handover"),
+    c("runtime", "Runtime"), c("model", "Model"),
     c("memcap_gb", "Memory cap (GB)", "num"), c("free_gb", "Free disk (GB)", "num"),
   ],
 };
@@ -306,6 +307,7 @@ export interface Context {
   /** When each `HGL_HOSTS` key was last written, on this page's clock. Its expiry sends
    *  a watch nothing, so an older record is dropped here. */
   hostsAt?: Map<string, number>;
+  hostsRevisions?: Map<string, number>;
   /** `[github] owner`, for links (from the console's API). */
   githubOwner?: string;
   /** `[github] repos` (from the console's API): a landing of another is no row; none are
@@ -344,6 +346,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const gh = github(ctx.githubOwner);
   /** Running turns by `host/seat`. */
   const turns = new Map<string, Json>();
+  const seatRows = new Map<string, { revision?: number; written: number; row: Row; turn: Json }>();
   out.hosts = [];
   out.builders = [];
   for (const key of sortedKeys(raw.HGL_HOSTS)) {
@@ -369,13 +372,23 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       });
       continue;
     }
-    const host = { host: v.host, memcap_gb: v.memcap_gb, free_gb: v.work_root_free_gb };
     const seats = (v.seats ?? []) as Json[];
+    const bridge = v.bridge as Json | undefined;
+    const host = {
+      host: v.host, bridge: bridge?.pid ?? null, memcap_gb: v.memcap_gb, free_gb: v.work_root_free_gb,
+      handover: bridge?.upgrading ? `Upgrading: ${seats.filter((s) => s.turn).length} turns left` : null,
+    };
     const none = { seat: null, doing: null, doing_url: null, since: null, role: null, runtime: null, model: null };
     if (!seats.length) out.hosts.push({ id: key, ...host, ...none });
     for (const s of seats) {
+      const id = `${v.host}/${s.seat}`;
+      const written = at ?? stampMs(v.updated_at) ?? 0;
+      const revision = ctx.hostsRevisions?.get(key);
+      const existing = seatRows.get(id);
+      if (existing && (existing.revision !== undefined && revision !== undefined
+        ? existing.revision > revision
+        : existing.written > written)) continue;
       const t = s.turn as Json;
-      if (t) turns.set(`${v.host}/${s.seat}`, t);
       let doing = "idle";
       let url: string | null = null;
       if (t?.task) {
@@ -384,8 +397,8 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       } else if (t) {
         doing = "inbox: notes outside a task";
       }
-      out.hosts.push({
-        id: `${key}/${s.seat}`,
+      seatRows.set(id, { revision, written, turn: t, row: {
+        id,
         ...host,
         seat: s.seat,
         doing,
@@ -394,8 +407,12 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
         role: s.role,
         runtime: s.runtime,
         model: s.model,
-      });
+      } });
     }
+  }
+  for (const [id, seat] of seatRows) {
+    out.hosts.push(seat.row);
+    if (seat.turn) turns.set(id, seat.turn);
   }
 
   out.tasks = [];

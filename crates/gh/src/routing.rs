@@ -1294,6 +1294,7 @@ mod tests {
                 .collect(),
             memcap_gb: 64,
             work_root_free_gb: 200,
+            bridge: None,
             accounts_capable: false,
             updated_at: utc_now_stamp(),
         }];

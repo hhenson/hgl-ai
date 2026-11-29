@@ -729,3 +729,50 @@ fn old_quotes_are_eligible_and_unscoped_answers_expire() {
     later.note.issue = 9;
     assert!(policy::is_followup(&later, answer()));
 }
+
+#[test]
+fn overlapping_bridge_snapshots_do_not_make_the_same_sender_ambiguous() {
+    let sender = Seat::new("w1").unwrap();
+    let claim = HostRecord {
+        host: "example-host".into(),
+        bridge: None,
+        seats: vec![hgl_ai_proto::SeatRecord {
+            seat: sender.clone(),
+            role: Role::Implementor,
+            family: hgl_ai_proto::Family::Gpt,
+            runtime: Runtime::Codex,
+            model: "example".into(),
+            turn: None,
+        }],
+        memcap_gb: 1,
+        work_root_free_gb: 1,
+        updated_at: utc_now_stamp(),
+        accounts_capable: true,
+    };
+    let mut other = claim.clone();
+    assert_eq!(
+        advertised_role(&[claim.clone(), other.clone()], &sender, None),
+        Some(Role::Implementor)
+    );
+    other.seats[0].role = Role::Reviewer;
+    assert_eq!(
+        advertised_role(&[claim.clone(), other.clone()], &sender, None),
+        None
+    );
+    other.bridge = Some(hgl_ai_proto::BridgeInstance {
+        id: "abcd1234.replacement".into(),
+        pid: 42,
+        upgrading: false,
+    });
+    assert_eq!(
+        advertised_role(
+            &[claim.clone(), other],
+            &sender,
+            Some("example-host pid 42 (bridge) id abcd1234")
+        ),
+        Some(Role::Reviewer)
+    );
+    let mut other = claim.clone();
+    other.host = "other-host".into();
+    assert_eq!(advertised_role(&[claim, other], &sender, None), None);
+}

@@ -63,10 +63,20 @@ pub struct SeatTurn {
     pub started_at: String,
 }
 
-/// `HGL_HOSTS/<host>` (§9).
+/// A bridge process's heartbeat metadata. Older bridges advertise only the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeInstance {
+    pub id: String,
+    pub pid: u32,
+    pub upgrading: bool,
+}
+
+/// `HGL_HOSTS/bridge.<host>.<id>` (§9), or `HGL_HOSTS/<host>` for older bridges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostRecord {
     pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<BridgeInstance>,
     pub seats: Vec<SeatRecord>,
     pub memcap_gb: u64,
     pub work_root_free_gb: u64,
@@ -74,6 +84,19 @@ pub struct HostRecord {
     /// This bridge's client supports role accounts. Older heartbeats lack the field.
     #[serde(default)]
     pub accounts_capable: bool,
+}
+
+impl HostRecord {
+    pub fn key(&self) -> String {
+        self.bridge.as_ref().map_or_else(
+            || self.host.clone(),
+            |bridge| bridge_key(&self.host, &bridge.id),
+        )
+    }
+}
+
+pub fn bridge_key(host: &str, id: &str) -> String {
+    format!("bridge.{host}.{id}")
 }
 
 /// `HGL_TREES/<host>.<seat>.<repo>-<issue>` (PROTO-13).

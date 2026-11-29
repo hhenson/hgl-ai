@@ -216,6 +216,37 @@ describe("timestamps", () => {
 describe("host records", () => {
   const host = (h: string) => JSON.stringify({ host: h, seats: [], memcap_gb: 1, work_root_free_gb: 1, updated_at: "x" });
 
+  it("shows both bridge processes while seats move on one host", () => {
+    const { s } = store();
+    s.put("HGL_HOSTS", "bridge.lab1.a", JSON.stringify({
+      host: "lab1", bridge: { pid: 12, upgrading: true }, seats: [{ seat: "w1", turn: {} }],
+    }));
+    s.put("HGL_HOSTS", "bridge.lab1.b", JSON.stringify({
+      host: "lab1", bridge: { pid: 34, upgrading: false }, seats: [{ seat: "r1" }],
+    }));
+    s.flush();
+    expect(s.rows("hosts").map((r) => [r.seat, r.bridge, r.handover])).toEqual([
+      ["w1", 12, "Upgrading: 1 turns left"], ["r1", 34, null],
+    ]);
+  });
+
+  it("uses the latest heartbeat for a seat and clears a dead bridge's running turn", () => {
+    const { s } = store();
+    s.put("HGL_STATE", "tasks", tree("w1", 7));
+    s.put("HGL_HOSTS", "bridge.lab1.z", JSON.stringify({
+      host: "lab1", bridge: { pid: 12 },
+      seats: [{ seat: "w1", turn: { task: { repo: "alpha", issue: 7 } } }],
+    }), NOW, false, 10);
+    s.flush();
+    expect(s.rows("tasks")[0].turn).toBe("running");
+    s.put("HGL_HOSTS", "bridge.lab1.a", JSON.stringify({
+      host: "lab1", bridge: { pid: 34 }, seats: [{ seat: "w1" }],
+    }), NOW, false, 11);
+    s.flush();
+    expect(s.rows("hosts").map((r) => [r.id, r.bridge, r.doing])).toEqual([["lab1/w1", 34, "idle"]]);
+    expect(s.rows("tasks")[0].turn).not.toBe("running");
+  });
+
   it("go when their heartbeat lapses, though expiry sends no delete", () => {
     let now = NOW;
     const s = new Store({ staleAfterMs: 86_400_000, hostsTtlMs: 120_000 }, () => now, 1);

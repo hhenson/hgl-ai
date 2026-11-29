@@ -44,7 +44,12 @@ impl<B: BusApi> Bridge<B> {
         seat: &Arc<SeatRt>,
         d: Arc<B::Delivery>,
         st: &mut SeatState<B::Delivery>,
+        control: &watch::Receiver<RunState>,
     ) {
+        if *control.borrow() != RunState::Serving || *seat.lost.borrow() {
+            st.pending.push(d);
+            return;
+        }
         let seq = d.seq();
         // A redelivery of a note already held: keep the newest handle, run it once.
         if let Some(p) = st.pending.iter_mut().find(|p| p.seq() == seq) {
@@ -96,7 +101,13 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         if d.note().kind.ends_task() {
-            self.end_task(seat, d, st).await;
+            // An end note that was waiting for the hub must not interrupt a
+            // turn once a handover has started.
+            if *control.borrow() != RunState::Serving || *seat.lost.borrow() {
+                st.pending.push(d);
+                return;
+            }
+            self.end_task(seat, d, st, control).await;
         } else {
             st.pending.push(d);
         }
@@ -128,6 +139,7 @@ impl<B: BusApi> Bridge<B> {
         seat: &Arc<SeatRt>,
         d: Arc<B::Delivery>,
         st: &mut SeatState<B::Delivery>,
+        control: &watch::Receiver<RunState>,
     ) {
         let note = d.note().clone();
         let Some(task) = note.task() else {
@@ -151,7 +163,7 @@ impl<B: BusApi> Bridge<B> {
                 let _ = r.stop.send(Stop::Now);
                 let out = (&mut r.handle).await;
                 let r = st.running.take().expect("checked");
-                self.finish(seat, r, out, st, Some(end)).await;
+                self.finish(seat, r, out, st, Some(end), control).await;
                 stopped = true;
             } else {
                 kept = Some(r.target.clone());

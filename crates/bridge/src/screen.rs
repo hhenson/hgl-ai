@@ -10,7 +10,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::{Bus, Delivery};
 use hgl_ai_proto::screen::{ScreenAction, ScreenLog};
-use hgl_ai_proto::{Kind, Note, Seat, seat_lock_key};
+use hgl_ai_proto::{HostRecord, Kind, Note, Role, Seat, seat_lock_key};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -303,15 +303,17 @@ impl Screen<'_> {
             }
             None => {
                 let hosts = self.bridge.bus.hosts().await.ok()?;
-                let mut seats = hosts
-                    .iter()
-                    .flat_map(|host| &host.seats)
-                    .filter(|seat| seat.seat == note.sender);
-                let seat = seats.next()?;
-                if seats.next().is_some() {
-                    return None;
+                if let Some(role) = advertised_role(&hosts, &note.sender, None) {
+                    role
+                } else {
+                    let lease = self
+                        .bridge
+                        .bus
+                        .lock_get(&seat_lock_key(&note.sender))
+                        .await
+                        .ok()??;
+                    advertised_role(&hosts, &note.sender, Some(&lease.holder))?
                 }
-                seat.role
             }
         };
         let decisions = self
@@ -347,6 +349,36 @@ impl Screen<'_> {
             backlog: backlog.map(|b| b.revision),
         })
     }
+}
+
+/// Two snapshots of the same host agreeing on a role describe the same sender.
+/// On one host the lease identifies the current role if the snapshots disagree.
+/// Claims spanning different hosts remain ambiguous.
+fn advertised_role(hosts: &[HostRecord], sender: &Seat, holder: Option<&str>) -> Option<Role> {
+    let claims = || {
+        hosts.iter().flat_map(|host| {
+            host.seats
+                .iter()
+                .filter(|seat| &seat.seat == sender)
+                .map(move |seat| (host, seat.role))
+        })
+    };
+    let (first, role) = claims().next()?;
+    if claims().any(|(host, _)| host.host != first.host) {
+        return None;
+    }
+    if claims().all(|(_, claim)| claim == role) {
+        return Some(role);
+    }
+    let holder = holder?;
+    let mut current = claims().filter_map(|(host, role)| {
+        let bridge = host.bridge.as_ref()?;
+        let (machine, _) = bridge.id.split_once('.')?;
+        (holder == format!("{} pid {} (bridge) id {machine}", host.host, bridge.pid))
+            .then_some(role)
+    });
+    let role = current.next()?;
+    current.all(|claim| claim == role).then_some(role)
 }
 
 #[derive(Default, Serialize, Deserialize)]

@@ -105,7 +105,7 @@ async fn moved_to_w2() -> Moved {
 async fn start_w1(
     h: &H,
 ) -> (
-    watch::Sender<bool>,
+    watch::Sender<RunState>,
     tokio::task::JoinHandle<crate::Result<()>>,
 ) {
     let reports = h.bus.sent_containing("work_root uses").len();

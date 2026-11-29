@@ -475,12 +475,13 @@ earlier one; a record outlives the notes stream by a day.
 
 ## 9. Host record
 
-Each bridge writes `HGL_HOSTS/<host>` every 30 s, and at once when a turn starts or
-ends:
+Each bridge writes `HGL_HOSTS/bridge.<host>.<id>` every 30 s, and at once when it
+takes or releases a seat, starts or ends a turn, or begins a handover:
 
 ```json
 {
   "host": "build-1",
+  "bridge": {"id": "0123456789abcdef.fedcba9876543210", "pid": 1234, "upgrading": true},
   "seats": [{"seat": "w3", "role": "implementor", "runtime": "codex", "family": "gpt", "model": "gpt-6.1-sol",
              "turn": {"task": {"repo": "hgl-ai", "issue": 173}, "started_at": "20261127T082500Z"}}],
   "memcap_gb": 64,
@@ -494,6 +495,11 @@ ends:
 inbox), `"review": true` in a review tree, and when it started.
 
 `host` is a configured label, never a network name or address.
+During an upgrade, the two bridges publish independently and transfer seats
+through `HGL_LOCKS`. The heartbeat id combines the machine's lease holder id
+and an instance id. Each bridge deletes its record when it exits and reaps
+unchanged records of dead instances of its own machine before serving a seat.
+Older bridges publish at `HGL_HOSTS/<host>` without `bridge` metadata.
 `accounts_capable` says the bridge supports role accounts. It defaults to false
 for older records.
 

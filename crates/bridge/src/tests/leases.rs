@@ -253,6 +253,7 @@ async fn a_seat_another_hosts_bridge_serves_is_not_served() {
         memcap_gb: 64,
         work_root_free_gb: 500,
         updated_at: hgl_ai_proto::utc_now_stamp(),
+        bridge: None,
         accounts_capable: false,
     });
     let (tx, j) = h.start(&["w1"]);
@@ -264,10 +265,8 @@ async fn a_seat_another_hosts_bridge_serves_is_not_served() {
     assert!(h.bus.events(n).is_empty(), "build-2 serves w1");
     assert!(h.calls("codex").is_empty());
     stop(tx, j).await;
-    assert_eq!(
-        h.bus.deleted_hosts(),
-        ["build-1"],
-        "the host record goes at shutdown"
+    assert!(
+        matches!(h.bus.deleted_hosts().as_slice(), [key] if key.starts_with("bridge.build-1."))
     );
 }
 

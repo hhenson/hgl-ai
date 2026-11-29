@@ -15,7 +15,7 @@ use tokio::sync::watch;
 
 use crate::fake::{Ev, FakeBus, FixedDisk};
 use crate::lock::FileLock;
-use crate::{Bridge, CapMethod, Deps, Options};
+use crate::{Bridge, CapMethod, Deps, Options, RunState};
 
 const THREAD: &str = "00000000-0000-4000-8000-000000000002";
 
@@ -241,7 +241,7 @@ esac"#,
         &self,
         only: &[&str],
     ) -> (
-        watch::Sender<bool>,
+        watch::Sender<RunState>,
         tokio::task::JoinHandle<crate::Result<()>>,
     ) {
         self.start_with(&self.cfg, only)
@@ -262,7 +262,7 @@ esac"#,
         cfg: &Config,
         only: &[&str],
     ) -> (
-        watch::Sender<bool>,
+        watch::Sender<RunState>,
         tokio::task::JoinHandle<crate::Result<()>>,
     ) {
         let trees = Trees::with(
@@ -283,15 +283,15 @@ esac"#,
             deps,
             self.opts.clone(),
         );
-        let (tx, rx) = watch::channel(false);
+        let (tx, rx) = watch::channel(RunState::Serving);
         let only: Vec<Seat> = only.iter().map(|s| seat(s)).collect();
         let h = tokio::spawn(async move { bridge.run(&only, rx).await });
         (tx, h)
     }
 }
 
-async fn stop(tx: watch::Sender<bool>, h: tokio::task::JoinHandle<crate::Result<()>>) {
-    tx.send(true).unwrap();
+async fn stop(tx: watch::Sender<RunState>, h: tokio::task::JoinHandle<crate::Result<()>>) {
+    tx.send(RunState::Shutdown).unwrap();
     tokio::time::timeout(Duration::from_secs(15), h)
         .await
         .expect("bridge stops")

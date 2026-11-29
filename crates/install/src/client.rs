@@ -57,6 +57,7 @@ fn absolute(p: PathBuf) -> PathBuf {
 /// skill into each agent CLI found, and install and start the bridge service.
 pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ClientOpts) -> Result<ClientOutcome> {
     check_url(&o.hub)?;
+    let _bridge_install = service::prepare_bridge_install(sys)?;
     let env = sys.env();
     let existing = load_config(sys, env)?;
     let created = existing.is_none();
@@ -350,6 +351,79 @@ mod tests {
                 .join(".config/systemd/user/hgl-ai-builder.service")
                 .exists()
         );
+    }
+
+    #[tokio::test]
+    async fn failed_replacement_leaves_the_incumbent_selected_and_allows_client_config_repair() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path());
+        let hub = FakeHub::up();
+        let original = ClientOpts {
+            builder: false,
+            ..opts()
+        };
+        install(&f, &hub, &original).await.unwrap();
+        let slot = service::unit_path(&f.env, Service::Bridge).with_file_name("hgl-ai-bridge.slot");
+        f.on(|cmd| match cmd.line().as_str() {
+            "systemctl --user is-active hgl-ai-bridge.service" => Output::success("active"),
+            "systemctl --user is-active hgl-ai-bridge-next.service" => Output::success("inactive"),
+            "systemctl --user start hgl-ai-bridge-next.service" => {
+                Output::failure(1, "replacement failed before readiness")
+            }
+            _ => Output::success(""),
+        });
+        f.cmds.borrow_mut().clear();
+        assert!(
+            install(&f, &hub, &original)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("failed before readiness")
+        );
+        assert_eq!(f.read_to_string(&slot).unwrap(), "a\n");
+        assert_eq!(service::state(&f, Service::Bridge), service::State::Running);
+        assert!(service::start_hint(&f, Service::Bridge).ends_with("hgl-ai-bridge.service"));
+        let runs = f.runs();
+        assert!(
+            runs.iter()
+                .any(|c| c.ends_with("disable --now hgl-ai-bridge-next.service"))
+        );
+        assert!(!runs.iter().any(|c| c.contains("--signal=HUP")));
+
+        // Also recover from an interrupted installer that left a failed unit
+        // trying to restart. The next install must save the fixed config before start.
+        f.write(&slot, b"start b\n", 0o600).unwrap();
+        let config_path = f.env.config_path.clone();
+        f.on(move |cmd| match cmd.line().as_str() {
+            "systemctl --user is-active hgl-ai-bridge.service" => Output::success("active"),
+            "systemctl --user is-active hgl-ai-bridge-next.service" => {
+                Output::success("activating")
+            }
+            "systemctl --user start hgl-ai-bridge-next.service" => {
+                assert_eq!(
+                    Config::load(&config_path).unwrap().paths.work_root,
+                    "~/fixed"
+                );
+                Output::success("")
+            }
+            "systemctl --user show --property=Restart --value hgl-ai-bridge.service" => {
+                Output::success("no")
+            }
+            _ => Output::success(""),
+        });
+        assert_eq!(service::state(&f, Service::Bridge), service::State::Running);
+        assert!(service::start_hint(&f, Service::Bridge).ends_with("hgl-ai-bridge.service"));
+        install(
+            &f,
+            &hub,
+            &ClientOpts {
+                work_root: Some("~/fixed".into()),
+                ..original
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(f.read_to_string(&slot).unwrap(), "b\n");
     }
 
     #[tokio::test]

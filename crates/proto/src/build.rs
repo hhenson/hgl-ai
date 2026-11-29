@@ -18,7 +18,7 @@ pub const KV_BUILD: &str = "HGL_BUILD";
 pub const KV_VERDICTS: &str = "HGL_VERDICTS";
 /// Summary and job format version.
 pub const BUILD_VERSION: u32 = 1;
-/// Prefix of builder records in `HGL_HOSTS`; host records never contain a dot.
+/// Prefix distinguishing builder records from bridge and legacy host records in `HGL_HOSTS`.
 pub const BUILDER_PREFIX: &str = "builder.";
 
 string_enum!(
