@@ -156,6 +156,8 @@ queue_priority = ["hgl-compiler"]      # optional: these repositories first in t
 [github.review_pools.hgl-compiler]      # set this pool on the coordinator and sending hosts
 seats = ["r1", "r2"]
 
+# Defining [github.gate] (including any [github.gate.<repo>] table) replaces the
+# entire default gate map; include every repository whose defaults you need.
 [github.gate.hgl-compiler]             # per repository; every key optional
 review_receipt = true                  # default: a clean receipt from another family (ROLE-11)
 verdicts = ["linux", "mac", "windows"] # local build verdicts the merge needs (a platform; `mac` is macOS)
@@ -165,7 +167,9 @@ relax_required = ["lint", "test (ubuntu-latest)", "cpp (plain, runtime and core)
                   "cpp (sanitize, runtime and core)", "cpp (sanitize, sdk)"]
 
 [github.gate.hgl-ai]
-checks = ["lint", "lint (macos-latest)", "test (ubuntu-latest)", "test (macos-latest)"]
+checks = ["lint", "test (ubuntu-latest)"]
+verdicts = ["macos"]
+train = true
 # coordinator_lands = true             # explicit opt-in, default false in every repository;
                                        # refused for hgl_spec, hgl_core in any case (owner merges)
 # tier3_paths defaults to the built-in hgl-ai prefix list. Set it to replace that list.
