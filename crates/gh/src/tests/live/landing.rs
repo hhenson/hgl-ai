@@ -2,6 +2,51 @@ use super::*;
 use crate::testutil::tiered_pr;
 
 #[tokio::test]
+async fn split_pr_landing_tier_uses_registered_task_and_closes() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    register_pr_author(&b, "hgl-ai").await;
+    let mut tree = b.trees().await.unwrap().pop().unwrap();
+    b.tree_del(&tree.key()).await.unwrap();
+    tree.task.issue = 53;
+    tree.branch = Some("codex/980-format-patterns".into());
+    b.tree_put(&tree).await.unwrap();
+
+    let s = settings();
+    let main = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
+    let raw = tiered_pr(&s, HEAD, main, &["tier-1"]);
+    let pr = crate::gate::Pr::from_rest(&raw).unwrap();
+    let full = s.full("hgl-ai");
+    let issue = |number, label| {
+        serde_json::json!({"number":number,"labels":[{"name":label}],"repository_url":format!("https://api.github.com/repos/{full}")}).to_string()
+    };
+    let gh = FakeGh::default()
+        .on("pulls/7", &raw.to_string())
+        .on("/events?per_page=100", "[]")
+        .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
+        .on("issues/53", &issue(53, "risk-high"))
+        .on("issues/54", &issue(54, "bug"))
+        .on("issues/980", &issue(980, "bug"))
+        .on(&format!("compare/{main}...{HEAD}?per_page=1"), r#"{"files":[{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":0}]}"#);
+    assert_eq!(
+        crate::tier::for_landing(&gh, &s, "hgl-ai", &pr, main, Some(&b), None)
+            .await
+            .unwrap(),
+        crate::tier::LandingTier::TooLow {
+            label: 1,
+            minimum: 3
+        }
+    );
+    assert_eq!(
+        crate::tier::for_landing(&gh, &s, "hgl-ai", &pr, main, Some(&b), Some(54))
+            .await
+            .unwrap(),
+        crate::tier::LandingTier::Labeled(1)
+    );
+    assert!(gh.calls().iter().all(|call| !call.contains("issues/980")));
+}
+
+#[tokio::test]
 async fn both_landing_commands_merge_tier_one_without_a_receipt() {
     let repo = "hgl-ai";
     let main = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
@@ -28,6 +73,7 @@ async fn both_landing_commands_merge_tier_one_without_a_receipt() {
             .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
             .on("issues/7/comments", &fixture("comments-clean.json"))
             .on("/events?per_page=100", "[]")
+            .on("issues/7", &format!(r#"{{"number":7,"labels":[],"pull_request":{{}},"repository_url":"https://api.github.com/repos/{}"}}"#, s.full(repo)))
             .on("issues/980", &format!(r#"{{"number":980,"labels":[],"repository_url":"https://api.github.com/repos/{}"}}"#, s.full(repo)))
             .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
             .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#)

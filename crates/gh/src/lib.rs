@@ -78,6 +78,8 @@ pub enum Error {
     Response { what: String, msg: String },
     #[error("{0}")]
     Invalid(String),
+    #[error("cannot verify the landing tier: comparison reached GitHub's 300-file limit")]
+    TierComparisonLimit,
     #[error(transparent)]
     Bus(#[from] hgl_ai_bus::BusError),
     #[error(transparent)]
