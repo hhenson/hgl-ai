@@ -2542,3 +2542,33 @@ fn adoption_blocks_divergence_and_uncommitted_collisions() {
         assert_eq!(e.git.run(&src, ["rev-parse", "HEAD"]).unwrap(), head);
     }
 }
+
+#[test]
+fn adoption_fast_forwards_without_a_collision() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let branch = "codex/q231-new";
+    e.git.run(&src, ["checkout", "-b", branch]).unwrap();
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    e.git.run(&e.seed, ["checkout", "-b", branch]).unwrap();
+    let pushed = commit(&e.git, &e.seed, "remote", "remote", "remote");
+    e.git.run(&e.seed, ["push", "origin", branch]).unwrap();
+    std::fs::write(src.join("untracked"), "keep").unwrap();
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut c.file, branch, &pushed)
+            .unwrap()
+    );
+    assert_eq!(
+        e.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(),
+        pushed
+    );
+    assert_eq!(
+        std::fs::read_to_string(src.join("untracked")).unwrap(),
+        "keep"
+    );
+}

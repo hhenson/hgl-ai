@@ -597,3 +597,62 @@ async fn refuses_adoption_without_both_merged_and_open_prs() {
         stop(tx, j).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adoption_lookup_errors_and_hold_keep_tree_blocked() {
+    struct Proof {
+        fail_merged: bool,
+    }
+    impl crate::IssueTitle for Proof {
+        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
+            Err("unknown".into())
+        }
+        fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
+            if self.fail_merged {
+                Err("unavailable".into())
+            } else {
+                Ok(true)
+            }
+        }
+        fn open_branch_head(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+            Err("unavailable".into())
+        }
+    }
+    for case in 0..3 {
+        let mut h = harness();
+        h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 231, "Old"));
+        eventually("initial assignment", || h.bus.events(a) == [Ev::Ack]).await;
+        stop(tx, j).await;
+        let dir = h.work().join("w1/demo-231");
+        let src = dir.join("src");
+        let before = hgl_ai_tree::read_task(&dir).unwrap();
+        h.git
+            .run(&src, ["checkout", "-b", "codex/q231-new"])
+            .unwrap();
+        std::fs::write(src.join("untracked"), "keep").unwrap();
+        h.title = Arc::new(Proof {
+            fail_merged: case == 0,
+        });
+        if case == 2 {
+            h.bus.set_state("hold", "rate limit");
+        }
+        let (tx, j) = h.start(&["w1"]);
+        let n = h.bus.push("w1", note(Kind::Note, "w1", 231, "Continue"));
+        eventually("mismatch blocked", || {
+            !h.bus
+                .sent_containing("cannot be brought to its pushed branch")
+                .is_empty()
+        })
+        .await;
+        assert!(!h.bus.events(n).contains(&Ev::Ack));
+        assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().branch, before.branch);
+        assert_eq!(h.bus.trees()["build-1.w1.demo-231"].branch, before.branch);
+        assert_eq!(
+            std::fs::read_to_string(src.join("untracked")).unwrap(),
+            "keep"
+        );
+        stop(tx, j).await;
+    }
+}
