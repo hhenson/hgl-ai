@@ -21,6 +21,7 @@ pub trait BusApi: Registry + Send + Sync + 'static {
     fn state_get(&self, key: &str) -> impl Future<Output = Result<Option<String>>> + Send;
     fn host_put(&self, rec: &HostRecord) -> impl Future<Output = Result<()>> + Send;
     fn host_del(&self, host: &str) -> impl Future<Output = Result<()>> + Send;
+    fn host_del_if_unchanged(&self, rec: &HostRecord) -> impl Future<Output = Result<()>> + Send;
     /// The live host whose bridge serves `seat` (PROTO-6).
     fn bridge_host(&self, seat: &Seat) -> impl Future<Output = Result<Option<String>>> + Send;
     /// The live host records (`HGL_HOSTS`).
@@ -117,6 +118,9 @@ impl BusApi for hgl_ai_bus::Bus {
     }
     async fn host_del(&self, host: &str) -> Result<()> {
         hgl_ai_bus::Bus::host_del(self, host).await
+    }
+    async fn host_del_if_unchanged(&self, rec: &HostRecord) -> Result<()> {
+        hgl_ai_bus::Bus::host_del_if_unchanged(self, rec).await
     }
     async fn bridge_host(&self, seat: &Seat) -> Result<Option<String>> {
         hgl_ai_bus::Bus::bridge_host(self, seat).await

@@ -776,6 +776,7 @@ async fn doctor_boundary_fails_on_one_account_and_passes_on_accounts() {
             memcap_gb: 1,
             work_root_free_gb: 1,
             updated_at: hgl_ai_proto::utc_now_stamp(),
+            bridge: None,
             accounts_capable,
         };
         let seat = hub.bus("build-1").await;

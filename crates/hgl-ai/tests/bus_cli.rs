@@ -373,6 +373,7 @@ fn bridged_seats_refuse_interactive_waits() {
             memcap_gb: 64,
             work_root_free_gb: 812,
             updated_at: "20261127T083000Z".into(),
+            bridge: None,
             accounts_capable: false,
         })
         .await
@@ -798,6 +799,7 @@ fn high_priority_is_restricted_to_controller_and_triage_assignments() {
             .unwrap();
         bus.host_put(&HostRecord {
             host: "triage-host".into(),
+            bridge: None,
             accounts_capable: false,
             seats: vec![SeatRecord {
                 seat: Seat::new("t1").unwrap(),

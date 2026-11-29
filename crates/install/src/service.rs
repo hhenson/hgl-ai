@@ -7,6 +7,8 @@ use crate::env::{Env, Os};
 use crate::sys::{Cmd, System};
 use crate::{Result, io_at, other, run_ok};
 
+mod bridge_units;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Service {
     Hub,
@@ -298,7 +300,11 @@ pub fn system_account(sys: &dyn System, s: Service) -> Option<(String, Option<Pa
 /// CLIs, `git`, `gh`); `None` when it is not installed or records none.
 pub fn recorded_path(sys: &dyn System, s: Service) -> Option<String> {
     let env = sys.env();
-    let text = sys.read_to_string(&unit_path(env, s)).ok()?;
+    let mut path = unit_path(env, s);
+    if env.os == Os::Linux && s == Service::Bridge {
+        path.set_file_name(bridge_units::selected(sys).ok()?.name());
+    }
+    let text = sys.read_to_string(&path).ok()?;
     let path = match env.os {
         Os::Linux => text.lines().find_map(|l| {
             l.trim()
@@ -375,6 +381,8 @@ pub fn unit_path(env: &Env, s: Service) -> PathBuf {
     }
 }
 
+const BRIDGE_RELOAD: &str = "ExecReload=/bin/kill -HUP $MAINPID\n";
+
 /// Quote one `ExecStart` word for systemd.
 fn systemd_word(s: &str) -> String {
     let s = s.replace('%', "%%");
@@ -388,21 +396,33 @@ fn systemd_word(s: &str) -> String {
 }
 
 pub fn render_systemd(spec: &Spec) -> String {
-    let exec: Vec<String> = std::iter::once(spec.program.display().to_string())
+    let mut exec: Vec<String> = std::iter::once(spec.program.display().to_string())
         .chain(spec.args.iter().cloned())
         .map(|w| systemd_word(&w))
         .collect();
+    if spec.service == Service::Bridge {
+        exec.push("--systemd-notify".into());
+    }
     let mut s = format!(
         "# Written by hgl-ai; reinstalling rewrites it.\n\
          [Unit]\n\
          Description={}\n\
          \n\
          [Service]\n\
-         Type=simple\n\
+         Type={}\n\
          ExecStart={}\n",
         spec.service.description(),
+        if spec.service == Service::Bridge {
+            "notify"
+        } else {
+            "simple"
+        },
         exec.join(" ")
     );
+    if spec.service == Service::Bridge {
+        s.push_str("NotifyAccess=main\n");
+        s.push_str(BRIDGE_RELOAD);
+    }
     for (k, v) in &spec.env {
         let v = v
             .replace('%', "%%")
@@ -527,6 +547,7 @@ pub fn install(sys: &dyn System, spec: &Spec) -> Result<()> {
         sys.mkdir(logs).map_err(io_at(logs))?;
     }
     match env.os {
+        Os::Linux if spec.service == Service::Bridge => bridge_units::install(sys, spec)?,
         Os::Linux => {
             sys.write(&path, render_systemd(spec).as_bytes(), 0o644)
                 .map_err(io_at(&path))?;
@@ -555,9 +576,62 @@ pub fn install(sys: &dyn System, spec: &Spec) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct BridgeInstallGuard(std::fs::File);
+
+impl Drop for BridgeInstallGuard {
+    fn drop(&mut self) {
+        // A child forked by a parallel thread may still have the descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn prepare_bridge_install(sys: &dyn System) -> Result<Option<BridgeInstallGuard>> {
+    let guard = bridge_units::lock(sys)?;
+    if sys.env().os == Os::Linux {
+        bridge_units::prepare(sys)?;
+    }
+    Ok(guard)
+}
+
+pub(crate) fn bridge_service_detail(sys: &dyn System) -> Option<String> {
+    if sys.env().os == Os::Linux {
+        return bridge_units::running_unit(sys).ok();
+    }
+    let (_, target) = launchd_target(sys, Service::Bridge).ok()?;
+    let out = sys
+        .query(&Cmd::new("launchctl").args(["print", &target]))
+        .ok()?;
+    let pid = out
+        .stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("pid = ")?.parse::<u32>().ok());
+    Some(match pid {
+        Some(pid) => format!("{target}, PID {pid}"),
+        None => target,
+    })
+}
+
+fn selected_unit(sys: &dyn System, s: Service) -> Result<String> {
+    if sys.env().os == Os::Linux && s == Service::Bridge {
+        return Ok(bridge_units::selected(sys)?.name().into());
+    }
+    Ok(s.unit())
+}
+
 pub fn start(sys: &dyn System, s: Service) -> Result<()> {
     match sys.env().os {
-        Os::Linux => run_ok(sys, &systemctl(&["start", &s.unit()])).map(drop),
+        Os::Linux => {
+            let _lock = if s == Service::Bridge {
+                bridge_units::lock(sys)?
+            } else {
+                None
+            };
+            run_ok(
+                sys,
+                &user_systemctl(sys, &["start", &selected_unit(sys, s)?]),
+            )
+            .map(drop)
+        }
         Os::MacOs => {
             let (domain, target) = launchd_target(sys, s)?;
             if !loaded(sys, &target) {
@@ -602,7 +676,18 @@ pub fn reload_hub(sys: &dyn System, store_dir: &Path) -> Result<bool> {
 /// Restart an installed service (it rereads its configuration and credential).
 pub fn restart(sys: &dyn System, s: Service) -> Result<()> {
     match sys.env().os {
-        Os::Linux => run_ok(sys, &systemctl(&["restart", &s.unit()])).map(drop),
+        Os::Linux => {
+            let _lock = if s == Service::Bridge {
+                bridge_units::lock(sys)?
+            } else {
+                None
+            };
+            run_ok(
+                sys,
+                &user_systemctl(sys, &["restart", &selected_unit(sys, s)?]),
+            )
+            .map(drop)
+        }
         Os::MacOs => {
             let (_, target) = launchd_target(sys, s)?;
             run_ok(
@@ -616,6 +701,7 @@ pub fn restart(sys: &dyn System, s: Service) -> Result<()> {
 
 pub fn stop(sys: &dyn System, s: Service) -> Result<()> {
     match sys.env().os {
+        Os::Linux if s == Service::Bridge => bridge_units::stop(sys),
         Os::Linux => run_ok(sys, &systemctl(&["stop", &s.unit()])).map(drop),
         Os::MacOs => {
             let (_, target) = launchd_target(sys, s)?;
@@ -631,6 +717,7 @@ pub fn stop(sys: &dyn System, s: Service) -> Result<()> {
 pub fn uninstall(sys: &dyn System, s: Service) -> Result<()> {
     let path = unit_path(sys.env(), s);
     match sys.env().os {
+        Os::Linux if s == Service::Bridge => bridge_units::uninstall(sys)?,
         Os::Linux => {
             if sys.exists(&path) {
                 // Tolerate a unit systemd no longer knows.
@@ -663,12 +750,19 @@ pub enum State {
 }
 
 pub fn state(sys: &dyn System, s: Service) -> State {
-    if !sys.exists(&unit_path(sys.env(), s)) {
+    let Ok(unit) = selected_unit(sys, s) else {
+        return State::Stopped;
+    };
+    let mut path = unit_path(sys.env(), s);
+    if sys.env().os == Os::Linux {
+        path.set_file_name(&unit);
+    }
+    if !sys.exists(&path) {
         return State::NotInstalled;
     }
     let running = match sys.env().os {
         Os::Linux => sys
-            .query(&user_systemctl(sys, &["is-active", &s.unit()]))
+            .query(&user_systemctl(sys, &["is-active", &unit]))
             .is_ok_and(|o| o.stdout.trim() == "active"),
         Os::MacOs => match launchd_target(sys, s) {
             Ok((_, target)) => sys
@@ -685,9 +779,12 @@ pub fn state(sys: &dyn System, s: Service) -> State {
 }
 
 /// The command that starts a stopped service, for messages.
-pub fn start_hint(env: &Env, s: Service) -> String {
-    match env.os {
-        Os::Linux => format!("systemctl --user start {}", s.unit()),
+pub fn start_hint(sys: &dyn System, s: Service) -> String {
+    match sys.env().os {
+        Os::Linux => selected_unit(sys, s).map_or_else(
+            |_| "hgl-ai client install".into(),
+            |unit| format!("systemctl --user start {unit}"),
+        ),
         Os::MacOs => format!("launchctl kickstart gui/$(id -u)/{}", s.label()),
     }
 }
@@ -764,8 +861,10 @@ mod tests {
 Description=hgl-ai bridge
 
 [Service]
-Type=simple
-ExecStart=/opt/homebrew/opt/hgl-ai/bin/hgl-ai bridge run
+Type=notify
+ExecStart=/opt/homebrew/opt/hgl-ai/bin/hgl-ai bridge run --systemd-notify
+NotifyAccess=main
+ExecReload=/bin/kill -HUP $MAINPID
 Environment="PATH=/opt/homebrew/opt/hgl-ai/bin:/usr/bin:/bin"
 Environment="HGL_AI_CONFIG=/home/u/.config/hgl-ai/config.toml"
 Restart=on-failure
@@ -937,7 +1036,8 @@ WantedBy=default.target
             [
                 "systemctl --user daemon-reload",
                 "systemctl --user enable hgl-ai-bridge.service",
-                "systemctl --user restart hgl-ai-bridge.service"
+                "systemctl --user restart hgl-ai-bridge.service",
+                "systemctl --user daemon-reload",
             ]
         );
         f.on(|c| {

@@ -1,27 +1,55 @@
 use super::*;
 
 impl Bus {
-    /// Write `HGL_HOSTS/<host>`; it expires [`HOSTS_TTL`] after the last write.
+    /// Write this bridge's heartbeat; it expires [`HOSTS_TTL`] after the last write.
     pub async fn host_put(&self, rec: &HostRecord) -> Result<()> {
         let store = self.store(&self.hosts, KV_HOSTS).await?;
-        put_json(store, &rec.host, rec).await
+        put_json(store, &rec.key(), rec).await
     }
 
     /// Remove a host record before it expires (a bridge shutting down).
-    pub async fn host_del(&self, host: &str) -> Result<()> {
-        check_kv_key(host)?;
+    pub async fn host_del(&self, key: &str) -> Result<()> {
+        check_kv_key(key)?;
         let store = self.store(&self.hosts, KV_HOSTS).await?;
         store
-            .purge(host)
+            .purge(key)
             .await
-            .map_err(|e| nats(&format!("deleting host {host}"), e))
+            .map_err(|e| nats(&format!("deleting host record {key}"), e))
+    }
+
+    /// Remove the heartbeat observed by a peer only while it is still that write.
+    pub async fn host_del_if_unchanged(&self, observed: &HostRecord) -> Result<()> {
+        let key = observed.key();
+        check_kv_key(&key)?;
+        let store = self.store(&self.hosts, KV_HOSTS).await?;
+        let Some(entry) = live_entry(store, &key).await? else {
+            return Ok(());
+        };
+        if serde_json::from_slice::<HostRecord>(&entry.value)
+            .ok()
+            .as_ref()
+            != Some(observed)
+        {
+            return Ok(());
+        }
+        match store
+            .purge_expect_revision(&key, Some(entry.revision))
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => Ok(()),
+            Err(e) => Err(nats("retiring a stale bridge heartbeat", e)),
+        }
     }
 
     /// Every live host record, ordered by host label (builder records are apart:
     /// [`Bus::builders`]).
     pub async fn hosts(&self) -> Result<Vec<HostRecord>> {
         let store = self.store(&self.hosts, KV_HOSTS).await?;
-        list_json_where(self, store, |k| !build::is_builder_key(k)).await
+        let mut hosts: Vec<HostRecord> =
+            list_json_where(self, store, |k| !build::is_builder_key(k)).await?;
+        hosts.sort_by(|a, b| a.host.cmp(&b.host));
+        Ok(hosts)
     }
 
     /// The live host whose bridge serves `seat`, if any. A seat is served by a

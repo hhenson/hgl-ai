@@ -74,8 +74,32 @@ enum Command {
     Builder(cmd::builder::Args),
 }
 
+fn main() {
+    let cli = Cli::parse();
+    let notify_socket = if matches!(&cli.command, Command::Bridge(_)) {
+        let socket = std::env::var_os("NOTIFY_SOCKET");
+        for name in [
+            "NOTIFY_SOCKET",
+            "WATCHDOG_PID",
+            "WATCHDOG_USEC",
+            "LISTEN_PID",
+            "LISTEN_PIDFDID",
+            "LISTEN_FDS",
+            "LISTEN_FDNAMES",
+        ] {
+            // SAFETY: main has not started Tokio or any other threads. Clear the
+            // service-only environment before any bridge subprocess can inherit it.
+            unsafe { std::env::remove_var(name) };
+        }
+        socket
+    } else {
+        None
+    };
+    run(cli, notify_socket);
+}
+
 #[tokio::main]
-async fn main() {
+async fn run(cli: Cli, notify_socket: Option<std::ffi::OsString>) {
     // Logs go to stderr; `HGL_AI_LOG` sets the filter (default: warnings).
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -84,7 +108,6 @@ async fn main() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
         .init();
-    let cli = Cli::parse();
     let ctx = cmd::Ctx {
         config_path: cli.config,
         json: cli.json,
@@ -96,7 +119,7 @@ async fn main() {
         Command::Doctor => cmd::doctor::run(&ctx).await,
         Command::Seat(a) => cmd::seat::run(&ctx, a).await,
         Command::Agent(a) => cmd::agent::run(&ctx, a).await,
-        Command::Bridge(a) => cmd::bridge::run(&ctx, a).await,
+        Command::Bridge(a) => cmd::bridge::run(&ctx, a, notify_socket).await,
         Command::Note(a) => cmd::note::run(&ctx, a).await,
         Command::State(a) => cmd::state::run(&ctx, a).await,
         Command::Hosts => cmd::state::hosts(&ctx).await,

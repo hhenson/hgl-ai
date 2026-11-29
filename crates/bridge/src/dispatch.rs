@@ -44,7 +44,12 @@ impl<B: BusApi> Bridge<B> {
         seat: &Arc<SeatRt>,
         d: Arc<B::Delivery>,
         st: &mut SeatState<B::Delivery>,
+        control: &watch::Receiver<RunState>,
     ) {
+        if *control.borrow() != RunState::Serving || *seat.lost.borrow() {
+            st.pending.push(d);
+            return;
+        }
         let seq = d.seq();
         // A redelivery of a note already held: keep the newest handle, run it once.
         if let Some(p) = st.pending.iter_mut().find(|p| p.seq() == seq) {
@@ -96,7 +101,13 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         if d.note().kind.ends_task() {
-            self.end_task(seat, d, st).await;
+            // An end note that was waiting for the hub must not interrupt a
+            // turn once a handover has started.
+            if *control.borrow() != RunState::Serving || *seat.lost.borrow() {
+                st.pending.push(d);
+                return;
+            }
+            self.end_task(seat, d, st, control).await;
         } else {
             st.pending.push(d);
         }
@@ -128,6 +139,7 @@ impl<B: BusApi> Bridge<B> {
         seat: &Arc<SeatRt>,
         d: Arc<B::Delivery>,
         st: &mut SeatState<B::Delivery>,
+        control: &watch::Receiver<RunState>,
     ) {
         let note = d.note().clone();
         let Some(task) = note.task() else {
@@ -151,7 +163,7 @@ impl<B: BusApi> Bridge<B> {
                 let _ = r.stop.send(Stop::Now);
                 let out = (&mut r.handle).await;
                 let r = st.running.take().expect("checked");
-                self.finish(seat, r, out, st, Some(end)).await;
+                self.finish(seat, r, out, st, Some(end), control).await;
                 stopped = true;
             } else {
                 kept = Some(r.target.clone());
@@ -238,6 +250,7 @@ impl<B: BusApi> Bridge<B> {
         st.prep_failures.retain(|t, _| !cleared.contains(t));
         lock(&seat.busy_told).retain(|t| !cleared.contains(t));
         lock(&seat.prep_told).retain(|t| !cleared.contains(t));
+        lock(&seat.blocked_told).retain(|t| !cleared.contains(t));
         if let Err(e) = lock(&seat.ended).end(task.clone(), d.seq()) {
             tracing::warn!(
                 target: "hgl_ai_bridge",
@@ -435,21 +448,35 @@ impl<B: BusApi> Bridge<B> {
     }
 
     /// Send a note to the controller (`[github] controller`); failures are logged.
-    pub(super) async fn tell(&self, from: &Seat, kind: Kind, task: Option<&TaskKey>, body: String) {
+    /// Send a note to the controller; whether the hub took it.
+    pub(super) async fn tell(
+        &self,
+        from: &Seat,
+        kind: Kind,
+        task: Option<&TaskKey>,
+        body: String,
+    ) -> bool {
         let to = match self.cfg.controller() {
             Ok(s) => s,
-            Err(e) => return tracing::warn!(target: "hgl_ai_bridge", kind = %kind, "not sent: {e}"),
+            Err(e) => {
+                tracing::warn!(target: "hgl_ai_bridge", kind = %kind, "not sent: {e}");
+                return false;
+            }
         };
         let mut n = hgl_ai_proto::Note::new(from.clone(), to, kind, body);
         if let Some(t) = task {
             n.repo = Some(t.repo.clone());
             n.issue = t.issue;
         }
-        if let Err(e) = self.bus.send(&n).await {
-            tracing::warn!(
-                target: "hgl_ai_bridge",
-                kind = %kind, "sending to {}: {e}", n.recipient
-            );
+        match self.bus.send(&n).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(
+                    target: "hgl_ai_bridge",
+                    kind = %kind, "sending to {}: {e}", n.recipient
+                );
+                false
+            }
         }
     }
 }

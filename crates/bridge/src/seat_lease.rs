@@ -8,15 +8,16 @@ impl<B: BusApi> Bridge<B> {
         &self,
         seat: &Arc<SeatRt>,
         path: &std::path::Path,
-        shutdown: &mut watch::Receiver<bool>,
+        control: &mut watch::Receiver<RunState>,
     ) -> Option<FileLock> {
         let key = seat_lock_key(seat.name());
         let holder = holder::holder(&self.cfg.host, &self.host_id, "bridge");
         let mut told: Option<String> = None;
         loop {
-            if *shutdown.borrow() {
+            if *control.borrow() != RunState::Serving || control.has_changed().is_err() {
                 return None;
             }
+            let mut retry = self.opts.seat_retry;
             let why = match FileLock::try_exclusive(path) {
                 Ok(Some(l)) => match self.acquire_seat_lease(&key, &holder).await {
                     Ok(lease) => match self.bus.bridge_host(seat.name()).await {
@@ -26,7 +27,7 @@ impl<B: BusApi> Bridge<B> {
                             }
                             format!("the bridge of host {h} still advertises this seat")
                         }
-                        _ => {
+                        advertised => {
                             seat.lost.send_replace(false);
                             self.leases.lock().await.insert(
                                 seat.name().clone(),
@@ -36,6 +37,9 @@ impl<B: BusApi> Bridge<B> {
                                     ok_at: Instant::now(),
                                 },
                             );
+                            if matches!(advertised, Ok(Some(_))) {
+                                self.retire_dead_heartbeats().await;
+                            }
                             if told.is_some() {
                                 tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), "seat lock and lease taken; serving");
                             }
@@ -47,10 +51,14 @@ impl<B: BusApi> Bridge<B> {
                     }
                     Err(e) => format!("taking the seat lease {key}: {e}"),
                 },
-                Ok(None) => format!(
-                    "seat is served elsewhere on this host (holder {:?}; interactive session?)",
-                    lock::holder(path)
-                ),
+                Ok(None) => {
+                    // A local predecessor can release at any time during handover.
+                    retry = retry.min(Duration::from_millis(200));
+                    format!(
+                        "seat is served elsewhere on this host (holder {:?}; interactive session?)",
+                        lock::holder(path)
+                    )
+                }
                 Err(e) => format!("seat lock {}: {e}", path.display()),
             };
             if told.as_deref() != Some(why.as_str()) {
@@ -58,8 +66,8 @@ impl<B: BusApi> Bridge<B> {
                 told = Some(why);
             }
             tokio::select! {
-                _ = tokio::time::sleep(self.opts.seat_retry) => {}
-                _ = down(shutdown) => return None,
+                _ = tokio::time::sleep(retry) => {}
+                _ = control.wait_for(|state| *state != RunState::Serving) => return None,
             }
         }
     }

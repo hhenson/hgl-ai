@@ -200,8 +200,16 @@ fn host_line(h: &HostRecord) -> String {
     } else {
         seats.join(", ")
     };
+    let bridge = h.bridge.as_ref().map_or_else(String::new, |b| {
+        if b.upgrading {
+            let turns = h.seats.iter().filter(|s| s.turn.is_some()).count();
+            format!(" bridge {} (upgrading: {turns} turns left)", b.pid)
+        } else {
+            format!(" bridge {}", b.pid)
+        }
+    });
     format!(
-        "{} at {} memcap {}G free {} GB: {seats}",
+        "{}{bridge} at {} memcap {}G free {} GB: {seats}",
         h.host, h.updated_at, h.memcap_gb, h.work_root_free_gb
     )
 }
@@ -226,6 +234,7 @@ mod tests {
             memcap_gb: 64,
             work_root_free_gb: 812,
             updated_at: "20261127T083000Z".into(),
+            bridge: None,
             accounts_capable: false,
         };
         assert_eq!(

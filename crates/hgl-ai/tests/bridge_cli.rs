@@ -11,6 +11,9 @@ use hgl_ai_proto::{Role, Runtime, Seat, TaskKey, Tier};
 use hgl_ai_tree::testing::{git, remote};
 use hgl_ai_tree::{Create, Trees};
 
+#[path = "bridge_cli/handover.rs"]
+mod handover;
+
 /// A scratch directory under cargo's target tmp dir, removed on drop.
 struct Scratch(PathBuf);
 
@@ -743,18 +746,23 @@ fn seat_host(root: &Path, hub: &Hub, token: &Path, name: &str, body: &str) -> (P
 
 /// `hgl-ai bridge run --seat w1` for the host in `dir`, logging to `dir/bridge.log`.
 fn start_bridge(root: &Path, dir: &Path, p: &Path) -> Daemon {
+    start_bridge_with(root, dir, p, &["--seat", "w1"])
+}
+
+fn start_bridge_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon {
     let path = format!(
         "{}:{}",
         dir.join("bin").display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let mut bridge = hgl(p, &["bridge", "run", "--seat", "w1"]);
+    let mut bridge = hgl(p, &[&["bridge", "run"], args].concat());
     isolate(&mut bridge, root);
     let log = std::fs::File::create(dir.join("bridge.log")).unwrap();
     Daemon(
         bridge
             .env("PATH", &path)
             .env("HGL_AI_LOG", "info")
+            .env("NO_COLOR", "1")
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()
