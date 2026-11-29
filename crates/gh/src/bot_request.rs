@@ -38,7 +38,8 @@ fn intent_key(repo: &str, pr: u64, head: &str) -> String {
 fn parse_intent(s: &Settings, key: &str, value: &str) -> Result<Intent> {
     let intent: Intent =
         serde_json::from_str(value).map_err(|_| invalid("invalid bot request intent"))?;
-    validate(s, &intent.repo, intent.pr, &intent.head)?;
+    validate(s, &intent.repo, intent.pr, &intent.head)
+        .map_err(|_| invalid("invalid bot request intent fields"))?;
     if key != intent_key(&intent.repo, intent.pr, &intent.head) {
         return Err(invalid(
             "bot request intent key does not match its contents",
@@ -282,6 +283,14 @@ mod tests {
         testutil::{fixture, settings},
     };
     const HEAD: &str = "1f461fa77bba922fe81383df4c475feb58b7c233";
+    #[test]
+    fn invalid_intent_error_does_not_expose_its_fields() {
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        let value = serde_json::json!({"repo":"alpha", "pr":7, "head":"secret\ntext"});
+        let err = parse_intent(&s, "botreq.bad", &value.to_string()).unwrap_err();
+        assert!(!err.to_string().contains("secret"));
+    }
     fn setup(comments: &str, reviews: &str) -> (Settings, FakeGh) {
         let mut s = settings();
         s.repos = vec!["alpha".into()];
