@@ -277,6 +277,7 @@ impl Settings {
 
     /// The compiled gate rules of `repo`.
     pub fn gate_rules(&self, repo: &str) -> GateRules {
+        let repo = tier::canonical_repo(repo);
         let r = self.gates.get(repo).cloned().unwrap_or_default();
         let mut global_paths = self.global_paths.clone();
         global_paths.extend(r.global_paths.iter().cloned());
@@ -347,6 +348,21 @@ pub(crate) mod testutil {
         // The fleet account of the fixtures.
         s.note_authors.push("octo".into());
         s
+    }
+
+    pub fn tiered_pr(s: &Settings, head: &str, main: &str, labels: &[&str]) -> serde_json::Value {
+        let full = s.full("hgl-ai");
+        let mut pr = json("pr-open.json");
+        pr["head"]["sha"] = head.into();
+        pr["head"]["repo"]["full_name"] = full.clone().into();
+        pr["base"]["sha"] = main.into();
+        pr["base"]["repo"]["full_name"] = full.into();
+        pr["changed_files"] = 1.into();
+        pr["labels"] = labels
+            .iter()
+            .map(|name| serde_json::json!({"name": name}))
+            .collect();
+        pr
     }
 
     /// `s` with the review receipt (ROLE-11) turned off for `repos`, as `[github.gate.<repo>]
