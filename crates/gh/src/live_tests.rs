@@ -460,7 +460,7 @@ impl GateRig {
                 clone_url: Arc::new(move |_| origin.clone()),
                 toolchains: vec!["git".into()],
                 heartbeat: Duration::from_millis(300),
-                verdicts: true,
+                verdict_write_denial: None,
                 pr_ended: None,
             };
             let svc_bus = Arc::new(Bus::connect_url(&h.url, None).await.unwrap());

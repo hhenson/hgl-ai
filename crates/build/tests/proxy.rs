@@ -601,7 +601,7 @@ time = "2m"
         clone_url: Arc::new(move |_| origin.clone()),
         toolchains: vec!["git".into()],
         heartbeat: Duration::from_secs(2),
-        verdicts: true,
+        verdict_write_denial: None,
         pr_ended: None,
     };
     // A leftover job directory that cannot be removed yet: no job may start before the
