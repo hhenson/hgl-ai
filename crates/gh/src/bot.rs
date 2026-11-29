@@ -366,6 +366,8 @@ fn names_head(token: &str, head: &str) -> bool {
 /// characters are enough) clears it; an `Approved` naming no head or `head` keeps it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReadyMark {
+    /// The commit token of the standing Ready (possibly abbreviated).
+    pub declared: Option<String>,
     /// `created_at` of the `Ready` comment at `head` that still stands.
     pub at: Option<String>,
     /// `created_at` of the latest comment that cleared Ready at `head`: a `ready` note on
@@ -395,6 +397,7 @@ pub fn ready_mark_across(comments: &[Comment], head: &str, gap: Option<&str>) ->
         .collect();
     notes.sort_by(|a, b| a.0.cmp(b.0));
     let mut mark = ReadyMark {
+        declared: None,
         at: None,
         cleared: gap.map(String::from),
     };
@@ -403,6 +406,7 @@ pub fn ready_mark_across(comments: &[Comment], head: &str, gap: Option<&str>) ->
         let keeps = match st {
             NoteState::Ready if at_head && declared.is_some_and(|d| d.len() >= READY_HEAD_MIN) => {
                 mark.at = Some(at.to_string());
+                mark.declared = declared.map(str::to_owned);
                 continue;
             }
             NoteState::Approved => declared.is_none() || at_head,
@@ -410,6 +414,7 @@ pub fn ready_mark_across(comments: &[Comment], head: &str, gap: Option<&str>) ->
         };
         if !keeps {
             mark.at = None;
+            mark.declared = None;
             mark.cleared = Some(at.to_string());
         }
     }
@@ -608,6 +613,7 @@ mod tests {
         assert_eq!(
             mark(&all),
             ReadyMark {
+                declared: Some(H1.to_owned()),
                 at: at(&t(3)),
                 cleared: at(&t(2))
             }
@@ -628,6 +634,7 @@ mod tests {
             assert_eq!(
                 mark(&cs),
                 ReadyMark {
+                    declared: None,
                     at: None,
                     cleared: at(&t(5))
                 },
@@ -697,6 +704,7 @@ mod tests {
         // Only the comments after the gap are given; the mark starts cleared at it.
         let approved = c("[claude] Approved.", &t(5));
         let cleared = ReadyMark {
+            declared: None,
             at: None,
             cleared: at(&t(4)),
         };
