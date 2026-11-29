@@ -2481,3 +2481,64 @@ fn adoption_retries_after_interrupted_task_record_write() {
     assert_eq!(read_task(&c.dir).unwrap().branch.as_deref(), Some(branch));
     assert_eq!(e.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(), head);
 }
+
+#[test]
+fn adoption_keeps_local_commits_and_untracked_files() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let branch = "codex/q231-new";
+    e.git.run(&src, ["checkout", "-b", branch]).unwrap();
+    let pushed = commit(&e.git, &src, "pushed", "pushed", "pushed");
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    let local = commit(&e.git, &src, "local", "local", "local");
+    std::fs::write(src.join("untracked"), "keep").unwrap();
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut c.file, branch, &pushed)
+            .unwrap()
+    );
+    assert_eq!(
+        e.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(),
+        local
+    );
+    assert_eq!(
+        std::fs::read_to_string(src.join("untracked")).unwrap(),
+        "keep"
+    );
+}
+
+#[test]
+fn adoption_blocks_divergence_and_uncommitted_collisions() {
+    for diverged in [false, true] {
+        let e = env();
+        let mut c = e
+            .trees
+            .create(&seat("w1"), &task(231), &implement("Old"))
+            .unwrap();
+        let src = c.dir.join("src");
+        let branch = "codex/q231-new";
+        e.git.run(&src, ["checkout", "-b", branch]).unwrap();
+        e.git.run(&src, ["push", "origin", branch]).unwrap();
+        e.git.run(&e.seed, ["checkout", "-b", branch]).unwrap();
+        let pushed = commit(&e.git, &e.seed, "collision", "remote", "remote");
+        e.git.run(&e.seed, ["push", "origin", branch]).unwrap();
+        if diverged {
+            commit(&e.git, &src, "local", "local", "local");
+        } else {
+            std::fs::write(src.join("collision"), "untracked").unwrap();
+        }
+        let old = read_task(&c.dir).unwrap();
+        let head = e.git.run(&src, ["rev-parse", "HEAD"]).unwrap();
+        assert!(
+            !e.trees
+                .adopt_branch(&c.dir, &mut c.file, branch, &pushed)
+                .unwrap()
+        );
+        assert_eq!(read_task(&c.dir).unwrap(), old);
+        assert_eq!(e.git.run(&src, ["rev-parse", "HEAD"]).unwrap(), head);
+    }
+}
