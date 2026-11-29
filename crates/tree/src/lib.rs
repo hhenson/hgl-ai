@@ -64,6 +64,9 @@ impl TreeError {
 pub type Result<T> = std::result::Result<T, TreeError>;
 
 pub const TASK_FILE: &str = "task.json";
+/// The record of a tree whose removal began: no longer a tree to reuse (its checkout may be
+/// gone), kept until the removal finishes so a retry knows the branch to delete.
+pub const REMOVING_FILE: &str = "task.removing.json";
 /// Identity of the bridge's own merge commit in a review tree.
 const MERGE_IDENTITY: [&str; 6] = [
     "-c",
@@ -632,7 +635,9 @@ impl Trees {
             return Ok(None);
         }
         let dir = self.layout.confine_existing(&dir)?;
-        let file = read_task(&dir).ok();
+        let file = read_task(&dir)
+            .or_else(|_| read_task_file(&dir.join(REMOVING_FILE)))
+            .ok();
         let freed_bytes = dir_size(&dir);
         let src = dir.join("src");
         let clone = self
@@ -660,8 +665,14 @@ impl Trees {
                 let _ = self.git.output(clone, args)?;
             }
         }
-        // The branch goes before the directory: a refused deletion leaves `task.json`, so
-        // the owed removal can try it again (hgl-ai#89).
+        // The branch goes before the directory: a refused deletion leaves the record, so
+        // the owed removal can try it again (hgl-ai#89). The record leaves `task.json`
+        // first, so the partial tree is never reused: a later create makes it anew.
+        let record = dir.join(TASK_FILE);
+        if record.is_file() {
+            let removing = dir.join(REMOVING_FILE);
+            std::fs::rename(&record, &removing).map_err(|e| TreeError::io(&removing, e))?;
+        }
         match std::fs::symlink_metadata(&src) {
             // Never followed: only the link goes.
             Ok(m) if m.file_type().is_symlink() => {
@@ -1184,7 +1195,11 @@ fn held_open(path: &Path, meta: &std::fs::Metadata) -> bool {
 }
 
 pub fn read_task(dir: &Path) -> Result<TaskFile> {
-    let p = dir.join(TASK_FILE);
+    read_task_file(&dir.join(TASK_FILE))
+}
+
+fn read_task_file(p: &Path) -> Result<TaskFile> {
+    let p = p.to_path_buf();
     let text = std::fs::read_to_string(&p).map_err(|e| TreeError::io(&p, e))?;
     serde_json::from_str(&text).map_err(|source| TreeError::Json { path: p, source })
 }

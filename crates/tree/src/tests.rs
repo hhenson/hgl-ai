@@ -1102,7 +1102,8 @@ fn a_refused_branch_deletion_fails_the_removal_and_is_tried_again() {
         "{err}"
     );
     let dir = e.root.join("work/w2/demo-98");
-    assert!(dir.join("task.json").is_file(), "the record stays");
+    assert!(dir.join(REMOVING_FILE).is_file(), "the record stays");
+    assert!(!dir.join(TASK_FILE).exists(), "no longer a tree to reuse");
     assert!(!dir.join("src").exists(), "the worktree went");
     assert!(e.trees.local_heads(&clone).unwrap().contains(&own));
     std::fs::remove_file(&ref_lock).unwrap();
@@ -1114,4 +1115,48 @@ fn a_refused_branch_deletion_fails_the_removal_and_is_tried_again() {
     assert_eq!(rm.local_branch.as_deref(), Some(own.as_str()));
     assert!(!dir.exists());
     assert!(!e.trees.local_heads(&clone).unwrap().contains(&own));
+}
+
+/// r5 on PR 94: after a refused branch deletion the partial tree is not reused; the task's
+/// next create makes a usable tree anew once the ref is free.
+#[test]
+fn a_create_after_a_refused_branch_deletion_makes_the_tree_anew() {
+    let e = env();
+    let (_w1, _src1, _src2, branch) = two_trees(&e, 97);
+    let own = format!("{branch}@w2");
+    let clone = e.root.join("work/clones/demo");
+    let ref_lock = clone.join(format!("refs/heads/{own}.lock"));
+    std::fs::create_dir_all(ref_lock.parent().unwrap()).unwrap();
+    std::fs::write(&ref_lock, "").unwrap();
+    assert!(e.trees.remove(&seat("w2"), &task(97), false).is_err());
+    assert!(
+        e.trees.remove(&seat("w2"), &task(97), false).is_err(),
+        "retried, refused again"
+    );
+    assert_eq!(
+        e.trees.existing(&seat("w2"), &task(97), false),
+        None,
+        "no tree to reuse"
+    );
+    std::fs::remove_file(&ref_lock).unwrap();
+    let c = e
+        .trees
+        .create(&seat("w2"), &task(97), &implement("Paths"))
+        .unwrap();
+    assert!(!c.reused, "made anew");
+    let src = c.dir.join("src");
+    assert_eq!(c.file.local(), Some(own.as_str()));
+    assert_eq!(
+        e.git
+            .run(&src, ["branch", "--show-current"])
+            .unwrap()
+            .trim(),
+        own
+    );
+    assert_eq!(status(&e, &src), "");
+    assert!(!c.dir.join(REMOVING_FILE).exists());
+    assert_eq!(
+        e.trees.refresh_branch(&c.dir, &c.file).unwrap(),
+        Refresh::Current
+    );
 }

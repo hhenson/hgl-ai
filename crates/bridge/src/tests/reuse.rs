@@ -388,3 +388,64 @@ async fn a_busy_retry_does_not_repeat_the_blocked_notice() {
     assert!(h.bus.events(b).is_empty(), "held: {:?}", h.bus.events(b));
     stop(tx, j).await;
 }
+
+/// r5 on PR 94: `closed` with w2's own branch ref locked; the owed removal is tried again
+/// and refused again; the ref is freed and the task is assigned to w2 again before the next
+/// try. The assignment runs in a tree made anew, not in the partial one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assignment_after_a_refused_branch_deletion_runs() {
+    let Moved { mut h, branch, .. } = moved_to_w2().await;
+    h.opts.cleanup_retry = Duration::from_millis(300);
+    let ref_lock = h
+        .root
+        .join(format!("work/clones/demo/refs/heads/{branch}@w2.lock"));
+    std::fs::create_dir_all(ref_lock.parent().unwrap()).unwrap();
+    std::fs::write(&ref_lock, "").unwrap();
+    let owed = h.root.join("data/bridge/cleanup/w2.json");
+    let tries = || {
+        std::fs::read_to_string(&owed)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| {
+                v.as_array()?
+                    .iter()
+                    .find(|o| o["issue"] == 55)?
+                    .get("tries")?
+                    .as_u64()
+            })
+    };
+    let calls = h.calls("codex").len();
+    let (tx, j) = h.start(&["w2"]);
+    let c = h.bus.push(
+        "w2",
+        note(Kind::Closed, "w2", 55, "[claude] Closed: demo#55"),
+    );
+    eventually("closed acked", || h.bus.events(c) == [Ev::Ack]).await;
+    let done = h.bus.sent_containing("Cleanup: demo#55 on build-1/w2");
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert!(
+        done[0].body.contains("deleting local branch"),
+        "{}",
+        done[0].body
+    );
+    eventually("the owed removal tried again", || {
+        tries().is_some_and(|n| n >= 2)
+    })
+    .await;
+    std::fs::remove_file(&ref_lock).unwrap();
+    let mut a = note(Kind::Assign, "w2", 55, "[claude] Assign: demo#55 Keep it");
+    a.class = Some(TaskClass::Simple);
+    let a = h.bus.push("w2", a);
+    eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    assert_eq!(h.calls("codex").len(), calls + 1, "the turn ran");
+    let src = h.work().join("w2/demo-55/src");
+    assert_eq!(status(&h, &src), "");
+    assert_eq!(
+        h.git
+            .run(&src, ["branch", "--show-current"])
+            .unwrap()
+            .trim(),
+        format!("{branch}@w2")
+    );
+    stop(tx, j).await;
+}

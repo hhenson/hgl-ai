@@ -237,9 +237,11 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   a tree made for a later note is a restart of the task and is left alone. Of
   the notes of a turn it stops, the later ones are naked, not acknowledged. A
   removal that fails (a salvage patch that cannot be written, a local branch git
-  refuses to delete: the task directory then stays) does not undo the end: it is kept in `<data_dir>/bridge/cleanup/<seat>.json`, said in the cleanup
+  refuses to delete: the task directory then stays, its record set aside so no turn
+  reuses it) does not undo the end: it is kept in `<data_dir>/bridge/cleanup/<seat>.json`, said in the cleanup
   receipt, tried again every 5 min until it works, and reported then; a later note
-  of the task that runs a turn there takes the tree over instead.
+  of the task that runs a turn there takes the tree over instead (a partial one is
+  made anew).
 - **PROTO-15 — Leftovers are visible.** `hgl-ai tree list --stale` lists
   trees whose issue is closed or that are older than `stale_after` (default
   3 days). The bridge posts that list and the disk use of `work_root` to the
