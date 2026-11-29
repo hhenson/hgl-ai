@@ -183,7 +183,9 @@ pub enum Synced {
     Current(String),
     /// Dry run: what it would do.
     Would(String),
-    Landed(Outcome),
+    /// A pin pull request landed: only from an outcome landed on its confirmed merge
+    /// ([`gate::LandedOutcome`]).
+    Landed(gate::LandedOutcome),
     NotLanded(Outcome),
 }
 
@@ -191,7 +193,8 @@ impl Synced {
     pub fn line(&self) -> String {
         match self {
             Synced::Current(l) | Synced::Would(l) => l.clone(),
-            Synced::Landed(o) | Synced::NotLanded(o) => o.line.clone(),
+            Synced::Landed(o) => o.outcome().line.clone(),
+            Synced::NotLanded(o) => o.line.clone(),
         }
     }
     pub fn ok(&self) -> bool {
@@ -264,11 +267,12 @@ pub async fn sync<G: Gh>(
                 &land_opts(o, None),
             ))
             .await?;
-            match l.outcome.kind {
-                k if k.landed() => resumed = Some(l.outcome),
+            let finished_meanwhile = l.outcome.kind() == Kind::AlreadyMerged;
+            match l.outcome.into_landed() {
                 // Finished meanwhile by another sync: done; the plan says what is left.
-                Kind::AlreadyMerged => {}
-                _ => return Ok(Synced::NotLanded(l.outcome)),
+                Ok(_) if finished_meanwhile => {}
+                Ok(landed) => resumed = Some(landed),
+                Err(o) => return Ok(Synced::NotLanded(o)),
             }
         }
     }
@@ -388,11 +392,11 @@ pub async fn sync<G: Gh>(
         &land_opts(o, Some(title)),
     )
     .await?;
-    Ok(match l.outcome.kind {
-        k if k.landed() => Synced::Landed(l.outcome),
-        // Landed meanwhile by another sync, which held the lock while this one waited: done.
-        Kind::AlreadyMerged => Synced::Landed(l.outcome),
-        _ => Synced::NotLanded(l.outcome),
+    // Landed (or landed meanwhile by another sync, which held the lock while this one
+    // waited): only on a confirmed merge.
+    Ok(match l.outcome.into_landed() {
+        Ok(landed) => Synced::Landed(landed),
+        Err(o) => Synced::NotLanded(o),
     })
 }
 
@@ -441,7 +445,8 @@ pub(crate) async fn unfinished<G: Gh>(
         }
         // Merged as its record intended (its head into `main`, the merge recorded if any):
         // anything else is no pin landing to finish.
-        match gate::confirm_merge(&pr, &p.head, p.merge()) {
+        let claims = progress::claims(bus, &s.wrapper, n).await?;
+        match gate::confirm_merge(&pr, &p.head, &claims.merges()) {
             gate::Confirm::AsIntended(m) => out.push((n, m.head().to_string())),
             c if pr.merged => tracing::warn!(
                 "{}#{n}: a pin landing record, but the pull request is {}; left",

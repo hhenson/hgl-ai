@@ -555,8 +555,8 @@ async fn a_hold_at_the_deadline_stops_the_landing() {
         ..land::LandOpts::default()
     };
     let l = land::land(&gh, &s, &b, "alpha", 7, HEAD, &o).await.unwrap();
-    assert_eq!(l.outcome.kind, crate::gate::Kind::Hold);
-    assert!(!l.outcome.kind.satisfied());
+    assert_eq!(l.outcome.kind(), crate::gate::Kind::Hold);
+    assert!(!l.outcome.satisfied());
     assert_eq!(
         l.outcome.line,
         "alpha #7: hold still active at the deadline (hold until 2100-01-01T00:00:00Z) HOLD"
@@ -1298,7 +1298,7 @@ async fn a_merge_still_pending_keeps_its_record() {
         .await
         .unwrap();
     assert_eq!(
-        l.outcome.kind,
+        l.outcome.kind(),
         crate::gate::Kind::Wait,
         "{}",
         l.outcome.line
@@ -1330,7 +1330,7 @@ async fn a_merge_still_pending_keeps_its_record() {
         .await
         .unwrap();
     assert_eq!(
-        l.outcome.kind,
+        l.outcome.kind(),
         crate::gate::Kind::Resumed,
         "{}",
         l.outcome.line
@@ -1362,8 +1362,8 @@ async fn a_landing_cut_off_after_the_merge_is_finished_by_its_retry() {
     let o = land::LandOpts::default();
     let gh = landing_gh(|g| g.push_fail_once("pulls/7", "gh: Server Error (HTTP 502)"));
     let l = land::land(&gh, &s, &b, "alpha", 7, HEAD, &o).await.unwrap();
-    assert_eq!(l.outcome.kind, crate::gate::Kind::Partial);
-    assert!(!l.outcome.kind.satisfied(), "exit 3");
+    assert_eq!(l.outcome.kind(), crate::gate::Kind::Partial);
+    assert!(!l.outcome.satisfied(), "exit 3");
     assert!(
         l.outcome.line.starts_with(
             "alpha #7 is merged, but landed.log, main, the landed notes and the comment are not done ("
@@ -1384,12 +1384,12 @@ async fn a_landing_cut_off_after_the_merge_is_finished_by_its_retry() {
 
     let l = land::land(&gh, &s, &b, "alpha", 7, HEAD, &o).await.unwrap();
     assert_eq!(
-        l.outcome.kind,
+        l.outcome.kind(),
         crate::gate::Kind::Resumed,
         "{}",
         l.outcome.line
     );
-    assert!(l.outcome.kind.satisfied());
+    assert!(l.outcome.satisfied());
     assert_eq!(posts(&gh, "pulls/7/merge-async"), 1, "not merged again");
     let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
     assert_eq!(log.lines().count(), 1, "{log}");
@@ -1429,7 +1429,7 @@ async fn a_landing_cut_off_after_the_merge_is_finished_by_its_retry() {
             .unwrap(),
     ] {
         assert_eq!(
-            again.outcome.kind,
+            again.outcome.kind(),
             crate::gate::Kind::Blocked,
             "{}",
             again.outcome.line
@@ -1444,9 +1444,9 @@ async fn a_landing_cut_off_after_the_merge_is_finished_by_its_retry() {
         );
     }
     let again = land::land(&gh, &s, &b, "alpha", 7, HEAD, &o).await.unwrap();
-    assert_eq!(again.outcome.kind, crate::gate::Kind::AlreadyMerged);
-    assert_eq!(again.outcome.head, HEAD);
-    assert_eq!(again.outcome.merge_commit.as_deref(), Some(MERGE));
+    assert_eq!(again.outcome.kind(), crate::gate::Kind::AlreadyMerged);
+    assert_eq!(again.outcome.head(), HEAD);
+    assert_eq!(again.outcome.merge_commit().as_deref(), Some(MERGE));
     assert!(
         again.outcome.line.ends_with(" MERGED")
             && again
@@ -1459,7 +1459,7 @@ async fn a_landing_cut_off_after_the_merge_is_finished_by_its_retry() {
     let again = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o)
         .await
         .unwrap();
-    assert_eq!(again.outcome.kind, crate::gate::Kind::AlreadyMerged);
+    assert_eq!(again.outcome.kind(), crate::gate::Kind::AlreadyMerged);
     assert!(
         again.after[0].starts_with("landed earlier"),
         "{:?}",
@@ -1490,8 +1490,8 @@ async fn a_landing_that_could_not_read_main_resumes_there() {
             .push_fail_once("git/ref/heads/main", "gh: Server Error (HTTP 502)")
     });
     let l = land::land(&gh, &s, &b, "alpha", 7, HEAD, &o).await.unwrap();
-    assert_eq!(l.outcome.kind, crate::gate::Kind::Partial);
-    assert_eq!(l.outcome.merge_commit.as_deref(), Some(MERGE));
+    assert_eq!(l.outcome.kind(), crate::gate::Kind::Partial);
+    assert_eq!(l.outcome.merge_commit().as_deref(), Some(MERGE));
     assert!(
         l.outcome.line.starts_with(&format!(
             "alpha #7 is merged at {}, but main, the landed notes and the comment are not done (",
@@ -1515,7 +1515,7 @@ async fn a_landing_that_could_not_read_main_resumes_there() {
 
     let l = land::land(&gh, &s, &b, "alpha", 7, HEAD, &o).await.unwrap();
     assert_eq!(
-        l.outcome.kind,
+        l.outcome.kind(),
         crate::gate::Kind::Resumed,
         "{}",
         l.outcome.line
@@ -1556,9 +1556,9 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
     let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o)
         .await
         .unwrap();
-    assert_eq!(l.outcome.kind, crate::gate::Kind::Partial);
-    assert!(!l.outcome.kind.satisfied(), "exit 3");
-    assert_eq!(l.outcome.merge_commit.as_deref(), Some(MERGE));
+    assert_eq!(l.outcome.kind(), crate::gate::Kind::Partial);
+    assert!(!l.outcome.satisfied(), "exit 3");
+    assert_eq!(l.outcome.merge_commit().as_deref(), Some(MERGE));
     assert!(
         l.outcome.line.starts_with(&format!(
             "alpha #7 is merged at {}, but the comment is not done (",
@@ -1592,7 +1592,7 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
         .await
         .unwrap();
     assert_eq!(
-        l.outcome.kind,
+        l.outcome.kind(),
         crate::gate::Kind::Resumed,
         "{}",
         l.outcome.line
@@ -1740,7 +1740,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     };
     send(&reviewed, Family::Claude, Verdict::Clean).await;
     let o = run().await;
-    assert_eq!(o.kind, GateKind::WouldMerge, "{}", o.line);
+    assert_eq!(o.kind(), GateKind::WouldMerge, "{}", o.line);
     assert!(
         o.line.contains(&format!("receipt carried from {reviewed}")),
         "{}",
@@ -1750,11 +1750,11 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     send(&middle, Family::Claude, Verdict::Findings).await;
     send(&middle, Family::Gpt, Verdict::Clean).await;
     let o = run().await;
-    assert_eq!(o.kind, GateKind::Blocked, "{}", o.line);
+    assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
 
     send(&middle, Family::Claude, Verdict::Clean).await;
     let o = run().await;
-    assert_eq!(o.kind, GateKind::WouldMerge, "{}", o.line);
+    assert_eq!(o.kind(), GateKind::WouldMerge, "{}", o.line);
     assert!(
         o.line.contains(&format!("receipt carried from {middle}")),
         "{}",
@@ -1764,7 +1764,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     send(&head, Family::Claude, Verdict::Findings).await;
     send(&head, Family::Gpt, Verdict::Clean).await;
     let o = run().await;
-    assert_eq!(o.kind, GateKind::Blocked, "{}", o.line);
+    assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
     assert!(
         o.line.contains("receipts at the head have findings"),
         "{}",
@@ -1773,7 +1773,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
 
     send(&head, Family::Claude, Verdict::Clean).await;
     let o = run().await;
-    assert_eq!(o.kind, GateKind::WouldMerge, "{}", o.line);
+    assert_eq!(o.kind(), GateKind::WouldMerge, "{}", o.line);
     assert!(o.line.contains("receipt r1/claude"), "{}", o.line);
 }
 
@@ -2232,12 +2232,12 @@ async fn a_pin_landing_cut_off_after_its_merge_is_finished_by_the_retry() {
         .await
         .unwrap();
     assert_eq!(
-        l.outcome.kind,
+        l.outcome.kind(),
         crate::gate::Kind::Resumed,
         "{}",
         l.outcome.line
     );
-    assert!(l.outcome.kind.satisfied(), "exit 0");
+    assert!(l.outcome.satisfied(), "exit 0");
     assert!(
         l.after
             .iter()
@@ -2301,7 +2301,7 @@ async fn a_pin_landing_cut_off_after_its_merge_is_finished_by_the_retry() {
         .await
         .unwrap();
     assert!(
-        matches!(&r, crate::pins::Synced::Landed(o) if o.line.starts_with("hgl-project #51 is merged at 02e99ea5")),
+        matches!(&r, crate::pins::Synced::Landed(o) if o.outcome().line.starts_with("hgl-project #51 is merged at 02e99ea5")),
         "{r:?}"
     );
     let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
@@ -3189,7 +3189,7 @@ async fn an_open_pin_pull_request_landed_by_another_sync_is_done() {
         .unwrap();
     assert!(r.ok(), "{r:?}");
     assert!(
-        matches!(&r, crate::pins::Synced::Landed(o) if o.kind == crate::gate::Kind::AlreadyMerged),
+        matches!(&r, crate::pins::Synced::Landed(o) if o.outcome().kind() == crate::gate::Kind::AlreadyMerged),
         "{r:?}"
     );
     assert_eq!(posts(&gh.gh, "merge-async"), 0, "not merged again");
@@ -3265,7 +3265,7 @@ async fn a_recorded_merge_github_does_not_show_is_not_finished() {
                 .unwrap(),
         ] {
             assert_eq!(
-                l.outcome.kind,
+                l.outcome.kind(),
                 crate::gate::Kind::Blocked,
                 "{what}: {}",
                 l.outcome.line
@@ -3304,7 +3304,7 @@ async fn a_landed_log_line_github_does_not_show_is_not_landed() {
             .await
             .unwrap();
         assert_eq!(
-            l.outcome.kind,
+            l.outcome.kind(),
             crate::gate::Kind::Blocked,
             "{what}: {}",
             l.outcome.line
@@ -3314,7 +3314,7 @@ async fn a_landed_log_line_github_does_not_show_is_not_landed() {
             "{}",
             l.outcome.line
         );
-        assert!(!l.outcome.kind.satisfied());
+        assert!(!l.outcome.satisfied());
     }
     // As recorded: found landed, as before.
     let Some(h) = hub() else { return };
@@ -3329,7 +3329,7 @@ async fn a_landed_log_line_github_does_not_show_is_not_landed() {
         .await
         .unwrap();
     assert_eq!(
-        l.outcome.kind,
+        l.outcome.kind(),
         crate::gate::Kind::AlreadyMerged,
         "{}",
         l.outcome.line
@@ -3356,7 +3356,7 @@ async fn a_merge_without_a_record_is_adopted_only_as_asked() {
             .await
             .unwrap();
         assert_eq!(
-            l.outcome.kind,
+            l.outcome.kind(),
             crate::gate::Kind::Blocked,
             "{what}: {}",
             l.outcome.line
@@ -3445,9 +3445,134 @@ async fn the_dry_run_holds_a_merge_to_the_intended_head() {
     .await
     .unwrap();
     assert_eq!(
-        l.outcome.kind,
+        l.outcome.kind(),
         crate::gate::Kind::Blocked,
         "{}",
         l.outcome.line
     );
+}
+
+/// A `landed.log` line for alpha #7 at `merge`.
+async fn log_line(b: &Bus, merge: &str) {
+    let line = state::landed_line("20261128T000000Z", "alpha", 7, merge);
+    store::append_bounded(b, state::KEY_LANDED, &line, 100)
+        .await
+        .unwrap();
+}
+
+async fn put_alpha_record(b: &Bus, p: &crate::progress::Progress) {
+    store::put_latest(
+        b,
+        &crate::progress::key("alpha", 7),
+        &serde_json::to_string(p).unwrap(),
+    )
+    .await
+    .unwrap();
+}
+
+/// hgl-ai#123, part 1 (r6 at 0b35e60e, P1): the hub's claims are reconciled before any
+/// step. A record at HEAD (merged as MERGE, or only the intent) with a `landed.log` line
+/// for the pull request at another merge: BLOCKED, the record and the log as they were, no
+/// second line, no notes, no comment. With no record, the log's claim stops it before the
+/// gate when GitHub shows the pull request open.
+#[tokio::test]
+async fn a_logged_merge_that_disagrees_stops_the_landing() {
+    let other = "c".repeat(40);
+    for what in ["merged record", "intent", "no record"] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        authored_and_reviewed(&b).await;
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        s.pins = vec![];
+        log_line(&b, &other).await;
+        let rec = match what {
+            "merged record" => Some(crate::progress::Progress::recorded(HEAD, Some(MERGE))),
+            "intent" => Some(crate::progress::Progress::intent(HEAD)),
+            _ => None,
+        };
+        if let Some(p) = &rec {
+            put_alpha_record(&b, p).await;
+        }
+        // GitHub: with no record it reads open, the others merged at HEAD as MERGE.
+        let gh = if what == "no record" {
+            landing_gh(|g| g)
+        } else {
+            let gh = landing_gh(|g| g);
+            put_first(
+                &gh,
+                FakeGh::default().on("pulls/7", &fixture("pr-merged.json")),
+            );
+            gh
+        };
+        let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            l.outcome.kind(),
+            crate::gate::Kind::Blocked,
+            "{what}: {}",
+            l.outcome.line
+        );
+        assert!(
+            l.outcome.line.contains("cccccccc"),
+            "{what}: {}",
+            l.outcome.line
+        );
+        let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
+        assert_eq!(log.lines().count(), 1, "{what}: {log}");
+        assert!(log.contains(&other), "{what}");
+        let kept = crate::progress::read(&b, "alpha", 7).await.unwrap();
+        match &rec {
+            Some(p) => assert_eq!(kept.as_ref(), Some(p), "{what}: the record as it was"),
+            // The log says landed, GitHub shows it open: stopped before the gate, no
+            // merge request made and nothing recorded.
+            None => {
+                assert!(kept.is_none(), "{what}");
+                assert_eq!(posts(&gh, "merge-async"), 0, "{what}: no merge request");
+            }
+        }
+        assert!(landed_notes(&b).await.is_empty(), "{what}");
+        assert_eq!(posts(&gh, "issues/7/comments"), 0, "{what}");
+    }
+}
+
+/// hgl-ai#123, part 1 (r6 at 0b35e60e, P2): the dry run and the run hold GitHub to the
+/// same claims. Only the recorded merge wrong, or only the logged one: both BLOCKED.
+#[tokio::test]
+async fn the_dry_run_and_the_run_agree_on_a_wrong_claim() {
+    let other = "c".repeat(40);
+    for what in ["recorded", "logged"] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        s.pins = vec![];
+        if what == "recorded" {
+            put_alpha_record(&b, &crate::progress::Progress::recorded(HEAD, Some(&other))).await;
+        } else {
+            log_line(&b, &other).await;
+        }
+        let gh = FakeGh::default().on("pulls/7", &fixture("pr-merged.json"));
+        let o = land::LandOpts::default();
+        let plan = land::plan(&gh, &s, Some(&b), "alpha", 7, HEAD, &o)
+            .await
+            .unwrap();
+        let run = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.outcome.kind(),
+            crate::gate::Kind::Blocked,
+            "{what}: {}",
+            plan.outcome.line
+        );
+        assert_eq!(
+            run.outcome.kind(),
+            crate::gate::Kind::Blocked,
+            "{what}: {}",
+            run.outcome.line
+        );
+        assert!(!plan.outcome.satisfied() && !run.outcome.satisfied());
+    }
 }

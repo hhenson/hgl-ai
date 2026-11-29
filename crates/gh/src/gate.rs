@@ -264,6 +264,9 @@ pub struct Facts {
     pub intended: Option<String>,
     pub main: Option<String>,
     pub unresolved: Option<u64>,
+    /// Every merge commit the hub claims for it (the record's, `landed.log`'s): a merge
+    /// found must be each of them ([`confirm_merge`]).
+    pub recorded: Vec<String>,
     /// How many commits `main` has that the head does not.
     pub behind: Option<u64>,
     pub bot: Option<BotView>,
@@ -438,14 +441,16 @@ impl Kind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
-    pub kind: Kind,
+    /// Its status: read-only ([`Outcome::kind`]), so a landed kind exists only with its
+    /// [`LandedMerge`].
+    kind: Kind,
     /// One line, ending in the kind's word.
     pub line: String,
     /// Whether waiting may change it (a landing loop tries again).
     pub retry: bool,
-    pub merge_commit: Option<String>,
+    merge_commit: Option<String>,
     /// The head the gate judged.
-    pub head: String,
+    head: String,
     /// What a landed kind (`Merged`, `AlreadyMerged`, `Resumed`) stands on; only
     /// [`Outcome::landed`] sets it.
     landed: Option<LandedMerge>,
@@ -477,6 +482,46 @@ impl LandedMerge {
     }
 }
 
+/// An outcome that is landed (`Merged`, `AlreadyMerged`, `Resumed`) on its
+/// [`LandedMerge`]: only [`Outcome::into_landed`] makes one, so a success that names a merge
+/// (a pin landed, say) cannot be built from any other outcome.
+///
+/// An outcome's status, head and merge are read-only:
+///
+/// ```
+/// use hgl_ai_gh::gate::{Kind, Outcome};
+/// let o = Outcome::new(Kind::Blocked, "x BLOCKED".into(), false, "h");
+/// assert!(!o.satisfied() && o.into_landed().is_err());
+/// ```
+///
+/// ```compile_fail
+/// use hgl_ai_gh::gate::{Kind, Outcome};
+/// let mut o = Outcome::new(Kind::Blocked, "x BLOCKED".into(), false, "h");
+/// o.kind = Kind::AlreadyMerged;
+/// ```
+///
+/// A pin landed only from a landed outcome:
+///
+/// ```compile_fail
+/// use hgl_ai_gh::gate::{Kind, Outcome};
+/// let o = Outcome::new(Kind::Blocked, "x BLOCKED".into(), false, "h");
+/// let _ = hgl_ai_gh::pins::Synced::Landed(o);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandedOutcome(Outcome);
+
+impl LandedOutcome {
+    pub fn outcome(&self) -> &Outcome {
+        &self.0
+    }
+    pub fn merge(&self) -> &LandedMerge {
+        self.0
+            .landed
+            .as_ref()
+            .expect("a landed outcome has its merge")
+    }
+}
+
 /// What a pull request read says of the merge a landing intended ([`confirm_merge`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Confirm {
@@ -489,6 +534,8 @@ pub enum Confirm {
         head: String,
         base: String,
         merge: Option<String>,
+        /// The hub's claims it was held to ([`progress::Claims::merges`]).
+        recorded: Vec<String>,
     },
 }
 
@@ -496,15 +543,31 @@ impl Confirm {
     /// Why it is not as intended, for a BLOCKED line.
     pub fn otherwise(&self, intended: &str) -> String {
         match self {
-            Confirm::Otherwise { head, base, merge } => format!(
-                "merged at {} into {base}{}, not as intended at {} into main",
-                short(head),
-                merge
-                    .as_deref()
-                    .map(|m| format!(" as {}", short(m)))
-                    .unwrap_or_default(),
-                short(intended)
-            ),
+            Confirm::Otherwise {
+                head,
+                base,
+                merge,
+                recorded,
+            } => {
+                let mut why = format!(
+                    "merged at {} into {base}{}, not as intended at {} into main",
+                    short(head),
+                    merge
+                        .as_deref()
+                        .map(|m| format!(" as {}", short(m)))
+                        .unwrap_or_default(),
+                    short(intended)
+                );
+                let other: Vec<&str> = recorded
+                    .iter()
+                    .filter(|r| merge.as_deref().is_none_or(|m| !m.eq_ignore_ascii_case(r)))
+                    .map(|r| short(r))
+                    .collect();
+                if !other.is_empty() {
+                    why.push_str(&format!(" as the hub has it ({})", other.join(", ")));
+                }
+                why
+            }
             Confirm::NotMerged => "not merged".into(),
             Confirm::AsIntended(_) => "merged as intended".into(),
         }
@@ -513,15 +576,16 @@ impl Confirm {
 
 /// The one decision of whether `pr` is merged as a landing intended (hgl-ai#123): merged,
 /// into `main`, at `intended` (the head the merge request named: the record's, or else the
-/// head the caller asked for), with a merge commit, equal to `recorded` when one is given (a
-/// record's or a `landed.log` line's). `pr` must be read in the same invocation.
-pub fn confirm_merge(pr: &Pr, intended: &str, recorded: Option<&str>) -> Confirm {
+/// head the caller asked for), with a merge commit, equal to every one in `recorded` (the
+/// hub's claims: the record's and each `landed.log` line's, [`progress::Claims`]). `pr` must
+/// be read in the same invocation.
+pub fn confirm_merge(pr: &Pr, intended: &str, recorded: &[String]) -> Confirm {
     let merge = pr.merge_commit.clone().filter(|m| !m.is_empty());
     if !pr.merged {
         return Confirm::NotMerged;
     }
     let as_intended = pr.base == "main" && pr.head.eq_ignore_ascii_case(intended);
-    let same_merge = |m: &str| recorded.is_none_or(|r| r.eq_ignore_ascii_case(m));
+    let same_merge = |m: &str| recorded.iter().all(|r| r.eq_ignore_ascii_case(m));
     match merge {
         Some(m) if as_intended && same_merge(&m) => Confirm::AsIntended(LandedMerge {
             head: pr.head.clone(),
@@ -532,6 +596,7 @@ pub fn confirm_merge(pr: &Pr, intended: &str, recorded: Option<&str>) -> Confirm
             head: pr.head.clone(),
             base: pr.base.clone(),
             merge,
+            recorded: recorded.to_vec(),
         },
     }
 }
@@ -566,6 +631,47 @@ impl Outcome {
         }
     }
 
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+    /// The head the gate judged (for a landed outcome, the merged one).
+    pub fn head(&self) -> &str {
+        &self.head
+    }
+    /// The merge commit, for a landed or a `PARTIAL` outcome.
+    pub fn merge_commit(&self) -> Option<&str> {
+        self.merge_commit.as_deref()
+    }
+    /// Whether the gate is satisfied (exit 0): a landed kind only with its merge.
+    pub fn satisfied(&self) -> bool {
+        match self.kind {
+            k if is_landed_kind(k) => self.landed_merge().is_some(),
+            k => k.satisfied(),
+        }
+    }
+    /// Merged by this command, or its landing finished by it, on a confirmed merge.
+    pub fn is_landed(&self) -> bool {
+        self.kind.landed() && self.landed_merge().is_some()
+    }
+    /// The same merge, now `PARTIAL`: a step after it is not done (`line` says which).
+    pub(crate) fn into_partial(self, line: String) -> Outcome {
+        Outcome {
+            kind: Kind::Partial,
+            line,
+            retry: false,
+            merge_commit: self.merge_commit,
+            head: self.head,
+            landed: None,
+        }
+    }
+    /// A landed outcome as such, or the outcome back when it is none.
+    pub fn into_landed(self) -> std::result::Result<LandedOutcome, Outcome> {
+        if self.landed_merge().is_some() {
+            Ok(LandedOutcome(self))
+        } else {
+            Err(self)
+        }
+    }
     /// The merge a landed outcome stands on; `None` for any other.
     pub fn landed_merge(&self) -> Option<&LandedMerge> {
         self.landed.as_ref().filter(|_| is_landed_kind(self.kind))
@@ -637,7 +743,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let prefix = format!("{repo} #{} {}", pr.number, pr.branch);
     if pr.merged {
         let intended = f.intended.as_deref().unwrap_or(asked);
-        return match confirm_merge(pr, intended, None) {
+        return match confirm_merge(pr, intended, &f.recorded) {
             Confirm::AsIntended(m) => Step::Done(Outcome::landed(
                 Kind::AlreadyMerged,
                 format!("{repo} #{} already MERGED", pr.number),
@@ -1382,12 +1488,12 @@ pub async fn evaluate<G: Gh>(
         pr: fetch_pr(gh, s, repo, number).await?,
         ..Facts::default()
     };
-    // A merge found is confirmed against the head the record's intent named, if any.
+    // A merge found is held to the hub's claims: the head the record's intent named, if
+    // any, and every merge commit recorded or logged. The dry run reads the same.
     if let Some(b) = bus {
-        f.intended = progress::read(b, repo, number)
-            .await?
-            .map(|p| p.head)
-            .filter(|h| hgl_ai_proto::check_head(h).is_ok());
+        let c = progress::claims(b, repo, number).await?;
+        f.intended = Some(c.intended(asked).to_string()).filter(|h| h != asked);
+        f.recorded = c.merges();
     }
     let issue = opts
         .closes
@@ -1460,7 +1566,9 @@ pub async fn evaluate<G: Gh>(
                     }
                     Err(e) => return Err(e),
                 };
-                match confirm_merge(&after, &f.pr.head, None) {
+                // GitHub's word on this request's merge: the hub's older claims are
+                // reconciled before any step after it ([`crate::land`]).
+                match confirm_merge(&after, &f.pr.head, &[]) {
                     Confirm::AsIntended(m) => {
                         if let Some(b) = bus
                             && let Err(e) =
@@ -1560,6 +1668,7 @@ mod tests {
     fn allowed() -> Facts {
         Facts {
             intended: None,
+            recorded: Vec::new(),
             pr: Pr::from_rest(&json("pr-open.json")).unwrap(),
             main: Some(MAIN.into()),
             unresolved: Some(0),
@@ -1714,7 +1823,7 @@ mod tests {
         };
         let m = "01e99ea5e46457bac035ca8a2699b6b6575b32ed";
         let other = "b".repeat(40);
-        match confirm_merge(&pr(HEAD, "main", Some(m), true), HEAD, None) {
+        match confirm_merge(&pr(HEAD, "main", Some(m), true), HEAD, &[]) {
             Confirm::AsIntended(l) => assert_eq!((l.head(), l.merge()), (HEAD, m)),
             c => panic!("{c:?}"),
         }
@@ -1724,20 +1833,25 @@ mod tests {
             confirm_merge(
                 &pr(HEAD, "main", Some(m), true),
                 &upper,
-                Some(&m.to_uppercase())
+                &[m.to_uppercase(), m.to_string()]
             ),
             Confirm::AsIntended(_)
         ));
         for (what, p, recorded) in [
-            ("another head", pr(&other, "main", Some(m), true), None),
-            ("another base", pr(HEAD, "release", Some(m), true), None),
+            ("another head", pr(&other, "main", Some(m), true), vec![]),
+            ("another base", pr(HEAD, "release", Some(m), true), vec![]),
             (
                 "another merge than recorded",
                 pr(HEAD, "main", Some(m), true),
-                Some(other.as_str()),
+                vec![other.clone()],
+            ),
+            (
+                "the record agrees, the log does not",
+                pr(HEAD, "main", Some(m), true),
+                vec![m.to_string(), other.clone()],
             ),
         ] {
-            let c = confirm_merge(&p, HEAD, recorded);
+            let c = confirm_merge(&p, HEAD, &recorded);
             assert!(matches!(c, Confirm::Otherwise { .. }), "{what}: {c:?}");
             assert!(
                 c.otherwise(HEAD).contains("not as intended at 1f461fa7"),
@@ -1745,11 +1859,11 @@ mod tests {
             );
         }
         assert_eq!(
-            confirm_merge(&pr(HEAD, "main", Some(m), false), HEAD, None),
+            confirm_merge(&pr(HEAD, "main", Some(m), false), HEAD, &[]),
             Confirm::NotMerged
         );
         assert_eq!(
-            confirm_merge(&pr(HEAD, "main", Some(""), true), HEAD, None),
+            confirm_merge(&pr(HEAD, "main", Some(""), true), HEAD, &[]),
             Confirm::NotMerged,
             "no merge commit shown yet"
         );
@@ -1795,6 +1909,30 @@ mod tests {
         f.pr.merge_commit = None;
         let o = outcome(&f, &rules(), &Opts::default());
         assert_eq!((o.kind, o.retry), (Kind::Wait, true), "{}", o.line);
+    }
+
+    /// hgl-ai#123, part 1 (r6 at 0b35e60e, P2): success and landed status stand on the
+    /// `LandedMerge`, not on a kind.
+    #[test]
+    fn landed_status_needs_the_landed_merge() {
+        let blocked = Outcome::new(Kind::Blocked, "x BLOCKED".into(), false, HEAD);
+        assert!(!blocked.satisfied() && !blocked.is_landed());
+        assert!(blocked.clone().into_landed().is_err());
+        let m = LandedMerge::for_test(HEAD, "01e99ea5e46457bac035ca8a2699b6b6575b32ed");
+        for kind in [Kind::Merged, Kind::AlreadyMerged, Kind::Resumed] {
+            let o = Outcome::landed(kind, "MERGED".into(), &m);
+            assert!(o.satisfied(), "{kind:?}");
+            assert_eq!(o.is_landed(), kind != Kind::AlreadyMerged, "{kind:?}");
+            let l = o.into_landed().expect("landed");
+            assert_eq!(l.merge(), &m);
+        }
+        // `PARTIAL` after a merge keeps its identity, but is no success.
+        let p = Outcome::landed(Kind::Merged, "MERGED".into(), &m).into_partial("x PARTIAL".into());
+        assert_eq!(
+            (p.kind(), p.head(), p.merge_commit()),
+            (Kind::Partial, HEAD, Some(m.merge()))
+        );
+        assert!(!p.satisfied() && p.landed_merge().is_none());
     }
 
     /// hgl-ai#123, part 1: a landed kind exists only on a `LandedMerge`.

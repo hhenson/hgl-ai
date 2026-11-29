@@ -159,24 +159,18 @@ pub async fn land<G: Gh>(
     let lock = LandLock::acquire(bus, repo, &who, o.lock_wait).await?;
     let held = land_locked(gh, s, bus, repo, number, head, o, &lock).await;
     lock.release().await;
-    let (
-        Landing {
-            mut outcome,
-            mut after,
-        },
-        what,
-    ) = held?;
+    let (Landing { outcome, mut after }, what) = held?;
     let pinned = o.sync_pins && s.pin_sources().contains(&repo);
-    if outcome.kind == Kind::Partial && pinned {
+    if outcome.kind() == Kind::Partial && pinned {
         after.push(format!(
             "the {} pins are not raised: the same command raises them once the landing is finished",
             s.wrapper
         ));
     }
-    if !outcome.kind.landed() {
+    if !outcome.is_landed() {
         return Ok(Landing { outcome, after });
     }
-    let merge = outcome.merge_commit.clone();
+    let merge = outcome.merge_commit().clone();
     if pinned {
         let po = pins::PinOpts {
             what: format!("{what} ({}#{number})", s.full(repo)),
@@ -190,24 +184,23 @@ pub async fn land<G: Gh>(
             Err(e) => {
                 let left = format!("the {} pins are", s.wrapper);
                 let outcome =
-                    Outcome::partial(repo, number, &outcome.head, merge.as_deref(), &left, e)?;
+                    Outcome::partial(repo, number, &outcome.head(), merge.as_deref(), &left, e)?;
                 return Ok(Landing { outcome, after });
             }
         };
         after.push(r.line());
         if !r.ok() {
             // The record stays with the pins not done: the same command finishes them.
-            outcome.kind = Kind::Partial;
             let at = merge
                 .as_deref()
                 .filter(|m| !m.is_empty())
                 .map(|m| format!(" at {}", short(m)))
                 .unwrap_or_default();
-            outcome.line = format!(
+            let outcome = outcome.into_partial(format!(
                 "{repo} #{number} is merged{at}, but the {} pins are not raised ({}); run the same `hgl-ai gh land` again to finish PARTIAL",
                 s.wrapper,
                 r.line()
-            );
+            ));
             return Ok(Landing { outcome, after });
         }
     }
@@ -227,8 +220,8 @@ async fn drop_record(
         let outcome = Outcome::partial(
             repo,
             number,
-            &outcome.head,
-            outcome.merge_commit.as_deref(),
+            &outcome.head(),
+            outcome.merge_commit().as_deref(),
             &format!("its record {} is", progress::key(repo, number)),
             e,
         )?;
@@ -330,16 +323,18 @@ async fn resume_recorded<G: Gh>(
     o: &LandOpts,
     lock: &LandLock,
 ) -> Result<Option<(Landing, String)>> {
-    let Some(p) = progress::read(bus, repo, number).await? else {
-        return landed_earlier(gh, s, bus, repo, number, asked).await;
+    let claims = progress::claims(bus, repo, number).await?;
+    let Some(p) = claims.record.clone() else {
+        return landed_earlier(gh, s, repo, number, asked, &claims).await;
     };
     // Only the intent: whether the merge happened is GitHub's to say (the gate asks).
     let Some(recorded) = p.merge().map(String::from) else {
         return Ok(None);
     };
-    // The record alone is not evidence: GitHub, read now, must show that merge.
+    // The record alone is not evidence: GitHub, read now, must show that merge, and every
+    // `landed.log` line for it must agree.
     let pr = gate::fetch_pr(gh, s, repo, number).await?;
-    let m = match gate::confirm_merge(&pr, &p.head, Some(&recorded)) {
+    let m = match gate::confirm_merge(&pr, &p.head, &claims.merges()) {
         gate::Confirm::AsIntended(m) => m,
         c => {
             let line = format!(
@@ -378,16 +373,16 @@ async fn resume_recorded<G: Gh>(
 async fn landed_earlier<G: Gh>(
     gh: &G,
     s: &Settings,
-    bus: &Bus,
     repo: &str,
     number: u64,
     asked: &str,
+    claims: &progress::Claims,
 ) -> Result<Option<(Landing, String)>> {
-    let Some(logged) = progress::landed_merge(bus, repo, number).await? else {
+    let Some(logged) = claims.logged.last().cloned() else {
         return Ok(None);
     };
     let pr = gate::fetch_pr(gh, s, repo, number).await?;
-    let m = match gate::confirm_merge(&pr, asked, Some(&logged)) {
+    let m = match gate::confirm_merge(&pr, asked, &claims.merges()) {
         gate::Confirm::AsIntended(m) => m,
         c => {
             let line = format!(
@@ -459,7 +454,7 @@ async fn settle<G: Gh>(
     o: &LandOpts,
     lock: &LandLock,
 ) -> Result<(Landing, String)> {
-    match outcome.kind {
+    match outcome.kind() {
         Kind::Merged => {
             let p = match progress::read(bus, repo, number).await {
                 Ok(p) => p,
@@ -499,8 +494,8 @@ fn stopped(
     let outcome = Outcome::partial(
         repo,
         number,
-        &outcome.head,
-        outcome.merge_commit.as_deref(),
+        &outcome.head(),
+        outcome.merge_commit().as_deref(),
         left,
         e,
     )?;
@@ -611,7 +606,7 @@ pub(crate) async fn merge_locked<G: Gh>(
                 settle(gh, s, bus, repo, number, outcome, o, lock).await?
             }
         };
-    if outcome.kind.landed() {
+    if outcome.is_landed() {
         if s.pin_sources().contains(&repo) {
             after.push(format!(
                 "the {} pins are not raised: run `hgl-ai gh pins sync`",
@@ -646,6 +641,40 @@ async fn finish<G: Gh>(
         )));
     };
     let merge = m.merge().to_string();
+    // The hub's claims must agree with the merge before any step: another merge logged or
+    // recorded for this pull request is BLOCKED, the record and the log kept as they are.
+    let claims = match progress::claims(bus, repo, number).await {
+        Ok(c) => c,
+        Err(e) => {
+            let left = left_of(s, repo, prog.as_ref(), o);
+            return stopped(repo, number, &outcome, &left, e);
+        }
+    };
+    let other: Vec<String> = claims
+        .merges()
+        .into_iter()
+        .filter(|c| !c.eq_ignore_ascii_case(&merge))
+        .collect();
+    if !other.is_empty() {
+        let line = format!(
+            "{repo} #{number} is merged at {} as {}, but the hub has it as {}; left BLOCKED",
+            short(m.head()),
+            short(&merge),
+            other
+                .iter()
+                .map(|o| short(o))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let outcome = Outcome::new(Kind::Blocked, line, false, m.head());
+        return Ok((
+            Landing {
+                outcome,
+                after: Vec::new(),
+            },
+            String::new(),
+        ));
+    }
     let mut p = prog.unwrap_or_else(|| Progress::merged(&m));
     let mut after = Vec::new();
     match after_merge(
@@ -656,7 +685,7 @@ async fn finish<G: Gh>(
         Ok(what) => Ok((Landing { outcome, after }, what)),
         Err(e) => {
             let left = left_of(s, repo, Some(&p), o);
-            let outcome = Outcome::partial(repo, number, &outcome.head, Some(&merge), &left, e)?;
+            let outcome = Outcome::partial(repo, number, &outcome.head(), Some(&merge), &left, e)?;
             Ok((Landing { outcome, after }, String::new()))
         }
     }
@@ -682,7 +711,7 @@ pub(crate) async fn after_merge<G: Gh>(
     after: &mut Vec<String>,
 ) -> Result<String> {
     let merge = m.merge().to_string();
-    let resumed = outcome.kind == Kind::Resumed;
+    let resumed = outcome.kind() == Kind::Resumed;
     p.set_merged(m);
     let merged = format!("{repo} #{number} is merged at {}", short(&merge));
     let mut recorded = false;
@@ -762,7 +791,7 @@ pub(crate) async fn after_merge<G: Gh>(
                 repo,
                 number,
                 issue,
-                &outcome.head,
+                &outcome.head(),
                 &merge,
                 &body,
                 &seats,
@@ -834,7 +863,7 @@ pub async fn plan<G: Gh>(
     let outcome =
         gate::evaluate(gh, s, bus, repo, number, head, &o.gate, false, None, None).await?;
     let mut after = Vec::new();
-    if outcome.kind == Kind::AlreadyMerged
+    if outcome.kind() == Kind::AlreadyMerged
         && let Some(b) = bus
     {
         let p = progress::read(b, repo, number).await?;
@@ -864,7 +893,7 @@ pub async fn plan<G: Gh>(
             ));
         }
     }
-    if outcome.kind == Kind::WouldMerge {
+    if outcome.kind() == Kind::WouldMerge {
         let pr = gate::fetch_pr(gh, s, repo, number).await?;
         let issue = o
             .closes
@@ -1172,9 +1201,9 @@ mod tests {
             msg: "HTTP 502".into(),
         };
         let out = Outcome::partial("alpha", 7, HEAD, Some(merge), "main is", e).unwrap();
-        assert_eq!(out.kind, Kind::Partial);
-        assert!(!out.kind.satisfied() && !out.kind.landed() && !out.retry);
-        assert_eq!(out.merge_commit.as_deref(), Some(merge));
+        assert_eq!(out.kind(), Kind::Partial);
+        assert!(!out.satisfied() && !out.is_landed() && !out.retry);
+        assert_eq!(out.merge_commit().as_deref(), Some(merge));
         assert_eq!(
             out.line,
             "alpha #7 is merged at 01e99ea5, but main is not done (unexpected GitHub response from x: HTTP 502); run the same command again to finish PARTIAL"
@@ -1193,7 +1222,7 @@ mod tests {
             "{}",
             out.line
         );
-        assert_eq!(out.merge_commit, None);
+        assert_eq!(out.merge_commit(), None);
         let gone = Error::Bus(hgl_ai_bus::BusError::Unreachable {
             url: "nats://hub".into(),
             reason: "refused".into(),
@@ -1232,7 +1261,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(l.outcome.kind, Kind::Blocked, "{}", l.outcome.line);
+        assert_eq!(l.outcome.kind(), Kind::Blocked, "{}", l.outcome.line);
         assert!(
             l.outcome
                 .line
@@ -1244,7 +1273,7 @@ mod tests {
         let l = plan(&gh, &s, None, "hgl_spec", 7, HEAD, &LandOpts::default())
             .await
             .unwrap();
-        assert_eq!(l.outcome.kind, Kind::WouldMerge, "{}", l.outcome.line);
+        assert_eq!(l.outcome.kind(), Kind::WouldMerge, "{}", l.outcome.line);
         assert_eq!(l.after.len(), 3, "{:?}", l.after);
         assert!(
             l.after[1].contains("landed for hgl_spec-980"),
@@ -1266,7 +1295,7 @@ mod tests {
         .await
         .unwrap();
         // The compiler needs its local build verdicts, which a dry run does not read.
-        assert_eq!(l.outcome.kind, Kind::Wait, "{}", l.outcome.line);
+        assert_eq!(l.outcome.kind(), Kind::Wait, "{}", l.outcome.line);
         assert!(l.after.is_empty());
     }
 }

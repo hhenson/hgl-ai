@@ -355,12 +355,14 @@ the merge, `landed.log`, `main` and the `landed` notes are done.
 
 A merge counts only when a pull request read in the same command shows it merged as
 the landing intended (`gate::confirm_merge`): into `main`, at the head the record's
-intent named (with no record, the head asked for), with a merge commit equal to the
-one recorded in the record or `landed.log`, if any. Anything else, another head, another
-base or another merge commit, is `BLOCKED` naming what GitHub shows, never `MERGED`; a
-head other than the one asked for is not adopted, and asking with the merged head finds
-it. No step after a merge runs without that confirmation, and a record's `merge` is
-written only from it.
+intent named (with no record, the head asked for), with a merge commit equal to every
+one the hub claims for the pull request: the record's and each `landed.log` line's. The
+dry run reads the same claims, so it says what the run does. Anything else, another
+head, another base or another merge commit, is `BLOCKED` naming what GitHub shows and
+the hub has, never `MERGED`, with the record and `landed.log` left as they are; a head
+other than the one asked for is not adopted, and asking with the merged head finds it.
+No step after a merge runs without that confirmation (the claims are read again right
+before the first step), and a record's `merge` is written only from it.
 
 Each step after the merge (`landed.log`, `main`, the `landed` notes, the comment;
 then, for `gh land`, the pins) is recorded in `landing.<repo>.<pr>` as it is done.
