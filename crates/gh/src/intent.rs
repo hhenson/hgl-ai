@@ -119,7 +119,8 @@ pub async fn hold_now(bus: &Bus) -> Result<Option<String>> {
 /// one that cannot be read. Reads that key only and changes nothing; a train refuses to
 /// remove a car while a landing of it may be in flight.
 pub async fn record_exists(bus: &Bus, repo: &str, number: u64) -> Result<bool> {
-    Ok(bus.state_get(&progress::key(repo, number)).await?.is_some())
+    // Not decoded: any value there, UTF-8 or not, is a record (r5 at 7f7a88d, finding 12).
+    Ok(bus.state_exists(&progress::key(repo, number)).await?)
 }
 
 /// The HOLD outcome of row 13: nothing read, nothing changed. Tried again: `gh land`

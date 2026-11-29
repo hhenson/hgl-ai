@@ -1503,3 +1503,45 @@ async fn a_fresh_intent_whose_request_failed_at_once_goes() {
         "recovered: kept"
     );
 }
+
+/// r5 at 7f7a88d, finding 13: a holder whose lease a successor took before the landed
+/// comment does not post it (the comment goes through the guard).
+#[tokio::test]
+async fn r13_an_expired_holder_does_not_post_the_comment() {
+    let Some((h, b, s)) = short_lease_hub().await else {
+        return;
+    };
+    put(&b, &Progress::recorded(HEAD, Some(MERGE))).await;
+    let mut gh = Interfere::new(
+        merged_late().on("issues/7/comments?per_page", "[]"),
+        Bus::connect_url(&h.url, None).await.unwrap(),
+        "issues/7/comments?per_page",
+    );
+    gh.lock = Some("alpha");
+    let held = LandLock::acquire_every(
+        &b,
+        "lock.land.alpha",
+        "first",
+        Duration::ZERO,
+        Duration::from_secs(100),
+    )
+    .await
+    .unwrap();
+    let o = land::LandOpts {
+        notify: false,
+        ..opts(Lander::Controller)
+    };
+    let l = land::merge_locked(&gh, &s, &b, "alpha", 7, HEAD, &o, &held).await;
+    assert!(gh.fired());
+    assert_eq!(posts(&gh.gh, "issues/7/comments"), 0, "{l:?}");
+    assert!(
+        matches!(&l, Ok(l) if l.outcome.kind() == G::Partial)
+            || matches!(l, Err(Error::LeaseLost(_))),
+        "{l:?}"
+    );
+    assert!(record(&b).await.is_some(), "kept for the successor");
+    held.release().await;
+    if let Some(l) = gh.held.lock().await.take() {
+        l.release().await;
+    }
+}

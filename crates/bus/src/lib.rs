@@ -1065,6 +1065,14 @@ impl Bus {
             .0)
     }
 
+    /// Whether `key` holds a value, whatever its bytes: not decoded, so a value that is not
+    /// UTF-8 still counts. Only a store failure is an error.
+    pub async fn state_exists(&self, key: &str) -> Result<bool> {
+        check_state_key(key)?;
+        let store = self.store(&self.state, KV_STATE).await?;
+        Ok(live_entry(store, key).await?.is_some())
+    }
+
     pub async fn state_get(&self, key: &str) -> Result<Option<StateEntry>> {
         check_state_key(key)?;
         let store = self.store(&self.state, KV_STATE).await?;
