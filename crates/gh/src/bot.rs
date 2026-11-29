@@ -342,6 +342,11 @@ fn declared_head(first: &str) -> Option<&str> {
         .map(|m| m.as_str())
 }
 
+/// Parse the first line of a note comment and its declared commit, when present.
+pub fn note_header(first: &str) -> Option<(NoteState, Option<&str>)> {
+    Some((note_line(first)?, declared_head(first)))
+}
+
 /// Whether `token` (a declared head) names `head`: its prefix in full, in any letter case.
 fn names_head(token: &str, head: &str) -> bool {
     head.get(..token.len())

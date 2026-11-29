@@ -60,6 +60,8 @@ pub struct Config {
     pub limits: Limits,
     #[serde(default)]
     pub github: Github,
+    #[serde(default, skip_serializing_if = "Precheck::is_default")]
+    pub precheck: Precheck,
     #[serde(default = "default_models")]
     pub models: BTreeMap<Family, TierModels>,
     #[serde(default, rename = "seat")]
@@ -78,6 +80,30 @@ pub struct Config {
     pub server_user: Option<ServerUser>,
     #[serde(default, skip_serializing_if = "Builder::is_default")]
     pub builder: Builder,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Precheck {
+    /// Local seats whose primary model bindings run the judgement rules.
+    pub models: Vec<Seat>,
+    /// Reserved for coordinator enforcement. The judgement command always records only.
+    pub shadow: bool,
+}
+
+impl Default for Precheck {
+    fn default() -> Self {
+        Self {
+            models: Vec::new(),
+            shadow: true,
+        }
+    }
+}
+
+impl Precheck {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// The OS user the hub, coordinator and console run as (docs/install.md).
@@ -595,6 +621,7 @@ impl Config {
             paths: Paths::default(),
             limits: Limits::default(),
             github: Github::default(),
+            precheck: Precheck::default(),
             models: default_models(),
             seats: Vec::new(),
             server: None,
@@ -700,6 +727,14 @@ impl Config {
             for b in std::iter::once(&s.binding).chain(&s.fallback) {
                 self.resolve(b)
                     .map_err(|e| ConfigError::Invalid(format!("seat {}: {e}", s.name)))?;
+            }
+        }
+        let mut precheck = std::collections::BTreeSet::new();
+        for seat in &self.precheck.models {
+            if !seen.contains(seat) || !precheck.insert(seat) {
+                return Err(ConfigError::Invalid(format!(
+                    "precheck.models: {seat} must name a configured seat once"
+                )));
             }
         }
         self.controller()?;
