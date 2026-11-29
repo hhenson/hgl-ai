@@ -181,6 +181,14 @@ pub async fn request<G: Gh>(
     result
 }
 
+// Hub failures must reach the CLI so they retain the hub-unreachable exit code.
+fn preserve_hub_error(result: Result<Request>) -> Result<Result<Request>> {
+    match result {
+        Err(crate::Error::Bus(e)) => Err(e.into()),
+        other => Ok(other),
+    }
+}
+
 /// One pass over the coordinator's persisted table. Each candidate uses the same
 /// identity, lease and exact-head checks as the individual request command.
 pub async fn pass<G: Gh>(
@@ -215,7 +223,12 @@ pub async fn pass<G: Gh>(
         } else {
             request(gh, s, bus, &intent.repo, intent.pr, &intent.head).await
         };
-        outcomes.push((intent.repo, intent.pr, intent.head, result));
+        outcomes.push((
+            intent.repo,
+            intent.pr,
+            intent.head,
+            preserve_hub_error(result)?,
+        ));
     }
     let Some(entry) = bus.state_get(state::KEY_PRS).await? else {
         return Ok(outcomes);
@@ -243,7 +256,7 @@ pub async fn pass<G: Gh>(
         } else {
             request(gh, s, bus, &row.repo, row.number, &row.head).await
         };
-        outcomes.push((row.repo, row.number, row.head, result));
+        outcomes.push((row.repo, row.number, row.head, preserve_hub_error(result)?));
     }
     Ok(outcomes)
 }
@@ -267,6 +280,22 @@ mod tests {
             .on("issues/7/comments", comments);
         (s, gh)
     }
+    #[test]
+    fn hub_failure_is_not_reduced_to_an_item_error() {
+        let e = hgl_ai_bus::BusError::Unreachable {
+            url: "hub".into(),
+            reason: "offline".into(),
+        };
+        assert!(matches!(
+            preserve_hub_error(Err(e.into())),
+            Err(crate::Error::Bus(_))
+        ));
+        assert!(matches!(
+            preserve_hub_error(Err(invalid("github"))),
+            Ok(Err(crate::Error::Invalid(_)))
+        ));
+    }
+
     #[tokio::test]
     async fn rejects_other_authentication() {
         let (s, _) = setup("[]", "[]");
