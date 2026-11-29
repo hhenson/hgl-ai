@@ -207,7 +207,21 @@ pub async fn status(ctx: &Ctx, a: StatusArgs) -> anyhow::Result<i32> {
             from,
         } => {
             let body = text(body, body_file, "body")?;
-            let seq = owner::status_post(&connect(ctx).await?, &from, &body).await?;
+            let cfg = ctx.load_config()?;
+            let bus = Bus::connect(&cfg).await?;
+            let seq = if from == cfg.controller()? && !cfg.github.repos.is_empty() {
+                let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
+                hgl_ai_gh::review_record::post_status(&bus, &settings, &from, &body, || {
+                    super::gh::configured_gh(&cfg).map_err(|_| {
+                        hgl_ai_gh::Error::Invalid(
+                            "could not configure GitHub for the review record".into(),
+                        )
+                    })
+                })
+                .await?
+            } else {
+                owner::status_post(&bus, &from, &body).await?
+            };
             println!("seq {seq}");
         }
         StatusCmd::List { days, max } => {

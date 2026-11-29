@@ -63,6 +63,8 @@ pub struct Pr {
     pub title: String,
     pub merge_commit: Option<String>,
     pub url: String,
+    pub(crate) review_tier: Option<u8>,
+    pub(crate) merged_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 fn resp(what: &str, msg: &str) -> Error {
@@ -171,6 +173,10 @@ impl Pr {
             title: s(&["title"]).unwrap_or_default(),
             merge_commit,
             url: s(&["html_url"]).unwrap_or_default(),
+            review_tier: crate::review_record::label_tier(v),
+            merged_at: s(&["merged_at"])
+                .as_deref()
+                .and_then(crate::table::parse_time),
         })
     }
 }

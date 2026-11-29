@@ -74,6 +74,8 @@ pub struct Status {
     pub sender: Seat,
     pub at: String,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_through: Option<String>,
 }
 
 /// A question as asked (OWN-2).

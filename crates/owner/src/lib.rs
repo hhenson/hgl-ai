@@ -114,6 +114,30 @@ pub async fn withdraw(bus: &Bus, sender: &Seat, id: &str, reason: &str) -> Resul
 
 /// Post a status report (OWN-1).
 pub async fn status_post(bus: &Bus, sender: &Seat, body: &str) -> Result<u64> {
+    let payload = status_payload(sender, body, None)?;
+    let id = status_message_id();
+    Ok(bus
+        .publish_event(&event::status_subject(), &payload, &id)
+        .await?
+        .seq)
+}
+
+/// Compare-and-publish a status and its review reporting checkpoint together.
+pub async fn status_post_after(
+    bus: &Bus,
+    sender: &Seat,
+    body: &str,
+    review_through: Option<String>,
+    previous: u64,
+) -> Result<u64> {
+    let payload = status_payload(sender, body, review_through)?;
+    Ok(bus
+        .publish_event_after(&event::status_subject(), &payload, previous)
+        .await?
+        .seq)
+}
+
+fn status_payload(sender: &Seat, body: &str, review_through: Option<String>) -> Result<Vec<u8>> {
     sender_ok(sender)?;
     if body.trim().is_empty() {
         return Err(invalid("an empty status report"));
@@ -123,13 +147,9 @@ pub async fn status_post(bus: &Bus, sender: &Seat, body: &str) -> Result<u64> {
         sender: sender.clone(),
         at: utc_now_stamp(),
         body: body.to_string(),
+        review_through,
     };
-    let payload = serde_json::to_vec(&st).map_err(|e| invalid(e.to_string()))?;
-    let id = status_message_id();
-    Ok(bus
-        .publish_event(&event::status_subject(), &payload, &id)
-        .await?
-        .seq)
+    serde_json::to_vec(&st).map_err(|e| invalid(e.to_string()))
 }
 
 fn status_message_id() -> String {

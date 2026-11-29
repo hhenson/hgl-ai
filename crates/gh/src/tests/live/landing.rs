@@ -30,6 +30,193 @@ async fn a_landing_is_recorded() {
     assert!(main.contains("hgl-project pins hgl_spec 5555555555555555555555555555555555555555\n"));
 }
 
+#[tokio::test]
+async fn review_record_survives_a_landing_retry() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    let at = chrono::Utc::now() + chrono::Duration::minutes(1);
+    let mut pr: serde_json::Value = serde_json::from_str(&fixture("pr-merged.json")).unwrap();
+    pr["merged_at"] = serde_json::json!(at.to_rfc3339());
+    pr["labels"] = serde_json::json!([{"name":"tier-2"}]);
+
+    let mut receipt: hgl_ai_proto::ReviewReceipt =
+        serde_json::from_str(&fixture("receipt.json")).unwrap();
+    receipt.head = "a".repeat(40); // A turn on an earlier revision still belongs to this PR.
+    let mut note = Note::new(
+        receipt.reviewer.clone(),
+        s.controller.clone(),
+        Kind::Receipt,
+        serde_json::to_string(&receipt).unwrap(),
+    );
+    note.repo = Some("alpha".into());
+    note.issue = 7;
+    note.head = Some(receipt.head.clone());
+    b.send(&note).await.unwrap();
+    note.recipient = s.coord_seat.clone();
+    b.send(&note).await.unwrap();
+    note.sender = Seat::new("foreign").unwrap();
+    b.send(&note).await.unwrap();
+
+    let mut comments: Vec<serde_json::Value> =
+        serde_json::from_str(&fixture("comments-clean.json")).unwrap();
+    comments.push(serde_json::json!({
+        "user":{"login":"octo"}, "created_at": (at - chrono::Duration::minutes(2)).to_rfc3339(),
+        "body": format!("[codex] Ready: alpha#7 at {HEAD}")
+    }));
+    comments.push(serde_json::json!({
+        "user":{"login":"octo"}, "created_at": (at - chrono::Duration::minutes(1)).to_rfc3339(),
+        "body": format!("[claude] Sent back: alpha#7 at {}", &receipt.head[..8])
+    }));
+    let gh = FakeGh::default()
+        .on("pulls/7/reviews", "[]")
+        .on("pulls/7", &pr.to_string())
+        .on(
+            "issues/7/comments",
+            &serde_json::to_string(&comments).unwrap(),
+        )
+        .fail("git/ref/heads/main", "gh: Server Error (HTTP 502)");
+    let opts = land::LandOpts {
+        comment: false,
+        notify: false,
+        sync_pins: false,
+        ..Default::default()
+    };
+    let failed_read = FakeGh::default()
+        .on("pulls/7/reviews", "[]")
+        .on("pulls/7", &pr.to_string())
+        .fail(
+            "issues/7/comments",
+            "secret-in-untrusted-github-diagnostic\nforged row",
+        );
+    let stopped = land::land(&failed_read, &s, &b, "alpha", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(stopped.outcome.kind(), crate::gate::Kind::Partial);
+    assert!(stopped.outcome.line.contains("could not read PR comments"));
+    assert!(!stopped.outcome.line.contains("secret-in-untrusted"));
+    assert!(b.state_get(state::KEY_LANDED).await.unwrap().is_none());
+
+    let partial = land::land(&gh, &s, &b, "alpha", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(partial.outcome.kind(), crate::gate::Kind::Partial);
+    let before = b.state_get(state::KEY_LANDED).await.unwrap().unwrap();
+    let (_, record) = before.value.split_once('\t').unwrap();
+    let record: serde_json::Value = serde_json::from_str(record).unwrap();
+    assert_eq!(
+        record,
+        serde_json::json!({
+            "tier": 2, "batch": null, "rounds": 1, "reviewer_turns": 1,
+            "bot_rounds": 1, "ready_to_landed": 120, "dropped": false
+        })
+    );
+
+    // Simulate losing the writer between appending the line and marking the step done.
+    let mut progress = crate::progress::read(&b, "alpha", 7)
+        .await
+        .unwrap()
+        .unwrap();
+    progress.done.clear();
+    crate::progress::put_for_test(&b, "alpha", 7, &progress)
+        .await
+        .unwrap();
+
+    let retry = FakeGh::default().on("pulls/7", &pr.to_string()).on(
+        "git/ref/heads/main",
+        &format!(r#"{{"object":{{"sha":"{MERGE}"}}}}"#),
+    );
+    let landed = land::land(&retry, &s, &b, "alpha", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert!(landed.outcome.is_landed(), "{}", landed.outcome.line);
+    let after = b.state_get(state::KEY_LANDED).await.unwrap().unwrap();
+    assert_eq!(
+        (before.revision, before.value),
+        (after.revision, after.value)
+    );
+}
+
+#[tokio::test]
+async fn review_status_reports_each_window_once_across_writers() {
+    use crate::review_record::{ReviewRecord, post_status};
+
+    let Some(h) = hub() else { return };
+    let (a, b) = (bus(&h).await, bus(&h).await);
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    let stamp = hgl_ai_proto::utc_now_stamp();
+    let row = |pr| {
+        ReviewRecord {
+            tier: Some(2),
+            batch: (pr == 1).then_some(1),
+            dropped: pr == 2,
+            rounds: (pr > 10) as usize,
+            reviewer_turns: 2,
+            ..Default::default()
+        }
+        .line(&stamp, "alpha", pr, MERGE)
+    };
+    let mut log = format!("{}\n", state::landed_line(&stamp, "alpha", 100, MERGE));
+    for pr in 1..25 {
+        log.push_str(&format!("{}\n", row(pr)));
+    }
+    store::put_latest(&a, state::KEY_LANDED, &log)
+        .await
+        .unwrap();
+    post_status::<FakeGh>(&a, &s, &s.controller, "Before the threshold", || {
+        panic!("GitHub read early")
+    })
+    .await
+    .unwrap();
+    log.push_str(&format!("{}\n", row(25)));
+    store::put_latest(&a, state::KEY_LANDED, &log)
+        .await
+        .unwrap();
+
+    let github = || {
+        Ok(FakeGh::default().on("issues?state=all&labels=escaped", &serde_json::json!([
+        {"number":100, "title":"An escape from #1", "body":"Records alpha#1 twice. Other: foreign/alpha#2."},
+        {"number":101, "title":"Revert", "body":format!("Reverts https://github.com/{}/alpha/pull/1", s.owner)},
+    ]).to_string()))
+    };
+    let (first, second) = tokio::join!(
+        post_status(&a, &s, &s.controller, "First status", github),
+        post_status(&b, &s, &s.controller, "Second status", github)
+    );
+    assert_ne!(first.unwrap(), second.unwrap());
+    hgl_ai_owner::status_post(&b, &s.controller, "Older writer with no checkpoint")
+        .await
+        .unwrap();
+    post_status::<FakeGh>(&a, &s, &s.controller, "Restarted", || {
+        panic!("report already posted")
+    })
+    .await
+    .unwrap();
+    let statuses = hgl_ai_owner::statuses(&a, chrono::DateTime::UNIX_EPOCH, 10)
+        .await
+        .unwrap();
+    assert_eq!(statuses.len(), 5);
+    let reports: Vec<_> = statuses
+        .iter()
+        .filter(|(_, status)| status.body.contains("Median rounds"))
+        .collect();
+    assert_eq!(reports.len(), 1);
+    assert!(
+        reports[0]
+            .1
+            .body
+            .contains("| 2 | 25 | 1 | 2.00 | 0.00 | 2 | 2 | 1/2 |"),
+        "{}",
+        reports[0].1.body
+    );
+    assert_eq!(
+        reports[0].1.review_through,
+        Some(format!("alpha#25@{MERGE}"))
+    );
+}
+
 /// An accepted `merge-async` still pending at the deadline (#21): not refused, the landing
 /// record is kept and the lock released; a later run that finds the pull request merged
 /// finishes the landing.
@@ -164,7 +351,10 @@ async fn a_landing_cut_off_after_the_merge_is_finished_by_its_retry() {
     let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
     assert_eq!(log.lines().count(), 1, "{log}");
     assert!(
-        log.trim_end().ends_with(&format!("alpha #7 {MERGE}")),
+        log.split_once('\t')
+            .unwrap()
+            .0
+            .ends_with(&format!("alpha #7 {MERGE}")),
         "{log}"
     );
     let main = b.state_get(state::KEY_MAIN).await.unwrap().unwrap().value;
@@ -1739,7 +1929,10 @@ async fn a_merge_after_the_entry_read_is_judged_by_the_verdict() {
             assert!(l.outcome.satisfied(), "{}", l.outcome.line);
             let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
             assert!(
-                log.trim_end().ends_with(&format!("alpha #7 {MERGE}")),
+                log.split_once('\t')
+                    .unwrap()
+                    .0
+                    .ends_with(&format!("alpha #7 {MERGE}")),
                 "{log}"
             );
             assert_eq!(rec, None, "finished");

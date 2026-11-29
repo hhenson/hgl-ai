@@ -22,7 +22,7 @@ use crate::landing::{self, Found, Verdict};
 use crate::lock::{LandLock, holder};
 use crate::progress::{self, Progress};
 use crate::table::{self, TableWord, hold_active};
-use crate::{Error, Result, Settings, pins, short, state, store};
+use crate::{Error, Result, Settings, pins, review_record, short, state, store};
 
 #[derive(Debug, Clone)]
 pub struct LandOpts {
@@ -634,14 +634,17 @@ pub(crate) async fn after_merge<G: Gh>(
     let merged = format!("{repo} #{number} is merged at {}", short(&merge));
     let mut recorded = false;
     if !p.has(progress::LANDED_LOG) {
-        lock.confirm(&format!(
-            "writing {}: {merged}; {}, {} and the landed notes are not written",
-            state::KEY_LANDED,
-            state::KEY_LANDED,
-            state::KEY_MAIN
-        ))
-        .await?;
-        append_landed(bus, repo, number, &merge).await?;
+        if !progress::landed(bus, repo, number, Some(&merge)).await? {
+            let line = review_record::landed_line(gh, s, bus, repo, number, m).await?;
+            lock.confirm(&format!(
+                "writing {}: {merged}; {}, {} and the landed notes are not written",
+                state::KEY_LANDED,
+                state::KEY_LANDED,
+                state::KEY_MAIN
+            ))
+            .await?;
+            append_landed(bus, repo, number, &merge, &line).await?;
+        }
         p.mark(progress::LANDED_LOG);
         progress::write(bus, lock, repo, number, p).await?;
         recorded = true;
@@ -772,11 +775,10 @@ fn note_signers(comments: &[serde_json::Value], authors: &[String]) -> Vec<Strin
 }
 
 /// Append the landing to `landed.log`, unless the line is there already (a resumed landing).
-async fn append_landed(bus: &Bus, repo: &str, number: u64, merge: &str) -> Result<()> {
+async fn append_landed(bus: &Bus, repo: &str, number: u64, merge: &str, line: &str) -> Result<()> {
     // One write: the line and the trim together, or nothing when the line is there. The
     // line comes from a confirmed merge, so it is true whoever writes it.
-    let line = state::landed_line(&utc_now_stamp(), repo, number, merge);
-    store::append_once(bus, state::KEY_LANDED, &line, state::LANDED_KEEP, |log| {
+    store::append_once(bus, state::KEY_LANDED, line, state::LANDED_KEEP, |log| {
         progress::log_has(log, repo, number, Some(merge))
     })
     .await?;
@@ -900,7 +902,8 @@ pub async fn record<G: Gh>(
         ))
         .await?;
     }
-    append_landed(bus, repo, number, merge).await?;
+    let line = state::landed_line(&utc_now_stamp(), repo, number, merge);
+    append_landed(bus, repo, number, merge, &line).await?;
     let step = format!(
         "writing {}: {merged} and in {}; {} and the landed notes are not written",
         state::KEY_MAIN,
