@@ -1641,11 +1641,11 @@ pub async fn evaluate<G: Gh>(
                             ))
                         }
                         // Refused, still open, nothing claimed: nothing can merge from it, so
-                        // its intent goes; the outcome is the verdict's.
+                        // its intent goes; the outcome is the verdict's. A delete that fails
+                        // (a lost fence, the hub) is the error: the intent stays, and the
+                        // caller is told (r6's finding 7 on #254).
                         v @ Landing::Refused(_) => {
-                            if let Err(e) = record(bus, lock, repo, number, None).await {
-                                eprintln!("{repo} #{number}: removing the landing record: {e}");
-                            }
+                            record(bus, lock, repo, number, None).await?;
                             v.outcome(repo, number, &f.pr.head)
                         }
                         // Every other verdict keeps the intent: WAIT, BLOCKED, PARTIAL, the

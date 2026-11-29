@@ -120,8 +120,8 @@ pub enum BusError {
         filter: String,
         token: u64,
     },
-    /// The hub cannot fence (nats-server below 2.11.0, or a stale fenced write it did not
-    /// refuse): a landing does not start.
+    /// The hub cannot fence (nats-server below 2.11.7, a stale fenced write it did not
+    /// refuse, or a server the check has not passed on): nothing fenced is written.
     #[error("the hub cannot fence the landing record: {0}")]
     FenceUnsupported(String),
     #[error("{0}")]
@@ -307,8 +307,9 @@ pub struct Bus {
     slack: OnceCell<kv::Store>,
     usage: OnceCell<kv::Store>,
     build: OnceCell<kv::Store>,
-    /// [`Bus::fence_check`] passed on this connection.
-    fence_checked: OnceCell<()>,
+    /// The id of the server [`Bus::fence_check`] last passed on; a fenced write is made
+    /// only while the connection is on it (a reconnect may land on another server).
+    fence_checked: Mutex<Option<String>>,
 }
 
 mod connect;
@@ -388,7 +389,7 @@ impl Bus {
             denied_tick,
             scoped_api: OnceCell::new(),
             state: OnceCell::new(),
-            fence_checked: OnceCell::new(),
+            fence_checked: Mutex::new(None),
             verdicts: OnceCell::new(),
             hosts: OnceCell::new(),
             trees: OnceCell::new(),
