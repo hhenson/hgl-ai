@@ -191,6 +191,10 @@ impl FakeBus {
         g(&self.0.state).insert(k.into(), v.into());
     }
 
+    pub fn clear_state(&self, k: &str) {
+        g(&self.0.state).remove(k);
+    }
+
     pub fn set_tree_put_down(&self, down: bool) {
         self.0.tree_put_down.store(down, Ordering::SeqCst);
     }

@@ -2387,3 +2387,223 @@ fn an_unreadable_ref_directory_never_reads_as_absent() {
         assert!(bundle_heads(&e, &patches[0]).contains(&private), "{m:o}");
     }
 }
+
+#[test]
+fn merged_branch_is_skipped_even_when_it_matches_the_new_title() {
+    let e = env();
+    let old = "codex/q328-same-title";
+    e.git.run(&e.seed, ["checkout", "-b", old]).unwrap();
+    let old_head = commit(&e.git, &e.seed, "old", "old", "old");
+    e.git.run(&e.seed, ["push", "origin", old]).unwrap();
+    let made = e
+        .trees
+        .create_for_checked(
+            &seat("w1"),
+            &task(328),
+            &implement("Same title"),
+            1,
+            &|| Some("Same title".into()),
+            &|branch| Ok(branch != old),
+        )
+        .unwrap();
+    assert_eq!(made.file.branch.as_deref(), Some("codex/q328-same-title-2"));
+    assert_ne!(made.file.start, old_head);
+}
+
+#[test]
+fn failed_merged_lookup_refuses_assignment() {
+    let e = env();
+    let result = e.trees.create_for_checked(
+        &seat("w1"),
+        &task(328),
+        &implement("Task"),
+        1,
+        &|| None,
+        &|_| Err(TreeError::Invalid("lookup failed".into())),
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn adoption_refuses_other_tasks_and_a_moved_remote_head() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    e.git
+        .run(&src, ["checkout", "-b", "codex/q232-other"])
+        .unwrap();
+    assert_eq!(e.trees.adoption_candidate(&c.dir, &c.file).unwrap(), None);
+    e.git
+        .run(&src, ["checkout", "-b", "codex/q231-new"])
+        .unwrap();
+    let old = commit(&e.git, &src, "one", "one", "one");
+    e.git
+        .run(&src, ["push", "origin", "codex/q231-new"])
+        .unwrap();
+    e.git.run(&src, ["reset", "--hard", "HEAD~1"]).unwrap();
+    commit(&e.git, &src, "two", "two", "two");
+    e.git
+        .run(&src, ["push", "--force", "origin", "codex/q231-new"])
+        .unwrap();
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut c.file, "codex/q231-new", &old)
+            .is_err()
+    );
+    assert_eq!(read_task(&c.dir).unwrap().branch, c.file.branch);
+}
+
+#[test]
+fn adoption_retries_after_interrupted_task_record_write() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let branch = "codex/q231-new";
+    e.git.run(&src, ["checkout", "-b", branch]).unwrap();
+    let head = commit(&e.git, &src, "new", "new", "new");
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    let before = read_task(&c.dir).unwrap();
+    let tmp = c.dir.join("task.json.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut c.file, branch, &head)
+            .is_err()
+    );
+    assert_eq!(read_task(&c.dir).unwrap(), before);
+    std::fs::remove_dir(tmp).unwrap();
+    let mut restarted = read_task(&c.dir).unwrap();
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut restarted, branch, &head)
+            .unwrap()
+    );
+    assert_eq!(read_task(&c.dir).unwrap().branch.as_deref(), Some(branch));
+    assert_eq!(e.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(), head);
+}
+
+#[test]
+fn adoption_keeps_local_commits_and_untracked_files() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let branch = "codex/q231-new";
+    e.git.run(&src, ["checkout", "-b", branch]).unwrap();
+    let pushed = commit(&e.git, &src, "pushed", "pushed", "pushed");
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    let local = commit(&e.git, &src, "local", "local", "local");
+    std::fs::write(src.join("untracked"), "keep").unwrap();
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut c.file, branch, &pushed)
+            .unwrap()
+    );
+    assert_eq!(
+        e.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(),
+        local
+    );
+    assert_eq!(
+        std::fs::read_to_string(src.join("untracked")).unwrap(),
+        "keep"
+    );
+}
+
+#[test]
+fn adoption_blocks_divergence_and_uncommitted_collisions() {
+    for diverged in [false, true] {
+        let e = env();
+        let mut c = e
+            .trees
+            .create(&seat("w1"), &task(231), &implement("Old"))
+            .unwrap();
+        let src = c.dir.join("src");
+        let branch = "codex/q231-new";
+        e.git.run(&src, ["checkout", "-b", branch]).unwrap();
+        e.git.run(&src, ["push", "origin", branch]).unwrap();
+        e.git.run(&e.seed, ["checkout", "-b", branch]).unwrap();
+        let pushed = commit(&e.git, &e.seed, "collision", "remote", "remote");
+        e.git.run(&e.seed, ["push", "origin", branch]).unwrap();
+        if diverged {
+            commit(&e.git, &src, "local", "local", "local");
+        } else {
+            std::fs::write(src.join("collision"), "untracked").unwrap();
+        }
+        let old = read_task(&c.dir).unwrap();
+        let head = e.git.run(&src, ["rev-parse", "HEAD"]).unwrap();
+        assert!(
+            !e.trees
+                .adopt_branch(&c.dir, &mut c.file, branch, &pushed)
+                .unwrap()
+        );
+        assert_eq!(read_task(&c.dir).unwrap(), old);
+        assert_eq!(e.git.run(&src, ["rev-parse", "HEAD"]).unwrap(), head);
+    }
+}
+
+#[test]
+fn adoption_fast_forwards_without_a_collision() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let branch = "codex/q231-new";
+    e.git.run(&src, ["checkout", "-b", branch]).unwrap();
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    e.git.run(&e.seed, ["checkout", "-b", branch]).unwrap();
+    let pushed = commit(&e.git, &e.seed, "remote", "remote", "remote");
+    e.git.run(&e.seed, ["push", "origin", branch]).unwrap();
+    std::fs::write(src.join("untracked"), "keep").unwrap();
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut c.file, branch, &pushed)
+            .unwrap()
+    );
+    assert_eq!(
+        e.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(),
+        pushed
+    );
+    assert_eq!(
+        std::fs::read_to_string(src.join("untracked")).unwrap(),
+        "keep"
+    );
+}
+
+#[test]
+fn adoption_refuses_when_pr_advances_after_lookup() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let branch = "codex/q231-new";
+    e.git.run(&src, ["checkout", "-b", branch]).unwrap();
+    let observed = commit(&e.git, &src, "one", "one", "one");
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    let pushed = commit(&e.git, &src, "two", "two", "two");
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    e.git.run(&src, ["reset", "--hard", &observed]).unwrap();
+    let before = read_task(&c.dir).unwrap();
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut c.file, branch, &observed)
+            .is_err()
+    );
+    assert_eq!(read_task(&c.dir).unwrap(), before);
+    assert_eq!(
+        e.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(),
+        observed
+    );
+    assert_ne!(pushed, observed);
+}

@@ -187,6 +187,7 @@ pub enum Create {
 struct Naming<'a> {
     note_line: &'a str,
     issue_title: &'a dyn Fn() -> Option<String>,
+    branch_ok: &'a dyn Fn(&str) -> Result<bool>,
 }
 
 enum ImplementBranch<'a> {
@@ -320,7 +321,7 @@ impl Trees {
     /// Create the task's tree (PROTO-12). An implementor tree that exists is kept;
     /// a review tree that exists is an error (the caller removes it first).
     pub fn create(&self, seat: &Seat, task: &TaskKey, what: &Create) -> Result<Created> {
-        self.make(seat, task, what, None, &|| None)
+        self.make(seat, task, what, None, &|| None, &|_| Ok(true))
     }
 
     /// [`Trees::create`] for the note at stream sequence `seq`, recorded in a new tree's
@@ -335,7 +336,20 @@ impl Trees {
         seq: u64,
         title: &dyn Fn() -> Option<String>,
     ) -> Result<Created> {
-        self.make(seat, task, what, Some(seq), title)
+        self.make(seat, task, what, Some(seq), title, &|_| Ok(true))
+    }
+
+    /// Create with a fallible check on each candidate branch.
+    pub fn create_for_checked(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        what: &Create,
+        seq: u64,
+        title: &dyn Fn() -> Option<String>,
+        branch_ok: &dyn Fn(&str) -> Result<bool>,
+    ) -> Result<Created> {
+        self.make(seat, task, what, Some(seq), title, branch_ok)
     }
 
     fn make(
@@ -345,6 +359,7 @@ impl Trees {
         what: &Create,
         seq: Option<u64>,
         issue_title: &dyn Fn() -> Option<String>,
+        branch_ok: &dyn Fn(&str) -> Result<bool>,
     ) -> Result<Created> {
         let review = matches!(what, Create::Review { .. });
         let dir = self.layout.task_dir(seat, task, review)?;
@@ -432,6 +447,7 @@ impl Trees {
                 ImplementBranch::Discover(Naming {
                     note_line: title,
                     issue_title,
+                    branch_ok,
                 }),
                 base.as_deref(),
             ),
@@ -593,25 +609,40 @@ impl Trees {
         let prefix = &self.github.branch_prefix;
         let from_note = slug::branch_name(prefix, task.issue, &slug::note_slug(naming.note_line));
         let starts = slug::branch_starts(prefix, task.issue);
-        let pick = |names: &[String]| {
-            if names.contains(&from_note) {
-                Some(from_note.clone())
-            } else {
-                names
-                    .iter()
-                    .filter(|h| !h.contains('@') && starts.iter().any(|p| h.starts_with(p)))
-                    .min()
-                    .cloned()
+        let remote = self.remote_heads(clone)?;
+        let local = self.local_heads(clone)?;
+        let mut candidates = Vec::new();
+        for heads in [&remote, &local] {
+            let mut group: Vec<_> = heads
+                .iter()
+                .filter(|h| !h.contains('@') && starts.iter().any(|p| h.starts_with(p)))
+                .cloned()
+                .collect();
+            group.sort();
+            if let Some(i) = group.iter().position(|b| b == &from_note) {
+                group.swap(0, i);
             }
-        };
-        if let Some(branch) = pick(&self.remote_heads(clone)?) {
-            return Ok((branch, true));
+            for branch in group {
+                if !candidates.contains(&branch) {
+                    candidates.push(branch);
+                }
+            }
         }
-        let branch =
-            pick(&self.local_heads(clone)?).unwrap_or_else(|| match (naming.issue_title)() {
-                Some(title) => slug::branch_name(prefix, task.issue, &slug::slug(&title)),
-                None => from_note,
-            });
+        for branch in &candidates {
+            if (naming.branch_ok)(branch)? {
+                return Ok((branch.clone(), remote.contains(branch)));
+            }
+        }
+        let preferred = match (naming.issue_title)() {
+            Some(title) => slug::branch_name(prefix, task.issue, &slug::slug(&title)),
+            None => from_note,
+        };
+        let mut branch = preferred.clone();
+        let mut suffix = 2u64;
+        while candidates.contains(&branch) || !(naming.branch_ok)(&branch)? {
+            branch = format!("{preferred}-{suffix}");
+            suffix += 1;
+        }
         Ok((branch, false))
     }
 
@@ -777,6 +808,66 @@ impl Trees {
             handoff_seq: None,
             local_branch: None,
         })
+    }
+
+    /// The checked-out task branch when it differs from the recorded local branch.
+    pub fn adoption_candidate(&self, dir: &Path, file: &TaskFile) -> Result<Option<String>> {
+        if file.review {
+            return Ok(None);
+        }
+        let out = self.git.output(
+            &dir.join("src"),
+            ["symbolic-ref", "--quiet", "--short", "HEAD"],
+        )?;
+        if !out.ok {
+            return if out.code == Some(1) {
+                Ok(None)
+            } else {
+                Err(TreeError::Invalid("could not read checkout branch".into()))
+            };
+        }
+        let branch = out.stdout.trim();
+        let starts = slug::branch_starts(&self.github.branch_prefix, file.issue);
+        if file.local() == Some(branch)
+            || !starts.iter().any(|p| branch.starts_with(p))
+            || hgl_ai_proto::check_branch(branch).is_err()
+        {
+            return Ok(None);
+        }
+        Ok(Some(branch.to_string()))
+    }
+
+    /// Adopt only if the checkout and the freshly fetched origin ref still match the PR.
+    pub fn adopt_branch(
+        &self,
+        dir: &Path,
+        file: &mut TaskFile,
+        branch: &str,
+        head: &str,
+    ) -> Result<bool> {
+        let _guard = self.lock_clone(&file.repo)?;
+        if self.adoption_candidate(dir, file)?.as_deref() != Some(branch) {
+            return Ok(false);
+        }
+        hgl_ai_proto::check_head(head).map_err(|_| TreeError::Invalid("invalid PR head".into()))?;
+        let clone = self.ensure_clone(&file.repo)?;
+        let (tracking, pushed) = self.fetch_pr_tip(&clone, branch)?;
+        if !pushed.eq_ignore_ascii_case(head) {
+            return Err(TreeError::BranchBlocked(
+                "the pushed PR head has moved since the lookup".into(),
+            ));
+        }
+        let src = dir.join("src");
+        match self.refresh_to(&src, branch, branch, &pushed)? {
+            Refresh::Blocked { .. } => return Ok(false),
+            Refresh::Current | Refresh::Forwarded(_) => {}
+        }
+        self.git
+            .run(&src, ["branch", &format!("--set-upstream-to={tracking}")])?;
+        file.branch = Some(branch.to_string());
+        file.local_branch = None;
+        write_task(dir, file)?;
+        Ok(true)
     }
 
     /// Remove the task's tree (PROTO-14): salvage, worktree, branch, directory. The caller
