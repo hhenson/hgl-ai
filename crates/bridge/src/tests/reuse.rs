@@ -324,3 +324,67 @@ async fn cleanup_names_the_trees_own_branch() {
     );
     stop(tx, j).await;
 }
+
+/// The `blocked` notes sent to the controller.
+fn blocked_told(h: &H) -> usize {
+    h.bus
+        .sent()
+        .into_iter()
+        .filter(|n| n.kind == Kind::Blocked)
+        .count()
+}
+
+/// r6's finding 2 on PR 94: a `blocked` notice the hub did not take is sent again on the
+/// next preparation, and then only once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_blocked_send_is_sent_again() {
+    let Moved { h, dir1, .. } = moved_to_w2().await;
+    commit(
+        &h.git,
+        &dir1.join("src"),
+        "w2.txt",
+        "w1's own\n",
+        "w1 unpushed",
+    );
+    h.bus.fail_sends(Kind::Blocked, 1);
+    let (tx, j) = start_w1(&h).await;
+    let b = back(&h);
+    eventually("blocked told", || blocked_told(&h) == 1).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(blocked_told(&h), 1, "told once");
+    assert!(h.bus.events(b).is_empty(), "held: {:?}", h.bus.events(b));
+    stop(tx, j).await;
+}
+
+/// r6's finding 5 on PR 94: a retry that finds the turn lock held (`Busy`, before any
+/// refresh) does not repeat the `blocked` notice for the same unresolved conflict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_retry_does_not_repeat_the_blocked_notice() {
+    let Moved { mut h, dir1, .. } = moved_to_w2().await;
+    h.opts.busy_retry = Duration::from_millis(100);
+    commit(
+        &h.git,
+        &dir1.join("src"),
+        "w2.txt",
+        "w1's own\n",
+        "w1 unpushed",
+    );
+    let (tx, j) = start_w1(&h).await;
+    let b = back(&h);
+    eventually("blocked told", || blocked_told(&h) == 1).await;
+    let held = crate::lock::FileLock::turn_patiently(&dir1.join(crate::lock::TURN_LOCK))
+        .await
+        .unwrap()
+        .expect("the turn lock, between retries");
+    eventually("busy", || {
+        !h.bus
+            .sent_containing("still holds the turn lock of demo#55")
+            .is_empty()
+    })
+    .await;
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert_eq!(blocked_told(&h), 1, "told once");
+    assert!(h.bus.events(b).is_empty(), "held: {:?}", h.bus.events(b));
+    stop(tx, j).await;
+}

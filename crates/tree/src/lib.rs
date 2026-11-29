@@ -660,15 +660,43 @@ impl Trees {
                 let _ = self.git.output(clone, args)?;
             }
         }
-        self.remove_dir(&dir)?;
+        // The branch goes before the directory: a refused deletion leaves `task.json`, so
+        // the owed removal can try it again (hgl-ai#89).
+        match std::fs::symlink_metadata(&src) {
+            // Never followed: only the link goes.
+            Ok(m) if m.file_type().is_symlink() => {
+                std::fs::remove_file(&src).map_err(|e| TreeError::io(&src, e))?
+            }
+            Ok(_) => self.remove_dir(&src)?,
+            Err(_) => {}
+        }
         let branch = file.as_ref().and_then(|f| f.branch.clone());
-        let local_branch = file.as_ref().and_then(|f| f.local()).map(str::to_string);
+        let mut local_branch = None;
         if let Some(clone) = &clone {
             let _ = self.git.output(clone, ["worktree", "prune"])?;
-            if let Some(b) = &local_branch {
-                let _ = self.git.output(clone, ["branch", "-D", b])?;
+            if let Some(b) = file.as_ref().and_then(|f| f.local()) {
+                let r = format!("refs/heads/{b}");
+                if self
+                    .git
+                    .check(clone, ["show-ref", "--verify", "--quiet", &r])?
+                {
+                    let out = self.git.output(clone, ["branch", "-D", b])?;
+                    if !out.ok {
+                        let kept = salvage
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| format!("; salvage kept: {}", n.to_string_lossy()))
+                            .unwrap_or_default();
+                        return Err(TreeError::Invalid(format!(
+                            "deleting local branch {b}: {}{kept}",
+                            out.stderr.trim()
+                        )));
+                    }
+                    local_branch = Some(b.to_string());
+                }
             }
         }
+        self.remove_dir(&dir)?;
         let key = hgl_ai_proto::tree_key(&self.host, seat, task, review);
         Ok(Some(Removed {
             key,
@@ -868,11 +896,14 @@ impl Trees {
         if head == pushed || is_ancestor(&pushed, &head)? {
             return Ok(Refresh::Current);
         }
-        let changed = |from: &str, to: &str| -> Result<Vec<String>> {
-            let out = self
-                .git
-                .run(&src, ["diff", "--name-only", "--no-renames", from, to])?;
-            Ok(out.lines().map(str::to_string).collect())
+        // NUL-delimited, so a path git would quote compares as the bytes it is (hgl-ai#89).
+        let changed = |from: &str, to: &str| -> Result<Vec<Vec<u8>>> {
+            let out = self.git.run_bytes_env(
+                &src,
+                ["diff", "--name-only", "--no-renames", "-z", from, to],
+                &[],
+            )?;
+            Ok(nul_paths(&out).map(<[u8]>::to_vec).collect())
         };
         let theirs = changed(&head, &pushed)?;
         if !is_ancestor(&head, &pushed)? {
@@ -887,20 +918,20 @@ impl Trees {
                     "branch {} has diverged from origin/{branch}",
                     f.local().unwrap_or(branch)
                 ),
-                files: ours.into_iter().filter(|p| theirs.contains(p)).collect(),
+                files: colliding(&ours, &theirs),
             });
         }
-        let status = self.git.run(
+        let status = self.git.run_bytes_env(
             &src,
             ["status", "--porcelain", "--no-renames", "-uall", "-z"],
+            &[],
         )?;
-        let dirty: Vec<String> = status
-            .split('\0')
+        let dirty: Vec<Vec<u8>> = nul_paths(&status)
             .filter_map(|e| e.get(3..))
             .filter(|p| !p.is_empty())
-            .map(str::to_string)
+            .map(<[u8]>::to_vec)
             .collect();
-        let files: Vec<String> = theirs.into_iter().filter(|p| dirty.contains(p)).collect();
+        let files = colliding(&dirty, &theirs);
         if !files.is_empty() {
             return Ok(Refresh::Blocked {
                 why: format!("uncommitted changes in files the pushed origin/{branch} changes"),
@@ -1050,6 +1081,33 @@ impl Drop for CloneLock {
 }
 
 /// The git directory of a worktree checkout: what its `.git` file names.
+/// The paths of NUL-delimited git output (`-z`).
+fn nul_paths(out: &[u8]) -> impl Iterator<Item = &[u8]> {
+    out.split(|b| *b == 0).filter(|p| !p.is_empty())
+}
+
+/// Whether two repository paths are one path, or one is a directory holding the other:
+/// either way a checkout of one runs into the other.
+fn collides(a: &[u8], b: &[u8]) -> bool {
+    let under = |a: &[u8], b: &[u8]| a.len() > b.len() && a.starts_with(b) && a[b.len()] == b'/';
+    a == b || under(a, b) || under(b, a)
+}
+
+/// The paths of `ours` that collide with a path of `theirs`, in order, once each.
+fn colliding(ours: &[Vec<u8>], theirs: &[Vec<u8>]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in ours
+        .iter()
+        .filter(|p| theirs.iter().any(|t| collides(p, t)))
+    {
+        let p = String::from_utf8_lossy(p).into_owned();
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 fn git_dir(src: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(src.join(".git")).ok()?;
     let p = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());

@@ -1447,6 +1447,13 @@ impl<B: BusApi> Bridge<B> {
         }
         if !matches!(out.outcome, Outcome::PrepFailed(_) | Outcome::Blocked(_)) {
             st.prep_failures.remove(&r.target);
+        }
+        // `Busy` comes before the refresh, so it says nothing of whether the tree healed:
+        // the notice already delivered stands (hgl-ai#89).
+        if !matches!(
+            out.outcome,
+            Outcome::PrepFailed(_) | Outcome::Blocked(_) | Outcome::Busy(_)
+        ) {
             lock(&seat.prep_told).remove(&r.target);
             lock(&seat.blocked_told).remove(&r.target);
         }
@@ -1490,7 +1497,9 @@ impl<B: BusApi> Bridge<B> {
                     Outcome::Blocked(_) => &seat.blocked_told,
                     _ => &seat.prep_told,
                 };
-                if lock(told).insert(r.target.clone()) {
+                // Marked told only once the hub has the notice: a failed send is tried
+                // again on the next preparation (hgl-ai#89).
+                if !lock(told).contains(&r.target) {
                     let (kind, what) = match out.outcome {
                         Outcome::Blocked(_) => {
                             (Kind::Blocked, "blocked: a turn would run on a stale tree")
@@ -1504,7 +1513,9 @@ impl<B: BusApi> Bridge<B> {
                         r.target,
                         self.opts.prep_retry * 16
                     );
-                    self.tell(seat.name(), kind, r.target.task(), body).await;
+                    if self.tell(seat.name(), kind, r.target.task(), body).await {
+                        lock(told).insert(r.target.clone());
+                    }
                 }
             }
             Outcome::CannotStart(msg) => {
@@ -1814,18 +1825,26 @@ impl<B: BusApi> Bridge<B> {
     }
 
     /// Send a note to the controller (`[github] controller`); failures are logged.
-    async fn tell(&self, from: &Seat, kind: Kind, task: Option<&TaskKey>, body: String) {
+    /// Send a note to the controller; whether the hub took it.
+    async fn tell(&self, from: &Seat, kind: Kind, task: Option<&TaskKey>, body: String) -> bool {
         let to = match self.cfg.controller() {
             Ok(s) => s,
-            Err(e) => return tracing::warn!(kind = %kind, "not sent: {e}"),
+            Err(e) => {
+                tracing::warn!(kind = %kind, "not sent: {e}");
+                return false;
+            }
         };
         let mut n = hgl_ai_proto::Note::new(from.clone(), to, kind, body);
         if let Some(t) = task {
             n.repo = Some(t.repo.clone());
             n.issue = t.issue;
         }
-        if let Err(e) = self.bus.send(&n).await {
-            tracing::warn!(kind = %kind, "sending to {}: {e}", n.recipient);
+        match self.bus.send(&n).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(kind = %kind, "sending to {}: {e}", n.recipient);
+                false
+            }
         }
     }
 }

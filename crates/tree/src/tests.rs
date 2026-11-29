@@ -1000,3 +1000,118 @@ fn removal_with_malformed_worktree_metadata() {
 fn removal_with_worktree_metadata_missing_head() {
     assert_invalid_metadata_removed("gitdir: ../metadata\n", true);
 }
+
+/// Two trees of one task: w1's, w2's at the task's branch, after w1 pushed a first commit.
+fn two_trees(e: &Env, n: u64) -> (Created, PathBuf, PathBuf, String) {
+    let w1 = e
+        .trees
+        .create(&seat("w1"), &task(n), &implement("Paths"))
+        .unwrap();
+    let src1 = w1.dir.join("src");
+    let branch = w1.file.branch.clone().unwrap();
+    commit(&e.git, &src1, "a.txt", "w1\n", "w1's work");
+    push(e, &src1, &branch);
+    let w2 = e
+        .trees
+        .create(&seat("w2"), &task(n), &implement("Paths"))
+        .unwrap();
+    let src2 = w2.dir.join("src");
+    (w1, src1, src2, branch)
+}
+
+/// w2 commits `path` (making its directories) and pushes.
+fn push_file(e: &Env, src2: &Path, branch: &str, path: &str) {
+    if let Some(d) = Path::new(path).parent() {
+        std::fs::create_dir_all(src2.join(d)).unwrap();
+    }
+    commit(&e.git, src2, path, "w2\n", "w2 adds");
+    push(e, src2, branch);
+}
+
+/// r6's findings 3 and 4 on PR 94: an untracked path git would quote, and a file of one side
+/// where the other has a directory, either way round, block the refresh before the merge.
+/// Disjoint paths under one new directory still fast-forward.
+#[test]
+fn quoted_paths_and_file_directory_collisions_block_the_refresh() {
+    let cases: [(&str, &str, &str); 3] = [
+        ("new/é", "new/é", "new/é"),
+        ("new/c", "new", "new/c"),
+        ("new", "new/c", "new"),
+    ];
+    for (i, (ours, theirs, blocked)) in cases.into_iter().enumerate() {
+        let e = env();
+        let (w1, src1, src2, branch) = two_trees(&e, 90 + i as u64);
+        let before = head(&e, &src1);
+        if let Some(d) = Path::new(ours).parent() {
+            std::fs::create_dir_all(src1.join(d)).unwrap();
+        }
+        std::fs::write(src1.join(ours), "w1's own\n").unwrap();
+        push_file(&e, &src2, &branch, theirs);
+        match e.trees.refresh_branch(&w1.dir, &w1.file).unwrap() {
+            Refresh::Blocked { why, files } => {
+                assert!(why.contains("uncommitted"), "{ours} vs {theirs}: {why}");
+                assert_eq!(files, [blocked], "{ours} vs {theirs}");
+            }
+            other => panic!("{ours} vs {theirs}: {other:?}"),
+        }
+        assert_eq!(
+            head(&e, &src1),
+            before,
+            "{ours} vs {theirs}: left as it was"
+        );
+        assert_eq!(
+            std::fs::read_to_string(src1.join(ours)).unwrap(),
+            "w1's own\n"
+        );
+    }
+    let e = env();
+    let (w1, src1, src2, branch) = two_trees(&e, 99);
+    std::fs::create_dir(src1.join("new")).unwrap();
+    std::fs::write(src1.join("new/a"), "w1's own\n").unwrap();
+    push_file(&e, &src2, &branch, "new/b");
+    let pushed = head(&e, &src2);
+    assert_eq!(
+        e.trees.refresh_branch(&w1.dir, &w1.file).unwrap(),
+        Refresh::Forwarded(pushed)
+    );
+    assert_eq!(std::fs::read_to_string(src1.join("new/b")).unwrap(), "w2\n");
+    assert_eq!(
+        std::fs::read_to_string(src1.join("new/a")).unwrap(),
+        "w1's own\n"
+    );
+}
+
+/// r6's finding 1 on PR 94: a local branch git refuses to delete (its ref locked) fails the
+/// removal and keeps the tree's record, so the owed removal deletes it once it can.
+#[test]
+fn a_refused_branch_deletion_fails_the_removal_and_is_tried_again() {
+    let e = env();
+    let (_w1, _src1, _src2, branch) = two_trees(&e, 98);
+    let own = format!("{branch}@w2");
+    let clone = e.root.join("work/clones/demo");
+    let ref_lock = clone.join(format!("refs/heads/{own}.lock"));
+    std::fs::create_dir_all(ref_lock.parent().unwrap()).unwrap();
+    std::fs::write(&ref_lock, "").unwrap();
+    let err = e
+        .trees
+        .remove(&seat("w2"), &task(98), false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&format!("deleting local branch {own}")),
+        "{err}"
+    );
+    let dir = e.root.join("work/w2/demo-98");
+    assert!(dir.join("task.json").is_file(), "the record stays");
+    assert!(!dir.join("src").exists(), "the worktree went");
+    assert!(e.trees.local_heads(&clone).unwrap().contains(&own));
+    std::fs::remove_file(&ref_lock).unwrap();
+    let rm = e
+        .trees
+        .remove(&seat("w2"), &task(98), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rm.local_branch.as_deref(), Some(own.as_str()));
+    assert!(!dir.exists());
+    assert!(!e.trees.local_heads(&clone).unwrap().contains(&own));
+}
