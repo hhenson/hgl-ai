@@ -42,6 +42,7 @@ use hgl_ai_bus::Bus;
 use serde::{Deserialize, Serialize};
 
 use crate::gate::{Kind, Outcome};
+use crate::guard::Guard;
 use crate::landing::{Found, LandedMerge, Verdict};
 use crate::merge::Merge;
 use crate::table::hold_active;
@@ -101,18 +102,6 @@ pub enum Change {
     Keep,
     Write(Progress),
     Delete,
-}
-
-/// The one place the record is written or deleted: only if it is still at `rev`, the
-/// revision the change was decided on (0: read absent). Returns the record's revision after
-/// it (0: absent). A record changed meanwhile is another lander's: [`crate::Error::LeaseLost`],
-/// nothing changed.
-pub async fn apply(bus: &Bus, repo: &str, number: u64, c: &Change, rev: u64) -> Result<u64> {
-    match c {
-        Change::Keep => Ok(rev),
-        Change::Write(p) => progress::write(bus, repo, number, p, rev).await,
-        Change::Delete => progress::delete(bus, repo, number, rev).await.map(|()| 0),
-    }
 }
 
 /// Row 13: the hold, read now. `Some(until)` while it holds. Called under the lock right
@@ -206,27 +195,18 @@ pub async fn preflight(
     owned_elsewhere(bus, repo, number, by, head).await
 }
 
-/// Row 13 between steps: `Err` naming the hold while it holds, so the step is not done and
-/// the landing is PARTIAL with its record kept.
-pub async fn not_held(bus: &Bus, before: &str) -> Result<()> {
-    match hold_now(bus).await? {
-        Some(until) => Err(crate::Error::Invalid(format!(
-            "hold until {until}; stopped before {before}"
-        ))),
-        None => Ok(()),
-    }
-}
-
 /// What an entry verdict leaves `by`, with the record it was made on: pure, so the dry run
 /// says what the run does. Rows 5 (another's intent merged), 8 (obsolete), 12 (the
 /// controller takes over the coordinator's intent at the head asked for before its gate;
 /// the coordinator never takes the controller's) and 16; a merge with no landing of its own
 /// is adopted by the controller's commands only.
+/// `takeover`: the head this command lands, when it lands this pull request (row 12 is
+/// for it only; a scan of records takes nothing over).
 pub fn resolve(
     by: Lander,
     v: Verdict,
     record: Option<&Progress>,
-    asked: &str,
+    takeover: Option<&str>,
 ) -> (Verdict, Change) {
     match (v, record) {
         // Row 8: nothing can merge from it; any lander.
@@ -242,7 +222,7 @@ pub fn resolve(
             if is_intent(Some(p))
                 && p.by == Lander::Coordinator
                 && by == Lander::Controller
-                && p.head.eq_ignore_ascii_case(asked) =>
+                && takeover.is_some_and(|h| p.head.eq_ignore_ascii_case(h)) =>
         {
             let mut p = p.clone();
             p.by = by;
@@ -302,11 +282,16 @@ pub struct Begun {
 pub fn begin(
     by: Lander,
     head: &str,
+    branch: &str,
     record: Option<&Progress>,
 ) -> std::result::Result<Begun, String> {
-    let fresh = |p| Begun {
-        change: Change::Write(p),
-        fresh: true,
+    let fresh = |mut p: Progress| {
+        // The branch, so a scan of records can tell a pin landing without GitHub.
+        p.branch = Some(branch.to_string()).filter(|b| !b.is_empty());
+        Begun {
+            change: Change::Write(p),
+            fresh: true,
+        }
     };
     let kept = |change| Begun {
         change,
@@ -341,13 +326,21 @@ pub fn begin(
 }
 
 /// Rows 3 and 4: the merge request may be in: `sent`, and the id GitHub gave. Written as
-/// soon as GitHub accepts it, before it is polled. The first id recorded stays: the request
-/// it names may still be in, and only its own failure retires the intent (row 6).
-pub fn sent(p: &Progress, res: &Merge) -> Change {
+/// soon as GitHub accepts it, before it is polled. The id is recorded only for the
+/// intent's first request (`fresh`, not sent before): only then does that request's own
+/// failure say no request of the intent is in (row 6). After an earlier request got no
+/// answer, or one of an earlier attempt, a later id is never recorded, so its failure
+/// leaves the earlier uncertainty as it is.
+pub fn sent(p: &Progress, res: &Merge, fresh: bool) -> Change {
     if !res.may_be_in() {
         return Change::Keep;
     }
-    let uuid = p.uuid.clone().or_else(|| res.uuid().map(String::from));
+    let first = fresh && !p.sent;
+    let uuid = if first {
+        res.uuid().map(String::from)
+    } else {
+        p.uuid.clone()
+    };
     if p.sent && uuid == p.uuid {
         return Change::Keep;
     }
@@ -376,42 +369,87 @@ pub fn merged(p: Option<&Progress>, m: &LandedMerge, by: Lander) -> Change {
     if let Some(p) = p {
         rec.sent = p.sent;
         rec.uuid = p.uuid.clone();
+        rec.branch = p.branch.clone();
+        rec.pins = p.pins;
     }
     Change::Write(rec)
 }
 
-/// Row 14: a step after the merge done (or the notes' time chosen), written on the
-/// revision the landing last wrote (`rev`, updated).
-pub async fn step(bus: &Bus, repo: &str, number: u64, p: &Progress, rev: &mut u64) -> Result<()> {
+/// Row 14: a step after the merge done (or the notes' time chosen), written through the
+/// guard on the revision the landing last wrote (`rev`, updated).
+pub async fn step(
+    g: &Guard<'_>,
+    repo: &str,
+    number: u64,
+    p: &Progress,
+    rev: &mut u64,
+) -> Result<()> {
     #[cfg(test)]
-    progress::fault(bus, "step").await?;
-    *rev = apply(bus, repo, number, &Change::Write(p.clone()), *rev).await?;
+    if let Some(b) = g.bus() {
+        progress::fault(b, "step").await?;
+    }
+    *rev = g
+        .record(repo, number, &Change::Write(p.clone()), *rev)
+        .await?;
     Ok(())
 }
 
-/// Row 15: every step done; the record goes. Read again under the landing lock (confirmed
-/// right before the delete), and deleted at the revision read only if it is still this
-/// landing's: `by`'s, merged at `merge`. Another's record is left: `Ok(false)`.
+/// The record a landing left, to be retired (row 15).
+#[derive(Debug, Clone)]
+pub struct Expected<'a> {
+    pub by: Lander,
+    pub head: &'a str,
+    pub merge: &'a str,
+    /// The revision it left the record at, when it let the lock go after it (the pins):
+    /// any write since is another landing's.
+    pub rev: Option<u64>,
+    /// The pins it is due are raised.
+    pub pins_done: bool,
+}
+
+/// What [`retire`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Retired {
+    Deleted,
+    /// No record there.
+    Gone,
+    /// Left as it is: why.
+    Left(String),
+}
+
+/// Row 15: every step done; the record goes. Read again under the landing lock, and
+/// deleted through the guard at the revision read only if it is still the landing's that
+/// `e` names: its owner, head and merge, the revision it left (`e.rev`), and its pins
+/// raised when it is due them. Any other record is left.
 pub async fn retire(
+    g: &Guard<'_>,
     bus: &Bus,
     repo: &str,
     number: u64,
-    by: Lander,
-    merge: &str,
-    lock: &crate::lock::LandLock,
-) -> Result<bool> {
+    e: &Expected<'_>,
+) -> Result<Retired> {
     let (r, rev) = progress::read_rev(bus, repo, number).await?;
     let Some(p) = r else {
-        return Ok(true);
+        return Ok(Retired::Gone);
     };
-    let ours = p.by == by && p.merge().is_some_and(|m| m.eq_ignore_ascii_case(merge));
-    if !ours {
-        return Ok(false);
+    if e.rev.is_some_and(|want| want != rev) {
+        return Ok(Retired::Left(
+            "it changed since this landing left it (another landing's)".into(),
+        ));
     }
-    lock.confirm(&format!("deleting {}", progress::key(repo, number)))
-        .await?;
-    apply(bus, repo, number, &Change::Delete, rev).await?;
-    Ok(true)
+    let ours = p.by == e.by
+        && p.head.eq_ignore_ascii_case(e.head)
+        && p.merge().is_some_and(|m| m.eq_ignore_ascii_case(e.merge));
+    if !ours {
+        return Ok(Retired::Left("it is another landing's".into()));
+    }
+    if p.pins && !p.has(progress::PINS) && !e.pins_done {
+        return Ok(Retired::Left(
+            "its pins are due; `hgl-ai gh land` raises them and then deletes it".into(),
+        ));
+    }
+    g.record(repo, number, &Change::Delete, rev).await?;
+    Ok(Retired::Deleted)
 }
 
 #[cfg(test)]
@@ -592,7 +630,7 @@ mod tests {
             ),
         ];
         for (what, by, v, r, want, change) in cases {
-            let (v, mut c) = resolve(by, v, r.as_ref(), HEAD);
+            let (v, mut c) = resolve(by, v, r.as_ref(), Some(HEAD));
             if let Change::Write(p) = &mut c {
                 p.updated_at = String::new();
             }
@@ -610,32 +648,35 @@ mod tests {
         };
         let fresh = |c: std::result::Result<Begun, String>| c.unwrap().fresh;
         // Row 1: written now, fresh.
-        assert_eq!(w(begin(C, HEAD, None)), Some((HEAD.into(), C, false, None)));
-        assert!(fresh(begin(C, HEAD, None)));
+        assert_eq!(
+            w(begin(C, HEAD, "codex/b", None)),
+            Some((HEAD.into(), C, false, None))
+        );
+        assert!(fresh(begin(C, HEAD, "codex/b", None)));
         // An intent found there, not sent: a previous attempt's, never fresh (finding 4 of
         // r5 on #241: its request may be in).
-        assert!(!fresh(begin(C, HEAD, Some(&intent(C, false)))));
-        assert!(!fresh(begin(C, HEAD, Some(&intent(K, false)))));
+        assert!(!fresh(begin(C, HEAD, "codex/b", Some(&intent(C, false)))));
+        assert!(!fresh(begin(C, HEAD, "codex/b", Some(&intent(K, false)))));
         // A record there, the owner's: kept as it is, `sent` and `uuid` with it.
         let mut sent = intent(K, true);
         sent.uuid = Some("u-1".into());
-        assert_eq!(w(begin(K, HEAD, Some(&sent))), None);
+        assert_eq!(w(begin(K, HEAD, "codex/b", Some(&sent))), None);
         // Row 12: the controller rewrites `by` only.
         assert_eq!(
-            w(begin(C, HEAD, Some(&sent))),
+            w(begin(C, HEAD, "codex/b", Some(&sent))),
             Some((HEAD.into(), C, true, Some("u-1".into())))
         );
         // Never the reverse.
-        assert!(begin(K, HEAD, Some(&intent(C, false))).is_err());
+        assert!(begin(K, HEAD, "codex/b", Some(&intent(C, false))).is_err());
         // Row 8: at another head, a fresh intent.
         let other = "b".repeat(40);
         assert_eq!(
-            w(begin(K, &other, Some(&intent(C, true)))),
+            w(begin(K, &other, "codex/b", Some(&intent(C, true)))),
             Some((other.clone(), K, false, None))
         );
         // Row 18: a merged or unreadable record is not rewritten.
-        assert!(begin(C, HEAD, Some(&Progress::recorded(HEAD, Some(M)))).is_err());
-        assert!(begin(C, HEAD, Some(&Progress::default())).is_err());
+        assert!(begin(C, HEAD, "codex/b", Some(&Progress::recorded(HEAD, Some(M)))).is_err());
+        assert!(begin(C, HEAD, "codex/b", Some(&Progress::default())).is_err());
     }
 
     /// Rows 2, 2a, 3, 4 and 6 after the request.
@@ -662,20 +703,24 @@ mod tests {
         let mut was_sent = intent(C, true);
         was_sent.uuid = Some("u-1".into());
         // Row 3: no answer sets `sent`; row 4: accepted, its uuid too.
-        match sent(&new, &none) {
+        match sent(&new, &none, true) {
             Change::Write(p) => assert!(p.sent && p.uuid.is_none()),
             c => panic!("{c:?}"),
         }
-        match sent(&new, &accepted) {
+        match sent(&new, &accepted, true) {
             Change::Write(p) => assert_eq!((p.sent, p.uuid.as_deref()), (true, Some("u-2"))),
             c => panic!("{c:?}"),
         }
-        assert_eq!(sent(&was_sent, &none), Change::Keep, "the uuid stays");
-        assert_eq!(sent(&new, &refused), Change::Keep);
+        assert_eq!(
+            sent(&was_sent, &none, false),
+            Change::Keep,
+            "the uuid stays"
+        );
+        assert_eq!(sent(&new, &refused, true), Change::Keep);
         // r5 on #241, finding 7: a sent intent tracking u-1 keeps u-1 when a retry is
         // accepted as u-2, and only u-1's own failure retires it.
         assert_eq!(
-            sent(&was_sent, &accepted),
+            sent(&was_sent, &accepted, false),
             Change::Keep,
             "the first id stays"
         );
@@ -685,6 +730,21 @@ mod tests {
             why: "x".into(),
         };
         assert_eq!(super::refused(&was_sent, &failed_1, false), Change::Delete);
+        // r5 on #241, round 2, finding 2: after a request with no answer (sent, no id), a
+        // later request's id is never recorded, so its failure keeps the intent.
+        let mut unanswered = intent(C, false);
+        if let Change::Write(p) = sent(&unanswered, &none, true) {
+            unanswered = p;
+        }
+        assert_eq!((unanswered.sent, unanswered.uuid.as_deref()), (true, None));
+        assert_eq!(sent(&unanswered, &accepted, false), Change::Keep);
+        assert_eq!(sent(&unanswered, &accepted, true), Change::Keep);
+        assert_eq!(super::refused(&unanswered, &failed, false), Change::Keep);
+        // A recovered intent (not fresh, not sent): its id is not recorded either.
+        match sent(&new, &accepted, false) {
+            Change::Write(p) => assert_eq!((p.sent, p.uuid), (true, None)),
+            c => panic!("{c:?}"),
+        }
         // Row 2: refused, new and this attempt's: deleted. Recovered (not fresh): kept.
         // Row 2a: sent: kept. Row 6: its own poll failed: deleted.
         assert_eq!(super::refused(&new, &refused, true), Change::Delete);

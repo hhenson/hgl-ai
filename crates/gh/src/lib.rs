@@ -28,6 +28,7 @@ pub mod candidates;
 pub mod coord;
 pub mod exec;
 pub mod gate;
+pub mod guard;
 mod intake;
 pub mod intent;
 pub mod land;
@@ -66,6 +67,9 @@ pub enum Error {
     /// The landing lock expired or was taken while held; the landing stopped.
     #[error("{0}")]
     LeaseLost(String),
+    /// `HGL_STATE/hold` holds (ROLE-19): the write named was not made ([`guard::Guard`]).
+    #[error("hold until {until}; stopped before {before}")]
+    Held { until: String, before: String },
     /// `gh` is missing or not signed in; waiting does not change it.
     #[error("{0}")]
     Auth(String),

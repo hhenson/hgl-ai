@@ -11,8 +11,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::Error;
 use crate::exec::{self, Gh};
+use crate::guard::Guard;
+use crate::{Error, Result};
 
 /// How often an accepted merge is asked about.
 pub const POLL_EVERY: Duration = Duration::from_secs(3);
@@ -163,40 +164,7 @@ fn bounded(t: &str) -> String {
 /// Characters of an answer shown in a line.
 const SHOWN: usize = 200;
 
-/// The HTTP status of GitHub's answer as `gh api` reports a failed run: its own wording,
-/// `HTTP 409: ...` at the start of a line or `... (HTTP 409)` at its end, never a status
-/// quoted inside a message. `None` when no line says one, or when the lines disagree
-/// (`HTTP 503: upstream returned HTTP 404`: 503), as for EOF, a timeout or a run that did
-/// not reach GitHub: no answer read.
-pub fn http_status(stderr: &str) -> Option<u16> {
-    let code = |t: &str| -> Option<u16> {
-        let d = t.get(..3)?;
-        (d.bytes().all(|c| c.is_ascii_digit())).then(|| d.parse().ok())?
-    };
-    let mut found: Option<u16> = None;
-    for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let lead = line
-            .strip_prefix("HTTP ")
-            .filter(|r| r.as_bytes().get(3).is_none_or(|c| matches!(c, b':' | b' ')))
-            .and_then(code);
-        let tail = line
-            .strip_suffix(')')
-            .and_then(|l| l.len().checked_sub(9).map(|i| (l, i)))
-            .and_then(|(l, i)| l.get(i..))
-            .and_then(|t| t.strip_prefix("(HTTP "))
-            .and_then(code);
-        let here = match (lead, tail) {
-            (Some(a), Some(b)) if a != b => return None,
-            (a, b) => a.or(b),
-        };
-        match (found, here) {
-            (Some(f), Some(h)) if f != h => return None,
-            (None, h) => found = h,
-            _ => {}
-        }
-    }
-    found
-}
+pub use crate::exec::http_status;
 
 /// A final answer for the request `uuid`, or `None` while it is `pending` or its status
 /// is not one this knows (kept: GitHub may still merge it). `enqueued` is no failure: a
@@ -241,21 +209,34 @@ pub async fn merge<G: Gh>(
     deadline: Instant,
     every: Duration,
 ) -> Merge {
-    match request(gh, full, number, head).await {
-        Asked::Done(m) => m,
-        Asked::Accepted { uuid, last } => {
+    match request(gh, &Guard::new(None, None), full, number, head).await {
+        Ok(Asked::Done(m)) => m,
+        Ok(Asked::Accepted { uuid, last }) => {
             poll(gh, None, full, number, &uuid, last, deadline, every).await
         }
+        Err(e) => Merge::NoAnswer {
+            why: bounded(&e.to_string()),
+            stop: None,
+        },
     }
 }
 
 /// The merge request itself, `PUT pulls/N/merge-async`. A refusal is GitHub's answer to it
 /// with HTTP 4xx, the status as `gh` reports GitHub's (not a status quoted in a message);
-/// only HTTP 409 naming our own pending request (this head, a merge commit) is adopted.
-pub async fn request<G: Gh>(gh: &G, full: &str, number: u64, head: &str) -> Asked {
+/// only HTTP 409 naming our own pending request (this head, a merge commit) is adopted, and
+/// only as pending: what else its body says is not that request's result, which only its
+/// poll gives. Sent through `g` ([`Guard`]): `Err` when the lease or the hold stops it
+/// before it is sent; nothing is sent then.
+pub async fn request<G: Gh>(
+    gh: &G,
+    g: &Guard<'_>,
+    full: &str,
+    number: u64,
+    head: &str,
+) -> Result<Asked> {
     let path = format!("repos/{full}/pulls/{number}/merge-async");
-    let done = Asked::Done;
-    let (out, shown) = match exec::send_json(gh, "PUT", &path, &body(head)).await {
+    let done = |m| Ok(Asked::Done(m));
+    let (out, shown) = match g.gh_send_json(gh, "PUT", &path, &body(head)).await? {
         Ok(r) => r,
         // `gh` did not start, or gave no answer in time: the request may have left.
         Err(e) => {
@@ -289,7 +270,14 @@ pub async fn request<G: Gh>(gh: &G, full: &str, number: u64, head: &str) -> Aske
                     stop: None,
                 });
             }
-            v
+            // Ours, pending: polled for its result, never decided from this body.
+            let Some(id) = detail(&v, "uuid").map(String::from) else {
+                unreachable!("matched with a uuid");
+            };
+            return Ok(Asked::Accepted {
+                uuid: id,
+                last: "pending (already requested)".into(),
+            });
         }
         _ if !out.ok => {
             let e = exec::failure(shown, &out);
@@ -338,10 +326,10 @@ pub async fn request<G: Gh>(gh: &G, full: &str, number: u64, head: &str) -> Aske
             stop: None,
         });
     };
-    Asked::Accepted {
+    Ok(Asked::Accepted {
         uuid: id,
         last: bounded(&status(&v)),
-    }
+    })
 }
 
 /// Ask about the accepted request `id` every `every` until `deadline`. With the hub, the

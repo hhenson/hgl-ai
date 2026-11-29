@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::exec::{self, Gh};
 use crate::gate::{self, Kind, Outcome};
+use crate::guard::Guard;
 use crate::intent::Lander;
 use crate::land::{self, LandOpts};
 use crate::landing::{self, Found, Verdict};
@@ -379,53 +380,77 @@ pub async fn sync<G: Gh>(
             return Ok(Synced::Would(what));
         }
     };
-    let (number, head) = match existing {
-        Some(e) => e,
+    // Every write through the guard: the hold read right before each (no landing lock is
+    // held while the pin pull request is made; `land` takes the wrapper's).
+    let g = Guard::new(Some(bus), None);
+    let made = match existing {
+        Some(e) => Ok(e),
         None => {
-            let main = gate::main_head(gh, s, &s.wrapper).await?;
-            let commit = exec::get(gh, &format!("repos/{w}/git/commits/{main}")).await?;
-            let base_tree = commit
-                .pointer("/tree/sha")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid("no tree of main"))?;
-            let tree = exec::write_json(
-                gh,
-                "POST",
-                &format!("repos/{w}/git/trees"),
-                &tree_request(base_tree, &p),
-            )
-            .await?;
-            let tree = tree
-                .get("sha")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid("no tree sha"))?;
-            let c = exec::write_json(
-                gh,
-                "POST",
-                &format!("repos/{w}/git/commits"),
-                &json!({"message": message, "tree": tree, "parents": [main]}),
-            )
-            .await?;
-            let sha = c
-                .get("sha")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid("no commit sha"))?
-                .to_string();
-            point_branch(gh, &w, &branch, &sha).await?;
-            let pr = exec::write_json(
-                gh,
-                "POST",
-                &format!("repos/{w}/pulls"),
-                &json!({"title": title, "head": branch, "base": "main", "body": body}),
-            )
-            .await?;
-            let n = pr
-                .get("number")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| invalid("no pull request number"))?;
-            eprintln!("opened {}#{n} at {}", s.wrapper, short(&sha));
-            (n, sha)
+            async {
+                let main = gate::main_head(gh, s, &s.wrapper).await?;
+                let commit = exec::get(gh, &format!("repos/{w}/git/commits/{main}")).await?;
+                let base_tree = commit
+                    .pointer("/tree/sha")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid("no tree of main"))?;
+                let tree = g
+                    .gh_write_json(
+                        gh,
+                        "POST",
+                        &format!("repos/{w}/git/trees"),
+                        &tree_request(base_tree, &p),
+                    )
+                    .await?;
+                let tree = tree
+                    .get("sha")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid("no tree sha"))?;
+                let c = g
+                    .gh_write_json(
+                        gh,
+                        "POST",
+                        &format!("repos/{w}/git/commits"),
+                        &json!({"message": message, "tree": tree, "parents": [main]}),
+                    )
+                    .await?;
+                let sha = c
+                    .get("sha")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid("no commit sha"))?
+                    .to_string();
+                point_branch(gh, &g, &w, &branch, &sha).await?;
+                let pr = g
+                    .gh_write_json(
+                        gh,
+                        "POST",
+                        &format!("repos/{w}/pulls"),
+                        &json!({"title": title, "head": branch, "base": "main", "body": body}),
+                    )
+                    .await?;
+                let n = pr
+                    .get("number")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| invalid("no pull request number"))?;
+                eprintln!("opened {}#{n} at {}", s.wrapper, short(&sha));
+                Ok((n, sha))
+            }
+            .await
         }
+    };
+    let (number, head) = match made {
+        Ok(e) => e,
+        Err(Error::Held { until, before }) => {
+            return Ok(Synced::NotLanded(Outcome::new(
+                Kind::Hold,
+                format!(
+                    "{}: hold until {until}; stopped before {before}; the pins are not synced HOLD",
+                    s.wrapper
+                ),
+                true,
+                "",
+            )));
+        }
+        Err(e) => return Err(e),
     };
     let l = land::land(
         gh,
@@ -548,10 +573,15 @@ pub(crate) async fn unfinished<G: Gh>(
         let Some(p) = progress::read(bus, &s.wrapper, n).await? else {
             continue;
         };
+        // Row 16 with no GitHub call: another lander's merged landing. Its recorded branch
+        // scopes it: one that is not a pin branch is not this sync's; one that is (or a
+        // record that does not say) stops the sync.
         if let Some(o) =
             crate::intent::foreign_merge(&s.wrapper, n, Lander::Controller, &p.head, &p)
         {
-            out.stopped.get_or_insert(o);
+            if p.branch.as_deref().is_none_or(|b| is_pin_branch(s, b)) {
+                out.stopped.get_or_insert(o);
+            }
             continue;
         }
         // Row 13: no read while `hold` holds; the sync stops, every record kept.
@@ -568,22 +598,24 @@ pub(crate) async fn unfinished<G: Gh>(
         }
         // The controller's command: an obsolete pin intent goes (row 8), another lander's
         // merged landing is left to it (rows 5, 16).
+        // No takeover (row 12 is for the pull request a command lands, not a scan's).
         let (verdict, change) =
-            crate::intent::resolve(Lander::Controller, a.verdict, a.record.as_ref(), &p.head);
+            crate::intent::resolve(Lander::Controller, a.verdict, a.record.as_ref(), None);
         match (lock, &change) {
             (_, crate::intent::Change::Keep) => {}
             (None, _) => out.obsolete.push(n),
             (Some(l), c) => {
-                l.confirm(&format!(
-                    "changing the landing record of {} #{n}",
-                    s.wrapper
-                ))
-                .await?;
-                if let Err(e) = crate::intent::apply(bus, &s.wrapper, n, c, a.rev).await {
-                    eprintln!(
+                // Through the guard: the lease confirmed and the hold read right before it.
+                match Guard::new(Some(bus), Some(l))
+                    .record(&s.wrapper, n, c, a.rev)
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(e @ (Error::LeaseLost(_) | Error::Held { .. })) => return Err(e),
+                    Err(e) => eprintln!(
                         "{} #{n}: removing an obsolete landing intent: {e}",
                         s.wrapper
-                    );
+                    ),
                 }
             }
         }
@@ -624,10 +656,16 @@ pub(crate) fn is_pin_branch(s: &Settings, branch: &str) -> bool {
 
 /// Point `refs/heads/<branch>` of `w` at `sha`: a branch left by an earlier attempt (or one
 /// whose pull request was closed) is moved there, forced; else it is made.
-async fn point_branch<G: Gh>(gh: &G, w: &str, branch: &str, sha: &str) -> Result<()> {
+async fn point_branch<G: Gh>(
+    gh: &G,
+    g: &Guard<'_>,
+    w: &str,
+    branch: &str,
+    sha: &str,
+) -> Result<()> {
     match exec::get(gh, &format!("repos/{w}/git/ref/heads/{branch}")).await {
         Ok(_) => {
-            exec::write_json(
+            g.gh_write_json(
                 gh,
                 "PATCH",
                 &format!("repos/{w}/git/refs/heads/{branch}"),
@@ -636,7 +674,7 @@ async fn point_branch<G: Gh>(gh: &G, w: &str, branch: &str, sha: &str) -> Result
             .await?;
         }
         Err(e) if exec::is_not_found(&e) => {
-            exec::write_json(
+            g.gh_write_json(
                 gh,
                 "POST",
                 &format!("repos/{w}/git/refs"),
@@ -783,7 +821,9 @@ mod tests {
                 ),
             )
             .on("-X PATCH", "{}");
-        point_branch(&gh, w, b, &sha('2')).await.unwrap();
+        point_branch(&gh, &Guard::new(None, None), w, b, &sha('2'))
+            .await
+            .unwrap();
         let calls = gh.calls();
         assert!(
             calls
@@ -796,7 +836,9 @@ mod tests {
         let gh = FakeGh::default()
             .fail("git/ref/heads/", "gh: Not Found (HTTP 404)")
             .on("-X POST", "{}");
-        point_branch(&gh, w, b, &sha('2')).await.unwrap();
+        point_branch(&gh, &Guard::new(None, None), w, b, &sha('2'))
+            .await
+            .unwrap();
         assert!(
             gh.calls()
                 .iter()
@@ -804,7 +846,11 @@ mod tests {
         );
         // Any other failure stops it.
         let gh = FakeGh::default().fail("git/ref/heads/", "gh: Server Error (HTTP 502)");
-        assert!(point_branch(&gh, w, b, &sha('2')).await.is_err());
+        assert!(
+            point_branch(&gh, &Guard::new(None, None), w, b, &sha('2'))
+                .await
+                .is_err()
+        );
         assert_eq!(gh.calls().len(), 1);
     }
 

@@ -186,10 +186,8 @@ async fn a_refused_or_failed_request_deletes_the_intent() {
         .unwrap();
     assert_eq!(l.outcome.kind(), G::Blocked, "{}", l.outcome.line);
     assert!(record(&b).await.is_none(), "row 2");
+    // Row 6: a fresh intent whose request GitHub accepted, then failed: deleted.
     let failed = "{\"status\":\"failed\",\"details\":{\"message\":\"Merge conflict\"}}";
-    let mut sent = Progress::intent(HEAD);
-    sent.sent = true;
-    put(&b, &sent).await;
     let gh = scripted(answer(true, PENDING, ""), Some(failed), &open());
     let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
         .await
@@ -201,6 +199,17 @@ async fn a_refused_or_failed_request_deletes_the_intent() {
         l.outcome.line
     );
     assert!(record(&b).await.is_none(), "row 6");
+    // An intent sent with no id (an earlier request got no answer): a later request's
+    // failure says nothing about that one; kept (r5 on #241, round 2, finding 2).
+    let mut sent = Progress::intent(HEAD);
+    sent.sent = true;
+    put(&b, &sent).await;
+    let gh = scripted(answer(true, PENDING, ""), Some(failed), &open());
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+        .await
+        .unwrap();
+    assert_eq!(l.outcome.kind(), G::Blocked, "{}", l.outcome.line);
+    assert_eq!(record(&b).await, Some(sent), "kept as it was");
 }
 
 /// Row 8: an intent nothing can merge from goes, whoever lands; one the hub's claims
@@ -443,8 +452,21 @@ async fn the_hold_is_read_before_each_transition() {
         .unwrap();
     assert_eq!(l.outcome.kind(), G::Hold, "{}", l.outcome.line);
     assert_eq!(reads(&gh.gh), 1, "the entry read only: {:?}", gh.gh.calls());
+    // Not even `sent` is written while the hold holds: the intent then reads as an
+    // earlier attempt's, never deleted by a refusal (row 2a).
     let rec = record(&b).await.expect("kept");
-    assert_eq!((rec.sent, rec.uuid.as_deref()), (true, Some("u-1")));
+    assert_eq!((rec.sent, rec.uuid.as_deref()), (false, None));
+    b.state_del(state::KEY_HOLD).await.unwrap();
+    let gh = scripted(
+        answer(false, "", "gh: Validation Failed (HTTP 422)"),
+        None,
+        &open(),
+    );
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+        .await
+        .unwrap();
+    assert_eq!(l.outcome.kind(), G::Blocked, "{}", l.outcome.line);
+    assert!(record(&b).await.is_some(), "kept after the refusal");
 }
 
 /// `intent::record_exists`: true for an intent, a merged record and an unreadable one;

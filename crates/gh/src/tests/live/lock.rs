@@ -176,16 +176,24 @@ async fn a_lost_landing_lock_stops_the_landing() {
     let mut p = crate::progress::Progress::intent(HEAD);
     let mut lines = Vec::new();
     let r = land::after_merge(
-        &gh, &s, &a, "alpha", 7, &merged, &m, &o, &held, &mut p, &mut 0, &mut lines,
+        &gh,
+        &s,
+        &a,
+        &crate::guard::Guard::new(Some(&a), Some(&held)),
+        "alpha",
+        7,
+        &merged,
+        &m,
+        &o,
+        &mut p,
+        &mut 0,
+        &mut lines,
     )
     .await;
     match r {
-        Err(Error::LeaseLost(m)) => assert!(
-            m.ends_with(
-                "stopped before writing landed.log: alpha #7 is merged at 01e99ea5; landed.log, main and the landed notes are not written"
-            ),
-            "{m}"
-        ),
+        Err(Error::LeaseLost(m)) => {
+            assert!(m.ends_with("stopped before writing landed.log"), "{m}")
+        }
         other => panic!("{:?}", other.err()),
     }
     assert!(a.state_get(state::KEY_LANDED).await.unwrap().is_none());

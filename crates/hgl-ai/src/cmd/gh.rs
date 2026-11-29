@@ -369,6 +369,7 @@ pub(crate) fn lift(e: hgl_ai_gh::Error) -> anyhow::Error {
     match e {
         hgl_ai_gh::Error::Bus(b) => b.into(),
         hgl_ai_gh::Error::Locked(m) | hgl_ai_gh::Error::LeaseLost(m) => NotReady(m).into(),
+        e @ hgl_ai_gh::Error::Held { .. } => NotReady(e.to_string()).into(),
         other => other.into(),
     }
 }
@@ -377,9 +378,9 @@ pub(crate) fn lift(e: hgl_ai_gh::Error) -> anyhow::Error {
 fn bot_error(e: hgl_ai_gh::Error) -> anyhow::Error {
     match e {
         hgl_ai_gh::Error::Bus(b) => b.into(),
-        hgl_ai_gh::Error::Locked(_) | hgl_ai_gh::Error::LeaseLost(_) => {
-            NotReady("bot request deferred".into()).into()
-        }
+        hgl_ai_gh::Error::Locked(_)
+        | hgl_ai_gh::Error::LeaseLost(_)
+        | hgl_ai_gh::Error::Held { .. } => NotReady("bot request deferred".into()).into(),
         _ => anyhow::anyhow!("bot request failed; check GitHub access and the PR state"),
     }
 }

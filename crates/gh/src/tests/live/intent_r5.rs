@@ -646,7 +646,7 @@ async fn controls() {
     lands_once(&b, &s, Lander::Controller).await;
 }
 
-/// F12: a hold raised during the merge request stops before the poll; the intent sent.
+/// F12: a hold raised during the merge request stops before the poll; nothing written.
 #[tokio::test]
 async fn f12_a_hold_while_polling() {
     let Some((h, b, s)) = setup().await else {
@@ -667,8 +667,10 @@ async fn f12_a_hold_while_polling() {
         "{:?}",
         gh.gh.calls()
     );
+    // Nothing written under the hold, `sent` included (round 2's guard): kept as an
+    // earlier attempt's intent.
     let rec = record(&b).await.expect("kept");
-    assert_eq!((rec.sent, rec.uuid.as_deref()), (true, Some("u-1")));
+    assert_eq!((rec.sent, rec.uuid.as_deref()), (false, None));
 }
 
 /// F9: GitHub's text in a stop is bounded.
@@ -895,4 +897,583 @@ async fn f11_a_failed_sent_write_after_a_reported_merge_is_partial() {
         "{out:?}"
     );
     assert_eq!(posts(&gh, "merge-async"), 1);
+}
+
+// r5's second round on #241 (review 6101815580): its 15 reproducing probes, `R1` to `R11`
+// by finding.
+
+/// `gh` that, at the first call containing `trigger`: takes `lock`'s landing lock as a
+/// second lander (waiting for the first holder's lease to expire), writes `record`, raises
+/// the hold; then answers the call with `fail` if given, else as `gh`.
+struct Interfere {
+    gh: FakeGh,
+    bus: Bus,
+    trigger: &'static str,
+    lock: Option<&'static str>,
+    record: Option<(&'static str, u64, Progress)>,
+    hold: bool,
+    fail: Option<&'static str>,
+    held: tokio::sync::Mutex<Option<LandLock>>,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+impl Interfere {
+    fn new(gh: FakeGh, bus: Bus, trigger: &'static str) -> Interfere {
+        Interfere {
+            gh,
+            bus,
+            trigger,
+            lock: None,
+            record: None,
+            hold: false,
+            fail: None,
+            held: Default::default(),
+            fired: Default::default(),
+        }
+    }
+    fn fired(&self) -> bool {
+        self.fired.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl crate::exec::Gh for Interfere {
+    async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> crate::Result<Output> {
+        if args.join(" ").contains(self.trigger)
+            && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Some(repo) = self.lock {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    match LandLock::acquire(&self.bus, repo, "second", Duration::ZERO).await {
+                        Ok(l) => {
+                            *self.held.lock().await = Some(l);
+                            break;
+                        }
+                        Err(Error::Locked(_)) if Instant::now() < deadline => {
+                            tokio::time::sleep(Duration::from_millis(100)).await
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            }
+            if let Some((repo, n, p)) = &self.record {
+                crate::progress::put_for_test(&self.bus, repo, *n, p)
+                    .await
+                    .unwrap();
+            }
+            if self.hold {
+                store::put_latest(&self.bus, state::KEY_HOLD, "2100-01-01T00:00:00Z")
+                    .await
+                    .unwrap();
+            }
+            if let Some(stderr) = self.fail {
+                return Ok(answer(false, "", stderr));
+            }
+        }
+        self.gh.exec(args, stdin).await
+    }
+}
+
+/// A hub whose landing leases last one second, with `alpha#7` authored and reviewed.
+async fn short_lease_hub() -> Option<(Hub, Bus, crate::Settings)> {
+    let h = hub()?;
+    let b = Bus::connect_url(&h.url, None).await.unwrap();
+    b.provision_with(ProvisionOptions {
+        locks_max_age: Duration::from_secs(1),
+    })
+    .await
+    .unwrap();
+    authored_and_reviewed(&b).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins = vec![];
+    Some((h, b, s))
+}
+
+/// `gh` that runs `merge-if-clean` on the source as a second command at the first pin
+/// read, then fails that read (HTTP 503).
+struct SecondCommandDuringPins {
+    gh: FakeGh,
+    bus: Bus,
+    s: crate::Settings,
+    inner: std::sync::Mutex<Option<String>>,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+impl crate::exec::Gh for SecondCommandDuringPins {
+    async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> crate::Result<Output> {
+        if args
+            .join(" ")
+            .contains("hgl-compiler/contents/spec/hgl_spec?")
+            && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let o = land::LandOpts {
+                notify: false,
+                comment: false,
+                ..opts(Lander::Controller)
+            };
+            let l = Box::pin(land::merge_once(
+                &self.gh,
+                &self.s,
+                &self.bus,
+                "hgl-compiler",
+                7,
+                HEAD,
+                &o,
+            ))
+            .await;
+            *self.inner.lock().unwrap() = Some(format!("{l:?}"));
+            return Ok(answer(false, "", "gh: Service Unavailable (HTTP 503)"));
+        }
+        self.gh.exec(args, stdin).await
+    }
+}
+
+/// R1: the pins a landing is due are recorded before it lets the source lock go: a
+/// second command (`merge-if-clean`) leaves the record, and the retry raises the pins.
+#[tokio::test]
+async fn r1_a_second_command_does_not_retire_pending_pins() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["hgl-compiler".into()];
+    crate::progress::put_for_test(
+        &b,
+        "hgl-compiler",
+        7,
+        &Progress::recorded(HEAD, Some(MERGE)),
+    )
+    .await
+    .unwrap();
+    let o = land::LandOpts {
+        notify: false,
+        comment: false,
+        ..opts(Lander::Controller)
+    };
+    let gh = SecondCommandDuringPins {
+        gh: pins_current_gh(60, MERGE),
+        bus: bus(&h).await,
+        s: s.clone(),
+        inner: Default::default(),
+        fired: Default::default(),
+    };
+    let l = land::land(&gh, &s, &b, "hgl-compiler", 7, HEAD, &o)
+        .await
+        .unwrap();
+    let inner = gh
+        .inner
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the second command ran");
+    assert_eq!(l.outcome.kind(), G::Partial, "{}", l.outcome.line);
+    let rec = crate::progress::read(&b, "hgl-compiler", 7)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("retired by the second command: {inner}"));
+    assert!(rec.pins && !rec.has(crate::progress::PINS), "{rec:?}");
+    // The retry raises the pins (current here) and only then retires the record.
+    let l = land::land(
+        &pins_current_gh(60, MERGE),
+        &s,
+        &b,
+        "hgl-compiler",
+        7,
+        HEAD,
+        &o,
+    )
+    .await
+    .unwrap();
+    assert_eq!(l.outcome.kind(), G::Resumed, "{}", l.outcome.line);
+    assert!(
+        l.after.iter().any(|a| a.contains("pins current")),
+        "{:?}",
+        l.after
+    );
+    assert!(
+        crate::progress::read(&b, "hgl-compiler", 7)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// R2: a coordinator request with no answer, then a later request accepted and failed:
+/// the record stays, and the late merge lands as the coordinator's.
+#[tokio::test]
+async fn r2_a_later_failure_keeps_an_earlier_unanswered_request() {
+    let Some((_h, b, s)) = setup().await else {
+        return;
+    };
+    let k = opts(Lander::Coordinator);
+    let gh = scripted(answer(false, "", EOF), None, &open());
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &k)
+        .await
+        .unwrap();
+    assert_eq!(l.outcome.kind(), G::Wait, "{}", l.outcome.line);
+    let failed = "{\"status\":\"failed\",\"details\":{\"message\":\"x\"}}";
+    let gh = scripted(answer(true, PENDING, ""), Some(failed), &open());
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &k)
+        .await
+        .unwrap();
+    assert_eq!(l.outcome.kind(), G::Blocked, "{}", l.outcome.line);
+    let rec = record(&b).await.expect("kept");
+    assert_eq!(
+        (rec.sent, rec.uuid.as_deref(), rec.by),
+        (true, None, Lander::Coordinator)
+    );
+    lands_once(&b, &s, Lander::Coordinator).await;
+}
+
+/// R2: a retry's HTTP 409 body naming the recorded request as failed is not its result:
+/// the request is polled, and the record kept while it is pending.
+#[tokio::test]
+async fn r2_a_409_body_is_not_a_poll_result() {
+    let Some((_h, b, s)) = setup().await else {
+        return;
+    };
+    let mut rec = Progress::intent(HEAD);
+    rec.sent = true;
+    rec.uuid = Some("u-1".into());
+    put(&b, &rec).await;
+    let body = serde_json::json!({"status": "failed", "details": {"uuid": "u-1", "expected_head_sha": HEAD, "merge_method": "merge"}});
+    let gh = scripted(
+        answer(
+            false,
+            &body.to_string(),
+            "gh: a merge is already pending (HTTP 409)",
+        ),
+        Some(PENDING),
+        &open(),
+    );
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+        .await
+        .unwrap();
+    assert_eq!(l.outcome.kind(), G::Wait, "{}", l.outcome.line);
+    assert!(gh.calls().iter().any(|c| c.contains("merge-async/u-1")));
+    assert_eq!(record(&b).await, Some(rec));
+}
+
+/// R3: a holder whose lease expired during the comparison does not update the branch.
+#[tokio::test]
+async fn r3_an_expired_holder_does_not_update_the_branch() {
+    let Some((h, b, s)) = short_lease_hub().await else {
+        return;
+    };
+    let gh = entry_reads_gh(1, |g| g);
+    gh.rules.lock().unwrap().insert(
+        0,
+        (
+            "compare/".into(),
+            answer(true, &fixture("compare.json"), ""),
+            false,
+        ),
+    );
+    let mut gh = Interfere::new(
+        gh,
+        Bus::connect_url(&h.url, None).await.unwrap(),
+        "compare/",
+    );
+    gh.lock = Some("alpha");
+    gh.record = Some(("alpha", 7, Progress::intent(HEAD).of(Lander::Coordinator)));
+    let held = LandLock::acquire_every(
+        &b,
+        "lock.land.alpha",
+        "first",
+        Duration::ZERO,
+        Duration::from_secs(100),
+    )
+    .await
+    .unwrap();
+    let l = land::merge_locked(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        7,
+        HEAD,
+        &opts(Lander::Controller),
+        &held,
+    )
+    .await;
+    assert!(gh.fired());
+    assert!(matches!(l, Err(Error::LeaseLost(_))), "{l:?}");
+    assert_eq!(posts(&gh.gh, "update-branch"), 0);
+    held.release().await;
+    if let Some(l) = gh.held.lock().await.take() {
+        l.release().await;
+    }
+}
+
+/// R4: a hold raised during the entry read: the closed PR's intent is not deleted.
+#[tokio::test]
+async fn r4_a_hold_during_the_entry_read_keeps_the_intent() {
+    let Some((h, b, s)) = setup().await else {
+        return;
+    };
+    put(&b, &Progress::intent(HEAD)).await;
+    let gh = FakeGh::default().on("pulls/7", &closed_open_pr());
+    let mut gh = Interfere::new(gh, bus(&h).await, "pulls/7");
+    gh.hold = true;
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+        .await
+        .unwrap();
+    assert!(gh.fired());
+    assert_eq!(l.outcome.kind(), G::Hold, "{}", l.outcome.line);
+    assert_eq!(record(&b).await, Some(Progress::intent(HEAD)));
+}
+
+/// R4: a hold raised during the pin plan's first read: no tree, commit, branch or pull
+/// request is written.
+#[tokio::test]
+async fn r4_a_hold_during_the_pin_plan_stops_its_writes() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let sub = |c: char| {
+        format!(
+            "{{\"type\":\"submodule\",\"sha\":\"{}\"}}",
+            c.to_string().repeat(40)
+        )
+    };
+    let gh = pins_current_gh(60, MERGE);
+    {
+        let mut rules = gh.rules.lock().unwrap();
+        rules.insert(
+            0,
+            (
+                "hgl-project/contents/hgl-compiler".into(),
+                answer(true, &sub('b'), ""),
+                false,
+            ),
+        );
+        rules.insert(
+            0,
+            ("pulls?state=open".into(), answer(true, "[]", ""), false),
+        );
+        rules.insert(
+            0,
+            (
+                "git/commits/".into(),
+                answer(true, "{\"tree\":{\"sha\":\"t\"}}", ""),
+                false,
+            ),
+        );
+        rules.insert(
+            0,
+            (
+                "git/trees".into(),
+                answer(true, "{\"sha\":\"t2\"}", ""),
+                false,
+            ),
+        );
+    }
+    let mut gh = Interfere::new(gh, bus(&h).await, "git/ref/heads/main");
+    gh.hold = true;
+    let out = crate::pins::sync(&gh, &s, Some(&b), &Default::default(), false).await;
+    assert!(gh.fired());
+    assert!(
+        matches!(&out, Ok(crate::pins::Synced::NotLanded(o)) if o.kind() == G::Hold),
+        "{out:?}"
+    );
+    for w in [
+        "git/trees",
+        "git/commits --input",
+        "git/refs",
+        "pulls --input",
+    ] {
+        assert_eq!(posts(&gh.gh, w), 0, "{w}: {:?}", gh.gh.calls());
+    }
+}
+
+/// R5: a record replaced during the pins (same owner and merge, no head) is not retired.
+#[tokio::test]
+async fn r5_retirement_checks_the_revision_and_head() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["hgl-compiler".into()];
+    crate::progress::put_for_test(
+        &b,
+        "hgl-compiler",
+        7,
+        &Progress::recorded(HEAD, Some(MERGE)),
+    )
+    .await
+    .unwrap();
+    let replacement = Progress::recorded("", Some(MERGE));
+    let gh = SourceRecordDuringPins {
+        gh: pins_current_gh(60, MERGE),
+        bus: bus(&h).await,
+        replacement: replacement.clone(),
+        release: true,
+        next: Default::default(),
+        fired: Default::default(),
+    };
+    let o = land::LandOpts {
+        notify: false,
+        comment: false,
+        ..opts(Lander::Controller)
+    };
+    let l = land::land(&gh, &s, &b, "hgl-compiler", 7, HEAD, &o)
+        .await
+        .unwrap();
+    assert!(gh.fired.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        crate::progress::read(&b, "hgl-compiler", 7).await.unwrap(),
+        Some(replacement),
+        "the replacement (no head: unreadable, row 17) is left: {:?}",
+        l.after
+    );
+}
+
+/// R6: a pull request read without `base.ref`, or merged without `state`, is no
+/// evidence: the intent stays, nothing is logged or sent.
+#[tokio::test]
+async fn r6_incomplete_reads_change_nothing() {
+    let Some((_h, b, s)) = setup().await else {
+        return;
+    };
+    for (what, drop) in [("base.ref", "base"), ("state", "state")] {
+        let mut pr = crate::testutil::json("pr-merged.json");
+        if drop == "base" {
+            pr["base"].as_object_mut().unwrap().remove("ref");
+        } else {
+            pr.as_object_mut().unwrap().remove("state");
+        }
+        let gh = FakeGh::default().on("pulls/7", &pr.to_string()).on(
+            "git/ref/heads/main",
+            "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}",
+        );
+        put(&b, &Progress::intent(HEAD)).await;
+        let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller)).await;
+        assert!(l.is_err(), "{what}: {l:?}");
+        assert_eq!(record(&b).await, Some(Progress::intent(HEAD)), "{what}");
+        assert_eq!(logged(&b).await, 0, "{what}");
+        assert!(landed_notes(&b).await.is_empty(), "{what}");
+    }
+}
+
+/// R7: a takeover (row 12) that cannot be written stops before the controller's gate.
+#[tokio::test]
+async fn r7_a_failed_takeover_runs_no_gate() {
+    let Some((_h, b, s)) = setup().await else {
+        return;
+    };
+    put(&b, &Progress::intent(HEAD).of(Lander::Coordinator)).await;
+    fault(&b, "intent", true).await;
+    let gh = entry_reads_gh(1, |g| g);
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller)).await;
+    assert!(l.is_err(), "{l:?}");
+    assert_eq!(gh.calls().len(), 1, "the entry read only: {:?}", gh.calls());
+    assert_eq!(record(&b).await.map(|p| p.by), Some(Lander::Coordinator));
+}
+
+/// R8: the pin scan takes no intent over, and another lander's merged landing of a
+/// wrapper pull request that is not a pin one does not stop the sync.
+#[tokio::test]
+async fn r8_the_pin_scan_changes_and_blocks_only_pin_work() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let pin_intent = {
+        let mut p = Progress::intent(&"e".repeat(40)).of(Lander::Coordinator);
+        p.branch = Some("codex/pins-compiler-cccccccc".into());
+        p
+    };
+    let open_pin = fixture("pr-open.json")
+        .replace("\"number\": 7", "\"number\": 61")
+        .replace(HEAD, &"e".repeat(40))
+        .replace("codex/980-format-patterns", "codex/pins-compiler-cccccccc");
+    crate::progress::put_for_test(&b, &s.wrapper, 61, &pin_intent)
+        .await
+        .unwrap();
+    let other = {
+        let mut p = Progress::recorded(&"d".repeat(40), Some(MERGE)).of(Lander::Coordinator);
+        p.branch = Some("codex/980-format-patterns".into());
+        p
+    };
+    crate::progress::put_for_test(&b, &s.wrapper, 62, &other)
+        .await
+        .unwrap();
+    let gh = pins_current_gh(60, MERGE).on("hgl-project/pulls/61", &open_pin);
+    let out = crate::pins::sync(&gh, &s, Some(&b), &Default::default(), false).await;
+    assert!(
+        matches!(&out, Ok(crate::pins::Synced::Current(_))),
+        "{out:?}"
+    );
+    assert_eq!(
+        crate::progress::read(&b, &s.wrapper, 61).await.unwrap(),
+        Some(pin_intent),
+        "not taken over"
+    );
+    assert!(gh.calls().iter().all(|c| !c.contains("pulls/62")));
+}
+
+/// R9: HTTP 429 on the poll is a rate limit: the caller's, the intent kept with its id.
+#[tokio::test]
+async fn r9_a_poll_429_is_a_rate_limit() {
+    let Some((_h, b, s)) = setup().await else {
+        return;
+    };
+    let gh = scripted(answer(true, PENDING, ""), None, &open());
+    gh.rules.lock().unwrap().insert(
+        0,
+        (
+            "merge-async/u-1".into(),
+            answer(false, "", "gh: Too Many Requests (HTTP 429)"),
+            false,
+        ),
+    );
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller)).await;
+    assert!(matches!(l, Err(Error::RateLimited(_))), "{l:?}");
+    let rec = record(&b).await.expect("kept");
+    assert_eq!((rec.sent, rec.uuid.as_deref()), (true, Some("u-1")));
+}
+
+/// R10: a comparison with `main` ahead and no file list is no evidence that nothing moved
+/// in: with `--no-update`, no merge request.
+#[tokio::test]
+async fn r10_a_missing_file_list_allows_no_merge() {
+    let Some((_h, b, s)) = setup().await else {
+        return;
+    };
+    let gh = entry_reads_gh(1, |g| g);
+    gh.rules.lock().unwrap().insert(
+        0,
+        (
+            "compare/".into(),
+            answer(true, "{\"ahead_by\":1,\"behind_by\":1}", ""),
+            false,
+        ),
+    );
+    let mut o = opts(Lander::Controller);
+    o.gate.no_update = true;
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o)
+        .await
+        .unwrap();
+    assert!(!l.outcome.is_landed(), "{}", l.outcome.line);
+    assert_eq!(posts(&gh, "merge-async"), 0, "{}", l.outcome.line);
+    // The explicit empty list: the control.
+    let gh = entry_reads_gh(1, |g| g);
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o)
+        .await
+        .unwrap();
+    assert_eq!(l.outcome.kind(), G::Merged, "{}", l.outcome.line);
+}
+
+/// R11: a PARTIAL right after the gate's merge keeps the gate's approval.
+#[tokio::test]
+async fn r11_partial_keeps_the_approval() {
+    let Some((_h, b, s)) = setup().await else {
+        return;
+    };
+    fault(&b, "step", true).await;
+    let gh = entry_reads_gh(1, |g| g);
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+        .await
+        .unwrap();
+    assert_eq!(l.outcome.kind(), G::Partial, "{}", l.outcome.line);
+    assert!(l.outcome.approved(), "{}", l.outcome.line);
+    assert_eq!(l.outcome.to_json()["approved"], true);
 }

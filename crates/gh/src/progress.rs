@@ -45,6 +45,15 @@ pub struct Progress {
     /// The id GitHub gave the accepted request, to poll.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
+    /// The pull request's branch when the intent was written: a scan of records tells a
+    /// pin landing from another without a GitHub read (row 16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The landing raises the wrapper's pins after its steps: the record is not retired
+    /// before they are ([`crate::intent::retire`]), by any command. Written under the
+    /// landing lock before it is let go for the pins.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pins: bool,
     /// `created_at` of the `landed` notes, so a resend carries the same message ids and the
     /// hub drops the copies (PROTO-9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,6 +72,8 @@ impl Progress {
             by,
             sent: false,
             uuid: None,
+            branch: None,
+            pins: false,
             notes_at: None,
             updated_at: hgl_ai_proto::utc_now_stamp(),
         }
@@ -162,9 +173,8 @@ fn changed(repo: &str, pr: u64) -> crate::Error {
 }
 
 /// Write the record only if it is still at `rev` (0: only if absent), the revision the
-/// change was decided on; returns the new revision. Only [`crate::intent`]'s transitions
-/// do.
-pub(super) async fn write(bus: &Bus, repo: &str, pr: u64, p: &Progress, rev: u64) -> Result<u64> {
+/// change was decided on; returns the new revision. Only [`crate::guard`] calls it.
+pub(crate) async fn write(bus: &Bus, repo: &str, pr: u64, p: &Progress, rev: u64) -> Result<u64> {
     #[cfg(test)]
     fault(
         bus,
@@ -186,8 +196,8 @@ pub(super) async fn write(bus: &Bus, repo: &str, pr: u64, p: &Progress, rev: u64
 }
 
 /// Delete the record only if it is still at `rev`; at 0 (read absent) nothing is deleted.
-/// Only [`crate::intent`]'s transitions do.
-pub(super) async fn delete(bus: &Bus, repo: &str, pr: u64, rev: u64) -> Result<()> {
+/// Only [`crate::guard`] calls it.
+pub(crate) async fn delete(bus: &Bus, repo: &str, pr: u64, rev: u64) -> Result<()> {
     if rev == 0 {
         return Ok(());
     }
