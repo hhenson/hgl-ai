@@ -183,9 +183,11 @@ impl<G: crate::exec::Gh> Inspect for GateAdapter<'_, G> {
         use crate::gate::Kind;
         let outcome = self.evaluate(car.pr, &car.head).await?;
         Ok(match outcome.kind() {
-            Kind::Conflict | Kind::Behind | Kind::WouldUpdate => CarGate::Position,
+            Kind::Conflict | Kind::Behind | Kind::WouldUpdate if outcome.approved() => {
+                CarGate::Position
+            }
             Kind::Blocked if !outcome.retry => CarGate::Failed(outcome.line),
-            Kind::WouldMerge => CarGate::Ready,
+            Kind::WouldMerge if outcome.approved() => CarGate::Ready,
             _ => CarGate::Wait,
         })
     }
@@ -273,7 +275,7 @@ pub async fn admit<G: crate::exec::Gh, A: Admission>(
 /// returned SHA before adopting it. An ambiguous recovered merge is never considered
 /// tool-owned and therefore cannot later be force-reset by this train.
 #[allow(clippy::too_many_arguments)]
-pub async fn merge_car<G: crate::exec::Gh>(
+pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
     gh: &G,
     settings: &crate::Settings,
     bus: &Bus,
@@ -284,6 +286,7 @@ pub async fn merge_car<G: crate::exec::Gh>(
     ahead: &str,
     url: &str,
     dry_run: bool,
+    inspector: &I,
 ) -> Result<history::Prediction> {
     use crate::{exec, gate};
     key(repo)?;
@@ -446,6 +449,30 @@ pub async fn merge_car<G: crate::exec::Gh>(
     {
         return Err(Error::Invalid("train heads changed before merge".into()));
     }
+    // Re-evaluate all gate facts at the exact head and main before the POST.
+    let gate_main = gate::main_head(gh, settings, repo).await?;
+    if !matches!(
+        inspector.inspect(&car).await?,
+        CarGate::Ready | CarGate::Position
+    ) {
+        return Err(Error::Invalid("train gate changed before merge".into()));
+    }
+    let after_gate = gate::fetch_pr(gh, settings, repo, car.pr).await?;
+    let ahead_after_gate = if index == 0 {
+        gate::main_head(gh, settings, repo).await?
+    } else {
+        gate::fetch_pr(gh, settings, repo, snapshot.train.cars[index - 1].pr)
+            .await?
+            .head
+    };
+    if after_gate.head != car.head
+        || after_gate.state != "open"
+        || after_gate.draft
+        || ahead_after_gate != ahead
+        || gate::main_head(gh, settings, repo).await? != gate_main
+    {
+        return Err(Error::Invalid("train heads changed after gate".into()));
+    }
     if crate::intent::hold_now(bus).await?.is_some() {
         return Err(Error::Locked(
             "train deferred while GitHub is on hold".into(),
@@ -579,7 +606,7 @@ pub async fn rebuild_reset<G: crate::exec::Gh>(
 /// Send one merge-only request. The note envelopes are saved before the GitHub
 /// comment so retries retain the same message IDs.
 #[allow(clippy::too_many_arguments)]
-pub async fn sendback<G: crate::exec::Gh>(
+pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
     gh: &G,
     settings: &crate::Settings,
     bus: &Bus,
@@ -588,6 +615,7 @@ pub async fn sendback<G: crate::exec::Gh>(
     snapshot: &mut Snapshot,
     index: usize,
     ahead: &str,
+    inspector: &I,
 ) -> Result<()> {
     use crate::{bot, exec, gate, land, state};
     use hgl_ai_proto::{Kind, Note};
@@ -713,6 +741,29 @@ pub async fn sendback<G: crate::exec::Gh>(
                 "train head changed before sendback comment".into(),
             ));
         }
+        let gate_main = gate::main_head(gh, settings, repo).await?;
+        if !matches!(
+            inspector.inspect(&car).await?,
+            CarGate::Ready | CarGate::Position
+        ) {
+            return Err(Error::Invalid("train gate changed before sendback".into()));
+        }
+        let final_pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
+        let final_ahead = if index == 0 {
+            gate::main_head(gh, settings, repo).await?
+        } else {
+            gate::fetch_pr(gh, settings, repo, snapshot.train.cars[index - 1].pr)
+                .await?
+                .head
+        };
+        if final_pr.head != car.head
+            || final_pr.state != "open"
+            || final_pr.draft
+            || final_ahead != ahead
+            || gate::main_head(gh, settings, repo).await? != gate_main
+        {
+            return Err(Error::Invalid("train heads changed after gate".into()));
+        }
         if crate::intent::hold_now(bus).await?.is_some() {
             return Err(Error::Locked(
                 "train deferred while GitHub is on hold".into(),
@@ -739,6 +790,33 @@ pub async fn sendback<G: crate::exec::Gh>(
                 "train sendback comment not yet visible".into(),
             ));
         }
+    }
+    let gate_main = gate::main_head(gh, settings, repo).await?;
+    if !matches!(
+        inspector.inspect(&car).await?,
+        CarGate::Ready | CarGate::Position
+    ) {
+        return Err(Error::Invalid(
+            "train gate changed before sendback note".into(),
+        ));
+    }
+    let final_pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
+    let final_ahead = if index == 0 {
+        gate::main_head(gh, settings, repo).await?
+    } else {
+        gate::fetch_pr(gh, settings, repo, snapshot.train.cars[index - 1].pr)
+            .await?
+            .head
+    };
+    if final_pr.head != car.head
+        || final_pr.state != "open"
+        || final_pr.draft
+        || final_ahead != ahead
+        || gate::main_head(gh, settings, repo).await? != gate_main
+    {
+        return Err(Error::Invalid(
+            "train heads changed before sendback note".into(),
+        ));
     }
     for note in &snapshot
         .train
@@ -910,7 +988,7 @@ pub async fn adopt_author<G: crate::exec::Gh>(
     {
         return Ok(false);
     }
-    // TODO(hgl-ai#141): accept Ready notes once ordinary sender identity is authenticated.
+    // TODO(https://github.com/hhenson/hgl-ai/issues/141): accept authenticated Ready notes.
     // A Ready comment has already been filtered to configured note authors by the
     // coordinator batch. Refuse old or ambiguous Ready evidence.
     let ready = info.ready_at.as_deref().and_then(parse_time);
@@ -958,6 +1036,21 @@ pub(crate) async fn check_removal(bus: &Bus, repo: &str, pr: u64, lock: &LandLoc
         ));
     }
     Ok(())
+}
+
+/// Construct a bounded GitHub link without using untrusted API-provided URLs.
+fn pr_link(settings: &crate::Settings, repo: &str, pr: u64) -> Result<String> {
+    key(repo)?;
+    let owner = &settings.owner;
+    if owner.is_empty()
+        || owner.len() > 39
+        || !owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(Error::Invalid("invalid GitHub owner".into()));
+    }
+    Ok(format!("https://github.com/{owner}/{repo}/pull/{pr}"))
 }
 
 fn following_summary(cars: &[Car]) -> String {
@@ -1008,9 +1101,11 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
         settings.controller_runtime, repo, car.pr, car.head
     );
     let behind = following_summary(&snapshot.train.cars[index + 1..]);
+    // TODO(https://github.com/hhenson/hgl-ai/issues/248): show the structured safe reason.
     let body = format!(
-        "{first}\n\nThe gate returned a non-retryable BLOCKED result. The train will remove this car if the gate remains blocked; inspect the gate for details. Cars to rebuild: {}.\n",
-        behind
+        "{first}\n\nThe gate returned a non-retryable BLOCKED result. The train will remove this car if the gate remains blocked; inspect the gate for details. Cars to rebuild: {}.\n{}\n",
+        behind,
+        pr_link(settings, repo, car.pr)?
     );
     if let Some(p) = &snapshot.train.pending {
         if p.op != Operation::Leave
@@ -1289,11 +1384,13 @@ pub async fn retire_moved<G: crate::exec::Gh>(
             "train car state changed before removal".into(),
         ));
     }
+    let main = crate::gate::main_head(gh, settings, repo).await?;
     if let Some(p) = &snapshot.train.pending {
         if p.op != Operation::Moved
             || p.pr != car.pr
             || p.from != car.head
             || p.to != pr.head
+            || p.result.as_deref() != Some(main.as_str())
             || p.notes.len() != 1
         {
             return Err(Error::Invalid("another train operation is pending".into()));
@@ -1319,13 +1416,17 @@ pub async fn retire_moved<G: crate::exec::Gh>(
             from: car.head.clone(),
             to: pr.head.clone(),
             notes: vec![note],
-            result: None,
+            result: Some(main.clone()),
             tree: None,
         });
         write(bus, repo, lock, snapshot).await?;
     }
     let latest = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
-    if latest.head != pr.head || latest.state != "open" || latest.draft {
+    if latest.head != pr.head
+        || latest.state != "open"
+        || latest.draft
+        || crate::gate::main_head(gh, settings, repo).await? != main
+    {
         return Err(Error::Invalid("train branch changed before removal".into()));
     }
     if crate::intent::hold_now(bus).await?.is_some() {
@@ -1380,6 +1481,12 @@ pub async fn resume<G: crate::exec::Gh>(
         .ok_or_else(|| Error::Invalid("pending train car is missing".into()))?;
     match pending.op {
         Operation::Merge => {
+            let inspector = GateAdapter {
+                gh,
+                settings,
+                bus,
+                repo,
+            };
             merge_car(
                 gh,
                 settings,
@@ -1391,6 +1498,7 @@ pub async fn resume<G: crate::exec::Gh>(
                 &pending.to,
                 url,
                 false,
+                &inspector,
             )
             .await?;
         }
@@ -1398,7 +1506,24 @@ pub async fn resume<G: crate::exec::Gh>(
             rebuild_reset(gh, settings, bus, repo, lock, snapshot, index, url).await?
         }
         Operation::Sendback => {
-            sendback(gh, settings, bus, repo, lock, snapshot, index, &pending.to).await?
+            let inspector = GateAdapter {
+                gh,
+                settings,
+                bus,
+                repo,
+            };
+            sendback(
+                gh,
+                settings,
+                bus,
+                repo,
+                lock,
+                snapshot,
+                index,
+                &pending.to,
+                &inspector,
+            )
+            .await?
         }
         Operation::Review => request_review(gh, settings, bus, repo, lock, snapshot, index).await?,
         Operation::Moved => retire_moved(gh, settings, bus, repo, lock, snapshot, index).await?,
@@ -1540,8 +1665,7 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             lines.push(format!("#{}: waiting for author", car.pr));
             break;
         }
-        // A non-retryable gate failure removes a car from consideration before any
-        // branch build. Until notification is available, stop rather than mutate it.
+        // A non-retryable gate failure removes a car before any branch build.
         if matches!(inspector.inspect(&car).await?, CarGate::Failed(_)) {
             if dry_run {
                 lines.push(format!("#{}: would leave after gate failure", car.pr));
@@ -1557,7 +1681,7 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             snapshot.train.cars[index - 1].head.clone()
         };
         match merge_car(
-            gh, settings, bus, repo, lock, snapshot, index, &ahead, url, dry_run,
+            gh, settings, bus, repo, lock, snapshot, index, &ahead, url, dry_run, inspector,
         )
         .await?
         {
@@ -1571,11 +1695,28 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                         "made or awaiting"
                     }
                 ));
-                break;
+                if dry_run {
+                    break;
+                }
+                // GitHub may show the new head immediately. Settle its intent before
+                // using it as the next car's predecessor; otherwise retry next pass.
+                match resume(gh, settings, bus, repo, lock, snapshot, url).await {
+                    Ok(_) if snapshot.train.pending.is_none() => continue,
+                    Ok(_) => break,
+                    Err(Error::Invalid(message))
+                        if message == "waiting for train merge read-back" =>
+                    {
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             history::Prediction::Conflict => {
                 if !dry_run {
-                    sendback(gh, settings, bus, repo, lock, snapshot, index, &ahead).await?;
+                    sendback(
+                        gh, settings, bus, repo, lock, snapshot, index, &ahead, inspector,
+                    )
+                    .await?;
                 }
                 lines.push(format!(
                     "#{}: {} merge-only sendback",
@@ -1605,18 +1746,22 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                 match inspector.inspect(&car).await? {
                     CarGate::Ready => lines.push(format!("#{}: built", car.pr)),
                     CarGate::Wait => {
+                        // Waiting holds the front from landing, but does not stop
+                        // building cars already behind it.
                         lines.push(format!("#{}: gate waiting", car.pr));
-                        break;
                     }
                     CarGate::Position => {
                         lines.push(format!("#{}: gate reports position changed", car.pr));
                         break;
                     }
                     CarGate::Failed(_) => {
-                        lines.push(format!(
-                            "#{}: gate blocked; removal requires notification",
-                            car.pr
-                        ));
+                        if dry_run {
+                            lines.push(format!("#{}: would leave after gate failure", car.pr));
+                        } else {
+                            leave_failed(gh, settings, bus, repo, lock, snapshot, index, inspector)
+                                .await?;
+                            lines.push(format!("#{}: left after gate failure", car.pr));
+                        }
                         break;
                     }
                 }
@@ -1638,7 +1783,7 @@ async fn ready_candidates<G: crate::exec::Gh>(
             "repository unavailable in coordinator batch".into(),
         ));
     }
-    // TODO(hgl-ai#141): accept Ready notes once ordinary sender identity is authenticated.
+    // TODO(https://github.com/hhenson/hgl-ai/issues/141): accept authenticated Ready notes.
     // A Ready comment has been filtered to configured note authors by the batch.
     let mut ready = infos
         .iter()
@@ -1709,20 +1854,30 @@ pub async fn step<G: crate::exec::Gh>(
             .iter()
             .map(|car| car.pr)
             .collect::<std::collections::HashSet<_>>();
+        let order = snapshot
+            .train
+            .cars
+            .iter()
+            .map(|car| car.pr)
+            .collect::<Vec<_>>();
+        let mut stopped_at = None;
         let mut cars = Vec::new();
-        for car in snapshot.train.cars {
+        for (index, car) in snapshot.train.cars.into_iter().enumerate() {
             let pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
             if pr.head != car.head || pr.state != "open" || pr.draft {
                 lines.push(format!("#{}: head or state changed", car.pr));
+                stopped_at = Some(index);
                 break;
             }
             if car.asked.is_some() {
                 lines.push(format!("#{}: waiting for author", car.pr));
+                stopped_at = Some(index);
                 break;
             }
             let head = if car.rebuild && !car.unproven {
                 if !history::reset_proven(url, &car.own, &car.head, &car.tool_merges).await? {
                     lines.push(format!("#{}: reset provenance not proven", car.pr));
+                    stopped_at = Some(index);
                     break;
                 }
                 lines.push(format!("#{}: would reset", car.pr));
@@ -1734,6 +1889,11 @@ pub async fn step<G: crate::exec::Gh>(
                 car.head
             };
             cars.push((car.pr, head));
+        }
+        if let Some(index) = stopped_at {
+            for pr in &order[index + 1..] {
+                lines.push(format!("#{pr}: waiting for car ahead"));
+            }
         }
         let (_, ready) = ready_candidates(gh, settings, repo).await?;
         for candidate in ready {
@@ -1758,7 +1918,11 @@ pub async fn step<G: crate::exec::Gh>(
                 continue;
             }
             lines.push(format!("#{}: would enter train", candidate.number));
-            cars.push((candidate.number, candidate.head));
+            if stopped_at.is_some() {
+                lines.push(format!("#{}: waiting for car ahead", candidate.number));
+            } else {
+                cars.push((candidate.number, candidate.head));
+            }
         }
         let predictions = history::predict_chain(url, &main, &cars).await?;
         let blocked = matches!(predictions.last(), Some((_, history::Prediction::Conflict)));
@@ -1913,7 +2077,7 @@ pub async fn status<G: crate::exec::Gh>(
         let result =
             crate::land::plan(gh, settings, Some(bus), repo, car.pr, &car.head, &opts).await?;
         lines.push(format!(
-            "#{}{}{}{}: {}",
+            "#{}{}{}{}: {} {}",
             car.pr,
             if car.unproven {
                 " (unproven merge; cannot reset)"
@@ -1930,7 +2094,8 @@ pub async fn status<G: crate::exec::Gh>(
             } else {
                 ""
             },
-            result.outcome.kind().word()
+            result.outcome.kind().word(),
+            pr_link(settings, repo, car.pr)?
         ));
     }
     Ok(lines)
@@ -2011,6 +2176,37 @@ mod tests {
         assert!(!ready_after_departure(&left, &candidate));
         candidate.ready_at = crate::table::parse_time("20261129T010001Z").unwrap();
         assert!(ready_after_departure(&left, &candidate));
+    }
+
+    #[tokio::test]
+    async fn only_allowed_github_authors_can_supply_ready() {
+        let mut settings = crate::testutil::settings();
+        settings.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+        let fixture = crate::testutil::fixture("coord-batch.json");
+        let allowed = crate::exec::fake::FakeGh::default().on("api graphql", &fixture);
+        let (_, ready) = ready_candidates(&allowed, &settings, "alpha")
+            .await
+            .unwrap();
+        assert!(ready.iter().any(|candidate| candidate.number == 11));
+        let forged = fixture.replace("\"login\": \"octo\"", "\"login\": \"stranger\"");
+        let foreign = crate::exec::fake::FakeGh::default().on("api graphql", &forged);
+        let (_, ready) = ready_candidates(&foreign, &settings, "alpha")
+            .await
+            .unwrap();
+        assert!(!ready.iter().any(|candidate| candidate.number == 11));
+    }
+
+    #[test]
+    fn pr_link_refuses_untrusted_owner_text() {
+        let mut settings = crate::testutil::settings();
+        settings.owner = "example\nsecret".into();
+        let error = pr_link(&settings, "alpha", 7).unwrap_err().to_string();
+        assert!(!error.contains("secret"));
+        settings.owner = "example".into();
+        assert_eq!(
+            pr_link(&settings, "alpha", 7).unwrap(),
+            "https://github.com/example/alpha/pull/7"
+        );
     }
 
     #[test]

@@ -627,4 +627,20 @@ mod tests {
         assert!(matches!(&planned[0], (1, Prediction::Clean(_))));
         assert_eq!(planned[1], (2, Prediction::Conflict));
     }
+    #[tokio::test]
+    async fn untrusted_branch_and_remote_errors_are_not_echoed() {
+        let sha = "a".repeat(40);
+        let error = push_reset("unused", "branch\nprivate-value", &sha, &sha, &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("private-value"));
+        let missing = tempfile::tempdir().unwrap().path().join("private-value");
+        let error = predict(missing.to_str().unwrap(), &sha, &sha)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("private-value"));
+        assert!(error.len() < 200);
+    }
 }
