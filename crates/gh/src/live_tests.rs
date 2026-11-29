@@ -16,7 +16,7 @@ use crate::table::Table;
 use crate::testutil::{empty_intake, fixture, intake_node, settings, without_receipts};
 use crate::{Error, land, state, store};
 
-struct Hub {
+pub(super) struct Hub {
     child: Child,
     _dir: tempfile::TempDir,
     url: String,
@@ -35,7 +35,7 @@ fn on_path(name: &str) -> Option<std::path::PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn hub() -> Option<Hub> {
+pub(super) fn hub() -> Option<Hub> {
     let Some(bin) = on_path("nats-server") else {
         eprintln!("skipped: nats-server is not on PATH");
         return None;
@@ -102,7 +102,7 @@ impl Hub {
     }
 }
 
-async fn bus(h: &Hub) -> Bus {
+pub(super) async fn bus(h: &Hub) -> Bus {
     let b = Bus::connect_url(&h.url, None).await.unwrap();
     b.provision().await.unwrap();
     b
