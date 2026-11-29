@@ -9,6 +9,7 @@
 //! | [`coord`] | `gh coord run`: the batched pull request table `HGL_STATE/prs`, `hold`, alerts |
 //! | [`backlog`] | `gh coord run`, every 15 min: the claimable queue `HGL_STATE/backlog`, daily `HGL_METRICS` |
 //! | `intake` | `gh coord run`, every 15 min: new and reopened issues and PRs for triage |
+//! | [`tier`] | `gh tier`: the minimum review tier for an exact pull request head |
 //! | [`gate`] | `gh merge-if-clean`: the merge gate |
 //! | [`builds`] | the gate builds that write the local build verdicts (BUILD-15) |
 //! | [`land`] | `gh land`: the gate in a loop, then `main`, `landed.log`, `landed` notes, pins |
@@ -21,7 +22,9 @@
 
 pub mod backlog;
 pub mod bot;
+pub mod bot_request;
 pub mod builds;
+pub mod candidates;
 pub mod coord;
 pub mod exec;
 pub mod gate;
@@ -33,18 +36,20 @@ pub mod migrate;
 pub mod pins;
 pub mod progress;
 pub mod release;
+pub mod routing;
 pub mod state;
 pub mod store;
 pub mod table;
 pub mod tap;
 pub mod tasks;
+pub mod tier;
 pub mod verdict;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use hgl_ai_config::{Config, Pin, ReleaseWatch, RepoGate, Tap, parse_duration};
+use hgl_ai_config::{Config, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap, parse_duration};
 use hgl_ai_proto::Seat;
 use regex::Regex;
 
@@ -103,6 +108,8 @@ pub struct GateRules {
     /// A clean review receipt from another family is required (ROLE-11).
     pub receipt: bool,
     pub global_paths: Vec<String>,
+    pub tier3_paths: Vec<String>,
+    pub tier3_new_exceptions: Vec<String>,
     pub verdicts: Vec<String>,
     /// Check names that must be present and passed (ROLE-20).
     pub required_checks: Vec<String>,
@@ -130,12 +137,16 @@ pub struct Settings {
     pub branch_prefix: String,
     pub wrapper: String,
     pub review_bot: String,
+    /// Logins whose comments are read as note comments: `github.note_authors` and `owner`.
+    pub note_authors: Vec<String>,
     pub controller: Seat,
     pub coord_seat: Seat,
     pub coord_interval: Duration,
     pub hold_below: u64,
     /// `github.queue_priority`: repositories first in the backlog's queue.
     pub queue_priority: Vec<String>,
+    review_pools: BTreeMap<String, ReviewPool>,
+    spec_repos: Vec<String>,
     global_paths: Vec<String>,
     hygiene_files: Vec<Regex>,
     hygiene_lines: Vec<Regex>,
@@ -185,6 +196,26 @@ impl Settings {
             .seat(&g.controller)
             .map(|s| s.binding.runtime.to_string())
             .unwrap_or_else(|| "claude".to_string());
+        let controller = cfg.controller()?;
+        let coord_seat = Seat::new(g.coord_seat.clone())?;
+        if g.repos.iter().any(|repo| g.routes_notes(repo))
+            && (coord_seat.is_reserved() || coord_seat == controller)
+        {
+            return Err(invalid(
+                "github.coord_seat must be a separate seat for review routing",
+            ));
+        }
+        for (repo, pool) in &g.review_pools {
+            if pool
+                .seats
+                .iter()
+                .any(|seat| seat.is_reserved() || *seat == controller || *seat == coord_seat)
+            {
+                return Err(invalid(format!(
+                    "github.review_pools.{repo}: give reviewer seats"
+                )));
+            }
+        }
         Ok(Settings {
             host: cfg.host.clone(),
             owner: g.owner.clone(),
@@ -193,11 +224,19 @@ impl Settings {
             branch_prefix: g.branch_prefix.clone(),
             wrapper: g.wrapper.clone(),
             review_bot: g.review_bot.clone(),
-            controller: Seat::new(g.controller.clone())?,
-            coord_seat: Seat::new(g.coord_seat.clone())?,
+            note_authors: g
+                .note_authors
+                .iter()
+                .chain(std::iter::once(&g.owner))
+                .cloned()
+                .collect(),
+            controller,
+            coord_seat,
             coord_interval: dur("github.coord_interval", &g.coord_interval)?,
             hold_below: g.hold_below,
             queue_priority: g.queue_priority.clone(),
+            review_pools: g.review_pools.clone(),
+            spec_repos: g.spec_repos.clone(),
             global_paths: g.global_paths.clone(),
             hygiene_files: regexes("github.hygiene_files", &g.hygiene_files)?,
             hygiene_lines: regexes("github.hygiene_lines", &g.hygiene_lines)?,
@@ -222,6 +261,10 @@ impl Settings {
         GateRules {
             receipt: r.review_receipt,
             global_paths,
+            tier3_paths: r
+                .tier3_paths
+                .unwrap_or_else(|| hgl_ai_config::github::default_tier3_paths(repo)),
+            tier3_new_exceptions: r.tier3_new_exceptions,
             verdicts: r.verdicts.clone(),
             required_checks: r.checks.clone(),
             // Checked in `from_config`.
@@ -231,6 +274,14 @@ impl Settings {
             hygiene_files: self.hygiene_files.clone(),
             hygiene_lines: self.hygiene_lines.clone(),
         }
+    }
+
+    /// Whether the coordinator lands `repo`'s pull requests (`[github.gate.<repo>]
+    /// coordinator_lands`). Never for a repository the owner merges, whatever the
+    /// configuration says.
+    pub fn coordinator_lands(&self, repo: &str) -> bool {
+        !hgl_ai_config::github::owner_merged(repo)
+            && self.gates.get(repo).is_some_and(|g| g.coordinator_lands)
     }
 
     /// `owner/name`
@@ -257,6 +308,8 @@ pub(crate) mod testutil {
         cfg.paths.data_dir = "/nonexistent/hgl-ai-test".into();
         let mut s = Settings::from_config(&cfg).unwrap();
         s.api_retry = Duration::from_millis(5);
+        // The fleet account of the fixtures.
+        s.note_authors.push("octo".into());
         s
     }
 
@@ -265,6 +318,15 @@ pub(crate) mod testutil {
     pub fn without_receipts(mut s: Settings, repos: &[&str]) -> Settings {
         for r in repos {
             s.gates.entry(r.to_string()).or_default().review_receipt = false;
+        }
+        s
+    }
+
+    /// `s` with `coordinator_lands` set to `on` for `repos`, bypassing the configuration's
+    /// check, as a hand-edited `[github.gate.<repo>]` would.
+    pub fn with_coordinator_lands(mut s: Settings, repos: &[&str], on: bool) -> Settings {
+        for r in repos {
+            s.gates.entry(r.to_string()).or_default().coordinator_lands = on;
         }
         s
     }
@@ -324,6 +386,13 @@ mod tests {
         let other = s.gate_rules("hgl_spec");
         assert!(other.verdicts.is_empty() && !other.relax_configured());
         assert!(g.receipt && other.receipt, "required by default (ROLE-11)");
+        assert!(other.tier3_paths.is_empty());
+        assert!(
+            s.gate_rules("hgl-ai")
+                .tier3_paths
+                .iter()
+                .any(|path| path == "crates/gh/src/land.rs")
+        );
         assert_eq!(s.pin_sources(), ["hgl-compiler"]);
         assert_eq!(short("0123456789abcdef"), "01234567");
     }

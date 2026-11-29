@@ -1,5 +1,6 @@
 //! `hgl-ai doctor`: one line per check, with the fix. It changes nothing (but for
-//! a probe directory it removes again) and never spends a model turn.
+//! a probe directory it removes again, and the `HGL_CANARY` keys a hub that does not
+//! enforce role boundaries lets `hub boundary` write) and never spends a model turn.
 
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
@@ -772,6 +773,24 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             ),
             Ok(_) => Check::ok("hub", format!("{} (stream and buckets present)", c.hub.url)),
         });
+        let slack = (c
+            .server
+            .as_ref()
+            .is_some_and(|server| server.units == hgl_ai_config::Units::System)
+            && c.slack.is_some())
+            || su.as_ref().is_some_and(|user| user.slack);
+        if reached && slack {
+            let log = service::system_log_hint(env.os, Service::Slack);
+            out.push(match hub.slack_startup(&health_cfg).await {
+                Ok(Some(error)) if error != "ok" => Check::warn(
+                    "Slack startup", error,
+                    format!("logs: {log}; for missing_scope, use groups:history, chat:write and app_mentions:read; the app token needs connections:write; remove channels:history, im:history and mpim:history, then reinstall the app. If the channel was made private, check its scopes and app membership; for not_in_channel invite the app; for channel_not_found check the channel ID"),
+                ),
+                Ok(Some(_)) => Check::ok("Slack startup", "startup succeeded"),
+                Ok(None) => Check::warn("Slack startup", "no startup status recorded", format!("logs: {log}; check that the adapter is running and refresh hub user permissions with `hgl-ai server install --slack --keep-token`")),
+                Err(_) => Check::warn("Slack startup", "cannot read startup status", "check hub connectivity and refresh hub user permissions with `hgl-ai server install --slack --keep-token`"),
+            });
+        }
         // A hub whose `nats.conf` predates per-user inboxes lets every user read every
         // client's JetStream and KV replies (hgl-ai#111). The file when this host has it;
         // else the live hub, as on a system install, whose `nats.conf` is not readable.
@@ -799,6 +818,170 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                     "once every client runs this version, rerun `hgl-ai server install` (docs/install.md, Hub users)",
                 ));
             }
+        }
+        // On the hub's host: the accounts `nats.conf` gives the users (hgl-ai#141), when this
+        // host can read it.
+        let hub_host = reached && (c.server.is_some() || su.is_some());
+        let dir = env.expand(&c.paths.data_dir);
+        let audit = c
+            .server
+            .as_ref()
+            .filter(|s| hub_host && s.auth == hgl_ai_config::HubAuth::Users)
+            .and_then(|_| sys.read_to_string(&dir.join("nats.conf")).ok())
+            .map(|text| {
+                let reg = crate::users::Registry::load(sys, &dir).unwrap_or_default();
+                crate::users::audit(&text, &reg)
+            });
+        // Any host: the live probe detects a write outside this host's role that reaches the
+        // hub; it never shows that none can. That the boundary holds is the audit's
+        // (r6 on #192): `ok` only on the hub, from an audited account layout.
+        // Unreachable: the probe cannot run, which is "cannot test" (seq 2068).
+        let boundary = if reached {
+            hub.boundary(&health_cfg).await
+        } else {
+            Err("the hub is unreachable".to_string())
+        };
+        let canary = hgl_ai_proto::KV_CANARY;
+        match &boundary {
+            Ok(None) => {}
+            Ok(Some(b)) if !b.wrote.is_empty() && b.accounts => out.push(Check::fail(
+                "hub boundary",
+                format!(
+                    "on role accounts, the hub stored a write to {canary} this role may not \
+                     make, {}: role boundaries are not enforced",
+                    b.wrote.join(" and ")
+                ),
+                "check `hub accounts` on the hub; render nats.conf from the registry again",
+            )),
+            // The owner accepted one account's risk until the cutover (hgl-ai#141): a
+            // warning, so that it hides no other failure.
+            Ok(Some(b)) if !b.accounts => out.push(Check::warn(
+                "hub boundary",
+                format!(
+                    "single account: replies not isolated until the hgl-ai#147 cutover, see \
+                     hgl-ai#141{}",
+                    if b.wrote.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (a write to {canary} arrived {})", b.wrote.join(" and "))
+                    }
+                ),
+                "the cutover to one account per role (hgl-ai#147)",
+            )),
+            Ok(Some(_)) => {
+                let unaudited = match &audit {
+                    Some(Ok(a)) if a.layout == crate::users::Layout::Accounts => {
+                        (!a.problems.is_empty())
+                            .then(|| "nats.conf fails the account audit (`hub accounts`)".into())
+                    }
+                    Some(Ok(_)) => {
+                        Some("nats.conf is not the account layout the hub serves".to_string())
+                    }
+                    Some(Err(e)) => Some(format!("cannot read nats.conf: {e}")),
+                    None => Some("no account audit here: nats.conf is the hub's".into()),
+                };
+                out.push(match unaudited {
+                    None => Check::ok(
+                        "hub boundary",
+                        "role accounts, and nats.conf passes the account audit; the live \
+                         probe saw no breach",
+                    ),
+                    Some(why) => Check::warn(
+                        "hub boundary",
+                        format!("cannot test: {why}; the live probe saw no breach"),
+                        "run `hgl-ai doctor` on the hub, as its server user, where \
+                         `hub accounts` audits nats.conf",
+                    ),
+                });
+            }
+            Err(e) => out.push(Check::warn(
+                "hub boundary",
+                format!("cannot test: {e}"),
+                if reached {
+                    "`hgl-ai init` provisions the canary bucket"
+                } else {
+                    "check the link to the hub and the token"
+                },
+            )),
+        }
+        if hub_host {
+            let rerender = "render nats.conf from the registry again (`hgl-ai server \
+                            install`); do not edit its accounts by hand";
+            let one = |n: String| {
+                Check::warn(
+                    "hub accounts",
+                    format!("{n} in one account: role boundaries are not enforced"),
+                    "move the hub to one account per role once `hub clients` lists no host \
+                     (hgl-ai#141)",
+                )
+            };
+            match &audit {
+                Some(Err(e)) => out.push(Check::warn(
+                    "hub accounts",
+                    format!("cannot read nats.conf: {e}"),
+                    rerender,
+                )),
+                Some(Ok(a)) => match a.layout {
+                    crate::users::Layout::Token => {}
+                    crate::users::Layout::OneAccount { users } => {
+                        out.push(one(format!("{users} hub users")));
+                    }
+                    crate::users::Layout::Accounts if a.problems.is_empty() => {
+                        out.push(Check::ok(
+                            "hub accounts",
+                            "one account per role, the admin alone in HUB, service exports \
+                             and imports within the access table",
+                        ));
+                    }
+                    crate::users::Layout::Accounts => {
+                        out.push(Check::fail("hub accounts", a.problems.join("; "), rerender))
+                    }
+                },
+                // What the hub showed this host's user: its layout, not an audit.
+                None => match &boundary {
+                    Ok(Some(b)) if b.accounts => out.push(Check::ok(
+                        "hub accounts",
+                        "this host's user is in a role account (nats.conf is not readable \
+                         here: run doctor as the server user for the full check)",
+                    )),
+                    Ok(Some(_)) => out.push(one("this host's user and the rest".into())),
+                    _ => {}
+                },
+            }
+            // Hosts whose client cannot use role accounts yet: the cutover waits for them.
+            out.push(match hub.hosts(&health_cfg).await {
+                Ok(hosts) => {
+                    let old: Vec<&str> = hosts
+                        .iter()
+                        .filter(|h| !h.accounts_capable)
+                        .map(|h| h.host.as_str())
+                        .collect();
+                    if old.is_empty() {
+                        Check::ok(
+                            "hub clients",
+                            format!(
+                                "every live host's client can use role accounts ({} live)",
+                                hosts.len()
+                            ),
+                        )
+                    } else {
+                        Check::warn(
+                            "hub clients",
+                            format!(
+                                "live hosts whose client predates role accounts: {}",
+                                old.join(", ")
+                            ),
+                            "upgrade hgl-ai on each and rerun `hgl-ai client install` there, \
+                             which restarts its bridge",
+                        )
+                    }
+                }
+                Err(e) => Check::warn(
+                    "hub clients",
+                    format!("cannot read the live hosts: {e}"),
+                    "check the hub",
+                ),
+            });
         }
         // On the hub's host (this user's own server, or a server user found from the hub
         // unit, as for a `--client-user`): consumers on the telemetry streams that outlive
@@ -1483,7 +1666,7 @@ mod tests {
             name: "server".into(),
             home: f.env.home.join("server").display().to_string(),
             console_url: None,
-            slack: false,
+            slack: true,
             client_user: None,
         });
         crate::save_config(&f, &f.env, &cfg).unwrap();
@@ -1502,10 +1685,24 @@ mod tests {
             cs.iter()
                 .any(|c| c.name == "telemetry consumers" && c.level == Level::Ok)
         );
-        assert_eq!(*hub.calls.borrow(), ["health", "shared_inbox", "durables"]);
+        assert!(
+            cs.iter()
+                .any(|c| c.name == "Slack startup" && c.level == Level::Ok)
+        );
+        assert_eq!(
+            *hub.calls.borrow(),
+            [
+                "health",
+                "slack_startup",
+                "shared_inbox",
+                "boundary",
+                "hosts",
+                "durables"
+            ]
+        );
         assert_eq!(
             *hub.creds.borrow(),
-            vec![f.env.home.join("builder.cred").display().to_string(); 3]
+            vec![f.env.home.join("builder.cred").display().to_string(); 6]
         );
     }
 
@@ -1681,9 +1878,16 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let f = healthy(d.path());
         let cs = run(&f, &FakeHub::up()).await;
+        // A client host cannot audit the hub's nats.conf: `hub boundary` cannot say the
+        // boundary holds there (r6 on #192).
+        let b = check(&cs, "hub boundary").unwrap();
+        assert!(
+            b.level == Level::Warn && b.detail.starts_with("cannot test: no account audit here"),
+            "{b:?}"
+        );
         let bad: Vec<_> = cs
             .iter()
-            .filter(|c| c.level != Level::Ok && c.name != "cli agy")
+            .filter(|c| c.level != Level::Ok && c.name != "cli agy" && c.name != "hub boundary")
             .collect();
         assert!(bad.is_empty(), "{bad:?}");
         assert!(!any_fail(&cs));
@@ -1837,7 +2041,42 @@ mod tests {
         assert_eq!(get(&cs, "server user").level, Level::Ok);
         assert_eq!(get(&cs, "console credential").level, Level::Ok);
         assert_eq!(get(&cs, "service hub").detail, "running (system)");
-        assert_eq!(get(&cs, "service slack").detail, "running (system)");
+        let startup = get(&cs, "Slack startup");
+        assert_eq!(startup.level, Level::Ok);
+        assert!(startup.fix.is_none());
+        let offline_hub = FakeHub::down();
+        let offline_checks = run(&f, &offline_hub).await;
+        assert!(!offline_hub.calls.borrow().contains(&"slack_startup"));
+        assert!(
+            !offline_checks
+                .iter()
+                .any(|check| check.name == "Slack startup")
+        );
+        let mut hub = FakeHub::up();
+        hub.slack_error = None;
+        let unrecorded = get(&run(&f, &hub).await, "Slack startup");
+        assert_eq!(unrecorded.level, Level::Warn);
+        assert!(unrecorded.detail.contains("no startup status"));
+        hub.slack_error = Some("conversations.history: missing_scope".into());
+        let checks = run(&f, &hub).await;
+        let startup = get(&checks, "Slack startup");
+        assert_eq!(startup.level, Level::Warn);
+        assert!(startup.detail.contains("missing_scope"));
+        let hint = startup.fix.unwrap();
+        for expected in [
+            "groups:history",
+            "channels:history",
+            "im:history",
+            "mpim:history",
+            "chat:write",
+            "app_mentions:read",
+            "connections:write",
+            "not_in_channel",
+            "channel_not_found",
+            "private",
+        ] {
+            assert!(hint.contains(expected), "missing {expected}");
+        }
         for file in SLACK_FILES {
             assert_eq!(get(&cs, &format!("Slack {file}")).level, Level::Ok);
         }
@@ -1926,6 +2165,7 @@ mod tests {
         cfg.slack = Some(hgl_ai_config::slack::Slack {
             team: "TTEST".into(),
             channel: "CTEST".into(),
+            status_channel: None,
             user: "UTEST".into(),
             handle: "Owner".into(),
         });
@@ -1956,7 +2196,7 @@ mod tests {
             name: "hgl-ai".into(),
             home: "/var/lib/hgl-ai".into(),
             console_url: None,
-            slack: false,
+            slack: true,
             client_user: Some("agents".into()),
         });
         crate::save_config(&f, &f.env, &cfg).unwrap();
@@ -1988,7 +2228,9 @@ mod tests {
                 _ => Output::success(""),
             }
         });
-        let cs = run(&f, &FakeHub::down()).await;
+        let offline_hub = FakeHub::down();
+        let cs = run(&f, &offline_hub).await;
+        assert!(!offline_hub.calls.borrow().contains(&"slack_startup"));
         let names: Vec<&str> = cs.iter().map(|c| c.name.as_str()).collect();
         let cu = cs.iter().find(|c| c.name == "client user").unwrap();
         assert_eq!(cu.level, Level::Ok);
@@ -2001,6 +2243,7 @@ mod tests {
             "token",
             "hub",
             "hub auth",
+            "Slack startup",
             "cli claude",
             "cli codex",
             "skill claude",
@@ -2297,6 +2540,253 @@ mod tests {
             c.fix.as_deref().unwrap().contains("server install"),
             "{c:?}"
         );
+    }
+
+    fn check<'a>(cs: &'a [Check], name: &str) -> Option<&'a Check> {
+        cs.iter().find(|c| c.name == name)
+    }
+
+    /// Any host: `hub boundary` passes when the canary stays empty, fails when a write
+    /// reached it, warns when it cannot tell, and is not tried as the admin (hgl-ai#146).
+    #[tokio::test]
+    async fn hub_boundary() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let with = |b| FakeHub {
+            boundary: b,
+            ..FakeHub::up()
+        };
+        // A client host: no breach seen is no proof, and it cannot audit nats.conf.
+        let cs = run(&f, &FakeHub::up()).await;
+        let c = check(&cs, "hub boundary").unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(c.detail.contains("no account audit here"), "{c:?}");
+        // One account, no write seen: the ruled warning, no breach claimed.
+        let cs = run(
+            &f,
+            &with(Ok(Some(crate::hub::Boundary {
+                accounts: false,
+                wrote: Vec::new(),
+            }))),
+        )
+        .await;
+        let c = check(&cs, "hub boundary").unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(
+            c.detail.starts_with("single account") && !c.detail.contains("arrived"),
+            "{c:?}"
+        );
+        // A plain client host has no hub-side checks.
+        assert!(check(&cs, "hub accounts").is_none() && check(&cs, "hub clients").is_none());
+        let cs = run(
+            &f,
+            &with(Ok(Some(crate::hub::Boundary {
+                accounts: false,
+                wrote: vec!["by the reply route"],
+            }))),
+        )
+        .await;
+        // One account: the accepted risk until the cutover, a warning (hgl-ai#141).
+        let c = check(&cs, "hub boundary").unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(
+            c.detail.starts_with("single account: replies not isolated")
+                && c.detail.contains("by the reply route"),
+            "{c:?}"
+        );
+        assert!(!any_fail(&cs), "{cs:?}");
+        // Role accounts and still a write: a failure.
+        let cs = run(
+            &f,
+            &with(Ok(Some(crate::hub::Boundary {
+                accounts: true,
+                wrote: vec!["directly"],
+            }))),
+        )
+        .await;
+        let c = check(&cs, "hub boundary").unwrap();
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+        assert!(
+            c.detail.contains("HGL_CANARY") && c.detail.contains("directly"),
+            "{c:?}"
+        );
+        assert!(any_fail(&cs));
+        let cs = run(&f, &with(Err("no bucket HGL_CANARY".into()))).await;
+        assert_eq!(check(&cs, "hub boundary").unwrap().level, Level::Warn);
+        let cs = run(&f, &with(Ok(None))).await;
+        assert!(check(&cs, "hub boundary").is_none(), "{cs:?}");
+        // Unreachable: the probe cannot run, "cannot test" (seq 2068, r6 on #192).
+        let cs = run(&f, &FakeHub::down()).await;
+        let c = check(&cs, "hub boundary").unwrap();
+        assert!(
+            c.level == Level::Warn && c.detail == "cannot test: the hub is unreachable",
+            "{c:?}"
+        );
+        // The client warning claims no more than it saw.
+        let cs = run(&f, &FakeHub::up()).await;
+        let c = check(&cs, "hub boundary").unwrap();
+        assert!(c.detail.ends_with("the live probe saw no breach"), "{c:?}");
+    }
+
+    fn host(name: &str, accounts_capable: bool) -> hgl_ai_proto::HostRecord {
+        hgl_ai_proto::HostRecord {
+            host: name.into(),
+            seats: Vec::new(),
+            memcap_gb: 0,
+            work_root_free_gb: 0,
+            updated_at: "20261128T000000Z".into(),
+            accounts_capable,
+        }
+    }
+
+    /// On the hub's host: `hub accounts` reads `nats.conf` against the registry, and
+    /// `hub clients` lists the live hosts too old for role accounts (hgl-ai#146).
+    #[tokio::test]
+    async fn hub_accounts_and_clients() {
+        use crate::users::{Registry, Role};
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.server = Some(hgl_ai_config::Server::default());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let dir = f.env.expand(&cfg.paths.data_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut reg = Registry::default();
+        for (n, r) in [
+            ("build-1", Role::Seat),
+            ("hub-admin", Role::Admin),
+            ("console", Role::Console),
+        ] {
+            reg.issue(n, r, false).unwrap();
+        }
+        reg.save(&f, &dir).unwrap();
+        let conf = |auth: &crate::nats::Auth| {
+            std::fs::write(
+                dir.join("nats.conf"),
+                crate::nats::render_conf("127.0.0.1", 4222, Path::new("/s"), auth),
+            )
+            .unwrap();
+        };
+        conf(&crate::nats::Auth::Users(&reg));
+        let cs = run(&f, &FakeHub::up()).await;
+        let c = check(&cs, "hub accounts").unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(
+            c.detail
+                .contains("3 hub users in one account: role boundaries are not enforced"),
+            "{c:?}"
+        );
+        let c = check(&cs, "hub clients").unwrap();
+        assert_eq!(c.level, Level::Ok, "{c:?}");
+        // The hub serves role accounts (the probe's prefix), nats.conf says one account.
+        let c = check(&cs, "hub boundary").unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(c.detail.contains("not the account layout"), "{c:?}");
+
+        // `hub boundary` is `ok` only from the audit: role accounts served, nats.conf
+        // audited clean, no breach seen.
+        conf(&crate::nats::Auth::Accounts(&reg));
+        let cs = run(&f, &FakeHub::up()).await;
+        assert_eq!(check(&cs, "hub accounts").unwrap().level, Level::Ok);
+        let c = check(&cs, "hub boundary").unwrap();
+        assert_eq!(c.level, Level::Ok, "{c:?}");
+        assert!(c.detail.contains("passes the account audit"), "{c:?}");
+        // The same nats.conf, but a write seen: the breach wins.
+        let breached = FakeHub {
+            boundary: Ok(Some(crate::hub::Boundary {
+                accounts: true,
+                wrote: vec!["by the reply route"],
+            })),
+            ..FakeHub::up()
+        };
+        let cs = run(&f, &breached).await;
+        assert_eq!(check(&cs, "hub boundary").unwrap().level, Level::Fail);
+        // A user moved into `HUB`: the admin is not alone there.
+        let text = std::fs::read_to_string(dir.join("nats.conf")).unwrap();
+        let seat = reg.get("build-1").unwrap().nkey.clone();
+        let line = text
+            .lines()
+            .find(|l| l.contains(&seat))
+            .unwrap()
+            .to_string();
+        let moved = text.replacen(&line, "", 1).replacen(
+            "    users: [\n",
+            &format!("    users: [\n{line}\n"),
+            1,
+        );
+        std::fs::write(dir.join("nats.conf"), moved).unwrap();
+        let cs = run(&f, &FakeHub::up()).await;
+        let c = check(&cs, "hub accounts").unwrap();
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+        assert!(c.detail.contains("build-1 (seat) is in HUB"), "{c:?}");
+        let c = check(&cs, "hub boundary").unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(c.detail.contains("fails the account audit"), "{c:?}");
+        std::fs::write(dir.join("nats.conf"), "accounts {").unwrap();
+        let cs = run(&f, &FakeHub::up()).await;
+        assert_eq!(check(&cs, "hub accounts").unwrap().level, Level::Warn);
+        let c = check(&cs, "hub boundary").unwrap();
+        assert!(
+            c.level == Level::Warn && c.detail.contains("cannot read nats.conf"),
+            "{c:?}"
+        );
+
+        let hub = FakeHub {
+            hosts: vec![
+                host("hub", true),
+                host("build-2", false),
+                host("lab1", false),
+            ],
+            ..FakeHub::up()
+        };
+        let c = run(&f, &hub)
+            .await
+            .into_iter()
+            .find(|c| c.name == "hub clients")
+            .unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(c.detail.ends_with(": build-2, lab1"), "{c:?}");
+
+        // A shared token: `hub auth` warns; no account verdict.
+        conf(&crate::nats::Auth::Token("t"));
+        let cs = run(&f, &FakeHub::up()).await;
+        assert!(check(&cs, "hub accounts").is_none(), "{cs:?}");
+    }
+
+    /// A system-installed hub, whose `nats.conf` this user cannot read: `hub accounts`
+    /// says what the hub showed this host's user.
+    #[tokio::test]
+    async fn hub_accounts_from_the_hub() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.server_user = Some(hgl_ai_config::ServerUser {
+            name: "hgl-ai".into(),
+            home: "/var/lib/hgl-ai".into(),
+            console_url: None,
+            slack: false,
+            client_user: None,
+        });
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let c = run(&f, &FakeHub::up())
+            .await
+            .into_iter()
+            .find(|c| c.name == "hub accounts")
+            .unwrap();
+        assert_eq!(c.level, Level::Ok, "{c:?}");
+        let one = FakeHub {
+            boundary: Ok(Some(crate::hub::Boundary {
+                accounts: false,
+                wrote: vec!["by the reply route"],
+            })),
+            ..FakeHub::up()
+        };
+        let c = run(&f, &one)
+            .await
+            .into_iter()
+            .find(|c| c.name == "hub accounts")
+            .unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
     }
 
     /// A system-installed hub (no `server` section; `nats.conf` is the server user's):

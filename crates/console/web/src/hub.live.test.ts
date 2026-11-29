@@ -1,5 +1,5 @@
 // The page's watches against a real hub, as the `viewer` user. Skipped unless the Rust
-// live test (crates/install/tests/users_live.rs, `the_page_watches_as_the_viewer`) runs it
+// live test (crates/install/tests/users_live/viewer.rs, `the_page_watches_as_the_viewer`) runs it
 // with HGL_AI_LIVE_WS (the hub's WebSocket listener) and HGL_AI_LIVE_SEED (the viewer's seed).
 
 import { nkeyAuthenticator, wsconnect } from "@nats-io/nats-core";

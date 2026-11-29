@@ -1303,6 +1303,7 @@ dependencies = [
  "hgl-ai-tree",
  "hgl-ai-usage",
  "libc",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -1323,6 +1324,7 @@ dependencies = [
  "hgl-ai-config",
  "hgl-ai-proto",
  "hgl-ai-tree",
+ "hgl-ai-usage",
  "libc",
  "serde",
  "serde_json",
@@ -1369,6 +1371,7 @@ dependencies = [
  "chrono",
  "futures",
  "hgl-ai-config",
+ "hgl-ai-install",
  "hgl-ai-proto",
  "nkeys",
  "serde",
@@ -1445,6 +1448,7 @@ dependencies = [
  "hgl-ai-build",
  "hgl-ai-bus",
  "hgl-ai-config",
+ "hgl-ai-owner",
  "hgl-ai-proto",
  "regex",
  "serde",
@@ -1554,6 +1558,7 @@ dependencies = [
  "tokio",
  "tokio-websockets",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
