@@ -73,6 +73,7 @@ pub enum Operation {
     Reset,
     Sendback,
     Review,
+    Leave,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -933,6 +934,178 @@ pub async fn adopt_author<G: crate::exec::Gh>(
     Ok(true)
 }
 
+/// Record a failed non-front car leaving. The generic reason avoids echoing untrusted
+/// check names, titles or log text into a comment or a bus note.
+#[allow(clippy::too_many_arguments)]
+pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    index: usize,
+    inspector: &I,
+) -> Result<()> {
+    use crate::{bot, exec, gate};
+    use hgl_ai_proto::{Kind, Note};
+    key(repo)?;
+    if lock.name() != hgl_ai_proto::land_lock_key(repo) {
+        return Err(Error::Invalid("wrong landing lock for train".into()));
+    }
+    if index == 0 {
+        return Err(Error::Invalid(
+            "front car cannot leave until its landing state is checked".into(),
+        ));
+    }
+    let car = snapshot
+        .train
+        .cars
+        .get(index)
+        .cloned()
+        .ok_or_else(|| Error::Invalid("train car missing".into()))?;
+    hgl_ai_proto::check_head(&car.head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    let first = format!(
+        "[{}] Train: {}#{} at {} left after gate failure",
+        settings.controller_runtime, repo, car.pr, car.head
+    );
+    let behind = snapshot.train.cars[index + 1..]
+        .iter()
+        .take(40)
+        .map(|c| format!("#{}", c.pr))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let body = format!(
+        "{first}\n\nThe gate returned a non-retryable BLOCKED result. Inspect the gate for its details. Cars to rebuild: {}.\n",
+        if behind.is_empty() { "none" } else { &behind }
+    );
+    if let Some(p) = &snapshot.train.pending {
+        if p.op != Operation::Leave
+            || p.pr != car.pr
+            || p.from != car.head
+            || p.notes.len() != 1
+            || p.notes[0].body != body
+        {
+            return Err(Error::Invalid("another train operation is pending".into()));
+        }
+    } else {
+        let main = gate::main_head(gh, settings, repo).await?;
+        let pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
+        if pr.state != "open" || pr.draft || pr.merged || pr.head != car.head {
+            return Err(Error::Invalid("train head changed before removal".into()));
+        }
+        if !matches!(inspector.inspect(&car).await?, CarGate::Failed(_))
+            || gate::main_head(gh, settings, repo).await? != main
+            || gate::fetch_pr(gh, settings, repo, car.pr).await?.head != car.head
+        {
+            return Err(Error::Invalid(
+                "gate or train head changed before removal".into(),
+            ));
+        }
+        let mut note = Note::new(
+            settings.controller.clone(),
+            settings.controller.clone(),
+            Kind::Note,
+            body.clone(),
+        );
+        note.repo = Some(repo.to_string());
+        note.issue = car.pr;
+        note.head = Some(car.head.clone());
+        snapshot.train.pending = Some(Pending {
+            op: Operation::Leave,
+            pr: car.pr,
+            from: car.head.clone(),
+            to: main,
+            notes: vec![note],
+            result: None,
+            tree: None,
+        });
+        write(bus, repo, lock, snapshot).await?;
+    }
+    let path = format!(
+        "repos/{}/issues/{}/comments?per_page=100",
+        settings.full(repo),
+        car.pr
+    );
+    let has = |v: Vec<serde_json::Value>| {
+        let comments = v.iter().map(bot::Comment::from_rest).collect::<Vec<_>>();
+        bot::by_note_authors(&comments, &settings.note_authors)
+            .iter()
+            .any(|c| c.body.lines().next() == Some(first.as_str()))
+    };
+    if !has(exec::get_list(gh, &path).await?) {
+        let p = snapshot.train.pending.as_ref().expect("intent recorded");
+        let current = gate::fetch_pr(gh, settings, repo, car.pr).await?;
+        if current.head != car.head
+            || current.state != "open"
+            || current.draft
+            || gate::main_head(gh, settings, repo).await? != p.to
+            || !matches!(inspector.inspect(&car).await?, CarGate::Failed(_))
+        {
+            return Err(Error::Invalid(
+                "gate or train head changed before removal comment".into(),
+            ));
+        }
+        if crate::intent::hold_now(bus).await?.is_some() {
+            return Err(Error::Locked(
+                "train deferred while GitHub is on hold".into(),
+            ));
+        }
+        lock.confirm("train removal comment").await?;
+        exec::write(
+            gh,
+            "POST",
+            &format!("repos/{}/issues/{}/comments", settings.full(repo), car.pr),
+            &[("body", &body)],
+        )
+        .await?;
+        if !has(exec::get_list(gh, &path).await?) {
+            return Err(Error::Invalid(
+                "train removal comment not yet visible".into(),
+            ));
+        }
+    }
+    let pending = snapshot.train.pending.as_ref().expect("intent recorded");
+    let current = gate::fetch_pr(gh, settings, repo, car.pr).await?;
+    if current.head != car.head
+        || current.state != "open"
+        || current.draft
+        || gate::main_head(gh, settings, repo).await? != pending.to
+        || !matches!(inspector.inspect(&car).await?, CarGate::Failed(_))
+    {
+        return Err(Error::Invalid(
+            "gate or train head changed before removal note".into(),
+        ));
+    }
+    if crate::intent::hold_now(bus).await?.is_some() {
+        return Err(Error::Locked(
+            "train deferred while GitHub is on hold".into(),
+        ));
+    }
+    lock.confirm("train removal note").await?;
+    bus.send(
+        &snapshot
+            .train
+            .pending
+            .as_ref()
+            .expect("intent recorded")
+            .notes[0],
+    )
+    .await?;
+    snapshot.train.cars.remove(index);
+    for following in &mut snapshot.train.cars[index..] {
+        following.rebuild = true;
+    }
+    snapshot.train.left.push(Left {
+        pr: car.pr,
+        why: "gate blocked".into(),
+        at: hgl_ai_proto::utc_now_stamp(),
+    });
+    snapshot.train.pending = None;
+    write(bus, repo, lock, snapshot).await?;
+    Ok(())
+}
+
 /// Settle a previously recorded operation before the train makes another decision.
 /// Returns false when there is no pending operation.
 pub async fn resume<G: crate::exec::Gh>(
@@ -976,6 +1149,15 @@ pub async fn resume<G: crate::exec::Gh>(
             sendback(gh, settings, bus, repo, lock, snapshot, index, &pending.to).await?
         }
         Operation::Review => request_review(gh, settings, bus, repo, lock, snapshot, index).await?,
+        Operation::Leave => {
+            let inspector = GateAdapter {
+                gh,
+                settings,
+                bus,
+                repo,
+            };
+            leave_failed(gh, settings, bus, repo, lock, snapshot, index, &inspector).await?;
+        }
     }
     Ok(true)
 }
@@ -1090,10 +1272,17 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
         // A non-retryable gate failure removes a car from consideration before any
         // branch build. Until notification is available, stop rather than mutate it.
         if matches!(inspector.inspect(&car).await?, CarGate::Failed(_)) {
-            lines.push(format!(
-                "#{}: gate blocked; removal requires notification",
-                car.pr
-            ));
+            if index == 0 {
+                lines.push(format!(
+                    "#{}: gate blocked; front landing state must be checked",
+                    car.pr
+                ));
+            } else if dry_run {
+                lines.push(format!("#{}: would leave after gate failure", car.pr));
+            } else {
+                leave_failed(gh, settings, bus, repo, lock, snapshot, index, inspector).await?;
+                lines.push(format!("#{}: left after gate failure", car.pr));
+            }
             break;
         }
         let ahead = if index == 0 {

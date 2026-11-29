@@ -379,6 +379,16 @@ async fn merge_recovery_proves_tree_parents_and_recorded_response() {
         .on("git/commits/", &commit)
         .on("pulls/7", &pr(&merged))
         .on("git/ref/heads/main", &moved_main);
+    snap.train.pending.as_mut().unwrap().tree = Some("e".repeat(40));
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    assert!(
+        train::resume(&after, &s, &b, "alpha", &lock, &mut snap, url)
+            .await
+            .is_err()
+    );
+    assert!(snap.train.pending.is_some());
+    snap.train.pending.as_mut().unwrap().tree = Some(tree.clone());
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     assert!(
         train::resume(&after, &s, &b, "alpha", &lock, &mut snap, url)
             .await
@@ -761,4 +771,150 @@ async fn train_step_does_not_call_github_while_held() {
     let result = train::step(&gh, &s, &b, "alpha", "unused", false).await;
     assert!(matches!(result, Err(Error::Locked(_))));
     assert!(gh.calls().is_empty());
+}
+
+#[tokio::test]
+async fn failed_middle_car_comments_once_and_marks_followers_for_rebuild() {
+    struct Failed;
+    impl train::Inspect for Failed {
+        async fn inspect(&self, _: &train::Car) -> crate::Result<train::CarGate> {
+            Ok(train::CarGate::Failed(
+                "untrusted secret in a check log".into(),
+            ))
+        }
+    }
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let head = "a".repeat(40);
+    let main = "b".repeat(40);
+    let pr=serde_json::json!({"number":2,"state":"open","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+    let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
+    let first = format!(
+        "[{}] Train: alpha#2 at {} left after gate failure",
+        s.controller_runtime, head
+    );
+    let comment =
+        serde_json::json!([{"user":{"login":s.note_authors[0]},"body":format!("{first}\n")}])
+            .to_string();
+    let gh = FakeGh::default()
+        .on("-X POST", "{}")
+        .once("issues/2/comments?", "[]")
+        .on("issues/2/comments?", &comment)
+        .on("pulls/2", &pr)
+        .on("git/ref/heads/main", &main_json);
+    let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    for pr in 1..=3 {
+        snap.train.cars.push(train::Car {
+            pr,
+            own: head.clone(),
+            head: head.clone(),
+            ready_at: "20261129T000000Z".into(),
+            ahead: None,
+            merge: None,
+            asked: None,
+            asked_at: None,
+            review_asked: None,
+            rebuild: false,
+            unproven: false,
+            tool_merges: vec![],
+        });
+    }
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    train::leave_failed(&gh, &s, &b, "alpha", &lock, &mut snap, 1, &Failed)
+        .await
+        .unwrap();
+    assert_eq!(
+        snap.train
+            .cars
+            .iter()
+            .map(|c| (c.pr, c.rebuild))
+            .collect::<Vec<_>>(),
+        [(1, false), (3, true)]
+    );
+    assert_eq!(snap.train.left[0].pr, 2);
+    let calls = gh.calls();
+    assert!(calls.iter().all(|call| !call.contains("untrusted secret")));
+    assert_eq!(calls.iter().filter(|c| c.contains("-X POST")).count(), 1);
+    lock.release().await;
+}
+
+#[tokio::test]
+async fn failed_car_removal_resumes_after_comment() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let head = "a".repeat(40);
+    let main = "b".repeat(40);
+    let first = format!(
+        "[{}] Train: alpha#2 at {} left after gate failure",
+        s.controller_runtime, head
+    );
+    let body = format!(
+        "{first}\n\nThe gate returned a non-retryable BLOCKED result. Inspect the gate for its details. Cars to rebuild: #3.\n"
+    );
+    let mut note = Note::new(
+        s.controller.clone(),
+        s.controller.clone(),
+        Kind::Note,
+        body.clone(),
+    );
+    note.repo = Some("alpha".into());
+    note.issue = 2;
+    note.head = Some(head.clone());
+    let comments =
+        serde_json::json!([{"user":{"login":s.note_authors[0]},"body":body}]).to_string();
+    struct Failed;
+    impl train::Inspect for Failed {
+        async fn inspect(&self, _: &train::Car) -> crate::Result<train::CarGate> {
+            Ok(train::CarGate::Failed(String::new()))
+        }
+    }
+    let pr=serde_json::json!({"number":2,"state":"open","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+    let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
+    let gh = FakeGh::default()
+        .on("issues/2/comments?", &comments)
+        .on("pulls/2", &pr)
+        .on("git/ref/heads/main", &main_json);
+    let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    for pr in 1..=3 {
+        snap.train.cars.push(train::Car {
+            pr,
+            own: head.clone(),
+            head: head.clone(),
+            ready_at: "20261129T000000Z".into(),
+            ahead: None,
+            merge: None,
+            asked: None,
+            asked_at: None,
+            review_asked: None,
+            rebuild: false,
+            unproven: false,
+            tool_merges: vec![],
+        });
+    }
+    snap.train.pending = Some(train::Pending {
+        op: train::Operation::Leave,
+        pr: 2,
+        from: head,
+        to: main,
+        notes: vec![note],
+        result: None,
+        tree: None,
+    });
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    train::leave_failed(&gh, &s, &b, "alpha", &lock, &mut snap, 1, &Failed)
+        .await
+        .unwrap();
+    assert!(snap.train.pending.is_none());
+    assert_eq!(snap.train.cars[1].pr, 3);
+    assert!(snap.train.cars[1].rebuild);
+    assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
+    lock.release().await;
 }
