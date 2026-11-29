@@ -354,7 +354,7 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
 | `backlog` | coordinator service | Open issues by label and the claimable queue (docs/owner.md §3). Every 15 min. |
 | `tasks` | coordinator service | The last note about each task with a worktree: rows `REPO ISSUE KIND SENDER RECIPIENT AT`, tab-separated, sorted; then `# tree HOST SEAT REPO ISSUE implement\|review CREATED KIND SENDER RECIPIENT AT` per worktree (no path; the newest note about the task that the seat sent or got, or that went to `all`; `-` with none). Read from the notes stream every 10 s; written when it changes. |
 | `decisions.log` | controller, console | The controller's decision log (OWN-8): newest 2000 lines. |
-| `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","notes_at","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, every write fenced (below); deleted when every step is done. |
+| `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","by","sent","uuid","notes_at","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, every write fenced (below), by the intent's state table only (crates/gh/src/intent.rs); deleted when every step is done. |
 | `landing.<repo>.epoch` | the landing lock | JSON `{"holder","at"}`, written when the lock is taken: its sequence is the holder's fence token. Never a record; scans skip it. |
 | `botreq.<digest>` | controller | A bot request intent (repository, PR and head), saved before posting and removed after the decision log is recorded. The bot loop retries intents independently of the PR table. |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
@@ -432,6 +432,50 @@ records are assessed again under the wrapper's landing lock, taken without waiti
 held lock, or a pin merge recorded since the first scan, is `WAIT`, the source `PARTIAL`. A `landed.log` line written by hand between the second
 read point and the merge request cannot be excluded; the third read point then blocks with
 everything kept.
+
+The record's states (crates/gh/src/intent.rs, the table on hgl-ai#123): none; an
+intent, new (written by this attempt, no request of it may be in); an intent, sent (a
+request got no answer or was accepted; never cleared), with `uuid` only when its first
+request was accepted, recorded before it is polled; merged. `by` is its owner,
+`controller` or `coordinator` (a record without it is the controller's); only the owner
+sends the merge request, writes the merge and runs the steps after it. The controller
+takes over the coordinator's intent at the head it lands (`by` only) on entry, before its
+gate; a takeover not written stops it. Never the reverse. Another lander's merged landing
+is `BLOCKED` before any GitHub call; a merge with no record and no `landed.log` line is
+adopted by the controller's commands only. Only a 4xx answer read to the merge request is
+a refusal, its status as `gh` reports GitHub's; only HTTP 409 naming this head adopts a
+pending request, and only as pending (its poll gives its result). EOF, a timeout, 5xx or
+an unclear status makes the intent sent; a queued request is not a failure. A refusal
+deletes the intent only when it is this attempt's and not sent, or when GitHub failed the
+very request it records; an intent from an earlier attempt, or one whose earlier request
+got no answer, is kept. Refused credentials and a rate limit (HTTP 429 included), on the
+request or its poll, go to the caller with the intent kept. An intent at a pull request
+merged otherwise or closed, with nothing claimed, or open at another head, is obsolete:
+any lander deletes it, on entry or after the request. A pull request read without
+`state`, `merged`, `base.ref` or `head.sha`, or merged and not closed, is a failed read,
+never evidence; so is a comparison without its `files` list.
+
+Every record write is fenced by the landing lock (above): a record changed by another
+holder stops the attempt, the record as it is. A record the hub's claims disagree with, or
+one that cannot be read, is never deleted or rewritten by a tool. Every GitHub call a
+landing makes under its lock, reads included, comes after the lease is confirmed and the
+hold read (crates/gh/src/guard.rs); a hold raised or a lease lost after that check does not
+stop the one call that follows. A call the check stops is a failed read, so the result is
+`PARTIAL` when a merge is evidenced and `HOLD` otherwise. Hub writes are not held, since they
+record what GitHub answered (`sent`, `uuid`, the merge, a step). An intent read from the
+store is treated as sent. Row 2 (delete after a refusal) applies only to the intent this
+invocation wrote, after its own first request got a 4xx. Row 6 applies only when a poll of
+the recorded id said failed and the read after it shows the pull request open; a later
+request's answer naming that id is not a poll. A pin source's intent owes the pins (`pins`,
+from configuration, whatever the command). `PINS` is marked only on evidence read from
+GitHub: the wrapper's `main` pins the repository at the record's merge or a descendant.
+A record is retired only when it says it may go: its merge set, every step done, and
+`PINS` when it owes the pins. `gh land --no-pins` and `gh merge-if-clean` on a pin source
+keep the record and report "pins owed", which is not a failure. `gh pins sync`, once the pins are
+current or landed, takes each such repository's lock in turn, marks `PINS` on the
+evidence and retires the record; `gh land` does the same through it. The scan takes no
+intent over and skips another lander's merged landing whose recorded `branch` is not a pin
+branch.
 
 Each step after the merge (`landed.log`, `main`, the `landed` notes, the comment;
 then, for `gh land`, the pins) is recorded in `landing.<repo>.<pr>` as it is done.

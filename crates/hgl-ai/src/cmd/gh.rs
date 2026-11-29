@@ -205,6 +205,8 @@ impl GateArgs {
                 merge_until: None,
                 // The landing sets it from its options.
                 after: Default::default(),
+                // The controller's commands.
+                by: hgl_ai_gh::intent::Lander::Controller,
             },
             closes: self.closes,
             what: self.what.clone(),
@@ -367,6 +369,7 @@ pub(crate) fn lift(e: hgl_ai_gh::Error) -> anyhow::Error {
     match e {
         hgl_ai_gh::Error::Bus(b) => b.into(),
         hgl_ai_gh::Error::Locked(m) | hgl_ai_gh::Error::LeaseLost(m) => NotReady(m).into(),
+        e @ hgl_ai_gh::Error::Held { .. } => NotReady(e.to_string()).into(),
         other => other.into(),
     }
 }
@@ -375,9 +378,9 @@ pub(crate) fn lift(e: hgl_ai_gh::Error) -> anyhow::Error {
 fn bot_error(e: hgl_ai_gh::Error) -> anyhow::Error {
     match e {
         hgl_ai_gh::Error::Bus(b) => b.into(),
-        hgl_ai_gh::Error::Locked(_) | hgl_ai_gh::Error::LeaseLost(_) => {
-            NotReady("bot request deferred".into()).into()
-        }
+        hgl_ai_gh::Error::Locked(_)
+        | hgl_ai_gh::Error::LeaseLost(_)
+        | hgl_ai_gh::Error::Held { .. } => NotReady("bot request deferred".into()).into(),
         _ => anyhow::anyhow!("bot request failed; check GitHub access and the PR state"),
     }
 }
@@ -453,6 +456,14 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         GhCli::default()
     } else if matches!(*args.cmd, Cmd::Coord { .. }) {
         // The coordinator can deliver durable alerts even when GitHub auth fails.
+        configured_gh(&cfg)?
+    } else if matches!(
+        *args.cmd,
+        Cmd::Land(_) | Cmd::MergeIfClean(_) | Cmd::Pins { .. }
+    ) {
+        // A landing's preflight (the hold, another lander's merged landing) comes before any
+        // GitHub call, `gh auth status` included; refused credentials surface at the first
+        // call after it.
         configured_gh(&cfg)?
     } else {
         gh_client(&cfg).await?

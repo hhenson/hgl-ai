@@ -704,7 +704,8 @@ impl Config {
         }
         self.controller()?;
         github::validate_pins(&self.github.pins).map_err(ConfigError::Invalid)?;
-        github::validate_gates(&self.github.gate).map_err(ConfigError::Invalid)?;
+        github::validate_gates(&self.github.gate, &self.github.spec_repos)
+            .map_err(ConfigError::Invalid)?;
         if !parse_duration(&self.github.controller_inbox_overdue).is_some_and(|d| !d.is_zero()) {
             return Err(ConfigError::Invalid(
                 "github.controller_inbox_overdue: expected a positive duration".into(),

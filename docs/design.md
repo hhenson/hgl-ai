@@ -166,7 +166,7 @@ relax_required = ["lint", "test (ubuntu-latest)", "cpp (plain, runtime and core)
 [github.gate.hgl-ai]
 checks = ["lint", "lint (macos-latest)", "test (ubuntu-latest)", "test (macos-latest)"]
 # coordinator_lands = true             # explicit opt-in, default false in every repository;
-                                       # refused for hgl_spec, hgl_core in any case (owner merges)
+                                       # refused for hgl_spec, hgl_core and spec_repos (owner merges)
 # tier3_paths defaults to the built-in hgl-ai prefix list. Set it to replace that list.
 # tier3_new_exceptions = ["crates/gh/tests/example.rs"]  # clear an exact new path
 

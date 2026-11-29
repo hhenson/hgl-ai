@@ -14,6 +14,7 @@
 //! | [`builds`] | the gate builds that write the local build verdicts (BUILD-15) |
 //! | [`land`] | `gh land`: the gate in a loop, then `main`, `landed.log`, `landed` notes, pins |
 //! | [`progress`] | `HGL_STATE/landing.<repo>.<pr>`: what a landing has done, so a retry resumes |
+//! | [`intent`] | the landing record's states: the only writer of `landing.<repo>.<pr>` |
 //! | [`pins`] | `gh pins sync`: the wrapper's submodule pins |
 //! | [`release`] | `gh release watch`: every workflow run on a commit |
 //! | [`tap`] | `gh tap release`, `gh tap formula`: the Homebrew tap |
@@ -27,13 +28,15 @@ pub mod candidates;
 pub mod coord;
 pub mod exec;
 pub mod gate;
+pub mod guard;
 mod intake;
+pub mod intent;
 pub mod land;
 pub mod landing;
 pub mod lock;
 pub mod merge;
 pub mod pins;
-pub mod progress;
+pub use intent::progress;
 pub mod release;
 pub mod routing;
 pub mod state;
@@ -64,6 +67,9 @@ pub enum Error {
     /// The landing lock expired or was taken while held; the landing stopped.
     #[error("{0}")]
     LeaseLost(String),
+    /// `HGL_STATE/hold` holds (ROLE-19): the write named was not made ([`guard::Guard`]).
+    #[error("hold until {until}; stopped before {before}")]
+    Held { until: String, before: String },
     /// `gh` is missing or not signed in; waiting does not change it.
     #[error("{0}")]
     Auth(String),
@@ -276,10 +282,10 @@ impl Settings {
     }
 
     /// Whether the coordinator lands `repo`'s pull requests (`[github.gate.<repo>]
-    /// coordinator_lands`). Never for a repository the owner merges, whatever the
-    /// configuration says.
+    /// coordinator_lands`). Never for a repository the owner merges (a specification
+    /// repository, `github.spec_repos` included), whatever the configuration says.
     pub fn coordinator_lands(&self, repo: &str) -> bool {
-        !hgl_ai_config::github::owner_merged(repo)
+        !hgl_ai_config::github::owner_merged(repo, &self.spec_repos)
             && self.gates.get(repo).is_some_and(|g| g.coordinator_lands)
     }
 

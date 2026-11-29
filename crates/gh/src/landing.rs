@@ -14,17 +14,19 @@
 //! | 0a | a read failed, and a merge is evidenced (reported merged, or read merged as intended) | | | PARTIAL |
 //! | 0b | a read failed, otherwise | | | the error |
 //! | 1 | any | record unreadable, or `C` has two commits | | BLOCKED |
-//! | 2 | merged at another head or base | | | BLOCKED |
+//! | 2 | merged at another head or base | | | BLOCKED (OBSOLETE with `C` empty) |
 //! | 3 | merged as intended, no merge commit shown | | any, refused too | WAIT |
 //! | 4 | merged as intended at `m` | `C` empty or `{m}` | | CONFIRMED |
 //! | 5 | merged as intended at `m` | `C` names another | | BLOCKED |
 //! | 6 | not merged | `C` not empty | | BLOCKED |
-//! | 7 | closed, not merged | `C` empty | | BLOCKED |
+//! | 7 | closed, not merged | `C` empty | | BLOCKED (OBSOLETE) |
 //! | 8 | open | `C` empty | not sent | MERGE |
 //! | 9 | open | `C` empty | refused | REFUSED (BLOCKED; its intent goes) |
 //! | 10 | open | `C` empty | no answer, accepted, reported merged | WAIT |
 //!
-//! Every verdict but CONFIRMED, MERGE and REFUSED keeps every record as it is.
+//! Every verdict but CONFIRMED, MERGE, REFUSED and OBSOLETE keeps every record as it is;
+//! what those do to the record is [`crate::intent`]'s (OBSOLETE: nothing can merge from an
+//! intent, so any lander deletes it, the intent's row 8).
 
 use hgl_ai_bus::Bus;
 
@@ -94,9 +96,12 @@ pub enum Verdict {
     Merge(Pr),
     /// Not yet: tried again (rules 3, 10).
     Wait(String),
-    /// GitHub and the hub disagree, or it is closed, or merged otherwise: every record kept
-    /// (rules 1, 2, 5, 6, 7).
+    /// GitHub and the hub disagree, or merged otherwise with a merge claimed: every record
+    /// kept (rules 1, 2, 5, 6).
     Blocked(String),
+    /// Merged otherwise, or closed, nothing claimed (rules 2, 7): BLOCKED, and nothing can
+    /// merge from an intent at it (the intent's row 8).
+    Obsolete(String),
     /// The merge request was refused, the pull request open, nothing claimed: its intent
     /// goes (rule 9).
     Refused(String),
@@ -127,7 +132,7 @@ impl Verdict {
         let line = |why: &str, word: &str| format!("{repo} #{number}: {why} {word}");
         match self {
             Verdict::Wait(why) => Ok(Outcome::new(Kind::Wait, line(&why, "WAIT"), true, head)),
-            Verdict::Blocked(why) => Ok(Outcome::new(
+            Verdict::Blocked(why) | Verdict::Obsolete(why) => Ok(Outcome::new(
                 Kind::Blocked,
                 line(&why, "BLOCKED"),
                 false,
@@ -170,15 +175,19 @@ pub async fn assess<G: Gh>(
 ) -> Assessed {
     let pr = gate::fetch_pr(gh, s, repo, number).await;
     let shown = pr.as_ref().ok().cloned();
+    let (verdict, record) = assess_read(bus, repo, number, asked, pr, Put::NotSent).await;
     Assessed {
-        verdict: assess_read(bus, repo, number, asked, pr, Put::NotSent).await,
+        verdict,
         pr: shown,
+        record,
     }
 }
 
 /// A read point given the pull request read there (or its error): the record and
 /// `landed.log` read now, then the verdict, nothing between. Without the hub (a dry run
-/// without it), nothing claimed is known.
+/// without it), nothing claimed is known. Also the record the verdict was made on, when it
+/// could be read. A change decided on it is fenced by the landing lock: a record another
+/// holder wrote since makes the change fail, not apply to it.
 pub async fn assess_read(
     bus: Option<&Bus>,
     repo: &str,
@@ -186,7 +195,7 @@ pub async fn assess_read(
     asked: &str,
     pr: Result<Pr>,
     put: Put,
-) -> Verdict {
+) -> (Verdict, Option<Progress>) {
     let (record, logged) = match bus {
         Some(b) => (
             progress::read(b, repo, number).await,
@@ -194,14 +203,16 @@ pub async fn assess_read(
         ),
         None => (Ok(None), Ok(Vec::new())),
     };
-    verdict(pr, record, logged, asked, put)
+    let read = record.as_ref().ok().cloned().flatten();
+    (verdict(pr, record, logged, asked, put), read)
 }
 
-/// [`assess`]'s verdict, and the pull request it read, if it could.
+/// [`assess`]'s verdict, the pull request it read, if it could, and the record.
 #[derive(Debug)]
 pub struct Assessed {
     pub verdict: Verdict,
     pub pr: Option<Pr>,
+    pub record: Option<Progress>,
 }
 
 /// The merge commits of `landed.log`'s lines for `repo #number`, oldest first.
@@ -290,14 +301,20 @@ pub fn verdict(
     let intended = intended_of(&record);
     let merge = pr.merge_commit.clone().filter(|m| !m.is_empty());
     if pr.merged {
-        // Rule 2: merged, but not as intended.
+        // Rule 2: merged, but not as intended. Nothing claimed: an intent at it is
+        // obsolete.
         if !merged_as_intended(&pr, &intended) {
-            return Verdict::Blocked(format!(
+            let why = format!(
                 "merged at {} into {}, not as intended at {} into main",
                 short(&pr.head),
                 pr.base,
                 short(&intended)
-            ));
+            );
+            return if claimed.is_empty() {
+                Verdict::Obsolete(why)
+            } else {
+                Verdict::Blocked(format!("{why}; the hub has it as {}", names(&claimed)))
+            };
         }
         let Some(m) = merge else {
             // Rule 3: merged as intended, its merge commit not shown yet; whatever the
@@ -338,9 +355,28 @@ pub fn verdict(
             names(&claimed)
         ));
     }
-    // Rule 7: closed, not merged.
+    // Rule 7: closed, not merged; GitHub says so (a state it does not give is no
+    // evidence: the read failed, rule 0b).
+    if pr.state == "closed" {
+        return Verdict::Obsolete("closed and not merged".into());
+    }
     if pr.state != "open" {
-        return Verdict::Blocked(format!("{} and not merged", pr.state));
+        return Verdict::Unread(Error::Response {
+            what: "pull request".into(),
+            msg: format!(
+                "state {:?}, neither open nor closed",
+                pr.state.chars().take(20).collect::<String>()
+            ),
+        });
+    }
+    // After a merge request: open at another head than the one intended, the request (for
+    // the intended head) cannot merge it: obsolete (the intent's row 8 at the read back).
+    if put != Put::NotSent && !pr.head.eq_ignore_ascii_case(&intended) {
+        return Verdict::Obsolete(format!(
+            "open at {}, not at the intended {}",
+            short(&pr.head),
+            short(&intended)
+        ));
     }
     match put {
         // Rule 8.
@@ -398,6 +434,7 @@ mod tests {
             Verdict::Merge(_) => "MERGE".into(),
             Verdict::Wait(_) => "WAIT".into(),
             Verdict::Blocked(_) => "BLOCKED".into(),
+            Verdict::Obsolete(_) => "OBSOLETE".into(),
             Verdict::Refused(_) => "REFUSED".into(),
             Verdict::Confirmed(_, Found::Recorded(_)) => "CONFIRMED recorded".into(),
             Verdict::Confirmed(_, Found::Logged) => "CONFIRMED logged".into(),
@@ -480,14 +517,14 @@ mod tests {
                 Put::NotSent,
                 "BLOCKED",
             ),
-            // 2: merged at another head, or into another base.
+            // 2: merged at another head, or into another base; nothing claimed: obsolete.
             (
                 "2 another head",
                 Ok(pr(true, "closed", &other_head, "main", Some(M))),
                 Ok(None),
                 Ok(vec![]),
                 Put::NotSent,
-                "BLOCKED",
+                "OBSOLETE",
             ),
             (
                 "2 another base",
@@ -495,12 +532,28 @@ mod tests {
                 Ok(None),
                 Ok(vec![]),
                 Put::NotSent,
-                "BLOCKED",
+                "OBSOLETE",
             ),
             (
                 "2 the record's head, not the asked one",
                 Ok(merged(Some(M))),
                 Ok(Some(Progress::intent(&other_head))),
+                Ok(vec![]),
+                Put::NotSent,
+                "OBSOLETE",
+            ),
+            (
+                "2 another head, a merge logged",
+                Ok(pr(true, "closed", &other_head, "main", Some(M))),
+                Ok(Some(Progress::intent(HEAD))),
+                Ok(vec![M.into()]),
+                Put::NotSent,
+                "BLOCKED",
+            ),
+            (
+                "2 another base, a merge recorded",
+                Ok(pr(true, "closed", HEAD, "release", Some(M))),
+                Ok(rec(Some(M))),
                 Ok(vec![]),
                 Put::NotSent,
                 "BLOCKED",
@@ -609,10 +662,10 @@ mod tests {
             (
                 "7 closed",
                 Ok(pr(false, "closed", HEAD, "main", None)),
-                Ok(None),
+                Ok(rec(None)),
                 Ok(vec![]),
                 Put::NotSent,
-                "BLOCKED",
+                "OBSOLETE",
             ),
             // 8, 9, 10.
             (

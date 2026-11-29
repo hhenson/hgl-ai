@@ -252,10 +252,46 @@ async fn text_in<G: Gh>(gh: &G, args: Vec<String>, stdin: Option<Vec<u8>>) -> Re
     Err(failure(shown, &out))
 }
 
+/// The HTTP status of GitHub's answer as `gh api` reports a failed run: its own wording,
+/// `HTTP 409: ...` at the start of a line or `... (HTTP 409)` at its end, never a status
+/// quoted inside a message. `None` when no line says one, or when the lines disagree
+/// (`HTTP 503: upstream returned HTTP 404`: 503), as for EOF, a timeout or a run that did
+/// not reach GitHub: no answer read.
+pub fn http_status(stderr: &str) -> Option<u16> {
+    let code = |t: &str| -> Option<u16> {
+        let d = t.get(..3)?;
+        (d.bytes().all(|c| c.is_ascii_digit())).then(|| d.parse().ok())?
+    };
+    let mut found: Option<u16> = None;
+    for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let lead = line
+            .strip_prefix("HTTP ")
+            .filter(|r| r.as_bytes().get(3).is_none_or(|c| matches!(c, b':' | b' ')))
+            .and_then(code);
+        let tail = line
+            .strip_suffix(')')
+            .and_then(|l| l.len().checked_sub(9).map(|i| (l, i)))
+            .and_then(|(l, i)| l.get(i..))
+            .and_then(|t| t.strip_prefix("(HTTP "))
+            .and_then(code);
+        let here = match (lead, tail) {
+            (Some(a), Some(b)) if a != b => return None,
+            (a, b) => a.or(b),
+        };
+        match (found, here) {
+            (Some(f), Some(h)) if f != h => return None,
+            (None, h) => found = h,
+            _ => {}
+        }
+    }
+    found
+}
+
 /// The error for a failed run: a rate limit, refused credentials, or the command's message.
 pub(crate) fn failure(shown: String, out: &Output) -> Error {
     let msg = first_lines(&format!("{}\n{}", out.stderr, out.stdout));
-    if is_rate_limit_text(&msg) {
+    // HTTP 429 is a rate limit whatever its message says (r5 on #241, round 2, finding 9).
+    if is_rate_limit_text(&msg) || http_status(&out.stderr) == Some(429) {
         return Error::RateLimited(msg);
     }
     if is_auth_text(&msg) {

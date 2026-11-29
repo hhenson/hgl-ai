@@ -725,7 +725,8 @@ async fn a_merge_without_a_record_is_adopted_only_as_asked() {
 }
 
 /// hgl-ai#123, part 1, `pins::unfinished`: a pin landing record is finished only when the
-/// pin pull request is merged as the record intended: its head, into `main`.
+/// pin pull request is merged as the record intended: its head, into `main`. Part 2, row 8:
+/// merged otherwise, the intent is obsolete and goes; the sync stops this time.
 #[tokio::test]
 async fn a_pin_record_merged_otherwise_is_not_unfinished() {
     let Some(h) = hub() else { return };
@@ -744,7 +745,10 @@ async fn a_pin_record_merged_otherwise_is_not_unfinished() {
     .unwrap();
     let gh = pins_current_gh(60, pin_merge);
     assert_eq!(
-        crate::pins::unfinished(&gh, &s, &b).await.unwrap().landings,
+        crate::pins::unfinished(&gh, &s, &b, None)
+            .await
+            .unwrap()
+            .landings,
         [(60, head.clone())],
         "merged as intended"
     );
@@ -767,9 +771,41 @@ async fn a_pin_record_merged_otherwise_is_not_unfinished() {
             assert!(r.1.stdout.contains(&from), "{what}: the fixture's form");
             r.1.stdout = r.1.stdout.replace(&from, &to);
         }
-        let u = crate::pins::unfinished(&gh, &s, &b).await.unwrap();
+        store::put_latest(
+            &b,
+            &crate::progress::key("hgl-project", 60),
+            &serde_json::to_string(&rec).unwrap(),
+        )
+        .await
+        .unwrap();
+        // Without the wrapper's lock the scan reads only (r5 on #241, finding 2).
+        let u = crate::pins::unfinished(&gh, &s, &b, None).await.unwrap();
         assert!(u.landings.is_empty(), "{what}");
         assert!(u.stopped.is_some(), "{what}: {u:?}");
+        assert_eq!(u.obsolete, [60], "{what}");
+        assert!(
+            crate::progress::read(&b, "hgl-project", 60)
+                .await
+                .unwrap()
+                .is_some(),
+            "{what}: kept without the lock"
+        );
+        let lock = crate::lock::LandLock::acquire(&b, "hgl-project", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        let u = crate::pins::unfinished(&gh, &s, &b, Some(&lock))
+            .await
+            .unwrap();
+        lock.release().await;
+        assert!(u.landings.is_empty(), "{what}");
+        assert!(u.stopped.is_some(), "{what}: {u:?}");
+        assert!(
+            crate::progress::read(&b, "hgl-project", 60)
+                .await
+                .unwrap()
+                .is_none(),
+            "{what}: obsolete, deleted"
+        );
     }
 }
 
@@ -1917,7 +1953,10 @@ async fn record_exists_reports_any_landing_record() {
     );
     put(
         7,
-        crate::progress::Progress::merged(&crate::landing::LandedMerge::for_test(HEAD, MERGE)),
+        crate::progress::Progress::merged(
+            &crate::landing::LandedMerge::for_test(HEAD, MERGE),
+            crate::intent::Lander::Controller,
+        ),
     )
     .await;
     assert!(exists(7).await.unwrap(), "a merged record");

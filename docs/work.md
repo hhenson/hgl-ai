@@ -68,8 +68,8 @@ findings, and a `done` note.
   `Approved` naming another head cleared it; failing such a comment, of the latest `ready`
   note at that exact head after any clearing comment. Where
   `[github.gate.<repo>] coordinator_lands` opts in (explicit configuration only), the
-  coordinator takes them as landing candidates in this order; it is never on for `hgl_spec`
-  or `hgl_core`.
+  coordinator takes them as landing candidates in this order; it is never on for `hgl_spec`,
+  `hgl_core` or a repository in `github.spec_repos`.
   On hgl-ai a clean reviewer receipt carries through merges of `main` with no
   conflict outside documentation files, once the checks and review bot pass at the
   new head (ROLE-10, ROLE-11). Nobody re-reviews such a merge. A conflict resolved in

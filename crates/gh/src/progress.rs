@@ -4,11 +4,12 @@
 //! that is tried again and finds the pull request merged resumes from here, so a failure
 //! after the merge never leaves `landed.log`, `main`, the `landed` notes, the comment or the
 //! pins undone while the command reports success. The record is deleted once every step
-//! is done.
+//! is done. Only [`crate::intent`] writes or deletes it, by the intent's state table.
 
 use hgl_ai_bus::Bus;
 use serde::{Deserialize, Serialize};
 
+use super::Lander;
 use crate::gate::LandedMerge;
 use crate::lock::LandLock;
 #[cfg(test)]
@@ -34,6 +35,26 @@ pub struct Progress {
     /// Steps done, from the list above.
     #[serde(default)]
     pub done: Vec<String>,
+    /// The landing's owner: only it runs the merge request and the steps after it. A record
+    /// that does not say is the controller's (it landed alone before the coordinator).
+    #[serde(default)]
+    pub by: Lander,
+    /// A merge request of this intent got no answer or was accepted: it may be in, so no
+    /// later refusal deletes the intent (the addendum's row 2a). Never cleared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sent: bool,
+    /// The id GitHub gave the accepted request, to poll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    /// The pull request's branch when the intent was written: a scan of records tells a
+    /// pin landing from another without a GitHub read (row 16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The landing raises the wrapper's pins after its steps: the record is not retired
+    /// before they are ([`crate::intent::retire`]), by any command. Written under the
+    /// landing lock before it is let go for the pins.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pins: bool,
     /// `created_at` of the `landed` notes, so a resend carries the same message ids and the
     /// hub drops the copies (PROTO-9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,20 +63,32 @@ pub struct Progress {
 }
 
 impl Progress {
-    /// The intent of a landing about to merge at `head`: no merge yet.
-    pub fn intent(head: &str) -> Progress {
+    /// The intent of a landing by `by` about to merge at `head`: no merge yet, no request
+    /// sent.
+    pub fn intent_by(head: &str, by: Lander) -> Progress {
         Progress {
             head: head.to_string(),
             merge: None,
             done: Vec::new(),
+            by,
+            sent: false,
+            uuid: None,
+            branch: None,
+            pins: false,
             notes_at: None,
             updated_at: hgl_ai_proto::utc_now_stamp(),
         }
     }
 
-    /// The record of a merge GitHub showed as intended.
-    pub fn merged(m: &LandedMerge) -> Progress {
-        let mut p = Progress::intent(m.head());
+    /// [`Progress::intent_by`] the controller.
+    #[cfg(test)]
+    pub(crate) fn intent(head: &str) -> Progress {
+        Progress::intent_by(head, Lander::Controller)
+    }
+
+    /// The record of a merge GitHub showed as intended, the landing `by`'s.
+    pub fn merged(m: &LandedMerge, by: Lander) -> Progress {
+        let mut p = Progress::intent_by(m.head(), by);
         p.set_merged(m);
         p
     }
@@ -81,6 +114,13 @@ impl Progress {
         p
     }
 
+    /// The same record, `by`'s.
+    #[cfg(test)]
+    pub(crate) fn of(mut self, by: Lander) -> Progress {
+        self.by = by;
+        self
+    }
+
     pub fn has(&self, step: &str) -> bool {
         self.done.iter().any(|d| d == step)
     }
@@ -98,24 +138,19 @@ pub fn key(repo: &str, pr: u64) -> String {
     format!("landing.{repo}.{pr}")
 }
 
-/// Whether any landing record exists for `repo` #`pr`: an intent, a merged record, or one
-/// that cannot be read, its bytes UTF-8 or not ([`Bus::state_exists`], not decoded). Reads
-/// that key only and changes nothing; only a store failure is `Err`. A train refuses to
-/// remove a car while a landing of it may be in flight.
-pub async fn record_exists(bus: &Bus, repo: &str, pr: u64) -> Result<bool> {
-    Ok(bus.state_exists(&key(repo, pr)).await?)
-}
-
 pub async fn read(bus: &Bus, repo: &str, pr: u64) -> Result<Option<Progress>> {
+    #[cfg(test)]
+    fault(bus, "read").await?;
     let Some(e) = bus.state_get(&key(repo, pr)).await? else {
         return Ok(None);
     };
     match serde_json::from_str(&e.value) {
         Ok(p) => Ok(Some(p)),
         Err(err) => {
-            // Unreadable: treat as a landing whose steps are not known done.
+            // Unreadable: a record with no head, never evidence and never deleted by a
+            // tool (the intent's row 17): the verdict is BLOCKED.
             tracing::warn!(
-                "{}: unreadable landing record ({err}); resuming every step",
+                "{}: unreadable landing record ({err}); left as it is",
                 key(repo, pr)
             );
             Ok(Some(Progress::default()))
@@ -123,31 +158,70 @@ pub async fn read(bus: &Bus, repo: &str, pr: u64) -> Result<Option<Progress>> {
     }
 }
 
+/// Whether any landing record exists for `repo` #`pr`: an intent, a merged record, or one
+/// that cannot be read, its bytes UTF-8 or not ([`Bus::state_exists`], not decoded). Reads
+/// that key only and changes nothing; only a store failure is `Err`.
+pub async fn record_exists(bus: &Bus, repo: &str, pr: u64) -> Result<bool> {
+    Ok(bus.state_exists(&key(repo, pr)).await?)
+}
+
 /// Write the record, fenced by the landing lock ([`LandLock::record_write`]): refused once
 /// another holder's epoch (or any other write under `landing.<repo>.`) came since this
-/// holder's last write.
-pub async fn write(bus: &Bus, lock: &LandLock, repo: &str, pr: u64, p: &Progress) -> Result<()> {
+/// holder's last write. Only [`crate::intent`] calls it.
+pub(crate) async fn write(
+    bus: &Bus,
+    lock: &LandLock,
+    repo: &str,
+    pr: u64,
+    p: &Progress,
+) -> Result<()> {
+    #[cfg(test)]
+    fault(
+        bus,
+        if p.merge().is_some() {
+            "merged"
+        } else if p.sent {
+            "sent"
+        } else {
+            "intent"
+        },
+    )
+    .await?;
     let text = serde_json::to_string(p).expect("a landing record encodes");
     lock.record_write(bus, &key(repo, pr), Some(&text)).await
 }
 
-/// Delete the record, fenced (the landing is complete, or its merge was refused).
-pub async fn delete(bus: &Bus, lock: &LandLock, repo: &str, pr: u64) -> Result<()> {
+/// Delete the record, fenced. Only [`crate::intent`] calls it.
+pub(crate) async fn delete(bus: &Bus, lock: &LandLock, repo: &str, pr: u64) -> Result<()> {
     lock.record_write(bus, &key(repo, pr), None).await
+}
+
+/// A test's injected hub failure: `test.fault.<what>` set fails the read or write `what`
+/// once it is reached (`read`; `intent`, `sent`, `merged` writes; `step` writes).
+#[cfg(test)]
+pub(crate) async fn fault(bus: &Bus, what: &str) -> Result<()> {
+    if bus
+        .state_get(&format!("test.fault.{what}"))
+        .await?
+        .is_some()
+    {
+        return Err(crate::Error::Invalid(format!("injected {what} failure")));
+    }
+    Ok(())
+}
+
+/// A blind write, for a test to set the hub up.
+#[cfg(test)]
+pub(crate) async fn put_for_test(bus: &Bus, repo: &str, pr: u64, p: &Progress) -> Result<()> {
+    let text = serde_json::to_string(p).expect("a landing record encodes");
+    store::put_latest(bus, &key(repo, pr), &text).await?;
+    Ok(())
 }
 
 /// A blind delete, for a test to set the hub up.
 #[cfg(test)]
 pub(crate) async fn delete_for_test(bus: &Bus, repo: &str, pr: u64) -> Result<()> {
     bus.state_del(&key(repo, pr)).await?;
-    Ok(())
-}
-
-/// A blind write, for a test to set the hub up (a record another process left).
-#[cfg(test)]
-pub(crate) async fn put_for_test(bus: &Bus, repo: &str, pr: u64, p: &Progress) -> Result<()> {
-    let text = serde_json::to_string(p).expect("a landing record encodes");
-    store::put_latest(bus, &key(repo, pr), &text).await?;
     Ok(())
 }
 
@@ -204,6 +278,23 @@ mod tests {
         assert_eq!(p.done, [MAIN]);
         let text = serde_json::to_string(&p).unwrap();
         assert_eq!(serde_json::from_str::<Progress>(&text).unwrap(), p);
+        assert!(text.contains("\"by\":\"controller\""), "{text}");
+        assert!(!text.contains("sent") && !text.contains("uuid"), "{text}");
+        // A record written before `by`, `sent` and `uuid`: the controller's, not sent.
+        let old: Progress =
+            serde_json::from_str("{\"head\":\"h\",\"done\":[],\"updated_at\":\"t\"}").unwrap();
+        assert_eq!(
+            (old.by, old.sent, old.uuid),
+            (Lander::Controller, false, None)
+        );
+        let mut c = Progress::intent_by("h", Lander::Coordinator);
+        c.sent = true;
+        c.uuid = Some("u-1".into());
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(text.contains("\"by\":\"coordinator\"") && text.contains("\"sent\":true"));
+        assert_eq!(serde_json::from_str::<Progress>(&text).unwrap(), c);
+        // An owner this does not know: unreadable, not taken for the controller's.
+        assert!(serde_json::from_str::<Progress>(&text.replace("coordinator", "x")).is_err());
         assert!(hgl_ai_proto::check_state_key(&key("hgl-compiler", 1037)).is_ok());
         let log = "20260105T120000Z alpha #7 m7\n20260105T120100Z alpha #70 m70\n";
         assert!(log_has(log, "alpha", 7, None));

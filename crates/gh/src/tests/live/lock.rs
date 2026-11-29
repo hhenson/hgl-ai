@@ -152,17 +152,18 @@ async fn a_lost_landing_lock_stops_the_landing() {
         "the landing lock lock.land.alpha is no longer ours (it expired or another holder took it); stopped before merging alpha #7"
     );
 
-    // The gate would merge; the lost lock stops it before the merge call.
+    // The gate would merge; the lost lock stops it before its first GitHub call (the fencing
+    // design's I4: every call under the lock, reads included, after the check).
     let s = without_receipts(settings(), &["alpha"]);
     let gh = mergeable();
     let o = land::LandOpts::default();
     let r = land::merge_locked(&gh, &s, &a, "alpha", 7, HEAD, &o, &held).await;
     assert!(
-        matches!(&r, Err(Error::LeaseLost(m)) if m.ends_with("stopped before merging alpha #7")),
+        matches!(&r, Err(Error::LeaseLost(m)) if m.contains("stopped before `gh api repos/hhenson/alpha/pulls/7`")),
         "{:?}",
         r.err()
     );
-    assert!(gh.calls().iter().any(|c| c.contains("pulls/7")));
+    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
     assert!(
         !gh.calls().iter().any(|c| c.contains("/merge")),
         "{:?}",
@@ -179,16 +180,10 @@ async fn a_lost_landing_lock_stops_the_landing() {
         &gh, &s, &a, "alpha", 7, &merged, &m, &o, &held, &mut p, &mut lines,
     )
     .await;
-    match r {
-        Err(Error::LeaseLost(m)) => assert!(
-            m.ends_with(
-                "stopped before writing landed.log: alpha #7 is merged at 01e99ea5; landed.log, main and the landed notes are not written"
-            ),
-            "{m}"
-        ),
-        other => panic!("{:?}", other.err()),
-    }
-    assert!(a.state_get(state::KEY_LANDED).await.unwrap().is_none());
+    // The fencing design: `landed.log` is not fenced (a line from a confirmed merge is true
+    // whoever writes it); the record's first write after it is, and stops the landing,
+    // before `main` and any GitHub call.
+    assert!(matches!(r, Err(Error::LeaseLost(_))), "{:?}", r.err());
     assert!(a.state_get(state::KEY_MAIN).await.unwrap().is_none());
     assert!(gh.calls().is_empty(), "{:?}", gh.calls());
     held.release().await;
