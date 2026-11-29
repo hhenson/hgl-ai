@@ -95,6 +95,14 @@ pub fn key(repo: &str, pr: u64) -> String {
     format!("landing.{repo}.{pr}")
 }
 
+/// Whether any landing record exists for `repo` #`pr`: an intent, a merged record, or one
+/// that cannot be read, its bytes UTF-8 or not ([`Bus::state_exists`], not decoded). Reads
+/// that key only and changes nothing; only a store failure is `Err`. A train refuses to
+/// remove a car while a landing of it may be in flight.
+pub async fn record_exists(bus: &Bus, repo: &str, pr: u64) -> Result<bool> {
+    Ok(bus.state_exists(&key(repo, pr)).await?)
+}
+
 pub async fn read(bus: &Bus, repo: &str, pr: u64) -> Result<Option<Progress>> {
     let Some(e) = bus.state_get(&key(repo, pr)).await? else {
         return Ok(None);
