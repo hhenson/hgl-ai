@@ -83,6 +83,7 @@ async fn dropping_a_car_marks_only_following_cars_and_refuses_pending() {
         .await
         .unwrap();
     lock.release().await;
+    assert!(train::drop_car(&b, "alpha", 1, false).await.is_err());
     assert!(train::drop_car(&b, "alpha", 2, true).await.unwrap());
     assert_eq!(train::read(&b, "alpha").await.unwrap().train.cars.len(), 3);
     assert!(train::drop_car(&b, "alpha", 2, false).await.unwrap());
@@ -745,4 +746,19 @@ async fn driver_reports_built_car_without_writes() {
     assert_eq!(lines, ["#7: built"]);
     assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
     lock.release().await;
+}
+
+#[tokio::test]
+async fn train_step_does_not_call_github_while_held() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos.push("alpha".into());
+    store::put_latest(&b, state::KEY_HOLD, "waiting for rate limit")
+        .await
+        .unwrap();
+    let gh = FakeGh::default();
+    let result = train::step(&gh, &s, &b, "alpha", "unused", false).await;
+    assert!(matches!(result, Err(Error::Locked(_))));
+    assert!(gh.calls().is_empty());
 }

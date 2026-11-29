@@ -44,10 +44,14 @@ enum Cmd {
     /// Land a pull request: the gate until it decides, then `main`, `landed.log`, notes and pins.
     /// A pull request an earlier attempt merged has the steps it left finished.
     Land(LandArgs),
-    /// Inspect or drop a car from the landing train.
+    /// Build the landing train, or inspect or drop a car.
     Train {
+        /// Repository to advance.
+        repo: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
         #[command(subcommand)]
-        cmd: TrainCmd,
+        cmd: Option<TrainCmd>,
     },
     /// The wrapper's submodule pins.
     Pins {
@@ -649,10 +653,27 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             };
             report(ctx, l.map_err(lift)?)
         }
-        Cmd::Train { cmd } => {
+        Cmd::Train { repo, dry_run, cmd } => {
             let bus = Bus::connect(&cfg).await?;
             match cmd {
-                TrainCmd::Status { repo } => {
+                None => {
+                    let repo = repo
+                        .ok_or_else(|| anyhow::anyhow!("give a repository or train subcommand"))?;
+                    let url = cfg.github.clone_url_for(&repo);
+                    let lines = if dry_run {
+                        hgl_ai_gh::train::step(&ReadOnly(gh), &s, &bus, &repo, &url, true).await
+                    } else {
+                        hgl_ai_gh::train::step(&gh, &s, &bus, &repo, &url, false).await
+                    }
+                    .map_err(lift)?;
+                    if lines.is_empty() {
+                        println!("{repo}: train is empty");
+                    }
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Some(TrainCmd::Status { repo }) => {
                     let lines = hgl_ai_gh::train::status(&ReadOnly(gh), &s, &bus, &repo)
                         .await
                         .map_err(lift)?;
@@ -663,7 +684,7 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         println!("{line}");
                     }
                 }
-                TrainCmd::Drop { repo, pr, dry_run } => {
+                Some(TrainCmd::Drop { repo, pr, dry_run }) => {
                     if !hgl_ai_gh::train::drop_car(&bus, &repo, pr, dry_run)
                         .await
                         .map_err(lift)?

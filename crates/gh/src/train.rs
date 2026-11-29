@@ -440,6 +440,11 @@ pub async fn merge_car<G: crate::exec::Gh>(
     {
         return Err(Error::Invalid("train heads changed before merge".into()));
     }
+    if crate::intent::hold_now(bus).await?.is_some() {
+        return Err(Error::Locked(
+            "train deferred while GitHub is on hold".into(),
+        ));
+    }
     lock.confirm("train merge").await?;
     let result = exec::write_json(gh, "POST", &format!("repos/{}/merges", settings.full(repo)), &serde_json::json!({"base":pr.branch,"head":ahead,"commit_message":format!("Train merge for #{} (own {})",car.pr,car.own)})).await?;
     let sha = result
@@ -553,6 +558,11 @@ pub async fn rebuild_reset<G: crate::exec::Gh>(
             tree: None,
         });
         write(bus, repo, lock, snapshot).await?;
+    }
+    if crate::intent::hold_now(bus).await?.is_some() {
+        return Err(Error::Locked(
+            "train deferred while GitHub is on hold".into(),
+        ));
     }
     lock.confirm("train branch reset").await?;
     history::push_reset(url, &pr.branch, &car.head, &car.own, &car.tool_merges).await?;
@@ -697,6 +707,11 @@ pub async fn sendback<G: crate::exec::Gh>(
                 "train head changed before sendback comment".into(),
             ));
         }
+        if crate::intent::hold_now(bus).await?.is_some() {
+            return Err(Error::Locked(
+                "train deferred while GitHub is on hold".into(),
+            ));
+        }
         lock.confirm("train sendback comment").await?;
         exec::write(
             gh,
@@ -726,6 +741,11 @@ pub async fn sendback<G: crate::exec::Gh>(
         .expect("intent was recorded")
         .notes
     {
+        if crate::intent::hold_now(bus).await?.is_some() {
+            return Err(Error::Locked(
+                "train deferred while GitHub is on hold".into(),
+            ));
+        }
         lock.confirm("train sendback note").await?;
         bus.send(note).await?;
     }
@@ -822,6 +842,11 @@ pub async fn request_review<G: crate::exec::Gh>(
     if latest.head != car.head || latest.state != "open" || latest.draft {
         return Err(Error::Invalid(
             "train head changed before review request".into(),
+        ));
+    }
+    if crate::intent::hold_now(bus).await?.is_some() {
+        return Err(Error::Locked(
+            "train deferred while GitHub is on hold".into(),
         ));
     }
     lock.confirm("train merge-only review note").await?;
@@ -1067,6 +1092,15 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             lines.push(format!("#{}: waiting for author", car.pr));
             break;
         }
+        // A non-retryable gate failure removes a car from consideration before any
+        // branch build. Until notification is available, stop rather than mutate it.
+        if matches!(inspector.inspect(&car).await?, CarGate::Failed(_)) {
+            lines.push(format!(
+                "#{}: gate blocked; removal requires notification",
+                car.pr
+            ));
+            break;
+        }
         let ahead = if index == 0 {
             crate::gate::main_head(gh, settings, repo).await?
         } else {
@@ -1142,6 +1176,174 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
     Ok(lines)
 }
 
+/// Run one non-landing train pass, with the repository landing lock covering all
+/// state reads, decisions, and writes. A dry run takes no lease and writes nothing.
+pub async fn step<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    url: &str,
+    dry_run: bool,
+) -> Result<Vec<String>> {
+    use crate::{bot::NoteState, candidates, coord, gate, lock::holder};
+    use std::time::Duration;
+    key(repo)?;
+    if !settings.train_allowed(repo) {
+        return Err(Error::Invalid(
+            "train is not allowed for this repository".into(),
+        ));
+    }
+    if bus
+        .state_get(crate::state::KEY_HOLD)
+        .await?
+        .is_some_and(|entry| crate::table::hold_active(&entry.value, chrono::Utc::now()))
+    {
+        return Err(Error::Locked(
+            "train deferred while GitHub is on hold".into(),
+        ));
+    }
+    let gate = GateAdapter {
+        gh,
+        settings,
+        bus,
+        repo,
+    };
+    if dry_run {
+        let snapshot = read(bus, repo).await?;
+        let mut lines = Vec::new();
+        if let Some(p) = snapshot.train.pending {
+            lines.push(format!("#{}: pending {:?}", p.pr, p.op));
+            return Ok(lines);
+        }
+        let mut ahead = gate::main_head(gh, settings, repo).await?;
+        for car in snapshot.train.cars {
+            let pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
+            if pr.head != car.head || pr.state != "open" || pr.draft {
+                lines.push(format!("#{}: head or state changed", car.pr));
+                break;
+            }
+            if car.rebuild {
+                lines.push(format!(
+                    "#{}: {}",
+                    car.pr,
+                    if car.unproven {
+                        "would rebuild on top"
+                    } else {
+                        "requires guarded reset"
+                    }
+                ));
+                break;
+            }
+            if car.asked.is_some() {
+                lines.push(format!("#{}: waiting for author", car.pr));
+                break;
+            }
+            let pred = history::predict(url, &car.head, &ahead).await?;
+            match pred {
+                history::Prediction::Contained => lines.push(format!("#{}: built", car.pr)),
+                history::Prediction::Clean(_) => {
+                    lines.push(format!(
+                        "#{}: would merge; following heads depend on its result",
+                        car.pr
+                    ));
+                    break;
+                }
+                history::Prediction::Conflict => {
+                    lines.push(format!("#{}: would send merge-only request", car.pr));
+                    break;
+                }
+            }
+            ahead = car.head;
+        }
+        return Ok(lines);
+    }
+    let lock = LandLock::acquire(bus, repo, &holder(settings, "train"), Duration::ZERO).await?;
+    let result = async {
+        if crate::intent::hold_now(bus).await?.is_some() {
+            return Err(Error::Locked(
+                "train deferred while GitHub is on hold".into(),
+            ));
+        }
+        let mut snapshot = read(bus, repo).await?;
+        if snapshot.train.pending.is_some() {
+            return step_existing(
+                gh,
+                settings,
+                bus,
+                repo,
+                &lock,
+                &mut snapshot,
+                &gate,
+                &[],
+                url,
+                false,
+            )
+            .await;
+        }
+        let (infos, _, unavailable) = coord::round(gh, settings).await?;
+        if unavailable.iter().any(|r| r == repo) {
+            return Err(Error::Invalid(
+                "repository unavailable in coordinator batch".into(),
+            ));
+        }
+        let notes = candidates::read_ready_notes(bus, settings).await?;
+        let mut ready = infos
+            .iter()
+            .filter(|i| i.row.repo == repo && !i.row.draft)
+            .filter_map(|i| {
+                let note = i
+                    .note
+                    .filter(|n| matches!(n, NoteState::Ready | NoteState::Approved))?;
+                Some(candidates::Candidate {
+                    repo: repo.to_string(),
+                    number: i.row.number,
+                    head: i.row.head.clone(),
+                    note,
+                    ready_at: candidates::ready_time(i, &notes)?,
+                    url: i.url.clone(),
+                })
+            })
+            .collect::<Vec<_>>();
+        ready.sort_by_key(|c| c.ready_at);
+        let added = admit(
+            gh,
+            settings,
+            bus,
+            repo,
+            &lock,
+            &mut snapshot,
+            &ready,
+            &gate,
+            false,
+        )
+        .await?;
+        let mut lines = added
+            .into_iter()
+            .map(|n| format!("#{n}: entered train"))
+            .collect::<Vec<_>>();
+        lines.extend(
+            step_existing(
+                gh,
+                settings,
+                bus,
+                repo,
+                &lock,
+                &mut snapshot,
+                &gate,
+                &infos,
+                url,
+                false,
+            )
+            .await?,
+        );
+        Ok(lines)
+    }
+    .await;
+    lock.release().await;
+    result
+}
+
 /// Drop a car and mark every following car for rebuilding. The marks are durable so a
 /// restart cannot accidentally treat a branch containing the dropped car as current.
 pub async fn drop_car(bus: &Bus, repo: &str, pr: u64, dry_run: bool) -> Result<bool> {
@@ -1158,6 +1360,11 @@ pub async fn drop_car(bus: &Bus, repo: &str, pr: u64, dry_run: bool) -> Result<b
         let Some(index) = snapshot.train.cars.iter().position(|car| car.pr == pr) else {
             return Ok(false);
         };
+        if index == 0 {
+            return Err(Error::Invalid(
+                "front car cannot be dropped until its landing state is checked".into(),
+            ));
+        }
         if !dry_run {
             snapshot.train.cars.remove(index);
             for car in &mut snapshot.train.cars[index..] {
@@ -1201,8 +1408,13 @@ pub async fn status<G: crate::exec::Gh>(
         )
         .await?;
         lines.push(format!(
-            "#{}{}: {}",
+            "#{}{}{}: {}",
             car.pr,
+            if car.unproven {
+                " (unproven merge; cannot reset)"
+            } else {
+                ""
+            },
             if car.rebuild {
                 " (rebuild required)"
             } else {

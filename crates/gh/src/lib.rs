@@ -284,6 +284,12 @@ impl Settings {
             && self.gates.get(repo).is_some_and(|g| g.coordinator_lands)
     }
 
+    /// Whether the train is allowed to operate on this configured repository.
+    pub fn train_allowed(&self, repo: &str) -> bool {
+        self.repos.iter().any(|r| r == repo)
+            && !hgl_ai_config::github::owner_merged(repo, &self.spec_repos)
+    }
+
     /// `owner/name`
     pub fn full(&self, repo: &str) -> String {
         format!("{}/{}", self.owner, repo)
