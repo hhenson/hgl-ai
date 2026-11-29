@@ -2158,6 +2158,50 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
     r.stop().await;
 }
 
+/// Ready order (WORK-6) from the hub: the latest `ready` note to the controller per
+/// repository and head, other kinds and other seats' notes left out.
+#[tokio::test]
+async fn ready_notes_are_read_from_the_controllers_notes() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let note = |kind: Kind, to: &str, head: &str, at: &str| {
+        let mut n = hgl_ai_proto::Note::new(
+            Seat::new("w1").unwrap(),
+            Seat::new(to).unwrap(),
+            kind,
+            format!("[codex] {kind}: alpha#7 at {head} ({at})"),
+        );
+        n.repo = Some("alpha".into());
+        n.issue = 7;
+        n.head = Some(head.into());
+        n.created_at = at.into();
+        n
+    };
+    let other = "2222222222222222222222222222222222222222";
+    for n in [
+        note(Kind::Ready, "controller", HEAD, "20261128T090000Z"),
+        note(Kind::Ready, "controller", HEAD, "20261128T100000Z"),
+        note(Kind::Ready, "controller", other, "20261128T080000Z"),
+        note(Kind::Blocked, "controller", HEAD, "20261128T110000Z"),
+        note(Kind::Ready, "r1", HEAD, "20261128T120000Z"),
+    ] {
+        b.send(&n).await.unwrap();
+    }
+    let got = crate::candidates::read_ready_notes(&b, &settings())
+        .await
+        .unwrap();
+    let at = |s| crate::table::parse_time(s).unwrap();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(
+        got[&("alpha".to_string(), HEAD.to_string())],
+        at("20261128T100000Z")
+    );
+    assert_eq!(
+        got[&("alpha".to_string(), other.to_string())],
+        at("20261128T080000Z")
+    );
+}
+
 /// What GitHub shows for the wrapper's pins current at `cccccccc` (the compiler's `main`)
 /// and pin pull request `n` merged at `merge`.
 fn pins_current_gh(n: u64, merge: &str) -> FakeGh {
@@ -2389,6 +2433,122 @@ async fn tasks_without_a_task_write_nothing() {
     assert!(b.state_get(state::KEY_TASKS).await.unwrap().is_none());
 }
 
+/// The new bucket takes precedence, with a fallback for legacy builders.
+#[tokio::test]
+async fn verdict_bucket_precedes_legacy_state() {
+    use crate::builds::VerdictState;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let key = r.key(&r.head, &r.m1).await;
+    let pass = format!("{} {} pass 20261127-120000-aaaaaa lab1 r1", r.head, r.m1);
+    let fail = format!(
+        "{} {} fail 20261127-120000-bbbbbb lab1 r1 failed",
+        r.head, r.m1
+    );
+    r.b.state_put(&key, &pass).await.unwrap();
+    assert_eq!(
+        r.state(None, &r.head, &r.m1).await,
+        VerdictState::Pass(pass.clone())
+    );
+    for nonfinal in [
+        format!(
+            "{} {} running 20261127-120000-cccccc lab1 r1 until=20990101-000000",
+            r.head, r.m1
+        ),
+        format!(
+            "{} {} not-run 20261127-120000-cccccc lab1 r1 unavailable",
+            r.head, r.m1
+        ),
+        format!(
+            "{} {} pass 20261127-120000-cccccc lab1 r1",
+            "0".repeat(40),
+            r.m1
+        ),
+    ] {
+        r.b.verdict_put(&key, &nonfinal).await.unwrap();
+        assert_eq!(
+            r.state(None, &r.head, &r.m1).await,
+            VerdictState::Pass(pass.clone())
+        );
+    }
+    r.b.state_put(&key, &fail).await.unwrap();
+    r.b.verdict_put(
+        &key,
+        &format!(
+            "{} {} not-run 20261127-120000-cccccc lab1 r1 unavailable",
+            r.head, r.m1
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        r.state(None, &r.head, &r.m1).await,
+        VerdictState::Fail(fail.clone())
+    );
+    r.b.state_put(&key, &pass).await.unwrap();
+    r.b.verdict_put(&key, &fail).await.unwrap();
+    assert_eq!(
+        r.state(None, &r.head, &r.m1).await,
+        VerdictState::Fail(fail)
+    );
+    r.stop().await;
+}
+
+/// Mixed-version builders can update the legacy copy after the new copy was written.
+#[tokio::test]
+async fn verdict_uses_newer_matching_nonfinal_copy() {
+    use crate::builds::VerdictState;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let key = r.key(&r.head, &r.m1).await;
+    let running = |id: &str| {
+        format!(
+            "{} {} running {id} lab1 r1 until=29991231T000000Z",
+            r.head, r.m1
+        )
+    };
+    let old = running("20261127-120000-aaaaaa");
+    let newer = running("20261127-120000-bbbbbb");
+    r.b.verdict_put(&key, &old).await.unwrap();
+    r.b.state_put(&key, &newer).await.unwrap();
+    assert_eq!(
+        r.state(None, &r.head, &r.m1).await,
+        VerdictState::Building("building 20261127-120000-bbbbbb on lab1".into())
+    );
+    let not_run = format!(
+        "{} {} not-run 20261127-120000-cccccc lab1 r1 unavailable",
+        r.head, r.m1
+    );
+    r.b.state_put(&key, &not_run).await.unwrap();
+    assert_eq!(
+        r.state(None, &r.head, &r.m1).await,
+        VerdictState::Missing(Some("not run: unavailable".into()))
+    );
+    r.b.verdict_put(&key, &old).await.unwrap();
+    assert_eq!(
+        r.state(None, &r.head, &r.m1).await,
+        VerdictState::Building("building 20261127-120000-aaaaaa on lab1".into())
+    );
+    let wrong = format!(
+        "{} {} running 20261127-120000-dddddd lab1 r1 until=29991231T000000Z",
+        "0".repeat(40),
+        r.m1
+    );
+    r.b.verdict_put(&key, &wrong).await.unwrap();
+    assert_eq!(
+        r.state(None, &r.head, &r.m1).await,
+        VerdictState::Missing(Some("not run: unavailable".into()))
+    );
+    r.b.state_put(&key, &wrong).await.unwrap();
+    assert_eq!(
+        r.state(None, &r.head, &r.m1).await,
+        VerdictState::Missing(None)
+    );
+    r.stop().await;
+}
+
 #[tokio::test]
 async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller() {
     use hgl_ai_config::ReviewPool;
@@ -2470,9 +2630,15 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
                 ]}}
             }
         });
-        crate::table::parse_batch(&response, &s.repos, &s.review_bot, &utc_now_stamp())
-            .unwrap()
-            .0
+        crate::table::parse_batch(
+            &response,
+            &s.repos,
+            &s.review_bot,
+            &s.note_authors,
+            &utc_now_stamp(),
+        )
+        .unwrap()
+        .0
     };
     let ready = |from, head| {
         note(

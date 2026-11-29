@@ -13,12 +13,14 @@ use std::str::FromStr;
 
 use hgl_ai_bus::Credential;
 use hgl_ai_proto::build::KV_BUILD;
+/// The local build verdict bucket, exported independently of `HGL_STATE`.
+pub use hgl_ai_proto::build::KV_VERDICTS;
 use hgl_ai_proto::{
     CONSOLE_PREFIX, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_SCREEN, KV_SLACK,
     KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, OWNER_NOTES_PREFIX, OWNER_PREFIX, SCREEN_LOG_KEYS,
-    SCREEN_NOTES_PREFIX, SCREEN_RULE_KEYS, SLACK_FEED, SLACK_OWNER_FILTER, STREAM_NOTES,
-    STREAM_OWNER, STREAM_USAGE, SUBJECT_PREFIX, Seat, USAGE_PREFIX, VIEWER_INBOX,
-    VIEWER_STATE_KEYS,
+    SCREEN_NOTES_PREFIX, SCREEN_RULE_KEYS, SLACK_DIGEST_PREFIX, SLACK_FEED, SLACK_OWNER_FILTER,
+    SLACK_STATUS_FEED, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE, SUBJECT_PREFIX, Seat,
+    USAGE_PREFIX, VIEWER_INBOX, VIEWER_STATE_KEYS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -347,22 +349,27 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     }
     let slack_bucket = kv(KV_SLACK);
     if role == Role::Slack {
+        let mut publish_allow = vec![
+            SLACK_OWNER_FILTER.into(),
+            format!("$KV.{KV_SLACK}.>"),
+            format!("$KV.{KV_STATE}.{}", hgl_ai_proto::SLACK_STARTUP_KEY),
+            format!("$JS.API.STREAM.INFO.{}", kv(KV_STATE)),
+            format!("$JS.API.STREAM.INFO.{slack_bucket}"),
+            format!("$JS.API.DIRECT.GET.{slack_bucket}.>"),
+            format!("$JS.API.STREAM.MSG.GET.{slack_bucket}"),
+            format!("$JS.API.STREAM.INFO.{STREAM_OWNER}"),
+            format!("$JS.API.STREAM.MSG.GET.{STREAM_OWNER}"),
+        ];
+        for feed in [SLACK_FEED, SLACK_STATUS_FEED] {
+            publish_allow.extend([
+                format!("$JS.API.CONSUMER.CREATE.{STREAM_OWNER}.{feed}"),
+                format!("$JS.API.CONSUMER.INFO.{STREAM_OWNER}.{feed}"),
+                format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.{feed}"),
+                format!("$JS.ACK.{STREAM_OWNER}.{feed}.>"),
+            ]);
+        }
         return Some(Permissions {
-            publish_allow: vec![
-                SLACK_OWNER_FILTER.into(),
-                format!("$KV.{KV_SLACK}.>"),
-                format!("$KV.{KV_STATE}.{}", hgl_ai_proto::SLACK_STARTUP_KEY),
-                format!("$JS.API.STREAM.INFO.{}", kv(KV_STATE)),
-                format!("$JS.API.STREAM.INFO.{slack_bucket}"),
-                format!("$JS.API.DIRECT.GET.{slack_bucket}.>"),
-                format!("$JS.API.STREAM.MSG.GET.{slack_bucket}"),
-                format!("$JS.API.STREAM.INFO.{STREAM_OWNER}"),
-                format!("$JS.API.STREAM.MSG.GET.{STREAM_OWNER}"),
-                format!("$JS.API.CONSUMER.CREATE.{STREAM_OWNER}.{SLACK_FEED}"),
-                format!("$JS.API.CONSUMER.INFO.{STREAM_OWNER}.{SLACK_FEED}"),
-                format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.{SLACK_FEED}"),
-                format!("$JS.ACK.{STREAM_OWNER}.{SLACK_FEED}.>"),
-            ],
+            publish_allow,
             publish_deny: Vec::new(),
         });
     }
@@ -380,8 +387,16 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     .map(String::from)
     .to_vec();
     let buckets = [
-        KV_STATE, KV_HOSTS, KV_TREES, KV_LOCKS, KV_ENDED, KV_THREADS, KV_METRICS, KV_USAGE,
+        KV_STATE,
+        KV_HOSTS,
+        KV_TREES,
+        KV_LOCKS,
+        KV_ENDED,
+        KV_THREADS,
+        KV_METRICS,
+        KV_USAGE,
         KV_BUILD,
+        KV_VERDICTS,
     ];
     // The usage history (PROTO-24) is read by every role through short-lived consumers.
     let mut streams: Vec<String> = vec![STREAM_NOTES.to_string(), STREAM_USAGE.to_string()];
@@ -417,6 +432,9 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             // which every builder runs, only the admin user writes: seats share their
             // host's credential, so no seat may (docs/build.md BUILD-1).
             allow.push(format!("$KV.{KV_BUILD}.run.>"));
+            if role == Role::Builder {
+                allow.push(format!("$KV.{KV_VERDICTS}.>"));
+            }
             if role == Role::Coord {
                 allow.push(format!("$KV.{KV_METRICS}.>"));
             }
@@ -447,6 +465,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                 format!("$JS.API.CONSUMER.DURABLE.CREATE.{STREAM_OWNER}.*"),
                 format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.console"),
                 format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.{SLACK_FEED}"),
+                format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.{SLACK_STATUS_FEED}"),
                 format!("$JS.ACK.{STREAM_OWNER}.>"),
             ]);
             // The console's own state (sessions) is not for agents to read.
@@ -465,6 +484,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             allow.push(format!("{SUBJECT_PREFIX}.*"));
             allow.extend([
                 format!("{OWNER_PREFIX}.thread.*"),
+                format!("{SLACK_DIGEST_PREFIX}.*.*"),
                 format!("{OWNER_NOTES_PREFIX}.>"),
                 format!("$KV.{KV_THREADS}.>"),
             ]);
@@ -556,10 +576,6 @@ pub fn render_authorization(reg: &Registry) -> String {
 
 /// The account that holds the streams and buckets, and the admin user.
 pub const HUB_ACCOUNT: &str = "HUB";
-
-/// The local build verdicts' own bucket (hgl-ai#145): an export cannot be "`HGL_STATE`
-/// but `verdict.*`".
-pub const KV_VERDICTS: &str = "HGL_VERDICTS";
 
 /// The console's durable `HGL_OWNER` feed (`hgl_ai_owner::FEED`).
 pub const CONSOLE_FEED: &str = "console";
@@ -697,6 +713,10 @@ pub fn access_table() -> Vec<Row> {
             subj(format!("{OWNER_PREFIX}.thread.*")),
             [No, No, No, W, No, No, No],
         ),
+        row(
+            subj(format!("{SLACK_DIGEST_PREFIX}.*.*")),
+            [No, No, No, W, No, No, No],
+        ),
         row(subj(SLACK_OWNER_FILTER.into()), [No, No, No, No, W, No, No]),
         row(
             Target::BySequence(STREAM_OWNER.into()),
@@ -713,6 +733,13 @@ pub fn access_table() -> Vec<Row> {
             Target::Feed {
                 stream: STREAM_OWNER.into(),
                 consumer: SLACK_FEED.into(),
+            },
+            [No, No, No, No, R, No, No],
+        ),
+        row(
+            Target::Feed {
+                stream: STREAM_OWNER.into(),
+                consumer: SLACK_STATUS_FEED.into(),
             },
             [No, No, No, No, R, No, No],
         ),
@@ -1062,6 +1089,14 @@ mod tests {
             assert!(seat.publish_allow.iter().any(|a| a == s), "{s}");
         }
         // The local build verdicts: a builder's user only (BUILD-15).
+        for role in Role::ALL.into_iter().filter(|role| *role != Role::Admin) {
+            let p = permissions(role).unwrap();
+            assert_eq!(
+                p.publish_allow.iter().any(|a| a == "$KV.HGL_VERDICTS.>"),
+                role == Role::Builder,
+                "{role:?}"
+            );
+        }
         let builder = permissions(Role::Builder).unwrap();
         for p in [&seat, &coord] {
             assert!(
@@ -1442,6 +1477,7 @@ mod tests {
                 "$KV.HGL_THREADS.>",
                 "hgl.notes.*",
                 "hgl.notes.owner.*",
+                "hgl.owner.digest.*.*",
                 "hgl.owner.thread.*",
             ]
         );
@@ -1504,6 +1540,10 @@ mod tests {
         assert!(has(
             Role::Slack,
             "$JS.API.CONSUMER.MSG.NEXT.HGL_OWNER.slack"
+        ));
+        assert!(has(
+            Role::Slack,
+            "$JS.API.CONSUMER.MSG.NEXT.HGL_OWNER.slack-status"
         ));
         assert!(!has(
             Role::Slack,
