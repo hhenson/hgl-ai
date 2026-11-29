@@ -61,6 +61,12 @@ enum Cmd {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Run the interim timer's build triage scan once.
+    Watch {
+        /// On first use, resume after the old timer's last build ID.
+        #[arg(long)]
+        after: Option<String>,
+    },
     /// Print part of a local build's step log (default: the first step that did not pass),
     /// or of a report the summary names (`artifacts/<step>/<file>`).
     Log {
@@ -215,6 +221,18 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             failed,
             limit,
         } => list(ctx, repo, failed, limit).await,
+        Cmd::Watch { after } => {
+            if let Some(id) = &after {
+                check_build_id(id)?;
+            }
+            let (cfg, bus) = connect(ctx).await?;
+            let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
+            let gh = super::gh::configured_gh(&cfg)?;
+            hgl_ai_gh::buildwatch::run(&gh, &settings, &bus, after.as_deref())
+                .await
+                .map_err(super::gh::lift)?;
+            Ok(EXIT_OK)
+        }
         Cmd::Log {
             id,
             step,

@@ -943,6 +943,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wrapped_hub_disconnect_maps_to_exit_ten() {
+        let error = hgl_ai_bus::BusError::Unreachable {
+            url: "hub".into(),
+            reason: "offline".into(),
+        };
+        let lifted = lift(hgl_ai_gh::Error::Bus(error));
+        assert_eq!(
+            crate::cmd::exit_code_for(&lifted),
+            crate::cmd::EXIT_UNREACHABLE
+        );
+    }
+
+    #[test]
     fn train_dry_run_applies_before_and_after_subcommands() {
         use clap::Parser;
         #[derive(Parser)]
