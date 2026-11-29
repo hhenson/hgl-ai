@@ -440,6 +440,40 @@ async fn later_ready_without_a_trusted_mirror_gets_pc1() {
 }
 
 #[tokio::test]
+async fn narrowed_rule_scope_does_not_charge_another_sendback() {
+    for (id, kind) in [("PC-5", "mechanical"), ("PC-10", "judgement")] {
+        let Some(mut f) = Flow::new(&[(id, kind, "active")]).await else {
+            return;
+        };
+        f.settings.precheck_bot_wait = Duration::ZERO;
+        let judge = Judge::default();
+        f.ready("first Ready").await;
+        let first = f.gh(FakeGh::default().on("-X POST", "{}"));
+        f.run(&first, &judge).await.unwrap();
+        let sendback = post(&first);
+        assert!(sendback.contains(id));
+        f.comment("fleet", &sendback);
+
+        let (stored, revision) = f.bus.precheck_rules_get().await.unwrap().unwrap();
+        let mut rules: Value = serde_json::from_str(&stored).unwrap();
+        rules["rules"][0]["repos"] = json!(["other"]);
+        f.bus
+            .precheck_rules_set(&rules.to_string(), revision)
+            .await
+            .unwrap();
+
+        let seq = f.ready("second Ready without a fix or dispute").await;
+        let second = f.gh(FakeGh::default().on("-X POST", "{}"));
+        f.run(&second, &judge).await.unwrap();
+        let notes = f.outputs(seq).await;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].kind, Kind::Review, "{id}");
+        assert!(!notes[0].body.contains(id));
+        assert!(second.inputs.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn disputed_rule_stays_out_of_outstanding_findings() {
     let Some(mut f) = Flow::new(&[
         ("PC-10", "judgement", "active"),

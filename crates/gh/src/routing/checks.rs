@@ -304,6 +304,15 @@ struct Job<'a, G> {
 }
 
 impl<G: Gh> Job<'_, G> {
+    fn active(&self, rules: &Rules, id: &str, mechanical: bool) -> bool {
+        rules.rules.iter().any(|r| {
+            r.id == id
+                && matches!(r.status, Status::Active)
+                && matches!(r.kind, RuleKind::Mechanical) == mechanical
+                && r.applies_to_repo(self.repo, &self.s.full(self.repo))
+        })
+    }
+
     async fn owner(&self) -> Result<Option<(u64, String)>> {
         let pull = gate::fetch_pr(self.gh, self.s, self.repo, self.pr)
             .await
@@ -472,7 +481,9 @@ impl<G: Gh> Job<'_, G> {
             .last()
             .map(|last| {
                 answers(&last.findings, ready, &mut findings, |id, mechanical| {
-                    rules.as_ref().is_some_and(|r| active(r, id, mechanical))
+                    rules
+                        .as_ref()
+                        .is_some_and(|r| self.active(r, id, mechanical))
                         && (mechanical || evaluator.enforces())
                 })
             })
@@ -612,7 +623,7 @@ impl<G: Gh> Job<'_, G> {
                 return Ok(None);
             }
             for f in mechanical.findings {
-                if active(rules, f.rule, true) {
+                if self.active(rules, f.rule, true) {
                     findings.insert(
                         f.rule.into(),
                         Finding {
@@ -630,7 +641,7 @@ impl<G: Gh> Job<'_, G> {
                     JudgementResult::Pending => return Ok(None),
                     JudgementResult::Finished(judged) => {
                         for (rule, detail) in judged {
-                            if evaluator.enforces() && active(rules, &rule, false) {
+                            if evaluator.enforces() && self.active(rules, &rule, false) {
                                 findings.insert(
                                     rule,
                                     Finding {
@@ -753,14 +764,6 @@ impl<G: Gh> Job<'_, G> {
 fn bot_expired(note: &Note, wait: std::time::Duration, now: chrono::DateTime<chrono::Utc>) -> bool {
     hgl_ai_proto::parse_stamp(&note.created_at)
         .is_some_and(|at| (now - at).to_std().is_ok_and(|age| age >= wait))
-}
-
-fn active(rules: &Rules, id: &str, mechanical: bool) -> bool {
-    rules.rules.iter().any(|r| {
-        r.id == id
-            && matches!(r.status, Status::Active)
-            && matches!(r.kind, RuleKind::Mechanical) == mechanical
-    })
 }
 
 #[allow(clippy::too_many_arguments)]

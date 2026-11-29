@@ -828,11 +828,7 @@ impl Rules {
             r.id == id
                 && matches!(r.kind, Kind::Mechanical)
                 && !matches!(r.status, Status::Retired)
-                && r.repos.as_ref().is_none_or(|repos| {
-                    repos
-                        .iter()
-                        .any(|r| r.eq_ignore_ascii_case(repo) || r.eq_ignore_ascii_case(full_repo))
-                })
+                && r.applies_to_repo(repo, full_repo)
         })
     }
 }

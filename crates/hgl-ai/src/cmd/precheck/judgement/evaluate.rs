@@ -397,18 +397,10 @@ impl<'a> Scope<'a> {
     }
 }
 
-fn applies_to_repo(rule: &Rule, repo: &str, full: &str) -> bool {
-    rule.repos.as_ref().is_none_or(|repos| {
-        repos
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case(repo) || r.eq_ignore_ascii_case(full))
-    })
-}
-
 fn usable(rule: &Rule, repo: &str, full: &str) -> bool {
     matches!(rule.kind, Kind::Judgement)
         && matches!(rule.status, Status::Active | Status::Trial)
-        && applies_to_repo(rule, repo, full)
+        && rule.applies_to_repo(repo, full)
 }
 
 fn hunk_range(field: &str, prefix: char) -> Option<Range<u64>> {
