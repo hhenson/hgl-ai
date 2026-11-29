@@ -118,7 +118,8 @@ in numeric order.
   - At shutdown or a lost lease, held and running notes are naked (handed back).
 - **PROTO-9 — Idempotent sends.** Notes normally carry a `Nats-Msg-Id` of
   `<sender>-<created_at>-<sha256(envelope)[0:12]>` over recipient, kind, repo,
-  issue, head, base and body (and `by` and `class` when set), so a retried send is
+  issue, head, base and body (and `by`, `class` and non-normal `priority` when set),
+  so a retried send is
   dropped and no other note is. Coordinator PR alerts use the comparison
   table revision, repository, PR, head and finding as their message ID.
 
@@ -137,6 +138,16 @@ in numeric order.
   "body": "[codex] Ready: hgl-compiler#980 at 8a5c3d26 ..."
 }
 ```
+
+- Pending turns may carry `priority` (`normal` or `high`; absent means `normal`).
+  The controller can send `--priority high`; triage can do so on assignments.
+  A sender cannot prioritize its own turn. Unauthorized priority is ignored by
+  the bridge; high-priority eligible turns otherwise start first. At startup
+  the bridge drains the inbox and waits for earlier unacknowledged deliveries
+  until they are redelivered or one acknowledgment timeout plus a small margin
+  has elapsed since opening the inbox. Ordering is best effort beyond that bound.
+  Sendbacks and reviews of an existing review tree precede new work; ties retain
+  stream order. Gate checks and task endings still apply.
 
 - **PROTO-10 — Revisions are exact.** A note about a pull request revision
   carries its full 40-character `head`. Any verdict applies to that head only.
@@ -208,7 +219,9 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   It writes a tree only while that tree's `task.json` still names it, checked
   under a per-key lock that a removal holds across its deregistering, so a tree
   removed after the listing is not registered again.
-- **PROTO-14 — Removal is the bridge's.** On `landed` or `closed` for an
+- **PROTO-14 — Removal is the bridge's.** The startup drain is bounded as above;
+  a later ending note still removes the task and drops its older queued notes.
+  On `landed` or `closed` for an
   issue, the bridge stops any turn in that task, saves uncommitted changes as
   a patch under `<work_root>/salvage/` if there are any, removes the worktree
   and its branch, deletes the task directory, deregisters it, and sends a
