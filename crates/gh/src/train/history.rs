@@ -298,6 +298,16 @@ pub async fn reset_proven(
     head: &str,
     merges: &[super::ToolMerge],
 ) -> Result<bool> {
+    reset_proven_with_token(url, own, head, merges, None).await
+}
+
+pub(super) async fn reset_proven_with_token(
+    url: &str,
+    own: &str,
+    head: &str,
+    merges: &[super::ToolMerge],
+    token: Option<&str>,
+) -> Result<bool> {
     for sha in [own, head] {
         hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     }
@@ -321,7 +331,7 @@ pub async fn reset_proven(
         None,
     )
     .await?;
-    success(
+    success_authenticated(
         path,
         &[
             "fetch",
@@ -334,6 +344,7 @@ pub async fn reset_proven(
             head,
         ],
         None,
+        token,
     )
     .await?;
     let mut current = own;
@@ -375,7 +386,7 @@ pub(super) async fn push_reset(
         .map_err(|_| Error::Invalid("invalid branch name".into()))?;
     hgl_ai_proto::check_head(from).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     hgl_ai_proto::check_head(own).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
-    if !reset_proven(url, own, from, merges).await? {
+    if !reset_proven_with_token(url, own, from, merges, token).await? {
         return Err(Error::Invalid("train reset provenance not proven".into()));
     }
     let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
@@ -392,7 +403,7 @@ pub(super) async fn push_reset(
         None,
     )
     .await?;
-    success(
+    success_authenticated(
         path,
         &[
             "fetch",
@@ -405,6 +416,7 @@ pub(super) async fn push_reset(
             own,
         ],
         None,
+        token,
     )
     .await?;
     if let Some((bus, lock)) = guard {
@@ -467,7 +479,33 @@ async fn success(path: &Path, args: &[&str], source: Option<&str>) -> Result<()>
     }
 }
 
+async fn success_authenticated(
+    path: &Path,
+    args: &[&str],
+    source: Option<&str>,
+    token: Option<&str>,
+) -> Result<()> {
+    if run_authenticated(path, args, source, token)
+        .await?
+        .status
+        .success()
+    {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!("git {} failed", args[0])))
+    }
+}
+
 async fn run(path: &Path, args: &[&str], source: Option<&str>) -> Result<Output> {
+    run_authenticated(path, args, source, None).await
+}
+
+async fn run_authenticated(
+    path: &Path,
+    args: &[&str],
+    source: Option<&str>,
+    token: Option<&str>,
+) -> Result<Output> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(path)
         .arg("--git-dir=.")
@@ -482,6 +520,14 @@ async fn run(path: &Path, args: &[&str], source: Option<&str>) -> Result<Output>
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .kill_on_drop(true);
+    if let Some(token) = token {
+        cmd.env("GH_TOKEN", token).args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.helper=!gh auth git-credential",
+        ]);
+    }
     if args[0] != "fetch" {
         cmd.args(["-c", "core.attributesFile=/dev/null"])
             .env_remove("GIT_CONFIG_PARAMETERS")

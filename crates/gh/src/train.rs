@@ -594,7 +594,15 @@ pub async fn rebuild_reset<G: crate::exec::Gh>(
             "train rebuild requires controller intervention for an unproven merge".into(),
         ));
     }
-    if !history::reset_proven(url, &car.own, &car.head, &car.tool_merges).await? {
+    if !history::reset_proven_with_token(
+        url,
+        &car.own,
+        &car.head,
+        &car.tool_merges,
+        gh.git_read_token(),
+    )
+    .await?
+    {
         return Err(Error::Invalid("train reset provenance not proven".into()));
     }
     if snapshot.train.pending.is_none() {
@@ -1960,7 +1968,14 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
         }
         if car.rebuild {
             let proven = !car.unproven
-                && history::reset_proven(url, &car.own, &car.head, &car.tool_merges).await?;
+                && history::reset_proven_with_token(
+                    url,
+                    &car.own,
+                    &car.head,
+                    &car.tool_merges,
+                    gh.git_read_token(),
+                )
+                .await?;
             if dry_run {
                 lines.push(format!(
                     "#{}: {}",
@@ -2253,7 +2268,14 @@ pub async fn step<G: crate::exec::Gh>(
             }
             if car.rebuild {
                 let proven = !car.unproven
-                    && history::reset_proven(url, &car.own, &car.head, &car.tool_merges).await?;
+                    && history::reset_proven_with_token(
+                        url,
+                        &car.own,
+                        &car.head,
+                        &car.tool_merges,
+                        gh.git_read_token(),
+                    )
+                    .await?;
                 lines.push(format!(
                     "#{}: {}",
                     car.pr,

@@ -913,6 +913,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn train_dry_run_applies_before_and_after_subcommands() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Root {
+            #[command(flatten)]
+            args: Args,
+        }
+        for argv in [
+            vec!["test", "train", "--dry-run", "drop", "alpha", "7"],
+            vec!["test", "train", "drop", "alpha", "7", "--dry-run"],
+        ] {
+            let parsed = Root::try_parse_from(argv).unwrap();
+            assert!(matches!(
+                *parsed.args.cmd,
+                Cmd::Train {
+                    dry_run: true,
+                    cmd: Some(TrainCmd::Drop { .. }),
+                    ..
+                }
+            ));
+        }
+        assert!(Root::try_parse_from(["test", "train", "status", "alpha", "--dry-run"]).is_ok());
+    }
+
+    #[test]
     fn train_error_does_not_echo_untrusted_command_or_log() {
         let error = hgl_ai_gh::Error::Command {
             args: "branch-secret".into(),

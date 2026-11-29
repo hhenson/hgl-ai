@@ -20,6 +20,9 @@ pub struct Output {
 
 /// Runs `gh` with arguments and optional standard input.
 pub trait Gh: Sync {
+    fn git_read_token(&self) -> Option<&str> {
+        None
+    }
     /// Whether this runner permits a Git branch write. Read-only wrappers and
     /// unrecognised runners fail closed.
     fn git_write_token(&self) -> Result<Option<&str>> {
@@ -110,6 +113,9 @@ impl GhCli {
 }
 
 impl Gh for GhCli {
+    fn git_read_token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
     fn git_write_token(&self) -> Result<Option<&str>> {
         Ok(self.token.as_deref())
     }
@@ -239,6 +245,9 @@ pub fn is_read_only(args: &[String]) -> bool {
 }
 
 impl<G: Gh> Gh for ReadOnly<G> {
+    fn git_read_token(&self) -> Option<&str> {
+        self.0.git_read_token()
+    }
     async fn read_bounded(&self, path: &str, paginate: bool, max: usize) -> Result<String> {
         self.0.read_bounded(path, paginate, max).await
     }
