@@ -68,9 +68,7 @@ impl Pull<'_> {
     }
 
     fn matches_tree(&self, t: &TreeRecord) -> bool {
-        !t.review
-            && t.task.repo == self.pr.row.repo
-            && (t.task.issue == self.issue || t.branch.as_deref() == Some(&self.pr.branch))
+        !t.review && t.task.repo == self.pr.row.repo && t.task.issue == self.issue
     }
 
     fn current_head(&self, repo: &str, head: &str) -> bool {
@@ -81,7 +79,14 @@ impl Pull<'_> {
     }
 
     fn authors(&self, trees: &[TreeRecord]) -> Vec<Family> {
-        state::author_families(trees, &self.pr.row.repo, &self.pr.branch, self.issue)
+        let mut authors: Vec<_> = trees
+            .iter()
+            .filter(|t| self.matches_tree(t))
+            .flat_map(|t| t.families.iter().copied())
+            .collect();
+        authors.sort();
+        authors.dedup();
+        authors
     }
 
     fn current_seats(&self, trees: &[TreeRecord]) -> Vec<Seat> {
@@ -460,9 +465,8 @@ impl Facts<'_> {
                 } else {
                     let named = p.number() == key.issue || p.issue == key.issue;
                     self.trees.iter().any(|t| {
-                        !t.review
+                        p.matches_tree(t)
                             && t.seat == n.sender
-                            && t.task.repo == key.repo
                             && t.branch.as_deref() == Some(&p.pr.branch)
                             && (named || t.task.issue == key.issue)
                     })
@@ -544,8 +548,7 @@ impl Facts<'_> {
         let pulls: Vec<_> = infos
             .iter()
             .map(|pr| {
-                let issue = state::issue_from_branch(&pr.branch, &settings.branch_prefix)
-                    .unwrap_or(pr.row.number);
+                let issue = state::pr_task(&trees, &pr.row.repo, &pr.branch, pr.row.number);
                 Pull { pr, issue }
             })
             .collect();
@@ -890,9 +893,9 @@ async fn execute<G: Gh>(
         }
         Action::Sendback {
             pr,
-            issue,
             branch,
             fallback,
+            ..
         } => {
             // Older outboxes know only the task issue. Without the branch we could
             // miss a newer handoff registered under a different issue number.
@@ -906,11 +909,15 @@ async fn execute<G: Gh>(
             };
             // A replayed outbox after the pool was removed: the controller handles the
             // receipt, with no GitHub read that could fail and hold the cursor.
-            if branch.is_empty() || !automatic(s, repo) {
+            if hgl_ai_proto::check_branch(branch).is_err()
+                || crate::precheck::sensitive(branch)
+                || !automatic(s, repo)
+            {
                 return deliver(bus, lease, item.seq, None, forward(fallback, item)).await;
             }
             let trees = bus.trees().await?;
-            let Some(owner) = state::current_implementor(&trees, repo, branch, *issue) else {
+            let issue = state::pr_task(&trees, repo, branch, *pr);
+            let Some(owner) = state::current_implementor(&trees, repo, issue) else {
                 return deliver(bus, lease, item.seq, None, forward(fallback, item)).await;
             };
             let receipt = state::routed_receipt(n).expect("sendback comes from a review receipt");
@@ -931,6 +938,7 @@ async fn execute<G: Gh>(
                 head,
             );
             let mut sendback = routed_note(&owner.seat, n, Kind::Sendback, owner.task.issue, body);
+            sendback.branch = Some(branch.to_string());
             let posting = if check_note(&sendback).is_ok() {
                 comment(gh, s, lease, item, *pr, branch, &sendback.body).await?
             } else {
@@ -942,9 +950,9 @@ async fn execute<G: Gh>(
                     return Ok((Some(superseded_line(n, *pr, &to)), None));
                 }
                 Posting::Posted => {
-                    if let Some(owner) =
-                        state::current_implementor(&bus.trees().await?, repo, branch, *issue)
-                    {
+                    let trees = bus.trees().await?;
+                    let issue = state::pr_task(&trees, repo, branch, *pr);
+                    if let Some(owner) = state::current_implementor(&trees, repo, issue) {
                         sendback.recipient.clone_from(&owner.seat);
                         sendback.issue = owner.task.issue;
                         line = Some(sendback_line(&sendback, *pr));
@@ -1092,16 +1100,15 @@ async fn comment<G: Gh>(
         return Ok(Posting::Refused);
     }
     let comments = exec::get_list(gh, &format!("{path}?per_page=100")).await?;
-    let already_posted = comments.iter().any(|c| {
-        c["body"]
-            .as_str()
-            .is_some_and(|body| body.trim_end().ends_with(&marker))
-    });
+    let comments: Vec<_> = comments.iter().map(Comment::from_rest).collect();
+    let authored = bot::by_note_authors(&comments, &s.note_authors);
+    let already_posted = authored
+        .iter()
+        .any(|c| c.body.trim_end().ends_with(&marker));
     if !already_posted
-        && comments
+        && authored
             .iter()
-            .map(Comment::from_rest)
-            .any(|c| bot::note_state(&[c]) == Some(NoteState::Sendback))
+            .any(|c| bot::note_state(std::slice::from_ref(c)) == Some(NoteState::Sendback))
     {
         return Ok(Posting::Refused);
     }
@@ -1111,6 +1118,8 @@ async fn comment<G: Gh>(
         return Ok(Posting::Moved(current.head));
     }
     if current.head != head
+        || current.branch != branch
+        || !current.head_is_on(&s.full(repo))
         || current.state != "open"
         || current.merged
         || current.draft

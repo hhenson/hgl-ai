@@ -56,20 +56,35 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
             }
         }
         Some(t) => {
-            let _ = writeln!(
-                s,
-                "Task: {}#{} on branch `{}` from {}; the checkout is the current directory.",
-                t.repo,
-                t.issue,
-                t.branch.as_deref().unwrap_or("?"),
-                t.base
-            );
-            // A tree of its own on a host where another has the branch (hgl-ai#55).
-            if let (Some(local), Some(branch)) = (&t.local_branch, &t.branch) {
-                let _ = writeln!(
-                    s,
-                    "Its local branch is `{local}`; push with `git push origin HEAD:{branch}`."
-                );
+            let plain = |name: &str| {
+                name.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/_.+-@".contains(&b))
+            };
+            match t.branch.as_deref().filter(|b| plain(b)) {
+                Some(branch) => {
+                    let _ = writeln!(
+                        s,
+                        "Task: {}#{} on branch `{branch}` from {}; the checkout is the current directory.",
+                        t.repo, t.issue, t.base
+                    );
+                    if let Some(local) = t.local_branch.as_deref() {
+                        if plain(local) {
+                            let _ = writeln!(
+                                s,
+                                "Its local branch is `{local}`; push with `git push origin HEAD:{branch}`."
+                            );
+                        } else {
+                            let _ = writeln!(s, "Push with `git push origin HEAD:{branch}`.");
+                        }
+                    }
+                }
+                None => {
+                    let _ = writeln!(
+                        s,
+                        "Task: {}#{}; the checkout is the current directory. See `branch` in the task directory's `task.json` for the destination ref when pushing HEAD.",
+                        t.repo, t.issue
+                    );
+                }
             }
         }
         None => {

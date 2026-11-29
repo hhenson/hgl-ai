@@ -638,7 +638,8 @@ pub(crate) async fn after_merge<G: Gh>(
     );
     if o.notify && !p.has(progress::NOTES) {
         let seats = if o.seats.is_empty() {
-            author_seats(gh, s, bus, repo, &pr.branch, number, issue, false).await?
+            let trees = bus.trees().await?;
+            author_seats(gh, s, bus, &trees, repo, &pr.branch, number, issue, false).await?
         } else {
             o.seats.clone()
         };
@@ -930,13 +931,13 @@ pub(crate) async fn author_seats<G: Gh>(
     gh: &G,
     s: &Settings,
     bus: &Bus,
+    trees: &[hgl_ai_proto::TreeRecord],
     repo: &str,
     branch: &str,
     number: u64,
     issue: Option<u64>,
     current: bool,
 ) -> Result<Vec<Seat>> {
-    let trees = bus.trees().await?;
     let known: Vec<String> = bus
         .hosts()
         .await?
@@ -957,7 +958,7 @@ pub(crate) async fn author_seats<G: Gh>(
         state::author_seats
     };
     Ok(pick(
-        &trees,
+        trees,
         repo,
         branch,
         issue.unwrap_or(number),
