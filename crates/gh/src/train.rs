@@ -301,6 +301,19 @@ impl<G: crate::exec::Gh> Inspect for GateAdapter<'_, G> {
             _ => CarGate::Wait,
         })
     }
+
+    async fn receipt_carries(&self, car: &Car, ahead: &str) -> Result<bool> {
+        crate::gate::has_carried_receipt(
+            self.gh,
+            self.settings,
+            self.bus,
+            self.repo,
+            car.pr,
+            &car.head,
+            ahead,
+        )
+        .await
+    }
 }
 
 /// Read and validate a predecessor before using it as a build or merge base.
@@ -2163,6 +2176,13 @@ pub trait Inspect: Sync {
         car: &Car,
         base: &str,
     ) -> impl std::future::Future<Output = Result<CarGate>> + Send;
+    fn receipt_carries(
+        &self,
+        _car: &Car,
+        _ahead: &str,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send {
+        async { Ok(false) }
+    }
 }
 
 async fn external_departure<G: crate::exec::Gh>(
@@ -2455,6 +2475,7 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             history::Prediction::Contained => {
                 if car.merge == Some(MergeKind::Author)
                     && car.review_asked.as_deref() != Some(car.head.as_str())
+                    && !inspector.receipt_carries(&car, &ahead).await?
                 {
                     if !dry_run {
                         request_review(gh, settings, bus, repo, lock, snapshot, index).await?;
@@ -2711,6 +2732,16 @@ pub async fn step<G: crate::exec::Gh>(
                     .await?,
                     history::Prediction::Contained
                 )
+                && !gate
+                    .receipt_carries(
+                        &car,
+                        if index == 0 {
+                            &main
+                        } else {
+                            &cars[index - 1].1
+                        },
+                    )
+                    .await?
             {
                 lines.push(format!("#{}: would request merge-only review", car.pr));
                 stopped_at = Some(index);

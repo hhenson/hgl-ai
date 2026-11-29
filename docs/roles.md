@@ -104,10 +104,8 @@ Open decisions are issues in this repository.
   with no conflict outside documentation files (`docs/**`, `*.md`): a commit of
   `main`, or the head of the train car ahead once that car has landed (HPH
   2026-11-29, hgl-ai#231; CI and the review bot still run at the new head); an empty
-  remerge-diff, or one that touches only documentation files (HPH 2026-11-28;
-  the documentation-only case is proposed, not implemented, until hgl-ai#215: `gh land`
-  rejects any conflicted remerge today, so the controller checks the remerge-diff and
-  lands such a merge by hand). A conflict resolved in any other file (code, tests,
+  remerge-diff, or one that touches only the conflicting documentation files (HPH
+  2026-11-28, hgl-ai#215). Any other merge edit needs review. A conflict resolved in any other file (code, tests,
   `Cargo.lock`, configuration) needs a receipt for that merge covering the resolution
   only, and only when a clean receipt already covers the work before the merge; an
   intervening non-merge commit needs a fresh receipt. A findings receipt at any merge

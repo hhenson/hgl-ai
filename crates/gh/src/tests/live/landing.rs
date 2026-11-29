@@ -864,8 +864,16 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         git(path, &["rev-parse", "HEAD"])
     };
     commit("base");
+    commit("guide.md");
     git(path, &["switch", "-c", "pr"]);
-    let reviewed = commit("pr");
+    std::fs::write(path.join("guide.md"), "reviewed").unwrap();
+    git(path, &["commit", "-am", "reviewed"]);
+    let reviewed = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["switch", "main"]);
+    std::fs::write(path.join("guide.md"), "main").unwrap();
+    git(path, &["commit", "-am", "main change"]);
+    git(path, &["switch", "pr"]);
+    git(path, &["merge", "--no-ff", "--no-edit", "-Xours", "main"]);
     let update = |file: &str| {
         git(path, &["switch", "main"]);
         let main = commit(file);
@@ -946,6 +954,83 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         .unwrap()
     };
     send(&reviewed, Family::Claude, Verdict::Clean).await;
+    assert!(
+        crate::gate::has_carried_receipt(&gh, &s, &b, repo, 7, &head, &main)
+            .await
+            .unwrap()
+    );
+    // Both public landing entry points must reach the merge request using the carried
+    // receipt; use separate hubs so their durable landing records cannot interfere.
+    for use_land in [false, true] {
+        let hub = hub().unwrap();
+        let bus = bus(&hub).await;
+        register_pr_author(&bus, repo).await;
+        let mut carried = receipt.clone();
+        carried.repo = repo.into();
+        carried.head.clone_from(&reviewed);
+        carried.main.clone_from(&main);
+        carried.family = Family::Claude;
+        carried.verdict = Verdict::Clean;
+        let mut note = Note::new(
+            carried.reviewer.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&carried).unwrap(),
+        );
+        note.repo = Some(repo.into());
+        note.issue = 7;
+        note.head = Some(reviewed.clone());
+        bus.send(&note).await.unwrap();
+        let mut scripted = FakeGh::default()
+            .approved_landing(&s.full(repo), &head, &main, &tiered_pr(&s, &head, &main, &["tier-2"]).to_string())
+            .on("pulls/7/merge-async", MERGED_ASYNC)
+            .on("pulls/7/files", &fixture("pr-files.json"))
+            .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
+            .on("issues/7/comments", &fixture("comments-clean.json").replace(HEAD, &head).replace(&HEAD[..10], &head[..10]))
+            .on(&format!("compare/{main}...{head}?per_page=1"), r#"{"files":[{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":0}]}"#)
+            .on("compare/", r#"{"ahead_by":0,"files":[]}"#)
+            .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
+            .on("/events?per_page=100", "[]")
+            .on("issues/980", &json!({"number":980,"labels":[],"repository_url":format!("https://api.github.com/repos/{}",s.full(repo))}).to_string())
+            .on("graphql", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#)
+            .on(&format!("git/commits/{head}"), &json!({"parents": [{"sha": middle}, {"sha": main}]}).to_string())
+            .on("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
+            .on("/status?", r#"{"statuses":[]}"#)
+            .on("git/ref/heads/main", &json!({"object":{"sha":main}}).to_string());
+        // The entry and pre-merge tier checks each read the PR twice.
+        for _ in 0..if use_land { 6 } else { 5 } {
+            scripted = scripted.once(
+                "pulls/7",
+                &tiered_pr(&s, &head, &main, &["tier-2"]).to_string(),
+            );
+        }
+        scripted = scripted.on("pulls/7", &fixture("pr-merged.json").replace(HEAD, &head));
+        let opts = land::LandOpts {
+            timeout: Duration::from_secs(1),
+            interval: Duration::from_millis(1),
+            comment: false,
+            notify: false,
+            sync_pins: false,
+            ..Default::default()
+        };
+        let result = if use_land {
+            land::land(&scripted, &s, &bus, repo, 7, &head, &opts)
+                .await
+                .unwrap()
+        } else {
+            land::merge_once(&scripted, &s, &bus, repo, 7, &head, &opts)
+                .await
+                .unwrap()
+        };
+        assert!(
+            scripted
+                .calls()
+                .iter()
+                .any(|c| c.contains("merge-async --input")),
+            "{}",
+            result.outcome.line
+        );
+    }
     let o = run().await;
     assert_eq!(o.kind(), GateKind::WouldMerge, "{}", o.line);
     assert!(

@@ -14,7 +14,7 @@
 //!   from a model family none of the task's authors used (ROLE-11), sent to the controller
 //!   and read from the notes stream on the hub; the authors' families come from the
 //!   implementor trees the bridges registered (`HGL_TREES`). For hgl-ai the receipt is for
-//!   the actual head, or carries through a conflict-free series of merges from main with
+//!   the actual head, or carries through merges from main with documentation-only resolutions and
 //!   a clean bot review and passing checks at the actual head;
 //! - where the repository names local build verdicts, each passed for this head on this
 //!   `main`; then the branch is not brought up to date;
@@ -1204,9 +1204,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         checks.len()
     ));
     if let Some(from) = carried {
-        line.push_str(&format!(
-            " receipt carried from {from} (conflict-free merge)"
-        ));
+        line.push_str(&format!(" receipt carried from {from} (verified merge)"));
     }
     let files = need!(f.pr_files, Need::PrFiles);
     let diff = need!(f.diff, Need::Diff);
@@ -1298,6 +1296,46 @@ fn carry_verdicts(f: &Facts) -> BTreeMap<&str, Verdict> {
         }
     }
     verdicts
+}
+
+/// Whether the current head has an independently reviewed ancestor whose receipt carries.
+/// Used by the train before requesting a merge-only review, including while CI or the bot
+/// is still pending. The landing gate remains authoritative for those other checks.
+pub(crate) async fn has_carried_receipt<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    head: &str,
+    ahead: &str,
+) -> Result<bool> {
+    if repo != RECEIPT_CARRY_REPO || !s.gate_rules(repo).receipt {
+        return Ok(false);
+    }
+    let pr = fetch_pr(gh, s, repo, number).await?;
+    if pr.head != head {
+        return Ok(false);
+    }
+    let trees = bus.trees().await?;
+    let issue = state::pr_task(&trees, repo, &pr.branch, number);
+    let authors = state::author_families(&trees, repo, issue);
+    let mut facts = Facts {
+        pr,
+        ..Facts::default()
+    };
+    facts.authors = Some(Ok(authors));
+    facts.receipts = Some(Ok(receipts(bus, s, repo, number).await?));
+    let verdicts = carry_verdicts(&facts);
+    if verdicts.get(head) == Some(&Verdict::Findings) {
+        return Ok(false);
+    }
+    Ok(
+        carry::from_remote(&s.receipt_carry_url, head, ahead, &verdicts)
+            .await
+            .map_err(Error::Invalid)?
+            .is_some(),
+    )
 }
 
 /// ROLE-11 over what was read: a clean receipt for the given head, sent by the reviewer it
@@ -2650,7 +2688,7 @@ mod tests {
         for asked in [head.as_str(), HEAD] {
             assert!(matches!(
                 step(&f, asked, &normal),
-                Step::Merge(l) if l.contains(&format!("receipt carried from {HEAD} (conflict-free merge)"))
+                Step::Merge(l) if l.contains(&format!("receipt carried from {HEAD} (verified merge)"))
             ));
         }
         f.authors = Some(Ok(vec![Family::Gpt, Family::Claude]));
