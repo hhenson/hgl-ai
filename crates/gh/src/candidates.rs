@@ -80,7 +80,7 @@ pub async fn read_ready_notes(bus: &Bus, s: &Settings) -> Result<ReadyNotes> {
 
 /// When `i` became Ready at its head: its standing `Ready` comment, or else its `ready` note
 /// when later than the comment that last cleared Ready.
-pub(crate) fn ready_time(i: &PrInfo, notes: &ReadyNotes) -> Option<DateTime<Utc>> {
+fn ready_time(i: &PrInfo, notes: &ReadyNotes) -> Option<DateTime<Utc>> {
     if let Some(t) = i.ready_at.as_deref().and_then(parse_time) {
         return Some(t);
     }

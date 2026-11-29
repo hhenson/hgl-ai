@@ -1360,6 +1360,40 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
     Ok(lines)
 }
 
+async fn ready_candidates<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    repo: &str,
+) -> Result<(Vec<crate::table::PrInfo>, Vec<crate::candidates::Candidate>)> {
+    use crate::{bot::NoteState, candidates, coord};
+    let (infos, _, unavailable) = coord::round(gh, settings).await?;
+    if unavailable.iter().any(|r| r == repo) {
+        return Err(Error::Invalid(
+            "repository unavailable in coordinator batch".into(),
+        ));
+    }
+    // A Ready comment has been filtered to configured note authors by the batch.
+    let mut ready = infos
+        .iter()
+        .filter(|i| i.row.repo == repo && !i.row.draft)
+        .filter_map(|i| {
+            let note = i
+                .note
+                .filter(|n| matches!(n, NoteState::Ready | NoteState::Approved))?;
+            Some(candidates::Candidate {
+                repo: repo.to_string(),
+                number: i.row.number,
+                head: i.row.head.clone(),
+                note,
+                ready_at: i.ready_at.as_deref().and_then(crate::table::parse_time)?,
+                url: i.url.clone(),
+            })
+        })
+        .collect::<Vec<_>>();
+    ready.sort_by_key(|c| c.ready_at);
+    Ok((infos, ready))
+}
+
 /// Run one non-landing train pass, with the repository landing lock covering all
 /// state reads, decisions, and writes. A dry run takes no lease and writes nothing.
 pub async fn step<G: crate::exec::Gh>(
@@ -1370,7 +1404,7 @@ pub async fn step<G: crate::exec::Gh>(
     url: &str,
     dry_run: bool,
 ) -> Result<Vec<String>> {
-    use crate::{bot::NoteState, candidates, coord, gate, lock::holder};
+    use crate::{gate, lock::holder};
     use std::time::Duration;
     key(repo)?;
     if !settings.train_allowed(repo) {
@@ -1401,6 +1435,12 @@ pub async fn step<G: crate::exec::Gh>(
             return Ok(lines);
         }
         let main = gate::main_head(gh, settings, repo).await?;
+        let existing = snapshot
+            .train
+            .cars
+            .iter()
+            .map(|car| car.pr)
+            .collect::<std::collections::HashSet<_>>();
         let mut cars = Vec::new();
         for car in snapshot.train.cars {
             let pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
@@ -1426,6 +1466,29 @@ pub async fn step<G: crate::exec::Gh>(
                 car.head
             };
             cars.push((car.pr, head));
+        }
+        let (_, ready) = ready_candidates(gh, settings, repo).await?;
+        for candidate in ready {
+            if existing.contains(&candidate.number) {
+                continue;
+            }
+            let pr = gate::fetch_pr(gh, settings, repo, candidate.number).await?;
+            if pr.state != "open" || pr.draft || pr.merged || pr.head != candidate.head {
+                continue;
+            }
+            if !gate.approved(&candidate).await? {
+                continue;
+            }
+            if gate::main_head(gh, settings, repo).await? != main
+                || gate::fetch_pr(gh, settings, repo, candidate.number)
+                    .await?
+                    .head
+                    != candidate.head
+            {
+                continue;
+            }
+            lines.push(format!("#{}: would enter train", candidate.number));
+            cars.push((candidate.number, candidate.head));
         }
         let predictions = history::predict_chain(url, &main, &cars).await?;
         let blocked = matches!(predictions.last(), Some((_, history::Prediction::Conflict)));
@@ -1467,31 +1530,7 @@ pub async fn step<G: crate::exec::Gh>(
             )
             .await;
         }
-        let (infos, _, unavailable) = coord::round(gh, settings).await?;
-        if unavailable.iter().any(|r| r == repo) {
-            return Err(Error::Invalid(
-                "repository unavailable in coordinator batch".into(),
-            ));
-        }
-        let notes = candidates::read_ready_notes(bus, settings).await?;
-        let mut ready = infos
-            .iter()
-            .filter(|i| i.row.repo == repo && !i.row.draft)
-            .filter_map(|i| {
-                let note = i
-                    .note
-                    .filter(|n| matches!(n, NoteState::Ready | NoteState::Approved))?;
-                Some(candidates::Candidate {
-                    repo: repo.to_string(),
-                    number: i.row.number,
-                    head: i.row.head.clone(),
-                    note,
-                    ready_at: candidates::ready_time(i, &notes)?,
-                    url: i.url.clone(),
-                })
-            })
-            .collect::<Vec<_>>();
-        ready.sort_by_key(|c| c.ready_at);
+        let (infos, ready) = ready_candidates(gh, settings, repo).await?;
         let added = admit(
             gh,
             settings,
@@ -1588,7 +1627,7 @@ pub async fn status<G: crate::exec::Gh>(
         let result =
             crate::land::plan(gh, settings, Some(bus), repo, car.pr, &car.head, &opts).await?;
         lines.push(format!(
-            "#{}{}{}: {}",
+            "#{}{}{}{}: {}",
             car.pr,
             if car.unproven {
                 " (unproven merge; cannot reset)"
@@ -1597,6 +1636,11 @@ pub async fn status<G: crate::exec::Gh>(
             },
             if car.rebuild {
                 " (rebuild required)"
+            } else {
+                ""
+            },
+            if car.asked.is_some() {
+                " (waiting for author)"
             } else {
                 ""
             },

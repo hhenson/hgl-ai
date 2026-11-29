@@ -968,7 +968,13 @@ async fn dry_run_predicts_three_car_train_without_writes() {
         serde_json::json!({"number":n,"state":"open","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string()
     };
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
+    let mut batch = serde_json::json!({"data":{"rateLimit":{"remaining":4900}}});
+    for i in 0..s.repos.len() {
+        batch["data"][format!("r{i}")] = serde_json::json!({"pullRequests":{"nodes":[]}});
+    }
+    let batch = batch.to_string();
     let gh = FakeGh::default()
+        .on("api graphql", &batch)
         .on("pulls/1", &pr(1, &one))
         .on("pulls/2", &pr(2, &two))
         .on("pulls/3", &pr(3, &three))
@@ -1012,4 +1018,82 @@ async fn dry_run_predicts_three_car_train_without_writes() {
         before.revision
     );
     assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
+}
+
+#[tokio::test]
+async fn failed_car_is_not_removed_if_gate_changes_after_comment() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Changes(AtomicUsize);
+    impl train::Inspect for Changes {
+        async fn inspect(&self, _: &train::Car) -> crate::Result<train::CarGate> {
+            if self.0.fetch_add(1, Ordering::SeqCst) < 2 {
+                Ok(train::CarGate::Failed("blocked".into()))
+            } else {
+                Ok(train::CarGate::Ready)
+            }
+        }
+    }
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let head = "a".repeat(40);
+    let main = "b".repeat(40);
+    let pr=serde_json::json!({"number":2,"state":"open","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+    let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
+    let first = format!(
+        "[{}] Train: alpha#2 at {} left after gate failure",
+        s.controller_runtime, head
+    );
+    let comment =
+        serde_json::json!([{"user":{"login":s.note_authors[0]},"body":format!("{first}\n")}])
+            .to_string();
+    let gh = FakeGh::default()
+        .on("-X POST", "{}")
+        .once("issues/2/comments?", "[]")
+        .on("issues/2/comments?", &comment)
+        .on("pulls/2", &pr)
+        .on("git/ref/heads/main", &main_json);
+    let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    for pr in 1..=3 {
+        snap.train.cars.push(train::Car {
+            pr,
+            own: head.clone(),
+            head: head.clone(),
+            ready_at: "20261129T000000Z".into(),
+            ahead: None,
+            merge: None,
+            asked: None,
+            asked_at: None,
+            review_asked: None,
+            rebuild: false,
+            unproven: false,
+            tool_merges: vec![],
+        });
+    }
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    assert!(
+        train::leave_failed(
+            &gh,
+            &s,
+            &b,
+            "alpha",
+            &lock,
+            &mut snap,
+            1,
+            &Changes(AtomicUsize::new(0))
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(snap.train.cars.len(), 3);
+    assert!(snap.train.pending.is_some());
+    let (notes, _) = b
+        .read_page(std::slice::from_ref(&s.controller), 1, 100)
+        .await
+        .unwrap();
+    assert!(!notes.iter().any(|n| n.note.kind == Kind::Note));
+    lock.release().await;
 }
