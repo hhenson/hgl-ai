@@ -75,10 +75,13 @@ findings, and a `done` note.
   new head (ROLE-10, ROLE-11). Nobody re-reviews such a merge. A conflict resolved in
   any file outside `docs/**` and `*.md` gets a review of the resolution only, when a
   clean receipt covers the work before the merge; otherwise the whole change is reviewed.
-  On hgl-ai approved pull requests land as a train (HPH 2026-11-29). Each one, in Ready
-  order, merges the head of the approved pull request ahead of it instead of `main`. The
-  controller makes that merge or sends it to the author, and the original reviewer checks
-  only that merge. They land in that order, so `main` only gains a pull request that
+  On hgl-ai approved pull requests land as a train (HPH 2026-11-29). The first one is
+  gated on `main` as usual (ROLE-10). Each later one, in Ready order, merges the head of
+  the approved pull request ahead of it instead of `main`, and the original reviewer
+  checks only that merge. The controller may make a merge with no conflict or with
+  conflicts only in documentation. A code conflict goes to the author, unless the
+  controller's family is not the original reviewer's (ROLE-11); then the controller may
+  resolve it. They land in that order, so `main` only gains a pull request that
   contains every one ahead of it. A pull request that fails leaves the train, and the ones
   behind it are rebuilt. The controller runs the train by hand until hgl-ai#231 automates
   it.
