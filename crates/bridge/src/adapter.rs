@@ -101,13 +101,50 @@ pub fn command(program: &Path, t: &TurnInput) -> CmdSpec {
             add_dirs(&mut a);
         }
     }
+    let env = if t.resolved.runtime == Runtime::Agy {
+        agy_path(
+            std::env::var_os("PATH"),
+            std::env::var_os("CARGO_HOME"),
+            std::env::var_os("HOME"),
+        )
+        .map(|path| vec![("PATH".into(), path)])
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     CmdSpec {
         program: program.to_path_buf(),
         args: a,
-        env: Vec::new(),
+        env,
         cwd: t.cwd.to_path_buf(),
         input,
     }
+}
+
+// Codex adds Cargo's bin directory to its shell PATH; agy inherits the bridge's
+// service PATH, which may have been installed without the Rust toolchain.
+fn agy_path(
+    path: Option<OsString>,
+    cargo_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<OsString> {
+    let path = path?;
+    let cargo = cargo_home
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            home.filter(|p| !p.is_empty())
+                .map(|p| PathBuf::from(p).join(".cargo"))
+        })?;
+    if !cargo.is_absolute() {
+        return None;
+    }
+    let bin = cargo.join("bin");
+    let mut parts: Vec<_> = std::env::split_paths(&path).collect();
+    if !parts.contains(&bin) {
+        parts.push(bin);
+    }
+    std::env::join_paths(parts).ok()
 }
 
 /// agy's `stream-json` input: one user message holding the prompt, on one line.
@@ -658,6 +695,29 @@ mod tests {
     }
 
     #[test]
+    fn agy_path_keeps_service_tools_and_adds_cargo() {
+        let path = agy_path(Some("/usr/bin:/bin".into()), None, Some("/user".into())).unwrap();
+        assert_eq!(
+            std::env::split_paths(&path).collect::<Vec<_>>(),
+            [
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/user/.cargo/bin")
+            ]
+        );
+        let path = agy_path(Some(path), Some("/opt/rust".into()), Some("/user".into())).unwrap();
+        assert!(std::env::split_paths(&path).any(|p| p == Path::new("/opt/rust/bin")));
+        let path = agy_path(
+            Some("/user/.cargo/bin:/bin".into()),
+            None,
+            Some("/user".into()),
+        )
+        .unwrap();
+        assert_eq!(std::env::split_paths(&path).count(), 2);
+        assert!(agy_path(None, None, Some("/user".into())).is_none());
+    }
+
+    #[test]
     fn agy_arguments() {
         let w = [PathBuf::from("/w/w1/r-1")];
         let r = resolved(
@@ -675,6 +735,13 @@ mod tests {
             writable: &w,
         };
         let c = command(Path::new("agy"), &t);
+        if let Some(expected) = agy_path(
+            std::env::var_os("PATH"),
+            std::env::var_os("CARGO_HOME"),
+            std::env::var_os("HOME"),
+        ) {
+            assert!(c.env.contains(&("PATH".into(), expected)));
+        }
         let line = std::str::from_utf8(&c.input).unwrap();
         assert!(
             line.ends_with('\n') && line.lines().count() == 1,
