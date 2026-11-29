@@ -343,6 +343,14 @@ impl Trees {
             });
         }
         let clone = self.ensure_clone(&task.repo)?;
+        if dir.join(REMOVING_FILE).is_file() {
+            // A removal that stopped part way (hgl-ai#89): finished first, its local branch
+            // deleted, so the tree is made anew from what was just fetched, as after a
+            // removal that finished. Refused again, nothing is made.
+            let dir = self.layout.confine_existing(&dir)?;
+            self.remove_locked(seat, task, review, &dir)
+                .map_err(|e| TreeError::Invalid(format!("finishing an earlier removal: {e}")))?;
+        }
         if std::fs::symlink_metadata(&dir).is_ok() {
             // A partial tree from an interrupted create.
             self.remove_dir(&dir)?;
@@ -635,9 +643,23 @@ impl Trees {
             return Ok(None);
         }
         let dir = self.layout.confine_existing(&dir)?;
-        let file = read_task(&dir)
-            .or_else(|_| read_task_file(&dir.join(REMOVING_FILE)))
-            .ok();
+        self.remove_locked(seat, task, review, &dir)
+    }
+
+    /// [`Trees::remove`] under the clone's lock, of the confined `dir`. It may resume one
+    /// interrupted earlier (only [`REMOVING_FILE`] left): the salvage was written then.
+    fn remove_locked(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        review: bool,
+        dir: &Path,
+    ) -> Result<Option<Removed>> {
+        let dir = dir.to_path_buf();
+        let record = dir.join(TASK_FILE);
+        let removing = dir.join(REMOVING_FILE);
+        let resumed = !record.is_file() && removing.is_file();
+        let file = read_task(&dir).or_else(|_| read_task_file(&removing)).ok();
         let freed_bytes = dir_size(&dir);
         let src = dir.join("src");
         let clone = self
@@ -646,7 +668,8 @@ impl Trees {
             .ok()
             .filter(|c| c.join("HEAD").is_file());
         let mut salvage = None;
-        if src.join(".git").exists() {
+        let checkout = src.join(".git").exists();
+        if checkout && !resumed {
             // A git killed with the turn may have left its lock; salvage reads through an
             // index of its own either way.
             if self.git.checkout_git_dir(&src)?.is_some() {
@@ -655,24 +678,25 @@ impl Trees {
             } else {
                 tracing::warn!(src = %src.display(), "worktree metadata unavailable; nothing salvaged");
             }
-            if let Some(clone) = &clone {
-                let args: [&std::ffi::OsStr; 4] = [
-                    "worktree".as_ref(),
-                    "remove".as_ref(),
-                    "--force".as_ref(),
-                    src.as_os_str(),
-                ];
-                let _ = self.git.output(clone, args)?;
-            }
         }
-        // The branch goes before the directory: a refused deletion leaves the record, so
-        // the owed removal can try it again (hgl-ai#89). The record leaves `task.json`
-        // first, so the partial tree is never reused: a later create makes it anew.
-        let record = dir.join(TASK_FILE);
+        // Once salvaged, and before anything removes the checkout, the record leaves
+        // `task.json`: a removal that stops after this leaves no tree to reuse, and the
+        // next create finishes it first (hgl-ai#89). A rename that fails leaves the tree
+        // whole.
         if record.is_file() {
-            let removing = dir.join(REMOVING_FILE);
             std::fs::rename(&record, &removing).map_err(|e| TreeError::io(&removing, e))?;
         }
+        if checkout && let Some(clone) = &clone {
+            let args: [&std::ffi::OsStr; 4] = [
+                "worktree".as_ref(),
+                "remove".as_ref(),
+                "--force".as_ref(),
+                src.as_os_str(),
+            ];
+            let _ = self.git.output(clone, args)?;
+        }
+        // The branch goes before the directory: a refused deletion leaves the record, so
+        // the owed removal can try it again.
         match std::fs::symlink_metadata(&src) {
             // Never followed: only the link goes.
             Ok(m) if m.file_type().is_symlink() => {

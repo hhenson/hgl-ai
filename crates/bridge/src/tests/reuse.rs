@@ -394,7 +394,12 @@ async fn a_busy_retry_does_not_repeat_the_blocked_notice() {
 /// try. The assignment runs in a tree made anew, not in the partial one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_assignment_after_a_refused_branch_deletion_runs() {
-    let Moved { mut h, branch, .. } = moved_to_w2().await;
+    let Moved {
+        mut h,
+        branch,
+        dir1,
+        ..
+    } = moved_to_w2().await;
     h.opts.cleanup_retry = Duration::from_millis(300);
     let ref_lock = h
         .root
@@ -432,6 +437,17 @@ async fn an_assignment_after_a_refused_branch_deletion_runs() {
         tries().is_some_and(|n| n >= 2)
     })
     .await;
+    // r6 on PR 94: w1 pushes another commit before the reassignment; w2 runs on it.
+    let src1 = dir1.join("src");
+    h.git.run(&src1, ["fetch", "--quiet", "origin"]).unwrap();
+    h.git
+        .run(
+            &src1,
+            ["merge", "--ff-only", "--quiet", &format!("origin/{branch}")],
+        )
+        .unwrap();
+    let later = commit(&h.git, &src1, "later.txt", "later\n", "w1 later");
+    push(&h, &src1, &branch);
     std::fs::remove_file(&ref_lock).unwrap();
     let mut a = note(Kind::Assign, "w2", 55, "[claude] Assign: demo#55 Keep it");
     a.class = Some(TaskClass::Simple);
@@ -447,5 +463,40 @@ async fn an_assignment_after_a_refused_branch_deletion_runs() {
             .trim(),
         format!("{branch}@w2")
     );
+    assert_eq!(head(&h, &src), later, "the pushed head");
+    stop(tx, j).await;
+}
+
+/// r6 on PR 94: `closed` while the record cannot be set aside (a directory in its way):
+/// the removal stops with the tree whole, and a reassignment once it is cleared runs there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assignment_after_a_blocked_record_rename_runs() {
+    let Moved { mut h, .. } = moved_to_w2().await;
+    h.opts.cleanup_retry = Duration::from_millis(300);
+    let dir2 = h.work().join("w2/demo-55");
+    let obstruction = dir2.join(hgl_ai_tree::REMOVING_FILE);
+    std::fs::create_dir_all(obstruction.join("x")).unwrap();
+    let calls = h.calls("codex").len();
+    let (tx, j) = h.start(&["w2"]);
+    let c = h.bus.push(
+        "w2",
+        note(Kind::Closed, "w2", 55, "[claude] Closed: demo#55"),
+    );
+    eventually("closed acked", || h.bus.events(c) == [Ev::Ack]).await;
+    assert_eq!(
+        h.bus
+            .sent_containing("Cleanup: demo#55 on build-1/w2")
+            .len(),
+        1
+    );
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(dir2.join("src/.git").exists(), "the checkout stays");
+    std::fs::remove_dir_all(&obstruction).unwrap();
+    let mut a = note(Kind::Assign, "w2", 55, "[claude] Assign: demo#55 Keep it");
+    a.class = Some(TaskClass::Simple);
+    let a = h.bus.push("w2", a);
+    eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    assert_eq!(h.calls("codex").len(), calls + 1, "the turn ran");
+    assert_eq!(status(&h, &dir2.join("src")), "");
     stop(tx, j).await;
 }

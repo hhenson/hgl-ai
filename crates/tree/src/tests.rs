@@ -1122,7 +1122,7 @@ fn a_refused_branch_deletion_fails_the_removal_and_is_tried_again() {
 #[test]
 fn a_create_after_a_refused_branch_deletion_makes_the_tree_anew() {
     let e = env();
-    let (_w1, _src1, _src2, branch) = two_trees(&e, 97);
+    let (_w1, src1, _src2, branch) = two_trees(&e, 97);
     let own = format!("{branch}@w2");
     let clone = e.root.join("work/clones/demo");
     let ref_lock = clone.join(format!("refs/heads/{own}.lock"));
@@ -1137,6 +1137,15 @@ fn a_create_after_a_refused_branch_deletion_makes_the_tree_anew() {
         e.trees.existing(&seat("w2"), &task(97), false),
         None,
         "no tree to reuse"
+    );
+    // r6 on PR 94: another commit is pushed before the create; the tree is made from it.
+    let pushed = commit(&e.git, &src1, "later.txt", "later\n", "w1 later");
+    push(&e, &src1, &branch);
+    assert!(
+        e.trees
+            .create(&seat("w2"), &task(97), &implement("Paths"))
+            .is_err(),
+        "the earlier removal is refused again: nothing made"
     );
     std::fs::remove_file(&ref_lock).unwrap();
     let c = e
@@ -1154,9 +1163,31 @@ fn a_create_after_a_refused_branch_deletion_makes_the_tree_anew() {
         own
     );
     assert_eq!(status(&e, &src), "");
+    assert_eq!(head(&e, &src), pushed, "made from the pushed head");
     assert!(!c.dir.join(REMOVING_FILE).exists());
     assert_eq!(
         e.trees.refresh_branch(&c.dir, &c.file).unwrap(),
         Refresh::Current
     );
+}
+
+/// r6 on PR 94: a removal whose record cannot be set aside stops before the checkout goes:
+/// the tree stays whole and is reused once the obstruction is gone.
+#[test]
+fn a_record_that_cannot_be_set_aside_leaves_the_tree_whole() {
+    let e = env();
+    let (_w1, _src1, _src2, _branch) = two_trees(&e, 96);
+    let dir = e.root.join("work/w2/demo-96");
+    let obstruction = dir.join(REMOVING_FILE);
+    std::fs::create_dir_all(obstruction.join("x")).unwrap();
+    assert!(e.trees.remove(&seat("w2"), &task(96), false).is_err());
+    assert!(dir.join(TASK_FILE).is_file());
+    assert!(dir.join("src/.git").exists(), "the checkout stays");
+    std::fs::remove_dir_all(&obstruction).unwrap();
+    let c = e
+        .trees
+        .create(&seat("w2"), &task(96), &implement("Paths"))
+        .unwrap();
+    assert!(c.reused);
+    assert_eq!(status(&e, &c.dir.join("src")), "");
 }
