@@ -86,10 +86,12 @@ before disabling the interim `hgl-intakewatch` timer.
 The server user's own commands run with `sudo -u hgl-ai env HOME=/var/lib/hgl-ai
 hgl-ai ...` (`server user add`, `doctor`).
 
-### Slack Q&A
+### Slack Q&A and status
 
 Use the existing Slack app with Socket Mode, `chat:write`, `groups:history`,
 `app_mentions:read`, and the `message.groups` and `app_mention` bot events.
+Do not grant `channels:history`, `im:history`, or `mpim:history`; the adapter
+requires private channel history only. Reinstall the app after changing scopes.
 Enable `settings.interactivity.is_enabled` in the
 app manifest for the answer and Close buttons. Socket Mode delivers their callbacks
 over the outbound connection. Install it in the workspace and invite it to the
@@ -115,7 +117,16 @@ A plain server reinstall retains the Slack service once enabled.
 
 The script provisions the Slack hub user and starts `hgl-ai-slack` as the server
 user alongside the console. The adapter opens outbound HTTPS and WebSocket
-connections. `server status` shows its service state and log location.
+connections. `server status` shows its service state and log location. `doctor`
+reports a recorded startup error and its fix. After upgrading an existing Slack
+install, rerun `hgl-ai server install --slack --keep-token --print-root-steps` and
+apply the reviewed root steps to refresh hub permissions and restart the services.
+
+For hourly digests, invite the same app to private `#hgl-status` and set
+`status_channel = "C12345679"` under `[slack]`. Run the steps printed by
+`hgl-ai server install --slack --keep-token --print-root-steps` to apply the hub
+permissions and restart the console and adapter. The provisioned app scopes and
+tokens already cover the status channel.
 
 ### Upgrading an install from before hgl-ai#63
 
@@ -138,18 +149,18 @@ hgl-ai server user ...`).
 
 | Role | May publish |
 | --- | --- |
-| `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`), stream changes |
+| `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
 | `coord` | a seat's, and `HGL_METRICS` |
-| `builder` | a seat's, and the local build verdicts `HGL_STATE/verdict.*` (BUILD-15) |
-| `console` | `hgl.owner.thread.<id>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log` |
-| `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>` and `HGL_SLACK` |
+| `builder` | a seat's, and the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15) |
+| `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log` |
+| `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
 | `screen` | publishes `hgl.notes.screen.<seat>` and `HGL_SCREEN/log.>`; pulls and acknowledges `inbox-screen`; reads `HGL_STATE`, `HGL_TREES` and `HGL_SCREEN/rule.>` |
-| `screen-rules` | writes `HGL_SCREEN/rule.>` and reads `HGL_SCREEN/log.>` by key |
+| `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` |
 | `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_TREES`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold` (the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
 | `admin` | everything (`hgl-ai init`, `server install`, `build recipe import`) |
 
 The console keeps session state in `HGL_CONSOLE`. The Slack adapter reads its own
-delivery state, its durable `HGL_OWNER` feed and opening events by sequence.
+delivery state, its durable `HGL_OWNER` feeds and opening events by sequence.
 The controller uses `screen-rules` for rule writes and log reads. The `SCREEN`
 and `SCREEN_RULES` accounts isolate JetStream replies on the role-account layout.
 The console can read the Slack permalink index.
@@ -164,6 +175,22 @@ older hub too), then rerun `hgl-ai server install`; until then `doctor` on the h
 `hub inboxes`. Upgrading a client includes restarting its running bridge and builder
 services (rerun `hgl-ai client install`, which restarts them): a running process keeps
 the shared inbox until it restarts.
+
+`doctor` checks the role boundaries (hgl-ai#141):
+
+- `hub boundary` (every host): tries writes to `HGL_CANARY`, which no role may make,
+  directly and as a JetStream reply subject, and reports one that arrives. That is a
+  breach detector, never proof of isolation:
+  - a write seen fails on role accounts;
+  - one account warns until the cutover (hgl-ai#147);
+  - `ok` only on the hub, when it serves role accounts and `nats.conf` passes the account
+    audit;
+  - elsewhere it warns "cannot test".
+- `hub accounts` (the hub): `nats.conf` against the registry: each role's users in its
+  own account, the admin alone in `HUB`, no stream exports, no export wider than the
+  access table, imports within it. Users in one account warn.
+- `hub clients` (the hub): live hosts whose client cannot use role accounts yet.
+- `hub` looks up only the streams and buckets the host's role may read.
 
 ```sh
 hgl-ai server user add build-1 --role seat         # writes hub-users/build-1.cred
@@ -189,6 +216,15 @@ nk -inkey ~/.config/hgl-ai/hub-users/controller-rules.seed -pubout
 
 Register the printed public key as the hub's server user with
 `hgl-ai server user add controller-rules --role screen-rules --nkey U...`.
+Rerun `hgl-ai server install` on an existing hub to load the updated grants.
+
+Use that key as `HGL_AI_HUB_CREDENTIAL` with `hgl-ai screen rule add FILE`,
+`rule retire ID`, `rule list`, `rule show ID` and `screen log [--since SEQ]`.
+Load one JSON rule with `id`, `kinds`, `roles`, a one-sentence `when`,
+`action` (`close` or `answer`), `reply` for an answer, `cites`
+(`repo#number` or an exact decision line), and `expires` (UTC
+`YYYYMMDDTHHMMSSZ`). New rules start in `shadow`. If a rule command reports
+a pending decision-log write, repeat the same command to finish it.
 
 `user add` and `remove` rewrite `nats.conf` and reload the hub (SIGHUP through
 its pid file; connections that stay valid are kept). On the client: `hgl-ai client install --token-file <the .cred>`. A
@@ -230,6 +266,9 @@ hgl-ai doctor
    the builder service (`hgl-ai builder run`; `--no-builder` skips it), which builds
    this host's platform for the fleet (`docs/build.md`). SDK prefixes for recipes go in
    `[builder.sdk]`.
+
+After starting the upgraded bridge, retire the interim usage schedule on Linux with
+`systemctl --user disable --now hgl-usage.timer` wherever that timer was installed.
 
 For a builder running as a separate OS user, pass `--builder-user NAME` to
 `client install`. It records the user and leaves installation of that user's

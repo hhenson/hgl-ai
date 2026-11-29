@@ -1251,6 +1251,8 @@ mod tests {
             }}),
             &settings.repos,
             "bot",
+            &[],
+            "owner",
             "",
         )
         .unwrap()
@@ -1278,6 +1280,7 @@ mod tests {
                 .collect(),
             memcap_gb: 64,
             work_root_free_gb: 200,
+            accounts_capable: false,
             updated_at: utc_now_stamp(),
         }];
         let trees = trees
@@ -1422,6 +1425,8 @@ mod tests {
                 }}),
                 std::slice::from_ref(&key.repo),
                 "bot",
+                &[],
+                "owner",
                 "",
             )
             .unwrap();

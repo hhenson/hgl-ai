@@ -7,7 +7,8 @@ this repository.
 
 - **PROTO-1 — GitHub is the record.** Issues, pull requests, reviews, checks
   and merges live on GitHub. A `ready`, `blocked`, `sendback`, `approved` or
-  `landed` note also gets one GitHub comment, posted once by its sender.
+  `landed` note also gets one GitHub comment, posted once by its sender. Only
+  comments by `[github] note_authors` and `owner` are read as these notes.
 - **PROTO-2 — The bus is transport.** NATS JetStream carries notes and shared
   state between agents and hosts. History is bounded (14 days); nothing that
   decides something lives only on the bus.
@@ -71,6 +72,7 @@ before hub users takes one shared token until it moves.
 | Inbox | durable consumer `inbox-<seat>` | filters `hgl.notes.<seat>`, `hgl.notes.all`, `hgl.notes.owner.<seat>` and `hgl.notes.screen.<seat>`; explicit ack; `ack_wait` 300 s; `max_deliver` unlimited (PROTO-8) |
 | Owner | stream `HGL_OWNER`, KV `HGL_THREADS`, KV `HGL_METRICS`, KV `HGL_CONSOLE` | docs/owner.md §4 |
 | State | KV `HGL_STATE` | file storage, history 5 |
+| Build verdicts | KV `HGL_VERDICTS` | file storage, history 5 |
 | Hosts | KV `HGL_HOSTS` | memory storage, TTL 120 s |
 | Trees | KV `HGL_TREES` | file storage, history 1 |
 | Screen | KV `HGL_SCREEN` | file storage, history 5, `rule.>` and `log.>` keys |
@@ -78,6 +80,15 @@ before hub users takes one shared token until it moves.
 | Ended | KV `HGL_ENDED` | file storage, history 1, `max_age` 15 d |
 | Usage | KV `HGL_USAGE`; stream `HGL_USAGE_LOG`, subjects `hgl.usage.>` | KV file storage, history 1; stream file storage, `max_age` 35 d, dedup window 24 h (§10) |
 | Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept) |
+| Canary | KV `HGL_CANARY` | file storage, history 1, no age limit, no rollup, purge or delete. No role writes it; every role reads it. `doctor` (`hub boundary`) tries a write there outside its role's rights and reports one that arrives |
+
+Screen records use `rule.<id>` for the rule and `rule._ids` for discovery.
+Retirement sets `retired_at` on the rule and preserves its older revisions.
+Each add or retirement records a line in `HGL_STATE/decisions.log`; a pending
+write travels with the rule revision so the command can resume after interruption.
+The first result for an original note sequence is kept at `log.<seq>`.
+`screen log --since SEQ` returns results with a strictly greater note sequence,
+in numeric order.
 
 - **PROTO-7 — Seat names** match `^[a-z0-9][a-z0-9_-]{0,31}$`. `all` is the
   broadcast address. `owner` and `console` are sender names. `screen` is the
@@ -255,7 +266,8 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   reviewer family that is none of its authors' (the families its turns ran on).
   It tells the controller, and returns the seat to its primary after
   `limits.failover_cooldown` (default 1 h). With no such binding, the notes stay
-  held (PROTO-8). The merge gate checks ROLE-11 again (PROTO-19).
+  held (PROTO-8). The bridge also publishes the refusal to the login's usage history
+  (§10). The merge gate checks ROLE-11 again (PROTO-19).
 
 ## 7. Receipts
 
@@ -329,11 +341,14 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
 | `tasks` | coordinator service | The last note about each task with a worktree: rows `REPO ISSUE KIND SENDER RECIPIENT AT`, tab-separated, sorted. Read from the notes stream every 10 s; written when it changes. |
 | `decisions.log` | controller, console | The controller's decision log (OWN-8): newest 2000 lines. |
 | `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","notes_at","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call; deleted when every step is done. |
+| `botreq.<digest>` | controller | A bot request intent (repository, PR and head), saved before posting and removed after the decision log is recorded. The bot loop retries intents independently of the PR table. |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
-| `verdict.<repo>.<pr>.<name>.<pair>` | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev> [until=<UTC>] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |
+| `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev> [until=<UTC>] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |
 
-`BOT` is `clean`, `findings`, `running`, `none` or `limit`. `CHECKS` is
+Builders write verdicts to both buckets until cutover. Gate readers prefer a final `HGL_VERDICTS` verdict, then a final legacy verdict; otherwise they use the newest matching non-final copy by the hub's write time. Only builder users may write either copy.
+
+`BOT` is `clean`, `findings`, `running`, `requested`, `none` or `limit`. `requested` means an owner-authored bot request marker for this head was seen; `none` is pending a request. The coordinator samples early and late comments, so the request command also checks all comments before posting. `CHECKS` is
 `pass`, `fail`, `pending` or `none`.
 
 Intake scans open issues and PRs across `[github].repos` every 15 minutes under
@@ -390,11 +405,14 @@ Each bridge writes `HGL_HOSTS/<host>` every 30 s:
   "seats": [{"seat": "w3", "role": "implementor", "runtime": "codex", "family": "gpt", "model": "gpt-6.1-sol"}],
   "memcap_gb": 64,
   "work_root_free_gb": 812,
-  "updated_at": "20261127T083000Z"
+  "updated_at": "20261127T083000Z",
+  "accounts_capable": true
 }
 ```
 
 `host` is a configured label, never a network name or address.
+`accounts_capable` says the bridge supports role accounts. It defaults to false
+for older records.
 
 A builder writes `HGL_HOSTS/builder.<label>` with the same heartbeat and TTL
 (`hgl-ai hosts` leaves these out; `hgl-ai builder list` shows them):
@@ -410,8 +428,11 @@ A builder writes `HGL_HOSTS/builder.<label>` with the same heartbeat and TTL
 
 ## 10. Subscription usage
 
-`hgl-ai usage collect` reads each signed-in CLI of the host's agent user, by slash
-command or file, never a prompt (no model turn):
+The bridge requests background collection after a turn for its runtime, coalescing pending
+requests and waiting at least one minute after each collection. With no turn it collects
+again 15 minutes after the last run. Quota events are published independently and drained
+on shutdown. `hgl-ai usage collect` also runs it by hand. The collector reads each
+selected CLI of the host's agent user, by slash command or file, never a model prompt:
 
 | Runtime | Limits | Account id |
 | --- | --- | --- |
@@ -435,7 +456,9 @@ command or file, never a prompt (no model turn):
   record stays fresh while any of those hosts is up. Each record that replaces its key
   is also published to `hgl.usage.<runtime>.<account>` (message id
   `<key>.<observed_at>`), the history for burn-down; the same observation again is sent
-  to the history only when the history's last record for the key is not it. `usage show` gives each record the label
-  in force. Seat and coordinator users may publish both, and every role reads the
-  history; a host is to publish only the accounts its registration lists
-  (#36).
+  to the history only when the history's last observation for the key is not it.
+  PROTO-17 refusals are stream events on the same subject, with `kind: "quota_refusal"`,
+  `runtime`, `account`, `host`, `seat`, `family`, `model` and `at` (UTC). If the
+  signed-in account cannot be resolved, the bridge logs the failure. `usage show` gives
+  each record the label in force. Seat and coordinator users may publish both, and every
+  role reads the history. A host is to publish only the accounts its registration lists (#36).

@@ -9,9 +9,10 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod screen;
 pub mod usage;
 pub use usage::{
-    KV_USAGE, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel, UsageRecord,
+    KV_USAGE, QuotaRefusal, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel, UsageRecord,
     account_fingerprint, check_account, check_label, usage_key, usage_label_key,
 };
 
@@ -21,6 +22,8 @@ pub const NOTE_VERSION: u32 = 1;
 pub const STREAM_NOTES: &str = "HGL_NOTES";
 pub const SUBJECT_PREFIX: &str = "hgl.notes";
 pub const KV_STATE: &str = "HGL_STATE";
+/// The controller's decision log in `HGL_STATE` (OWN-8).
+pub const KEY_DECISIONS: &str = "decisions.log";
 pub const KV_HOSTS: &str = "HGL_HOSTS";
 pub const KV_TREES: &str = "HGL_TREES";
 pub const KV_LOCKS: &str = "HGL_LOCKS";
@@ -58,6 +61,12 @@ pub const VIEWER_INBOX: &str = "_INBOX_VIEWER";
 pub const VIEWER_STATE_KEYS: [&str; 6] = ["prs", "backlog", "landed.log", "tasks", "mode", "hold"];
 /// The Slack adapter's delivery state and thread mappings.
 pub const KV_SLACK: &str = "HGL_SLACK";
+/// A bucket no hub role may write and every role reads: `doctor` (`hub boundary`) tries a
+/// write there that its role must not have, to detect one that arrives (hgl-ai#146).
+pub const KV_CANARY: &str = "HGL_CANARY";
+
+/// Last Slack adapter startup result, readable by doctor.
+pub const SLACK_STARTUP_KEY: &str = "slack.startup";
 /// Rules and decision records for the screen.
 pub const KV_SCREEN: &str = "HGL_SCREEN";
 pub const SCREEN_RULE_KEYS: &str = "rule.>";
@@ -68,6 +77,10 @@ pub const OWNER_PREFIX: &str = "hgl.owner";
 pub const SLACK_OWNER_FILTER: &str = "hgl.owner.thread.*.slack.*.*.*";
 /// The Slack adapter's durable owner feed.
 pub const SLACK_FEED: &str = "slack";
+/// Console-generated Slack batches, scoped to a workspace and private channel.
+pub const SLACK_DIGEST_PREFIX: &str = "hgl.owner.digest";
+/// Independent Slack delivery for status digests.
+pub const SLACK_STATUS_FEED: &str = "slack-status";
 /// Agent traffic for the owner: `hgl.console.status`, `hgl.console.thread.<id>`.
 pub const CONSOLE_PREFIX: &str = "hgl.console";
 /// Owner notes to a seat travel on `hgl.notes.owner.<seat>`, which only the console's hub
@@ -96,6 +109,8 @@ pub enum ProtoError {
     Unknown { what: &'static str, value: String },
     #[error("note: {0}")]
     Note(String),
+    #[error("screen: {0}")]
+    Screen(String),
 }
 
 static SEAT_RE: LazyLock<Regex> =
@@ -595,6 +610,9 @@ pub struct HostRecord {
     pub memcap_gb: u64,
     pub work_root_free_gb: u64,
     pub updated_at: String,
+    /// This bridge's client supports role accounts. Older heartbeats lack the field.
+    #[serde(default)]
+    pub accounts_capable: bool,
 }
 
 /// `HGL_TREES/<host>.<seat>.<repo>-<issue>` (PROTO-13).

@@ -26,6 +26,7 @@ fn settings() -> Slack {
     Slack {
         team: "TQA".into(),
         channel: "CQA".into(),
+        status_channel: None,
         user: "UOWNER".into(),
         handle: "The Owner".into(),
     }
@@ -186,8 +187,10 @@ struct Posts {
     views: Vec<Value>,
     lose_response: bool,
     rate_limit_open: Option<u64>,
+    socket_error: Option<String>,
     socket_opens: usize,
     history_calls: usize,
+    history_error: Option<String>,
     next_post_skew: i64,
 }
 
@@ -219,6 +222,9 @@ impl FakeSlack {
                         assert_eq!(headers["authorization"], "Bearer xapp-test");
                         let mut posts = state.posts.lock().unwrap();
                         posts.socket_opens += 1;
+                        if let Some(error) = &posts.socket_error {
+                            return Json(json!({"ok": false, "error": error})).into_response();
+                        }
                         if let Some(after) = posts.rate_limit_open.take() {
                             return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", after.to_string())]).into_response();
                         }
@@ -249,7 +255,8 @@ impl FakeSlack {
                      headers: HeaderMap,
                      Json(mut body): Json<Value>| async move {
                         assert_eq!(headers["authorization"], "Bearer xoxb-test");
-                        assert_eq!(body["channel"], "CQA");
+                        let channel = body["channel"].as_str().unwrap().to_owned();
+                        assert!(["CQA", "CSTATUS"].contains(&channel.as_str()));
                         assert_eq!(body["mrkdwn"], false);
                         let mut posts = state.posts.lock().unwrap();
                         let timestamp = Utc::now().timestamp() + std::mem::take(&mut posts.next_post_skew);
@@ -260,7 +267,7 @@ impl FakeSlack {
                         if std::mem::take(&mut posts.lose_response) {
                             return StatusCode::BAD_GATEWAY.into_response();
                         }
-                        Json(json!({ "ok":true, "ts":ts, "channel":"CQA" })).into_response()
+                        Json(json!({ "ok":true, "ts":ts, "channel":channel })).into_response()
                     },
                 ),
             )
@@ -344,8 +351,9 @@ impl FakeSlack {
             }
             ws.send(Message::close(None, "")).await.unwrap();
         };
+        let mut connected = None;
         let ((), result) = timeout(Duration::from_secs(5), async {
-            tokio::join!(server, adapter.socket_session())
+            tokio::join!(server, adapter.socket_session(&mut connected))
         })
         .await
         .expect("adapter did not acknowledge a Slack envelope");
@@ -365,10 +373,13 @@ async fn history(
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Json<Value> {
     assert_eq!(headers["authorization"], "Bearer xoxb-test");
-    assert_eq!(query["channel"], "CQA");
+    assert!(["CQA", "CSTATUS"].contains(&query["channel"].as_str()));
     assert_eq!(query["include_all_metadata"], "true");
     let mut posts = state.posts.lock().unwrap();
     posts.history_calls += 1;
+    if let Some(code) = &posts.history_error {
+        return Json(json!({"ok": false, "error": code}));
+    }
     let oldest = query["oldest"]
         .split('.')
         .next()
@@ -379,7 +390,8 @@ async fn history(
         .items
         .iter()
         .filter(|item| {
-            item["thread_ts"].as_str() == query.get("ts").map(String::as_str)
+            item["channel"] == query["channel"].as_str()
+                && item["thread_ts"].as_str() == query.get("ts").map(String::as_str)
                 && item["ts"]
                     .as_str()
                     .and_then(slack_timestamp)
@@ -1022,6 +1034,157 @@ async fn slack_and_console_share_owner_actions_once() {
 }
 
 #[tokio::test]
+async fn startup_error_chain_keeps_only_safe_slack_error_codes() {
+    let fake = FakeSlack::start().await;
+    let web = Web::new(fake.base.clone(), "xapp-test".into(), "xoxb-test".into()).unwrap();
+    for (response, expected) in [
+        ("missing_scope", "missing_scope"),
+        ("not_in_channel", "not_in_channel"),
+        ("channel_not_found", "channel_not_found"),
+        ("xoxb-secret-token", "unknown_error"),
+        ("", "unknown_error"),
+    ] {
+        fake.state.posts.lock().unwrap().history_error = Some(response.into());
+        let error = web.verify_channel("CQA").await.unwrap_err();
+        let logged = format!("{error:#}");
+        assert!(logged.contains("checking access to the private Slack channel"));
+        assert!(logged.contains(&format!("conversations.history: {expected}")));
+        assert!(!logged.contains("xoxb-"));
+        assert!(!logged.contains("xapp-"));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn socket_startup_failure_is_recorded_until_connection_succeeds() {
+    if Command::new("nats-server")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: nats-server is unavailable");
+        return;
+    }
+    let hub = Hub::new();
+    let _server = hub.start().await;
+    hub.bus("admin").await.provision().await.unwrap();
+    let slack = hub.bus("slack").await;
+    let reader = hub.bus("seat").await;
+    let fake = FakeSlack::start().await;
+    fake.state.posts.lock().unwrap().socket_error = Some("missing_scope".into());
+    let adapter = fake.adapter(&slack).await;
+    let key = hgl_ai_proto::SLACK_STARTUP_KEY;
+    let exercise = async {
+        loop {
+            if let Some(status) = reader.state_get(key).await.unwrap() {
+                assert!(status.value.contains("missing_scope"), "{}", status.value);
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        fake.state.posts.lock().unwrap().socket_error = None;
+        let (stream, _) = fake.listener.accept().await.unwrap();
+        let _socket = ServerBuilder::new().accept(stream).await.unwrap();
+        loop {
+            if reader
+                .state_get(key)
+                .await
+                .unwrap()
+                .is_some_and(|s| s.value == "ok")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            () = adapter.socket_loop_with_sleep(|_| sleep(Duration::from_millis(20))) => panic!("socket loop stopped"),
+            () = exercise => (),
+        }
+    }).await.expect("startup status did not follow Socket Mode connection");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn startup_retry_logs_and_persists_error_then_clears_it() {
+    if Command::new("nats-server")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: nats-server is unavailable");
+        return;
+    }
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let hub = Hub::new();
+    let _server = hub.start().await;
+    hub.bus("admin").await.provision().await.unwrap();
+    let slack = hub.bus("slack").await;
+    let seat = hub.bus("seat").await;
+    let fake = FakeSlack::start().await;
+    let web = Web::new(fake.base.clone(), "xapp-test".into(), "xoxb-test".into()).unwrap();
+    fake.state.posts.lock().unwrap().history_error = Some("missing_scope".into());
+    let error = web.verify_channel("CQA").await.unwrap_err();
+    let output = Capture(Arc::default());
+    let writer = output.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    startup_failure(&slack, &mut Backoff::default(), &error).await;
+    let logged = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    assert!(logged.contains("Slack adapter startup: checking access to the private Slack channel: conversations.history: missing_scope"), "{logged}");
+    assert!(!logged.contains("xoxb-") && !logged.contains("xapp-"));
+    let key = hgl_ai_proto::SLACK_STARTUP_KEY;
+    let status = seat.state_get(key).await.unwrap().unwrap().value;
+    assert!(status.contains("missing_scope"));
+    slack
+        .slack_put("TQA.CQA.thread.123", &"private", 0)
+        .await
+        .unwrap();
+    assert!(
+        seat.slack_get::<String>("TQA.CQA.thread.123")
+            .await
+            .is_err()
+    );
+    assert!(record_startup(&slack, None).await);
+    assert_eq!(seat.state_get(key).await.unwrap().unwrap().value, "ok");
+    let denied = hub.bus("console").await;
+    assert!(!record_startup(&denied, None).await);
+    let logged = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged.contains("could not write Slack startup status to the hub:"),
+        "{logged}"
+    );
+    let clearing = clear_startup(&denied);
+    let progress = async {
+        sleep(Duration::from_millis(50)).await;
+        true
+    };
+    let ((), progressed) = tokio::join!(
+        async {
+            assert!(timeout(Duration::from_millis(300), clearing).await.is_err());
+        },
+        progress
+    );
+    assert!(
+        progressed,
+        "a refused status write must not block adapter work"
+    );
+}
+
+#[tokio::test]
 async fn rate_limit_cools_down_a_method_for_every_caller() {
     let fake = FakeSlack::start().await;
     fake.state.posts.lock().unwrap().rate_limit_open = Some(90);
@@ -1320,4 +1483,183 @@ async fn socket_mode_retries_quick_disconnects_with_growing_delays() {
             std::future::ready(())
         }) => panic!("Slack socket loop exited"),
     }
+}
+
+#[tokio::test]
+async fn status_feed_recovers_a_post_without_blocking_qa() {
+    use hgl_ai_owner::digest::{self, Decision, Digest, Question, Report};
+
+    if Command::new("nats-server")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: nats-server is unavailable");
+        return;
+    }
+    let hub = Hub::new();
+    let fake = FakeSlack::start().await;
+    let subject = digest::subject("TQA", "CSTATUS");
+    let through = Utc::now().timestamp();
+    let key = format!("TQA.CSTATUS.digest.{through}");
+    let batch = Digest {
+        v: digest::VERSION,
+        through,
+        reports: vec![Report {
+            seq: 7,
+            at: hgl_ai_proto::utc_now_stamp(),
+            body: "Landed repo#1. Running repo#2. Blocked on repo#3.".into(),
+        }],
+        decisions: vec![Decision {
+            thread: "q-00000001".into(),
+            preview: "20261128T100000Z q-00000001 Owner: Proceed with repo#1".into(),
+        }],
+        questions: vec![Question {
+            id: "q-00000001".into(),
+            title: "Check the result".into(),
+        }],
+        more_reports: 0,
+        more_decisions: 0,
+        more_questions: 0,
+    };
+    let payload = serde_json::to_vec(&batch).unwrap();
+    {
+        let _server = hub.start().await;
+        hub.bus("admin").await.provision().await.unwrap();
+        let slack = hub.bus("slack").await;
+        let seat_bus = hub.bus("seat").await;
+        let adapter = fake.adapter(&slack).await;
+        adapter.web.verify_channel("CSTATUS").await.unwrap();
+        for bus in [&slack, &seat_bus] {
+            assert!(matches!(
+                bus.publish_event_after(&subject, &payload, 0).await,
+                Err(BusError::Denied { .. })
+            ));
+        }
+        let mut status = adapter.open_status_feed("CSTATUS").await.unwrap();
+        let mut qa = adapter.open_feed().await.unwrap();
+        let console = hub.bus("console").await;
+        let legacy = json!({
+            "v": 1, "through": through - 7200, "reports": [],
+            "decisions": ["q-00000001 owner@example.com"], "questions": [],
+            "more_reports": 0, "more_decisions": 0, "more_questions": 0,
+        });
+        let legacy = console
+            .publish_event_after(&subject, &serde_json::to_vec(&legacy).unwrap(), 0)
+            .await
+            .unwrap();
+        let old = next(&mut status).await;
+        adapter.deliver_digest("CSTATUS", &old).await.unwrap();
+        old.ack().await.unwrap();
+        assert!(fake.items().is_empty());
+        let checkpoint = Digest {
+            v: digest::VERSION,
+            through: through - 3600,
+            reports: vec![],
+            decisions: vec![],
+            questions: vec![],
+            more_reports: 0,
+            more_decisions: 0,
+            more_questions: 0,
+        };
+        let checkpoint = console
+            .publish_event_after(
+                &subject,
+                &serde_json::to_vec(&checkpoint).unwrap(),
+                legacy.seq,
+            )
+            .await
+            .unwrap();
+        let empty = next(&mut status).await;
+        adapter.deliver_digest("CSTATUS", &empty).await.unwrap();
+        empty.ack().await.unwrap();
+        assert!(fake.items().is_empty());
+        console
+            .publish_event_after(&subject, &payload, checkpoint.seq)
+            .await
+            .unwrap();
+        console
+            .publish_event_after(&digest::subject("TQA", "COTHER"), &payload, 0)
+            .await
+            .unwrap();
+        fake.lose_next_response();
+        let digest = next(&mut status).await;
+        assert!(adapter.deliver_digest("CSTATUS", &digest).await.is_err());
+        digest.nak(Duration::from_millis(10)).await.unwrap();
+
+        hgl_ai_owner::ask(
+            &seat_bus,
+            &adapter.controller,
+            Ask {
+                title: "Q&A still available".into(),
+                priority: Priority::P3,
+                issue: None,
+                context: String::new(),
+                question: "Still running?".into(),
+                options: vec![],
+                suggested: None,
+            },
+        )
+        .await
+        .unwrap();
+        deliver_next(&adapter, &mut qa).await;
+        assert_eq!(fake.items().len(), 2);
+    }
+
+    let _server = hub.start().await;
+    let slack = hub.bus("slack").await;
+    let adapter = fake.adapter(&slack).await;
+    let mut status = adapter.open_status_feed("CSTATUS").await.unwrap();
+    let persisted = next(&mut status).await;
+    elapse_recovery(&adapter, &key).await;
+    adapter.deliver_digest("CSTATUS", &persisted).await.unwrap();
+    persisted.ack().await.unwrap();
+    assert!(
+        status
+            .next(Duration::from_millis(200))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let posts = fake.items();
+    assert_eq!(
+        posts.len(),
+        2,
+        "a lost status receipt does not duplicate the post"
+    );
+    assert_eq!(posts[0]["channel"], "CSTATUS");
+    assert!(posts[0].get("thread_ts").is_none());
+    assert_eq!(posts[1]["channel"], "CQA");
+    let body = posts[0]["text"].as_str().unwrap();
+    for want in [
+        "Landed repo#1",
+        "Running repo#2",
+        "Blocked on repo#3",
+        "Proceed with repo#1",
+        "Check the result",
+    ] {
+        assert!(body.contains(want), "{want}");
+    }
+    let blocks = posts[0]["blocks"].to_string();
+    assert!(blocks.contains("https://console.example.com/#status-7"));
+    assert!(blocks.contains("https://console.example.com/t/q-00000001"));
+    let ts = posts[0]["ts"].as_str().unwrap();
+    let secs = ts.split_once('.').unwrap().0;
+    fake.send(
+        &adapter,
+        vec![replace(
+            reply("status-reply", ts, &format!("{secs}.100001")),
+            "/payload/event/channel",
+            json!("CSTATUS"),
+        )],
+    )
+    .await;
+    assert!(
+        hub.bus("admin")
+            .await
+            .history(STREAM_OWNER, SLACK_OWNER_FILTER, DateTime::UNIX_EPOCH, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

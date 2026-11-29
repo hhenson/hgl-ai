@@ -72,6 +72,10 @@ Open decisions are issues in this repository.
 - **ROLE-9 — Exact head.** Every receipt and verdict binds one 40-character
   head. A new commit requires fresh verdicts and a fresh receipt unless ROLE-11
   carries the receipt.
+- **Review routing for hgl-ai.** The controller runs `hgl-ai gh tier REPO PR HEAD`,
+  sets one of `tier-1`, `tier-2` or `tier-3` at or above the computed tier, and
+  names the deciding paths in its routing comment. A Ready line can suggest a
+  tier. Anyone may add `risk-high`. Only the owner removes it.
 - **ROLE-10 — Current main.** A change lands only after its gates ran on the
   `main` it merges onto. When `main` moves, the next candidate is revalidated. A
   branch the gate brings up to date keeps its parent's bot review only where `main`
@@ -84,8 +88,14 @@ Open decisions are issues in this repository.
   `gh land` and `gh merge-if-clean` enforce it unless `[github.gate.<repo>]
   review_receipt = false`. For hgl-ai a receipt carries from a first-parent
   ancestor when every intervening commit merges a first-parent commit of `main`
-  with an empty remerge-diff and no conflicts. A conflict or intervening
-  non-merge commit requires a fresh receipt. A findings receipt at any merge
+  with no conflict outside documentation files (`docs/**`, `*.md`): an empty
+  remerge-diff, or one that touches only documentation files (HPH 2026-11-28;
+  the documentation-only case is proposed, not implemented, until hgl-ai#215: `gh land`
+  rejects any conflicted remerge today, so the controller checks the remerge-diff and
+  lands such a merge by hand). A conflict resolved in any other file (code, tests,
+  `Cargo.lock`, configuration) needs a receipt for that merge covering the resolution
+  only, and only when a clean receipt already covers the work before the merge; an
+  intervening non-merge commit needs a fresh receipt. A findings receipt at any merge
   in the chain requires a clean other-family receipt at that commit to carry.
   The proof uses each merge's first-parent `.gitattributes` and Git 2.43 or later.
   A pull request the tool makes (the wrapper's pins) has
