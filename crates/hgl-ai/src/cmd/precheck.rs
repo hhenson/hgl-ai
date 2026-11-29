@@ -23,8 +23,7 @@ enum RulesCommand {
     /// Read the current rules and revision.
     Get,
     /// Replace rules using the owner-held writer credential.
-    Set {
-        #[arg(long)]
+    Put {
         file: PathBuf,
         #[arg(long)]
         if_revision: u64,
@@ -52,7 +51,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 )?
             );
         }
-        RulesCommand::Set {
+        RulesCommand::Put {
             file,
             if_revision,
             reason,

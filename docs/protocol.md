@@ -426,7 +426,7 @@ command or file, never a prompt (no model turn):
 
 `HGL_PRECHECK/rules` is a JSON object with `reason` and `rules`. The rules key's
 JetStream revision is the list version. A rule has `id` (`PC-` followed by a
-positive integer), `status` (`trial`, `active`, `retired`), `kind`
+positive 32-bit integer), `status` (`trial`, `active`, `retired`), `kind`
 (`mechanical`, `judgement`), `catches`, `check`, `applies` (array of patterns),
 `ask`, `example`, `sources` (array) and optional `repos` (array). Text fields and
 arrays must be nonempty, IDs unique, and the list has at most 30 rules.

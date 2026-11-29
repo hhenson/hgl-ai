@@ -101,6 +101,8 @@ pub enum BusError {
     /// The hub refused a publish this connection's hub user may not make (OWN-5).
     #[error("the hub refused {subject}: this hub user ({who}) may not publish there")]
     Denied { subject: String, who: String },
+    #[error("no responder for {0}")]
+    NoRoute(String),
     #[error("{0}")]
     Nats(String),
 }
@@ -1786,23 +1788,45 @@ fn publish_error(subject: &str, e: jetstream::context::PublishError) -> BusError
 }
 
 impl Bus {
-    /// Read the rule list on the isolated account layout, including its JetStream revision.
+    /// Read the rule list and its revision on either hub layout.
     pub async fn precheck_rules_get(&self) -> Result<Option<(String, u64)>> {
-        let subject = format!(
-            "{}.DIRECT.GET.KV_{KV_PRECHECK}.$KV.{KV_PRECHECK}.rules",
-            hgl_ai_proto::HUB_API_PREFIX
-        );
-        self.guarded(&subject, async {
+        let key = format!("DIRECT.GET.KV_{KV_PRECHECK}.$KV.{KV_PRECHECK}.rules");
+        let native = format!("$JS.API.{key}");
+        let imported = format!("{}.{key}", hgl_ai_proto::HUB_API_PREFIX);
+        match self.precheck_get_on(&native).await {
+            Err(BusError::Denied { .. } | BusError::NoRoute(_)) => {
+                self.precheck_get_on(&imported).await
+            }
+            result => result,
+        }
+    }
+
+    async fn precheck_get_on(&self, subject: &str) -> Result<Option<(String, u64)>> {
+        self.guarded(subject, async {
             let msg = self
                 .client
-                .request(subject.clone(), "".into())
+                .request(subject.to_string(), "".into())
                 .await
-                .map_err(|e| nats("reading pre-check rules", e))?;
+                .map_err(|e| {
+                    if e.kind() == async_nats::client::RequestErrorKind::NoResponders {
+                        BusError::NoRoute(subject.into())
+                    } else {
+                        nats("reading pre-check rules", e)
+                    }
+                })?;
             if msg.status == Some(async_nats::StatusCode::NOT_FOUND) {
                 return Ok(None);
             }
             if let Some(status) = msg.status {
                 return Err(BusError::Nats(format!("reading pre-check rules: {status}")));
+            }
+            if msg
+                .headers
+                .as_ref()
+                .and_then(|h| h.get("KV-Operation"))
+                .is_some_and(|v| matches!(v.as_str(), "DEL" | "PURGE"))
+            {
+                return Ok(None);
             }
             check_value_size("precheck rules", msg.payload.len())?;
             let rev = msg
@@ -1818,30 +1842,40 @@ impl Bus {
         .await
     }
 
-    /// Compare-and-set the rule list; the owner-held credential can publish only here.
+    /// Compare-and-set; retry another route only after an explicit refusal or no responder.
     pub async fn precheck_rules_set(&self, value: &str, expected: u64) -> Result<u64> {
         check_value_size("precheck rules", value.len())?;
-        let subject = format!("{}.$KV.{KV_PRECHECK}.rules", hgl_ai_proto::HUB_API_PREFIX);
+        let native = format!("$KV.{KV_PRECHECK}.rules");
+        let imported = format!("{}.{native}", hgl_ai_proto::HUB_API_PREFIX);
+        match self.precheck_set_on(&native, value, expected).await {
+            Err(BusError::Denied { .. } | BusError::NoRoute(_)) => {
+                self.precheck_set_on(&imported, value, expected).await
+            }
+            result => result,
+        }
+    }
+
+    async fn precheck_set_on(&self, subject: &str, value: &str, expected: u64) -> Result<u64> {
         let mut headers = async_nats::HeaderMap::new();
         headers.insert(
             async_nats::header::NATS_EXPECTED_LAST_SUBJECT_SEQUENCE,
             async_nats::HeaderValue::from(expected),
         );
-        self.guarded(&subject, async {
+        self.guarded(subject, async {
             let ack = self
                 .js
-                .publish_with_headers(subject.clone(), headers, value.to_owned().into())
+                .publish_with_headers(subject.to_string(), headers, value.to_owned().into())
                 .await
                 .map_err(|e| nats("writing pre-check rules", e))?;
-            ack.await.map(|a| a.sequence).map_err(|e| {
-                if e.kind() == jetstream::context::PublishErrorKind::WrongLastSequence {
-                    BusError::Conflict {
-                        key: "precheck rules".into(),
-                        expected,
-                    }
-                } else {
-                    nats("writing pre-check rules", e)
+            ack.await.map(|a| a.sequence).map_err(|e| match e.kind() {
+                jetstream::context::PublishErrorKind::WrongLastSequence => BusError::Conflict {
+                    key: "precheck rules".into(),
+                    expected,
+                },
+                jetstream::context::PublishErrorKind::StreamNotFound => {
+                    BusError::NoRoute(subject.into())
                 }
+                _ => nats("writing pre-check rules", e),
             })
         })
         .await

@@ -422,6 +422,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             allow.push(format!("$KV.{KV_BUILD}.run.>"));
             if role == Role::Coord {
                 allow.push(format!("$KV.{KV_METRICS}.>"));
+                allow.push(format!("$KV.{KV_PRECHECK}.counter.>"));
             }
             // The local build verdicts the merge gate reads: only a builder's user writes
             // them, from the builds it ran (BUILD-15); a seat's is refused (hgl-ai#16).
@@ -483,6 +484,15 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         | Role::Admin => {
             unreachable!()
         }
+    }
+    if role == Role::Console {
+        let bucket = kv(KV_PRECHECK);
+        deny.extend([
+            format!("$JS.API.STREAM.INFO.{bucket}"),
+            format!("$JS.API.STREAM.MSG.GET.{bucket}"),
+            format!("$JS.API.DIRECT.GET.{bucket}"),
+            format!("$JS.API.DIRECT.GET.{bucket}.>"),
+        ]);
     }
     let screen_bucket = kv(KV_SCREEN);
     deny.extend([
@@ -1477,6 +1487,13 @@ mod tests {
                 "$JS.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.log.>",
                 "$KV.HGL_SCREEN.rule.>",
             ]
+        );
+        assert_eq!(
+            role_services(Role::PrecheckRules)
+                .iter()
+                .map(|s| s.subject.as_str())
+                .collect::<Vec<_>>(),
+            ["$KV.HGL_PRECHECK.rules"]
         );
         // Seats read `HGL_OWNER` by sequence: no consumer, no feed, no ack.
         for r in [Role::Seat, Role::Coord, Role::Builder] {

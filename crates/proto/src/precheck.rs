@@ -48,9 +48,9 @@ impl RuleList {
             let id =
                 r.id.strip_prefix("PC-")
                     .filter(|n| !n.starts_with('0') && n.bytes().all(|c| c.is_ascii_digit()))
-                    .filter(|n| !n.is_empty());
+                    .filter(|n| n.parse::<u32>().is_ok_and(|v| v > 0));
             if id.is_none() || !ids.insert(&r.id) {
-                return Err(format!("invalid or duplicate rule id {:?}", r.id));
+                return Err("invalid or duplicate rule id".into());
             }
             if [&r.catches, &r.check, &r.ask, &r.example]
                 .iter()
@@ -109,6 +109,9 @@ mod tests {
             .collect();
         assert!(list.validate().is_err());
         list.rules = vec![rule()];
+        list.rules[0].id = "PC-4294967296".into();
+        assert!(list.validate().is_err());
+        list.rules[0].id = "PC-1".into();
         list.rules[0].check = " ".into();
         assert!(list.validate().is_err());
         assert!(serde_json::from_str::<Rule>(r#"{"id":"PC-1","status":"invented"}"#).is_err());

@@ -59,8 +59,9 @@ pub const VIEWER_INBOX: &str = "_INBOX_VIEWER";
 pub const VIEWER_STATE_KEYS: [&str; 6] = ["prs", "backlog", "landed.log", "tasks", "mode", "hold"];
 /// The Slack adapter's delivery state and thread mappings.
 pub const KV_SLACK: &str = "HGL_SLACK";
-/// Rules and decision records for the screen.
+/// Pre-check rules and counters.
 pub const KV_PRECHECK: &str = "HGL_PRECHECK";
+/// Rules and decision records for the screen.
 pub const KV_SCREEN: &str = "HGL_SCREEN";
 pub const SCREEN_RULE_KEYS: &str = "rule.>";
 pub const SCREEN_LOG_KEYS: &str = "log.>";

@@ -690,3 +690,45 @@ fn usage_collect_show_label() {
     let bad = hub.run(&["usage", "label", "nothex", "x"]);
     assert_eq!(bad.status.code(), Some(1), "{}", err(&bad));
 }
+
+#[test]
+fn precheck_rules_cli_validates_and_compares_revision() {
+    let Some(hub) = Hub::start("precheck") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    assert_eq!(
+        hub.run(&["precheck", "rules", "get"]).status.code(),
+        Some(1)
+    );
+    let file = hub.dir.0.join("rules.json");
+    std::fs::write(&file, r#"{"rules":[{"id":"PC-1","status":"trial","kind":"judgement","catches":"x","check":"x","applies":["*"],"ask":"x","example":"x","sources":["example"]}]}"#).unwrap();
+    let path = file.to_str().unwrap();
+    let put = |rev: &str, reason: &str| {
+        hub.run(&[
+            "--json",
+            "precheck",
+            "rules",
+            "put",
+            path,
+            "--if-revision",
+            rev,
+            "--reason",
+            reason,
+        ])
+    };
+    let first = put("0", "initial");
+    let json: serde_json::Value = serde_json::from_str(&ok(&first)).unwrap();
+    let rev = json["revision"].as_u64().unwrap();
+    let got: serde_json::Value =
+        serde_json::from_str(&ok(&hub.run(&["precheck", "rules", "get"]))).unwrap();
+    assert_eq!(got["revision"], rev);
+    assert_eq!(got["rules"][0]["id"], "PC-1");
+    assert_eq!(put("0", "stale").status.code(), Some(3));
+    assert_eq!(put(&rev.to_string(), "\n").status.code(), Some(1));
+    std::fs::write(&file, r#"{"rules":[{"id":"PC-1"}]}"#).unwrap();
+    assert_eq!(put(&rev.to_string(), "invalid").status.code(), Some(1));
+    let after: serde_json::Value =
+        serde_json::from_str(&ok(&hub.run(&["precheck", "rules", "get"]))).unwrap();
+    assert_eq!(after["revision"], rev);
+}

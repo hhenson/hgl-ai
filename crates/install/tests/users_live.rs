@@ -2015,7 +2015,10 @@ async fn accounts_refuse_every_write_outside_a_row() {
     let patterns: Vec<String> = access_table()
         .iter()
         .filter_map(|r| write_pattern(&r.target))
-        .chain([format!("$KV.{KV_SCREEN}.>")])
+        .chain([
+            format!("$KV.{KV_SCREEN}.>"),
+            format!("$KV.{}.>", hgl_ai_proto::KV_PRECHECK),
+        ])
         .collect();
     for (role, who) in ROLE_USERS {
         let (c, mut rx) = spy(&hub, who).await;
@@ -2061,7 +2064,11 @@ async fn accounts_refuse_every_write_outside_a_row() {
         } else {
             "$JS.API.INFO"
         };
-        let mut requests = vec![(local_subject(request), String::new())];
+        let mut requests = if role == Role::PrecheckRules {
+            vec![]
+        } else {
+            vec![(local_subject(request), String::new())]
+        };
         if let Some(w) = mine.first() {
             requests.push((local_subject(&sample(w, &format!("ok-{role}"))), "x".into()));
         }
@@ -2415,4 +2422,78 @@ async fn precheck_rules_initial_creation() {
         writer.precheck_rules_set("{}", 0).await,
         Err(BusError::Conflict { .. })
     ));
+}
+
+#[tokio::test]
+async fn precheck_both_layouts_roles_admin_and_tombstones() {
+    for accounts in [false, true] {
+        let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
+            return;
+        };
+        let admin = hub.bus("hub-admin").await;
+        admin.provision().await.unwrap();
+        let writer = hub.bus("precheck-rules").await;
+        let reader = hub.bus("build-1").await;
+        assert!(reader.precheck_rules_get().await.unwrap().is_none());
+        let revision = writer.precheck_rules_set("first", 0).await.unwrap();
+        assert_eq!(
+            admin.precheck_rules_get().await.unwrap().unwrap(),
+            ("first".into(), revision)
+        );
+        assert_eq!(
+            reader.precheck_rules_get().await.unwrap().unwrap().1,
+            revision
+        );
+        let next = admin.precheck_rules_set("second", revision).await.unwrap();
+        assert_eq!(reader.precheck_rules_get().await.unwrap().unwrap().1, next);
+        let js = hub.admin_js().await;
+        let kv = js.get_key_value(hgl_ai_proto::KV_PRECHECK).await.unwrap();
+        kv.delete("rules").await.unwrap();
+        assert!(reader.precheck_rules_get().await.unwrap().is_none());
+        kv.purge("rules").await.unwrap();
+        assert!(reader.precheck_rules_get().await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn precheck_single_account_coord_and_console_boundaries() {
+    let Some(hub) = Hub::start() else { return };
+    let admin = seeded(&hub).await;
+    let coord = hub.raw("hub-coord").await;
+    let js = jetstream::new(coord);
+    js.publish("$KV.HGL_PRECHECK.counter.PC-1", "counter".into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(stored(&admin, "$KV.HGL_PRECHECK.counter.PC-1").await);
+    let (console, mut denied) = spy(&hub, "console").await;
+    for key in ["rules", "counter.PC-1"] {
+        let subject = format!("$JS.API.DIRECT.GET.KV_HGL_PRECHECK.$KV.HGL_PRECHECK.{key}");
+        console.publish(subject, "".into()).await.unwrap();
+    }
+    console.flush().await.unwrap();
+    assert_eq!(refusals(&mut denied, 2).await.len(), 2);
+}
+
+#[tokio::test]
+async fn precheck_concurrent_writers_compare_revision() {
+    let Some(hub) = Hub::accounts() else { return };
+    hub.bus("hub-admin").await.provision().await.unwrap();
+    let first = hub.bus("precheck-rules").await;
+    let second = hub.bus("precheck-rules").await;
+    let reader = hub.bus("build-1").await;
+    let base = first.precheck_rules_set("base", 0).await.unwrap();
+    let (a, b) = tokio::join!(
+        first.precheck_rules_set("a", base),
+        second.precheck_rules_set("b", base)
+    );
+    assert!(a.is_ok() ^ b.is_ok());
+    assert!(matches!(
+        (&a, &b),
+        (Ok(_), Err(BusError::Conflict { .. })) | (Err(BusError::Conflict { .. }), Ok(_))
+    ));
+    let (value, revision) = reader.precheck_rules_get().await.unwrap().unwrap();
+    assert_eq!(revision, a.or(b).unwrap());
+    assert!(value == "a" || value == "b");
 }
