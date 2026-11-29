@@ -140,6 +140,12 @@ The last checkpoint lets the console catch up after a restart. The Slack adapter
 status delivery receipts in `HGL_SLACK` and delivers status independently of Q&A.
 Messages in the status channel have no owner effect.
 
+The hub coordinator checks the controller's inbox every minute. When the oldest unread
+note reaches `[github] controller_inbox_overdue` (default `"20m"`), it posts an owner
+status report. Reports repeat at most hourly, with one clear once no note is overdue.
+The console shows the reports and the Slack status digest includes them when enabled.
+On the hub, `hgl-ai doctor` shows the latest check. The check does not pull or acknowledge notes.
+
 ## 3. Telemetry
 
 `/telemetry`, a page of its own (React, TypeScript, AG Grid; docs/design.md §1) that
@@ -199,7 +205,7 @@ repository per day.
 
 | Subject | Publisher | Event |
 | --- | --- | --- |
-| `hgl.console.status` | controller | a status report |
+| `hgl.console.status` | controller, coordinator | a status report or controller inbox watchdog report |
 | `hgl.owner.digest.<team>.<channel>` | console | hourly Slack digest (OWN-1, OWN-9) |
 | `hgl.console.thread.<id>` | agents | `ask`, `message`, `withdraw` |
 | `hgl.owner.thread.<id>` | console | `answer`, `owner_message`, `start`, `close`, with the signed-in user |

@@ -14,6 +14,7 @@ use crate::App;
 use crate::service::{P2_BATCH, next_tick, p2_sent};
 
 const REPORTS: usize = 6;
+const INBOX_REPORTS: usize = 2;
 const DECISIONS: usize = 6;
 const QUESTIONS: usize = 8;
 
@@ -22,6 +23,13 @@ const QUESTIONS: usize = 8;
 struct Checkpoint {
     v: u32,
     through: i64,
+}
+
+#[derive(Deserialize)]
+struct StatusReport {
+    #[serde(flatten)]
+    status: Status,
+    inbox_watch: Option<DateTime<Utc>>,
 }
 
 pub async fn run(app: &App, bus: &Bus, subject: &str) {
@@ -87,6 +95,7 @@ pub(crate) async fn round(
         .unwrap_or(through - P2_BATCH);
 
     let mut reports = VecDeque::new();
+    let mut inbox_reports = VecDeque::new();
     let mut report_count = 0;
     let mut migrated = if last.is_none() {
         legacy.iter().cloned().collect::<BTreeMap<_, _>>()
@@ -118,18 +127,29 @@ pub(crate) async fn round(
                 if !in_window {
                     return;
                 }
-                let Ok(status) = serde_json::from_slice::<Status>(&message.payload) else {
+                let Ok(StatusReport {
+                    status,
+                    inbox_watch,
+                }) = serde_json::from_slice(&message.payload)
+                else {
                     return;
                 };
+                let watchdog =
+                    inbox_watch.is_some() && status.sender.as_str() == app.cfg.github.coord_seat;
                 if status.v == EVENT_VERSION
-                    && status.sender == app.controller
+                    && (status.sender == app.controller || watchdog)
                     && parse_stamp(&status.at).is_some()
                     && !status.body.trim().is_empty()
                 {
-                    if reports.len() == REPORTS {
-                        reports.pop_front();
+                    let (queue, limit) = if watchdog {
+                        (&mut inbox_reports, INBOX_REPORTS)
+                    } else {
+                        (&mut reports, REPORTS)
+                    };
+                    if queue.len() == limit {
+                        queue.pop_front();
                     }
-                    reports.push_back(Report {
+                    queue.push_back(Report {
                         seq: message.seq,
                         at: status.at,
                         body: preview(&status.body, 800),
@@ -201,13 +221,20 @@ pub(crate) async fn round(
         decisions.push_back(decision);
         decision_count += 1;
     }
+    let excess = (reports.len() + inbox_reports.len()).saturating_sub(REPORTS);
+    let mut reports: Vec<_> = reports
+        .into_iter()
+        .skip(excess)
+        .chain(inbox_reports)
+        .collect();
+    reports.sort_unstable_by_key(|report| report.seq);
     let batch = Digest {
         v: digest::VERSION,
         through: through.timestamp(),
         more_reports: report_count - reports.len(),
         more_decisions: decision_count - decisions.len(),
         more_questions: open_count - open.len(),
-        reports: reports.into(),
+        reports,
         decisions: decisions.into(),
         questions: open,
     };

@@ -6,6 +6,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::time::Duration;
 
+use hgl_ai_bus::{InboxCheck, InboxCheckResult};
 use hgl_ai_config::slack::{APP_TOKEN_FILE, BOT_TOKEN_FILE};
 use hgl_ai_config::{CODEX_PROFILE, Config, ServerUser, codex_profile};
 use hgl_ai_proto::Runtime;
@@ -822,6 +823,32 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         // On the hub's host: the accounts `nats.conf` gives the users (hgl-ai#141), when this
         // host can read it.
         let hub_host = reached && (c.server.is_some() || su.is_some());
+        if hub_host {
+            let name = "controller inbox watchdog";
+            let fix = "check the coordinator service on the hub";
+            out.push(match hub.controller_inbox(&health_cfg).await {
+                Ok(Some(InboxCheck { checked_at, result })) => {
+                    let at = hgl_ai_proto::utc_stamp(checked_at);
+                    match result {
+                        InboxCheckResult::Clear => Check::ok(name, format!("clear at {at}")),
+                        InboxCheckResult::Overdue(note) => Check::warn(
+                            name,
+                            format!(
+                                "overdue at {at}. Oldest unread note #{} queued at {}",
+                                note.seq,
+                                hgl_ai_proto::utc_stamp(note.published_at)
+                            ),
+                            "check the controller inbox watcher",
+                        ),
+                        InboxCheckResult::Unavailable => {
+                            Check::warn(name, format!("inbox unreadable at {at}"), fix)
+                        }
+                    }
+                }
+                Ok(None) => Check::warn(name, "no result recorded", fix),
+                Err(_) => Check::warn(name, "cannot read last result", fix),
+            });
+        }
         let dir = env.expand(&c.paths.data_dir);
         let audit = c
             .server
@@ -1693,6 +1720,7 @@ mod tests {
                 "health",
                 "slack_startup",
                 "shared_inbox",
+                "controller_inbox",
                 "boundary",
                 "hosts",
                 "durables"
@@ -1700,7 +1728,7 @@ mod tests {
         );
         assert_eq!(
             *hub.creds.borrow(),
-            vec![f.env.home.join("builder.cred").display().to_string(); 6]
+            vec![f.env.home.join("builder.cred").display().to_string(); 7]
         );
     }
 
@@ -2831,6 +2859,46 @@ mod tests {
         )
         .await;
         assert!(!cs.iter().any(|c| c.name == "hub inboxes"), "{cs:?}");
+    }
+
+    #[tokio::test]
+    async fn doctor_shows_the_latest_controller_inbox_result() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.server = Some(hgl_ai_config::Server::default());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let mut hub = FakeHub::up();
+        let row = |checks: Vec<Check>| {
+            checks
+                .into_iter()
+                .find(|c| c.name == "controller inbox watchdog")
+                .unwrap()
+        };
+        assert_eq!(row(run(&f, &hub).await).detail, "no result recorded");
+        let published_at = hgl_ai_proto::parse_stamp("20261129T000000Z").unwrap();
+        let checked_at = hgl_ai_proto::parse_stamp("20261129T003000Z").unwrap();
+        hub.controller_inbox = Some(InboxCheck {
+            checked_at,
+            result: InboxCheckResult::Overdue(hgl_ai_bus::InboxNote {
+                seq: 42,
+                published_at,
+            }),
+        });
+        let overdue = row(run(&f, &hub).await);
+        assert_eq!(overdue.level, Level::Warn);
+        assert!(
+            overdue
+                .detail
+                .contains("Oldest unread note #42 queued at 20261129T000000Z")
+        );
+        hub.controller_inbox = Some(InboxCheck {
+            checked_at: hgl_ai_proto::parse_stamp("20261129T003100Z").unwrap(),
+            result: InboxCheckResult::Clear,
+        });
+        let clear = row(run(&f, &hub).await);
+        assert_eq!(clear.level, Level::Ok);
+        assert_eq!(clear.detail, "clear at 20261129T003100Z");
     }
 
     /// On the hub's host only: consumers on the telemetry streams that outlive a page.
