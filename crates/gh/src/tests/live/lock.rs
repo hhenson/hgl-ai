@@ -171,17 +171,12 @@ async fn a_lost_landing_lock_stops_the_landing() {
 
     // Merged already: nothing is recorded under a lost lock.
     let gh = mergeable().on("contents/", "{}");
-    let merged = crate::gate::Outcome {
-        kind: crate::gate::Kind::Merged,
-        line: "merged".into(),
-        retry: false,
-        merge_commit: Some("01e99ea5e46457bac035ca8a2699b6b6575b32ed".into()),
-        head: HEAD.into(),
-    };
-    let mut p = crate::progress::Progress::new(HEAD, None);
+    let m = crate::gate::LandedMerge::for_test(HEAD, "01e99ea5e46457bac035ca8a2699b6b6575b32ed");
+    let merged = crate::gate::Outcome::landed(crate::gate::Kind::Merged, "merged".into(), &m);
+    let mut p = crate::progress::Progress::intent(HEAD);
     let mut lines = Vec::new();
     let r = land::after_merge(
-        &gh, &s, &a, "alpha", 7, &merged, &o, &held, &mut p, &mut lines,
+        &gh, &s, &a, "alpha", 7, &merged, &m, &o, &held, &mut p, &mut lines,
     )
     .await;
     match r {
@@ -218,8 +213,8 @@ async fn a_hold_at_the_deadline_stops_the_landing() {
         ..land::LandOpts::default()
     };
     let l = land::land(&gh, &s, &b, "alpha", 7, HEAD, &o).await.unwrap();
-    assert_eq!(l.outcome.kind, crate::gate::Kind::Hold);
-    assert!(!l.outcome.kind.satisfied());
+    assert_eq!(l.outcome.kind(), crate::gate::Kind::Hold);
+    assert!(!l.outcome.satisfied());
     assert_eq!(
         l.outcome.line,
         "alpha #7: hold still active at the deadline (hold until 2100-01-01T00:00:00Z) HOLD"

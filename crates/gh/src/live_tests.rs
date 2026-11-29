@@ -217,12 +217,11 @@ async fn authored_and_reviewed(b: &Bus) {
     assert_eq!(seen[0].sender, "r1");
 }
 
-/// Everything the gate and the steps after the merge read, for `alpha#7` at `HEAD`; the
-/// pull request reads `open` once (the gate), then `merged`. `after` goes first, so it can
-/// fail a call once.
-fn landing_gh(after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
+/// The pull request read open `open` times, then merged. `land` reads it twice before its
+/// first merge request: the entry read, then the entry read again after the table.
+fn entry_reads_gh(open: usize, after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
     let main = "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}";
-    let gh = FakeGh::default()
+    let mut gh = FakeGh::default()
         .on("pulls/7/merge-async", MERGED_ASYNC)
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on(
@@ -236,12 +235,21 @@ fn landing_gh(after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
         .on(
             "graphql",
             "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"nodes\":[]}}}}}",
-        )
-        .once("pulls/7", &fixture("pr-open.json"));
+        );
+    for _ in 0..open {
+        gh = gh.once("pulls/7", &fixture("pr-open.json"));
+    }
     after(gh)
         .once("git/ref/heads/main", main)
         .on("pulls/7", &fixture("pr-merged.json"))
         .on("git/ref/heads/main", main)
+}
+
+/// Everything the gate and the steps after the merge read, for `alpha#7` at `HEAD`; the
+/// pull request reads `open` once (the gate), then `merged`. `after` goes first, so it can
+/// fail a call once.
+fn landing_gh(after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
+    entry_reads_gh(2, after)
 }
 
 async fn landed_notes(b: &Bus) -> Vec<(String, u64)> {
