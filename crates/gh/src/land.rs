@@ -218,7 +218,8 @@ pub async fn land<G: Gh>(
                 merge,
                 &format!("its record {} is", progress::key(repo, number)),
                 e,
-            )?;
+            )?
+            .approve_if(outcome.approved());
             return Ok(Landing { outcome, after });
         }
         Err(e) => return Err(e),
