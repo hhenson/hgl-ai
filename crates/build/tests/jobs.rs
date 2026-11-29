@@ -465,11 +465,13 @@ time = "30s"
     let second = submit(&heads[2]);
     r.send(&first).await;
     r.send(&second).await;
+    // Receipts carry portable summaries. The fixture owns the builder's local logs.
+    let logs = r.root.join("work/builder/logs/lab1");
     let mut warm = 0;
     for job in [first, second] {
         let receipt = r.receipt(&job.id).await;
         assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
-        let log = std::fs::read_to_string(Path::new(&receipt.log_dir).join("compile.log")).unwrap();
+        let log = std::fs::read_to_string(logs.join(&job.id).join("compile.log")).unwrap();
         warm += usize::from(log.contains("Fresh cache-dep"));
     }
     assert_eq!(warm, 1, "one build reused the base build's dependency");
