@@ -40,6 +40,9 @@ fn hgl(config: &Path, args: &[&str]) -> Command {
         .args(args)
         .env_remove("HGL_AI_SEAT")
         .env_remove("HGL_AI_CONFIG")
+        .env("CODEX_HOME", config.with_extension("codex-home"))
+        .env("HGL_AI_USAGE_CLAUDE", config.with_extension("claude-usage"))
+        .env("HGL_AI_USAGE_AGY", config.with_extension("agy-usage"))
         .stdin(Stdio::null());
     c
 }
@@ -264,6 +267,53 @@ fn trees_are_listed_and_removed_on_this_host() {
     drop(lock);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn tree_remove_waits_for_the_registry_lock() {
+    let d = Scratch::new("tree-registry-lock");
+    let g = git(&d.0);
+    remote(&g, &d.0, "demo");
+    let (cfg, p) = config(&d.0, "nats://127.0.0.1:1", &d.0.join("none.token"));
+    let trees = Trees::new(&cfg, g).unwrap();
+    let seat = Seat::new("w1").unwrap();
+    let task = TaskKey {
+        repo: "demo".into(),
+        issue: 3,
+    };
+    let tree = trees
+        .create(
+            &seat,
+            &task,
+            &Create::Implement {
+                title: "Three".into(),
+                base: None,
+            },
+        )
+        .unwrap();
+    let key = hgl_ai_proto::tree_key(&cfg.host, &seat, &task, false);
+    let held = hgl_ai_bridge::lock::FileLock::registry(trees.layout().root(), &key)
+        .await
+        .unwrap();
+    let mut command = hgl(&p, &["tree", "remove", "w1", "demo", "3"]);
+    isolate(&mut command, &d.0);
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let waiting = child.try_wait().unwrap().is_none() && tree.dir.exists();
+    drop(held);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        waiting,
+        "tree removal proceeded while the registry lock was held: {}",
+        err(&output)
+    );
+    assert!(output.status.success(), "{}", err(&output));
+    assert!(!tree.dir.exists());
+}
+
 struct Hub {
     child: Child,
     url: String,
@@ -365,6 +415,19 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
     cfg.save(&p).unwrap();
     assert!(hgl(&p, &["init"]).output().unwrap().status.success());
 
+    let codex_home = p.with_extension("codex-home");
+    std::fs::create_dir_all(codex_home.join("sessions")).unwrap();
+    std::fs::write(
+        codex_home.join("auth.json"),
+        include_str!("../../usage/fixtures/codex-auth.synthetic.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        codex_home.join("sessions/rollout-test.jsonl"),
+        include_str!("../../usage/fixtures/codex-rollout.jsonl"),
+    )
+    .unwrap();
+
     // A fake `codex`: records its working directory, prints a real capture.
     let bin = d.0.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -418,6 +481,17 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
     until("the turn ran in the tree", 30, &bridge_log, || {
         std::fs::read_to_string(&calls).is_ok_and(|c| c.trim() == src.display().to_string())
     });
+    until(
+        "the bridge published the Codex observation",
+        20,
+        &bridge_log,
+        || {
+            let o = hgl(&p, &["--json", "usage", "show"]).output().unwrap();
+            serde_json::from_slice::<hgl_ai_proto::UsageRecord>(&o.stdout).is_ok_and(|rec| {
+                rec.runtime == Runtime::Codex && rec.host == "test-host" && !rec.buckets.is_empty()
+            })
+        },
+    );
     until(
         "the tree is registered in HGL_TREES",
         20,
@@ -954,7 +1028,7 @@ fn a_partitioned_bridge_stops_its_seat_before_the_lease_expires() {
         &token,
         "host-a",
         &format!(
-            "if [ ! -e '{p}' ]; then echo $$ > '{p}'; exec sleep 120; fi\ncat '{f}'",
+            "if [ ! -e '{p}' ]; then echo $$ > '{p}.new' && mv '{p}.new' '{p}'; exec sleep 120; fi\ncat '{f}'",
             p = pid.display(),
             f = fixture.display()
         ),

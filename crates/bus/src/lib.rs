@@ -59,9 +59,9 @@ use futures::StreamExt;
 use hgl_ai_config::Config;
 use hgl_ai_proto::{
     BROADCAST, CONSOLE_PREFIX, EndedRecord, HostRecord, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS,
-    KV_METRICS, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, LockRecord, Note, OWNER_PREFIX,
-    STREAM_NOTES, STREAM_OWNER, STREAM_USAGE, SUBJECT_PREFIX, Seat, TaskKey, TreeRecord,
-    USAGE_PREFIX, ended_key, utc_now_stamp,
+    KV_METRICS, KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, LockRecord, Note,
+    OWNER_PREFIX, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE, SUBJECT_PREFIX, Seat, TaskKey,
+    TreeRecord, USAGE_PREFIX, ended_key, utc_now_stamp,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -430,6 +430,8 @@ impl Bus {
             })
             .await
             .map_err(|e| nats(&format!("provisioning stream {STREAM_NOTES}"), e))?;
+        self.create_inbox_consumer(&Seat::screen(), InboxOptions::default())
+            .await?;
         self.js
             .create_or_update_stream(stream::Config {
                 name: STREAM_OWNER.to_string(),
@@ -524,6 +526,13 @@ impl Bus {
                 Duration::ZERO,
             ),
             (
+                KV_SCREEN,
+                "hgl-ai screen rules and log",
+                stream::StorageType::File,
+                STATE_HISTORY,
+                Duration::ZERO,
+            ),
+            (
                 KV_USAGE,
                 "hgl-ai subscription usage per login",
                 stream::StorageType::File,
@@ -549,24 +558,16 @@ impl Bus {
         Ok(())
     }
 
-    /// Validate and publish a note to its subject ([`Note::subject`]: `hgl.notes.<recipient>`,
-    /// or `hgl.notes.owner.<recipient>` for the owner's) with its message id, and wait for
-    /// the hub's acknowledgement.
+    /// Validate and publish a note to its subject ([`Note::subject`]) with its message id,
+    /// and wait for the hub's acknowledgement.
     pub async fn send(&self, note: &Note) -> Result<SendReceipt> {
         self.send_with_id(note, &note.msg_id()).await
     }
 
     /// Send a note keyed by its source event when the note contents alone are not unique.
     pub async fn send_with_id(&self, note: &Note, msg_id: &str) -> Result<SendReceipt> {
-        note.validate()?;
+        let payload = encode_note(note)?;
         let subject = note.subject();
-        let payload = serde_json::to_vec(note).map_err(|e| nats("encoding the note", e))?;
-        if payload.len() > MAX_NOTE_BYTES {
-            return Err(BusError::Nats(format!(
-                "the note is {} bytes encoded; the limit is {MAX_NOTE_BYTES}",
-                payload.len()
-            )));
-        }
         let publish = Publish::build().payload(payload.into()).message_id(msg_id);
         let ack = self
             .guarded(&subject, async {
@@ -584,38 +585,25 @@ impl Bus {
         })
     }
 
-    /// The durable inbox of `seat`, created on first use. Only broadcasts published
-    /// from its creation onward are delivered; any retained unicast is eligible.
+    /// The durable inbox of `seat`, created on first use (at provisioning for the screen).
+    /// Only broadcasts published from its creation onward are delivered.
     pub async fn inbox(&self, seat: &Seat) -> Result<Inbox> {
         self.inbox_with(seat, InboxOptions::default()).await
     }
 
     /// The durable inbox of `seat` with explicit consumer settings. The consumer
-    /// is created, or updated to these settings if it exists.
+    /// is created, or updated to these settings if it exists. The screen's consumer
+    /// uses the settings installed by provisioning.
     pub async fn inbox_with(&self, seat: &Seat, opts: InboxOptions) -> Result<Inbox> {
         check_inbox_seat(seat)?;
-        let stream = self
-            .js
-            .get_stream(STREAM_NOTES)
-            .await
-            .map_err(|e| missing(&format!("stream {STREAM_NOTES}"), e))?;
-        let mut consumer = stream
-            .create_consumer(pull::Config {
-                durable_name: Some(seat.consumer()),
-                description: Some(format!("inbox of seat {seat}")),
-                deliver_policy: DeliverPolicy::All,
-                ack_policy: AckPolicy::Explicit,
-                ack_wait: opts.ack_wait,
-                max_deliver: opts.max_deliver,
-                filter_subjects: vec![
-                    seat.subject(),
-                    Seat::broadcast().subject(),
-                    seat.owner_subject(),
-                ],
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| nats(&format!("opening the inbox of {seat}"), e))?;
+        let mut consumer = if seat.is_screen() {
+            self.js
+                .get_consumer_from_stream(seat.consumer(), STREAM_NOTES)
+                .await
+                .map_err(|e| nats("opening the screen inbox (provisioned by hgl-ai init)", e))?
+        } else {
+            self.create_inbox_consumer(seat, opts).await?
+        };
         // After a hub restart, CREATE can report the reload time as `created`.
         // INFO refreshes the cached creation time used to skip old broadcasts.
         consumer
@@ -627,6 +615,36 @@ impl Bus {
             consumer,
             client: self.client.clone(),
         })
+    }
+
+    async fn create_inbox_consumer(
+        &self,
+        seat: &Seat,
+        opts: InboxOptions,
+    ) -> Result<jetstream::consumer::Consumer<pull::Config>> {
+        let stream = self
+            .js
+            .get_stream(STREAM_NOTES)
+            .await
+            .map_err(|e| missing(&format!("stream {STREAM_NOTES}"), e))?;
+        stream
+            .create_consumer(pull::Config {
+                durable_name: Some(seat.consumer()),
+                description: Some(format!("inbox of seat {seat}")),
+                deliver_policy: DeliverPolicy::All,
+                ack_policy: AckPolicy::Explicit,
+                ack_wait: opts.ack_wait,
+                max_deliver: opts.max_deliver,
+                filter_subjects: vec![
+                    seat.subject(),
+                    seat.owner_subject(),
+                    seat.screen_subject(),
+                    Seat::broadcast().subject(),
+                ],
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| nats(&format!("opening the inbox of {seat}"), e))
     }
 
     /// The notes for `seats` from stream sequence `from` on, oldest first, at most `max`;
@@ -642,7 +660,7 @@ impl Bus {
         wait: Duration,
     ) -> Result<Vec<StreamNote>> {
         let subjects = seats.iter().map(Seat::subject).collect();
-        Ok(self.read(subjects, from, max, wait, None).await?.0)
+        Ok(self.read(subjects, from, max, wait, None, None).await?.0)
     }
 
     /// One page of a whole-history read: at most `max` messages for `seats` from stream
@@ -655,7 +673,53 @@ impl Bus {
         max: usize,
     ) -> Result<(Vec<StreamNote>, Option<u64>)> {
         let subjects = seats.iter().map(Seat::subject).collect();
-        self.read(subjects, from, max, Duration::ZERO, None).await
+        self.read(subjects, from, max, Duration::ZERO, None, None)
+            .await
+    }
+
+    /// Read unicast history even for seats absent from the current configuration.
+    pub async fn read_note_history_page(
+        &self,
+        from: u64,
+        max: usize,
+    ) -> Result<(Vec<StreamNote>, Option<u64>)> {
+        self.read(
+            vec![format!("{SUBJECT_PREFIX}.*")],
+            from,
+            max,
+            Duration::ZERO,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Recover a publish by its retained ID after the JetStream deduplication window.
+    /// A missing recipient searches all regular note subjects.
+    pub async fn retained_note(
+        &self,
+        recipient: Option<&Seat>,
+        mut from: u64,
+        msg_id: &str,
+    ) -> Result<Option<StreamNote>> {
+        let subject = recipient.map_or_else(|| format!("{SUBJECT_PREFIX}.*"), Seat::subject);
+        loop {
+            let (notes, last) = self
+                .read(
+                    vec![subject.clone()],
+                    from,
+                    READ_BATCH,
+                    Duration::ZERO,
+                    None,
+                    Some(msg_id),
+                )
+                .await?;
+            if let Some(note) = notes.into_iter().next() {
+                return Ok(Some(note));
+            }
+            let Some(last) = last else { return Ok(None) };
+            from = last + 1;
+        }
     }
 
     async fn read(
@@ -665,6 +729,7 @@ impl Bus {
         max: usize,
         wait: Duration,
         broadcast_start: Option<OffsetDateTime>,
+        msg_id: Option<&str>,
     ) -> Result<(Vec<StreamNote>, Option<u64>)> {
         let mut out = Vec::new();
         if max == 0 || subjects.is_empty() {
@@ -690,7 +755,16 @@ impl Bus {
             .map_err(|e| nats("opening a stream reader", e))?;
         let name = reader.cached_info().name.clone();
         let mut last = None;
-        let read = Self::read_with(&reader, max, wait, &mut out, &mut last, broadcast_start).await;
+        let read = Self::read_with(
+            &reader,
+            max,
+            wait,
+            &mut out,
+            &mut last,
+            broadcast_start,
+            msg_id,
+        )
+        .await;
         if let Err(e) = stream.delete_consumer(&name).await {
             tracing::debug!("deleting the stream reader {name}: {e}");
         }
@@ -706,6 +780,7 @@ impl Bus {
         out: &mut Vec<StreamNote>,
         last: &mut Option<u64>,
         broadcast_start: Option<OffsetDateTime>,
+        msg_id: Option<&str>,
     ) -> Result<()> {
         let deadline = Instant::now().checked_add(wait);
         let mut seen = 0;
@@ -725,7 +800,7 @@ impl Bus {
                 .messages()
                 .await
                 .map_err(|e| nats("reading the stream", e))?;
-            let (_, n) = take_read(batch, out, last, broadcast_start).await?;
+            let (_, n) = take_read(batch, out, last, broadcast_start, msg_id).await?;
             seen += n;
             if n > 0 {
                 break;
@@ -738,7 +813,7 @@ impl Bus {
                 .messages()
                 .await
                 .map_err(|e| nats("reading the stream", e))?;
-            let (received, n) = take_read(batch, out, last, broadcast_start).await?;
+            let (received, n) = take_read(batch, out, last, broadcast_start, msg_id).await?;
             if !received {
                 break;
             }
@@ -757,7 +832,7 @@ impl Bus {
             .get_stream(STREAM_NOTES)
             .await
             .map_err(|e| missing(&format!("stream {STREAM_NOTES}"), e))?;
-        let mut subjects = vec![seat.subject(), seat.owner_subject()];
+        let mut subjects = vec![seat.subject(), seat.owner_subject(), seat.screen_subject()];
         let (from, broadcast_start) = match stream.consumer_info(seat.consumer()).await {
             Ok(i) => {
                 subjects.push(Seat::broadcast().subject());
@@ -767,7 +842,7 @@ impl Bus {
             Err(e) => return Err(nats(&format!("reading the inbox of {seat}"), e)),
         };
         Ok(self
-            .read(subjects, from, max, wait, broadcast_start)
+            .read(subjects, from, max, wait, broadcast_start, None)
             .await?
             .0)
     }
@@ -1052,6 +1127,7 @@ impl Bus {
         let record = LockRecord {
             holder: holder.to_string(),
             acquired_at: utc_now_stamp(),
+            token: lease_token(),
         };
         let value: bytes::Bytes = serde_json::to_vec(&record)
             .map_err(|e| nats(&format!("encoding lease {name}"), e))?
@@ -1106,6 +1182,7 @@ impl Bus {
         let record = LockRecord {
             holder: holder.to_string(),
             acquired_at: utc_now_stamp(),
+            token: lease_token(),
         };
         let value: bytes::Bytes = serde_json::to_vec(&record)
             .map_err(|e| nats(&format!("encoding lease {name}"), e))?
@@ -1146,6 +1223,7 @@ impl Bus {
             serde_json::from_slice(&e.value).unwrap_or_else(|_| LockRecord {
                 holder: "another holder".into(),
                 acquired_at: "an unknown time".into(),
+                token: String::new(),
             })
         }))
     }
@@ -1359,6 +1437,7 @@ async fn take_read(
     out: &mut Vec<StreamNote>,
     last: &mut Option<u64>,
     broadcast_start: Option<OffsetDateTime>,
+    msg_id: Option<&str>,
 ) -> Result<(bool, usize)> {
     let mut received = false;
     let mut n = 0;
@@ -1374,6 +1453,16 @@ async fn take_read(
         n += 1;
         let seq = info.stream_sequence;
         *last = Some(last.map_or(seq, |l| l.max(seq)));
+        if let Some(id) = msg_id
+            && msg
+                .headers
+                .as_ref()
+                .and_then(|h| h.get(async_nats::header::NATS_MESSAGE_ID))
+                .map(|v| v.as_str())
+                != Some(id)
+        {
+            continue;
+        }
         match parse_note(msg.subject.as_str(), &msg.payload) {
             Ok(note) => out.push(StreamNote { seq, note }),
             Err(why) => tracing::debug!(seq, "skipping a malformed note: {why}"),
@@ -1401,6 +1490,23 @@ fn broadcast_before(
         && msg.subject.as_str().rsplit_once('.') == Some((SUBJECT_PREFIX, BROADCAST))
 }
 
+/// Check that the finished envelope fits the note stream.
+pub fn check_note(note: &Note) -> Result<()> {
+    encode_note(note).map(|_| ())
+}
+
+fn encode_note(note: &Note) -> Result<Vec<u8>> {
+    note.validate()?;
+    let payload = serde_json::to_vec(note).map_err(|e| nats("encoding the note", e))?;
+    if payload.len() > MAX_NOTE_BYTES {
+        return Err(BusError::Nats(format!(
+            "the note is {} bytes encoded; the limit is {MAX_NOTE_BYTES}",
+            payload.len()
+        )));
+    }
+    Ok(payload)
+}
+
 /// Parse and check one inbox payload; the error says why it is rejected. The subject is
 /// the one the hub stored it under, which only a publisher allowed on it can choose: a note
 /// with sender `owner` is accepted only from `hgl.notes.owner.<recipient>`, and a note
@@ -1415,6 +1521,13 @@ fn parse_note(subject: &str, payload: &[u8]) -> std::result::Result<Note, String
     let note: Note = serde_json::from_slice(payload).map_err(|e| format!("not a note: {e}"))?;
     note.validate().map_err(|e| e.to_string())?;
     if subject != note.subject() {
+        if note.sender.is_screen() || subject == note.recipient.screen_subject() {
+            return Err(format!(
+                "sender {} on {subject}: screen notes require sender screen on {}",
+                note.sender,
+                note.recipient.screen_subject()
+            ));
+        }
         if note.sender.is_owner() || subject == note.recipient.owner_subject() {
             return Err(format!(
                 "sender {} on {subject}: owner notes come only from the console on {}",
@@ -1529,38 +1642,106 @@ impl Lease {
 
     /// Write the lease again at its revision (compare-and-set), so it lives another
     /// `max_age`. Fails with [`BusError::LeaseLost`] when it expired or was taken.
+    ///
+    /// Cancellation-safe: a refresh dropped (a caller's timeout) or failed after the hub
+    /// committed its write leaves the key a revision ahead of ours. A later refresh that
+    /// finds the key moved re-reads it, and when the latest value is still ours (the same
+    /// record, token included, which no other lease writes) takes that revision and
+    /// writes again; only a value that is not ours, or none, is a lost lease.
     pub async fn refresh(&mut self) -> Result<()> {
-        match self
-            .store
-            .update(&self.name, self.value.clone(), self.revision)
-            .await
-        {
-            Ok(revision) => {
-                self.revision = revision;
-                Ok(())
+        let mut adopted = false;
+        loop {
+            match self
+                .store
+                .update(&self.name, self.value.clone(), self.revision)
+                .await
+            {
+                Ok(revision) => {
+                    self.revision = revision;
+                    return Ok(());
+                }
+                Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision && !adopted => {
+                    // Our own write whose answer we never saw: keep the lease.
+                    self.revision = self
+                        .own_later_revision()
+                        .await?
+                        .ok_or_else(|| self.lost())?;
+                    adopted = true;
+                }
+                Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {
+                    return Err(self.lost());
+                }
+                Err(e) => return Err(nats(&format!("refreshing lease {}", self.name), e)),
             }
-            Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {
-                Err(BusError::LeaseLost {
-                    name: self.name.clone(),
-                })
-            }
-            Err(e) => Err(nats(&format!("refreshing lease {}", self.name), e)),
         }
     }
 
-    /// Delete the lease if it is still at our revision. `false`: it was no longer ours
-    /// (it expired, and perhaps another holder took it), so nothing was deleted.
-    pub async fn release(self) -> Result<bool> {
-        match self
-            .store
-            .purge_expect_revision(&self.name, Some(self.revision))
-            .await
-        {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => Ok(false),
-            Err(e) => Err(nats(&format!("releasing lease {}", self.name), e)),
+    /// The key's latest revision when it is later than ours and still holds our record
+    /// (a write of ours whose answer we never saw).
+    async fn own_later_revision(&self) -> Result<Option<u64>> {
+        let ours = live_entry(&self.store, &self.name).await?.filter(|e| {
+            e.revision > self.revision
+                && serde_json::from_slice::<LockRecord>(&e.value).ok().as_ref()
+                    == Some(&self.record)
+        });
+        Ok(ours.map(|e| e.revision))
+    }
+
+    fn lost(&self) -> BusError {
+        BusError::LeaseLost {
+            name: self.name.clone(),
         }
     }
+
+    /// Delete the lease if it is still ours. `false`: it was no longer ours (it expired,
+    /// and perhaps another holder took it), so nothing was deleted. Like
+    /// [`Lease::refresh`], it takes the later revision of a write of ours whose answer it
+    /// never saw, once.
+    pub async fn release(self) -> Result<bool> {
+        let mut revision = self.revision;
+        let mut adopted = false;
+        loop {
+            match self
+                .store
+                .purge_expect_revision(&self.name, Some(revision))
+                .await
+            {
+                Ok(()) => return Ok(true),
+                Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision && !adopted => {
+                    match self.own_later_revision().await? {
+                        Some(r) => revision = r,
+                        None => return Ok(false),
+                    }
+                    adopted = true;
+                }
+                Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => return Ok(false),
+                Err(e) => return Err(nats(&format!("releasing lease {}", self.name), e)),
+            }
+        }
+    }
+}
+
+/// A fresh lease token: 32 hex digits, unique per acquisition. From the standard
+/// library's randomly keyed hasher (seeded by the OS once per process) over the clock,
+/// the process and a counter, so it needs no random device of its own.
+fn lease_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let half = |salt: u64| {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(salt);
+        h.write_u64(n);
+        h.write_u128(t);
+        h.write_u32(std::process::id());
+        h.finish()
+    };
+    format!("{:016x}{:016x}", half(0), half(1))
 }
 
 /// The latest value of `key`, unless it was deleted.

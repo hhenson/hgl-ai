@@ -344,7 +344,15 @@ fn builder_runs_a_remote_build_through_the_hub() {
     assert_eq!(e["message"], "unknown type name ‘widget’");
     assert_eq!(s["warnings"]["-Wunused-variable"], 1);
     let id = s["id"].as_str().unwrap().to_string();
-    let log_dir = PathBuf::from(s["log_dir"].as_str().unwrap());
+    assert_eq!(s["log_dir"], "");
+    assert!(
+        s["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|step| step.get("log").is_none())
+    );
+    let log_dir = hub.dir.0.join("work/builder/logs/lab1").join(&id);
     let log = std::fs::read(log_dir.join("compile.log")).unwrap();
     let (a, b) = (
         e["start"].as_u64().unwrap() as usize,
@@ -627,6 +635,19 @@ fn builder_runs_a_remote_build_through_the_hub() {
     let calls = hub.api_requests() - before;
     assert!(calls < 100, "{calls} hub requests in a 3s wait");
 
+    // A non-receipt on the reply subject must not hide a completed hub summary.
+    let mut fallback = s.clone();
+    fallback["id"] = stray.into();
+    fallback["status"] = "pass".into();
+    runtime
+        .block_on(bus.build_put(
+            &hgl_ai_proto::build::run_key(stray),
+            &serde_json::to_vec(&fallback).unwrap(),
+        ))
+        .unwrap();
+    let o = hub.run(&["build", "wait", stray, "--timeout", "3s"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+
     // A local run with the hub's recipe.
     let logs = hub.dir.0.join("logs");
     let o = hub
@@ -736,6 +757,141 @@ fn detach_inside_a_turn_is_refused() {
         text(&o)
     );
     assert!(!logs.exists(), "nothing started");
+}
+
+#[test]
+fn turn_term_stops_a_local_build_without_a_failure_verdict() {
+    turn_term_build(false, false);
+}
+
+#[test]
+fn turn_term_preserves_an_earlier_failure() {
+    turn_term_build(true, false);
+}
+
+#[test]
+fn turn_sigint_then_term_stops_a_local_build() {
+    turn_term_build(false, true);
+}
+
+fn turn_term_build(earlier_failure: bool, interrupt_first: bool) {
+    use std::os::unix::process::CommandExt;
+
+    let dir = Scratch::new("turn-term");
+    let src = dir.0.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let recipe = dir.0.join("recipe.toml");
+    let first = if earlier_failure {
+        "[[step]]\nname = \"fail\"\nrun = \"exit 1\"\n"
+    } else {
+        ""
+    };
+    std::fs::write(
+        &recipe,
+        format!(
+            "repo = \"demo\"\n{first}[[step]]\nname = \"test\"\nrun = \"echo started; sleep 60\"\n"
+        ),
+    )
+    .unwrap();
+    let logs = dir.0.join("logs");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hgl-ai"));
+    command
+        .args(["--json", "build", "run", "demo", "--keep-going", "--recipe"])
+        .arg(&recipe)
+        .arg("--dir")
+        .arg(&src)
+        .arg("--log-dir")
+        .arg(&logs)
+        .arg("--build-dir")
+        .arg(dir.0.join("build"))
+        .env("HGL_AI_CONFIG", dir.0.join("none.toml"))
+        .env("HGL_AI_TURN", "test-turn")
+        .env_remove("HGL_AI_TASK_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = command.spawn().unwrap();
+    let pid = child.id() as i32;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            let output = child.wait_with_output().unwrap();
+            panic!("build exited before starting: {}", text(&output));
+        }
+        let started = std::fs::read_dir(&logs)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                std::fs::read_to_string(e.path().join("test.log"))
+                    .is_ok_and(|s| s.contains("started"))
+            });
+        if started {
+            break;
+        }
+        assert!(Instant::now() < deadline, "build did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Signal the whole group, as turn cleanup does.
+    if interrupt_first {
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(unsafe { libc::kill(-pid, libc::SIGTERM) }, 0);
+    let output = child.wait_with_output().unwrap();
+    let summary: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{}", text(&output)));
+    if earlier_failure {
+        assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+        assert_eq!(summary["status"], "fail");
+        assert_eq!(summary["steps"][0]["status"], "fail");
+        assert_eq!(summary["steps"][1]["status"], "stopped");
+    } else {
+        assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+        assert_eq!(summary["status"], "stopped", "{}", text(&output));
+        assert_eq!(summary["reason"], "turn ended");
+        assert_eq!(summary["steps"][0]["status"], "stopped");
+    }
+}
+
+#[test]
+fn local_build_from_subdirectory_discovers_dirty_checkout() {
+    let dir = Scratch::new("subdir");
+    let src = dir.0.join("src");
+    let sub = src.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    git(&src, &["init", "--quiet"]);
+    std::fs::write(src.join("root-marker"), "initial\n").unwrap();
+    git(&src, &["add", "root-marker"]);
+    git(&src, &["commit", "--quiet", "-m", "initial"]);
+    let head = git(&src, &["rev-parse", "HEAD"]);
+    std::fs::write(src.join("root-marker"), "changed\n").unwrap();
+    let recipe = dir.0.join("r.toml");
+    std::fs::write(
+        &recipe,
+        "repo = \"demo\"\n[[step]]\nname = \"root\"\nrun = \"test -f root-marker\"\n",
+    )
+    .unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+        .args(["--json", "build", "run", "demo", "--recipe"])
+        .arg(&recipe)
+        .arg("--build-dir")
+        .arg(dir.0.join("build"))
+        .arg("--log-dir")
+        .arg(dir.0.join("logs"))
+        .current_dir(&sub)
+        .env("HGL_AI_CONFIG", dir.0.join("none.toml"))
+        .env_remove("HGL_AI_TASK_DIR")
+        .env_remove("HGL_AI_TURN")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let s: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(s["head"], head);
+    assert_eq!(s["dirty"], true);
 }
 
 /// Carbon's finding 10 on #12: a range in an XML report is read from that report, which
@@ -888,4 +1044,72 @@ fn a_shell_checkout_survives_a_builder_starting() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(std::fs::read_to_string(&result).unwrap(), "kept\n");
+}
+
+#[test]
+fn missing_detached_status_reports_dead_process() {
+    let dir = Scratch::new("dead");
+    let id = "20261127-230000-abcdef";
+    let run = dir.0.join(id);
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("pid"), "0\n").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+        .args(["build", "status", id, "--log-dir"])
+        .arg(&dir.0)
+        .env_remove("HGL_AI_TASK_DIR")
+        .env("HGL_AI_CONFIG", dir.0.join("missing"))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("stopped"),
+        "{}",
+        text(&o)
+    );
+}
+
+#[test]
+fn local_run_isolates_environment_without_a_task() {
+    let dir = Scratch::new("env");
+    let src = dir.0.join("src");
+    let build = dir.0.join("build");
+    let logs = dir.0.join("logs");
+    std::fs::create_dir_all(&src).unwrap();
+    let recipe = dir.0.join("recipe.toml");
+    std::fs::write(
+        &recipe,
+        r#"repo = "demo"
+[[step]]
+name = "env"
+run = '''printf '%s\n%s\n' "$TMPDIR" "$CARGO_TARGET_DIR"'''
+"#,
+    )
+    .unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+        .args(["--json", "build", "run", "demo", "--recipe"])
+        .arg(&recipe)
+        .arg("--dir")
+        .arg(&src)
+        .arg("--build-dir")
+        .arg(&build)
+        .arg("--log-dir")
+        .arg(&logs)
+        .env_remove("HGL_AI_TASK_DIR")
+        .env("HGL_AI_CONFIG", dir.0.join("missing"))
+        .env("TMPDIR", &dir.0)
+        .env("CARGO_TARGET_DIR", dir.0.join("caller-target"))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let summary: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let run = logs.join(summary["id"].as_str().unwrap());
+    let actual = std::fs::read_to_string(run.join("env.log")).unwrap();
+    assert_eq!(
+        actual,
+        format!(
+            "{}\n{}\n",
+            run.join("tmp").display(),
+            build.join("target").display()
+        )
+    );
 }
