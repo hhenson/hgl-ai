@@ -703,7 +703,40 @@ async fn precheck_ledger_replays_once_and_counts_only_exact_authenticated_receip
     let observation: Value =
         serde_json::from_str(&f.bus.state_get(&ready_key).await.unwrap().unwrap().value).unwrap();
     let request: CheckRequest = serde_json::from_value(observation["request"].clone()).unwrap();
-    for (mut snapshot, hex, tokens) in [(request.clone(), "a", 19), (request.clone(), "b", 200)] {
+    for (hex, seat, tokens, shadow, findings) in [
+        (
+            "a",
+            "cheap",
+            19,
+            true,
+            json!([
+                {"rule": "PC-10", "file": "lib.rs", "line": 10},
+                {"rule": "PC-12", "file": "lib.rs", "line": 12},
+                {"rule": "PC-13", "file": "lib.rs", "line": 13}
+            ]),
+        ),
+        ("b", "stale", 200, true, json!([])),
+        (
+            "c",
+            "enforcing",
+            9,
+            false,
+            json!([
+                {"rule": "PC-10", "file": "lib.rs", "line": 10},
+                {"rule": "PC-99", "file": "lib.rs", "line": 99}
+            ]),
+        ),
+        (
+            "d",
+            "second",
+            4,
+            true,
+            json!([
+                {"rule": "PC-12", "file": "lib.rs", "line": 12}
+            ]),
+        ),
+    ] {
+        let mut snapshot = request.clone();
         if hex == "b" {
             snapshot.ready_digest = "older Ready".into();
         }
@@ -713,20 +746,23 @@ async fn precheck_ledger_replays_once_and_counts_only_exact_authenticated_receip
             &f.settings.full("alpha"),
             &snapshot,
             &key,
-            true,
+            shadow,
         )
         .await
         .unwrap();
-        f.bus.state_create(&key, &json!({
-            "head": HEAD, "main": request.main, "rules_version": request.rules_version,
-            "ready_comment": request.ready_comment, "seat": "cheap", "model": "example-model",
-            "status": "complete", "tokens": {"input": tokens, "output": 1},
-            "findings": [
-                {"rule": "PC-10", "file": "lib.rs", "line": 10},
-                {"rule": "PC-12", "file": "lib.rs", "line": 12},
-                {"rule": "PC-13", "file": "lib.rs", "line": 13}
-            ],
-        }).to_string()).await.unwrap();
+        f.bus
+            .state_create(
+                &key,
+                &json!({
+                    "head": HEAD, "main": request.main, "rules_version": request.rules_version,
+                    "ready_comment": request.ready_comment, "seat": seat, "model": "example-model",
+                    "status": "complete", "tokens": {"input": tokens, "output": 1},
+                    "findings": findings,
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
     }
     let gh = f.gh(FakeGh::default().on(
         "pulls/7/comments?per_page",
@@ -764,18 +800,25 @@ async fn precheck_ledger_replays_once_and_counts_only_exact_authenticated_receip
     .unwrap();
     assert_eq!(report["rules"]["PC-5"]["fires"], 1);
     assert_eq!(report["rules"]["PC-5"]["catches"], 1);
+    assert_eq!(report["rules"]["PC-10"]["fires"], 1);
+    assert_eq!(report["rules"]["PC-10"]["catches"], 0);
     assert_eq!(report["rules"]["PC-10"]["false_positives"], 1);
+    assert_eq!(report["rules"]["PC-12"]["fires"], 0);
+    assert_eq!(report["rules"]["PC-12"]["catches"], 0);
     assert_eq!(report["rules"]["PC-12"]["misses"], 1);
+    assert_eq!(report["rules"]["PC-13"]["fires"], 0);
     assert_eq!(report["rules"]["PC-13"]["misses"], 0);
     assert!(report["rules"].get("PC-99").is_none());
     assert_eq!(report["tiers"]["2"]["prs"], 1);
-    assert_eq!(report["tiers"]["2"]["precheck_tokens"], 20);
+    assert_eq!(report["tiers"]["2"]["precheck_tokens"], 35);
     let model = &report["shadow"]["cheap (example-model)"];
     assert_eq!(report["shadow_prs"], 1);
     assert_eq!(model["bot_catches"], 1);
     assert_eq!(model["reviewer_catches"], 1);
     assert_eq!(model["unconfirmed"], 1);
     assert_eq!(model["false_positives"], 1);
+    assert_eq!(report["shadow"]["second (example-model)"]["bot_catches"], 1);
+    assert_eq!(report["shadow"].as_object().unwrap().len(), 2);
     let tomorrow = merged.merged_at.unwrap().date_naive().succ_opt();
     let filtered: Value = serde_json::from_str(
         &crate::review_record::precheck_report(&f.bus, tomorrow, true)
@@ -788,7 +831,7 @@ async fn precheck_ledger_replays_once_and_counts_only_exact_authenticated_receip
 }
 
 #[tokio::test]
-async fn tier_one_controller_adjudicates_a_forwarded_dispute() {
+async fn tier_one_controller_adjudication_survives_a_later_head() {
     let Some(mut f) = Flow::new(&[("PC-10", "judgement", "active")]).await else {
         return;
     };
@@ -832,7 +875,8 @@ async fn tier_one_controller_adjudicates_a_forwarded_dispute() {
     note.head = Some(HEAD.into());
     f.bus.send(&note).await.unwrap();
 
-    let mut merged = crate::landing::LandedMerge::for_test(HEAD, &"c".repeat(40));
+    let merged_head = "b".repeat(40);
+    let mut merged = crate::landing::LandedMerge::for_test(&merged_head, &"c".repeat(40));
     merged.merged_at = Some(chrono::Utc::now());
     merged.review_tier = Some(1);
     let lock = crate::lock::LandLock::acquire(&f.bus, "alpha", "test", Duration::ZERO)
@@ -850,6 +894,70 @@ async fn tier_one_controller_adjudicates_a_forwarded_dispute() {
             .unwrap(),
     )
     .unwrap();
+    assert_eq!(report["rules"]["PC-10"]["fires"], 1);
     assert_eq!(report["rules"]["PC-10"]["catches"], 1);
     assert_eq!(report["tiers"]["1"]["reviewer_rounds"], 0);
+}
+
+#[tokio::test]
+async fn landing_recovers_only_the_expected_retained_precheck_delivery() {
+    for mismatch in [None, Some("sender"), Some("recipient"), Some("issue")] {
+        let Some(mut f) = Flow::new(&[("PC-5", "mechanical", "active")]).await else {
+            return;
+        };
+        let seq = f.ready("missing validation").await;
+        let failed = f.gh(FakeGh::default().fail("-X POST", "stopped after reserving sendback"));
+        assert!(f.run(&failed, &()).await.is_err());
+
+        let mut sendback = Note::new(
+            f.settings.coord_seat.clone(),
+            Seat::new("w1").unwrap(),
+            Kind::Sendback,
+            post(&failed),
+        );
+        sendback.repo = Some("alpha".into());
+        sendback.head = Some(HEAD.into());
+        sendback.issue = 980;
+        sendback.sendback_class = Some(hgl_ai_proto::SendbackClass::Precheck);
+        match mismatch {
+            Some("sender") => sendback.sender = Seat::new("foreign").unwrap(),
+            Some("recipient") => sendback.recipient = Seat::new("w2").unwrap(),
+            Some("issue") => sendback.issue = 7,
+            _ => {}
+        }
+        f.bus
+            .send_with_id(&sendback, &crate::routing::routed_id(seq))
+            .await
+            .unwrap();
+
+        let mut merged = crate::landing::LandedMerge::for_test(HEAD, &"c".repeat(40));
+        merged.merged_at = Some(chrono::Utc::now());
+        let lock = crate::lock::LandLock::acquire(&f.bus, "alpha", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        let line = crate::review_record::landed_line(
+            &f.gh(FakeGh::default()),
+            &f.settings,
+            &f.bus,
+            "alpha",
+            7,
+            &merged,
+            &lock,
+        )
+        .await
+        .unwrap();
+        lock.release().await;
+        f.bus.append_line(state::KEY_LANDED, &line).await.unwrap();
+        let report: Value = serde_json::from_str(
+            &crate::review_record::precheck_report(&f.bus, None, true)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            report["rules"]["PC-5"]["fires"],
+            u64::from(mismatch.is_none()),
+            "retained delivery mismatch: {mismatch:?}"
+        );
+    }
 }

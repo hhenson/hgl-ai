@@ -157,7 +157,7 @@ async fn review_notes(
     s: &Settings,
     repo: &str,
     pr: u64,
-    merge: &LandedMerge,
+    tier: Option<u8>,
     merged_at: DateTime<Utc>,
 ) -> Result<(usize, Vec<(u64, ReviewReceipt)>)> {
     let hosts = bus.hosts().await?;
@@ -184,8 +184,7 @@ async fn review_notes(
                 if !controller && family != Some(false) {
                     turns.insert(original);
                 }
-                if ((!controller && family == Some(true))
-                    || (controller && merge.review_tier == Some(1) && receipt.head == merge.head()))
+                if ((!controller && family == Some(true)) || (controller && tier == Some(1)))
                     && !(receipt.findings.is_empty() && receipt.disputes.is_empty())
                     && seen.insert(original)
                 {
@@ -228,7 +227,7 @@ pub(crate) async fn landed_line<G: Gh>(
     let (comments, reviews, (turns, receipts)) = tokio::try_join!(
         list(gh, &comments, "PR comments"),
         list(gh, &reviews, "PR reviews"),
-        review_notes(bus, s, repo, pr, merge, at),
+        review_notes(bus, s, repo, pr, merge.review_tier, at),
     )?;
     comment_metrics(s, &comments, &reviews, at, &mut record);
     record.reviewer_turns = turns;

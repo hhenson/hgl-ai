@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::{Bus, BusError, StreamNote};
 use hgl_ai_proto::precheck::{RuleCounters, valid_rule_id};
-use hgl_ai_proto::{DisputeOutcome, Kind, ReviewReceipt, Seat};
+use hgl_ai_proto::{DisputeOutcome, Kind, Note, ReviewReceipt, Seat, SendbackClass};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -81,9 +81,19 @@ pub(crate) struct Observation {
     pub(crate) known: BTreeSet<String>,
     pub(crate) sent: BTreeSet<String>,
     pub(crate) fixed: BTreeSet<String>,
-    pub(crate) disputed: BTreeSet<String>,
+    disputed: BTreeSet<String>,
     pub(crate) sendback: bool,
+    #[serde(default)]
+    expected: Option<Route>,
     delivered: Option<Delivery>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Route {
+    kind: Kind,
+    sender: Seat,
+    recipient: Seat,
+    issue: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -103,18 +113,43 @@ impl Observation {
             fixed: BTreeSet::new(),
             disputed: BTreeSet::new(),
             sendback: false,
+            expected: None,
             delivered: None,
         }
     }
 
+    pub(crate) fn mark_disputed(&mut self, disputed: BTreeSet<String>) {
+        self.fired.retain(|rule| !disputed.contains(rule));
+        self.disputed = disputed;
+    }
+
+    pub(crate) fn expect(&mut self, kind: Kind, sender: &Seat, recipient: &Seat, issue: u64) {
+        self.expected = Some(Route {
+            kind,
+            sender: sender.clone(),
+            recipient: recipient.clone(),
+            issue,
+        });
+    }
+
+    pub(crate) fn expect_note(&mut self, note: &Note) {
+        self.expect(note.kind, &note.sender, &note.recipient, note.issue);
+    }
+
     fn delivery(&self, sent: &StreamNote) -> Option<Delivery> {
+        let expected = self.expected.as_ref()?;
         let note = &sent.note;
-        (note.repo.as_deref() == Some(self.request.repo.as_str())
+        (sent.seq > self.request.seq
+            && note.repo.as_deref() == Some(self.request.repo.as_str())
             && note.head.as_deref() == Some(self.request.head.as_str())
+            && note.kind == expected.kind
+            && note.sender == expected.sender
+            && note.recipient == expected.recipient
+            && note.issue == expected.issue
             && if self.sendback {
-                note.kind == Kind::Sendback && note.sendback_class.is_some()
+                note.kind == Kind::Sendback && note.sendback_class == Some(SendbackClass::Precheck)
             } else {
-                matches!(note.kind, Kind::Review | Kind::Ready)
+                matches!(note.kind, Kind::Review | Kind::Ready) && note.sendback_class.is_none()
             })
         .then(|| Delivery {
             seq: sent.seq,
@@ -420,7 +455,11 @@ fn record_round(
             ledger.fires[index].outcome = Some(Outcome::Fixed);
         }
     }
-    for rule in round.fired.iter().filter(|id| valid_rule_id(id)) {
+    for rule in round
+        .fired
+        .difference(&round.disputed)
+        .filter(|id| valid_rule_id(id))
+    {
         let index = ledger.fires.len();
         ledger.fires.push(Fire {
             round: round.request.seq,
@@ -529,27 +568,6 @@ fn score(
             confirmed.insert(f.rule.as_str());
         }
     }
-    for &rule in &predictions {
-        if let Some(fire) = ledger
-            .fires
-            .iter_mut()
-            .find(|f| f.round == round.request.seq && f.rule == rule)
-        {
-            if fire.outcome.is_none() && !round.sent.contains(rule) && confirmed.contains(rule) {
-                fire.outcome = Some(Outcome::Upheld);
-            }
-        } else {
-            ledger.fires.push(Fire {
-                round: round.request.seq,
-                rule: rule.into(),
-                outcome: if false_positives.contains(rule) {
-                    Some(Outcome::FalsePositive)
-                } else {
-                    confirmed.contains(rule).then_some(Outcome::Upheld)
-                },
-            });
-        }
-    }
     if shadow {
         ledger.shadow.entry(model).or_default().add(&Shadow {
             runs: 1,
@@ -569,6 +587,28 @@ fn score(
                 .count() as u64,
             false_positives: predictions.intersection(&false_positives).count() as u64,
         });
+        return;
+    }
+    for rule in predictions
+        .into_iter()
+        .filter(|rule| round.known.contains(*rule) && !round.disputed.contains(*rule))
+    {
+        let outcome = confirmed.contains(rule).then_some(Outcome::Upheld);
+        if let Some(fire) = ledger
+            .fires
+            .iter_mut()
+            .find(|f| f.round == round.request.seq && f.rule == rule)
+        {
+            if fire.outcome.is_none() && !round.sent.contains(rule) {
+                fire.outcome = outcome;
+            }
+        } else {
+            ledger.fires.push(Fire {
+                round: round.request.seq,
+                rule: rule.into(),
+                outcome,
+            });
+        }
     }
 }
 

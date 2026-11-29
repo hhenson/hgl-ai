@@ -534,10 +534,12 @@ impl<G: Gh> Job<'_, G> {
             disputes.sort();
             disputes.dedup();
         }
-        observation.disputed = disputes
-            .iter()
-            .filter_map(|line| line.split_once(" disputed: ").map(|(id, _)| id.into()))
-            .collect();
+        observation.mark_disputed(
+            disputes
+                .iter()
+                .filter_map(|line| line.split_once(" disputed: ").map(|(id, _)| id.into()))
+                .collect(),
+        );
         let immediate = findings.values().any(|f| f.mechanical) && book.rounds.len() < 2;
         let latest = Comments::read(gh, &path).await?;
         let (latest_id, latest_body) = latest.snapshot(s, head, seq);
@@ -570,15 +572,19 @@ impl<G: Gh> Job<'_, G> {
                 }
             }
         }
-        if self.main().await? != main
-            || self.owner().await?.is_none()
-            || bus.precheck_rules_get().await?.map_or(0, |(_, rev)| rev) != version
-        {
+        if self.main().await? != main {
+            return Ok(false);
+        }
+        let Some((issue, _)) = self.owner().await? else {
+            return Ok(false);
+        };
+        if bus.precheck_rules_get().await?.map_or(0, |(_, rev)| rev) != version {
             return Ok(false);
         }
         if (!findings.is_empty() || bot_findings) && book.rounds.len() < 2 {
             observation.sendback = true;
             observation.sent = findings.keys().cloned().collect();
+            observation.expect(Kind::Sendback, &s.coord_seat, &item.note.sender, issue);
             ledger::save(bus, lease, &s.full(repo), &observation).await?;
             book.rounds.push(Back {
                 seq,
@@ -602,11 +608,13 @@ impl<G: Gh> Job<'_, G> {
                 .iter()
                 .any(|i| i.row.repo == repo && i.row.number == pr && i.row.head == head)
         {
+            let note = forward(&s.controller, item);
+            observation.expect_note(&note);
             ledger::save(bus, lease, &s.full(repo), &observation).await?;
             if !self.still_current(&path, &request).await? {
                 return Ok(false);
             }
-            self.deliver_observed(forward(&s.controller, item)).await?;
+            self.deliver_observed(note).await?;
             return Ok(true);
         }
         if !matches!(action,Action::Review {pr: planned,..} if planned==pr) {
@@ -631,6 +639,7 @@ impl<G: Gh> Job<'_, G> {
                 body.push_str(&format!("- {rule}: {}\n", f.detail));
             }
         }
+        observation.expect_note(&note);
         ledger::save(bus, lease, &s.full(repo), &observation).await?;
         if !self.still_current(&path, &request).await? {
             return Ok(false);
@@ -812,14 +821,26 @@ impl<G: Gh> Job<'_, G> {
 
     async fn deliver_observed(&self, note: Note) -> Result<()> {
         let seq = self.item.seq;
-        let (_, sent) = deliver(self.bus, self.lease, seq, None, note).await?;
+        let id = routed_id(seq);
+        self.lease.confirm("routing").await?;
+        let ack = self.bus.send_with_id(&note, &id).await?;
+        let sent = if ack.duplicate {
+            // The publish acknowledgement alone does not identify which note won.
+            self.bus
+                .retained_note(Some(&note.recipient), seq + 1, &id)
+                .await?
+                .filter(|item| item.note == note && item.seq == ack.seq)
+                .ok_or_else(|| invalid("pre-check delivery ID belongs to a different note"))?
+        } else {
+            StreamNote { seq: ack.seq, note }
+        };
         ledger::complete(
             self.bus,
             self.lease,
             &self.s.full(self.repo),
             self.pr,
             seq,
-            &sent.expect("delivery returns the sent note"),
+            &sent,
         )
         .await
     }
