@@ -492,3 +492,95 @@ async fn turn_updates_tree_branch_after_agent_checks_out_another_branch() {
     );
     stop(tx, j).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adopts_pushed_open_task_pr_after_registered_pr_merged() {
+    struct Proof {
+        merged: bool,
+        head: Option<String>,
+    }
+    impl crate::IssueTitle for Proof {
+        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
+            Err("unknown".into())
+        }
+        fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
+            Ok(self.merged)
+        }
+        fn open_branch_head(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+            Ok(self.head.clone())
+        }
+    }
+    let mut h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push("w1", note(Kind::Assign, "w1", 231, "Old"));
+    eventually("initial assignment", || h.bus.events(a) == [Ev::Ack]).await;
+    stop(tx, j).await;
+    let dir = h.work().join("w1/demo-231");
+    let src = dir.join("src");
+    let branch = "codex/q231-land-train-front";
+    h.git.run(&src, ["checkout", "-b", branch]).unwrap();
+    let head = commit(&h.git, &src, "work", "work", "work");
+    h.git.run(&src, ["push", "origin", branch]).unwrap();
+    h.title = Arc::new(Proof {
+        merged: true,
+        head: Some(head),
+    });
+    let (tx, j) = h.start(&["w1"]);
+    let n = h.bus.push("w1", note(Kind::Note, "w1", 231, "Continue"));
+    eventually("adopted turn acked", || h.bus.events(n) == [Ev::Ack]).await;
+    assert_eq!(
+        hgl_ai_tree::read_task(&dir).unwrap().branch.as_deref(),
+        Some(branch)
+    );
+    assert_eq!(
+        h.bus.trees()["build-1.w1.demo-231"].branch.as_deref(),
+        Some(branch)
+    );
+    stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refuses_adoption_without_both_merged_and_open_prs() {
+    struct Proof {
+        merged: bool,
+        open: bool,
+    }
+    impl crate::IssueTitle for Proof {
+        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
+            Err("unknown".into())
+        }
+        fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
+            Ok(self.merged)
+        }
+        fn open_branch_head(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+            Ok(self.open.then(|| "a".repeat(40)))
+        }
+    }
+    for (merged, open) in [(false, true), (true, false)] {
+        let mut h = harness();
+        h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 231, "Old"));
+        eventually("initial assignment", || h.bus.events(a) == [Ev::Ack]).await;
+        stop(tx, j).await;
+        let dir = h.work().join("w1/demo-231");
+        let before = hgl_ai_tree::read_task(&dir).unwrap();
+        h.git
+            .run(&dir.join("src"), ["checkout", "-b", "codex/q231-new"])
+            .unwrap();
+        h.title = Arc::new(Proof { merged, open });
+        let (tx, j) = h.start(&["w1"]);
+        let n = h.bus.push("w1", note(Kind::Note, "w1", 231, "Continue"));
+        eventually("mismatch blocked", || {
+            !h.bus
+                .sent_containing("cannot be brought to its pushed branch")
+                .is_empty()
+        })
+        .await;
+        assert!(!h.bus.events(n).contains(&Ev::Ack));
+        assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().branch, before.branch);
+        assert_eq!(h.bus.trees()["build-1.w1.demo-231"].branch, before.branch);
+        stop(tx, j).await;
+    }
+}

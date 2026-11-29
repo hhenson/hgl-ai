@@ -2418,3 +2418,66 @@ fn failed_merged_lookup_refuses_assignment() {
     );
     assert!(result.is_err());
 }
+
+#[test]
+fn adoption_refuses_other_tasks_and_a_moved_remote_head() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    e.git
+        .run(&src, ["checkout", "-b", "codex/q232-other"])
+        .unwrap();
+    assert_eq!(e.trees.adoption_candidate(&c.dir, &c.file).unwrap(), None);
+    e.git
+        .run(&src, ["checkout", "-b", "codex/q231-new"])
+        .unwrap();
+    let old = commit(&e.git, &src, "one", "one", "one");
+    e.git
+        .run(&src, ["push", "origin", "codex/q231-new"])
+        .unwrap();
+    commit(&e.git, &src, "two", "two", "two");
+    e.git
+        .run(&src, ["push", "origin", "codex/q231-new"])
+        .unwrap();
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut c.file, "codex/q231-new", &old)
+            .is_err()
+    );
+    assert_eq!(read_task(&c.dir).unwrap().branch, c.file.branch);
+}
+
+#[test]
+fn adoption_retries_after_interrupted_task_record_write() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let branch = "codex/q231-new";
+    e.git.run(&src, ["checkout", "-b", branch]).unwrap();
+    let head = commit(&e.git, &src, "new", "new", "new");
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    let before = read_task(&c.dir).unwrap();
+    let tmp = c.dir.join("task.json.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut c.file, branch, &head)
+            .is_err()
+    );
+    assert_eq!(read_task(&c.dir).unwrap(), before);
+    std::fs::remove_dir(tmp).unwrap();
+    let mut restarted = read_task(&c.dir).unwrap();
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut restarted, branch, &head)
+            .unwrap()
+    );
+    assert_eq!(read_task(&c.dir).unwrap().branch.as_deref(), Some(branch));
+    assert_eq!(e.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(), head);
+}

@@ -596,7 +596,7 @@ impl<B: BusApi> Bridge<B> {
                 // class is in that tree's record (PROTO-21). With the note that made it.
                 let mut start: Option<(Classed, Option<u64>)> = None;
                 let mut made = false;
-                let file = match &job.create {
+                let mut file = match &job.create {
                     Some((seq, c)) => {
                         let trees = self.trees.clone();
                         let (s, t, c, seq) = (name.clone(), task.clone(), c.clone(), *seq);
@@ -675,6 +675,62 @@ impl<B: BusApi> Bridge<B> {
                 // cannot be brought to the pushed branch, holds its notes and tells the
                 // controller.
                 if !*review && !pr_verdict {
+                    // A prior turn may have moved to another PR after its recorded PR
+                    // merged. Only recover when both GitHub and origin confirm it.
+                    if job.hold.is_none()
+                        && let Ok(Some(branch)) = self.trees.adoption_candidate(&dir, &file)
+                        && let Some(old) = file.branch.clone()
+                    {
+                        let lookup = self.deps.title.clone();
+                        let repo = task.repo.clone();
+                        let candidate = branch.clone();
+                        let proof = tokio::task::spawn_blocking(move || {
+                            if !lookup.branch_merged(&repo, &old)? {
+                                return Ok(None);
+                            }
+                            lookup.open_branch_head(&repo, &candidate)
+                        })
+                        .await;
+                        if let Ok(Ok(Some(head))) = proof {
+                            let key = self.trees.record(&dir, &file, 0).key();
+                            let _local = self.registry_lock(&key).await;
+                            let _shared =
+                                match FileLock::registry(self.trees.layout().root(), &key).await {
+                                    Ok(lock) => lock,
+                                    Err(_) => {
+                                        return Outcome::PrepFailed(
+                                            "locking the tree record failed".into(),
+                                        );
+                                    }
+                                };
+                            let (trees, d, mut f, b) =
+                                (self.trees.clone(), dir.clone(), file.clone(), branch);
+                            match tokio::task::spawn_blocking(move || {
+                                trees
+                                    .adopt_branch(&d, &mut f, &b, &head)
+                                    .map(|adopted| (adopted, f))
+                            })
+                            .await
+                            {
+                                Ok(Ok((true, updated))) => {
+                                    file = updated;
+                                    let rec =
+                                        self.trees.record(&dir, &file, hgl_ai_tree::dir_size(&dir));
+                                    if self.bus.tree_put(&rec).await.is_err() {
+                                        return Outcome::PrepFailed(
+                                            "registering the adopted branch failed".into(),
+                                        );
+                                    }
+                                }
+                                Ok(Ok((false, _))) => {}
+                                _ => {
+                                    return Outcome::PrepFailed(
+                                        "could not verify the pushed PR branch".into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     let (trees, d, f) = (self.trees.clone(), dir.clone(), file.clone());
                     match tokio::task::spawn_blocking(move || trees.refresh_branch(&d, &f)).await {
                         Ok(Ok(Refresh::Current)) => {}

@@ -780,6 +780,61 @@ impl Trees {
         })
     }
 
+    /// The checked-out task branch when it differs from the recorded local branch.
+    pub fn adoption_candidate(&self, dir: &Path, file: &TaskFile) -> Result<Option<String>> {
+        if file.review {
+            return Ok(None);
+        }
+        let out = self.git.output(
+            &dir.join("src"),
+            ["symbolic-ref", "--quiet", "--short", "HEAD"],
+        )?;
+        if !out.ok {
+            return if out.code == Some(1) {
+                Ok(None)
+            } else {
+                Err(TreeError::Invalid("could not read checkout branch".into()))
+            };
+        }
+        let branch = out.stdout.trim();
+        let starts = slug::branch_starts(&self.github.branch_prefix, file.issue);
+        if file.local() == Some(branch)
+            || !starts.iter().any(|p| branch.starts_with(p))
+            || hgl_ai_proto::check_branch(branch).is_err()
+        {
+            return Ok(None);
+        }
+        Ok(Some(branch.to_string()))
+    }
+
+    /// Adopt only if the checkout and the freshly fetched origin ref still match the PR.
+    pub fn adopt_branch(
+        &self,
+        dir: &Path,
+        file: &mut TaskFile,
+        branch: &str,
+        head: &str,
+    ) -> Result<bool> {
+        let _guard = self.lock_clone(&file.repo)?;
+        if self.adoption_candidate(dir, file)?.as_deref() != Some(branch) {
+            return Ok(false);
+        }
+        hgl_ai_proto::check_head(head).map_err(|_| TreeError::Invalid("invalid PR head".into()))?;
+        let clone = self.ensure_clone(&file.repo)?;
+        let tracking = self.fetch_pr_branch(&clone, branch, head)?;
+        let src = dir.join("src");
+        match self.refresh_to(&src, branch, branch, head)? {
+            Refresh::Blocked { .. } => return Ok(false),
+            Refresh::Current | Refresh::Forwarded(_) => {}
+        }
+        self.git
+            .run(&src, ["branch", &format!("--set-upstream-to={tracking}")])?;
+        file.branch = Some(branch.to_string());
+        file.local_branch = None;
+        write_task(dir, file)?;
+        Ok(true)
+    }
+
     /// Reconcile an implementor record after a turn changed its checkout branch.
     pub fn checkout_branch(&self, dir: &Path, file: &mut TaskFile) -> Result<bool> {
         if file.review {
