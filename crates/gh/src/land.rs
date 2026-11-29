@@ -203,7 +203,27 @@ pub async fn land<G: Gh>(
             return Ok(Landing { outcome, after });
         }
     }
-    drop_record(bus, repo, number, outcome, after).await
+    // The pins ran without the landing lock: it is taken again (a new epoch), so the record
+    // is deleted under the fence, and only while it is still this landing's.
+    let who = holder(s, &format!("land {repo}#{number}: finishing"));
+    let lock = match LandLock::acquire(bus, repo, &who, o.lock_wait).await {
+        Ok(l) => l,
+        Err(e @ (Error::Locked(_) | Error::LeaseLost(_))) => {
+            let outcome = Outcome::partial(
+                repo,
+                number,
+                outcome.head(),
+                merge,
+                &format!("its record {} is", progress::key(repo, number)),
+                e,
+            )?;
+            return Ok(Landing { outcome, after });
+        }
+        Err(e) => return Err(e),
+    };
+    let r = drop_record(bus, repo, number, outcome, after, &lock).await;
+    lock.release().await;
+    r
 }
 
 /// Every step after the merge is done: delete the landing's record. A failed delete is
@@ -213,9 +233,23 @@ async fn drop_record(
     repo: &str,
     number: u64,
     outcome: Outcome,
-    after: Vec<String>,
+    mut after: Vec<String>,
+    lock: &LandLock,
 ) -> Result<Landing> {
-    if let Err(e) = progress::delete(bus, repo, number).await {
+    // Read under this lock's epoch: a record of another landing (another merge) is left.
+    let gone = match progress::read(bus, repo, number).await {
+        Ok(None) => Ok(()),
+        Ok(Some(p)) if p.merge() != outcome.merge_commit() => {
+            after.push(format!(
+                "its record {} is another landing's now; left to it",
+                progress::key(repo, number)
+            ));
+            return Ok(Landing { outcome, after });
+        }
+        Ok(Some(_)) => progress::delete(bus, lock, repo, number).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = gone {
         let outcome = Outcome::partial(
             repo,
             number,
@@ -516,7 +550,7 @@ pub(crate) async fn merge_locked<G: Gh>(
                 s.wrapper
             ));
         }
-        return drop_record(bus, repo, number, outcome, after).await;
+        return drop_record(bus, repo, number, outcome, after, lock).await;
     }
     Ok(Landing { outcome, after })
 }
@@ -594,11 +628,10 @@ pub(crate) async fn after_merge<G: Gh>(
         .await?;
         append_landed(bus, repo, number, &merge).await?;
         p.mark(progress::LANDED_LOG);
-        progress::write(bus, repo, number, p).await?;
+        progress::write(bus, lock, repo, number, p).await?;
         recorded = true;
     }
     if !p.has(progress::MAIN) {
-        let text = main_text(gh, s).await?;
         lock.confirm(&format!(
             "writing {}: {merged} and in {}; {} and the landed notes are not written",
             state::KEY_MAIN,
@@ -606,9 +639,11 @@ pub(crate) async fn after_merge<G: Gh>(
             state::KEY_MAIN
         ))
         .await?;
-        store::put_latest(bus, state::KEY_MAIN, &text).await?;
+        // The key's revision, then GitHub, then a compare-and-set: no older reading
+        // overwrites a newer one.
+        store::put_fresh(bus, state::KEY_MAIN, || main_text(gh, s)).await?;
         p.mark(progress::MAIN);
-        progress::write(bus, repo, number, p).await?;
+        progress::write(bus, lock, repo, number, p).await?;
         recorded = true;
     }
     if recorded {
@@ -643,7 +678,7 @@ pub(crate) async fn after_merge<G: Gh>(
             None => {
                 let at = utc_now_stamp();
                 p.notes_at = Some(at.clone());
-                progress::write(bus, repo, number, p).await?;
+                progress::write(bus, lock, repo, number, p).await?;
                 at
             }
         };
@@ -669,7 +704,7 @@ pub(crate) async fn after_merge<G: Gh>(
             .await?,
         );
         p.mark(progress::NOTES);
-        progress::write(bus, repo, number, p).await?;
+        progress::write(bus, lock, repo, number, p).await?;
     }
     if o.comment && !p.has(progress::COMMENT) {
         let first = body.lines().next().unwrap_or_default();
@@ -681,7 +716,7 @@ pub(crate) async fn after_merge<G: Gh>(
             after.push(format!("commented on {repo}#{number}"));
         }
         p.mark(progress::COMMENT);
-        progress::write(bus, repo, number, p).await?;
+        progress::write(bus, lock, repo, number, p).await?;
     }
     Ok(what)
 }
@@ -723,11 +758,14 @@ fn note_signers(comments: &[serde_json::Value], authors: &[String]) -> Vec<Strin
 
 /// Append the landing to `landed.log`, unless the line is there already (a resumed landing).
 async fn append_landed(bus: &Bus, repo: &str, number: u64, merge: &str) -> Result<()> {
-    if progress::landed(bus, repo, number, Some(merge)).await? {
-        return Ok(());
-    }
+    // One write: the line and the trim together, or nothing when the line is there. The
+    // line comes from a confirmed merge, so it is true whoever writes it.
     let line = state::landed_line(&utc_now_stamp(), repo, number, merge);
-    store::append_bounded(bus, state::KEY_LANDED, &line, state::LANDED_KEEP).await
+    store::append_once(bus, state::KEY_LANDED, &line, state::LANDED_KEEP, |log| {
+        progress::log_has(log, repo, number, Some(merge))
+    })
+    .await?;
+    Ok(())
 }
 
 /// What `land` would do now, without changing anything: the gate's dry run and the steps
@@ -848,7 +886,6 @@ pub async fn record<G: Gh>(
         .await?;
     }
     append_landed(bus, repo, number, merge).await?;
-    let text = main_text(gh, s).await?;
     if let Some(l) = lock {
         l.confirm(&format!(
             "writing {}: {merged} and in {}; {} and the landed notes are not written",
@@ -858,7 +895,7 @@ pub async fn record<G: Gh>(
         ))
         .await?;
     }
-    store::put_latest(bus, state::KEY_MAIN, &text).await?;
+    store::put_fresh(bus, state::KEY_MAIN, || main_text(gh, s)).await?;
     Ok(format!(
         "recorded {repo} #{number} at {} in {} and {}",
         short(merge),

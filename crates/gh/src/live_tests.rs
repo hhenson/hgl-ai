@@ -527,7 +527,7 @@ impl crate::exec::Gh for Racing {
             store::append_bounded(&self.bus, state::KEY_LANDED, &line, 100)
                 .await
                 .unwrap();
-            crate::progress::delete(&self.bus, "hgl-project", self.n)
+            crate::progress::delete_for_test(&self.bus, "hgl-project", self.n)
                 .await
                 .unwrap();
         }

@@ -43,6 +43,7 @@
 
 pub mod cred;
 mod feed;
+mod fence;
 mod kv_read;
 mod screen;
 mod startup;
@@ -111,6 +112,18 @@ pub enum BusError {
     Denied { subject: String, who: String },
     #[error("no responder for {0}")]
     NoRoute(String),
+    /// [`Bus::fenced_write`]: another writer moved the fence (a later holder's epoch, or any
+    /// write under it) since the token was taken; nothing was written (error 10071).
+    #[error("{key} is fenced: a write under {filter} since sequence {token}; not written")]
+    Fenced {
+        key: String,
+        filter: String,
+        token: u64,
+    },
+    /// The hub cannot fence (nats-server below 2.11.0, or a stale fenced write it did not
+    /// refuse): a landing does not start.
+    #[error("the hub cannot fence the landing record: {0}")]
+    FenceUnsupported(String),
     #[error("{0}")]
     Nats(String),
 }
@@ -293,6 +306,8 @@ pub struct Bus {
     slack: OnceCell<kv::Store>,
     usage: OnceCell<kv::Store>,
     build: OnceCell<kv::Store>,
+    /// [`Bus::fence_check`] passed on this connection.
+    fence_checked: OnceCell<()>,
 }
 
 impl Bus {
@@ -380,6 +395,7 @@ impl Bus {
             denied_tick,
             scoped_api: OnceCell::new(),
             state: OnceCell::new(),
+            fence_checked: OnceCell::new(),
             verdicts: OnceCell::new(),
             hosts: OnceCell::new(),
             trees: OnceCell::new(),

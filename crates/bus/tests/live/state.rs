@@ -497,11 +497,115 @@ async fn state_exists_does_not_decode(layout: Layout) {
     assert!(bus.state_exists(key).await.unwrap());
 }
 
+/// The landing fence (hgl-ai#123, the fencing design, section 1; the spike's cases): once
+/// a second holder writes its epoch, the first holder's update, create of an absent key and
+/// purge are each refused; the current holder's pass and return its next token; a write
+/// outside the filter does not move it.
+async fn the_fence_refuses_a_former_holder(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let filter = Bus::state_filter("landing.alpha.");
+    let first = bus.state_put("landing.alpha.epoch", "first").await.unwrap();
+    let t1 = bus
+        .fenced_write("landing.alpha.7", Some("intent"), &filter, first)
+        .await
+        .unwrap();
+    assert!(t1 > first);
+    // A write outside the filter does not move it.
+    bus.state_put("landing.beta.7", "x").await.unwrap();
+    bus.state_put("main", "x").await.unwrap();
+    let t2 = bus
+        .fenced_write("landing.alpha.7", Some("sent"), &filter, t1)
+        .await
+        .unwrap();
+    // A second holder's epoch.
+    let second = bus
+        .state_put("landing.alpha.epoch", "second")
+        .await
+        .unwrap();
+    for (what, key, value) in [
+        ("update", "landing.alpha.7", Some("stale")),
+        ("create", "landing.alpha.8", Some("stale")),
+        ("purge", "landing.alpha.7", None),
+    ] {
+        let r = bus.fenced_write(key, value, &filter, t2).await;
+        assert!(matches!(r, Err(BusError::Fenced { .. })), "{what}: {r:?}");
+    }
+    assert_eq!(
+        bus.state_get("landing.alpha.7")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        "sent"
+    );
+    assert_eq!(bus.state_get("landing.alpha.8").await.unwrap(), None);
+    // The second holder's writes and purge pass.
+    let t3 = bus
+        .fenced_write("landing.alpha.7", Some("merged"), &filter, second)
+        .await
+        .unwrap();
+    let t4 = bus
+        .fenced_write("landing.alpha.7", None, &filter, t3)
+        .await
+        .unwrap();
+    assert!(t4 > t3);
+    assert_eq!(bus.state_get("landing.alpha.7").await.unwrap(), None);
+    // Another repository's filter is its own.
+    let b = Bus::state_filter("landing.beta.");
+    let rev = bus
+        .state_get("landing.beta.7")
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    bus.fenced_write("landing.beta.7", Some("y"), &b, rev)
+        .await
+        .unwrap();
+    // The check passes on this server, once per connection.
+    bus.fence_check(&filter, "landing.alpha.probe1")
+        .await
+        .unwrap();
+    bus.fence_check(&filter, "landing.alpha.probe2")
+        .await
+        .unwrap();
+    assert_eq!(bus.state_get("landing.alpha.probe1").await.unwrap(), None);
+}
+
+/// [`Bus::fence_check`] fails closed when its stale write is accepted: here a filter with
+/// no message, where asserting 0 is not stale (as an old server would treat any filter).
+/// The probe is removed; a failure is not cached; a filter with its epoch passes.
+async fn the_fence_check_fails_closed(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let empty = Bus::state_filter("landing.gamma.");
+    let r = bus.fence_check(&empty, "landing.gamma.probe").await;
+    assert!(matches!(r, Err(BusError::FenceUnsupported(_))), "{r:?}");
+    assert_eq!(bus.state_get("landing.gamma.probe").await.unwrap(), None);
+    // A failure is not cached: the purge left a marker under the filter, so the check made
+    // again now sees a stale write refused, and passes.
+    bus.fence_check(&empty, "landing.gamma.probe2")
+        .await
+        .unwrap();
+    let other = hub.ready().await;
+    other.state_put("landing.delta.epoch", "e").await.unwrap();
+    other
+        .fence_check(&Bus::state_filter("landing.delta."), "landing.delta.probe")
+        .await
+        .unwrap();
+}
+
 live_cases! { deployed_single_account: OldUsers; { coordination_reads_use_granted_subjects } }
 
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     state_put_get_delete_with_revisions,
     state_exists_does_not_decode,
+    the_fence_refuses_a_former_holder,
+    the_fence_check_fails_closed,
     hosts_and_trees_round_trip,
     compare_and_set,
     concurrent_tree_merges_lose_nothing,
