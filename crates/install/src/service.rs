@@ -572,7 +572,16 @@ pub fn install(sys: &dyn System, spec: &Spec) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn prepare_bridge_install(sys: &dyn System) -> Result<Option<std::fs::File>> {
+pub(crate) struct BridgeInstallGuard(std::fs::File);
+
+impl Drop for BridgeInstallGuard {
+    fn drop(&mut self) {
+        // A child forked by a parallel thread may still have the descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn prepare_bridge_install(sys: &dyn System) -> Result<Option<BridgeInstallGuard>> {
     let guard = bridge_units::lock(sys)?;
     if sys.env().os == Os::Linux {
         bridge_units::prepare(sys)?;

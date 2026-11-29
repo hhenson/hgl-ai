@@ -96,7 +96,7 @@ pub(super) fn selected(sys: &dyn System) -> Result<Slot> {
 
 /// Serialize changes to this user's systemd units, including the client config
 /// that will be read by the replacement. The file is just a local manager lock.
-pub(super) fn lock(sys: &dyn System) -> Result<Option<std::fs::File>> {
+pub(super) fn lock(sys: &dyn System) -> Result<Option<BridgeInstallGuard>> {
     if sys.dry_run() || sys.env().os != Os::Linux {
         return Ok(None);
     }
@@ -113,7 +113,7 @@ pub(super) fn lock(sys: &dyn System) -> Result<Option<std::fs::File>> {
         .open(&path)
         .map_err(io_at(&path))?;
     file.try_lock().map_err(|e| io_at(&path)(e.into()))?;
-    Ok(Some(file))
+    Ok(Some(BridgeInstallGuard(file)))
 }
 
 fn command(sys: &dyn System, args: &[&str]) -> Result<()> {
@@ -431,10 +431,12 @@ mod tests {
     fn competing_local_installers_cannot_change_the_selection_together() {
         let dir = tempfile::tempdir().unwrap();
         let sys = Fake::new(dir.path(), Os::Linux);
-        let held = lock(&sys).unwrap();
+        let held = lock(&sys).unwrap().unwrap();
+        let fork_copy = held.0.try_clone().unwrap();
         assert!(lock(&sys).is_err());
         drop(held);
         assert!(lock(&sys).is_ok());
+        drop(fork_copy);
     }
 
     #[test]
