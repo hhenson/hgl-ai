@@ -1,6 +1,8 @@
 //! Durable state for the landing train. Mutations are serialized by the landing lock
 //! and use the revision read with the state; a stale writer must start over.
 
+pub mod history;
+
 use hgl_ai_bus::Bus;
 use serde::{Deserialize, Serialize};
 
