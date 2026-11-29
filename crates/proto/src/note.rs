@@ -38,11 +38,7 @@ pub struct Note {
     pub created_at: String,
     pub sender: Seat,
     pub recipient: Seat,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "crate::repo_serde::opt"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     /// Issue or pull request number; 0 where there is none.
     #[serde(default)]
@@ -200,7 +196,6 @@ impl Note {
     pub fn msg_id(&self) -> String {
         let mut h = Sha256::new();
         let issue = self.issue.to_string();
-        let repo = self.repo.as_deref().map(crate::repo_key);
         // `class=` cannot be a handle (no `=` in one), so it never reads as `by`.
         let class = self.class.map(|c| format!("class={c}"));
         let priority =
@@ -208,7 +203,7 @@ impl Note {
         for field in [
             Some(self.recipient.as_str()),
             Some(self.kind.as_str()),
-            repo.as_deref(),
+            self.repo.as_deref(),
             Some(issue.as_str()),
             self.head.as_deref(),
             self.base.as_deref(),

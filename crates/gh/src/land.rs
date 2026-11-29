@@ -305,13 +305,14 @@ async fn land_locked<G: Gh>(
     // merge GitHub showed as intended (rule 0a) with its commit not shown yet (r5's
     // findings 12 and 13 on #257).
     let mut approved = false;
-    // The head and (when shown) the merge commit of a merge seen as intended: carried into a
-    // later failed read or a hold to the deadline as PARTIAL about that head, not the one
-    // asked for (r5's F13 at b8b0ef2b on #257).
-    let mut seen: Option<(String, Option<String>)> = None;
-    let evidenced = |seen: &(String, Option<String>), e: Error| -> Result<(Landing, String)> {
+    // A WAIT can outlive the read that saw the merge. Keep its head and gate approval
+    // until a new PR read decides the landing.
+    let mut seen: Option<Outcome> = None;
+    let failed_read = |seen: Option<&Outcome>, e: Error| -> Result<(Landing, String)> {
+        let Some(seen) = seen else { return Err(e) };
         let left = left_of(s, repo, None, o);
-        let outcome = Outcome::partial(repo, number, &seen.0, seen.1.as_deref(), &left, e)?;
+        let outcome = Outcome::partial(repo, number, seen.head(), None, &left, e)?
+            .approved_as(seen.approved());
         Ok((
             Landing {
                 outcome,
@@ -322,14 +323,18 @@ async fn land_locked<G: Gh>(
     };
     let outcome = loop {
         // No GitHub call while `hold` holds (ROLE-19), the entry read included.
-        if let Some(until) = wait_for_hold(bus, deadline).await? {
+        let hold = match wait_for_hold(bus, deadline).await {
+            Ok(hold) => hold,
+            Err(e) => return failed_read(seen.as_ref(), e),
+        };
+        if let Some(until) = hold {
             let hold = format!("hold still active at the deadline (hold until {until})");
             if let Some(seen) = &seen {
                 let e = Error::Held {
                     until,
                     before: "reading the merge commit".into(),
                 };
-                return evidenced(seen, e);
+                return failed_read(Some(seen), e);
             }
             let outcome = Outcome::new(
                 Kind::Hold,
@@ -354,28 +359,15 @@ async fn land_locked<G: Gh>(
         // Read point 1, each attempt: what GitHub and the hub say together. The gate decides
         // on this pull request read, the one the verdict was MERGE on.
         let a = landing::assess(gh, s, Some(bus), repo, number, head).await;
-        if let Some(pr) = &a.pr {
-            let intended = a
-                .record
-                .as_ref()
-                .map(|p| p.head.as_str())
-                .filter(|h| hgl_ai_proto::check_head(h).is_ok())
-                .unwrap_or(head);
-            seen = (pr.merged && pr.base == "main" && pr.head.eq_ignore_ascii_case(intended)).then(
-                || {
-                    (
-                        pr.head.clone(),
-                        pr.merge_commit.clone().filter(|m| !m.is_empty()),
-                    )
-                },
-            );
-        }
         let verdict = resolved(bus, repo, number, o.gate.by, head, a, lock).await;
         let pr = match verdict {
             Verdict::Confirmed(m, found) => {
                 return confirmed(gh, s, bus, repo, number, m, found, o, lock).await;
             }
-            Verdict::Merge(pr) => pr,
+            Verdict::Merge(pr) => {
+                seen = None;
+                pr
+            }
             // The hold began during the read: waited for at the top, the read made again.
             Verdict::Unread(Error::Held { .. }) => continue,
             Verdict::Unread(Error::RateLimited(m)) if Instant::now() + o.interval < deadline => {
@@ -384,12 +376,14 @@ async fn land_locked<G: Gh>(
                 continue;
             }
             // A read that failed after a merge was seen: the merge is still evidence.
-            Verdict::Unread(e) if seen.is_some() => {
-                return evidenced(seen.as_ref().expect("matched"), e);
-            }
+            Verdict::Unread(e) => return failed_read(seen.as_ref(), e),
             v => {
                 let out = v.outcome(repo, number, head)?;
-                approved = false;
+                approved = out.waiting_after_merge
+                    && seen
+                        .as_ref()
+                        .is_some_and(|prior| prior.approved() && prior.head() == out.head());
+                let out = out.approved_as(approved);
                 if !out.retry || Instant::now() + o.interval >= deadline {
                     break out;
                 }
@@ -397,6 +391,7 @@ async fn land_locked<G: Gh>(
                     eprintln!("{}", out.line);
                     shown = out.line.clone();
                 }
+                seen = out.waiting_after_merge.then_some(out);
                 tokio::time::sleep(o.interval).await;
                 continue;
             }
@@ -458,6 +453,7 @@ async fn land_locked<G: Gh>(
         if !out.retry || Instant::now() + o.interval >= deadline {
             break out;
         }
+        seen = out.waiting_after_merge.then_some(out);
         tokio::time::sleep(o.interval).await;
     };
     settle(gh, s, bus, repo, number, outcome, o, lock).await
@@ -865,23 +861,14 @@ pub(crate) async fn after_merge<G: Gh>(
     let body = match &p.landed_body {
         Some(b) => b.clone(),
         None => {
-            // A checkpoint made before bodies were recorded, its notes' stamp chosen: a note
-            // delivered with that stamp carries the body to send again, not one made from a
-            // title that may have changed (r5's F14 at b8b0ef2b on #257).
-            let delivered = match &p.notes_at {
-                Some(at) => delivered_body(bus, s, repo, &merge, at).await?,
-                None => None,
-            };
-            let b = delivered.unwrap_or_else(|| {
-                state::landed_body(
-                    &s.controller_runtime,
-                    repo,
-                    number,
-                    &merge,
-                    &what,
-                    issue.filter(|i| *i != number),
-                )
-            });
+            let b = state::landed_body(
+                &s.controller_runtime,
+                repo,
+                number,
+                &merge,
+                &what,
+                issue.filter(|i| *i != number),
+            );
             p.landed_body = Some(b.clone());
             if !p.has(progress::NOTES) && p.notes_at.is_none() {
                 p.notes_at = Some(utc_now_stamp());
@@ -941,39 +928,6 @@ pub(crate) async fn after_merge<G: Gh>(
         intent::step(bus, lock, repo, number, p).await?;
     }
     Ok(what)
-}
-
-/// Notes read per page while looking for a delivered `landed` note.
-const DELIVERED_PAGE: usize = 500;
-
-/// The body of a `landed` note this landing sent (the controller's, for `repo` at `merge`,
-/// stamped `at`), read from the notes stream: `None` when none was delivered.
-async fn delivered_body(
-    bus: &Bus,
-    s: &Settings,
-    repo: &str,
-    merge: &str,
-    at: &str,
-) -> Result<Option<String>> {
-    let mut from = 1;
-    loop {
-        let (notes, last) = bus.read_note_history_page(from, DELIVERED_PAGE).await?;
-        if let Some(n) = notes.into_iter().map(|n| n.note).find(|n| {
-            n.kind == NoteKind::Landed
-                && n.sender == s.controller
-                && n.repo.as_deref() == Some(repo)
-                && n.base
-                    .as_deref()
-                    .is_some_and(|b| b.eq_ignore_ascii_case(merge))
-                && n.created_at == at
-        }) {
-            return Ok(Some(n.body));
-        }
-        match last {
-            Some(l) => from = l + 1,
-            None => return Ok(None),
-        }
-    }
 }
 
 /// Whether the pull request has a comment whose first line is `first`.

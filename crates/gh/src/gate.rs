@@ -526,6 +526,8 @@ pub struct Outcome {
     /// Whether waiting may change it (a landing loop tries again).
     pub retry: bool,
     merge_commit: Option<String>,
+    /// A retryable WAIT after GitHub evidenced a merge at this outcome's head.
+    pub(crate) waiting_after_merge: bool,
     /// The head the gate judged.
     head: String,
     /// What a landed kind (`Merged`, `AlreadyMerged`, `Resumed`) stands on; only
@@ -592,6 +594,7 @@ impl Outcome {
             retry,
             merge_commit: None,
             head: head.to_string(),
+            waiting_after_merge: false,
             landed: None,
             approved: false,
         }
@@ -627,6 +630,7 @@ impl Outcome {
             retry: false,
             merge_commit: Some(m.merge().to_string()),
             head: m.head().to_string(),
+            waiting_after_merge: false,
             landed: Some(m.clone()),
             approved: false,
         }
@@ -662,6 +666,7 @@ impl Outcome {
             retry: false,
             merge_commit: self.merge_commit,
             head: self.head,
+            waiting_after_merge: false,
             landed: None,
             approved: self.approved,
         }
@@ -1845,6 +1850,17 @@ async fn merge_step<G: Gh>(
         // A request that got no answer, or accepted and its poll stopped, waiting: the
         // intent is kept, the error the caller's (rows 3, 7, 2a).
         Landing::Wait(_) if stop.is_some() => Err(stop.expect("matched").into_error()),
+        Landing::WaitAfterMerge { head, .. } if stop.is_some() => {
+            let left = left_of(None, opts.after, &s.wrapper);
+            Outcome::partial(
+                repo,
+                number,
+                &head,
+                None,
+                &left,
+                stop.expect("matched").into_error(),
+            )
+        }
         // Every other verdict keeps the intent: WAIT, BLOCKED, PARTIAL, the error.
         v => {
             let left = left_of(None, opts.after, &s.wrapper);

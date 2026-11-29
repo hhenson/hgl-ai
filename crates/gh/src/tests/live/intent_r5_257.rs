@@ -994,132 +994,6 @@ impl crate::exec::Gh for NthCall {
     }
 }
 
-/// Settings from a configuration whose names differ in case only from the ones used.
-fn mixed_case_settings(f: impl FnOnce(&mut hgl_ai_config::Config)) -> crate::Settings {
-    let mut cfg = hgl_ai_config::Config::new("test");
-    cfg.paths.data_dir = "/nonexistent/hgl-ai-test".into();
-    cfg.github.repos = vec!["alpha".into()];
-    f(&mut cfg);
-    let mut s = crate::Settings::from_config(&cfg).unwrap();
-    s.api_retry = Duration::from_millis(5);
-    s.note_authors.push("octo".into());
-    s
-}
-
-/// F5: a pin source and a gate table spelled `Alpha` are `alpha`'s: its required checks
-/// stay required, whatever spelling asks.
-#[test]
-fn f5_r2_mixed_case_configuration_keeps_checks_and_pins() {
-    let s = mixed_case_settings(|cfg| {
-        cfg.github.pins = vec![hgl_ai_config::github::Pin {
-            path: "hgl-compiler".into(),
-            repo: Some("Alpha".into()),
-            from: None,
-            submodule: None,
-        }];
-        cfg.github.gate.entry("Alpha".into()).or_default().checks = vec!["integration".into()];
-    });
-    assert_eq!(s.pin_sources(), ["alpha"]);
-    for r in ["alpha", "Alpha", "ALPHA"] {
-        assert_eq!(s.gate_rules(r).required_checks, ["integration"], "{r}");
-    }
-    // Two entries that differ only by case are one repository: refused.
-    let mut cfg = hgl_ai_config::Config::new("test");
-    cfg.github.repos = vec!["alpha".into(), "Alpha".into()];
-    assert!(crate::Settings::from_config(&cfg).is_err());
-}
-
-/// F5: with the pin source configured `Alpha`, a merge request that got no answer leaves
-/// the intent owing the pins.
-#[tokio::test]
-async fn f5_r2_a_mixed_case_pin_source_owes_the_pins() {
-    let Some((_h, b, _)) = setup().await else {
-        return;
-    };
-    let s = mixed_case_settings(|cfg| {
-        cfg.github.pins = vec![hgl_ai_config::github::Pin {
-            path: "hgl-compiler".into(),
-            repo: Some("Alpha".into()),
-            from: None,
-            submodule: None,
-        }];
-    });
-    let gh = scripted(answer(false, "", EOF), None, &open());
-    let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
-        .await
-        .unwrap();
-    assert_eq!(r.outcome.kind(), G::Wait, "{}", r.outcome.line);
-    let p = record(&b).await.unwrap();
-    assert!(p.sent && p.pins, "{p:?}");
-}
-
-/// F5: a record under the old spelling (`landing.Alpha.7`, NOTES marked) stops the landing
-/// before anything is sent: BLOCKED, no notes, the old record as it was.
-#[tokio::test]
-async fn f5_r2_a_record_under_the_old_spelling_is_blocked() {
-    let Some((_h, b, s)) = setup().await else {
-        return;
-    };
-    let mut old = Progress::recorded(HEAD, Some(MERGE));
-    for k in [
-        crate::progress::LANDED_LOG,
-        crate::progress::MAIN,
-        crate::progress::NOTES,
-    ] {
-        old.mark(k);
-    }
-    crate::progress::put_for_test(&b, "Alpha", 7, &old)
-        .await
-        .unwrap();
-    for asked in ["Alpha", "alpha"] {
-        let gh = merged_late();
-        let r = land::merge_once(&gh, &s, &b, asked, 7, HEAD, &opts(Lander::Controller))
-            .await
-            .unwrap();
-        assert_eq!(r.outcome.kind(), G::Blocked, "{asked}: {}", r.outcome.line);
-        assert!(
-            r.outcome.line.contains("landing.Alpha.7"),
-            "{}",
-            r.outcome.line
-        );
-        assert!(gh.calls().is_empty(), "{:?}", gh.calls());
-    }
-    assert!(landed_notes(&b).await.is_empty());
-    assert_eq!(rec(&b, "Alpha", 7).await, Some(old));
-    assert!(record(&b).await.is_none());
-    assert!(
-        crate::progress::record_exists(&b, "alpha", 7)
-            .await
-            .unwrap()
-    );
-}
-
-/// F5: a `landed.log` line under the old spelling is the same landing's: no second line.
-#[tokio::test]
-async fn f5_r2_a_log_line_under_the_old_spelling_is_not_written_again() {
-    let Some((_h, b, s)) = setup().await else {
-        return;
-    };
-    let line = format!("20260101T000000Z Alpha #7 {MERGE}");
-    store::put_latest(&b, state::KEY_LANDED, &line)
-        .await
-        .unwrap();
-    let r = land::merge_once(
-        &merged_late(),
-        &s,
-        &b,
-        "Alpha",
-        7,
-        HEAD,
-        &opts(Lander::Controller),
-    )
-    .await
-    .unwrap();
-    assert_eq!(r.outcome.kind(), G::AlreadyMerged, "{}", r.outcome.line);
-    let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
-    assert_eq!(log.matches(" #7 ").count(), 1, "{log}");
-}
-
 /// F2: the final scan under the wrapper's lock finds a pin pull request closed meanwhile,
 /// and its obsolete intent's delete is fenced by a concurrent write: the sync's error
 /// (LeaseLost), not a WAIT; the record kept.
@@ -1279,58 +1153,102 @@ async fn f13_r2_the_evidence_names_the_head_merged() {
     assert_eq!(l.outcome.head(), HEAD);
 }
 
-/// F14: a checkpoint made before bodies were recorded (`notes_at`, no `landed_body`), its
-/// notes delivered, then the title changed: the retry finds the delivered body and sends
-/// no copies.
+/// A gate WAIT after the merge PUT and read-back must carry its evidence into the next read.
 #[tokio::test]
-async fn f14_r2_a_legacy_checkpoint_resends_the_delivered_body() {
+async fn f13_r3_gate_read_back_then_503_is_partial() {
     let Some((_h, b, s)) = setup().await else {
         return;
     };
-    let mut p = Progress::recorded(HEAD, Some(MERGE));
-    for k in [crate::progress::LANDED_LOG, crate::progress::MAIN] {
-        p.mark(k);
-    }
-    put(&b, &p).await;
-    fault(&b, "notes-done", true).await;
-    let r = land::merge_once(
-        &merged_late(),
-        &s,
-        &b,
-        "alpha",
-        7,
-        HEAD,
-        &opts(Lander::Controller),
-    )
-    .await
-    .unwrap();
-    assert_eq!(r.outcome.kind(), G::Partial, "{}", r.outcome.line);
-    let n = landed_notes(&b).await.len();
-    assert!(n > 0);
-    fault(&b, "notes-done", false).await;
-    // The checkpoint as `main` writes it: the stamp, no body.
-    let mut legacy = record(&b).await.unwrap();
-    assert!(legacy.notes_at.is_some());
-    legacy.landed_body = None;
-    put(&b, &legacy).await;
-    let mut pr = crate::testutil::json("pr-merged.json");
-    pr["title"] = "Changed after first delivery".into();
-    let gh = entry_reads_gh(0, |gh| gh.on("pulls/7", &pr.to_string()));
-    let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+    let mut merged = crate::testutil::json("pr-merged.json");
+    merged["merge_commit_sha"] = serde_json::Value::Null;
+    let gh = entry_reads_gh(2, |gh| {
+        gh.once("pulls/7", &merged.to_string())
+            .fail("pulls/7", "gh: Service Unavailable (HTTP 503)")
+    });
+    let mut o = opts(Lander::Controller);
+    o.interval = Duration::from_millis(2);
+    o.timeout = Duration::from_secs(10);
+    let l = land::land(&gh, &s, &b, "alpha", 7, HEAD, &o).await.unwrap();
+    assert_eq!(l.outcome.kind(), G::Partial, "{}", l.outcome.line);
+    assert_eq!(l.outcome.head(), HEAD);
+    assert!(l.outcome.merge_commit().is_none());
+    assert!(l.outcome.approved());
+    assert!(l.outcome.line.contains("503"));
+    assert_eq!(posts(&gh, "merge-async"), 1);
+    assert!(record(&b).await.unwrap().sent);
+}
+
+#[tokio::test]
+async fn f13_r3_entry_merge_then_unreadable_hold_is_partial() {
+    let Some((h, b, s)) = setup().await else {
+        return;
+    };
+    put(&b, &Progress::intent(HEAD)).await;
+    let mut merged = crate::testutil::json("pr-merged.json");
+    merged["merge_commit_sha"] = serde_json::Value::Null;
+    let gh = InvalidHoldAt {
+        url: h.url.clone(),
+        gh: FakeGh::default().on("pulls/7", &merged.to_string()),
+        trigger: "pulls/7",
+    };
+    let mut o = opts(Lander::Controller);
+    o.interval = Duration::from_millis(2);
+    o.timeout = Duration::from_secs(10);
+    let l = land::land(&gh, &s, &b, "alpha", 7, &"b".repeat(40), &o)
         .await
         .unwrap();
-    assert!(r.outcome.is_landed(), "{}", r.outcome.line);
-    assert_eq!(landed_notes(&b).await.len(), n, "no copies");
-    let inputs = gh.inputs.lock().unwrap().clone();
+    assert_eq!(l.outcome.kind(), G::Partial, "{}", l.outcome.line);
+    assert_eq!(l.outcome.head(), HEAD);
+    assert!(!l.outcome.approved());
+    assert_eq!(gh.gh.calls().len(), 1);
+    assert!(record(&b).await.is_some());
+}
+
+/// The branch has the desired gitlink, but got it by renaming another gitlink on main.
+/// Its tree therefore differs from applying just the pin to main. No PR may be opened.
+#[tokio::test]
+async fn f7_r3_a_rename_from_an_unrelated_path_refuses_branch_reuse() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.pins.truncate(1);
+    let pin = "c".repeat(40);
+    let tip = "e".repeat(40);
+    let main = "a".repeat(40);
+    use serde_json::json;
+    let git_ref = |sha: &str| json!({"object": {"sha": sha}}).to_string();
+    let renamed = json!({"files": [{
+        "status": "renamed", "previous_filename": "unrelated", "filename": "hgl-compiler"
+    }]});
+    let gh = FakeGh::default()
+        .on("hgl-compiler/git/ref/heads/main", &git_ref(&pin))
+        .fail("contents/hgl-compiler?ref=main", "gh: Not Found (HTTP 404)")
+        .on("pulls?state=open", "[]")
+        .on("hgl-project/git/ref/heads/main", &git_ref(&main))
+        .on("git/ref/heads/codex/", &git_ref(&tip))
+        .on(
+            &format!("git/commits/{main}"),
+            &json!({"tree":{"sha":"1".repeat(40)}}).to_string(),
+        )
+        .on(
+            &format!("git/commits/{tip}"),
+            &json!({"parents":[{"sha":main}], "tree":{"sha":"2".repeat(40)}}).to_string(),
+        )
+        .on(
+            "git/trees --input",
+            &json!({"sha":"3".repeat(40)}).to_string(),
+        )
+        .on("compare/", &renamed.to_string())
+        .on(&format!("contents/hgl-compiler?ref={tip}"), &sub(&pin))
+        .on(
+            "git/commits --input",
+            &json!({"sha":"4".repeat(40)}).to_string(),
+        )
+        .fail("git/refs/heads/", "gh: not a fast-forward (HTTP 422)");
+    let r = crate::pins::sync(&gh, &s, Some(&b), &Default::default(), false).await;
+    assert_eq!(posts(&gh, "pulls --input"), 0, "{:?}", gh.calls());
     assert!(
-        !inputs
-            .iter()
-            .any(|(_, i)| i.contains("Changed after first delivery"))
-            && !gh
-                .calls()
-                .iter()
-                .any(|c| c.contains("Changed after first delivery")),
-        "{:?}",
-        gh.calls()
+        matches!(r, Err(Error::Invalid(ref why)) if why.contains("does not fast-forward")),
+        "{r:?}"
     );
 }

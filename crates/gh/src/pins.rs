@@ -562,17 +562,6 @@ async fn sync_pins<G: Gh>(
         None => {
             async {
                 let main = gate::main_head(gh, s, &s.wrapper).await?;
-                // A branch an earlier attempt made (its pull request not opened): reused when
-                // its tip is the commit this would make (r5's F7 at b8b0ef2b on #257).
-                if let Some(tip) = made_before(gh, s, &w, &branch, &main, &p).await? {
-                    let pr = open_pull(gh, &g, &w, &title, &branch, &body).await?;
-                    eprintln!(
-                        "opened {}#{pr} at {} (its branch made earlier)",
-                        s.wrapper,
-                        short(&tip)
-                    );
-                    return Ok((pr, tip));
-                }
                 let commit = exec::get(gh, &format!("repos/{w}/git/commits/{main}")).await?;
                 let base_tree = commit
                     .pointer("/tree/sha")
@@ -589,7 +578,19 @@ async fn sync_pins<G: Gh>(
                 let tree = tree
                     .get("sha")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| invalid("no tree sha"))?;
+                    .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
+                    .ok_or_else(|| invalid("invalid pin tree sha"))?;
+                // A branch an earlier attempt made (its pull request not opened): reused when
+                // its tip is the commit this would make (r5's F7 at b8b0ef2b on #257).
+                if let Some(tip) = made_before(gh, &w, &branch, &main, tree).await? {
+                    let pr = open_pull(gh, &g, &w, &title, &branch, &body).await?;
+                    eprintln!(
+                        "opened {}#{pr} at {} (its branch made earlier)",
+                        s.wrapper,
+                        short(&tip)
+                    );
+                    return Ok((pr, tip));
+                }
                 let c = g
                     .gh_write_json(
                         gh,
@@ -671,11 +672,10 @@ async fn open_pull<G: Gh>(
 /// (no branch, another parent, other files, another pin) is `None`.
 async fn made_before<G: Gh>(
     gh: &G,
-    s: &Settings,
     w: &str,
     branch: &str,
     main: &str,
-    p: &Plan,
+    tree: &str,
 ) -> Result<Option<String>> {
     let tip = match exec::get(gh, &format!("repos/{w}/git/ref/heads/{branch}")).await {
         Ok(v) => v
@@ -688,37 +688,12 @@ async fn made_before<G: Gh>(
     };
     let Some(tip) = tip else { return Ok(None) };
     let c = exec::get(gh, &format!("repos/{w}/git/commits/{tip}")).await?;
-    let parents: Vec<&str> = c
-        .get("parents")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p.get("sha").and_then(Value::as_str))
-        .collect();
-    if parents.len() != 1 || !parents[0].eq_ignore_ascii_case(main) {
-        return Ok(None);
-    }
-    let cmp = exec::get(gh, &format!("repos/{w}/compare/{main}...{tip}")).await?;
-    let files: Option<Vec<&str>> = cmp.get("files").and_then(Value::as_array).map(|f| {
-        f.iter()
-            .filter_map(|x| x.get("filename").and_then(Value::as_str))
-            .collect()
+    let one_parent = c.get("parents").and_then(Value::as_array).is_some_and(|parents| {
+        matches!(parents.as_slice(), [p] if p.get("sha").and_then(Value::as_str) == Some(main))
     });
-    let only_pins =
-        files.is_some_and(|f| f.iter().all(|f| p.want.iter().any(|(path, ..)| path == f)));
-    if !only_pins {
-        return Ok(None);
-    }
-    for (path, wanted, _) in &p.want {
-        if submodule_at(gh, s, &s.wrapper, path, &tip)
-            .await?
-            .as_deref()
-            != Some(wanted.as_str())
-        {
-            return Ok(None);
-        }
-    }
-    Ok(Some(tip))
+    // Tree equality covers every added, modified and deleted path, including rename sources.
+    let same_tree = c.pointer("/tree/sha").and_then(Value::as_str) == Some(tree);
+    Ok((one_parent && same_tree).then_some(tip))
 }
 
 /// How a pin pull request is landed.
@@ -1134,60 +1109,36 @@ mod tests {
     /// `main`, only the pin paths changed, each at the commit wanted. Anything else is not.
     #[tokio::test]
     async fn a_branch_made_earlier_is_reused_only_when_it_is_the_commit_wanted() {
-        let s = settings();
         let w = "hhenson/hgl-project";
-        let b = "codex/pins-compiler-cccccccc";
+        let branch = "codex/pins-compiler-cccccccc";
         let main = sha('a');
         let tip = sha('e');
-        let p = the_plan('b');
-        let make = |parent: &str, files: &[&str], compiler: char| {
-            let files: Vec<Value> = files.iter().map(|f| json!({"filename": f})).collect();
-            FakeGh::default()
+        let tree = sha('c');
+        for (parents, actual_tree, reused) in [
+            (json!([{"sha": main}]), &tree, true),
+            (json!([{"sha": main}]), &sha('d'), false),
+            (json!([{"sha": sha('9')}]), &tree, false),
+            (json!([{"sha": main}, {"sha": sha('9')}]), &tree, false),
+        ] {
+            let gh = FakeGh::default()
                 .on(
-                    &format!("{w}/git/ref/heads/{b}"),
-                    &json!({"object": {"sha": tip}}).to_string(),
+                    &format!("{w}/git/ref/heads/{branch}"),
+                    &json!({"object":{"sha":tip}}).to_string(),
                 )
                 .on(
                     &format!("{w}/git/commits/{tip}"),
-                    &json!({"parents": [{"sha": parent}]}).to_string(),
-                )
-                .on(
-                    &format!("{w}/compare/{main}...{tip}"),
-                    &json!({"files": files}).to_string(),
-                )
-                .on(
-                    "contents/hgl-compiler?ref=",
-                    &json!({"type": "submodule", "sha": sha(compiler)}).to_string(),
-                )
-                .on(
-                    "contents/hgl_spec?ref=",
-                    &json!({"type": "submodule", "sha": sha('5')}).to_string(),
-                )
-                .on(
-                    "contents/hgl_core?ref=",
-                    &json!({"type": "submodule", "sha": sha('6')}).to_string(),
-                )
-        };
-        let reused = made_before(&make(&main, &["hgl-compiler"], 'c'), &s, w, b, &main, &p)
-            .await
-            .unwrap();
-        assert_eq!(reused, Some(tip.clone()));
-        for (what, gh) in [
-            ("another parent", make(&sha('9'), &["hgl-compiler"], 'c')),
-            (
-                "another file",
-                make(&main, &["hgl-compiler", "README.md"], 'c'),
-            ),
-            ("another pin", make(&main, &["hgl-compiler"], 'b')),
-        ] {
+                    &json!({"parents":parents,"tree":{"sha":actual_tree}}).to_string(),
+                );
             assert_eq!(
-                made_before(&gh, &s, w, b, &main, &p).await.unwrap(),
-                None,
-                "{what}"
+                made_before(&gh, w, branch, &main, &tree).await.unwrap(),
+                reused.then(|| tip.clone())
             );
         }
         let none = FakeGh::default().fail("git/ref/heads/", "gh: Not Found (HTTP 404)");
-        assert_eq!(made_before(&none, &s, w, b, &main, &p).await.unwrap(), None);
+        assert_eq!(
+            made_before(&none, w, branch, &main, &tree).await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

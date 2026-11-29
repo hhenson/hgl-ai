@@ -324,55 +324,42 @@ pub fn default_clone_url() -> String {
 }
 
 impl Github {
-    /// Every repository name in its one key ([`hgl_ai_proto::repo_key`], lower case):
-    /// `repos`, `wrapper`, `queue_priority`, `spec_repos`, the `review_pools` and `gate`
-    /// tables, each pin's `repo`, `release.repo`, `tap.repo` and `tap.source_repo`. GitHub's
-    /// names ignore case, so two entries that differ only by case are one repository: refused.
-    pub fn canonicalise(&mut self) -> std::result::Result<(), String> {
-        use hgl_ai_proto::repo_key;
-        let list = |what: &str, v: &mut Vec<String>| -> std::result::Result<(), String> {
-            let mut out: Vec<String> = Vec::new();
-            for r in v.iter() {
-                let k = repo_key(r);
-                if out.contains(&k) {
-                    return Err(format!(
-                        "github.{what}: {r:?} appears twice (repository names ignore case)"
-                    ));
-                }
-                out.push(k);
+    /// Repository names in configuration are lower case so each has one storage key.
+    pub fn validate_repo_names(&self) -> std::result::Result<(), String> {
+        fn check(field: &str, repo: &str) -> std::result::Result<(), String> {
+            if repo.chars().any(char::is_uppercase) {
+                return Err(format!(
+                    "github.{field}: repository names must be lower case"
+                ));
             }
-            *v = out;
-            Ok(())
-        };
-        fn table<T>(what: &str, m: &mut BTreeMap<String, T>) -> std::result::Result<(), String> {
-            let mut out = BTreeMap::new();
-            for (r, v) in std::mem::take(m) {
-                let k = hgl_ai_proto::repo_key(&r);
-                if out.contains_key(&k) {
-                    return Err(format!(
-                        "github.{what}.{r}: given twice (repository names ignore case)"
-                    ));
-                }
-                out.insert(k, v);
-            }
-            *m = out;
             Ok(())
         }
-        list("repos", &mut self.repos)?;
-        list("queue_priority", &mut self.queue_priority)?;
-        list("spec_repos", &mut self.spec_repos)?;
-        table("review_pools", &mut self.review_pools)?;
-        table("gate", &mut self.gate)?;
-        self.wrapper = repo_key(&self.wrapper);
-        for p in &mut self.pins {
-            if let Some(r) = &mut p.repo {
-                *r = repo_key(r);
+        for (field, names) in [
+            ("repos", &self.repos),
+            ("queue_priority", &self.queue_priority),
+            ("spec_repos", &self.spec_repos),
+        ] {
+            let mut seen = std::collections::BTreeSet::new();
+            for repo in names {
+                check(field, repo)?;
+                if !seen.insert(repo) {
+                    return Err(format!("github.{field}: duplicate repository name"));
+                }
             }
         }
-        self.release.repo = repo_key(&self.release.repo);
-        self.tap.repo = repo_key(&self.tap.repo);
-        self.tap.source_repo = repo_key(&self.tap.source_repo);
-        Ok(())
+        for repo in self.review_pools.keys() {
+            check("review_pools", repo)?;
+        }
+        for repo in self.gate.keys() {
+            check("gate", repo)?;
+        }
+        for repo in self.pins.iter().filter_map(|p| p.repo.as_deref()) {
+            check("pins.repo", repo)?;
+        }
+        check("wrapper", &self.wrapper)?;
+        check("release.repo", &self.release.repo)?;
+        check("tap.repo", &self.tap.repo)?;
+        check("tap.source_repo", &self.tap.source_repo)
     }
 
     /// Repositories whose ordinary ready and receipt notes go to the coordinator.
@@ -736,22 +723,18 @@ impl Config {
             path: path.into(),
             source,
         })?;
-        let mut cfg: Config = toml::from_str(&text).map_err(|source| ConfigError::Parse {
+        let cfg: Config = toml::from_str(&text).map_err(|source| ConfigError::Parse {
             path: path.into(),
             source,
         })?;
-        // Every repository name in its one key, once, here (hgl-ai#257).
-        cfg.github.canonicalise().map_err(ConfigError::Invalid)?;
         cfg.validate()?;
         Ok(cfg)
     }
 
     /// Write atomically (temporary file, then rename), creating the directory.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let mut cfg = self.clone();
-        cfg.github.canonicalise().map_err(ConfigError::Invalid)?;
-        cfg.validate()?;
-        let text = toml::to_string_pretty(&cfg).map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        self.validate()?;
+        let text = toml::to_string_pretty(self).map_err(|e| ConfigError::Invalid(e.to_string()))?;
         let w = |source| ConfigError::Write {
             path: path.into(),
             source,
@@ -848,14 +831,9 @@ impl Config {
                 self.resolve(binding).map_err(ConfigError::Invalid)?;
             }
         }
-        // Repository names as [`Github::canonicalise`] leaves them, or refused.
-        let mut canonical = self.github.clone();
-        canonical.canonicalise().map_err(ConfigError::Invalid)?;
-        if canonical != self.github {
-            return Err(ConfigError::Invalid(
-                "github: repository names are lower case (GitHub's names ignore case)".into(),
-            ));
-        }
+        self.github
+            .validate_repo_names()
+            .map_err(ConfigError::Invalid)?;
         github::validate_pins(&self.github.pins).map_err(ConfigError::Invalid)?;
         github::validate_gates(&self.github.gate, &self.github.spec_repos)
             .map_err(ConfigError::Invalid)?;
@@ -1219,51 +1197,50 @@ model = "claude-opus-5-5-high"
         assert_eq!(g.clone_url_for("x"), "/srv/git/x.git");
     }
 
-    /// hgl-ai#257 (r5's F5): every repository name is lower case once loaded; two that
-    /// differ only by case are refused; a configuration made otherwise is refused too.
     #[test]
-    fn repository_names_have_one_key() {
+    fn mixed_case_repository_names_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let mut cfg = Config::new("h");
+        let mut cfg = Config::new("test");
         cfg.save(&path).unwrap();
-        let text = std::fs::read_to_string(&path)
-            .unwrap()
-            .replace("\"hgl-compiler\"", "\"HGL-Compiler\"");
-        std::fs::write(
-            &path,
-            text + "\n[github.gate.Alpha]\nchecks = [\"integration\"]\n",
-        )
-        .unwrap();
-        let loaded = Config::load(&path).unwrap();
-        assert!(loaded.github.repos.contains(&"hgl-compiler".to_string()));
-        assert!(
-            loaded.github.gate.contains_key("alpha"),
-            "{:?}",
-            loaded.github.gate.keys()
-        );
-        assert!(
-            loaded
-                .github
-                .pins
-                .iter()
-                .all(|p| p.repo.as_deref() != Some("HGL-Compiler")),
-            "{:?}",
-            loaded.github.pins
-        );
-        let mut twice = Config::new("h");
-        twice.github.repos.push("HGL_SPEC".into());
-        assert!(twice.github.clone().canonicalise().is_err());
-        assert!(twice.validate().is_err());
-        let mut upper = Config::new("h");
-        upper.github.wrapper = "HGL-Project".into();
-        assert!(upper.validate().is_err());
-        // Saved canonical.
-        upper.save(&path).unwrap();
-        assert_eq!(Config::load(&path).unwrap().github.wrapper, "hgl-project");
-        cfg.github.repos.push("Beta".into());
-        cfg.github.canonicalise().unwrap();
-        assert!(cfg.github.repos.contains(&"beta".to_string()));
+        let original = std::fs::read_to_string(&path).unwrap();
+        cfg.github.wrapper = "Wrapper".into();
+        assert!(cfg.save(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
+        assert!(matches!(Config::load(&path), Err(ConfigError::Invalid(_))));
+
+        let cases: &[fn(&mut Github)] = &[
+            |g| g.repos.push("Alpha".into()),
+            |g| g.queue_priority.push("Alpha".into()),
+            |g| g.spec_repos.push("Alpha".into()),
+            |g| {
+                g.review_pools.insert(
+                    "Alpha".into(),
+                    ReviewPool {
+                        seats: vec![],
+                        manual: true,
+                    },
+                );
+            },
+            |g| {
+                g.gate.entry("Alpha".into()).or_default();
+            },
+            |g| g.pins[0].repo = Some("Alpha".into()),
+            |g| g.release.repo = "Alpha".into(),
+            |g| g.tap.repo = "Alpha".into(),
+            |g| g.tap.source_repo = "Alpha".into(),
+        ];
+        for change in cases {
+            let mut cfg = Config::new("test");
+            change(&mut cfg.github);
+            assert!(
+                cfg.validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("lower case")
+            );
+        }
     }
 
     #[test]

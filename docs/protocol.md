@@ -531,11 +531,9 @@ request's answer naming that id is not a poll. A pin source's intent owes the pi
 from configuration, whatever the command). `PINS` is marked only on evidence read from
 GitHub: the wrapper's `main` pins the repository at the record's merge or a descendant.
 A record is retired only when it says it may go: a valid Merged record (a head and a merge
-of 40 hex digits), every step done, and `PINS` when it owes the pins. A repository name has one key, lower case (GitHub's names ignore case): the configuration
-is made so when it is loaded (two names that differ only by case are refused), and so is
-every name a command line, a note, a task or a receipt gives. A landing record under
-another spelling (`landing.Alpha.7`, written before) is BLOCKED, left for a person to move;
-a `landed.log` line under another spelling is the same landing's. `gh land --no-pins` and `gh merge-if-clean` on a pin source
+of 40 hex digits), every step done, and `PINS` when it owes the pins. Configuration
+requires lower-case repository names. Commands use the lower-case name for records,
+locks and pins. `gh land --no-pins` and `gh merge-if-clean` on a pin source
 keep the record and report "pins owed", which is not a failure. `gh pins sync`, once the pins are
 current or landed, takes each such repository's lock in turn (each once), marks `PINS` on
 the evidence and retires the record; `gh land` does the same through it. It marks or
@@ -543,8 +541,9 @@ retires only the controller's valid Merged records with every step done whose me
 `landed.log` does not contradict; one marked before a crash is retired. The evidence is
 read at one commit of the wrapper's `main`, and every commit must be a full id. A failure
 stops the sync at once. The pin branch moves only by fast-forward; one that does not is
-refused, not overwritten. A branch an earlier attempt made whose tip is the commit wanted
-(one commit on `main`, only the pin paths changed, each at the commit wanted) is reused. The scan takes no
+refused, not overwritten. A retry reuses the branch only if its tip has the exact `main` commit
+as its sole parent and its root tree matches the tree built from `main` and the desired
+gitlinks. The scan takes no
 intent over and skips another lander's merged landing whose recorded `branch` is not a pin
 branch.
 
@@ -552,8 +551,7 @@ Each step after the merge (`landed.log`, `main`, the `landed` notes, the comment
 then, for `gh land`, the pins) is recorded in `landing.<repo>.<pr>` as it is done.
 The same command run again finds the pull request merged and does only the steps
 not done: no second `landed.log` line, the notes with their first `created_at` and body
-(recorded before the first is sent; for a record that has the stamp and not the body, the
-body of a note delivered with that stamp), no second comment. It reports success only when all are done. A step after the merge
+(recorded before the first is sent), no second comment. It reports success only when all are done. A step after the merge
 that fails (pins that did not land, a GitHub error, a failed hub write, a lost landing
 lock) gives `PARTIAL` (exit 3): the merge commit, the steps not done, the error, and
 "run the same command again to finish"; the record is kept. Without `--json` the

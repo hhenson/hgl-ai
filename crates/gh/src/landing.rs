@@ -96,6 +96,8 @@ pub enum Verdict {
     Merge(Pr),
     /// Not yet: tried again (rules 3, 10).
     Wait(String),
+    /// GitHub has reported or shown the merge at this head, but confirmation is pending.
+    WaitAfterMerge { head: String, why: String },
     /// GitHub and the hub disagree, or merged otherwise with a merge claimed: every record
     /// kept (rules 1, 2, 5, 6).
     Blocked(String),
@@ -132,6 +134,11 @@ impl Verdict {
         let line = |why: &str, word: &str| format!("{repo} #{number}: {why} {word}");
         match self {
             Verdict::Wait(why) => Ok(Outcome::new(Kind::Wait, line(&why, "WAIT"), true, head)),
+            Verdict::WaitAfterMerge { head, why } => {
+                let mut o = Outcome::new(Kind::Wait, line(&why, "WAIT"), true, &head);
+                o.waiting_after_merge = true;
+                Ok(o)
+            }
             Verdict::Blocked(why) | Verdict::Obsolete(why) => Ok(Outcome::new(
                 Kind::Blocked,
                 line(&why, "BLOCKED"),
@@ -319,10 +326,13 @@ pub fn verdict(
         let Some(m) = merge else {
             // Rule 3: merged as intended, its merge commit not shown yet; whatever the
             // merge request said.
-            return Verdict::Wait(format!(
-                "merged at {}, its merge commit not shown yet",
-                short(&pr.head)
-            ));
+            return Verdict::WaitAfterMerge {
+                why: format!(
+                    "merged at {}, its merge commit not shown yet",
+                    short(&pr.head)
+                ),
+                head: pr.head,
+            };
         };
         // Rule 5: another merge claimed.
         if claimed.iter().any(|c| !c.eq_ignore_ascii_case(&m)) {
@@ -388,10 +398,13 @@ pub fn verdict(
             "merge accepted, not done yet; still open at {}",
             short(&pr.head)
         )),
-        Put::ReportedMerged => Verdict::Wait(format!(
-            "merge reported done, pull request not merged yet at {}",
-            short(&pr.head)
-        )),
+        Put::ReportedMerged => Verdict::WaitAfterMerge {
+            why: format!(
+                "merge reported done, pull request not merged yet at {}",
+                short(&pr.head)
+            ),
+            head: pr.head,
+        },
         Put::NoAnswer => Verdict::Wait(format!(
             "the merge request got no answer; still open at {}",
             short(&pr.head)
@@ -432,7 +445,7 @@ mod tests {
     fn word(v: &Verdict) -> String {
         match v {
             Verdict::Merge(_) => "MERGE".into(),
-            Verdict::Wait(_) => "WAIT".into(),
+            Verdict::Wait(_) | Verdict::WaitAfterMerge { .. } => "WAIT".into(),
             Verdict::Blocked(_) => "BLOCKED".into(),
             Verdict::Obsolete(_) => "OBSOLETE".into(),
             Verdict::Refused(_) => "REFUSED".into(),

@@ -149,20 +149,6 @@ pub async fn owned_elsewhere(
     by: Lander,
     head: &str,
 ) -> Result<Option<Outcome>> {
-    // A record under another spelling of the repository (written before names had one key):
-    // the same pull request's landing, left as it is (hgl-ai#257).
-    if let Some(k) = progress::legacy_key(bus, repo, number).await? {
-        return Ok(Some(Outcome::new(
-            Kind::Blocked,
-            format!(
-                "{repo} #{number}: a landing record under another spelling of the repository, {}, is this landing's; move it to {} by hand, then run the same command again BLOCKED",
-                bounded(&k),
-                progress::key(repo, number)
-            ),
-            false,
-            head,
-        )));
-    }
     let r = match progress::read(bus, repo, number).await {
         Ok(r) => r,
         Err(e @ crate::Error::Bus(hgl_ai_bus::BusError::Unreachable { .. })) => return Err(e),

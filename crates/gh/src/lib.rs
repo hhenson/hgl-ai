@@ -182,10 +182,8 @@ fn regexes(what: &str, v: &[String]) -> Result<Vec<Regex>> {
 
 impl Settings {
     pub fn from_config(cfg: &Config) -> Result<Settings> {
-        // Every repository name in its one key, whatever built `cfg` (hgl-ai#257).
-        let mut canonical = cfg.github.clone();
-        canonical.canonicalise().map_err(invalid)?;
-        let g = &canonical;
+        let g = &cfg.github;
+        g.validate_repo_names().map_err(invalid)?;
         let dur = |what: &str, s: &str| {
             parse_duration(s).ok_or_else(|| invalid(format!("{what}: duration {s:?}")))
         };
@@ -323,9 +321,7 @@ impl Settings {
         out
     }
 
-    /// `repo`'s one key ([`hgl_ai_proto::repo_key`]), as every configured name already is
-    /// ([`hgl_ai_config::Github::canonicalise`]): records, locks, pins and gate rules are
-    /// keyed by it (r5's finding 5 on #257).
+    /// The repository argument as a key for records, locks, pins and gate rules.
     pub fn repo_name(&self, repo: &str) -> String {
         hgl_ai_proto::repo_key(repo)
     }
