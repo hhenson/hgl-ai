@@ -31,10 +31,18 @@ impl Slot {
         unit_path(sys.env(), Service::Bridge).with_file_name(self.name())
     }
 
-    fn status(self, sys: &dyn System) -> String {
-        sys.query(&user_systemctl(sys, &["is-active", self.name()]))
-            .map(|o| o.stdout.trim().to_owned())
-            .unwrap_or_default()
+    fn status(self, sys: &dyn System) -> Result<String> {
+        let out = sys.query(&user_systemctl(sys, &["is-active", self.name()]));
+        let state = out.as_ref().map(|o| o.stdout.trim()).unwrap_or_default();
+        match state {
+            "active" | "inactive" | "failed" | "activating" | "deactivating" | "maintenance"
+            | "reloading" | "refreshing" => Ok(state.to_owned()),
+            _ if !sys.exists(&self.path(sys)) => Ok("inactive".into()),
+            _ => Err(other(format!(
+                "could not determine the state of {}",
+                self.name()
+            ))),
+        }
     }
 }
 
@@ -125,7 +133,7 @@ pub(super) fn prepare(sys: &dyn System) -> Result<()> {
         selected => {
             let standby = selected.slot().other();
             if matches!(
-                standby.status(sys).as_str(),
+                standby.status(sys)?.as_str(),
                 "active" | "reloading" | "deactivating" | "refreshing"
             ) {
                 return Err(other(
@@ -162,7 +170,7 @@ pub(super) fn install(sys: &dyn System, spec: &Spec) -> Result<()> {
     let slot = selection.slot();
     let standby = slot.other();
     disable_standby(sys, standby)?;
-    if matches!(selection, Selection::Active(_)) && slot.status(sys) == "active" {
+    if matches!(selection, Selection::Active(_)) && slot.status(sys)? == "active" {
         write_unit(sys, spec, standby, true)?;
         command(sys, &["daemon-reload"])?;
         Selection::Switching(standby).write(sys)?;
@@ -190,12 +198,12 @@ fn complete_switch(sys: &dyn System, replacement: Slot) -> Result<()> {
     command(sys, &["start", replacement.name()])?;
     command(sys, &["enable", replacement.name()])?;
     command(sys, &["disable", old.name()])?;
-    if old.status(sys) == "active" {
+    if old.status(sys)? == "active" {
         let sent = command(
             sys,
             &["kill", "--kill-whom=main", "--signal=HUP", old.name()],
         );
-        if sent.is_err() && old.status(sys) == "active" {
+        if sent.is_err() && !matches!(old.status(sys)?.as_str(), "inactive" | "failed") {
             sent?;
         }
     } else {
