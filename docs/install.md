@@ -83,6 +83,18 @@ With read-only access, the coordinator forwards findings to the controller for s
 During the intake cutover, deploy and verify the coordinator's triage delivery
 before disabling the interim `hgl-intakewatch` timer.
 
+For an existing `hgl-buildwatch` user timer, upgrade the CLI, then install
+the filtered sender in place of the script its service runs:
+
+```sh
+install -m 0755 packaging/hgl-buildwatch "$HOME/.local/bin/hgl-buildwatch"
+```
+
+The next tick imports the old watermark. A fresh install starts with the
+already finished runs marked seen. Later ticks batch failed and not-run builds
+from clean main or an open PR's current head built after Ready. Dirty and
+pre-Ready author builds stay with the author. The cursor is on the hub.
+
 The server user's own commands run with `sudo -u hgl-ai env HOME=/var/lib/hgl-ai
 hgl-ai ...` (`server user add`, `doctor`).
 
