@@ -237,8 +237,8 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
 - **PROTO-14 — Removal is the bridge's.** The startup drain is bounded as above;
   a later ending note still removes the task and drops its older queued notes.
   On `landed` or `closed` for an
-  issue, the bridge stops any turn in that task, saves uncommitted changes as
-  a patch under `<work_root>/salvage/` if there are any, removes the worktree
+  issue, the bridge stops any turn in that task, salvages (below) its uncommitted changes and
+  the commits origin lacks of its `HEAD` and of the branch it deletes, removes the worktree
   and its branch, deletes the task directory, deregisters it, and sends a
   `done` cleanup receipt to the controller. Agents do not remove trees. Before
   acknowledging the note it records the end in `HGL_ENDED` (§8); a note of that
@@ -260,8 +260,13 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   note is held. Every create makes the tree at the task head fetched from origin in that
   create, else at the base when the branch is not on origin (TREE-START); nothing local
   chooses the commit. A local branch is never adopted: one left over is salvaged of the
-  commits origin lacks, then set to that head in the step that makes the checkout. A
-  salvage unchanged since the last try is not written again.
+  commits origin lacks, then set to that head in the step that makes the checkout. Local
+  branches are matched by full name (`refs/heads/<name>`). A fetch of the task branch
+  that fails fails the create, and the note is held. Salvage is one step, taken before
+  anything deletes or resets a ref: under `<work_root>/salvage/`, a patch (the commits as
+  `format-patch` shows them, and the uncommitted changes) and, when there are commits, a
+  git bundle of the same name holding every commit origin lacks, merges whole. A salvage
+  unchanged since the last try is not written again.
 - **PROTO-15 — Leftovers are visible.** `hgl-ai tree list --stale` lists
   trees whose issue is closed or that are older than `stale_after` (default
   3 days). The bridge posts that list and the disk use of `work_root` to the
@@ -290,7 +295,8 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   the pushed task head like any new tree (PROTO-14); the other tree's unpushed work stays
   there until that tree pushes or its removal salvages it. Before every turn of an
   implementor tree, new or kept, `HEAD` must be on the tree's own branch and the pushed
-  task head an ancestor of it: a kept tree fast-forwards to the pushed branch, keeping its
+  task head an ancestor of it. The branch counts as not pushed only when origin says it
+  has no such branch; any other failure to read or fetch it holds the notes. A kept tree fast-forwards to the pushed branch, keeping its
   uncommitted changes; when `HEAD` is detached or on another branch, its branch has
   diverged, or such a change is in a file the pushed commits change, no turn runs: the
   notes are held and retried, and the bridge sends the controller one `blocked` note

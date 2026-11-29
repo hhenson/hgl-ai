@@ -1323,6 +1323,7 @@ fn salvaged(e: &Env, who: &str, n: u64) -> Vec<String> {
                 .unwrap()
                 .to_string_lossy()
                 .starts_with(&format!("{who}-demo-{n}-"))
+                && p.extension().is_some_and(|x| x == "patch")
         })
         .map(|p| String::from_utf8_lossy(&std::fs::read(p).unwrap()).into_owned())
         .collect()
@@ -1623,4 +1624,231 @@ fn a_new_tree_starts_at_the_task_head_whatever_the_clone_holds() {
             assert_eq!(head(&e, &src3), at, "{pre:?}: the live tree untouched");
         }
     }
+}
+
+/// A leftover local branch `name` at the tip of `src`'s tree, no tree left: the tree's
+/// directory goes by hand, as an interrupted removal would leave it.
+fn leave_branch(e: &Env, dir: &Path) {
+    std::fs::remove_dir_all(dir).unwrap();
+    e.git
+        .run(&e.root.join("work/clones/demo"), ["worktree", "prune"])
+        .unwrap();
+}
+
+/// The heads a salvage bundle holds, after `git bundle verify`.
+fn bundle_heads(e: &Env, patch: &Path) -> String {
+    let b = patch.with_extension("bundle");
+    let clone = e.root.join("work/clones/demo");
+    e.git
+        .run(&clone, ["bundle", "verify", "--quiet", b.to_str().unwrap()])
+        .unwrap();
+    e.git
+        .run(&clone, ["bundle", "list-heads", b.to_str().unwrap()])
+        .unwrap()
+}
+
+fn salvage_patches(e: &Env, who: &str, n: u64) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(e.root.join("work/salvage")) else {
+        return Vec::new();
+    };
+    rd.map(|d| d.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&format!("{who}-demo-{n}-"))
+                && p.extension().is_some_and(|x| x == "patch")
+        })
+        .collect()
+}
+
+/// r6's finding 1 at 91021b61: the clone's fetch works, the task branch's own fetch fails.
+/// The check before the turn fails, so the notes are held; it never says `Current` for a
+/// tree behind the pushed branch.
+#[test]
+fn a_failed_branch_fetch_fails_the_check_before_a_turn() {
+    let e = env();
+    let (w1, _src1, src2, branch) = two_trees(&e, 89);
+    let theirs = commit(&e.git, &src2, "w2.txt", "w2\n", "w2 pushes");
+    push(&e, &src2, &branch);
+    let marker = e.root.join("fail-branch-fetch");
+    let wrapper = e.root.join("git-wrapper");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ -e '{}' ]; then for a in \"$@\"; do case \"$a\" in +refs/heads/*) echo 'fatal: the connection was lost' >&2; exit 128;; esac; done; fi\nexec git \"$@\"\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let github = Github {
+        clone_url: format!("{}/{{repo}}.git", e.root.display()),
+        ..Github::default()
+    };
+    let trees = Trees::with(
+        Layout::new(e.root.join("work")).unwrap(),
+        "build-1",
+        &github,
+        Git {
+            program: wrapper,
+            env: e.git.env.clone(),
+        },
+    );
+    std::fs::write(&marker, "").unwrap();
+    let err = trees.refresh_branch(&w1.dir, &w1.file).unwrap_err();
+    assert!(err.to_string().contains("connection was lost"), "{err}");
+    std::fs::remove_file(&marker).unwrap();
+    assert_eq!(
+        trees.refresh_branch(&w1.dir, &w1.file).unwrap(),
+        Refresh::Forwarded(theirs)
+    );
+    // A branch origin does not have is its word for it, not a failure.
+    let w3 = e
+        .trees
+        .create(&seat("w3"), &task(88), &implement("Never pushed"))
+        .unwrap();
+    assert_eq!(
+        trees.refresh_branch(&w3.dir, &w3.file).unwrap(),
+        Refresh::Current
+    );
+}
+
+/// r6's finding 2 at 91021b61: w1 commits on its branch, then detaches at the published
+/// parent; w2 takes `<branch>@w2`. Removing w1 deletes w1's branch, and its private commit
+/// is in the salvage.
+#[test]
+fn removing_a_detached_tree_salvages_its_branch() {
+    let e = env();
+    let w1 = e
+        .trees
+        .create(&seat("w1"), &task(87), &implement("Detached"))
+        .unwrap();
+    let src1 = w1.dir.join("src");
+    let branch = w1.file.branch.clone().unwrap();
+    commit(&e.git, &src1, "a.txt", "a\n", "published");
+    push(&e, &src1, &branch);
+    let private = commit(&e.git, &src1, "p.txt", "p\n", "w1 private");
+    e.git
+        .run(&src1, ["checkout", "--quiet", "--detach", "HEAD~"])
+        .unwrap();
+    let w2 = e
+        .trees
+        .create(&seat("w2"), &task(87), &implement("Detached"))
+        .unwrap();
+    assert_eq!(w2.file.local(), Some(format!("{branch}@w2").as_str()));
+    let rm = e
+        .trees
+        .remove(&seat("w1"), &task(87), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rm.local_branch.as_deref(), Some(branch.as_str()));
+    let patch = rm.salvage.expect("salvaged");
+    let text = std::fs::read_to_string(&patch).unwrap();
+    assert!(text.contains("w1 private"), "{text}");
+    assert!(bundle_heads(&e, &patch).contains(&private));
+}
+
+/// r6's finding 3 at 91021b61: a tag shares the name of a leftover branch one commit ahead
+/// of origin. The create salvages the branch's commit before it sets the branch anew.
+#[test]
+fn a_same_named_tag_does_not_hide_a_leftover_branch() {
+    let e = env();
+    let w1 = e
+        .trees
+        .create(&seat("w1"), &task(86), &implement("Tagged"))
+        .unwrap();
+    let src1 = w1.dir.join("src");
+    let branch = w1.file.branch.clone().unwrap();
+    let published = commit(&e.git, &src1, "a.txt", "a\n", "published");
+    push(&e, &src1, &branch);
+    let private = commit(&e.git, &src1, "p.txt", "p\n", "leftover private");
+    leave_branch(&e, &w1.dir);
+    let clone = e.root.join("work/clones/demo");
+    e.git.run(&clone, ["tag", &branch, &published]).unwrap();
+    let c = e
+        .trees
+        .create(&seat("w2"), &task(86), &implement("Tagged"))
+        .unwrap();
+    assert_eq!(c.file.local(), Some(branch.as_str()));
+    assert_eq!(head(&e, &c.dir.join("src")), published);
+    let patches = salvage_patches(&e, "w2", 86);
+    assert_eq!(patches.len(), 1, "{patches:?}");
+    let text = std::fs::read_to_string(&patches[0]).unwrap();
+    assert!(text.contains("leftover private"), "{text}");
+    assert!(bundle_heads(&e, &patches[0]).contains(&private));
+}
+
+/// r6's finding 4 at 91021b61 (and the bot's): a leftover branch whose only local commit
+/// is a merge of two published parents. The salvage keeps the merge whole, in its bundle.
+#[test]
+fn a_leftover_merge_is_salvaged_whole() {
+    let e = env();
+    let w1 = e
+        .trees
+        .create(&seat("w1"), &task(85), &implement("Merge"))
+        .unwrap();
+    let src1 = w1.dir.join("src");
+    let branch = w1.file.branch.clone().unwrap();
+    commit(&e.git, &src1, "a.txt", "a\n", "published");
+    push(&e, &src1, &branch);
+    e.git
+        .run(&e.seed, ["checkout", "--quiet", "-b", "side", "main"])
+        .unwrap();
+    commit(&e.git, &e.seed, "s.txt", "s\n", "side");
+    e.git
+        .run(&e.seed, ["push", "--quiet", "origin", "side"])
+        .unwrap();
+    e.git.run(&src1, ["fetch", "--quiet", "origin"]).unwrap();
+    e.git
+        .run(
+            &src1,
+            [
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "merge",
+                "--quiet",
+                "--no-ff",
+                "-m",
+                "the resolution",
+                "origin/side",
+            ],
+        )
+        .unwrap();
+    let merge = head(&e, &src1);
+    leave_branch(&e, &w1.dir);
+    let c = e
+        .trees
+        .create(&seat("w2"), &task(85), &implement("Merge"))
+        .unwrap();
+    assert_ne!(head(&e, &c.dir.join("src")), merge, "set anew");
+    let patches = salvage_patches(&e, "w2", 85);
+    assert_eq!(patches.len(), 1, "{patches:?}");
+    let text = std::fs::read_to_string(&patches[0]).unwrap();
+    assert!(text.contains("unpushed commits: 1"), "{text}");
+    assert!(bundle_heads(&e, &patches[0]).contains(&merge));
+    // The merge comes back whole from the bundle.
+    let clone = e.root.join("work/clones/demo");
+    let b = patches[0].with_extension("bundle");
+    e.git
+        .run(
+            &clone,
+            [
+                "fetch",
+                "--quiet",
+                b.to_str().unwrap(),
+                &format!("refs/heads/{branch}:refs/restored"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        e.git
+            .run(&clone, ["rev-parse", "refs/restored"])
+            .unwrap()
+            .trim(),
+        merge
+    );
 }
