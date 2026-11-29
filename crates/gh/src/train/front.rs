@@ -123,8 +123,15 @@ pub async fn land_front<G: Gh>(gh: &G, s: &Settings, bus: &Bus, front: &Front) -
     for sha in [&front.main, &front.head] {
         hgl_ai_proto::check_head(sha).map_err(|_| invalid("invalid train landing commit"))?;
     }
+    let merge_until = tokio::time::Instant::now() + crate::merge::POLL_LIMIT;
     let lock = LandLock::acquire(bus, repo, "train land", Duration::ZERO).await?;
-    let snapshot = read(bus, repo).await?;
+    let snapshot = match read(bus, repo).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            lock.release().await;
+            return Err(error);
+        }
+    };
     let Some(car) = front.car(&snapshot) else {
         lock.release().await;
         return Ok(Kind::Wait);
@@ -132,11 +139,12 @@ pub async fn land_front<G: Gh>(gh: &G, s: &Settings, bus: &Bus, front: &Front) -
     let opts = LandOpts {
         gate: gate::Opts {
             pinned_main: Some(front.main.as_bytes().try_into().expect("validated SHA")),
+            merge_until: Some(merge_until),
             no_update: true,
             by: Lander::Coordinator,
             ..Default::default()
         },
-        // A train pass returns WAIT to its caller instead of sleeping with the lock.
+        // Return WAIT to the train after one gate attempt. An accepted PUT has its own poll deadline.
         timeout: Duration::ZERO,
         what: Some(format!("pull request #{}", car.pr)),
         ..Default::default()

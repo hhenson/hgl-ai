@@ -659,6 +659,12 @@ pub(crate) enum PollSchedule {
     Ticks(std::ops::Range<usize>),
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    // Script poll opportunities without advancing the live JetStream client's clock.
+    pub(crate) static POLL_TICKS: std::cell::RefCell<std::ops::Range<usize>>;
+}
+
 impl PollSchedule {
     async fn next(&mut self) -> bool {
         match self {
@@ -666,6 +672,10 @@ impl PollSchedule {
                 let now = Instant::now();
                 if now >= *deadline {
                     return false;
+                }
+                #[cfg(test)]
+                if let Ok(next) = POLL_TICKS.try_with(|ticks| ticks.borrow_mut().next().is_some()) {
+                    return next;
                 }
                 tokio::time::sleep((*every).min(*deadline - now)).await;
                 true

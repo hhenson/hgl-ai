@@ -1,4 +1,5 @@
 //! Isolated Git history checks for train branch building.
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Output, Stdio};
 use std::time::Duration;
@@ -100,9 +101,8 @@ pub(super) async fn predict_position(
 
 /// GitHub lands each predecessor with a merge commit. Keep the reviewed car
 /// head if merging main would leave its tree identical and it already contains
-/// the exact landed PR head (main's second parent) and every ordinary commit
-/// reachable from main. An empty cherry-pick or a new
-/// conflict resolution that changes the tree still needs a branch build.
+/// every landed PR head. Only the first-parent chain of two-parent landing
+/// merges may be missing.
 async fn only_merge_commits_contained(
     path: &Path,
     head: &str,
@@ -116,40 +116,41 @@ async fn only_merge_commits_contained(
     if tree.stdout.trim_ascii() != merged_tree.as_bytes() {
         return Ok(false);
     }
-    let missing = run(
+    let range = format!("{head}..{main}");
+    let history = run(
         path,
         &[
             "rev-list",
-            "-1",
-            "--no-merges",
-            main,
-            &format!("^{head}"),
+            "--parents",
+            "--topo-order",
+            "--reverse",
+            &range,
             "--",
         ],
         None,
     )
     .await?;
-    if !missing.status.success() {
+    if !history.status.success() {
         return Err(Error::Invalid("could not check train head history".into()));
     }
-    if !missing.stdout.is_empty() {
-        return Ok(false);
+    let history = String::from_utf8(history.stdout)
+        .map_err(|_| Error::Invalid("git rev-list gave invalid output".into()))?;
+    // Parents precede their children. A PR parent missing from head must therefore
+    // already be in this set, even if the PR parent is itself a merge.
+    let mut missing = HashSet::new();
+    for line in history.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(commit), Some(_main_parent), Some(pr_parent), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Ok(false);
+        };
+        if missing.contains(pr_parent) {
+            return Ok(false);
+        }
+        missing.insert(commit);
     }
-    // Main itself is missing and every missing commit is a merge.
-    let previous = format!("{main}^2");
-    match run(
-        path,
-        &["merge-base", "--is-ancestor", &previous, head],
-        None,
-    )
-    .await?
-    .status
-    .code()
-    {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(Error::Invalid("could not verify landed predecessor".into())),
-    }
+    Ok(true)
 }
 
 /// Read the exact remote branch head without relying on the PR cache.

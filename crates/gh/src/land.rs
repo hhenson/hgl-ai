@@ -594,11 +594,14 @@ async fn confirmed<G: Gh>(
     finish(gh, s, bus, repo, number, outcome, o, lock, Some(prog)).await
 }
 
-/// The gate's options with the landing's `deadline`, which bounds the poll of an accepted
-/// merge (with the lock's lease, taken at the merge: [`crate::merge::until`]).
+/// Poll an accepted merge until its explicit deadline or the landing retry deadline.
+/// The lock lease also bounds polling ([`crate::merge::until`]).
 fn with_deadline(s: &Settings, repo: &str, o: &LandOpts, deadline: Instant) -> gate::Opts {
     gate::Opts {
-        merge_until: Some(tokio::time::Instant::from_std(deadline)),
+        merge_until: o
+            .gate
+            .merge_until
+            .or(Some(tokio::time::Instant::from_std(deadline))),
         after: steps(s, repo, o),
         ..o.gate
     }
