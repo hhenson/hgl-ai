@@ -90,6 +90,8 @@ hgl-ai ...` (`server user add`, `doctor`).
 
 Use the existing Slack app with Socket Mode, `chat:write`, `groups:history`,
 `app_mentions:read`, and the `message.groups` and `app_mention` bot events.
+Do not grant `channels:history`, `im:history`, or `mpim:history`; the adapter
+requires private channel history only. Reinstall the app after changing scopes.
 Enable `settings.interactivity.is_enabled` in the
 app manifest for the answer and Close buttons. Socket Mode delivers their callbacks
 over the outbound connection. Install it in the workspace and invite it to the
@@ -115,7 +117,10 @@ A plain server reinstall retains the Slack service once enabled.
 
 The script provisions the Slack hub user and starts `hgl-ai-slack` as the server
 user alongside the console. The adapter opens outbound HTTPS and WebSocket
-connections. `server status` shows its service state and log location.
+connections. `server status` shows its service state and log location. `doctor`
+reports a recorded startup error and its fix. After upgrading an existing Slack
+install, rerun `hgl-ai server install --slack --keep-token --print-root-steps` and
+apply the reviewed root steps to refresh hub permissions and restart the services.
 
 For hourly digests, invite the same app to private `#hgl-status` and set
 `status_channel = "C12345679"` under `[slack]`. Run the steps printed by
@@ -148,7 +153,7 @@ hgl-ai server user ...`).
 | `coord` | a seat's, and `HGL_METRICS` |
 | `builder` | a seat's, and the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15) |
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log` |
-| `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>` and `HGL_SLACK` |
+| `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
 | `screen` | publishes `hgl.notes.screen.<seat>` and `HGL_SCREEN/log.>`; pulls and acknowledges `inbox-screen`; reads `HGL_STATE`, `HGL_TREES` and `HGL_SCREEN/rule.>` |
 | `screen-rules` | writes `HGL_SCREEN/rule.>` and reads `HGL_SCREEN/log.>` by key |
 | `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_TREES`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold` (the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |

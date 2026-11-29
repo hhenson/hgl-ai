@@ -61,6 +61,9 @@ pub const KV_SLACK: &str = "HGL_SLACK";
 /// A bucket no hub role may write and every role reads: `doctor` (`hub boundary`) tries a
 /// write there that its role must not have, to detect one that arrives (hgl-ai#146).
 pub const KV_CANARY: &str = "HGL_CANARY";
+
+/// Last Slack adapter startup result, readable by doctor.
+pub const SLACK_STARTUP_KEY: &str = "slack.startup";
 /// Rules and decision records for the screen.
 pub const KV_SCREEN: &str = "HGL_SCREEN";
 pub const SCREEN_RULE_KEYS: &str = "rule.>";
