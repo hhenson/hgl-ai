@@ -25,6 +25,7 @@ pub mod backlog;
 pub mod bot;
 pub mod bot_request;
 pub mod builds;
+pub mod buildwatch;
 pub mod candidates;
 pub mod coord;
 pub mod exec;

@@ -619,6 +619,8 @@ impl crate::exec::Gh for Racing {
 mod alerts;
 #[path = "tests/live/bot.rs"]
 mod bot;
+#[path = "tests/live/buildwatch.rs"]
+mod buildwatch;
 #[path = "tests/live/gate.rs"]
 mod gate;
 #[path = "tests/live/intake.rs"]
