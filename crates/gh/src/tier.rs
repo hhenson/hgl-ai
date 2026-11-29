@@ -3,12 +3,16 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
+use hgl_ai_bus::Bus;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
+use crate::lock::LandLock;
+use crate::table::PrInfo;
 use crate::{Error, GateRules, Result, Settings, exec, invalid, state};
 
 pub(crate) const LANDING_REPO: &str = "hgl-ai";
+const TIER_LABELS: [(u8, &str); 3] = [(3, "tier-3"), (2, "tier-2"), (1, "tier-1")];
 
 pub(crate) fn landing_repo(repo: &str) -> Result<&str> {
     hgl_ai_proto::build::check_repo(repo).map_err(|_| invalid("invalid repository name"))?;
@@ -67,10 +71,21 @@ struct Label {
     name: String,
 }
 
-fn has_label(labels: &[Label], name: &str) -> bool {
+fn find_label<'a>(labels: &'a [Label], name: &str) -> Option<&'a str> {
     labels
         .iter()
-        .any(|label| label.name.eq_ignore_ascii_case(name))
+        .find(|label| label.name.eq_ignore_ascii_case(name))
+        .map(|label| label.name.as_str())
+}
+
+fn has_label(labels: &[Label], name: &str) -> bool {
+    find_label(labels, name).is_some()
+}
+
+fn highest_tier(labels: &[Label]) -> Option<u8> {
+    TIER_LABELS
+        .into_iter()
+        .find_map(|(tier, name)| has_label(labels, name).then_some(tier))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -426,6 +441,103 @@ async fn assess<G: exec::Gh>(
     Ok(Some((assessment, current, raw)))
 }
 
+/// Apply the minimum for a Ready head under the coordinator's lease. `false` leaves
+/// the Ready pending for the next round's snapshot.
+pub(crate) async fn label_ready<G: exec::Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    lock: &LandLock,
+    ready: &PrInfo,
+) -> Result<bool> {
+    let repo = &ready.row.repo;
+    let number = ready.row.number;
+    let head = &ready.row.head;
+    let full = s.full(repo);
+    let pull_path = format!("repos/{full}/pulls/{number}");
+    let labels_path = format!("repos/{full}/issues/{number}/labels");
+    let result = async {
+        check_ready_hold(bus).await?;
+        let main = crate::gate::main_head(gh, s, repo).await?;
+        let Some((assessment, assessed, _)) =
+            assess(gh, s, repo, number, head, Some(&main)).await?
+        else {
+            return Ok(false);
+        };
+
+        // At most one add and two deletes. Refresh after each write so a retry can
+        // finish removing lower tiers if a previous round already added the new one.
+        for writes in 0..=TIER_LABELS.len() {
+            check_ready_hold(bus).await?;
+            lock.confirm("checking Ready labels").await?;
+            if crate::gate::main_head(gh, s, repo).await? != main {
+                return Ok(false);
+            }
+            let raw = exec::get(gh, &pull_path).await?;
+            let pr: Pull = decode("Ready pull request", &raw)?;
+            if pr.head != assessed.head
+                || pr.base != assessed.base
+                || pr.head.branch != ready.branch
+                || pr.base.branch != "main"
+                || !pr.base.repo.full_name.eq_ignore_ascii_case(&full)
+                || raw["number"].as_u64() != Some(number)
+                || raw["state"].as_str() != Some("open")
+                || raw["draft"].as_bool() != Some(false)
+            {
+                return Ok(false);
+            }
+            let minimum = if has_label(&pr.labels, "risk-high") {
+                3
+            } else {
+                assessment.tier
+            };
+            let highest = highest_tier(&pr.labels).unwrap_or(0);
+            let add = highest < minimum;
+            let label = TIER_LABELS.into_iter().find_map(|(tier, name)| {
+                if add {
+                    (tier == minimum).then_some(name)
+                } else if tier < highest {
+                    find_label(&pr.labels, name)
+                } else {
+                    None
+                }
+            });
+            let Some(label) = label else { return Ok(true) };
+            if writes == TIER_LABELS.len() {
+                return Ok(false);
+            }
+            if add {
+                let body = serde_json::json!({"labels": [label]});
+                exec::write_json(gh, "POST", &labels_path, &body).await?;
+            } else {
+                exec::write(gh, "DELETE", &format!("{labels_path}/{label}"), &[]).await?;
+            }
+        }
+        Ok(false)
+    }
+    .await;
+    result.map_err(|e| match e {
+        Error::RateLimited(_) => Error::RateLimited("applying Ready review tiers".into()),
+        Error::Hold(_) | Error::LeaseLost(_) | Error::Bus(_) => e,
+        _ => invalid(format!(
+            "{repo}#{number}: could not verify or apply the Ready review tier"
+        )),
+    })
+}
+
+async fn check_ready_hold(bus: &Bus) -> Result<()> {
+    if bus
+        .state_get(state::KEY_HOLD)
+        .await?
+        .is_some_and(|h| crate::table::hold_active(&h.value, Utc::now()))
+    {
+        return Err(Error::Hold(
+            "Ready review tiers deferred while GitHub is on hold".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Compare against the gate's main SHA and read the labels at that PR head.
 /// The highest label is the stricter choice.
 pub(crate) async fn for_landing<G: exec::Gh>(
@@ -452,10 +564,7 @@ pub(crate) async fn for_landing<G: exec::Gh>(
         return Ok(LandingTier::Moved);
     }
     let minimum = assessment.tier;
-    let label = [(3, "tier-3"), (2, "tier-2"), (1, "tier-1")]
-        .into_iter()
-        .find_map(|(tier, name)| has_label(&current.labels, name).then_some(tier));
-    Ok(match label {
+    Ok(match highest_tier(&current.labels) {
         Some(label) if label >= minimum => LandingTier::Labeled(label),
         Some(label) => LandingTier::TooLow { label, minimum },
         None => LandingTier::Missing(minimum),

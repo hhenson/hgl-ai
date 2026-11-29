@@ -11,6 +11,7 @@
 //! cwd = "."                                 # relative to the checkout
 //! env = { RUST_BACKTRACE = "0" }
 //! platforms = ["linux", "macos", "windows"] # default: all
+//! paths = ["crates/bridge/**", "Cargo.lock"] # optional pull request filter
 //! memcap_gb = 64                            # default 32; no cap on a Windows remote
 //! address_limit = false                     # sanitizer builds: no per-process address limit
 //! time = "40m"                              # default 60m
@@ -93,6 +94,9 @@ pub struct Step {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platforms: Option<Vec<Platform>>,
+    /// Repository-relative glob patterns for pull request builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memcap_gb: Option<u64>,
     /// `false` for sanitizer builds (ASan, TSan): no per-process address-space limit
@@ -179,6 +183,14 @@ fn env_name_ok(n: &str) -> bool {
     !n.is_empty()
         && !n.starts_with(|c: char| c.is_ascii_digit())
         && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn path_pattern_ok(pattern: &str) -> bool {
+    !pattern.contains(['\\', ':', '[', ']'])
+        && !pattern.chars().any(char::is_control)
+        && pattern
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | "..") && (part == "**" || !part.contains("**")))
 }
 
 impl Step {
@@ -274,6 +286,11 @@ impl Recipe {
                 if !env_name_ok(k) {
                     return Err(at(&format!("env name {k:?}")));
                 }
+            }
+            if let Some(paths) = &s.paths
+                && (paths.is_empty() || !paths.iter().all(|p| path_pattern_ok(p)))
+            {
+                return Err(at("paths must be nonempty repository-relative globs"));
             }
             if s.memcap_gb == Some(0) {
                 return Err(at("memcap_gb must be at least 1"));
@@ -439,6 +456,28 @@ time = "40m"
         for (text, want) in bad {
             let e = Recipe::parse(text).unwrap_err().to_string();
             assert!(e.contains(want), "{text}: {e}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_path_filters() {
+        for paths in [
+            r#"[]"#,
+            r#"[""]"#,
+            r#"["/src/**"]"#,
+            r#"["../src/**"]"#,
+            r#"["src/**name.rs"]"#,
+            r#"["src/[a-z].rs"]"#,
+            r#"[" :(exclude)test"]"#,
+        ] {
+            let text =
+                format!("repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\npaths = {paths}\n");
+            assert!(
+                Recipe::parse(&text)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("paths")
+            );
         }
     }
 }

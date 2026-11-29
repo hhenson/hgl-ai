@@ -43,6 +43,21 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 ```
 
 - A step's `run` may be a table per platform: `run.default = "..."`, `run.windows = "..."`.
+- A step may set `paths = ["crates/bridge/**", "Cargo.lock"]`. Any match selects it.
+  Patterns are relative to the repository root. Git matches case by default.
+  `GIT_ICASE_PATHSPECS=1` allows case-insensitive matches. `*` and `?` match within one
+  path component, and a `**` component matches across directories. Deleted paths and
+  both sides of moves count. A selected step also selects its prerequisites in the plan.
+- BUILD-15 compares the exact base commit to the prepared pull request merge.
+  For a local or CI pull request build, check out that merge with its base available
+  and pass `hgl-ai build run --pr-base SHA`. An absent or unusable comparison, including
+  a dirty local checkout, runs all applicable steps. Other builds run fully, including
+  GitHub `v*` tags, `workflow_dispatch`, and nightly (`schedule`), even when given
+  `--pr-base`.
+- The summary records why a path-filtered step was selected or omitted. For example,
+  the summary can show `integration skipped - (no changed paths matched)` and its
+  passing gate verdict can include `skipped: integration`. A missing tool or SDK for a
+  selected step reports `not-run` with the prerequisite and blocks the gate.
 - `needs`: `sdk:NAME` is met by `[builder.sdk] NAME = PREFIX` on the builder's host (steps
   see `HGL_SDK_NAME`); `tool:NAME` by a command on `PATH`; `step:NAME` by that earlier step
   passing. A missing SDK or tool is *not run*, not a failure.
@@ -139,9 +154,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   its recipe does not run on Windows.
   - The builder refuses a verdict for another platform, a job without a pull request, a
     `base` that is not a commit, one limited to some steps, or one pinned to a recipe
-    revision. It merges the head onto `base`, runs every step of the current recipe, and
-    records the commit it merged onto (`base_sha` in the summary). A job with a final
-    verdict for the exact pair and recipe skips checkout and all steps.
+    revision. It merges the head onto `base`, runs the current recipe with its path
+    filters, and records the commit it merged onto (`base_sha` in the summary). A job
+    with a final verdict for the exact pair and recipe skips checkout and all steps.
   - It writes `HGL_VERDICTS/verdict.<repo>.<pr>.<name>.<pair>` and, until cutover, the same key in
     `HGL_STATE` (`docs/protocol.md` §8): the key of exactly what it judges, the head, the `main` commit and the recipe revision.
     It writes `running` once checked out, bounded by `until` (its steps' time limits and

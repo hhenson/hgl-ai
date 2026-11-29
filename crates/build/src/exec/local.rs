@@ -50,17 +50,6 @@ impl HostOps for Local {
         Ok(Box::new(l))
     }
 
-    fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
-        let o = self
-            .git
-            .output(Path::new(cwd), args)
-            .map_err(|e| HostError::Failed(e.to_string()))?;
-        Ok(Out {
-            ok: o.ok,
-            stdout: o.stdout,
-            stderr: o.stderr,
-        })
-    }
     fn exists(&self, path: &str) -> Result<bool, HostError> {
         Ok(std::fs::symlink_metadata(path).is_ok())
     }
@@ -175,6 +164,19 @@ impl Executor for Local {
 
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
         Ok(find_on_path(tool).is_some())
+    }
+
+    fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
+        let o = self
+            .git
+            .output(Path::new(cwd), args)
+            .map_err(|e| HostError::Failed(e.to_string()))?;
+        Ok(Out {
+            ok: o.ok,
+            code: o.code,
+            stdout: o.stdout,
+            stderr: o.stderr,
+        })
     }
 
     fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep> {

@@ -179,6 +179,8 @@ pub trait Executor: Send + Sync {
     /// (`HGL_SDK_<NAME>`); `needs` only requires one.
     fn sdk_names(&self) -> Vec<String>;
     fn has_tool(&self, tool: &str) -> Result<bool, HostError>;
+    /// Run Git on this executor's host.
+    fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError>;
     /// Check out `c` in a job directory of its own.
     fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep>;
     /// Run one step, its stdout and stderr together in `log` (a local file).
@@ -214,6 +216,7 @@ pub trait Executor: Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct Out {
     pub ok: bool,
+    pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -222,11 +225,10 @@ pub struct Out {
 pub(crate) type CloneGuard = Box<dyn std::any::Any + Send>;
 
 /// File and git operations on an executor's host, for [`checkout`] and [`remove_job`].
-pub(crate) trait HostOps {
+pub(crate) trait HostOps: Executor {
     /// Exclusive use of the shared clone `clone` (its config, refs and worktrees) for a
     /// checkout or a removal.
     fn lock_clone(&self, clone: &str) -> Result<CloneGuard, HostError>;
-    fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError>;
     fn exists(&self, path: &str) -> Result<bool, HostError>;
     fn mkdirs(&self, path: &str) -> Result<(), HostError>;
     fn remove(&self, path: &str) -> Result<(), HostError>;
