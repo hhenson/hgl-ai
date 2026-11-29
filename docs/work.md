@@ -82,8 +82,14 @@ findings, and a `done` note.
   conflicts only in documentation. A code conflict goes to the author, unless the
   controller's family is not the original reviewer's (ROLE-11); then the controller may
   resolve it. They land in that order, so `main` only gains a pull request that
-  contains every one ahead of it. A pull request that fails leaves the train, and the ones
-  behind it are rebuilt. The controller runs the train by hand until hgl-ai#231 automates
+  contains every one ahead of it. A car's merge of the car ahead with no conflict carries
+  its receipt once the car ahead's head is reachable from `main` (ROLE-11, HPH 2026-11-29).
+  A pull request that fails leaves the train, and the ones behind it are rebuilt: only the
+  train tool may reset a car's branch to the head it entered with, and only when the
+  branch holds no commit but the train's own merges (HPH 2026-11-29); every other
+  force-push stays forbidden. The gate reports a conflicting pull request that is otherwise
+  approved as `CONFLICT`, and every outcome says whether the gate got past the bot, the
+  threads and the receipt (`approved`). The controller runs the train by hand until hgl-ai#231 automates
   it.
 - **WORK-7 — One conflict once.** Two tasks that turn out to touch the same code: finish
   one, then merge it into the other.

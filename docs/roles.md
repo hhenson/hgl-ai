@@ -87,8 +87,10 @@ Open decisions are issues in this repository.
   task (the families the bridges record in its implementor trees, `HGL_TREES`);
   `gh land` and `gh merge-if-clean` enforce it unless `[github.gate.<repo>]
   review_receipt = false`. For hgl-ai a receipt carries from a first-parent
-  ancestor when every intervening commit merges a first-parent commit of `main`
-  with no conflict outside documentation files (`docs/**`, `*.md`): an empty
+  ancestor when every intervening commit merges a commit reachable from `main`
+  with no conflict outside documentation files (`docs/**`, `*.md`): a commit of
+  `main`, or the head of the train car ahead once that car has landed (HPH
+  2026-11-29, hgl-ai#231; CI and the review bot still run at the new head); an empty
   remerge-diff, or one that touches only documentation files (HPH 2026-11-28;
   the documentation-only case is proposed, not implemented, until hgl-ai#215: `gh land`
   rejects any conflicted remerge today, so the controller checks the remerge-diff and

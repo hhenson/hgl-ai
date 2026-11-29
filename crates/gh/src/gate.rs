@@ -397,6 +397,9 @@ pub enum Kind {
     Blocked,
     BotLimit,
     Behind,
+    /// GitHub shows the pull request conflicting with `main` (`DIRTY`). With `Behind`, a
+    /// matter of position: a train builds the branch again (hgl-ai#231).
+    Conflict,
     /// `HGL_STATE/hold` is active (`gh land`: still at the deadline): no merge request, no
     /// read that changes the landing record, the record as it is.
     Hold,
@@ -420,6 +423,7 @@ impl Kind {
             Kind::Blocked => "BLOCKED",
             Kind::BotLimit => "BOTLIMIT",
             Kind::Behind => "BEHIND",
+            Kind::Conflict => "CONFLICT",
             Kind::Hold => "HOLD",
             Kind::WouldMerge => "WOULD-MERGE",
             Kind::WouldUpdate => "WOULD-UPDATE",
@@ -453,6 +457,10 @@ pub struct Outcome {
     /// What a landed kind (`Merged`, `AlreadyMerged`, `Resumed`) stands on; only
     /// [`Outcome::landed`] sets it.
     landed: Option<LandedMerge>,
+    /// The gate got past the bot, the threads and the receipt (ROLE-11) at this head:
+    /// what is left is position (behind, conflicts), checks, builds and the merge
+    /// ([`Outcome::approved`]).
+    approved: bool,
 }
 
 pub use crate::landing::LandedMerge;
@@ -511,7 +519,22 @@ impl Outcome {
             merge_commit: None,
             head: head.to_string(),
             landed: None,
+            approved: false,
         }
+    }
+
+    /// The same outcome, the gate past the bot, the threads and the receipt.
+    pub(crate) fn approve(mut self) -> Outcome {
+        self.approved = true;
+        self
+    }
+
+    /// Whether the gate got past the bot, the threads and the receipt (ROLE-11) at
+    /// [`Outcome::head`]: a train takes a pull request in on `approved` and not BLOCKED
+    /// (hgl-ai#231). Always `false` for an outcome the gate did not decide (the landing
+    /// verdict's on entry, HOLD before the gate).
+    pub fn approved(&self) -> bool {
+        self.approved
     }
 
     /// A landed outcome (`Merged`, `AlreadyMerged`, `Resumed`), standing on `m`.
@@ -524,6 +547,7 @@ impl Outcome {
             merge_commit: Some(m.merge().to_string()),
             head: m.head().to_string(),
             landed: Some(m.clone()),
+            approved: false,
         }
     }
 
@@ -558,6 +582,7 @@ impl Outcome {
             merge_commit: self.merge_commit,
             head: self.head,
             landed: None,
+            approved: self.approved,
         }
     }
     /// A landed outcome as such, or the outcome back when it is none.
@@ -607,6 +632,7 @@ impl Outcome {
             "line": self.line,
             "head": self.head,
             "merge_commit": self.merge_commit,
+            "approved": self.approved,
         })
     }
 }
@@ -733,9 +759,6 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             reviewed == "no",
         );
     }
-    if ms == "DIRTY" {
-        return done(Kind::Blocked, format!("{line} conflicts BLOCKED"), false);
-    }
     if pr.draft {
         return done(Kind::Blocked, format!("{line} draft BLOCKED"), false);
     }
@@ -797,6 +820,14 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                 }
             }
         }
+    }
+    // Approved: past the bot, the threads and the receipt. Every outcome from here on says
+    // so, and a conflicting pull request is approved and conflicting, not refused.
+    let done = |kind: Kind, line: String, retry: bool| {
+        Step::Done(Outcome::new(kind, line, retry, head).approve())
+    };
+    if ms == "DIRTY" {
+        return done(Kind::Conflict, format!("{line} conflicts CONFLICT"), false);
     }
     if !rules.verdicts.is_empty() {
         let v = need!(f.verdicts, Need::Verdicts);
@@ -994,8 +1025,13 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
 
 /// What `main` gained (`theirs`) that a change (`mine`) must be revalidated for: files both
 /// touch and global paths, at most three of each; also when either list is not known whole
-/// (the API lists at most 300) or is empty. `None`: nothing.
+/// (the API lists at most 300) or `mine` is empty. `None`: nothing, as when `theirs` is
+/// whole and empty: `main` is ahead only by merge commits of what the branch holds (a train
+/// car behind the merge of the car it contains, hgl-ai#231).
 fn moved_in(mine: &FileList, theirs: &FileList, global_paths: &[String]) -> Option<String> {
+    if theirs.whole && theirs.files.is_empty() {
+        return None;
+    }
     let mut overlap: String = mine
         .files
         .iter()
@@ -1390,7 +1426,8 @@ pub async fn evaluate<G: Gh>(
                     format!("{line} WOULD-UPDATE"),
                     true,
                     &f.pr.head,
-                ));
+                )
+                .approve());
             }
             Step::Merge(line) if !act => {
                 return Ok(Outcome::new(
@@ -1398,7 +1435,8 @@ pub async fn evaluate<G: Gh>(
                     format!("{line} WOULD-MERGE"),
                     false,
                     &f.pr.head,
-                ));
+                )
+                .approve());
             }
             Step::Update(line) => {
                 let path = format!("repos/{}/pulls/{number}/update-branch", s.full(repo));
@@ -1413,146 +1451,152 @@ pub async fn evaluate<G: Gh>(
                         false,
                         &f.pr.head,
                     ),
-                });
+                }
+                .approve());
             }
             Step::Merge(line) => {
-                if let Some(l) = lock {
-                    l.confirm(&format!("merging {repo} #{number}")).await?;
-                }
-                // Read point 2: the record and `landed.log` again, the pull request the gate's
-                // last read. Anything but MERGE: no intent, no merge request.
-                let (v, record) = landing::assess_read(
-                    bus,
-                    repo,
-                    number,
-                    &f.pr.head,
-                    Ok(f.pr.clone()),
-                    Put::NotSent,
-                )
-                .await;
-                match v {
-                    Landing::Merge(_) => {}
-                    v => return v.outcome(repo, number, &f.pr.head),
-                }
-                // The intent's rows 1, 8 and 12: the record this request is sent under.
-                let change = match intent::begin(opts.by, &f.pr.head, record.as_ref()) {
-                    Ok(c) => c,
-                    Err(why) => return Landing::Blocked(why).outcome(repo, number, &f.pr.head),
-                };
-                let mut rec = match &change {
-                    Change::Write(p) => Some(p.clone()),
-                    _ => record,
-                };
-                if let Some(b) = bus {
-                    // Row 13: no merge request while the hold holds; nothing written.
-                    if let Some(until) = intent::hold_now(b).await? {
-                        return Ok(intent::held(repo, number, &f.pr.head, &until));
+                // Every outcome of the merge step is the approved gate's.
+                let r: Result<Outcome> = async {
+                    if let Some(l) = lock {
+                        l.confirm(&format!("merging {repo} #{number}")).await?;
                     }
-                    // The intent first: a failure from here on leaves a record a retry
-                    // resumes; no request when it cannot be written.
-                    intent::apply(b, repo, number, &change).await?;
-                }
-                // The lease as it is now, just confirmed: not as it was when the landing began.
-                let lease = match (lock, bus) {
-                    (Some(_), Some(b)) => Some(b.locks_max_age().await?),
-                    _ => None,
-                };
-                let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
-                let res = merge::merge(
-                    gh,
-                    &s.full(repo),
-                    number,
-                    &f.pr.head,
-                    until,
-                    merge::POLL_EVERY,
-                )
-                .await;
-                let (put, stop) = match &res {
-                    Merge::Merged { .. } => (Put::ReportedMerged, None),
-                    Merge::Pending { .. } => (Put::Accepted, None),
-                    Merge::NoAnswer { why, stop } => {
-                        eprintln!("{repo} #{number}: the merge request got no answer ({why})");
-                        (Put::NoAnswer, stop.clone())
+                    // Read point 2: the record and `landed.log` again, the pull request the gate's
+                    // last read. Anything but MERGE: no intent, no merge request.
+                    let (v, record) = landing::assess_read(
+                        bus,
+                        repo,
+                        number,
+                        &f.pr.head,
+                        Ok(f.pr.clone()),
+                        Put::NotSent,
+                    )
+                    .await;
+                    match v {
+                        Landing::Merge(_) => {}
+                        v => return v.outcome(repo, number, &f.pr.head),
                     }
-                    Merge::Refused { why, stop } => (Put::Refused(why.clone()), stop.clone()),
-                    Merge::Failed { why, .. } => (Put::Refused(why.clone()), None),
-                };
-                // Rows 3 and 4: a request that may be in makes the intent sent, before
-                // anything else, so no later refusal deletes it.
-                if let (Some(b), Some(p)) = (bus, rec.as_mut()) {
-                    let c = intent::sent(p, &res);
-                    intent::apply(b, repo, number, &c).await?;
-                    if let Change::Write(n) = c {
-                        *p = n;
+                    // The intent's rows 1, 8 and 12: the record this request is sent under.
+                    let change = match intent::begin(opts.by, &f.pr.head, record.as_ref()) {
+                        Ok(c) => c,
+                        Err(why) => return Landing::Blocked(why).outcome(repo, number, &f.pr.head),
+                    };
+                    let mut rec = match &change {
+                        Change::Write(p) => Some(p.clone()),
+                        _ => record,
+                    };
+                    if let Some(b) = bus {
+                        // Row 13: no merge request while the hold holds; nothing written.
+                        if let Some(until) = intent::hold_now(b).await? {
+                            return Ok(intent::held(repo, number, &f.pr.head, &until));
+                        }
+                        // The intent first: a failure from here on leaves a record a retry
+                        // resumes; no request when it cannot be written.
+                        intent::apply(b, repo, number, &change).await?;
                     }
-                    // Row 13: the hold, read again before the read back; the record as it is.
-                    if let Some(until) = intent::hold_now(b).await? {
-                        return Ok(intent::held(repo, number, &f.pr.head, &until));
+                    // The lease as it is now, just confirmed: not as it was when the landing began.
+                    let lease = match (lock, bus) {
+                        (Some(_), Some(b)) => Some(b.locks_max_age().await?),
+                        _ => None,
+                    };
+                    let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
+                    let res = merge::merge(
+                        gh,
+                        &s.full(repo),
+                        number,
+                        &f.pr.head,
+                        until,
+                        merge::POLL_EVERY,
+                    )
+                    .await;
+                    let (put, stop) = match &res {
+                        Merge::Merged { .. } => (Put::ReportedMerged, None),
+                        Merge::Pending { .. } => (Put::Accepted, None),
+                        Merge::NoAnswer { why, stop } => {
+                            eprintln!("{repo} #{number}: the merge request got no answer ({why})");
+                            (Put::NoAnswer, stop.clone())
+                        }
+                        Merge::Refused { why, stop } => (Put::Refused(why.clone()), stop.clone()),
+                        Merge::Failed { why, .. } => (Put::Refused(why.clone()), None),
+                    };
+                    // Rows 3 and 4: a request that may be in makes the intent sent, before
+                    // anything else, so no later refusal deletes it.
+                    if let (Some(b), Some(p)) = (bus, rec.as_mut()) {
+                        let c = intent::sent(p, &res);
+                        intent::apply(b, repo, number, &c).await?;
+                        if let Change::Write(n) = c {
+                            *p = n;
+                        }
+                        // Row 13: the hold, read again before the read back; the record as it is.
+                        if let Some(until) = intent::hold_now(b).await? {
+                            return Ok(intent::held(repo, number, &f.pr.head, &until));
+                        }
                     }
-                }
-                // Read point 3: the pull request, then the lease confirmed ours, then the
-                // record and `landed.log`, then the verdict, then the write of the merge;
-                // nothing else read or awaited between. A lease lost by now writes nothing:
-                // the record may be the next holder's.
-                let reported = matches!(res, Merge::Merged { .. });
-                let after = read_back(gh, s, repo, number, reported).await;
-                if let Some(l) = lock {
-                    l.confirm(&format!(
-                        "recording the merge request's result for {repo} #{number}"
-                    ))
-                    .await?;
-                }
-                let (v, record) =
-                    landing::assess_read(bus, repo, number, &f.pr.head, after, put).await;
-                match v {
-                    // Row 5: the owner records the merge.
-                    Landing::Confirmed(m, _) => {
-                        let c = intent::merged(record.as_ref(), &m, opts.by);
-                        if let Some(b) = bus
-                            && let Err(e) = intent::apply(b, repo, number, &c).await
-                        {
+                    // Read point 3: the pull request, then the lease confirmed ours, then the
+                    // record and `landed.log`, then the verdict, then the write of the merge;
+                    // nothing else read or awaited between. A lease lost by now writes nothing:
+                    // the record may be the next holder's.
+                    let reported = matches!(res, Merge::Merged { .. });
+                    let after = read_back(gh, s, repo, number, reported).await;
+                    if let Some(l) = lock {
+                        l.confirm(&format!(
+                            "recording the merge request's result for {repo} #{number}"
+                        ))
+                        .await?;
+                    }
+                    let (v, record) =
+                        landing::assess_read(bus, repo, number, &f.pr.head, after, put).await;
+                    match v {
+                        // Row 5: the owner records the merge.
+                        Landing::Confirmed(m, _) => {
+                            let c = intent::merged(record.as_ref(), &m, opts.by);
+                            if let Some(b) = bus
+                                && let Err(e) = intent::apply(b, repo, number, &c).await
+                            {
+                                let left = left_of(None, opts.after, &s.wrapper);
+                                return Outcome::partial(
+                                    repo,
+                                    number,
+                                    &f.pr.head,
+                                    Some(m.merge()),
+                                    &left,
+                                    e,
+                                );
+                            }
+                            Ok(Outcome::landed(
+                                Kind::Merged,
+                                format!("{line} -> MERGED {} MERGED", short(m.merge())),
+                                &m,
+                            ))
+                        }
+                        // Refused, still open, nothing claimed (rule 9): the intent goes when no
+                        // request of it may be in (rows 2, 2a, 6); the outcome is the verdict's,
+                        // refused credentials and a rate limit the caller's.
+                        v @ Landing::Refused(_) => {
+                            if let (Some(b), Some(p)) = (bus, record.as_ref())
+                                && let Err(e) =
+                                    intent::apply(b, repo, number, &intent::refused(p, &res)).await
+                            {
+                                eprintln!("{repo} #{number}: removing the landing record: {e}");
+                            }
+                            match stop {
+                                Some(stop) => Err(stop.into_error()),
+                                None => v.outcome(repo, number, &f.pr.head),
+                            }
+                        }
+                        // A request that got no answer, waiting: the intent is kept, the error
+                        // the caller's (row 3).
+                        Landing::Wait(_) if stop.is_some() => {
+                            Err(stop.expect("matched").into_error())
+                        }
+                        // Every other verdict keeps the intent: WAIT, BLOCKED, PARTIAL, the error.
+                        v => {
                             let left = left_of(None, opts.after, &s.wrapper);
-                            return Outcome::partial(
-                                repo,
-                                number,
-                                &f.pr.head,
-                                Some(m.merge()),
-                                &left,
-                                e,
-                            );
+                            v.outcome_with(repo, number, &f.pr.head, &left)
                         }
-                        return Ok(Outcome::landed(
-                            Kind::Merged,
-                            format!("{line} -> MERGED {} MERGED", short(m.merge())),
-                            &m,
-                        ));
-                    }
-                    // Refused, still open, nothing claimed (rule 9): the intent goes when no
-                    // request of it may be in (rows 2, 2a, 6); the outcome is the verdict's,
-                    // refused credentials and a rate limit the caller's.
-                    v @ Landing::Refused(_) => {
-                        if let (Some(b), Some(p)) = (bus, record.as_ref())
-                            && let Err(e) =
-                                intent::apply(b, repo, number, &intent::refused(p, &res)).await
-                        {
-                            eprintln!("{repo} #{number}: removing the landing record: {e}");
-                        }
-                        if let Some(stop) = stop {
-                            return Err(stop.into_error());
-                        }
-                        return v.outcome(repo, number, &f.pr.head);
-                    }
-                    // A request that got no answer, waiting: the intent is kept, the error
-                    // the caller's (row 3).
-                    Landing::Wait(_) if stop.is_some() => {
-                        return Err(stop.expect("matched").into_error());
-                    }
-                    // Every other verdict keeps the intent: WAIT, BLOCKED, PARTIAL, the error.
-                    v => {
-                        let left = left_of(None, opts.after, &s.wrapper);
-                        return v.outcome_with(repo, number, &f.pr.head, &left);
                     }
                 }
+                .await;
+                return r.map(Outcome::approve);
             }
         }
     }
@@ -2141,11 +2185,72 @@ mod tests {
         f.pr.base = "release".into();
         blocked(&f, "base release");
         let mut f = allowed();
-        f.pr.mergeable_state = "DIRTY".into();
-        blocked(&f, "conflicts");
-        let mut f = allowed();
         f.pr.draft = true;
         blocked(&f, "draft");
+    }
+
+    /// hgl-ai#231, gate changes 1 and 2: `approved` once past the bot, the threads and the
+    /// receipt; a conflicting pull request is approved and CONFLICT (position), not BLOCKED.
+    #[test]
+    fn approved_and_conflicting() {
+        let o = |f: &Facts| outcome(f, &rules(), &Opts::default());
+        // Before approval: not approved, whatever stops it.
+        let mut f = allowed();
+        f.unresolved = Some(1);
+        assert!(!o(&f).approved(), "{}", o(&f).line);
+        let mut f = allowed();
+        f.bot = Some(BotView::of("chatgpt-codex-connector", &[], &[]));
+        assert!(!o(&f).approved(), "{}", o(&f).line);
+        let mut f = allowed();
+        f.receipts = Some(Ok(vec![]));
+        let b = o(&f);
+        assert!(b.kind == Kind::Blocked && !b.approved(), "{}", b.line);
+        // A conflict with no receipt is refused for the receipt, not approved.
+        f.pr.mergeable_state = "DIRTY".into();
+        let b = o(&f);
+        assert!(b.kind == Kind::Blocked && !b.approved(), "{}", b.line);
+        // Approved and conflicting.
+        let mut f = allowed();
+        f.pr.mergeable_state = "DIRTY".into();
+        let c = o(&f);
+        assert_eq!(
+            (c.kind, c.approved(), c.retry),
+            (Kind::Conflict, true, false)
+        );
+        assert!(c.line.ends_with("conflicts CONFLICT"), "{}", c.line);
+        assert!(c.line.contains("receipt r1/claude"), "{}", c.line);
+        assert!(!c.satisfied());
+        assert_eq!(c.to_json()["outcome"], "CONFLICT");
+        assert_eq!(c.to_json()["approved"], true);
+        // Approved and waiting on checks.
+        let mut f = allowed();
+        f.checks = Some(vec![CheckRun {
+            id: 1,
+            name: "lint".into(),
+            status: "in_progress".into(),
+            conclusion: None,
+        }]);
+        let w = o(&f);
+        assert!(w.kind == Kind::Wait && w.approved(), "{}", w.line);
+        // Behind with `--no-update`: approved and BEHIND.
+        let mut f = allowed();
+        f.behind = Some(1);
+        f.mine = Some(FileList {
+            files: vec!["Cargo.lock".into()],
+            whole: true,
+        });
+        f.theirs = f.mine.clone();
+        let b = outcome(
+            &f,
+            &rules(),
+            &Opts {
+                no_update: true,
+                ..Opts::default()
+            },
+        );
+        assert!(b.kind == Kind::Behind && b.approved(), "{}", b.line);
+        // An outcome the gate did not decide is not approved.
+        assert!(!Outcome::new(Kind::Hold, "x HOLD".into(), true, HEAD).approved());
     }
 
     #[test]
@@ -2231,6 +2336,30 @@ mod tests {
         assert!(
             matches!(decide(&f, REPO, HEAD, &rules(), &Opts::default()), Step::Update(l) if l.contains("not known whole"))
         );
+        // hgl-ai#231, gate change 3: `main` ahead only by merge commits of what the branch
+        // holds (a whole, empty `theirs`) is not behind: no update-branch, no new head.
+        f.theirs = Some(FileList {
+            files: vec![],
+            whole: true,
+        });
+        assert!(
+            matches!(decide(&f, REPO, HEAD, &rules(), &Opts::default()), Step::Merge(l) if l.contains("behind-in-untouched-files-only")),
+            "{:?}",
+            decide(&f, REPO, HEAD, &rules(), &Opts::default())
+        );
+        // Empty and not known whole is still unknown.
+        f.theirs = Some(FileList {
+            files: vec![],
+            whole: false,
+        });
+        assert!(matches!(
+            decide(&f, REPO, HEAD, &rules(), &Opts::default()),
+            Step::Update(_)
+        ));
+        f.theirs = Some(FileList {
+            files: vec!["docs/y.md".into()],
+            whole: false,
+        });
         // `--no-update` says so instead.
         let o = outcome(
             &f,
