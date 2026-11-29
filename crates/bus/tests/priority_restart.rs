@@ -125,7 +125,7 @@ async fn a_newer_redelivery_does_not_clear_an_older_startup_delivery() {
 }
 
 #[tokio::test]
-async fn startup_reconciles_a_prior_holder_ack_with_newer_notes_held() {
+async fn startup_waits_a_bounded_time_after_prior_holder_ack() {
     let Some(hub) = Hub::start() else { return };
     let bus = Bus::connect_url(&hub.url, Some(hub.token.clone()))
         .await
@@ -133,7 +133,7 @@ async fn startup_reconciles_a_prior_holder_ack_with_newer_notes_held() {
     bus.provision().await.unwrap();
     let seat = Seat::new("r1").unwrap();
     let opts = InboxOptions {
-        ack_wait: Duration::from_secs(30),
+        ack_wait: Duration::from_secs(1),
         ..Default::default()
     };
     let mut old_inbox = bus.inbox_with(&seat, opts).await.unwrap();
@@ -163,9 +163,118 @@ async fn startup_reconciles_a_prior_holder_ack_with_newer_notes_held() {
         .unwrap();
     old.ack().await.unwrap();
     assert_eq!(
-        inbox.reconcile_startup().await.unwrap(),
+        inbox.startup_pending(),
+        1,
+        "an old ack is not mistaken for a redelivery"
+    );
+    tokio::time::sleep(Duration::from_millis(1350)).await;
+    assert_eq!(
+        inbox.startup_pending(),
         0,
-        "the old holder's ack settles startup even with a newer note held"
+        "the window must end even when the prior holder acks"
     );
     fresh.ack().await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_barrier_times_out_after_out_of_order_old_ack() {
+    let Some(hub) = Hub::start() else { return };
+    let bus = Bus::connect_url(&hub.url, Some(hub.token.clone()))
+        .await
+        .unwrap();
+    bus.provision().await.unwrap();
+    let seat = Seat::new("r1").unwrap();
+    let opts = InboxOptions {
+        ack_wait: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let mut old_inbox = bus.inbox_with(&seat, opts).await.unwrap();
+    for body in ["one", "two", "three"] {
+        bus.send(&Note::new(
+            Seat::new("controller").unwrap(),
+            seat.clone(),
+            Kind::Note,
+            body,
+        ))
+        .await
+        .unwrap();
+    }
+    let old = old_inbox.fetch(3, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(old.len(), 3);
+    let opened_at = Instant::now();
+    let mut inbox = bus.inbox_with(&seat, opts).await.unwrap();
+    old[0].nak(Duration::ZERO).await.unwrap();
+    old[1].nak(Duration::ZERO).await.unwrap();
+    let held = inbox.fetch(2, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(held.len(), 2);
+    old[2].ack().await.unwrap();
+    assert_eq!(inbox.startup_pending(), 1);
+    tokio::time::sleep(Duration::from_millis(2400)).await;
+    assert_eq!(inbox.startup_pending(), 0, "the barrier must not wedge");
+    assert!(opened_at.elapsed() >= opts.ack_wait);
+    for delivery in held {
+        delivery.ack().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn late_old_priority_delivery_is_received_before_the_bound() {
+    let Some(hub) = Hub::start() else { return };
+    let bus = Bus::connect_url(&hub.url, Some(hub.token.clone()))
+        .await
+        .unwrap();
+    bus.provision().await.unwrap();
+    let seat = Seat::new("r1").unwrap();
+    let opts = InboxOptions {
+        ack_wait: Duration::from_secs(3),
+        ..Default::default()
+    };
+    let mut previous = bus.inbox_with(&seat, opts).await.unwrap();
+    let mut high = Note::new(
+        Seat::new("controller").unwrap(),
+        seat.clone(),
+        Kind::Note,
+        "high",
+    );
+    high.priority = hgl_ai_proto::NotePriority::High;
+    bus.send(&high).await.unwrap();
+    let old = previous
+        .fetch(1, Duration::from_secs(5))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut current = bus.inbox_with(&seat, opts).await.unwrap();
+    bus.send(&Note::new(
+        Seat::new("controller").unwrap(),
+        seat.clone(),
+        Kind::Note,
+        "normal",
+    ))
+    .await
+    .unwrap();
+    let normal = current
+        .fetch(1, Duration::from_secs(5))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(current.startup_pending(), 1);
+    old.nak(Duration::ZERO).await.unwrap();
+    let late = current
+        .fetch(1, Duration::from_secs(5))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(late.seq, old.seq);
+    assert_eq!(late.note.priority, hgl_ai_proto::NotePriority::High);
+    assert_eq!(
+        current.startup_pending(),
+        0,
+        "the older high-priority note was received before selection"
+    );
+    late.ack().await.unwrap();
+    normal.ack().await.unwrap();
 }

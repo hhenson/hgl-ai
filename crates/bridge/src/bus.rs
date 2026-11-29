@@ -69,8 +69,8 @@ pub trait InboxApi: Send + 'static {
     fn startup_pending(&self) -> usize {
         0
     }
-    fn reconcile_startup(&mut self) -> impl Future<Output = Result<usize>> + Send {
-        async move { Ok(self.startup_pending()) }
+    fn startup_time_left(&self) -> Duration {
+        Duration::MAX
     }
     fn fetch(
         &mut self,
@@ -153,8 +153,8 @@ impl InboxApi for hgl_ai_bus::Inbox {
     fn startup_pending(&self) -> usize {
         hgl_ai_bus::Inbox::startup_pending(self)
     }
-    async fn reconcile_startup(&mut self) -> Result<usize> {
-        hgl_ai_bus::Inbox::reconcile_startup(self).await
+    fn startup_time_left(&self) -> Duration {
+        hgl_ai_bus::Inbox::startup_time_left(self)
     }
     async fn fetch(&mut self, max: usize, wait: Duration) -> Result<Vec<Self::Delivery>> {
         hgl_ai_bus::Inbox::fetch(self, max, wait).await

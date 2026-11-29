@@ -129,7 +129,8 @@ before hub users takes one shared token until it moves.
   A sender cannot prioritize its own turn. Unauthorized priority is ignored by
   the bridge; high-priority eligible turns otherwise start first. At startup
   the bridge drains the inbox and waits for earlier unacknowledged deliveries
-  to be redelivered (up to their acknowledgment timeout) before selecting.
+  until they are redelivered or one acknowledgment timeout plus a small margin
+  has elapsed since opening the inbox. Ordering is best effort beyond that bound.
   Sendbacks and reviews of an existing review tree precede new work; ties retain
   stream order. Gate checks and task endings still apply.
 
@@ -179,7 +180,9 @@ before hub users takes one shared token until it moves.
   It writes a tree only while that tree's `task.json` still names it, checked
   under a per-key lock that a removal holds across its deregistering, so a tree
   removed after the listing is not registered again.
-- **PROTO-14 — Removal is the bridge's.** On `landed` or `closed` for an
+- **PROTO-14 — Removal is the bridge's.** The startup drain is bounded as above;
+  a later ending note still removes the task and drops its older queued notes.
+  On `landed` or `closed` for an
   issue, the bridge stops any turn in that task, saves uncommitted changes as
   a patch under `<work_root>/salvage/` if there are any, removes the worktree
   and its branch, deletes the task directory, deregisters it, and sends a

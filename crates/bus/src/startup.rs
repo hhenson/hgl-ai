@@ -1,33 +1,38 @@
 //! Track redeliveries of notes already outstanding when an inbox opens.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+/// Allow delivery and consumer-info updates to reach the bridge after the timer.
+const STARTUP_MARGIN: Duration = Duration::from_millis(250);
 
 pub(crate) struct Startup {
     remaining: usize,
     floor: u64,
     seen: HashSet<u64>,
+    deadline: Instant,
 }
 
 impl Startup {
-    pub(crate) fn new(remaining: usize, floor: u64) -> Self {
+    pub(crate) fn new(remaining: usize, floor: u64, ack_wait: Duration) -> Self {
         Self {
             remaining,
             floor,
             seen: HashSet::new(),
+            deadline: Instant::now() + ack_wait.saturating_add(STARTUP_MARGIN),
         }
     }
 
     pub(crate) fn remaining(&self) -> usize {
-        self.remaining
+        if Instant::now() >= self.deadline {
+            0
+        } else {
+            self.remaining
+        }
     }
 
-    // Acknowledgment totals include later notes. Only an empty total or an
-    // acknowledgment floor past the startup delivery floor proves all old notes settled.
-    pub(crate) fn reconcile(&mut self, ack_floor: u64, total_pending: usize) {
-        if total_pending == 0 || ack_floor >= self.floor {
-            self.remaining = 0;
-            self.seen.clear();
-        }
+    pub(crate) fn time_left(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
     }
 
     pub(crate) fn observe(&mut self, seq: u64, delivered: i64) {
@@ -45,20 +50,8 @@ mod tests {
     use super::Startup;
 
     #[test]
-    fn reconciliation_requires_server_proof() {
-        let mut s = Startup::new(2, 10);
-        s.reconcile(9, 1);
-        assert_eq!(s.remaining(), 2);
-        s.reconcile(10, 1);
-        assert_eq!(s.remaining(), 0);
-        let mut s = Startup::new(1, 10);
-        s.reconcile(0, 0);
-        assert_eq!(s.remaining(), 0);
-    }
-
-    #[test]
     fn newer_redeliveries_cannot_resolve_older_outstanding_notes() {
-        let mut s = Startup::new(1, 10);
+        let mut s = Startup::new(1, 10, std::time::Duration::from_secs(30));
         s.observe(11, 2);
         assert_eq!(s.remaining(), 1);
         s.observe(10, 2);

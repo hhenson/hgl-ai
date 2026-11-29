@@ -778,12 +778,27 @@ impl<B: BusApi> Bridge<B> {
             }
             // A crashed bridge can leave older deliveries invisible until ack_wait. Do
             // not declare catch-up while those pre-existing deliveries are outstanding.
-            let wait = if draining && inbox.startup_pending() == 0 {
-                Duration::ZERO
+            let fetched = if draining {
+                let wait = if inbox.startup_pending() == 0 {
+                    Duration::ZERO
+                } else {
+                    self.opts
+                        .fetch_wait
+                        .min(Duration::from_secs(1))
+                        .min(inbox.startup_time_left())
+                };
+                inbox.fetch(self.opts.fetch_max, wait).await
             } else {
-                self.opts.fetch_wait.min(Duration::from_secs(1))
+                tokio::select! {
+                    request = sync.recv() => {
+                        if request.is_none() { return; }
+                        draining = true;
+                        continue;
+                    }
+                    result = inbox.fetch(self.opts.fetch_max, self.opts.fetch_wait) => result,
+                }
             };
-            match inbox.fetch(self.opts.fetch_max, wait).await {
+            match fetched {
                 Ok(ds) if ds.is_empty() && draining && inbox.startup_pending() == 0 => {
                     if tx.send(None).await.is_err() {
                         return;
@@ -791,13 +806,6 @@ impl<B: BusApi> Bridge<B> {
                     draining = false;
                 }
                 Ok(ds) => {
-                    if ds.is_empty()
-                        && draining
-                        && inbox.startup_pending() > 0
-                        && let Err(e) = inbox.reconcile_startup().await
-                    {
-                        tracing::warn!(%seat, "reconciling startup deliveries: {e}");
-                    }
                     for d in ds {
                         if tx.send(Some(d)).await.is_err() {
                             return;

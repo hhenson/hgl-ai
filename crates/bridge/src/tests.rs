@@ -3302,3 +3302,5 @@ fn high_priority_is_visible_in_bridge_headers() {
     n.priority = hgl_ai_proto::NotePriority::High;
     assert!(crate::describe_note(4, &n).contains(" priority=high "));
 }
+
+mod priority;

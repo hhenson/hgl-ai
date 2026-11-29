@@ -626,7 +626,11 @@ impl Bus {
             .info()
             .await
             .map_err(|e| nats(&format!("reading the inbox of {seat}"), e))?;
-        let startup = startup::Startup::new(info.num_ack_pending, info.delivered.stream_sequence);
+        let startup = startup::Startup::new(
+            info.num_ack_pending,
+            info.delivered.stream_sequence,
+            info.config.ack_wait,
+        );
         Ok(Inbox {
             seat: seat.clone(),
             consumer,
@@ -1256,18 +1260,9 @@ impl Inbox {
         self.startup.remaining()
     }
 
-    /// Reconcile startup state with authoritative consumer progress.
-    pub async fn reconcile_startup(&mut self) -> Result<usize> {
-        if self.startup.remaining() > 0 {
-            let info = self
-                .consumer
-                .info()
-                .await
-                .map_err(|e| nats(&format!("reading the inbox of {}", self.seat), e))?;
-            self.startup
-                .reconcile(info.ack_floor.stream_sequence, info.num_ack_pending);
-        }
-        Ok(self.startup.remaining())
+    /// Time remaining in the bounded startup window.
+    pub fn startup_time_left(&self) -> Duration {
+        self.startup.time_left()
     }
 
     pub fn seat(&self) -> &Seat {
