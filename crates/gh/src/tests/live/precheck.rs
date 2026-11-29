@@ -20,3 +20,41 @@ async fn rules_are_read_at_the_hub_revision_and_scoped() {
     assert!(!rules.enabled("PC-3", "alpha", "owner/alpha"));
     assert!(!rules.enabled("PC-4", "alpha", "owner/alpha"));
 }
+
+#[tokio::test]
+async fn intervening_push_is_refused_and_foreign_ready_is_ignored() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let value = serde_json::json!({"reason":"test", "rules":[
+        {"id":"PC-1","status":"active","kind":"mechanical","catches":"x","check":"x","applies":["*"],"ask":"x","example":"x","sources":["x"]}
+    ]}).to_string();
+    b.precheck_rules_set(&value, 0).await.unwrap();
+    let mut s = settings();
+    s.owner = "owner".into();
+    s.repos = vec!["alpha".into()];
+    s.note_authors = vec!["fleet".into()];
+    let pull = fixture("pr-open.json");
+    let mut changed: serde_json::Value = serde_json::from_str(&pull).unwrap();
+    changed["head"]["sha"] = "2f461fa77bba922fe81383df4c475feb58b7c233".into();
+    let comments = serde_json::json!([{"user":{"login":"foreign"},"created_at":"2026-01-01T00:00:00Z","body":format!("[codex] Ready: alpha#7 at {HEAD}")}]).to_string();
+    let main = "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}";
+    let gh = FakeGh::default()
+        .on("issues/7/comments", &comments)
+        .on("git/ref/heads/main", main)
+        .on("pulls/7", &pull);
+    let result = crate::precheck::evaluate(&gh, &s, &b, "alpha", 7, HEAD)
+        .await
+        .unwrap();
+    assert_eq!(result.verdict, "findings");
+    assert_eq!(result.findings[0].rule, "PC-1");
+    let gh = FakeGh::default()
+        .on("issues/7/comments", &comments)
+        .on("git/ref/heads/main", main)
+        .once("pulls/7", &pull)
+        .on("pulls/7", &changed.to_string());
+    assert!(
+        crate::precheck::evaluate(&gh, &s, &b, "alpha", 7, HEAD)
+            .await
+            .is_err()
+    );
+}
