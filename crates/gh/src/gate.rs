@@ -1449,7 +1449,7 @@ pub async fn evaluate<G: Gh>(
                 let put = match &res {
                     Merge::Merged => Put::ReportedMerged,
                     Merge::Pending(_) => Put::Accepted,
-                    Merge::Refused(_) => Put::Refused,
+                    Merge::Refused(why) => Put::Refused(why.clone()),
                 };
                 // Read point 3: the pull request, then the record and `landed.log`, then the
                 // verdict, then the write of the merge; nothing read or awaited between.
@@ -1478,22 +1478,15 @@ pub async fn evaluate<G: Gh>(
                     }
                     // Refused, still open, nothing claimed: nothing can merge from it, so its
                     // intent goes.
-                    Landing::Refused(_) => {
-                        let why = match res {
-                            Merge::Refused(why) => why,
-                            _ => "refused".into(),
-                        };
+                    // Refused, still open, nothing claimed: nothing can merge from it, so its
+                    // intent goes; the outcome is the verdict's.
+                    v @ Landing::Refused(_) => {
                         if let Some(b) = bus
                             && let Err(e) = progress::delete(b, repo, number).await
                         {
                             eprintln!("{repo} #{number}: removing the landing record: {e}");
                         }
-                        return Ok(Outcome::new(
-                            Kind::Blocked,
-                            format!("{line} merge refused ({why}) BLOCKED"),
-                            false,
-                            &f.pr.head,
-                        ));
+                        return v.outcome(repo, number, &f.pr.head);
                     }
                     // Every other verdict keeps the intent: WAIT, BLOCKED, PARTIAL, the error.
                     v => {

@@ -289,6 +289,15 @@ pub async fn sync<G: Gh>(
         return Ok(Synced::Current("no pins configured".into()));
     };
     if p.current() {
+        // Pins read current: reported so only with no pin landing between the scan above
+        // and that read. Under the wrapper's landing lock (not waited for), the pin
+        // records are assessed again.
+        if let Some(b) = bus
+            && !dry_run
+            && let Some(o) = unsettled(gh, s, b).await?
+        {
+            return Ok(Synced::NotLanded(o));
+        }
         return Ok(match resumed {
             Some(o) => Synced::Landed(o),
             None => Synced::Current(format!("pins current at {}", short(&primary))),
@@ -425,6 +434,48 @@ fn land_opts(o: &PinOpts, what: Option<String>) -> LandOpts {
         what,
         ..LandOpts::default()
     }
+}
+
+/// Right before the pins are reported current: under the wrapper's landing lock, taken
+/// without waiting, the pin records' verdicts again. `Some` (WAIT, or the outcome that
+/// stops) when a pin landing holds the lock, or has merged since the scan, or stops: the
+/// source landing then stays PARTIAL. No pin landing is in flight while this holds the lock,
+/// so a pin intent whose pull request is open is none.
+async fn unsettled<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Option<Outcome>> {
+    let wait = |why: String| {
+        Some(Outcome::new(
+            Kind::Wait,
+            format!(
+                "{}: {why}; the pins are not reported current WAIT",
+                s.wrapper
+            ),
+            true,
+            "",
+        ))
+    };
+    let who = crate::lock::holder(s, "pins sync: pins current");
+    let lock = match crate::lock::LandLock::acquire(bus, &s.wrapper, &who, Duration::ZERO).await {
+        Ok(l) => l,
+        Err(Error::Locked(m)) => return Ok(wait(format!("a pin landing holds the lock ({m})"))),
+        Err(e) => return Err(e),
+    };
+    let r = async {
+        let u = unfinished(gh, s, bus).await?;
+        if let Some(o) = u.stopped {
+            return Ok(Some(o));
+        }
+        if !u.landings.is_empty() {
+            let ns: Vec<String> = u.landings.iter().map(|(n, _)| format!("#{n}")).collect();
+            return Ok(wait(format!(
+                "pin pull request {} merged since the scan, its landing not finished",
+                ns.join(", ")
+            )));
+        }
+        Ok(None)
+    }
+    .await;
+    lock.release().await;
+    r
 }
 
 /// [`unfinished`]: the pin landings to finish, and the outcome of the first pin record whose

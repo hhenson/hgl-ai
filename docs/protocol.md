@@ -381,7 +381,9 @@ nothing claimed: a merge may be asked for; after the request, refused is `BLOCKE
 intent goes, anything else `WAIT`. Every verdict but a confirmed merge and a refusal keeps
 every record as it is, and no step after a merge runs without a confirmed one. A pin record
 whose verdict is neither confirmed nor "may merge" stops `gh pins sync` (not landed), so
-the source landing stays `PARTIAL`. A `landed.log` line written by hand between the second
+the source landing stays `PARTIAL`. The pins are reported current only after the pin
+records are assessed again under the wrapper's landing lock, taken without waiting: a
+held lock, or a pin merge recorded since the first scan, is `WAIT`, the source `PARTIAL`. A `landed.log` line written by hand between the second
 read point and the merge request cannot be excluded; the third read point then blocks with
 everything kept.
 

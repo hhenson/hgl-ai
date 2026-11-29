@@ -4037,3 +4037,147 @@ async fn the_dry_run_and_the_run_agree_with_no_commit_shown() {
         assert_eq!(posts(&gh, "merge-async"), 0, "{what}");
     }
 }
+
+/// `gh` that, at the first read of the wrapper's gitlinks, has another lander take the
+/// wrapper's landing lock and record the pin pull request #50 merged, as a concurrent pin
+/// landing does; it keeps the lock (`keep`) or releases it.
+struct PinRace {
+    gh: FakeGh,
+    bus: Bus,
+    keep: bool,
+    held: tokio::sync::Mutex<Option<crate::lock::LandLock>>,
+    raced: std::sync::atomic::AtomicBool,
+}
+
+impl crate::exec::Gh for PinRace {
+    async fn exec(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+    ) -> crate::Result<crate::exec::Output> {
+        if args.join(" ").contains("hgl-project/contents/")
+            && !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let lock =
+                crate::lock::LandLock::acquire(&self.bus, "hgl-project", "racer", Duration::ZERO)
+                    .await
+                    .unwrap();
+            let p = crate::progress::Progress::recorded(
+                &"d".repeat(40),
+                Some("02e99ea5e46457bac035ca8a2699b6b6575b32ed"),
+            );
+            crate::progress::write(&self.bus, "hgl-project", 50, &p)
+                .await
+                .unwrap();
+            if self.keep {
+                *self.held.lock().await = Some(lock);
+            } else {
+                lock.release().await;
+            }
+        }
+        self.gh.exec(args, stdin).await
+    }
+}
+
+/// r6 at 8b13d48e, P2: a pin landing concurrent with the source's pins sync records its
+/// merge between the sync's scan of the pin records (the pin pull request open: a sync in
+/// flight) and its read of the gitlinks. The sync does not report the pins current: the
+/// source landing stays PARTIAL with its record, the pin record kept. Whether the other
+/// lander still holds the wrapper's lock or has released it.
+#[tokio::test]
+async fn a_pin_landing_during_the_pins_read_keeps_the_source_partial() {
+    for keep in [true, false] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let mut s = settings();
+        s.repos = vec!["hgl-compiler".into()];
+        let pin_merge = "02e99ea5e46457bac035ca8a2699b6b6575b32ed";
+        let pin_head = "d".repeat(40);
+        let mut src = crate::progress::Progress::recorded(HEAD, Some(MERGE));
+        for step in [
+            crate::progress::LANDED_LOG,
+            crate::progress::MAIN,
+            crate::progress::NOTES,
+            crate::progress::COMMENT,
+        ] {
+            src.mark(step);
+        }
+        crate::progress::write(&b, "hgl-compiler", 7, &src)
+            .await
+            .unwrap();
+        crate::progress::write(
+            &b,
+            "hgl-project",
+            50,
+            &crate::progress::Progress::intent(&pin_head),
+        )
+        .await
+        .unwrap();
+        // The pin pull request reads open at the scan, merged after.
+        let gh = pins_current_gh(50, pin_merge);
+        let open = fixture("pr-open.json")
+            .replace("\"number\": 7", "\"number\": 50")
+            .replace(HEAD, &pin_head)
+            .replace("codex/980-format-patterns", "codex/pins-compiler-cccccccc");
+        put_first(&gh, FakeGh::default().once("hgl-project/pulls/50", &open));
+        let gh = PinRace {
+            gh,
+            bus: bus(&h).await,
+            keep,
+            held: Default::default(),
+            raced: Default::default(),
+        };
+        let l = land::land(
+            &gh,
+            &s,
+            &b,
+            "hgl-compiler",
+            7,
+            HEAD,
+            &land::LandOpts::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            gh.raced.load(std::sync::atomic::Ordering::SeqCst),
+            "keep {keep}: the race ran"
+        );
+        assert_eq!(
+            l.outcome.kind(),
+            crate::gate::Kind::Partial,
+            "keep {keep}: {}",
+            l.outcome.line
+        );
+        for (repo, n) in [("hgl-compiler", 7), ("hgl-project", 50)] {
+            assert!(
+                crate::progress::read(&b, repo, n).await.unwrap().is_some(),
+                "keep {keep}: {repo} #{n} kept"
+            );
+        }
+        if let Some(lock) = gh.held.lock().await.take() {
+            lock.release().await;
+        }
+    }
+}
+
+/// r6 at 8b13d48e, P2: the dry run takes the head as the run does: 40 hex, refused before
+/// any GitHub call.
+#[tokio::test]
+async fn the_dry_run_refuses_a_short_head_as_the_run_does() {
+    let s = settings();
+    let gh = FakeGh::default().on("pulls/7", &fixture("pr-merged.json"));
+    assert!(
+        land::plan(
+            &gh,
+            &s,
+            None,
+            "alpha",
+            7,
+            "1234",
+            &land::LandOpts::default()
+        )
+        .await
+        .is_err()
+    );
+    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+}

@@ -61,12 +61,12 @@ impl LandedMerge {
 }
 
 /// What the merge request (the PUT) did, at the read point after it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Put {
     /// No merge request in this attempt (the entry and the point before the intent).
     NotSent,
-    /// GitHub answered the request with a refusal.
-    Refused,
+    /// GitHub answered the request with a refusal: why.
+    Refused(String),
     /// No answer read (the request may be in).
     NoAnswer,
     /// Accepted, not done yet.
@@ -101,8 +101,14 @@ pub enum Verdict {
     Refused(String),
     /// Merged as intended, every claim agreeing (rule 4).
     Confirmed(LandedMerge, Found),
-    /// A read failed with a merge evidenced: the landing is not finished (rule 0a).
-    Partial(Error, Option<String>),
+    /// A read failed with a merge evidenced: the landing is not finished (rule 0a). The head
+    /// the evidence is about (the one GitHub shows merged, else the one the request named)
+    /// and the merge commit if shown.
+    Partial {
+        error: Error,
+        head: String,
+        merge: Option<String>,
+    },
     /// A read failed, nothing evidenced: the error itself (rule 0b).
     Unread(Error),
 }
@@ -137,9 +143,12 @@ impl Verdict {
                 format!("{repo} #{number} already MERGED"),
                 &m,
             )),
-            Verdict::Partial(e, merge) => {
-                Outcome::partial(repo, number, head, merge.as_deref(), left, e)
-            }
+            // The head the evidence is about, not the caller's.
+            Verdict::Partial {
+                error,
+                head: evidenced,
+                merge,
+            } => Outcome::partial(repo, number, &evidenced, merge.as_deref(), left, error),
             Verdict::Unread(e) => Err(e),
             Verdict::Merge => Err(Error::Invalid(format!(
                 "{repo} #{number}: a merge may be asked for; no outcome yet"
@@ -231,8 +240,10 @@ pub fn verdict(
                 .map(intended_of)
                 .unwrap_or(asked.to_string());
             let evidence = match &pr {
-                Ok(pr) if merged_as_intended(pr, &intended) => Some(pr.merge_commit.clone()),
-                _ if put == Put::ReportedMerged => Some(None),
+                Ok(pr) if merged_as_intended(pr, &intended) => {
+                    Some((pr.head.clone(), pr.merge_commit.clone()))
+                }
+                _ if put == Put::ReportedMerged => Some((intended.clone(), None)),
                 _ => None,
             };
             let e = [pr.err(), r.err(), l.err()]
@@ -241,7 +252,11 @@ pub fn verdict(
                 .next()
                 .expect("one read failed");
             return match evidence {
-                Some(merge) => Verdict::Partial(e, merge.filter(|m| !m.is_empty())),
+                Some((head, merge)) => Verdict::Partial {
+                    error: e,
+                    head,
+                    merge: merge.filter(|m| !m.is_empty()),
+                },
                 None => Verdict::Unread(e),
             };
         }
@@ -330,7 +345,7 @@ pub fn verdict(
         // Rule 8.
         Put::NotSent => Verdict::Merge,
         // Rule 9.
-        Put::Refused => Verdict::Refused(format!("still open at {}", short(&pr.head))),
+        Put::Refused(why) => Verdict::Refused(why),
         // Rule 10.
         Put::Accepted => Verdict::Wait(format!(
             "merge accepted, not done yet; still open at {}",
@@ -386,7 +401,7 @@ mod tests {
             Verdict::Confirmed(_, Found::Recorded(_)) => "CONFIRMED recorded".into(),
             Verdict::Confirmed(_, Found::Logged) => "CONFIRMED logged".into(),
             Verdict::Confirmed(_, Found::Unrecorded) => "CONFIRMED unrecorded".into(),
-            Verdict::Partial(..) => "PARTIAL".into(),
+            Verdict::Partial { .. } => "PARTIAL".into(),
             Verdict::Unread(_) => "UNREAD".into(),
         }
     }
@@ -428,7 +443,7 @@ mod tests {
                 Ok(open()),
                 Err(fail()),
                 Ok(vec![x.clone()]),
-                Put::Refused,
+                Put::Refused("refused".into()),
                 "UNREAD",
             ),
             (
@@ -495,7 +510,7 @@ mod tests {
                 Ok(merged(None)),
                 Ok(rec(None)),
                 Ok(vec![]),
-                Put::Refused,
+                Put::Refused("refused".into()),
                 "WAIT",
             ),
             (
@@ -612,7 +627,7 @@ mod tests {
                 Ok(open()),
                 Ok(rec(None)),
                 Ok(vec![]),
-                Put::Refused,
+                Put::Refused("refused".into()),
                 "REFUSED",
             ),
             (
@@ -646,6 +661,40 @@ mod tests {
         }
     }
 
+    /// Rule 0a reports the head the evidence is about (r6 at 8b13d48e): asked with another
+    /// head, the record and GitHub agreeing on HEAD merged as M, the log read failing.
+    #[test]
+    fn a_partial_names_the_evidenced_head() {
+        let other = "a".repeat(40);
+        let v = verdict(
+            Ok(merged(Some(M))),
+            Ok(rec(Some(M))),
+            Err(fail()),
+            &other,
+            Put::NotSent,
+        );
+        match &v {
+            Verdict::Partial { head, merge, .. } => {
+                assert_eq!((head.as_str(), merge.as_deref()), (HEAD, Some(M)))
+            }
+            v => panic!("{v:?}"),
+        }
+        let o = v.outcome("alpha", 7, &other).unwrap();
+        assert_eq!((o.head(), o.merge_commit()), (HEAD, Some(M)));
+        // Evidenced by the merge request alone: the head it named.
+        let v = verdict(
+            Err(fail()),
+            Ok(rec(None)),
+            Ok(vec![]),
+            &other,
+            Put::ReportedMerged,
+        );
+        assert!(
+            matches!(&v, Verdict::Partial { head, merge: None, .. } if head == HEAD),
+            "{v:?}"
+        );
+    }
+
     /// The outcome is the one mapping: WAIT retries, BLOCKED and REFUSED do not, the error
     /// is the error, CONFIRMED is landed on its merge.
     #[test]
@@ -659,8 +708,17 @@ mod tests {
         assert!(r.line.contains("merge refused") && r.kind() == Kind::Blocked);
         assert!(o(Verdict::Unread(fail())).is_err());
         assert!(o(Verdict::Merge).is_err());
-        let p = o(Verdict::Partial(fail(), Some(M.into()))).unwrap();
-        assert_eq!((p.kind(), p.merge_commit()), (Kind::Partial, Some(M)));
+        // The head the evidence is about, not the one the caller asked with (r6 at 8b13d48e).
+        let p = o(Verdict::Partial {
+            error: fail(),
+            head: "b".repeat(40),
+            merge: Some(M.into()),
+        })
+        .unwrap();
+        assert_eq!(
+            (p.kind(), p.head(), p.merge_commit()),
+            (Kind::Partial, "b".repeat(40).as_str(), Some(M))
+        );
         let c = o(Verdict::Confirmed(
             LandedMerge::for_test(HEAD, M),
             Found::Logged,

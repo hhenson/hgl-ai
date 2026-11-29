@@ -759,6 +759,8 @@ pub async fn plan<G: Gh>(
     head: &str,
     o: &LandOpts,
 ) -> Result<Landing> {
+    // The head as the run takes it: 40 hex, before any read.
+    hgl_ai_proto::check_head(head)?;
     // The verdict the run would have on entry, then (on MERGE) the gate's dry run.
     let mut after = Vec::new();
     let outcome = match landing::assess(gh, s, bus, repo, number, head)
