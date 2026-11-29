@@ -71,3 +71,9 @@ pub fn exit_code_for(e: &anyhow::Error) -> i32 {
     }
     EXIT_FAIL
 }
+
+/// A repository argument as its one key ([`hgl_ai_proto::repo_key`]): GitHub's names ignore
+/// case, so `Alpha` and `alpha` are one repository's records, locks and pins.
+pub(crate) fn repo_arg(s: &str) -> Result<String, String> {
+    Ok(hgl_ai_proto::repo_key(s))
+}

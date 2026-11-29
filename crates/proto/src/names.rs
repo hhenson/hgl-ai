@@ -113,3 +113,8 @@ pub const CONSOLE: &str = "console";
 
 /// Names no configured seat may take.
 pub const RESERVED_SEATS: [&str; 4] = [BROADCAST, OWNER, CONSOLE, SCREEN];
+
+/// A repository argument as the lower-case name used by configuration.
+pub fn repo_key(repo: &str) -> String {
+    repo.to_ascii_lowercase()
+}

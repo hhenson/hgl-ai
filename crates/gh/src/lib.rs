@@ -14,6 +14,7 @@
 //! | [`builds`] | the gate builds that write the local build verdicts (BUILD-15) |
 //! | [`land`] | `gh land`: the gate in a loop, then `main`, `landed.log`, `landed` notes, pins |
 //! | [`progress`] | `HGL_STATE/landing.<repo>.<pr>`: what a landing has done, so a retry resumes |
+//! | [`intent`] | the landing record's states: the only writer of `landing.<repo>.<pr>` |
 //! | [`pins`] | `gh pins sync`: the wrapper's submodule pins |
 //! | [`precheck`] | `gh precheck`: mechanical checks at an exact head |
 //! | [`release`] | `gh release watch`: every workflow run on a commit |
@@ -30,14 +31,16 @@ pub mod candidates;
 pub mod coord;
 pub mod exec;
 pub mod gate;
+pub mod guard;
 mod intake;
+pub mod intent;
 pub mod land;
 pub mod landing;
 pub mod lock;
 pub mod merge;
 pub mod pins;
 pub mod precheck;
-pub mod progress;
+pub use intent::progress;
 pub mod release;
 pub mod review_record;
 pub mod routing;
@@ -70,9 +73,9 @@ pub enum Error {
     /// The landing lock expired or was taken while held; the landing stopped.
     #[error("{0}")]
     LeaseLost(String),
-    /// `HGL_STATE/hold` holds (ROLE-19): a GitHub request was not made.
-    #[error("{0}")]
-    Hold(String),
+    /// `HGL_STATE/hold` holds (ROLE-19): the write named was not made ([`guard::Guard`]).
+    #[error("hold until {until}; stopped before {before}")]
+    Held { until: String, before: String },
     /// `gh` is missing or not signed in; waiting does not change it.
     #[error("{0}")]
     Auth(String),
@@ -197,6 +200,7 @@ fn regexes(what: &str, v: &[String]) -> Result<Vec<Regex>> {
 impl Settings {
     pub fn from_config(cfg: &Config) -> Result<Settings> {
         let g = &cfg.github;
+        g.validate_repo_names().map_err(invalid)?;
         let dur = |what: &str, s: &str| {
             parse_duration(s).ok_or_else(|| invalid(format!("{what}: duration {s:?}")))
         };
@@ -281,7 +285,7 @@ impl Settings {
 
     /// The compiled gate rules of `repo`.
     pub fn gate_rules(&self, repo: &str) -> GateRules {
-        let repo = tier::canonical_repo(repo);
+        let repo = &self.repo_name(repo);
         let r = self.gates.get(repo).cloned().unwrap_or_default();
         let mut global_paths = self.global_paths.clone();
         global_paths.extend(r.global_paths.iter().cloned());
@@ -304,10 +308,11 @@ impl Settings {
     }
 
     /// Whether the coordinator lands `repo`'s pull requests (`[github.gate.<repo>]
-    /// coordinator_lands`). Never for a repository the owner merges, whatever the
-    /// configuration says.
+    /// coordinator_lands`). Never for a repository the owner merges (a specification
+    /// repository, `github.spec_repos` included), whatever the configuration says.
     pub fn coordinator_lands(&self, repo: &str) -> bool {
-        !hgl_ai_config::github::owner_merged(repo)
+        let repo = &self.repo_name(repo);
+        !hgl_ai_config::github::owner_merged(repo, &self.spec_repos)
             && self.gates.get(repo).is_some_and(|g| g.coordinator_lands)
     }
 
@@ -315,8 +320,7 @@ impl Settings {
     pub fn train_allowed(&self, repo: &str) -> bool {
         self.repos.iter().any(|r| r == repo)
             && self.gates.get(repo).is_some_and(|g| g.train)
-            && !hgl_ai_config::github::owner_merged(repo)
-            && !self.spec_repos.iter().any(|r| r.eq_ignore_ascii_case(repo))
+            && !hgl_ai_config::github::owner_merged(repo, &self.spec_repos)
     }
 
     /// `owner/name`
@@ -330,9 +334,21 @@ impl Settings {
             .replace("{repo}", repo)
     }
 
-    /// Repositories whose merges are followed by a pin update of the wrapper (ROLE-12).
+    /// Repositories whose merges are followed by a pin update of the wrapper (ROLE-12),
+    /// each once (two paths may follow one repository).
     pub fn pin_sources(&self) -> Vec<&str> {
-        self.pins.iter().filter_map(|p| p.repo.as_deref()).collect()
+        let mut out: Vec<&str> = Vec::new();
+        for r in self.pins.iter().filter_map(|p| p.repo.as_deref()) {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    /// The repository argument as a key for records, locks, pins and gate rules.
+    pub fn repo_name(&self, repo: &str) -> String {
+        hgl_ai_proto::repo_key(repo)
     }
 }
 
@@ -435,10 +451,7 @@ mod tests {
         let repo = s
             .repos
             .iter()
-            .find(|r| {
-                !hgl_ai_config::github::owner_merged(r)
-                    && !s.spec_repos.iter().any(|spec| spec.eq_ignore_ascii_case(r))
-            })
+            .find(|r| !hgl_ai_config::github::owner_merged(r, &s.spec_repos))
             .unwrap()
             .clone();
         assert!(!s.train_allowed(&repo));

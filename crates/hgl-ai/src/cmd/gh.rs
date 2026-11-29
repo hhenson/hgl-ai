@@ -162,6 +162,7 @@ enum BotCmd {
     },
     /// Request one review per exact head.
     Request {
+        #[arg(value_parser = crate::cmd::repo_arg)]
         repo: String,
         pr: u64,
         head: String,
@@ -172,6 +173,7 @@ enum BotCmd {
 
 #[derive(clap::Args)]
 struct TierArgs {
+    #[arg(value_parser = crate::cmd::repo_arg)]
     repo: String,
     pr: u64,
     /// The full 40-character head to classify.
@@ -183,6 +185,7 @@ struct TierArgs {
 
 #[derive(clap::Args)]
 struct PrecheckArgs {
+    #[arg(value_parser = crate::cmd::repo_arg)]
     repo: String,
     pr: u64,
     head: String,
@@ -194,6 +197,7 @@ struct PrecheckArgs {
 #[derive(clap::Args)]
 #[command(group = clap::ArgGroup::new("text").required(true).args(["body", "body_file"]))]
 struct VerdictArgs {
+    #[arg(value_parser = crate::cmd::repo_arg)]
     repo: String,
     pr: u64,
     /// The full 40-character head the verdict is for.
@@ -253,6 +257,7 @@ enum CoordCmd {
 #[derive(clap::Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GateArgs {
+    #[arg(value_parser = crate::cmd::repo_arg)]
     repo: String,
     pr: u64,
     /// The full 40-character head the merge is for.
@@ -300,6 +305,8 @@ impl GateArgs {
                 merge_until: None,
                 // The landing sets it from its options.
                 after: Default::default(),
+                // The controller's commands.
+                by: hgl_ai_gh::intent::Lander::Controller,
             },
             closes: self.closes,
             what: self.what.clone(),
@@ -359,7 +366,7 @@ enum ReleaseCmd {
     Watch {
         sha: String,
         /// Default: `github.release.repo`.
-        #[arg(long)]
+        #[arg(long, value_parser = crate::cmd::repo_arg)]
         repo: Option<String>,
         /// Default: `github.release.event`.
         #[arg(long)]
@@ -466,9 +473,8 @@ pub(crate) fn gate_builds(
 pub(crate) fn lift(e: hgl_ai_gh::Error) -> anyhow::Error {
     match e {
         hgl_ai_gh::Error::Bus(b) => b.into(),
-        hgl_ai_gh::Error::Locked(m)
-        | hgl_ai_gh::Error::LeaseLost(m)
-        | hgl_ai_gh::Error::Hold(m) => NotReady(m).into(),
+        hgl_ai_gh::Error::Locked(m) | hgl_ai_gh::Error::LeaseLost(m) => NotReady(m).into(),
+        e @ hgl_ai_gh::Error::Held { .. } => NotReady(e.to_string()).into(),
         other => other.into(),
     }
 }
@@ -477,9 +483,9 @@ pub(crate) fn lift(e: hgl_ai_gh::Error) -> anyhow::Error {
 fn bot_error(e: hgl_ai_gh::Error) -> anyhow::Error {
     match e {
         hgl_ai_gh::Error::Bus(b) => b.into(),
-        hgl_ai_gh::Error::Locked(_) | hgl_ai_gh::Error::LeaseLost(_) => {
-            NotReady("bot request deferred".into()).into()
-        }
+        hgl_ai_gh::Error::Locked(_)
+        | hgl_ai_gh::Error::LeaseLost(_)
+        | hgl_ai_gh::Error::Held { .. } => NotReady("bot request deferred".into()).into(),
         _ => anyhow::anyhow!("bot request failed; check GitHub access and the PR state"),
     }
 }
@@ -581,6 +587,14 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::Coord { .. } | Cmd::Train { .. } | Cmd::Batch { .. }
     ) {
         // The coordinator can deliver durable alerts even when GitHub auth fails.
+        configured_gh(&cfg)?
+    } else if matches!(
+        *args.cmd,
+        Cmd::Land(_) | Cmd::MergeIfClean(_) | Cmd::Pins { .. }
+    ) {
+        // A landing's preflight (the hold, another lander's merged landing) comes before any
+        // GitHub call, `gh auth status` included; refused credentials surface at the first
+        // call after it.
         configured_gh(&cfg)?
     } else {
         gh_client(&cfg).await?

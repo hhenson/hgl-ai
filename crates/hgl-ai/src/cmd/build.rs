@@ -53,7 +53,7 @@ enum Cmd {
     },
     /// Recent runs kept on the hub, newest first.
     List {
-        #[arg(long)]
+        #[arg(long, value_parser = crate::cmd::repo_arg)]
         repo: Option<String>,
         /// Only failed and not-run builds.
         #[arg(long)]
@@ -88,6 +88,7 @@ enum Cmd {
     /// asking builders for those not judged (BUILD-15), as `gh land` does. Exit 0 all
     /// pass, 1 one failed or did not run, 3 still building or missing.
     Gate {
+        #[arg(value_parser = crate::cmd::repo_arg)]
         repo: String,
         pr: u64,
         /// Wait until every verdict is judged or did not run.
@@ -102,6 +103,7 @@ enum Cmd {
 #[derive(clap::Args)]
 struct RunArgs {
     /// The repository (default: the task's, or the checkout's origin).
+    #[arg(value_parser = crate::cmd::repo_arg)]
     repo: Option<String>,
     /// Only these steps, in recipe order.
     #[arg(long, value_delimiter = ',', value_name = "STEP,...")]
@@ -157,6 +159,7 @@ struct RunArgs {
 struct ShellArgs {
     #[arg(long)]
     platform: Platform,
+    #[arg(value_parser = crate::cmd::repo_arg)]
     repo: Option<String>,
     /// The commit (default: HEAD of the checkout here).
     #[arg(long, value_name = "SHA")]
@@ -179,26 +182,34 @@ struct RecipeArgs {
 enum RecipeCmd {
     /// Print the recipe (the latest, or revision N).
     Show {
+        #[arg(value_parser = crate::cmd::repo_arg)]
         repo: Option<String>,
         #[arg(long, value_name = "N")]
         rev: Option<u64>,
     },
     /// Edit the recipe in $EDITOR; it is stored when it validates.
-    Edit { repo: Option<String> },
+    Edit {
+        #[arg(value_parser = crate::cmd::repo_arg)]
+        repo: Option<String>,
+    },
     /// Store FILE as the recipe of the repository it names.
     Import {
         file: PathBuf,
-        #[arg(long)]
+        #[arg(long, value_parser = crate::cmd::repo_arg)]
         repo: Option<String>,
     },
     /// Write the recipe to standard output or FILE.
     Export {
+        #[arg(value_parser = crate::cmd::repo_arg)]
         repo: Option<String>,
         #[arg(short, long, value_name = "FILE")]
         output: Option<PathBuf>,
     },
     /// The revisions kept.
-    History { repo: Option<String> },
+    History {
+        #[arg(value_parser = crate::cmd::repo_arg)]
+        repo: Option<String>,
+    },
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
