@@ -9,14 +9,15 @@ async fn shadow_intake_and_digest_use_scoped_grants_on_both_layouts() {
         let admin = hub.bus("hub-admin").await;
         let controller = seat("tier-two");
         admin.provision().await.unwrap();
+        let screen = hub.bus("screen").await;
+        assert!(screen.shadow_inbox(&controller).await.is_err());
         admin
             .provision_screen_inbox(Some(&controller))
             .await
             .unwrap();
-        let screen = hub.bus("screen").await;
         let seat_bus = hub.bus("build-1").await;
         let mut original_inbox = seat_bus.inbox(&controller).await.unwrap();
-        let mut intake = screen.inbox(&Seat::screen()).await.unwrap();
+        let mut intake = screen.shadow_inbox(&controller).await.unwrap();
         let original = Note::new(seat("w5"), controller.clone(), Kind::Note, "Progress");
         let seq = seat_bus.send(&original).await.unwrap().seq;
         let found = intake

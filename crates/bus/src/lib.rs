@@ -783,6 +783,22 @@ impl Bus {
         self.inbox_with(seat, InboxOptions::default()).await
     }
 
+    /// The shadow worker requires the configured controller filters and serial delivery.
+    pub async fn shadow_inbox(&self, controller: &Seat) -> Result<Inbox> {
+        let inbox = self.inbox(&Seat::screen()).await?;
+        let cfg = &inbox.consumer.cached_info().config;
+        if cfg.max_ack_pending != 1
+            || !cfg.filter_subjects.contains(&controller.subject())
+            || !cfg.filter_subjects.contains(&controller.owner_subject())
+        {
+            return Err(nats(
+                "opening the shadow inbox",
+                "provision the hub with github.screen_intake first",
+            ));
+        }
+        Ok(inbox)
+    }
+
     /// The durable inbox of `seat` with explicit consumer settings. The consumer
     /// is created, or updated to these settings if it exists. The screen's consumer
     /// uses the settings installed by provisioning.
@@ -855,7 +871,7 @@ impl Bus {
                 max_deliver: opts.max_deliver,
                 filter_subjects: filters,
                 // One outstanding note makes the intake cursor restartable.
-                max_ack_pending: if seat.is_screen() { 1 } else { 0 },
+                max_ack_pending: if controller.is_some() { 1 } else { 0 },
                 ..Default::default()
             })
             .await

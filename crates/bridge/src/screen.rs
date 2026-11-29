@@ -89,7 +89,7 @@ struct Screen<'a> {
 
 impl Screen<'_> {
     async fn run(&self) -> Result<()> {
-        let mut inbox = self.bus.inbox(&Seat::screen()).await?;
+        let mut inbox = self.bus.shadow_inbox(&self.controller).await?;
         loop {
             match self.step(&mut inbox).await {
                 Ok(()) => {}
