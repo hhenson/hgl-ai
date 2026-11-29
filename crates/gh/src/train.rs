@@ -2172,13 +2172,6 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
     for index in 0..snapshot.train.cars.len() {
         let car = snapshot.train.cars[index].clone();
         let pr = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
-        if pr.head != car.head {
-            let remote = history::branch_head(url, &pr.branch, gh.git_read_token()).await?;
-            if remote.as_deref() != Some(pr.head.as_str()) {
-                lines.push(format!("#{}: waiting for PR head read-back", car.pr));
-                break;
-            }
-        }
         if pr.state != "open" || pr.draft || pr.merged {
             if dry_run {
                 lines.push(format!("#{}: would leave (inactive)", car.pr));
@@ -2187,6 +2180,13 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                 lines.push(format!("#{}: left (inactive)", car.pr));
             }
             break;
+        }
+        if pr.head != car.head {
+            let remote = history::branch_head(url, &pr.branch, gh.git_read_token()).await?;
+            if remote.as_deref() != Some(pr.head.as_str()) {
+                lines.push(format!("#{}: waiting for PR head read-back", car.pr));
+                break;
+            }
         }
         if pr.head != car.head {
             let info = infos
@@ -2474,29 +2474,8 @@ pub async fn step<G: crate::exec::Gh>(
         let mut lines = Vec::new();
         if let Some(p) = snapshot.train.pending {
             if p.op == Operation::Merge {
-                let lock = LandLock::acquire(
-                    bus,
-                    repo,
-                    &holder(settings, "train dry-run"),
-                    Duration::ZERO,
-                )
-                .await?;
-                let result = async {
-                    let latest = read(bus, repo).await?;
-                    let pending = latest
-                        .train
-                        .pending
-                        .as_ref()
-                        .ok_or_else(|| Error::Invalid("train intent changed".into()))?;
-                    if pending.op != Operation::Merge {
-                        return Err(Error::Invalid("train intent changed".into()));
-                    }
-                    let (action, _, _) = merge_decision(gh, settings, repo, pending, url).await?;
-                    Ok(vec![format!("#{}: would settle {:?}", pending.pr, action)])
-                }
-                .await;
-                lock.release().await;
-                return result;
+                let (action, _, _) = merge_decision(gh, settings, repo, &p, url).await?;
+                return Ok(vec![format!("#{}: would settle {:?}", p.pr, action)]);
             }
             lines.push(format!("#{}: pending {:?}", p.pr, p.op));
             return Ok(lines);
@@ -2520,6 +2499,11 @@ pub async fn step<G: crate::exec::Gh>(
         let mut cars: Vec<(u64, String)> = Vec::new();
         for (index, car) in snapshot.train.cars.into_iter().enumerate() {
             let pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
+            if pr.state != "open" || pr.draft || pr.merged {
+                lines.push(format!("#{}: would leave (inactive)", car.pr));
+                stopped_at = Some(index);
+                break;
+            }
             if pr.head != car.head
                 && history::branch_head(url, &pr.branch, gh.git_read_token())
                     .await?
@@ -2527,11 +2511,6 @@ pub async fn step<G: crate::exec::Gh>(
                     != Some(pr.head.as_str())
             {
                 lines.push(format!("#{}: waiting for PR head read-back", car.pr));
-                stopped_at = Some(index);
-                break;
-            }
-            if pr.state != "open" || pr.draft || pr.merged {
-                lines.push(format!("#{}: would leave (inactive)", car.pr));
                 stopped_at = Some(index);
                 break;
             }
@@ -2771,6 +2750,34 @@ pub async fn drop_car<G: crate::exec::Gh>(
     dry_run: bool,
 ) -> Result<bool> {
     key(repo)?;
+    if dry_run {
+        let snapshot = read(bus, repo).await?;
+        if let Some(p) = &snapshot.train.pending {
+            if p.op != Operation::Merge {
+                return Err(Error::Invalid(
+                    "settle the pending train operation before dropping a car".into(),
+                ));
+            }
+            if hold_now(bus).await?.is_some() {
+                return Err(Error::Locked(
+                    "train deferred while GitHub is on hold".into(),
+                ));
+            }
+            let (action, _, _) = merge_decision(gh, settings, repo, p, url).await?;
+            return Err(Error::Invalid(format!(
+                "pending merge would settle as {action:?}; retry drop afterwards"
+            )));
+        }
+        if !snapshot.train.cars.iter().any(|car| car.pr == pr) {
+            return Ok(false);
+        }
+        if crate::progress::record_exists(bus, repo, pr).await? {
+            return Err(Error::Invalid(
+                "train car has a landing record or its state is unavailable".into(),
+            ));
+        }
+        return Ok(true);
+    }
     let lock = LandLock::acquire(bus, repo, "train drop", std::time::Duration::ZERO).await?;
     let result = async {
         let mut snapshot = read(bus, repo).await?;
@@ -2788,17 +2795,6 @@ pub async fn drop_car<G: crate::exec::Gh>(
                     "train deferred while GitHub is on hold".into(),
                 ));
             }
-            if dry_run && p.op != Operation::Merge {
-                return Err(Error::Invalid(
-                    "pending departure would finish; retry drop afterwards".into(),
-                ));
-            }
-            if dry_run {
-                let (action, _, _) = merge_decision(gh, settings, repo, p, url).await?;
-                return Err(Error::Invalid(format!(
-                    "pending merge would settle as {action:?}; retry drop afterwards"
-                )));
-            }
             resume(gh, settings, bus, repo, &lock, &mut snapshot, url).await?;
             return Err(Error::Invalid(
                 "pending merge reconciled or waiting; retry drop afterwards".into(),
@@ -2808,7 +2804,7 @@ pub async fn drop_car<G: crate::exec::Gh>(
             return Ok(false);
         };
         check_removal(bus, repo, pr, &lock).await?;
-        if !dry_run {
+        {
             snapshot.train.cars.remove(index);
             for car in &mut snapshot.train.cars[index..] {
                 car.rebuild = true;

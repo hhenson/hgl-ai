@@ -696,10 +696,14 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 }
                 Some(TrainCmd::Drop { repo, pr }) => {
                     let url = cfg.github.clone_url_for(&repo);
-                    if !hgl_ai_gh::train::drop_car(&gh, &s, &bus, &repo, pr, &url, dry_run)
-                        .await
-                        .map_err(train_error)?
-                    {
+                    let dropped = if dry_run {
+                        hgl_ai_gh::train::drop_car(&ReadOnly(gh), &s, &bus, &repo, pr, &url, true)
+                            .await
+                    } else {
+                        hgl_ai_gh::train::drop_car(&gh, &s, &bus, &repo, pr, &url, false).await
+                    }
+                    .map_err(train_error)?;
+                    if !dropped {
                         return Err(NotReady(format!("{repo}#{pr} is not in the train")).into());
                     }
                     println!(

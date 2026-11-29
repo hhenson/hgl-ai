@@ -1663,6 +1663,167 @@ async fn failed_car_finishes_removal_if_gate_changes_after_comment() {
 }
 
 #[tokio::test]
+async fn inactive_changed_head_with_deleted_branch_leaves_in_live_and_dry_run() {
+    for state in ["closed", "draft", "merged"] {
+        let Some(h) = hub() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", dir.path().join("none"))
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().into()
+        };
+        git(&["init", "-q", "--template=", "-b", "main"]);
+        std::fs::write(dir.path().join("file"), "old").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "old"]);
+        let old = git(&["rev-parse", "HEAD"]);
+        std::fs::write(dir.path().join("file"), "new").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "new"]);
+        let new = git(&["rev-parse", "HEAD"]);
+        let b = bus(&h).await;
+        let mut s = settings();
+        s.repos.push("alpha".into());
+        s.gates.entry("alpha".into()).or_default().train = true;
+        let pr = serde_json::json!({"number":7,"state":if state == "draft" {"open"} else {"closed"},"merged":state=="merged","merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":new,"ref":"deleted"},"base":{"ref":"main"},"draft":state=="draft"}).to_string();
+        let main = serde_json::json!({"object":{"sha":new}}).to_string();
+        let mut batch = serde_json::json!({"data":{"rateLimit":{"remaining":4900}}});
+        for i in 0..s.repos.len() {
+            batch["data"][format!("r{i}")] = serde_json::json!({"pullRequests":{"nodes":[]}});
+        }
+        let gh = FakeGh::default()
+            .on("pulls/7", &pr)
+            .on("git/ref/heads/main", &main)
+            .on("api graphql", &batch.to_string());
+        let lock = LandLock::acquire(&b, "alpha", "setup", Duration::ZERO)
+            .await
+            .unwrap();
+        let mut snap = train::read(&b, "alpha").await.unwrap();
+        for n in [7, 8] {
+            snap.train.cars.push(train::Car {
+                pr: n,
+                own: old.clone(),
+                head: old.clone(),
+                ready_at: "20261129T000000Z".into(),
+                ahead: None,
+                merge: None,
+                asked: None,
+                asked_at: None,
+                review_asked: None,
+                rebuild: false,
+                unproven: false,
+                tool_merges: vec![],
+            });
+        }
+        train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+        lock.release().await;
+        let dry = train::step(&gh, &s, &b, "alpha", dir.path().to_str().unwrap(), true)
+            .await
+            .unwrap();
+        assert!(
+            dry.contains(&"#7: would leave (inactive)".to_string()),
+            "{state}: {dry:?}"
+        );
+        let lock = LandLock::acquire(&b, "alpha", "live", Duration::ZERO)
+            .await
+            .unwrap();
+        let mut snap = train::read(&b, "alpha").await.unwrap();
+        let lines = train::step_existing(
+            &gh,
+            &s,
+            &b,
+            "alpha",
+            &lock,
+            &mut snap,
+            &AllowMerge,
+            &[],
+            dir.path().to_str().unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(lines, ["#7: left (inactive)"]);
+        assert_eq!(snap.train.cars.len(), 1);
+        assert_eq!(snap.train.cars[0].rebuild, state != "merged");
+        lock.release().await;
+    }
+}
+
+#[tokio::test]
+async fn dry_runs_do_not_acquire_the_landing_lock() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos.push("alpha".into());
+    s.gates.entry("alpha".into()).or_default().train = true;
+    let head = "a".repeat(40);
+    let pr = serde_json::json!({"number":7,"state":"closed","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"deleted"},"base":{"ref":"main"},"draft":false}).to_string();
+    let gh = crate::exec::ReadOnly(FakeGh::default().on("pulls/7", &pr));
+    let lock = LandLock::acquire(&b, "alpha", "held by live landing", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    snap.train.cars.push(train::Car {
+        pr: 7,
+        own: head.clone(),
+        head: head.clone(),
+        ready_at: "20261129T000000Z".into(),
+        ahead: None,
+        merge: None,
+        asked: None,
+        asked_at: None,
+        review_asked: None,
+        rebuild: false,
+        unproven: false,
+        tool_merges: vec![],
+    });
+    snap.train.pending = Some(train::Pending {
+        op: train::Operation::Merge,
+        pr: 7,
+        from: head,
+        to: "b".repeat(40),
+        notes: vec![],
+        result: None,
+        tree: Some("c".repeat(40)),
+        at: Some(hgl_ai_proto::utc_now_stamp()),
+        refused: false,
+    });
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    let before = b.state_get("train.alpha").await.unwrap().unwrap();
+    let lines = train::step(&gh, &s, &b, "alpha", "unused", true)
+        .await
+        .unwrap();
+    assert_eq!(lines, ["#7: would settle RetireInactive"]);
+    let error = train::drop_car(&gh, &s, &b, "alpha", 7, "unused", true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("RetireInactive"), "{error}");
+    lock.confirm("test lock remains held").await.unwrap();
+    assert_eq!(
+        b.state_get("train.alpha").await.unwrap().unwrap().revision,
+        before.revision
+    );
+    assert!(!gh.0.calls().iter().any(|c| c.contains("-X POST")));
+    snap.train.pending = None;
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    assert!(
+        train::drop_car(&gh, &s, &b, "alpha", 7, "unused", true)
+            .await
+            .unwrap()
+    );
+    lock.confirm("test lock remains held").await.unwrap();
+    lock.release().await;
+}
+
+#[tokio::test]
 async fn inactive_middle_car_leaves_and_followers_rebuild() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
