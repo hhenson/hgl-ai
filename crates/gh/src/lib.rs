@@ -21,6 +21,7 @@
 //! | [`verdict`] | `gh approve`, `gh sendback`: the controller's verdict on an exact head |
 
 pub mod backlog;
+pub mod batch;
 pub mod bot;
 pub mod bot_request;
 pub mod builds;

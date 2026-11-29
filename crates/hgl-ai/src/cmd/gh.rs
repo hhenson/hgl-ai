@@ -9,7 +9,7 @@ use hgl_ai_gh::exec::{GhCli, ReadOnly};
 use hgl_ai_gh::gate::GateBuilds;
 use hgl_ai_gh::gate::{Kind, Opts};
 use hgl_ai_gh::land::{LandOpts, Landing};
-use hgl_ai_gh::{Settings, coord, land, pins, release, tap, tier, verdict};
+use hgl_ai_gh::{Settings, batch, coord, land, pins, release, tap, tier, verdict};
 use hgl_ai_proto::Seat;
 
 use super::{Ctx, EXIT_OK, NotReady};
@@ -56,6 +56,15 @@ enum Cmd {
     /// Land a pull request: the gate until it decides, then `main`, `landed.log`, notes and pins.
     /// A pull request an earlier attempt merged has the steps it left finished.
     Land(LandArgs),
+    /// Open or rebuild a draft for batch review.
+    Batch {
+        #[arg(long, global = true)]
+        dry_run: bool,
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        cmd: BatchCmd,
+    },
     /// Build the landing train, or inspect or drop a car.
     Train {
         /// Repository to advance.
@@ -92,6 +101,23 @@ enum TrainCmd {
     Status { repo: String },
     /// Remove a car and mark following cars for rebuild.
     Drop { repo: String, pr: u64 },
+}
+
+#[derive(clap::Subcommand)]
+enum BatchCmd {
+    /// Merge three to five tier 2 candidates into a draft PR for review.
+    Open {
+        repo: String,
+        #[arg(required = true, value_name = "PR@HEAD", num_args = 3..=5)]
+        members: Vec<batch::MemberHead>,
+    },
+    /// Send back a member with findings at its exact head and rebuild the draft.
+    Drop {
+        repo: String,
+        batch: u64,
+        #[arg(value_name = "PR@HEAD")]
+        member: batch::MemberHead,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -442,6 +468,18 @@ fn train_error(e: hgl_ai_gh::Error) -> anyhow::Error {
     }
 }
 
+fn batch_error(e: hgl_ai_gh::Error) -> anyhow::Error {
+    use hgl_ai_gh::Error;
+    match e {
+        Error::Bus(b) => b.into(),
+        Error::Invalid(msg) | Error::Hold(msg) => NotReady(msg).into(),
+        Error::Locked(_) | Error::LeaseLost(_) => {
+            NotReady("batch deferred; retry the operation".into()).into()
+        }
+        _ => anyhow::anyhow!("batch operation failed; check GitHub access and repository state"),
+    }
+}
+
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     use hgl_ai_gh::tasks::inbox_watch;
 
@@ -511,7 +549,10 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let s = Settings::from_config(&cfg)?;
     let gh = if matches!(args.cmd.as_ref(), Cmd::Bot { .. }) {
         GhCli::default()
-    } else if matches!(*args.cmd, Cmd::Coord { .. } | Cmd::Train { .. }) {
+    } else if matches!(
+        *args.cmd,
+        Cmd::Coord { .. } | Cmd::Train { .. } | Cmd::Batch { .. }
+    ) {
         // The coordinator can deliver durable alerts even when GitHub auth fails.
         configured_gh(&cfg)?
     } else {
@@ -676,6 +717,69 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             crossing::run(ctx, &cfg, &s, &gh, crossing::Operation::Once(a)).await
         }
         Cmd::Land(a) => crossing::run(ctx, &cfg, &s, &gh, crossing::Operation::Land(a)).await,
+        Cmd::Batch { dry_run, json, cmd } => {
+            let me = std::env::var("HGL_AI_SEAT").ok();
+            if !dry_run && me.as_deref() != Some(s.controller.as_str()) {
+                return Err(NotReady("batch writes require the controller seat".into()).into());
+            }
+            let bus = Bus::connect(&cfg).await?;
+            let (repo, result) = match cmd {
+                BatchCmd::Open { repo, members } => {
+                    let result = batch::open(&gh, &s, &bus, &repo, members, dry_run).await;
+                    (repo, result)
+                }
+                BatchCmd::Drop {
+                    repo,
+                    batch,
+                    member,
+                } => {
+                    let result = batch::drop(&gh, &s, &bus, &repo, batch, &member, dry_run).await;
+                    (repo, result)
+                }
+            };
+            let batch = result.map_err(batch_error)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "dry_run": dry_run, "batch": batch.id, "repo": repo,
+                        "main": batch.main, "tip": batch.tip, "members": batch.members,
+                        "draft_pr": batch.draft_pr, "omitted": batch.omitted,
+                    "carry_candidate": batch.carry_candidate(),
+                        "reviewer_families": batch.reviewer_families,
+                    })
+                );
+            } else {
+                let draft = batch
+                    .draft_pr
+                    .map(|pr| format!(" draft #{pr}"))
+                    .unwrap_or_default();
+                let prefix = if dry_run { "would prepare " } else { "" };
+                println!(
+                    "{prefix}{}{draft} at {} from {}",
+                    batch.title(),
+                    batch.tip,
+                    batch.main
+                );
+                if !batch.omitted.is_empty() {
+                    println!("omitted PRs {:?}", batch.omitted);
+                }
+                if !batch.dropped.is_empty() {
+                    if batch.carry_candidate() {
+                        println!("clean verdicts can carry after CI passes on this tip");
+                    } else {
+                        println!("the rebuilt tip requires a fresh review");
+                    }
+                }
+                let families = batch
+                    .reviewer_families
+                    .iter()
+                    .map(|f| f.as_str())
+                    .collect::<Vec<_>>();
+                println!("independent reviewer families {}", families.join(", "));
+            }
+            Ok(EXIT_OK)
+        }
         Cmd::ApproveAndMerge {
             repo,
             pr,

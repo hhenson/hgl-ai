@@ -1,0 +1,211 @@
+//! Build integration commits in a disposable bare Git repository.
+use std::collections::BTreeSet;
+
+use crate::train::history::{run, success, success_authenticated};
+use crate::{Result, invalid};
+
+use super::Member;
+
+pub(super) struct Git(tempfile::TempDir);
+
+pub(super) struct Changes {
+    pub paths: BTreeSet<Vec<u8>>,
+    pub lines: u64,
+}
+
+impl Git {
+    pub async fn fetch(
+        url: &str,
+        main: &str,
+        members: &[Member],
+        token: Option<&str>,
+    ) -> Result<Self> {
+        let dir = tempfile::tempdir().map_err(|_| invalid("could not create batch Git scratch"))?;
+        let path = dir.path();
+        success(
+            path,
+            &[
+                "init",
+                "--bare",
+                "--quiet",
+                "--template=",
+                "--object-format=sha1",
+            ],
+            None,
+        )
+        .await?;
+        let mut args = vec![
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-auto-gc",
+            "--",
+            url,
+            main,
+        ];
+        args.extend(members.iter().map(|m| m.head.as_str()));
+        success_authenticated(path, &args, None, token).await?;
+        Ok(Self(dir))
+    }
+
+    pub async fn integrate(
+        &self,
+        batch: u64,
+        main: &str,
+        members: &[Member],
+    ) -> Result<(String, Vec<Member>)> {
+        let path = self.0.path();
+        let mut tip = main.to_string();
+        let mut included: Vec<Member> = Vec::new();
+        let mut lines = 0u64;
+        for member in members {
+            if self.ancestor(&member.head, &tip).await? {
+                continue;
+            }
+            let merged = run(
+                path,
+                &[
+                    "merge-tree",
+                    "--write-tree",
+                    "--no-messages",
+                    &tip,
+                    &member.head,
+                ],
+                Some(&tip),
+            )
+            .await?;
+            let tree = match merged.status.code() {
+                Some(0) => sha(&merged.stdout)?,
+                Some(1) => continue,
+                _ => return Err(invalid("could not merge batch member")),
+            };
+            for previous in &included {
+                if self.ancestor(&previous.head, &member.head).await? {
+                    return Err(invalid("a batch member contains another member's head"));
+                }
+            }
+            lines = lines.saturating_add(self.member_changes(main, member).await?.lines);
+            if lines > 1_500 {
+                return Err(invalid("batch exceeds 1,500 changed lines"));
+            }
+            let message = format!("Batch {batch}: merge #{}", member.pr);
+            let commit = run(
+                path,
+                &[
+                    "commit-tree",
+                    &tree,
+                    "-p",
+                    &tip,
+                    "-p",
+                    &member.head,
+                    "-m",
+                    &message,
+                ],
+                None,
+            )
+            .await?;
+            if !commit.status.success() {
+                return Err(invalid("could not create batch merge commit"));
+            }
+            tip = sha(&commit.stdout)?;
+            included.push(member.clone());
+        }
+        Ok((tip, included))
+    }
+
+    pub async fn member_changes(&self, main: &str, member: &Member) -> Result<Changes> {
+        let bases = run(
+            self.0.path(),
+            &["merge-base", "--all", main, &member.head],
+            None,
+        )
+        .await?;
+        if !bases.status.success() {
+            return Err(invalid("could not find a batch member's merge base"));
+        }
+        let base = sha(&bases.stdout)?;
+        self.changes(&base, &member.head).await
+    }
+
+    pub async fn changes(&self, from: &str, to: &str) -> Result<Changes> {
+        let args = [
+            "diff",
+            "--numstat",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-z",
+            from,
+            to,
+            "--",
+        ];
+        let out = run(self.0.path(), &args, None).await?;
+        if !out.status.success() {
+            return Err(invalid("could not read batch changes"));
+        }
+        let mut paths = BTreeSet::new();
+        let mut lines = 0u64;
+        let records = out.stdout.split_inclusive(|b| *b == 0);
+        for record in records {
+            let record = record.strip_suffix(&[0]).ok_or_else(invalid_stat)?;
+            let mut fields = record.splitn(3, |b| *b == b'\t');
+            for _ in 0..2 {
+                let field = fields.next().ok_or_else(invalid_stat)?;
+                if field != b"-" {
+                    let count = std::str::from_utf8(field)
+                        .ok()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .ok_or_else(invalid_stat)?;
+                    lines = lines.saturating_add(count);
+                }
+            }
+            paths.insert(
+                fields
+                    .next()
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(invalid_stat)?
+                    .into(),
+            );
+        }
+        Ok(Changes { paths, lines })
+    }
+
+    async fn ancestor(&self, ancestor: &str, head: &str) -> Result<bool> {
+        match run(
+            self.0.path(),
+            &["merge-base", "--is-ancestor", ancestor, head],
+            None,
+        )
+        .await?
+        .status
+        .code()
+        {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(invalid("could not check batch commit ancestry")),
+        }
+    }
+
+    pub async fn push(
+        &self,
+        url: &str,
+        branch: &str,
+        before: &str,
+        tip: &str,
+        token: Option<&str>,
+    ) -> Result<()> {
+        crate::train::history::push_with_lease(self.0.path(), url, branch, before, tip, token).await
+    }
+}
+
+fn invalid_stat() -> crate::Error {
+    invalid("could not read a batch change record")
+}
+
+fn sha(bytes: &[u8]) -> Result<String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid("invalid Git object ID"))?;
+    let sha = text.trim_end();
+    hgl_ai_proto::check_head(sha).map_err(|_| invalid("expected one Git object ID"))?;
+    Ok(sha.into())
+}
