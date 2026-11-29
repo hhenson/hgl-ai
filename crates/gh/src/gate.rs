@@ -274,7 +274,7 @@ pub fn latest_checks(pages: &[Value]) -> Vec<CheckRun> {
 }
 
 /// GitHub's first comparison page lists at most this many files.
-pub(crate) const COMPARE_FILE_LIMIT: usize = 300;
+pub const COMPARE_FILE_LIMIT: usize = 300;
 
 /// Files of a comparison; a list at the API limit may have been truncated.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

@@ -2,8 +2,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::Instant;
 
+use crate::cmd::precheck::judgement::Coordinator;
 use hgl_ai_config::Config;
 use hgl_ai_gh::exec::{Output, ReadOnly};
+use hgl_ai_gh::routing::{CheckRequest, Judgement, JudgementResult, ready_digest};
 use hgl_ai_proto::Family;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -58,10 +60,10 @@ async fn seed(b: &Bus) -> u64 {
     b.precheck_rules_set(&rules.to_string(), 0).await.unwrap()
 }
 
-fn pull(head: &str, base: &str) -> String {
+fn pull(head: &str, base: &str, changed_files: usize) -> String {
     json!({
         "number": 7, "state": "open", "head": { "sha": head },
-        "base": { "sha": base, "ref": "main" }, "changed_files": 1
+        "base": { "sha": base, "ref": "main" }, "changed_files": changed_files
     })
     .to_string()
 }
@@ -122,12 +124,19 @@ struct ScriptedGh {
     change_kind: Change,
     change_before_request: bool,
     fail_pull: Option<usize>,
+    pr_base: Option<(&'static str, usize)>,
+    comparison: Option<String>,
 }
 
 impl Gh for ScriptedGh {
     async fn exec(&self, args: Vec<String>, _input: Option<Vec<u8>>) -> hgl_ai_gh::Result<Output> {
         let path = args.last().expect("GitHub endpoint");
         let changed = self.change.load(SeqCst);
+        let main = if changed && matches!(self.change_kind, Change::Main) {
+            MOVED
+        } else {
+            MAIN_SHA
+        };
         let stdout = if path.ends_with("/pulls/7") {
             let read = self.reads.fetch_add(1, SeqCst) + 1;
             if self.fail_pull == Some(read) {
@@ -142,15 +151,18 @@ impl Gh for ScriptedGh {
             } else {
                 HEAD
             };
-            pull(head, MAIN_SHA)
+            let (base, count) = self.pr_base.unwrap_or((MAIN_SHA, 1));
+            pull(head, base, count)
         } else if path.ends_with("/git/ref/heads/main") {
-            let sha = if changed && matches!(self.change_kind, Change::Main) {
-                MOVED
-            } else {
-                MAIN_SHA
-            };
-            json!({"object":{"sha":sha}}).to_string()
-        } else if path.ends_with(&format!("/compare/{MAIN_SHA}...{HEAD}?per_page=1")) {
+            json!({"object":{"sha":main}}).to_string()
+        } else if path.ends_with(&format!("/compare/{main}...{HEAD}?per_page=1")) {
+            if let Some(response) = &self.comparison {
+                return Ok(Output {
+                    ok: true,
+                    stdout: response.clone(),
+                    ..Output::default()
+                });
+            }
             json!({"files": [{"filename": "crates/main.rs", "additions": 1, "deletions": 0,
                 "patch": "@@ -0,0 +1 @@\n+write state"}]})
             .to_string()
@@ -346,12 +358,16 @@ async fn judgement_discards_findings_after_a_head_or_main_change() {
         assert_eq!(runs["runs"][0]["verdict"], Value::Null);
         assert_eq!(runs["runs"][0]["findings"], json!([]));
         assert_eq!(runs["runs"][0]["tokens"]["input"], 42);
-        assert!(
-            evaluate(&gh, &b, &s, &request(), &models, &runner)
-                .await
-                .is_err()
-        );
-        assert_eq!(runner.calls.load(SeqCst), 1);
+        let next = evaluate(&gh, &b, &s, &request(), &models, &runner).await;
+        if matches!(change_kind, Change::Main) {
+            let next = next.unwrap();
+            assert_eq!(next.runs[0].main, MOVED);
+            assert_eq!(next.runs[0].status, RunStatus::Complete);
+            assert_eq!(runner.calls.load(SeqCst), 2);
+        } else {
+            assert!(next.is_err());
+            assert_eq!(runner.calls.load(SeqCst), 1);
+        }
     }
 }
 
@@ -471,16 +487,8 @@ async fn bus(hub: &Hub) -> Bus {
     bus
 }
 
-#[tokio::test]
-async fn shadow_request_survives_restart_and_only_enforcing_runs_return_findings() {
-    use crate::cmd::precheck::judgement::Coordinator;
-    use hgl_ai_gh::routing::{CheckRequest, Judgement, JudgementResult, ready_digest};
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    let version = seed(&b).await;
-    let s = settings();
-    let gh = ReadOnly(ScriptedGh::default());
-    let req = CheckRequest {
+fn check_request(version: u64) -> CheckRequest {
+    CheckRequest {
         seq: 17,
         repo: "alpha".into(),
         pr: 7,
@@ -492,7 +500,114 @@ async fn shadow_request_survives_restart_and_only_enforcing_runs_return_findings
             1,
             &format!("[codex] Ready: alpha#7 at {HEAD}\ntrusted evidence"),
         ),
+    }
+}
+
+#[tokio::test]
+async fn judgement_uses_current_main_when_pr_base_and_count_lag() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let req = check_request(seed(&b).await);
+    let s = settings();
+    let gh = ReadOnly(ScriptedGh {
+        pr_base: Some((MOVED, 9)),
+        ..Default::default()
+    });
+    let enforcing = Coordinator::for_test(models(&["terra"]), false, FakeRunner::new());
+    assert!(
+        matches!(enforcing.check(&gh, &b, &s, req.clone()).await.unwrap(),
+        JudgementResult::Finished(f) if f.contains_key("PC-10"))
+    );
+
+    let shadow = Coordinator::for_test(models(&["hydrogen"]), true, FakeRunner::new());
+    shadow.check(&gh, &b, &s, req).await.unwrap();
+    shadow.shadow_pass(&gh, &b, &s).await.unwrap();
+    assert!(b.state_get("precheck.shadow.17").await.unwrap().is_none());
+    let keys = b.state_keys("precheck.judgement.").await.unwrap();
+    assert_eq!(keys.len(), 2);
+    for key in keys {
+        let record = b.state_get(&key).await.unwrap().unwrap();
+        let run: Run = serde_json::from_str(&record.value).unwrap();
+        assert_eq!(run.main, MAIN_SHA);
+        assert_eq!(run.status, RunStatus::Complete);
+    }
+}
+
+#[tokio::test]
+async fn lagging_pr_file_count_cannot_prove_a_capped_comparison_complete() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    seed(&bus).await;
+    let limit = hgl_ai_gh::gate::COMPARE_FILE_LIMIT;
+    let files: Vec<_> = (0..limit)
+        .map(|i| {
+            json!({
+                "filename": format!("src/{i}.rs"), "additions": 0, "deletions": 0
+            })
+        })
+        .collect();
+    let gh = ReadOnly(ScriptedGh {
+        pr_base: Some((MOVED, limit)),
+        comparison: Some(json!({"files": files}).to_string()),
+        ..Default::default()
+    });
+    let req = Request {
+        dry_run: true,
+        ..request()
     };
+    let error = evaluate(
+        &gh,
+        &bus,
+        &settings(),
+        &req,
+        &models(&["terra"]),
+        &FakeRunner::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.is::<UnusableEvidence>());
+}
+
+#[tokio::test]
+async fn shadow_acknowledges_unusable_evidence_without_another_read() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let req = check_request(seed(&b).await);
+    let s = settings();
+    let shadow = Coordinator::for_test(models(&["hydrogen"]), true, FakeRunner::new());
+    for comparison in [
+        json!({"files":[]}).to_string(),
+        "x".repeat(MAX_RESPONSE + 1),
+    ] {
+        let gh = ReadOnly(ScriptedGh {
+            comparison: Some(comparison),
+            ..Default::default()
+        });
+        shadow.check(&gh, &b, &s, req.clone()).await.unwrap();
+        assert!(b.state_get("precheck.shadow.17").await.unwrap().is_some());
+        shadow.shadow_pass(&gh, &b, &s).await.unwrap();
+        assert!(b.state_get("precheck.shadow.17").await.unwrap().is_none());
+        let reads = gh.0.reads.load(SeqCst);
+        assert!(reads > 0);
+        shadow.shadow_pass(&gh, &b, &s).await.unwrap();
+        assert_eq!(gh.0.reads.load(SeqCst), reads);
+    }
+    assert!(
+        b.state_keys("precheck.judgement.")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn shadow_request_survives_restart_and_only_enforcing_runs_return_findings() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let version = seed(&b).await;
+    let s = settings();
+    let gh = ReadOnly(ScriptedGh::default());
+    let req = check_request(version);
     let producer = Coordinator::for_test(models(&["terra", "hydrogen"]), true, FakeRunner::new());
     assert!(
         matches!(producer.check(&gh,&b,&s,req.clone()).await.unwrap(),JudgementResult::Finished(f) if f.is_empty())

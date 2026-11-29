@@ -74,7 +74,7 @@ impl<R: Runner> Coordinator<R> {
         }
         let unusable = error.is::<evaluate::UnusableEvidence>()
             || matches!(github, Some(hgl_ai_gh::Error::ResponseTooLarge));
-        if error.is::<evaluate::Obsolete>() || (!self.shadow && unusable) {
+        if error.is::<evaluate::Obsolete>() || unusable {
             return Ok(JudgementResult::Finished(Default::default()));
         }
         tracing::warn!(pr = request.pr, "judgement unavailable for this Ready");

@@ -330,15 +330,20 @@ fn matches_request(revision: &Revision, req: &Request<'_>) -> bool {
         && pull.head.sha.eq_ignore_ascii_case(req.head)
 }
 
+async fn revision_matches(gh: &impl Gh, full: &str, req: &Request<'_>, main: &str) -> Result<bool> {
+    let current = revision(gh, full, req.pr).await?;
+    Ok(current.main == main && matches_request(&current, req))
+}
+
 async fn snapshot_matches(
     gh: &impl Gh,
     full: &str,
     req: &Request<'_>,
     authors: &[String],
-    original: &Revision,
+    main: &str,
     selected: &Comment,
 ) -> Result<bool> {
-    if revision(gh, full, req.pr).await? != *original {
+    if !revision_matches(gh, full, req, main).await? {
         return Ok(false);
     }
     Ok(ready_at(gh, full, req, authors).await?.as_ref() == Some(selected))
@@ -685,13 +690,16 @@ pub(super) async fn evaluate_at(
     if expected.is_some_and(|e| e.main != *main) {
         return Ok(report);
     }
-    if !original.pull.base.sha.eq_ignore_ascii_case(main) {
-        // The separate PR and ref reads can straddle an update to main.
-        return Err(invalid("PR base and main ref disagree"));
-    }
     let compare = format!("repos/{full}/compare/{main}...{head}?per_page=1");
     let Comparison { files } = decode(&gh.read_bounded(&compare, false, MAX_RESPONSE).await?)?;
-    if files.len() != original.pull.changed_files || files.iter().any(|f| !f.complete()) {
+    // The PR file count describes its cached base. For a newer main, the first
+    // comparison page is complete only below GitHub's file limit.
+    let complete_list = if original.pull.base.sha.eq_ignore_ascii_case(main) {
+        files.len() == original.pull.changed_files
+    } else {
+        files.len() < hgl_ai_gh::gate::COMPARE_FILE_LIMIT
+    };
+    if !complete_list || files.iter().any(|f| !f.complete()) {
         return Err(UnusableEvidence("incomplete comparison for judgement pre-check").into());
     }
     let evidence: Vec<_> = files
@@ -736,7 +744,7 @@ pub(super) async fn evaluate_at(
     }) {
         return Err(revised());
     }
-    if revision(gh, &full, req.pr).await? != original {
+    if !revision_matches(gh, &full, req, main).await? {
         return Err(revised());
     }
     if req.dry_run {
@@ -776,7 +784,7 @@ pub(super) async fn evaluate_at(
             Err(e) => return Err(lift(e)),
         };
         let result = async {
-            if !snapshot_matches(gh, &full, req, authors, &original, &ready).await? {
+            if !snapshot_matches(gh, &full, req, authors, main, &ready).await? {
                 return Err(revised());
             }
             if let Some(prior) = existing(bus, &key).await? {
@@ -784,7 +792,7 @@ pub(super) async fn evaluate_at(
             }
             lease.confirm("judgement model").await.map_err(lift)?;
             let reply = runner.run(model, &input).await;
-            if snapshot_matches(gh, &full, req, authors, &original, &ready).await? {
+            if snapshot_matches(gh, &full, req, authors, main, &ready).await? {
                 run.finish(reply, &rules);
             } else {
                 run.tokens = reply.tokens;
