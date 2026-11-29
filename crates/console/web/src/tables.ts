@@ -264,8 +264,10 @@ export function runOut(usedPct: number, resetsMs: number | null, window: string,
   const elapsed = winMs - (resetsMs - observedMs);
   if (elapsed < winMs / 20) return { level: "unknown", projected: null, outAt: null, text: "too early in the window to judge" };
   const rate = usedPct / elapsed;
-  const projected = Math.round(usedPct + rate * Math.max(0, resetsMs - observedMs));
-  if (rate > 0 && projected > 100) {
+  // Decided on the projection as it is; rounded only to show (100.45 is over, and shows so).
+  const exact = usedPct + rate * Math.max(0, resetsMs - observedMs);
+  const projected = exact > 100 && Math.round(exact) <= 100 ? Math.ceil(exact * 10) / 10 : Math.round(exact);
+  if (rate > 0 && exact > 100) {
     const outAt = observedMs + (100 - usedPct) / rate;
     const left = outAt - now;
     return {
@@ -275,7 +277,7 @@ export function runOut(usedPct: number, resetsMs: number | null, window: string,
       text: `on pace for ${projected}%: runs out ${left > 0 ? `in about ${span(left / 60000)}` : "about now"}, ${span((resetsMs - outAt) / 60000)} before the reset`,
     };
   }
-  return { level: projected >= 80 ? "watch" : "ok", projected, outAt: null, text: `on pace for ${projected}% by the reset` };
+  return { level: exact >= 80 ? "watch" : "ok", projected, outAt: null, text: `on pace for ${projected}% by the reset` };
 }
 
 /** How a limit reads, from its unrounded percent used and its risk: `none` is no forecast

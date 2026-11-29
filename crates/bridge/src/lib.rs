@@ -251,17 +251,23 @@ struct SeatRt {
 /// Marks of turns started, for [`TurnMark`].
 static MARKS: AtomicU64 = AtomicU64::new(0);
 
-/// A seat's running turn as the heartbeat shows it: set when made, cleared when dropped
-/// (with the [`Running`] that holds it), unless a later turn has replaced it. Either way
-/// the host record is written again at once.
-struct TurnMark {
+/// A seat's running turn as the heartbeat shows it: made by the turn itself once its task
+/// is validated, its tree prepared and its turn lock held, right before the runtime starts
+/// (so a note the tree rejects, or a turn lock held elsewhere, never shows as running);
+/// cleared when the turn drops it, unless a later turn has replaced it. Either way the host
+/// record is written again at once.
+pub(crate) struct TurnMark {
     seat: Arc<SeatRt>,
     id: u64,
     beat: Arc<tokio::sync::Notify>,
 }
 
 impl TurnMark {
-    fn new(seat: &Arc<SeatRt>, target: &Target, beat: &Arc<tokio::sync::Notify>) -> TurnMark {
+    pub(crate) fn new(
+        seat: &Arc<SeatRt>,
+        target: &Target,
+        beat: &Arc<tokio::sync::Notify>,
+    ) -> TurnMark {
         let id = MARKS.fetch_add(1, Ordering::Relaxed);
         let (task, review) = match target {
             Target::Inbox => (None, false),
@@ -376,8 +382,6 @@ struct Running<D> {
     stop: watch::Sender<Stop>,
     handle: JoinHandle<TurnOut>,
     slot: TreeSlot,
-    /// Shows the turn in the host record while it is held.
-    _mark: TurnMark,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1261,9 +1265,7 @@ impl<B: BusApi> Bridge<B> {
             slot: slot.clone(),
         };
         let handle = tokio::spawn(self.clone().turn(job));
-        let mark = TurnMark::new(seat, &target, &self.beat_now);
         Some(Running {
-            _mark: mark,
             target,
             start,
             deliveries: Arc::new(Mutex::new(group)),

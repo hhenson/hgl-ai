@@ -442,6 +442,61 @@ async fn a_viewer_consumer_on_trees_is_found_and_retired() {
     );
 }
 
+/// Cleanups running at once (two hosts' `server install`, an `init`) each list the viewer's
+/// consumers on `HGL_TREES` and delete them: one another deleted first is done, not a
+/// failure (JetStream 10014; r5 on #230, the #192 pattern). Every one is retired and no
+/// cleanup fails (two deletes in flight at once may both be answered as done).
+#[tokio::test]
+async fn concurrent_cleanups_retire_every_viewer_consumer() {
+    let Some(hub) = Hub::start() else { return };
+    let admin = hub.bus("hub-admin").await;
+    admin.provision().await.unwrap();
+    let admin_js = async_nats::jetstream::new(hub.raw("hub-admin").await);
+    let trees = admin_js.get_stream("KV_HGL_TREES").await.unwrap();
+    for i in 0..20 {
+        trees
+            .create_consumer(async_nats::jetstream::consumer::push::Config {
+                name: Some(format!("page{i}")),
+                deliver_subject: format!("{}.p{i}", hgl_ai_proto::VIEWER_INBOX),
+                filter_subject: "$KV.HGL_TREES.>".into(),
+                inactive_threshold: Duration::from_secs(30),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let mut cleanups = Vec::new();
+    for _ in 0..4 {
+        let js = async_nats::jetstream::new(hub.raw("hub-admin").await);
+        cleanups.push(tokio::spawn(async move {
+            hgl_ai_install::hub::retire_viewer_consumers(&js).await
+        }));
+    }
+    let mut retired = Vec::new();
+    for c in cleanups {
+        retired.extend(
+            c.await
+                .unwrap()
+                .expect("no cleanup fails on one already retired"),
+        );
+    }
+    retired.sort();
+    retired.dedup();
+    let mut want: Vec<String> = (0..20).map(|i| format!("KV_HGL_TREES/page{i}")).collect();
+    want.sort();
+    assert_eq!(
+        retired, want,
+        "every one named by a cleanup that deleted it"
+    );
+    let seat_js = async_nats::jetstream::new(hub.raw("build-1").await);
+    assert!(
+        hgl_ai_install::hub::lasting_consumers(&seat_js)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// What subjects cannot stop: a `durable_name` or a long `inactive_threshold` in a filtered
 /// create's body. `doctor`'s listing, as a seat's hub user, finds both (docs/design.md §9).
 #[tokio::test]

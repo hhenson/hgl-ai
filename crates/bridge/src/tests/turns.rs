@@ -456,3 +456,48 @@ async fn the_host_record_shows_the_running_turn() {
     eventually("idle again", || turn().is_none()).await;
     stop(tx, j).await;
 }
+
+/// A turn that cannot run is never shown as running (r5 on #230): a note whose repository
+/// is a path, which the tree rejects, and an inbox note while the inbox's turn lock is held
+/// elsewhere leave the seat idle in every host record, and the runtime is never called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_that_cannot_run_is_never_shown_running() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let inbox = h.work().join("w1/_inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let held = crate::lock::FileLock::turn(&inbox.join(crate::lock::TURN_LOCK))
+        .unwrap()
+        .expect("the inbox's turn lock, held here");
+    let (tx, j) = h.start(&["w1"]);
+    eventually("advertised", || {
+        h.bus.last_host().is_some_and(|r| r.seats.len() == 1)
+    })
+    .await;
+    let mut bad = note(
+        Kind::Note,
+        "w1",
+        5,
+        "[claude] Note: a repository that is a path",
+    );
+    bad.repo = Some("../outside".into());
+    h.bus.push("w1", bad);
+    h.bus.push(
+        "w1",
+        Note::new(seat("claude"), seat("w1"), Kind::Note, "to the inbox"),
+    );
+    // Long enough for several beats, each of which would show a mark made too early.
+    let n = h.bus.host_records().len();
+    eventually("more heartbeats", || h.bus.host_records().len() >= n + 8).await;
+    let shown: Vec<_> = h
+        .bus
+        .host_records()
+        .into_iter()
+        .flat_map(|r| r.seats)
+        .filter_map(|s| s.turn)
+        .collect();
+    assert!(shown.is_empty(), "shown as running: {shown:?}");
+    assert!(h.calls("codex").is_empty(), "the runtime never ran");
+    drop(held);
+    stop(tx, j).await;
+}

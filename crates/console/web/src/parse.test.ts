@@ -43,6 +43,14 @@ describe("parsers", () => {
   it("reads landings newest first and tasks by issue", () => {
     const l = parseLanded("20261127T040000Z alpha #5 0123abcd\n20261128T010000Z beta #9 abcdef01\n");
     expect(l.map((x) => [x.repo, x.pr, x.sha])).toEqual([["beta", "#9", "abcdef01"], ["alpha", "#5", "0123abcd"]]);
+    // Only the four documented fields: a fifth (a title, a path) is never kept, and a line
+    // without them is skipped (r5 on #230).
+    const odd = parseLanded(
+      "20261127T040000Z alpha #5 0123abcd Bluebird title /home/bluebird\n" +
+        "not a landing at all\n20261127T040000Z alpha 5 0123abcd\n20261127T040000Z alpha #6 /home/bluebird\n" +
+        "yesterday alpha #7 0123abcd\n20261127T040000Z ../x #8 0123abcd\n",
+    );
+    expect(odd).toEqual([{ at: "20261127T040000Z", repo: "alpha", pr: "#5", sha: "0123abcd", line: "20261127T040000Z alpha #5 0123abcd" }]);
     const text = "alpha\t7\tsendback\tcontroller\tw1\t20261128T000000Z\nnot a line\n# tree\tshort\n";
     const t = parseTasks(text);
     expect(t.get("alpha#7")).toEqual({ kind: "sendback", sender: "controller", recipient: "w1", at: "20261128T000000Z" });
@@ -92,6 +100,15 @@ describe("parsers", () => {
     // 3h in, 50% used: 83% by the reset; watch.
     expect(runOut(50, now + 2 * H, "5h", now, now)).toMatchObject({ level: "watch", projected: 83 });
     expect(runOut(10, now + 2 * H, "5h", now, now)).toMatchObject({ level: "ok", projected: 17 });
+    // Decided before rounding (r5 on #230): 20.09% a fifth into a week is on pace for 100.45%,
+    // over the limit, so it runs out before the reset; it shows as 100.5%, not 100%.
+    const week = 7 * 24 * H;
+    const over = runOut(20.09, now + 0.8 * week, "week", now, now);
+    expect(over).toMatchObject({ level: "out", projected: 100.5 });
+    expect(over.outAt).not.toBeNull();
+    expect(over.text).toContain("runs out");
+    // Just under 80, unrounded: 79.6 is ok, though it would show as 80.
+    expect(runOut(15.92, now + 0.8 * week, "week", now, now)).toMatchObject({ level: "ok", projected: 80 });
     // The record's own time counts, not the page's: observed an hour ago.
     expect(runOut(30, now + 3 * H, "5h", now - H, now).outAt).toBe(now - H + (70 / 30) * H);
     expect(runOut(100, now + H, "5h", now, now).level).toBe("out");

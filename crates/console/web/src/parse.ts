@@ -132,17 +132,23 @@ export interface Landing {
   line: string;
 }
 
-/** `HGL_STATE/landed.log`, newest first: `<UTC> <repo> #<pr> <merge sha>`. */
+/** `HGL_STATE/landed.log`, newest first: `<UTC> <repo> #<pr> <merge sha>`. Only those four
+ *  fields are read, each checked; anything after them (a title, a path) is never kept, and
+ *  a line that does not have them is skipped. `line` is the four fields again. */
 export function parseLanded(text: string): Landing[] {
   const out: Landing[] = [];
-  for (const line of text.split("\n")) {
-    const w = line.trim().split(/\s+/);
-    if (!line.trim()) continue;
-    out.push(
-      w.length >= 4
-        ? { at: w[0], repo: w[1], pr: w[2], sha: w[3], line: line.trim() }
-        : { at: line.trim(), repo: "", pr: "", sha: "", line: line.trim() },
-    );
+  for (const raw of text.split("\n")) {
+    const w = raw.trim().split(/\s+/);
+    if (w.length < 4) continue;
+    const [at, repo, pr, sha] = w;
+    if (
+      !/^\d{8}T\d{6}Z$/.test(at) ||
+      !/^[A-Za-z0-9_.-]+$/.test(repo) ||
+      !/^#\d+$/.test(pr) ||
+      !/^[0-9a-f]{7,64}$/.test(sha)
+    )
+      continue;
+    out.push({ at, repo, pr, sha, line: `${at} ${repo} ${pr} ${sha}` });
   }
   return out.reverse();
 }

@@ -147,9 +147,11 @@ reads the hub itself: it watches the telemetry buckets over the hub's WebSocket
 listener, at `<console url>/nats` on the console's own origin, as the hub user
 `viewer`. `viewer` reads five buckets, `HGL_HOSTS`, `HGL_STATE` (only the keys the page
 shows), `HGL_METRICS`, `HGL_BUILD` and `HGL_USAGE`, and nothing else (not `HGL_TREES`:
-its records hold paths), and sees no other client's replies. The page shows no titles:
-an issue or pull request is `repo #N` and a link to it on GitHub (`[github] owner`, from
-`GET /api/session`); titles of public repositories follow in hgl-ai#173. The header names
+its records hold paths), and sees no other client's replies. The page shows no titles
+but one exception: an issue or pull request is `repo #N` and a link to it on GitHub
+(`[github] owner`, from `GET /api/session`), save on the Queue tab, which still shows the
+titles `backlog` stores, those of private repositories included, as before this page
+(titles of public repositories only follow in hgl-ai#173). The header names
 the user by handle only. Its subject permissions are read-only, but replies are not enforced until hgl-ai#141 (docs/install.md,
 docs/design.md §9). The console hands its credential to a signed-in page
 (`GET /api/viewer`), which keeps it in memory only. A tab per area; the selected tab
@@ -160,7 +162,7 @@ is the URL fragment (`/telemetry#prs`):
 | Hosts and seats | live hosts: seat, what it does now (idle, or the task of its running turn), role, runtime, model, memory cap, free disk | `HGL_HOSTS`, `HGL_STATE/tasks` |
 | Tasks | issue, seat, implement or review, stage (assigned, in progress, ready, in review, sent back, approved, blocked, done), whether a turn runs now, the seat's last note and when, tree age, stale | `HGL_STATE/tasks`, `HGL_HOSTS` |
 | Pull requests | number, draft, review bot, unresolved threads, checks passed of all; when read | `HGL_STATE/prs` |
-| Queue | claimable issues in the order work is handed out (`codex-priority`, then `queue_priority`, then oldest) | `HGL_STATE/backlog` |
+| Queue | claimable issues in the order work is handed out (`codex-priority`, then `queue_priority`, then oldest), with the titles `backlog` stores (every repository's, private ones too, until hgl-ai#173) | `HGL_STATE/backlog` |
 | Backlog | open issues per repository and label as bars; open, opened, closed and net per day (burndown, 14 days) | `HGL_STATE/backlog`, `HGL_METRICS` |
 | Landings | the newest 50; the merge commit on a row's detail | `HGL_STATE/landed.log` |
 | Fleet | `mode`, `hold`, stale trees, open questions by priority | `HGL_STATE`, `GET /api/session` |

@@ -107,6 +107,18 @@ async fn viewer_consumers(
 /// Delete the viewer's consumers on the buckets it no longer reads
 /// ([`crate::users::VIEWER_RETIRED_BUCKETS`]): a page of an earlier version may hold one,
 /// and it would go on delivering what the viewer may no longer read. Returns them.
+/// A consumer delete refused because the consumer is gone (JetStream 10014), as the bus
+/// reads it (hgl-ai#192).
+fn consumer_gone(e: &async_nats::jetstream::stream::ConsumerError) -> bool {
+    matches!(
+        e.kind(),
+        async_nats::jetstream::stream::ConsumerErrorKind::JetStream(j)
+            if j.error_code() == async_nats::jetstream::ErrorCode::CONSUMER_NOT_FOUND
+    )
+}
+
+/// Each retired one is named by the cleanup that deleted it; one another cleanup deleted
+/// first counts as done, any other refusal is returned.
 pub async fn retire_viewer_consumers(
     js: &async_nats::jetstream::Context,
 ) -> Result<Vec<String>, String> {
@@ -118,10 +130,12 @@ pub async fn retire_viewer_consumers(
                 .get_stream(stream)
                 .await
                 .map_err(|e| format!("{stream}: {e}"))?;
-            s.delete_consumer(name)
-                .await
-                .map_err(|e| format!("deleting {c}: {e}"))?;
-            gone.push(c);
+            match s.delete_consumer(name).await {
+                Ok(_) => gone.push(c),
+                // Retired already, by a cleanup running beside this one: done.
+                Err(e) if consumer_gone(&e) => {}
+                Err(e) => return Err(format!("deleting {c}: {e}")),
+            }
         }
     }
     Ok(gone)

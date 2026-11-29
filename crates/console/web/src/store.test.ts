@@ -159,7 +159,7 @@ describe("Store", () => {
     s.put("HGL_USAGE", "claude.0123456789ab", JSON.stringify({ runtime: "claude", account: "0123456789ab", host: "lab1", observed_at: "20261128T090000Z", buckets: [{ scope: "all", window: "week", used_pct: 41.25 }, { scope: "all", window: "5h", used_pct: 60, resets_at: "20261128T110000Z" }, { scope: "fable", window: "5h", used_pct: 100, resets_at: "20261128T093000Z" }], limit_reached: "fable" }));
     s.put("HGL_USAGE", "label.0123456789ab", JSON.stringify({ label: "team", set_at: "x" }));
     s.put("HGL_METRICS", "alpha.20261127", JSON.stringify({ repo: "alpha", date: "20261127", open: 10, opened: 1, closed: 3 }));
-    s.put("HGL_STATE", "landed.log", "20261127T040000Z alpha #5 0123abcd\n20261127T040000Z alpha #5 0123abcd\n");
+    s.put("HGL_STATE", "landed.log", "20261127T040000Z alpha #5 0123abcd\n20261127T040000Z alpha #5 0123abcd Bluebird /home/x\nbroken Bluebird\n");
     s.put("HGL_STATE", "hold", "20261128T120000Z gh allowance\n");
     s.setContext({ openQuestions: { p1: 1, p2: 0, p3: 2 } });
     s.flush();
@@ -172,6 +172,9 @@ describe("Store", () => {
     // Full, but its window reset at 09:30: neither "limit reached" nor at risk now.
     expect(s.rows("usage")[2]).toMatchObject({ level: "reset", severity: "reset", limit: null, used_pct: 100 });
     expect(s.rows("usage")[0]).toMatchObject({ severity: "none" });
+    // The detail and the row id hold the four fields only; a malformed line is no row.
+    expect(JSON.stringify(s.rows("landings"))).not.toContain("Bluebird");
+    expect(s.rows("landings")).toHaveLength(2);
     expect(s.rows("burndown")[0]).toMatchObject({ day: "2026-11-27", net: -2 });
     expect(s.rows("landings").map((r) => [r.id, r.when, r.order])).toEqual([
       ["20261127T040000Z alpha #5 0123abcd", "20261127T040000Z", 1],
