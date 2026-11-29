@@ -77,7 +77,11 @@ impl ChangedFile {
 
 fn test_only(path: &str) -> bool {
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-    name == "tests.rs" || name.ends_with("_tests.rs") || dir.split('/').any(|p| p == "tests")
+    name == "tests.rs"
+        || name.ends_with("_tests.rs")
+        || dir
+            .split('/')
+            .any(|p| p == "tests" || p.ends_with("_tests"))
 }
 
 fn tier_two_floor(path: &str) -> bool {
@@ -333,6 +337,17 @@ mod tests {
                 &[
                     file("docs/design.md", 100),
                     file("crates/gh/src/live_tests.rs", 100)
+                ]
+            )
+            .0,
+            1
+        );
+        assert_eq!(
+            classify(
+                &rules,
+                &[
+                    file("crates/gh/src/live_tests/landing.rs", 100),
+                    file("crates/bridge/src/tests/turns.rs", 100)
                 ]
             )
             .0,
