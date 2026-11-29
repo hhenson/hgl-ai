@@ -198,6 +198,7 @@ impl Bus {
                     value: value.to_owned(),
                     revision: m.sequence,
                     created: m.time.unix_timestamp(),
+                    created_nanos: m.time.unix_timestamp_nanos(),
                 })
             })
             .transpose()
