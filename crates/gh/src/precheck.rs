@@ -226,8 +226,8 @@ pub async fn evaluate<G: Gh>(
                     .unwrap_or(""),
                 latest_ready.map_or("", |c| c.body.as_str()),
             ];
-            if text.iter().any(|t| sensitive(t, &s.host))
-                || added_lines(&diff).any(|(_, line)| sensitive(line, &s.host))
+            if text.iter().any(|t| sensitive(t))
+                || added_lines(&diff).any(|(_, line)| sensitive(line))
             {
                 findings.push(finding("PC-4", "Potential secret, host detail or local path in pull request text or added lines."));
             }
@@ -458,8 +458,14 @@ fn mentions_path(text: &str, path: &str) -> bool {
         c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')
     }
     text.match_indices(path).any(|(i, _)| {
-        !text[..i].chars().next_back().is_some_and(path_char)
-            && !text[i + path.len()..].chars().next().is_some_and(path_char)
+        let mut after = text[i + path.len()..].chars();
+        let next = after.next();
+        let continues = match next {
+            Some('.') => after.next().is_some_and(path_char),
+            Some(c) => path_char(c),
+            None => false,
+        };
+        !text[..i].chars().next_back().is_some_and(path_char) && !continues
     })
 }
 
@@ -528,9 +534,9 @@ fn added_lines(diff: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
-fn sensitive(text: &str, _host: &str) -> bool {
+fn sensitive(text: &str) -> bool {
     static PATTERNS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?:/Users/[a-zA-Z0-9_.-]+\b|(?i:/home/[a-z0-9_.-]+\b|/t{1}mp/[a-z0-9_.-]+|[a-z]:\\users\\[a-z0-9_.-]+|\bgh[pousr]_[a-z0-9]{20,}\b|\bgithub_pat_[a-z0-9_]{20,}\b|\bsk-(?:proj-)?[a-z0-9_-]{20,}\b|\bAKIA[A-Z0-9]{16}\b|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\bhost(?:name)?\s*[:=]\s*[a-z0-9][a-z0-9.-]*))").unwrap()
+        regex::Regex::new(r"(?:/Users/[a-zA-Z0-9_.-]+\b|(?i:/home/[a-z0-9_.-]+\b|/t{1}mp/[a-z0-9_.-]+|[a-z]:\\users\\[a-z0-9_.-]+|\bgh[pousr]_[a-z0-9]{20,}\b|\bgithub_pat_[a-z0-9_]{20,}\b|\bsk-(?:proj-)?[a-z0-9_-]{20,}\b|\bAKIA[A-Z0-9]{16}\b|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----))").unwrap()
     });
     PATTERNS.is_match(text)
 }
@@ -545,7 +551,7 @@ fn test_path(path: &str) -> bool {
 
 fn unsafe_test_line(line: &str) -> bool {
     static PATTERNS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)(?:/t{1}mp/|/var/(?:run|lib)/|/run/user/|XDG_RUNTIME_DIR|\b(?:write|create_dir|create_dir_all|File::create)\s*\(\s*\"(?:\./|src/|tests/))"#).unwrap()
+        regex::Regex::new(r#"(?i)(?:/t{1}mp/|/var/(?:run|lib)/|/run/user/|\bvar(?:_os)?\s*\(\s*\"XDG_RUNTIME_DIR\"|\b(?:write|create_dir|create_dir_all|File::create)\s*\(\s*\"(?:\./|src/|tests/))"#).unwrap()
     });
     static PORT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
@@ -667,8 +673,8 @@ fn bot_threads_open(
 }
 
 fn ready_fields(body: &str) -> bool {
-    let family = regex::Regex::new(r"(?i)(?:\[(?:codex|claude|gemini|gpt|openai|anthropic|google)\]|\bfamily\s*[:=]\s*[a-z0-9_-]+|\b(?:claude|gemini|openai|anthropic|google|codex)\s+)").unwrap().is_match(body);
-    let model = regex::Regex::new(r"(?i)\b(?:gpt-[a-z0-9][a-z0-9.-]*|claude-[a-z0-9][a-z0-9.-]*|gemini-[a-z0-9][a-z0-9.-]*|(?:claude|gemini)\s+[a-z0-9. -]*[0-9][a-z0-9. -]*|model\s*[:=]\s*[a-z0-9][a-z0-9._-]*)\b").unwrap().is_match(body);
+    let family = regex::Regex::new(r"(?i)(?:\[(?:codex|claude|gemini|gpt|openai|anthropic|google)\]|\bfamily\s*[:=]\s*[a-z0-9_-]+|\b(?:claude|gemini|gpt|openai|anthropic|google|codex)(?:\s|[,)]|$))").unwrap().is_match(body);
+    let model = regex::Regex::new(r"(?i)\b(?:gpt-[a-z0-9][a-z0-9.-]*|claude-[a-z0-9][a-z0-9.-]*|gemini-[a-z0-9][a-z0-9.-]*|(?:claude|gemini|gpt)\s+[a-z0-9. -]*[0-9][a-z0-9. -]*|model\s*[:=]\s*[a-z0-9][a-z0-9._-]*)\b").unwrap().is_match(body);
     let scope =
         regex::Regex::new(r"(?i)\b(?:unit|integration|jetstream|nats|end.to.end|e2e|live|recipe|fmt|clippy|docs.only|web)\b")
             .unwrap()
@@ -682,14 +688,22 @@ fn bot_misuse(comments: &[Comment], authors: &[String], owner: &str) -> bool {
         .filter(|c| bot::is_note_author(&c.author, authors))
         .collect();
     notes.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-    let mut misuse = false;
+    let mut request_misuse = false;
+    let mut blocked_misuse = false;
+    let signature = regex::Regex::new(r"(?i)^\[[a-z0-9_.-]+\](?:\s*\([^)]*\))?\s*").unwrap();
     for c in notes {
         let state = bot::note_state(std::slice::from_ref(c));
         if matches!(
             state,
             Some(NoteState::Ready | NoteState::Sendback | NoteState::Approved | NoteState::Landed)
         ) {
-            misuse = false;
+            blocked_misuse = false;
+        }
+        if matches!(
+            state,
+            Some(NoteState::Sendback | NoteState::Approved | NoteState::Landed)
+        ) {
+            request_misuse = false;
         }
         if c.author.eq_ignore_ascii_case(owner)
             || matches!(
@@ -708,16 +722,17 @@ fn bot_misuse(comments: &[Comment], authors: &[String], owner: &str) -> bool {
                 fenced = !fenced;
                 continue;
             }
-            if !fenced && line == bot::REQUEST {
+            let command = signature.replace(line, "");
+            if !fenced && command.trim() == bot::REQUEST {
                 request = true;
             }
         }
-        misuse |= request
-            || (state == Some(NoteState::Blocked)
-                && lower.contains("bot")
-                && (lower.contains("pending") || lower.contains("running")));
+        request_misuse |= request;
+        blocked_misuse |= state == Some(NoteState::Blocked)
+            && lower.contains("bot")
+            && (lower.contains("pending") || lower.contains("running"));
     }
-    misuse
+    request_misuse || blocked_misuse
 }
 
 /// A validated snapshot of the hub's rule list and its KV revision.
@@ -869,6 +884,10 @@ mod tests {
         assert!(!ready_fields("gpt-6.1-terra; unit tests passed"));
         assert!(ready_fields("Claude Opus 5.5; docs-only validation"));
         assert!(ready_fields("Gemini 4 Carbon; fmt and recipe pass"));
+        assert!(ready_fields(
+            "[agy] Ready (gemini, gemini-4-carbon); unit tests"
+        ));
+        assert!(ready_fields("[agy] Ready (gpt, GPT 6.2 Astra); unit tests"));
     }
 
     #[test]
@@ -887,6 +906,31 @@ mod tests {
         ));
         assert!(bot_misuse(
             &[comment("fleet", text, "1")],
+            &authors,
+            "owner"
+        ));
+        assert!(bot_misuse(
+            &[
+                comment("fleet", "[codex] (worker 5) @codex review", "1"),
+                comment("fleet", "[codex] Ready: done", "2")
+            ],
+            &authors,
+            "owner"
+        ));
+        assert!(!bot_misuse(
+            &[
+                comment("fleet", "@codex review", "1"),
+                comment("fleet", "[codex] Sent back: fix", "2"),
+                comment("fleet", "[codex] Ready: done", "3")
+            ],
+            &authors,
+            "owner"
+        ));
+        assert!(!bot_misuse(
+            &[
+                comment("fleet", "[codex] Blocked: bot pending", "1"),
+                comment("fleet", "[codex] Ready: done", "2")
+            ],
             &authors,
             "owner"
         ));
@@ -937,14 +981,27 @@ mod tests {
             4222
         )));
         assert!(!unsafe_test_line("let listener = \"127.0.0.1:0\";"));
-        assert!(sensitive(
-            &format!("/{}/{}/private/file", "home", "alice"),
-            ""
+        assert!(sensitive(&format!("/{}/{}/private/file", "home", "alice")));
+        assert!(!sensitive("/home/[a-z]"));
+        assert!(!sensitive("run on example-host today"));
+        assert!(!sensitive("crates/install/src/users/mod.rs"));
+        assert!(!sensitive("/users/list"));
+        for code in [
+            "pub host: String",
+            "let host = cfg.host.clone()",
+            "host: string;",
+            "expected host:port",
+        ] {
+            assert!(!sensitive(code));
+        }
+        assert!(!unsafe_test_line(
+            r#"command.env("XDG_RUNTIME_DIR", &dir.0)"#
         ));
-        assert!(!sensitive("/home/[a-z]", ""));
-        assert!(!sensitive("run on example-host today", "example-host"));
-        assert!(!sensitive("crates/install/src/users/mod.rs", "test"));
-        assert!(!sensitive("/users/list", "test"));
+        assert!(!unsafe_test_line(
+            r#"command.env_remove("XDG_RUNTIME_DIR")"#
+        ));
+        assert!(unsafe_test_line(r#"std::env::var("XDG_RUNTIME_DIR")"#));
+        assert!(unsafe_test_line(r#"std::env::var_os("XDG_RUNTIME_DIR")"#));
         assert!(!unsafe_test_line(
             "assert_eq!(url, \"nats://127.0.0.1:4222\");"
         ));
@@ -965,6 +1022,11 @@ mod tests {
         );
         assert!(!mentions_path("docs/README.md", "README.md"));
         assert!(mentions_path("resolved `README.md`", "README.md"));
+        assert!(mentions_path(
+            "Conflicts resolved in conflict.txt.",
+            "conflict.txt"
+        ));
+        assert!(!mentions_path("conflict.txt.extra", "conflict.txt"));
     }
 
     #[test]

@@ -2,6 +2,50 @@ use super::*;
 use crate::precheck::Rules;
 
 #[tokio::test]
+async fn pc7_keeps_signed_request_until_sendback_even_after_ready() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let value = serde_json::json!({"reason":"test", "rules":[
+        {"id":"PC-7","status":"active","kind":"mechanical","catches":"x","check":"x","applies":["*"],"ask":"x","example":"x","sources":["x"]}
+    ]}).to_string();
+    b.precheck_rules_set(&value, 0).await.unwrap();
+    let mut s = settings();
+    s.owner = "owner".into();
+    s.repos = vec!["alpha".into()];
+    s.note_authors = vec!["fleet".into()];
+    for (author, sendback, verdict) in [
+        ("fleet", false, "findings"),
+        ("foreign", false, "pass"),
+        ("fleet", true, "pass"),
+    ] {
+        let mut comments = vec![
+            serde_json::json!({"user":{"login":author},"created_at":"2026-01-01T00:00:00Z","body":"[codex] (worker 5) @codex review"}),
+        ];
+        if sendback {
+            comments.push(serde_json::json!({"user":{"login":"fleet"},"created_at":"2026-01-02T00:00:00Z","body":"[codex] Sent back: fix"}));
+        }
+        comments.push(serde_json::json!({"user":{"login":"fleet"},"created_at":"2026-01-03T00:00:00Z","body":format!("[codex] Ready: alpha#7 at {HEAD}")}));
+        let gh = FakeGh::default()
+            .on(
+                "issues/7/comments",
+                &serde_json::Value::Array(comments).to_string(),
+            )
+            .on(
+                "git/ref/heads/main",
+                &serde_json::json!({"object":{"sha":"0a".repeat(20)}}).to_string(),
+            )
+            .on("pulls/7", &fixture("pr-open.json"));
+        assert_eq!(
+            crate::precheck::evaluate(&gh, &s, &b, "alpha", 7, HEAD)
+                .await
+                .unwrap()
+                .verdict,
+            verdict
+        );
+    }
+}
+
+#[tokio::test]
 async fn unknown_enabled_mechanical_rule_is_an_error() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
