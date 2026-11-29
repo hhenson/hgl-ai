@@ -1,0 +1,246 @@
+use super::*;
+
+#[tokio::test]
+async fn compare_and_set_writers() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let r1 = store::put_latest(&b, "hold", "2100-01-01T00:00:00Z")
+        .await
+        .unwrap();
+    let r2 = store::put_latest(&b, "hold", "2100-01-01T01:00:00Z")
+        .await
+        .unwrap();
+    assert!(r2 > r1);
+    assert!(
+        !store::clear_if(&b, "hold", "2100-01-01T00:00:00Z")
+            .await
+            .unwrap(),
+        "renewed by another writer"
+    );
+    assert!(
+        store::clear_if(&b, "hold", "2100-01-01T01:00:00Z")
+            .await
+            .unwrap()
+    );
+    assert!(b.state_get("hold").await.unwrap().is_none());
+    for i in 0..5 {
+        store::append_bounded(&b, "landed.log", &format!("line {i}"), 3)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        b.state_get("landed.log").await.unwrap().unwrap().value,
+        "line 2\nline 3\nline 4\n"
+    );
+}
+
+#[tokio::test]
+async fn a_round_writes_the_table_alerts_and_hold() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+    store::put_latest(&b, state::KEY_PRS, &fixture("coord-prev.prs"))
+        .await
+        .unwrap();
+    let controller = Seat::new("controller").unwrap();
+    let mut inbox = b.inbox(&controller).await.unwrap();
+
+    let gh = FakeGh::default()
+        .on("auth status", "")
+        .on("query Backlog", &fixture("backlog-batch.json"))
+        .on("query Intake", &empty_intake(3).to_string())
+        .on("graphql", &fixture("coord-batch.json"));
+    let o = CoordOpts {
+        once: true,
+        dry_run: false,
+        interval: coord::MIN_INTERVAL,
+    };
+    coord::run(&gh, &s, Some(&b), &o, &mut Vec::new())
+        .await
+        .unwrap();
+    let t = Table::parse(&b.state_get(state::KEY_PRS).await.unwrap().unwrap().value);
+    assert_eq!(t.rows.len(), 6);
+    assert_eq!(t.rate.as_ref().map(|r| r.remaining), Some(4945));
+    assert!(b.state_get(state::KEY_HOLD).await.unwrap().is_none());
+    let got = inbox.fetch(10, Duration::from_secs(5)).await.unwrap();
+    let firsts: Vec<String> = got
+        .iter()
+        .map(|d| d.note.body.lines().next().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(got.len(), 2, "{firsts:?}");
+    assert!(
+        got.iter()
+            .all(|d| d.note.kind == Kind::Note && d.note.sender.as_str() == "coord")
+    );
+    assert!(
+        firsts[0].starts_with("[coord] Alert: alpha#11"),
+        "{firsts:?}"
+    );
+    for d in &got {
+        d.ack().await.unwrap();
+    }
+
+    // The allowance runs low: the round writes `hold`; the backlog round and the next round
+    // do not run.
+    let low = fixture("coord-batch.json")
+        .replace("\"remaining\": 4945", "\"remaining\": 40")
+        .replace("2026-01-05T12:55:49Z", "2100-01-01T00:00:00Z");
+    let gh = FakeGh::default()
+        .on("auth status", "")
+        .on("query Backlog", &fixture("backlog-batch.json"))
+        .on("query Intake", &empty_intake(3).to_string())
+        .on("graphql", &low);
+    coord::run(&gh, &s, Some(&b), &o, &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        b.state_get(state::KEY_HOLD).await.unwrap().unwrap().value,
+        "2100-01-01T00:00:00Z"
+    );
+    assert!(!gh.calls().iter().any(|c| c.contains("query Backlog")));
+    assert!(
+        b.state_get(state::KEY_BACKLOG).await.unwrap().is_some(),
+        "from the first run"
+    );
+    let gh = FakeGh::default()
+        .on("auth status", "")
+        .on("query Backlog", &fixture("backlog-batch.json"))
+        .on("query Intake", &empty_intake(3).to_string())
+        .on("graphql", &low);
+    coord::run(&gh, &s, Some(&b), &o, &mut Vec::new())
+        .await
+        .unwrap();
+    assert!(
+        !gh.calls().iter().any(|c| c.contains("graphql")),
+        "no round under a hold"
+    );
+}
+
+/// A backlog round writes `backlog` and one `HGL_METRICS` sample per repository for the day;
+/// the next round rewrites the same keys.
+#[tokio::test]
+async fn a_backlog_round_writes_the_queue_and_the_day() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+    let o = CoordOpts {
+        once: true,
+        dry_run: false,
+        interval: coord::MIN_INTERVAL,
+    };
+    let both = || {
+        FakeGh::default()
+            .on("auth status", "")
+            .on("query Backlog", &fixture("backlog-batch.json"))
+            .on("query Intake", &empty_intake(3).to_string())
+            .on("graphql", &fixture("coord-batch.json"))
+    };
+    coord::run(&both(), &s, Some(&b), &o, &mut Vec::new())
+        .await
+        .unwrap();
+    let text = b
+        .state_get(state::KEY_BACKLOG)
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    let got = Backlog::parse(&text);
+    let want = Backlog::parse(&fixture("backlog-batch.backlog"));
+    assert_eq!(got.queue, want.queue);
+    assert_eq!((&got.open, &got.labels), (&want.open, &want.labels));
+    let day = chrono::Utc::now().format("%Y%m%d").to_string();
+    let m = b.metrics().await.unwrap();
+    let keys: Vec<String> = m.iter().map(|m| m.key()).collect();
+    assert_eq!(
+        keys,
+        ["alpha", "beta", "gamma"].map(|r| format!("{r}.{day}"))
+    );
+    assert_eq!((m[0].open, m[0].opened, m[0].closed), (9, 2, 1));
+    assert_eq!(m[0].labels.get("good first issue"), Some(&2));
+    assert_eq!(m[0].taken_at, got.read);
+
+    // The next round rewrites the day's samples.
+    let more = fixture("backlog-batch.json").replace("\"totalCount\": 9", "\"totalCount\": 10");
+    let gh = FakeGh::default()
+        .on("auth status", "")
+        .on("query Backlog", &more)
+        .on("query Intake", &empty_intake(3).to_string())
+        .on("graphql", &fixture("coord-batch.json"));
+    coord::run(&gh, &s, Some(&b), &o, &mut Vec::new())
+        .await
+        .unwrap();
+    let m = b.metrics().await.unwrap();
+    assert_eq!(m.len(), 3);
+    assert_eq!(m[0].open, 10);
+    let text = b
+        .state_get(state::KEY_BACKLOG)
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert!(text.contains("# open alpha 10\n"), "{text}");
+
+    // Under a hold neither round runs.
+    store::put_latest(&b, state::KEY_HOLD, "2100-01-01T00:00:00Z")
+        .await
+        .unwrap();
+    let gh = both();
+    coord::run(&gh, &s, Some(&b), &o, &mut Vec::new())
+        .await
+        .unwrap();
+    assert!(!gh.calls().iter().any(|c| c.contains("graphql")));
+}
+
+/// `tasks` with no task is never written empty (an empty create fails every round), and
+/// a text left from a task that is gone is cleared.
+#[tokio::test]
+async fn tasks_without_a_task_write_nothing() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut idx = crate::tasks::NotesIndex::default();
+    let mut written = None;
+    for _ in 0..2 {
+        crate::tasks::keep(&b, &mut idx, &mut written)
+            .await
+            .unwrap();
+    }
+    assert!(b.state_get(state::KEY_TASKS).await.unwrap().is_none());
+
+    let mut n = hgl_ai_proto::Note::new(
+        Seat::new("controller").unwrap(),
+        Seat::new("w1").unwrap(),
+        Kind::Assign,
+        "x",
+    );
+    n.repo = Some("alpha".into());
+    n.issue = 7;
+    b.send(&n).await.unwrap();
+    let tree: hgl_ai_proto::TreeRecord = serde_json::from_value(serde_json::json!({
+        "host": "lab1", "seat": "w1", "task": {"repo": "alpha", "issue": 7},
+        "path": "/w", "created_at": "20261128T000000Z",
+    }))
+    .unwrap();
+    b.tree_put(&tree).await.unwrap();
+    crate::tasks::keep(&b, &mut idx, &mut written)
+        .await
+        .unwrap();
+    let held = b.state_get(state::KEY_TASKS).await.unwrap().unwrap().value;
+    assert!(
+        held.starts_with("alpha\t7\tassign\tcontroller\tw1\t"),
+        "{held}"
+    );
+
+    b.tree_del(&tree.key()).await.unwrap();
+    crate::tasks::keep(&b, &mut idx, &mut written)
+        .await
+        .unwrap();
+    assert!(b.state_get(state::KEY_TASKS).await.unwrap().is_none());
+    // A new run (nothing written yet) finds nothing to clear.
+    let mut written = None;
+    crate::tasks::keep(&b, &mut idx, &mut written)
+        .await
+        .unwrap();
+    assert!(b.state_get(state::KEY_TASKS).await.unwrap().is_none());
+}
