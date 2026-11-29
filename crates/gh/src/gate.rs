@@ -797,7 +797,13 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             LandingTier::TooLow { label, minimum } => {
                 Err(format!("tier-{label} is below computed tier-{minimum}"))
             }
-            LandingTier::Moved => Err("pull request or main moved while checking the tier".into()),
+            LandingTier::Moved => {
+                return done(
+                    Kind::Wait,
+                    format!("{prefix} pull request or main moved while checking the tier WAIT"),
+                    true,
+                );
+            }
         };
         match reason {
             Ok(tier_one) => tier_one,
@@ -919,6 +925,23 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     }
     if pr.draft {
         return done(Kind::Blocked, format!("{line} draft BLOCKED"), false);
+    }
+    if tier_one {
+        if need!(f.receipts, Need::Receipts).is_err() {
+            return done(
+                Kind::Blocked,
+                format!("{line} ROLE-11: receipts not read BLOCKED"),
+                false,
+            );
+        }
+        if carry_verdicts(f).get(head) == Some(&Verdict::Findings) {
+            let _ = need!(f.authors, Need::Authors);
+            return done(
+                Kind::Blocked,
+                format!("{line} ROLE-11: the receipts at the head have findings BLOCKED"),
+                false,
+            );
+        }
     }
     let mut carried = None;
     if needs_receipt && !opts.tool_made {
@@ -1220,18 +1243,16 @@ fn independent_clean(r: &SeenReceipt, authors: &[Family]) -> bool {
 /// An independent clean receipt clears findings at the same commit.
 fn carry_verdicts(f: &Facts) -> BTreeMap<&str, Verdict> {
     let mut verdicts = BTreeMap::new();
-    let (Some(Ok(authors)), Some(Ok(receipts))) = (&f.authors, &f.receipts) else {
+    let Some(Ok(receipts)) = &f.receipts else {
         return verdicts;
     };
-    if authors.is_empty() {
-        return verdicts;
-    }
+    let authors = f.authors.as_ref().and_then(|result| result.as_ref().ok());
     for r in receipts {
         let head = r.receipt.head.as_str();
         if r.receipt.reviewer.as_str() != r.sender || hgl_ai_proto::check_head(head).is_err() {
             continue;
         }
-        if independent_clean(r, authors) {
+        if authors.is_some_and(|authors| !authors.is_empty() && independent_clean(r, authors)) {
             verdicts.insert(head, Verdict::Clean);
         } else if r.receipt.verdict == Verdict::Findings {
             verdicts.entry(head).or_insert(Verdict::Findings);
@@ -1617,20 +1638,33 @@ pub async fn evaluate<G: Gh>(
         if act
             && matches!(step, Step::Merge(_) | Step::Update(_))
             && let (Some(tier), Some(main)) = (f.tier, f.main.as_deref())
-            && (tier::for_landing(gh, s, repo, &f.pr, main).await? != tier
-                || main_head(gh, s, repo)
-                    .await
-                    .map_err(tier::landing_read_error)?
-                    != main)
         {
-            return Ok(Outcome::new(
-                Kind::Blocked,
-                format!(
-                    "{repo} #{number}: pull request, main or tier label changed after the gate read BLOCKED"
-                ),
-                false,
-                &f.pr.head,
-            ));
+            let current = tier::for_landing(gh, s, repo, &f.pr, main).await?;
+            let moved = current == LandingTier::Moved
+                || (current == tier
+                    && main_head(gh, s, repo)
+                        .await
+                        .map_err(tier::landing_read_error)?
+                        != main);
+            if moved || current != tier {
+                let (kind, why) = if moved {
+                    (
+                        Kind::Wait,
+                        "pull request or main moved after the gate read WAIT",
+                    )
+                } else {
+                    (
+                        Kind::Blocked,
+                        "tier label or minimum changed after the gate read BLOCKED",
+                    )
+                };
+                return Ok(Outcome::new(
+                    kind,
+                    format!("{repo} #{number}: {why}"),
+                    moved,
+                    &f.pr.head,
+                ));
+            }
         }
         match step {
             Step::Need(n) => fill(gh, s, bus, repo, &mut f, n, issue, builds).await?,
@@ -3256,7 +3290,8 @@ mod tests {
         };
         let gh = first
             .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
-            .on("issues/980", &serde_json::json!({"labels": labels, "repository_url": format!("https://api.github.com/repos/{}", settings().full("hgl-ai"))}).to_string())
+            .on("/events?per_page=100", "[]")
+            .on("issues/980", &serde_json::json!({"number": 980, "labels": labels, "repository_url": format!("https://api.github.com/repos/{}", settings().full("hgl-ai"))}).to_string())
             .on(&format!("compare/{MAIN}...{HEAD}?per_page=1"), &serde_json::json!({"files": [{"filename": file, "status": "modified", "additions": 1, "deletions": 0}]}).to_string());
         gh.rules
             .lock()
@@ -3267,15 +3302,25 @@ mod tests {
 
     #[tokio::test]
     async fn tier_gate_refuses_a_push_moved_main_or_relabel_before_the_merge() {
+        let Some(hub) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&hub).await;
         let mut s = settings();
         let repo = tier::LANDING_REPO;
-        s.gates.get_mut(repo).unwrap().checks.clear();
+        let gate = s.gates.get_mut(repo).unwrap();
+        gate.checks.clear();
+        gate.verdicts.clear();
         let pr = tiered_pr(&s, HEAD, MAIN, &["tier-1"]);
         let other = "b".repeat(40);
-        for (latest, main) in [
-            (tiered_pr(&s, &other, MAIN, &["tier-1"]), MAIN),
-            (tiered_pr(&s, HEAD, MAIN, &["tier-1", "risk-high"]), MAIN),
-            (pr.clone(), &other),
+        for (latest, main, kind) in [
+            (tiered_pr(&s, &other, MAIN, &["tier-1"]), MAIN, Kind::Wait),
+            (
+                tiered_pr(&s, HEAD, MAIN, &["tier-1", "risk-high"]),
+                MAIN,
+                Kind::Blocked,
+            ),
+            (pr.clone(), &other, Kind::Wait),
         ] {
             let gh = tier_gh(
                 FakeGh::default()
@@ -3296,7 +3341,7 @@ mod tests {
             let outcome = read_then_evaluate(
                 &gh,
                 &s,
-                None,
+                Some(&bus),
                 repo,
                 7,
                 HEAD,
@@ -3307,13 +3352,94 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(outcome.kind(), Kind::Blocked, "{}", outcome.line);
+            assert_eq!(outcome.kind(), kind, "{}", outcome.line);
+            assert_eq!(outcome.retry, kind == Kind::Wait);
             assert!(
-                outcome.line.contains("changed after the gate read"),
+                outcome.line.contains("after the gate read"),
                 "{}",
                 outcome.line
             );
             assert!(gh.inputs.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lagging_pr_base_waits_for_a_fresh_tier_read() {
+        let s = settings();
+        let repo = tier::LANDING_REPO;
+        let pr = tiered_pr(&s, HEAD, &"b".repeat(40), &["tier-1"]);
+        let gh = fake().on("pulls/7", &pr.to_string());
+        let out = read_then_evaluate(
+            &gh,
+            &s,
+            None,
+            repo,
+            7,
+            HEAD,
+            &Opts::default(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.kind(), Kind::Wait, "{}", out.line);
+        assert!(
+            out.retry && out.line.contains("moved while checking the tier"),
+            "{}",
+            out.line
+        );
+        assert!(gh.inputs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tier_one_blocks_authenticated_findings_for_the_exact_head() {
+        let repo = tier::LANDING_REPO;
+        let mut rules = settings().gate_rules(repo);
+        rules.required_checks.clear();
+        rules.verdicts.clear();
+        let mut clean = receipt();
+        clean.repo = repo.into();
+        let mut findings = clean.clone();
+        findings.verdict = Verdict::Findings;
+        for train in [false, true] {
+            let opts = Opts {
+                train,
+                ..Opts::default()
+            };
+            let mut f = allowed();
+            f.tier = Some(LandingTier::Labeled(1));
+            f.receipts = None;
+            f.authors = Some(Ok(vec![]));
+            assert!(matches!(
+                decide(&f, repo, HEAD, &rules, &opts),
+                Step::Need(Need::Receipts)
+            ));
+            f.receipts = Some(Ok(vec![seen("r1", findings.clone())]));
+            assert!(
+                matches!(decide(&f, repo, HEAD, &rules, &opts), Step::Done(out) if out.kind() == Kind::Blocked && out.line.contains("receipts at the head have findings"))
+            );
+
+            let mut stale = findings.clone();
+            stale.head = "b".repeat(40);
+            f.receipts = Some(Ok(vec![
+                seen("r1", stale),
+                seen("foreign", findings.clone()),
+            ]));
+            assert!(matches!(
+                decide(&f, repo, HEAD, &rules, &opts),
+                Step::Merge(_)
+            ));
+
+            f.authors = Some(Ok(vec![Family::Gpt]));
+            f.receipts = Some(Ok(vec![
+                seen("r1", findings.clone()),
+                seen("r1", clean.clone()),
+            ]));
+            assert!(matches!(
+                decide(&f, repo, HEAD, &rules, &opts),
+                Step::Merge(_)
+            ));
         }
     }
 
@@ -3346,24 +3472,23 @@ mod tests {
         assert!(!out.line.contains(marker));
         assert!(gh.inputs.lock().unwrap().is_empty());
 
-        let gh = tier_gh(
-            FakeGh::default().fail(
-                "closingIssuesReferences",
-                &format!("{marker}\n{}", "x".repeat(4096)),
-            ),
-            "docs/help.md",
-            false,
-        )
-        .on("pulls/7", &pr.to_string());
-        let error = read_then_evaluate(&gh, &s, None, repo, 7, HEAD, &opts, true, None, None)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            error,
-            "could not verify the landing tier at the current head and main"
-        );
-        assert!(gh.inputs.lock().unwrap().is_empty());
+        for endpoint in ["closingIssuesReferences", "issues/7/events?"] {
+            let gh = tier_gh(
+                FakeGh::default().fail(endpoint, &format!("{marker}\n{}", "x".repeat(4096))),
+                "docs/help.md",
+                false,
+            )
+            .on("pulls/7", &pr.to_string());
+            let error = read_then_evaluate(&gh, &s, None, repo, 7, HEAD, &opts, true, None, None)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                "could not verify the landing tier at the current head and main"
+            );
+            assert!(gh.inputs.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]

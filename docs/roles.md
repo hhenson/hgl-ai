@@ -82,7 +82,8 @@ Open decisions are issues in this repository.
   tier. `gh land` and `gh merge-if-clean` recompute the minimum at the head
   being landed and require a tier label at or above it. The highest label
   governs. Anyone may add `risk-high` to raise the minimum to tier 3. Only the
-  owner removes it.
+  owner's removal in GitHub's label history clears that minimum on the PR or
+  an associated issue.
 - **ROLE-10 — Current main.** A change lands only after its gates ran on the
   `main` it merges onto. When `main` moves, the next candidate is revalidated. A
   branch the gate brings up to date keeps its parent's bot review only where `main`
@@ -90,7 +91,8 @@ Open decisions are issues in this repository.
   bot reviews the new head. Receipt carry requires the bot and checks to pass
   at the merge head.
 - **ROLE-11 — Independence.** On hgl-ai, tier 1 requires a clean bot review at
-  the landing head and passing ROLE-20 checks. Its receipt is optional. A merge
+  the landing head and passing ROLE-20 checks. A clean receipt is optional.
+  Unresolved receipt findings at the landing head block the merge. A merge
   at tier 2 or 3, or in another repository, needs a clean review receipt
   (PROTO-19) at its exact head from a model family that did not work on the
   task. The bridges record the authors' families in `HGL_TREES`.

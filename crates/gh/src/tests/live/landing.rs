@@ -8,7 +8,9 @@ async fn both_landing_commands_merge_tier_one_without_a_receipt() {
     let mut s = settings();
     s.repos = vec![repo.into()];
     s.pins.clear();
-    s.gates.get_mut(repo).unwrap().checks = vec!["lint".into()];
+    let gate = s.gates.get_mut(repo).unwrap();
+    gate.checks = vec!["lint".into()];
+    gate.verdicts.clear();
     let pr = tiered_pr(&s, HEAD, main, &["tier-1"]).to_string();
     let o = land::LandOpts {
         timeout: Duration::ZERO,
@@ -24,7 +26,8 @@ async fn both_landing_commands_merge_tier_one_without_a_receipt() {
             .on("pulls/7/files", &fixture("pr-files.json"))
             .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
             .on("issues/7/comments", &fixture("comments-clean.json"))
-            .on("issues/980", &format!(r#"{{"labels":[],"repository_url":"https://api.github.com/repos/{}"}}"#, s.full(repo)))
+            .on("/events?per_page=100", "[]")
+            .on("issues/980", &format!(r#"{{"number":980,"labels":[],"repository_url":"https://api.github.com/repos/{}"}}"#, s.full(repo)))
             .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
             .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#)
             .on(&format!("compare/{main}...{HEAD}?per_page=1"), r#"{"files":[{"filename":"docs/help.md","status":"modified","additions":1,"deletions":0}]}"#)
@@ -505,7 +508,8 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         .on(&format!("compare/{main}...{head}?per_page=1"), r#"{"files":[{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":0}]}"#)
         .on("compare/", r#"{"ahead_by":0}"#)
         .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
-        .on("issues/980", &json!({"labels": [], "repository_url": format!("https://api.github.com/repos/{}", s.full(repo))}).to_string())
+        .on("/events?per_page=100", "[]")
+        .on("issues/980", &json!({"number": 980, "labels": [], "repository_url": format!("https://api.github.com/repos/{}", s.full(repo))}).to_string())
         .on(
             "graphql",
             r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,

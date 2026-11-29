@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
@@ -187,9 +188,86 @@ struct LinkedIssue {
 
 #[derive(Deserialize)]
 struct Issue {
+    number: u64,
     labels: Vec<Label>,
     pull_request: Option<Value>,
     repository_url: String,
+}
+
+#[derive(Deserialize)]
+struct LabelActor {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct LabelEvent {
+    id: u64,
+    created_at: DateTime<Utc>,
+    actor: Option<LabelActor>,
+}
+
+/// A missing label clears the risk only if GitHub attributes its removal to the owner.
+async fn risk_high<G: exec::Gh>(
+    gh: &G,
+    owner: &str,
+    full: &str,
+    number: u64,
+    labels: &[Label],
+) -> Result<bool> {
+    if has_label(labels, "risk-high") {
+        return Ok(true);
+    }
+    let endpoint = format!("repos/{full}/issues/{number}/events?per_page=100");
+    let mut latest = None;
+    let pages = exec::get_pages(gh, &endpoint)
+        .await
+        .map_err(landing_read_error)?;
+    if pages.is_empty() {
+        return Err(invalid("missing GitHub issue events page"));
+    }
+    for page in pages {
+        let events = page
+            .as_array()
+            .ok_or_else(|| invalid("invalid GitHub issue events page"))?;
+        for value in events {
+            let event = value
+                .get("event")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("invalid GitHub issue event"))?;
+            if !matches!(event, "labeled" | "unlabeled") {
+                continue;
+            }
+            let label = value
+                .pointer("/label/name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("GitHub label event has no label name"))?;
+            if !label.eq_ignore_ascii_case("risk-high") {
+                continue;
+            }
+            let change: LabelEvent = LabelEvent::deserialize(value)
+                .map_err(|_| invalid("invalid GitHub risk-high event"))?;
+            let removed_by_owner = event == "unlabeled"
+                && change
+                    .actor
+                    .is_some_and(|actor| actor.login.eq_ignore_ascii_case(owner));
+            let order = (change.created_at, change.id);
+            if latest.is_none_or(|(previous, _)| order > previous) {
+                latest = Some((order, removed_by_owner));
+            }
+        }
+    }
+    Ok(latest.is_some_and(|(_, removed_by_owner)| !removed_by_owner))
+}
+
+fn issue_repo(url: &str) -> Result<&str> {
+    if let Some(repo) = url.strip_prefix("https://api.github.com/repos/")
+        && let Some((owner, name)) = repo.split_once('/')
+        && hgl_ai_proto::build::check_repo(owner).is_ok()
+        && hgl_ai_proto::build::check_repo(name).is_ok()
+    {
+        return Ok(repo);
+    }
+    Err(invalid("invalid GitHub issue repository"))
 }
 
 async fn issue_labels<G: exec::Gh>(
@@ -226,7 +304,7 @@ async fn issue_labels<G: exec::Gh>(
     } else {
         None
     };
-    let mut risk_high = false;
+    let mut issue_risk = false;
     let mut bug = same_repo && (!linked.is_empty() || task.is_some());
     for key in linked
         .iter()
@@ -245,17 +323,17 @@ async fn issue_labels<G: exec::Gh>(
             bug = false;
             continue;
         }
-        risk_high |= has_label(&issue.labels, "risk-high");
         // The issue endpoint can return the target of a redirection.
-        let returned_repo = issue
-            .repository_url
-            .rsplit_once("/repos/")
-            .map(|(_, name)| name);
+        let returned_repo = issue_repo(&issue.repository_url)?;
+        if !issue_risk {
+            issue_risk =
+                risk_high(gh, &s.owner, returned_repo, issue.number, &issue.labels).await?;
+        }
         bug &= key.0 == full
-            && returned_repo.is_some_and(|name| name.eq_ignore_ascii_case(&full))
+            && returned_repo.eq_ignore_ascii_case(&full)
             && has_label(&issue.labels, "bug");
     }
-    Ok((risk_high, bug))
+    Ok((issue_risk, bug))
 }
 
 /// Classify GitHub's PR diff at `head` without changing labels or coordinator state.
@@ -267,7 +345,7 @@ pub async fn evaluate<G: exec::Gh>(
     head: &str,
 ) -> Result<Assessment> {
     hgl_ai_proto::check_head(head)?;
-    assess(gh, s, repo, number, head)
+    assess(gh, s, repo, number, head, None)
         .await?
         .map(|(assessment, _, _)| assessment)
         .ok_or_else(|| {
@@ -283,11 +361,12 @@ async fn assess<G: exec::Gh>(
     repo: &str,
     number: u64,
     head: &str,
+    main: Option<&str>,
 ) -> Result<Option<(Assessment, Pull, Value)>> {
     let full = s.full(repo);
     let path = format!("repos/{full}/pulls/{number}");
     let pr: Pull = decode(&path, &exec::get(gh, &path).await?)?;
-    if pr.head.sha != head {
+    if pr.head.sha != head || main.is_some_and(|main| pr.base.sha != main) {
         return Ok(None);
     }
     hgl_ai_proto::check_head(&pr.base.sha)?;
@@ -320,7 +399,7 @@ async fn assess<G: exec::Gh>(
     {
         return Ok(None);
     }
-    let risk_high = issue_risk || has_label(&current.labels, "risk-high");
+    let risk_high = issue_risk || risk_high(gh, &s.owner, &full, number, &current.labels).await?;
     let (tier, paths) = classify(repo, &s.gate_rules(repo), &files, risk_high, bug);
     let assessment = Assessment {
         head: head.to_string(),
@@ -340,15 +419,14 @@ pub(crate) async fn for_landing<G: exec::Gh>(
     pr: &crate::gate::Pr,
     main: &str,
 ) -> Result<LandingTier> {
-    let Some((assessment, current, raw)) = assess(gh, s, repo, pr.number, &pr.head)
+    let Some((assessment, current, raw)) = assess(gh, s, repo, pr.number, &pr.head, Some(main))
         .await
         .map_err(landing_read_error)?
     else {
         return Ok(LandingTier::Moved);
     };
     let latest = crate::gate::Pr::from_rest(&raw).map_err(landing_read_error)?;
-    if current.base.sha != main
-        || latest.number != pr.number
+    if latest.number != pr.number
         || latest.branch != pr.branch
         || latest.head_repo != pr.head_repo
         || latest.base != "main"
@@ -510,6 +588,7 @@ mod tests {
             .map(|(repo, number)| json!({"number": number, "repository": {"nameWithOwner": repo}}))
             .collect();
         FakeGh::default()
+            .on("/events?per_page=100", "[]")
             .on(
                 &format!("compare/{BASE}...{HEAD}?per_page=1"),
                 r#"{"files":[{"filename":"src/lib.rs","status":"modified","additions":2,"deletions":1}]}"#,
@@ -522,12 +601,13 @@ mod tests {
             )
     }
 
-    fn issue(repo: &str, label: Option<&str>) -> String {
+    fn issue(repo: &str, number: u64, label: Option<&str>) -> String {
         let labels: Vec<_> = label
             .into_iter()
             .map(|name| json!({"name": name}))
             .collect();
         json!({
+            "number": number,
             "labels": labels,
             "repository_url": format!("https://api.github.com/repos/{repo}"),
         })
@@ -541,24 +621,22 @@ mod tests {
         let uppercase = repo.to_ascii_uppercase();
         let plain = pr(HEAD, 1, &[json!({"name":"tier-1"}), json!({"name":"bug"})]);
         let risk = pr(HEAD, 1, &[json!({"name":"risk-high"})]);
-        let none = issue(&repo, None);
-        let bug = issue(&repo, Some("bug"));
-        let high = issue(&repo, Some("risk-high"));
+        let bug = Some("bug");
         let mut local = plain.clone();
         local["head"]["repo"]["full_name"] = json!(uppercase);
         for (pr, task, linked, expected) in [
-            (&local, &bug, &bug, 1),
-            (&plain, &bug, &none, 2),
-            (&plain, &none, &bug, 2),
-            (&plain, &bug, &high, 3),
-            (&risk, &none, &none, 3),
+            (&local, bug, bug, 1),
+            (&plain, bug, None, 2),
+            (&plain, None, bug, 2),
+            (&plain, bug, Some("risk-high"), 3),
+            (&risk, None, None, 3),
         ] {
             let gh = ReadOnly(
                 fake(&[(&uppercase, 53), (&repo, 54)])
                     .on(PR_PATH, &pr.to_string())
-                    .on("issues/41", task)
-                    .on("issues/53", linked)
-                    .on("issues/54", &bug),
+                    .on("issues/41", &issue(&repo, 41, task))
+                    .on("issues/53", &issue(&repo, 53, linked))
+                    .on("issues/54", &issue(&repo, 54, bug)),
             );
             let a = evaluate(&gh, &s, "hgl-ai", 7, HEAD).await.unwrap();
             assert_eq!(a.head, HEAD);
@@ -577,7 +655,7 @@ mod tests {
             let gh = ReadOnly(
                 fake(&[(linked_repo, 53)])
                     .on(PR_PATH, &without_task.to_string())
-                    .on("issues/53", &issue(returned_repo, Some(label))),
+                    .on("issues/53", &issue(returned_repo, 53, Some(label))),
             );
             assert_eq!(
                 evaluate(&gh, &s, "hgl-ai", 7, HEAD).await.unwrap().tier,
@@ -589,11 +667,58 @@ mod tests {
         let gh = ReadOnly(
             fake(&[(&repo, 53)])
                 .on(PR_PATH, &fork.to_string())
-                .on("issues/41", &bug)
-                .on("issues/53", &bug),
+                .on("issues/41", &issue(&repo, 41, bug))
+                .on("issues/53", &issue(&repo, 53, bug)),
         );
         assert_eq!(evaluate(&gh, &s, "hgl-ai", 7, HEAD).await.unwrap().tier, 2);
         assert!(gh.0.calls().iter().all(|call| !call.contains("issues/41")));
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_can_clear_risk_high_on_a_pr_or_issue() {
+        let s = settings();
+        let repo = s.full("hgl-ai");
+        let task = issue(&repo, 41, Some("bug"));
+        let pr = pr(HEAD, 1, &[json!({"name":"tier-1"})]);
+        for endpoint in ["issues/7/events?", "issues/41/events?"] {
+            for (actor, expected) in [
+                (Some("someone-else"), 3),
+                (None, 3),
+                (Some(s.owner.as_str()), 1),
+            ] {
+                let event = |id, kind, login: Option<&str>| {
+                    json!({
+                        "id": id,
+                        "event": kind,
+                        "created_at": "2026-11-28T17:18:39Z",
+                        "actor": login.map(|login| json!({"login": login})),
+                        "label": {"name": "risk-high"}
+                    })
+                };
+                // Pages are intentionally out of order with tied timestamps. A prior owner
+                // removal cannot clear a more recent application and foreign removal.
+                let pages = format!(
+                    "{}{}",
+                    json!([
+                        event(4, "unlabeled", actor),
+                        event(2, "unlabeled", Some(&s.owner))
+                    ]),
+                    json!([
+                        event(3, "labeled", Some("someone-else")),
+                        event(1, "labeled", Some("someone-else"))
+                    ])
+                );
+                let gh = FakeGh::default().on(endpoint, &pages);
+                gh.rules
+                    .lock()
+                    .unwrap()
+                    .extend(fake(&[]).rules.into_inner().unwrap());
+                let gh = gh.on(PR_PATH, &pr.to_string()).on("issues/41", &task);
+                let result = evaluate(&gh, &s, "hgl-ai", 7, HEAD).await.unwrap();
+                assert_eq!(result.tier, expected, "{endpoint} {actor:?}");
+                assert_eq!(result.risk_high, expected == 3);
+            }
+        }
     }
 
     #[tokio::test]
@@ -619,7 +744,7 @@ mod tests {
         let race = fake(&[])
             .once(PR_PATH, &pr(HEAD, 1, &[]).to_string())
             .on(PR_PATH, &pr(BASE, 1, &[]).to_string())
-            .on("issues/41", &issue(&s.full("hgl-ai"), None));
+            .on("issues/41", &issue(&s.full("hgl-ai"), 41, None));
         assert!(
             evaluate(&race, &s, "hgl-ai", 7, HEAD)
                 .await
