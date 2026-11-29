@@ -20,6 +20,7 @@ pub const KV_VERDICTS: &str = "HGL_VERDICTS";
 pub const BUILD_VERSION: u32 = 1;
 /// Prefix distinguishing builder records from bridge and legacy host records in `HGL_HOSTS`.
 pub const BUILDER_PREFIX: &str = "builder.";
+pub const TRAIN_BUILD_PREFIX: &str = "train.build.";
 
 string_enum!(
     /// Build platforms, named as `std::env::consts::OS` names them.
@@ -541,6 +542,11 @@ pub fn verdict_key(repo: &str, pr: u64, name: &str, head: &str, main: &str, reci
 /// The prefix of every verdict key of pull request `pr`: `verdict.<repo>.<pr>.`.
 pub fn verdict_prefix(repo: &str, pr: u64) -> String {
     format!("verdict.{repo}.{pr}.")
+}
+
+/// Prefix of the durable train requests for a pull request, one slot per verdict name.
+pub fn train_build_prefix(repo: &str, pr: u64) -> String {
+    format!("{TRAIN_BUILD_PREFIX}{repo}.{pr}.")
 }
 
 /// The platform a verdict name stands for: a platform's name, or `mac` for macOS.
