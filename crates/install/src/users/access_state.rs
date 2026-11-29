@@ -1,0 +1,35 @@
+use super::*;
+
+pub(super) fn rows() -> Vec<Row> {
+    use Access::{No, R, RW, W};
+    // Columns: seat, coord, builder, console, slack, screen, screen-rules, precheck-rules.
+    vec![
+        row(all(KV_THREADS), [R, R, R, RW, No, No, No, No]),
+        row(all(KV_STATE), [RW, RW, RW, R, No, R, No, No]),
+        row(
+            keys(KV_STATE, KEY_DECISIONS),
+            [No, No, No, W, No, No, RW, No],
+        ),
+        row(
+            Target::Feed {
+                stream: STREAM_OWNER.into(),
+                consumer: SLACK_STATUS_FEED.into(),
+            },
+            [No, No, No, No, R, No, No, No],
+        ),
+        row(
+            keys(KV_STATE, hgl_ai_proto::SLACK_STARTUP_KEY),
+            [No, No, No, No, W, No, No, No],
+        ),
+        row(
+            Target::StreamInfo(kv(KV_STATE)),
+            [No, No, No, No, R, No, No, No],
+        ),
+        // The local build verdicts the merge gate reads (BUILD-15).
+        row(all(KV_VERDICTS), [R, R, RW, R, No, No, No, No]),
+        row(all(KV_HOSTS), [RW, RW, RW, R, No, No, No, No]),
+        row(all(KV_TREES), [RW, RW, RW, R, No, R, No, No]),
+        row(all(KV_LOCKS), [RW, RW, RW, R, No, No, No, No]),
+        row(all(KV_ENDED), [RW, RW, RW, R, No, No, No, No]),
+    ]
+}

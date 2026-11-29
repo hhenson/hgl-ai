@@ -1,0 +1,233 @@
+use super::*;
+
+/// What a hub user may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// A client host: its bridge, agents and command line. Notes to seats, agent traffic
+    /// for the owner, the shared buckets; never the owner's subjects.
+    Seat,
+    /// The coordinator service: a seat's rights and `HGL_METRICS`.
+    Coord,
+    /// A builder service (`builder run`, docs/build.md BUILD-15): a seat's rights and the
+    /// local build verdicts (`HGL_STATE/verdict.*`), which no seat may write.
+    Builder,
+    /// The owner's console: the owner's subjects, `HGL_THREADS`, `tick` notes.
+    Console,
+    /// The console's page in a browser, over WebSocket (docs/owner.md §3): reads and
+    /// watches [`VIEWER_BUCKETS`] and nothing else. Its subject permissions are read-only,
+    /// but replies are not enforced until hgl-ai#141: with one NATS account, JetStream
+    /// replies let any role write any subject.
+    Viewer,
+    /// Slack Q&A: owner actions, its own feed and delivery state.
+    Slack,
+    /// The controller's intake screen: its inbox, replies, rules and log.
+    Screen,
+    /// The controller's rule writer and screen log reader.
+    #[serde(rename = "screen-rules")]
+    ScreenRules,
+    /// Owner-held pre-check rule writer.
+    #[serde(rename = "precheck-rules")]
+    PrecheckRules,
+    /// Everything: provisioning the stream and buckets (`hgl-ai init`, `server install`).
+    Admin,
+}
+
+impl Role {
+    pub const ALL: [Role; 10] = [
+        Role::Seat,
+        Role::Coord,
+        Role::Builder,
+        Role::Console,
+        Role::Viewer,
+        Role::Slack,
+        Role::Screen,
+        Role::ScreenRules,
+        Role::PrecheckRules,
+        Role::Admin,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Seat => "seat",
+            Role::Coord => "coord",
+            Role::Builder => "builder",
+            Role::Console => "console",
+            Role::Viewer => "viewer",
+            Role::Slack => "slack",
+            Role::Screen => "screen",
+            Role::ScreenRules => "screen-rules",
+            Role::PrecheckRules => "precheck-rules",
+            Role::Admin => "admin",
+        }
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Role {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        Role::ALL
+            .into_iter()
+            .find(|r| r.as_str() == s)
+            .ok_or_else(|| {
+                format!(
+                    "unknown hub role {s:?}: seat, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules or admin"
+                )
+            })
+    }
+}
+
+/// One registered user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct User {
+    pub name: String,
+    pub role: Role,
+    /// The public NKey (`U...`).
+    pub nkey: String,
+    pub created_at: String,
+}
+
+/// `<data_dir>/hub-users.toml`
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Registry {
+    #[serde(default, rename = "user")]
+    pub users: Vec<User>,
+}
+
+pub fn registry_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("hub-users.toml")
+}
+
+/// Where `server` writes the credential of `name`: `<config_dir>/hub-users/<name>.cred`.
+pub fn cred_path(config_dir: &Path, name: &str) -> PathBuf {
+    config_dir.join("hub-users").join(format!("{name}.cred"))
+}
+
+/// User names: like host labels, `[a-z0-9][a-z0-9_-]{0,31}`.
+pub fn check_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        && !name.starts_with(['-', '_']);
+    if ok {
+        Ok(())
+    } else {
+        Err(other(format!(
+            "hub user name {name:?}: use [a-z0-9_-], at most 32, starting with a letter or digit"
+        )))
+    }
+}
+
+impl Registry {
+    pub fn load(sys: &dyn System, data_dir: &Path) -> Result<Registry> {
+        let p = registry_path(data_dir);
+        if !sys.exists(&p) {
+            return Ok(Registry::default());
+        }
+        let text = sys.read_to_string(&p).map_err(io_at(&p))?;
+        toml::from_str(&text).map_err(|e| other(format!("{}: {e}", p.display())))
+    }
+
+    pub fn save(&self, sys: &dyn System, data_dir: &Path) -> Result<()> {
+        let p = registry_path(data_dir);
+        let body = toml::to_string_pretty(self)
+            .map_err(|e| other(format!("serialising the hub users: {e}")))?;
+        let text =
+            format!("# hgl-ai hub users, written by `hgl-ai server`; public keys only.\n{body}");
+        sys.write(&p, text.as_bytes(), token::MODE)
+            .map_err(io_at(&p))
+    }
+
+    pub fn get(&self, name: &str) -> Option<&User> {
+        self.users.iter().find(|u| u.name == name)
+    }
+
+    /// Add `name` with a fresh key, or give it a fresh key (`rotate`). Returns the
+    /// credential text, to be written once and never printed.
+    pub fn issue(&mut self, name: &str, role: Role, rotate: bool) -> Result<String> {
+        let kp = nkeys::KeyPair::new_user();
+        let seed = kp
+            .seed()
+            .map_err(|e| other(format!("making an NKey: {e}")))?;
+        self.register(name, role, &kp.public_key(), rotate)?;
+        Ok(Credential::render_nkey(name, role.as_str(), &seed))
+    }
+
+    /// Add `name` by a public NKey whose seed stays on its host (a host that made its own
+    /// key pair; docs/fleet.md FLEET-10), or replace its key (`rotate`). No secret is
+    /// written here.
+    pub fn register(&mut self, name: &str, role: Role, nkey: &str, rotate: bool) -> Result<()> {
+        check_name(name)?;
+        check_public_key(nkey)?;
+        if let Some(u) = self.get(name)
+            && !rotate
+        {
+            return Err(other(format!(
+                "hub user {name} exists (role {}); --rotate gives it a new key and voids the old credential",
+                u.role
+            )));
+        }
+        if let Some(u) = self.users.iter().find(|u| u.nkey == nkey && u.name != name) {
+            return Err(other(format!("that key is already hub user {}", u.name)));
+        }
+        let user = User {
+            name: name.to_string(),
+            role,
+            nkey: nkey.to_string(),
+            created_at: hgl_ai_proto::utc_now_stamp(),
+        };
+        self.users.retain(|u| u.name != name);
+        self.users.push(user);
+        self.users.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(())
+    }
+
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.users.len();
+        self.users.retain(|u| u.name != name);
+        self.users.len() != before
+    }
+}
+
+/// A user's public NKey: `U...`, checksum valid.
+pub fn check_public_key(k: &str) -> Result<()> {
+    if k.starts_with('U') && nkeys::KeyPair::from_public_key(k).is_ok() {
+        Ok(())
+    } else {
+        Err(other("expected a user's public NKey (U...)"))
+    }
+}
+
+/// A short fingerprint of a public key, for comparing it by eye: the first 16 hex
+/// digits of its SHA-256, in groups of four.
+pub fn fingerprint(nkey: &str) -> String {
+    use sha2::Digest as _;
+    let h = hex::encode(sha2::Sha256::digest(nkey.as_bytes()));
+    h.as_bytes()[..16]
+        .chunks(4)
+        .map(|c| std::str::from_utf8(c).unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Write a credential (mode 0600, its directory 0700).
+pub fn write_cred(sys: &dyn System, path: &Path, text: &str) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        sys.mkdir(dir).map_err(io_at(dir))?;
+        if !sys.dry_run() {
+            sys.chmod(dir, 0o700).map_err(io_at(dir))?;
+        }
+    }
+    sys.write(path, text.as_bytes(), token::MODE)
+        .map_err(io_at(path))
+}

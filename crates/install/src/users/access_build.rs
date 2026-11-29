@@ -1,0 +1,13 @@
+use super::*;
+
+pub(super) fn rows() -> Vec<Row> {
+    use Access::{No, R, RW, W};
+    // Columns: seat, coord, builder, console, slack, screen, screen-rules, precheck-rules.
+    vec![
+        // Build runs; the recipes every builder runs are the admin's (BUILD-1).
+        row(all(KV_BUILD), [R, R, R, R, No, No, No, No]),
+        row(keys(KV_BUILD, "run.>"), [W, W, W, No, No, No, No, No]),
+        row(all(KV_METRICS), [R, RW, R, R, No, No, No, No]),
+        row(all(KV_CONSOLE), [No, No, No, RW, No, No, No, No]),
+    ]
+}

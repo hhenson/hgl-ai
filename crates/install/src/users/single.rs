@@ -1,0 +1,317 @@
+use super::*;
+
+/// A role's publish permissions, allow and deny. `None`: no limits (admin). What a user
+/// may subscribe to is its own: [`subscribe_allow`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Permissions {
+    pub publish_allow: Vec<String>,
+    pub publish_deny: Vec<String>,
+}
+
+/// What the user with public key `nkey` may subscribe to: its own inbox prefix
+/// ([`hgl_ai_proto::user_inbox`]; the viewer's is [`VIEWER_INBOX`], which the console's
+/// page uses), never `_INBOX.>`, where every client's JetStream and KV replies would be
+/// (the console's sessions, threads, notes; hgl-ai#111).
+pub fn subscribe_allow(role: Role, nkey: &str) -> Vec<String> {
+    let inbox = if role == Role::Viewer {
+        VIEWER_INBOX.to_string()
+    } else {
+        hgl_ai_proto::user_inbox(nkey)
+    };
+    vec![format!("{inbox}.>")]
+}
+
+/// The buckets the viewer reads: the telemetry (docs/owner.md §3). Not `HGL_TREES`: its
+/// records hold the trees' paths; the page reads the trees from `HGL_STATE/tasks`.
+pub const VIEWER_BUCKETS: [&str; 5] = [KV_HOSTS, KV_STATE, KV_METRICS, KV_BUILD, KV_USAGE];
+
+/// Buckets the viewer read in an earlier version (`HGL_TREES` until hgl-ai#173). A viewer
+/// consumer made then may still deliver there: `doctor` audits them and `server install`
+/// retires them ([`crate::hub::retire_viewer_consumers`]).
+pub const VIEWER_RETIRED_BUCKETS: [&str; 1] = [KV_TREES];
+
+/// The buckets whose consumers `doctor` audits: what the viewer reads and once read.
+pub fn viewer_audit_buckets() -> impl Iterator<Item = &'static str> {
+    VIEWER_BUCKETS.into_iter().chain(VIEWER_RETIRED_BUCKETS)
+}
+
+/// The streams the one-account roles direct-get from (the denies below narrow some per
+/// role): every stream and bucket but `HGL_SCREEN` (the screen roles') and the canary.
+fn direct_streams() -> Vec<String> {
+    let buckets = [
+        KV_STATE,
+        KV_HOSTS,
+        KV_TREES,
+        KV_LOCKS,
+        KV_ENDED,
+        KV_THREADS,
+        KV_METRICS,
+        KV_CONSOLE,
+        KV_USAGE,
+        KV_BUILD,
+        KV_SLACK,
+        KV_VERDICTS,
+        KV_PRECHECK,
+    ];
+    [STREAM_NOTES, STREAM_OWNER, STREAM_USAGE]
+        .map(String::from)
+        .into_iter()
+        .chain(buckets.map(kv))
+        .collect()
+}
+
+pub fn permissions(role: Role) -> Option<Permissions> {
+    match role {
+        Role::Admin => return None,
+        Role::Viewer => return Some(viewer()),
+        Role::Screen | Role::ScreenRules | Role::PrecheckRules => {
+            return Some(Permissions {
+                publish_allow: role_services(role).into_iter().map(|s| s.subject).collect(),
+                publish_deny: Vec::new(),
+            });
+        }
+        _ => {}
+    }
+    let slack_bucket = kv(KV_SLACK);
+    if role == Role::Slack {
+        let mut publish_allow = vec![
+            SLACK_OWNER_FILTER.into(),
+            format!("$KV.{KV_SLACK}.>"),
+            format!("$KV.{KV_STATE}.{}", hgl_ai_proto::SLACK_STARTUP_KEY),
+            format!("$JS.API.STREAM.INFO.{}", kv(KV_STATE)),
+            format!("$JS.API.STREAM.INFO.{slack_bucket}"),
+            format!("$JS.API.DIRECT.GET.{slack_bucket}.>"),
+            format!("$JS.API.STREAM.MSG.GET.{slack_bucket}"),
+            format!("$JS.API.STREAM.INFO.{STREAM_OWNER}"),
+            format!("$JS.API.STREAM.MSG.GET.{STREAM_OWNER}"),
+        ];
+        for feed in [SLACK_FEED, SLACK_STATUS_FEED] {
+            publish_allow.extend([
+                format!("$JS.API.CONSUMER.CREATE.{STREAM_OWNER}.{feed}"),
+                format!("$JS.API.CONSUMER.INFO.{STREAM_OWNER}.{feed}"),
+                format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.{feed}"),
+                format!("$JS.ACK.{STREAM_OWNER}.{feed}.>"),
+            ]);
+        }
+        return Some(Permissions {
+            // The role boundary canary (`doctor`, `hub boundary`).
+            publish_allow: publish_allow.into_iter().chain(canary_legacy()).collect(),
+            publish_deny: Vec::new(),
+        });
+    }
+    // Reads everyone needs: stream and bucket lookups, consumer state, and flow control
+    // for older clients' ordered consumers.
+    let mut allow: Vec<String> = [
+        "$JS.API.INFO",
+        "$JS.API.STREAM.INFO.*",
+        "$JS.API.STREAM.NAMES",
+        "$JS.API.STREAM.MSG.GET.*",
+        "$JS.API.CONSUMER.INFO.*.*",
+        "$JS.FC.>",
+    ]
+    .map(String::from)
+    .to_vec();
+    // Direct gets by stream, never the canary's (its keys only, `canary_legacy`): a
+    // deny cannot carve the bare form out of a wildcard without the keys too (r6 on #192).
+    for s in direct_streams() {
+        allow.extend([
+            format!("$JS.API.DIRECT.GET.{s}"),
+            format!("$JS.API.DIRECT.GET.{s}.>"),
+        ]);
+    }
+    let buckets = [
+        KV_STATE,
+        KV_HOSTS,
+        KV_TREES,
+        KV_LOCKS,
+        KV_ENDED,
+        KV_THREADS,
+        KV_METRICS,
+        KV_USAGE,
+        KV_BUILD,
+        KV_VERDICTS,
+    ];
+    // The usage history (PROTO-24) is read by every role through short-lived consumers.
+    let mut streams: Vec<String> = vec![STREAM_NOTES.to_string(), STREAM_USAGE.to_string()];
+    streams.extend(buckets.iter().map(|b| kv(b)));
+    if role == Role::Console {
+        streams.push(STREAM_OWNER.to_string());
+        streams.push(kv(KV_CONSOLE));
+    }
+    for s in &streams {
+        allow.extend(consumers_on(s));
+    }
+    for b in buckets {
+        allow.push(format!("$JS.API.CONSUMER.MSG.NEXT.{}.*", kv(b)));
+    }
+    // The role boundary canary's probe, pulled through a consumer (`hub boundary`).
+    allow.extend(canary_legacy());
+    // `doctor` lists the consumers on the telemetry streams (durables the viewer made).
+    allow.extend(viewer_audit_buckets().map(|b| format!("$JS.API.CONSUMER.LIST.{}", kv(b))));
+    allow.extend(pull_from(STREAM_NOTES));
+    allow.push(format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_USAGE}.*"));
+    // The owner's subjects; denied to every client but the console.
+    let owner = vec![
+        format!("{OWNER_PREFIX}.>"),
+        format!("{OWNER_NOTES_PREFIX}.>"),
+        format!("$KV.{KV_THREADS}.>"),
+    ];
+    let mut deny = Vec::new();
+    match role {
+        Role::Seat | Role::Coord | Role::Builder => {
+            allow.push(format!("{SUBJECT_PREFIX}.*"));
+            allow.push(format!("{CONSOLE_PREFIX}.>"));
+            for b in [KV_STATE, KV_HOSTS, KV_TREES, KV_LOCKS, KV_ENDED, KV_USAGE] {
+                allow.push(format!("$KV.{b}.>"));
+            }
+            // Usage records and their history (PROTO-23).
+            allow.push(format!("{USAGE_PREFIX}.>"));
+            // `HGL_BUILD`: the run summaries builders and `build run` keep. The recipes,
+            // which every builder runs, only the admin user writes: seats share their
+            // host's credential, so no seat may (docs/build.md BUILD-1).
+            allow.push(format!("$KV.{KV_BUILD}.run.>"));
+            if role == Role::Builder {
+                allow.push(format!("$KV.{KV_VERDICTS}.>"));
+            }
+            if role == Role::Coord {
+                allow.push(format!("$KV.{KV_METRICS}.>"));
+                allow.push(format!("$KV.{KV_PRECHECK}.counter.>"));
+            }
+            // The local build verdicts the merge gate reads: only a builder's user writes
+            // them, from the builds it ran (BUILD-15); a seat's is refused (hgl-ai#16).
+            let verdicts = format!("$KV.{KV_STATE}.{VERDICT_PREFIX}>");
+            // Legacy clients still read `HGL_OWNER` through short-lived consumers.
+            allow.push(format!("$JS.API.CONSUMER.CREATE.{STREAM_OWNER}"));
+            allow.push(format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.*"));
+            deny.extend(owner);
+            if role != Role::Builder {
+                deny.push(verdicts);
+            }
+            deny.extend(
+                [
+                    "$JS.API.STREAM.CREATE.>",
+                    "$JS.API.STREAM.UPDATE.>",
+                    "$JS.API.STREAM.DELETE.>",
+                    "$JS.API.STREAM.PURGE.>",
+                    "$JS.API.STREAM.MSG.DELETE.>",
+                    "$JS.API.CONSUMER.DELETE.>",
+                ]
+                .map(String::from),
+            );
+            deny.extend([
+                format!("$JS.API.CONSUMER.CREATE.{STREAM_OWNER}.>"),
+                format!("$JS.API.CONSUMER.DURABLE.CREATE.{STREAM_OWNER}.*"),
+                format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.console"),
+                format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.{SLACK_FEED}"),
+                format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.{SLACK_STATUS_FEED}"),
+                format!("$JS.ACK.{STREAM_OWNER}.>"),
+            ]);
+            // The console's own state (sessions) is not for agents to read.
+            let c = kv(KV_CONSOLE);
+            deny.extend([
+                format!("$KV.{KV_CONSOLE}.>"),
+                format!("$JS.API.DIRECT.GET.{c}"),
+                format!("$JS.API.DIRECT.GET.{c}.>"),
+                format!("$JS.API.STREAM.MSG.GET.{c}"),
+                format!("$JS.API.CONSUMER.CREATE.{c}"),
+                format!("$JS.API.CONSUMER.CREATE.{c}.>"),
+            ]);
+        }
+        Role::Console => {
+            // `tick` notes to the controller, the owner's notes and thread events.
+            allow.push(format!("{SUBJECT_PREFIX}.*"));
+            allow.extend([
+                format!("{OWNER_PREFIX}.thread.*"),
+                format!("{SLACK_DIGEST_PREFIX}.*.*"),
+                format!("{OWNER_NOTES_PREFIX}.>"),
+                format!("$KV.{KV_THREADS}.>"),
+            ]);
+            allow.extend(pull_from(STREAM_OWNER));
+            allow.push(format!("$JS.API.CONSUMER.MSG.NEXT.{}.*", kv(KV_CONSOLE)));
+            allow.push(format!("$KV.{KV_STATE}.decisions.log"));
+            allow.push(format!("$KV.{KV_CONSOLE}.>"));
+        }
+        Role::Viewer
+        | Role::Slack
+        | Role::Screen
+        | Role::ScreenRules
+        | Role::PrecheckRules
+        | Role::Admin => {
+            unreachable!()
+        }
+    }
+    if role == Role::Console {
+        let bucket = kv(KV_PRECHECK);
+        deny.extend([
+            format!("$JS.API.STREAM.INFO.{bucket}"),
+            format!("$JS.API.STREAM.MSG.GET.{bucket}"),
+            format!("$JS.API.DIRECT.GET.{bucket}"),
+            format!("$JS.API.DIRECT.GET.{bucket}.>"),
+        ]);
+    }
+    let screen_bucket = kv(KV_SCREEN);
+    deny.extend([
+        format!("$JS.API.STREAM.INFO.{screen_bucket}"),
+        format!("$JS.API.STREAM.MSG.GET.{screen_bucket}"),
+        format!("$JS.API.DIRECT.GET.{screen_bucket}"),
+        format!("$JS.API.DIRECT.GET.{screen_bucket}.>"),
+    ]);
+    // The canary: its three reads only (`canary_legacy`), not the wildcards' consumer
+    // state (r6 on #192).
+    deny.push(format!("$JS.API.CONSUMER.INFO.{}.*", kv(KV_CANARY)));
+    deny.push(format!("$JS.API.DIRECT.GET.{slack_bucket}"));
+    deny.push(format!("$JS.API.STREAM.MSG.GET.{slack_bucket}"));
+    // The console can read the link index (links.<scope>.<id>), while the
+    // four-token delivery and reverse mapping keys stay with the adapter.
+    let private_keys = if role == Role::Console {
+        "*.*.*.*"
+    } else {
+        ">"
+    };
+    deny.push(format!(
+        "$JS.API.DIRECT.GET.{slack_bucket}.$KV.{KV_SLACK}.{private_keys}"
+    ));
+    if role != Role::Console {
+        deny.push(format!("$JS.API.DIRECT.GET.{slack_bucket}.>"));
+    }
+    Some(Permissions {
+        publish_allow: allow,
+        publish_deny: deny,
+    })
+}
+
+/// The `authorization { ... }` block of `nats.conf` for these users: a publish block per
+/// role (`SEAT_PUBLISH`), and per user that and its own inbox to subscribe to.
+pub fn render_authorization(reg: &Registry) -> String {
+    let mut s = String::from("authorization {\n");
+    let used: std::collections::BTreeSet<Role> = reg.users.iter().map(|u| u.role).collect();
+    let mut vars = BTreeMap::new();
+    for role in used {
+        let Some(p) = permissions(role) else { continue };
+        let var = format!("{}_PUBLISH", role.account());
+        let mut publish = format!("allow = {}", conf_list(&p.publish_allow));
+        if !p.publish_deny.is_empty() {
+            publish.push_str(&format!(", deny = {}", conf_list(&p.publish_deny)));
+        }
+        s.push_str(&format!("  {var} = {{ {publish} }}\n"));
+        vars.insert(role, var);
+    }
+    s.push_str("  users = [\n");
+    for u in &reg.users {
+        match vars.get(&u.role) {
+            Some(v) => s.push_str(&format!(
+                "    {{ nkey: \"{}\", permissions: {{ publish: ${v}, subscribe: {{ allow: {} }} }} }}  # {} ({})\n",
+                u.nkey,
+                conf_list(&subscribe_allow(u.role, &u.nkey)),
+                u.name,
+                u.role
+            )),
+            None => s.push_str(&format!(
+                "    {{ nkey: \"{}\" }}  # {} ({})\n",
+                u.nkey, u.name, u.role
+            )),
+        }
+    }
+    s.push_str("  ]\n}\n");
+    s
+}
