@@ -1884,7 +1884,10 @@ mod tests {
         assert_eq!(su.detail, "hgl-ai owns /var/lib/hgl-ai (mode 700)");
         assert_eq!(get(&cs, "console credential").level, Level::Ok);
         assert_eq!(get(&cs, "service hub").detail, "running (system)");
-        assert_eq!(get(&cs, "service bridge").detail, "running");
+        assert_eq!(
+            get(&cs, "service bridge").detail,
+            "running (hgl-ai-bridge.service)"
+        );
         assert!(!cs.iter().any(|c| c.name == "client user"));
         assert!(!any_fail(&cs), "{cs:?}");
         // The hub is this host's, though this user's configuration has no `[server]`
@@ -1986,7 +1989,10 @@ mod tests {
         });
         let cs = run(&f, &FakeHub::up()).await;
         let get = |n: &str| cs.iter().find(|c| c.name == n).unwrap();
-        assert_eq!(get("service bridge").detail, "running");
+        assert_eq!(
+            get("service bridge").detail,
+            "running (hgl-ai-bridge.service)"
+        );
         let claude = get("cli claude");
         assert_eq!(claude.level, Level::Ok, "{claude:?}");
         assert!(claude.detail.contains(".local/bin/claude"), "{claude:?}");

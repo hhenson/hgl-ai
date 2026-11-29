@@ -436,4 +436,20 @@ mod tests {
         drop(held);
         assert!(lock(&sys).is_ok());
     }
+
+    #[test]
+    fn an_unreadable_standby_state_keeps_both_units_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = Fake::new(dir.path(), Os::Linux);
+        Selection::Active(Slot::A).write(&sys).unwrap();
+        sys.write(&Slot::B.path(&sys), b"standby", 0o644).unwrap();
+        status(&sys, "active", "");
+        assert!(
+            install(&sys, &spec())
+                .unwrap_err()
+                .to_string()
+                .contains("could not determine")
+        );
+        assert!(sys.runs().is_empty());
+    }
 }

@@ -1022,7 +1022,8 @@ WantedBy=default.target
             [
                 "systemctl --user daemon-reload",
                 "systemctl --user enable hgl-ai-bridge.service",
-                "systemctl --user restart hgl-ai-bridge.service"
+                "systemctl --user restart hgl-ai-bridge.service",
+                "systemctl --user daemon-reload",
             ]
         );
         f.on(|c| {
