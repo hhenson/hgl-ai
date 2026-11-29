@@ -462,10 +462,7 @@ impl Trees {
             None => branch.clone(),
         };
         let own_ref = format!("refs/heads/{own}");
-        if self
-            .git
-            .check(clone, ["show-ref", "--verify", "--quiet", &own_ref])?
-        {
+        if self.has_ref(clone, &own_ref)? {
             // A leftover ref, never adopted: what only it has is salvaged first (keyed by
             // its tip, so a retry writes nothing new), then `-B` sets it to `from` in the
             // step that makes the checkout. A held ref fails that step alone.
@@ -714,26 +711,22 @@ impl Trees {
         }
         if let Some(clone) = &clone {
             let _ = self.git.output(clone, ["worktree", "prune"])?;
-            if let Some(b) = deleted {
-                let r = format!("refs/heads/{b}");
-                if self
-                    .git
-                    .check(clone, ["show-ref", "--verify", "--quiet", &r])?
-                {
-                    let out = self.git.output(clone, ["branch", "-D", b])?;
-                    if !out.ok {
-                        let kept = salvage
-                            .as_ref()
-                            .and_then(|p| p.file_name())
-                            .map(|n| format!("; salvage kept: {}", n.to_string_lossy()))
-                            .unwrap_or_default();
-                        return Err(TreeError::Invalid(format!(
-                            "deleting local branch {b}: {}{kept}",
-                            out.stderr.trim()
-                        )));
-                    }
-                    local_branch = Some(b.to_string());
+            if let Some(b) = deleted
+                && self.has_ref(clone, &format!("refs/heads/{b}"))?
+            {
+                let out = self.git.output(clone, ["branch", "-D", b])?;
+                if !out.ok {
+                    let kept = salvage
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| format!("; salvage kept: {}", n.to_string_lossy()))
+                        .unwrap_or_default();
+                    return Err(TreeError::Invalid(format!(
+                        "deleting local branch {b}: {}{kept}",
+                        out.stderr.trim()
+                    )));
                 }
+                local_branch = Some(b.to_string());
             }
         }
         self.remove_dir(&dir)?;
@@ -827,39 +820,49 @@ impl Trees {
         {
             not.push(m.to_string());
         }
+        // Fail closed (hgl-ai#89): a tip is absent only on a successful exact listing, and
+        // any error reading one stops the salvage, and so the reset or deletion after it.
+        let count = |args: Vec<String>| -> Result<usize> {
+            let out = self.git.run(cwd, &args)?;
+            out.trim().parse::<usize>().map_err(|_| {
+                TreeError::Invalid(format!(
+                    "git {}: not a count: {}",
+                    args.join(" "),
+                    out.trim()
+                ))
+            })
+        };
         let mut kept: Vec<String> = Vec::new();
         let mut named: Vec<String> = Vec::new();
         for t in tips {
-            let at = self.git.output(
-                cwd,
-                [
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("{t}^{{commit}}"),
-                ],
-            )?;
-            if !at.ok || kept.contains(t) {
+            if kept.contains(t) || (t.starts_with("refs/") && !self.has_ref(cwd, t)?) {
                 continue;
             }
+            let at = self.rev(cwd, t)?;
             let mut rl = vec!["rev-list".to_string(), "--count".into(), t.clone()];
             rl.extend(not.iter().cloned());
-            let only = self.git.run(cwd, &rl)?;
-            if only.trim() != "0" {
-                named.push(format!("{t} {}", at.stdout.trim()));
+            if count(rl)? > 0 {
+                named.push(format!("{t} {at}"));
                 kept.push(t.clone());
             }
         }
         if kept.is_empty() && diff.is_none() {
             return Ok(None);
         }
-        let range: Vec<String> = kept.iter().cloned().chain(not).collect();
+        // `made` only decides whether there is anything to keep: once there is, the bundle
+        // holds every commit origin lacks, the tree's own start included, so it needs
+        // nothing but origin to be read (hgl-ai#89).
+        let range: Vec<String> = kept
+            .iter()
+            .cloned()
+            .chain(["--not".to_string(), "--remotes=origin".to_string()])
+            .collect();
         let commits = if kept.is_empty() {
             0
         } else {
             let mut rl = vec!["rev-list".to_string(), "--count".into()];
             rl.extend(range.iter().cloned());
-            self.git.run(cwd, &rl)?.trim().parse::<usize>().unwrap_or(0)
+            count(rl)?
         };
         let now = hgl_ai_proto::utc_now_stamp();
         let mut patch = format!(
@@ -1258,6 +1261,15 @@ impl Trees {
         Err(TreeError::Invalid(format!(
             "base {base:?} is neither a branch of origin nor a commit"
         )))
+    }
+
+    /// Whether the full ref name `name` exists, on a successful exact listing: an error is
+    /// an error, never "absent" (hgl-ai#89).
+    fn has_ref(&self, cwd: &Path, name: &str) -> Result<bool> {
+        let out = self
+            .git
+            .run(cwd, ["for-each-ref", "--format=%(refname)", name])?;
+        Ok(out.lines().any(|l| l == name))
     }
 
     fn has_commit(&self, cwd: &Path, rev: &str) -> Result<bool> {

@@ -1852,3 +1852,166 @@ fn a_leftover_merge_is_salvaged_whole() {
         merge
     );
 }
+
+/// A `Trees` whose git fails (exit 128) any command with an argument equal to the text of
+/// the returned marker file, while that file exists.
+fn faulty_trees(e: &Env) -> (Trees, PathBuf) {
+    let marker = e.root.join("fail-arg");
+    let wrapper = e.root.join("git-faulty");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ -e '{m}' ]; then want=$(cat '{m}'); for a in \"$@\"; do if [ \"$a\" = \"$want\" ]; then echo 'fatal: injected' >&2; exit 128; fi; done; fi\nexec git \"$@\"\n",
+            m = marker.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let github = Github {
+        clone_url: format!("{}/{{repo}}.git", e.root.display()),
+        ..Github::default()
+    };
+    let trees = Trees::with(
+        Layout::new(e.root.join("work")).unwrap(),
+        "build-1",
+        &github,
+        Git {
+            program: wrapper,
+            env: e.git.env.clone(),
+        },
+    );
+    (trees, marker)
+}
+
+/// r6's finding 1 at ba5640e0: whichever ref read fails (exit 128), a create never resets
+/// a leftover branch's private commit unsalvaged. It fails, leaving the branch as it was,
+/// or it salvages first; once git works again the commit is salvaged.
+#[test]
+fn a_failed_ref_read_never_resets_a_branch_unsalvaged() {
+    for sub in ["for-each-ref", "show-ref", "rev-parse", "rev-list"] {
+        let e = env();
+        let w1 = e
+            .trees
+            .create(&seat("w1"), &task(84), &implement("Faulty"))
+            .unwrap();
+        let src1 = w1.dir.join("src");
+        let branch = w1.file.branch.clone().unwrap();
+        let published = commit(&e.git, &src1, "a.txt", "a\n", "published");
+        push(&e, &src1, &branch);
+        let private = commit(&e.git, &src1, "p.txt", "p\n", "leftover private");
+        leave_branch(&e, &w1.dir);
+        let clone = e.root.join("work/clones/demo");
+        let tip = || {
+            e.git
+                .run(&clone, ["rev-parse", &format!("refs/heads/{branch}")])
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let (faulty, marker) = faulty_trees(&e);
+        std::fs::write(&marker, sub).unwrap();
+        let made = faulty.create(&seat("w2"), &task(84), &implement("Faulty"));
+        std::fs::remove_file(&marker).unwrap();
+        let saved = |e: &Env| {
+            salvage_patches(e, "w2", 84).iter().any(|p| {
+                std::fs::read_to_string(p)
+                    .unwrap()
+                    .contains("leftover private")
+            })
+        };
+        match made {
+            Err(_) => {
+                assert_eq!(tip(), private, "{sub}: left as it was");
+                let c = e
+                    .trees
+                    .create(&seat("w2"), &task(84), &implement("Faulty"))
+                    .unwrap();
+                assert_eq!(head(&e, &c.dir.join("src")), published, "{sub}");
+            }
+            Ok(c) => assert_eq!(head(&e, &c.dir.join("src")), published, "{sub}"),
+        }
+        assert!(saved(&e), "{sub}: the private commit is salvaged");
+    }
+}
+
+/// r6's finding 2 at ba5640e0: a commit on top of a review tree's own (unpublished) merge.
+/// Its bundle holds the merge too, so a clone of origin alone can read it.
+#[test]
+fn a_review_trees_bundle_needs_only_origin() {
+    let e = env();
+    e.git
+        .run(&e.seed, ["checkout", "--quiet", "-b", "feature"])
+        .unwrap();
+    let head_ = commit(&e.git, &e.seed, "feature.txt", "f\n", "feature");
+    e.git
+        .run(&e.seed, ["push", "--quiet", "origin", "feature"])
+        .unwrap();
+    e.git.run(&e.seed, ["checkout", "--quiet", "main"]).unwrap();
+    commit(&e.git, &e.seed, "main.txt", "m\n", "main moves");
+    e.git
+        .run(&e.seed, ["push", "--quiet", "origin", "main"])
+        .unwrap();
+    let c = e
+        .trees
+        .create(
+            &seat("r1"),
+            &task(83),
+            &Create::Review {
+                head: head_,
+                base: None,
+            },
+        )
+        .unwrap();
+    let mine = commit(
+        &e.git,
+        &c.dir.join("src"),
+        "r.txt",
+        "r\n",
+        "on the review merge",
+    );
+    let rm = e
+        .trees
+        .remove(&seat("r1"), &task(83), true)
+        .unwrap()
+        .unwrap();
+    let patch = rm.salvage.expect("salvaged");
+    let bundle = patch.with_extension("bundle");
+    let fresh = e.root.join("fresh.git");
+    e.git
+        .run(
+            &e.root,
+            [
+                "clone",
+                "--quiet",
+                "--bare",
+                e.root.join("demo.git").to_str().unwrap(),
+                fresh.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+    e.git
+        .run(
+            &fresh,
+            ["bundle", "verify", "--quiet", bundle.to_str().unwrap()],
+        )
+        .unwrap();
+    e.git
+        .run(
+            &fresh,
+            [
+                "fetch",
+                "--quiet",
+                bundle.to_str().unwrap(),
+                "HEAD:refs/restored",
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        e.git
+            .run(&fresh, ["rev-parse", "refs/restored"])
+            .unwrap()
+            .trim(),
+        mine
+    );
+}

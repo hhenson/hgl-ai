@@ -265,7 +265,10 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   that fails fails the create, and the note is held. Salvage is one step, taken before
   anything deletes or resets a ref: under `<work_root>/salvage/`, a patch (the commits as
   `format-patch` shows them, and the uncommitted changes) and, when there are commits, a
-  git bundle of the same name holding every commit origin lacks, merges whole. A salvage
+  git bundle of the same name holding every commit origin lacks, merges whole, so origin
+  alone can read it (a review tree's own merge counts only as an ancestor of later
+  commits). A ref is absent only on a successful exact listing; any git error reading
+  one fails the step, so nothing is reset or deleted unsalvaged. A salvage
   unchanged since the last try is not written again.
 - **PROTO-15 — Leftovers are visible.** `hgl-ai tree list --stale` lists
   trees whose issue is closed or that are older than `stale_after` (default
