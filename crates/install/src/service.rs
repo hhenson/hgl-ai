@@ -396,10 +396,13 @@ fn systemd_word(s: &str) -> String {
 }
 
 pub fn render_systemd(spec: &Spec) -> String {
-    let exec: Vec<String> = std::iter::once(spec.program.display().to_string())
+    let mut exec: Vec<String> = std::iter::once(spec.program.display().to_string())
         .chain(spec.args.iter().cloned())
         .map(|w| systemd_word(&w))
         .collect();
+    if spec.service == Service::Bridge {
+        exec.push("--systemd-notify".into());
+    }
     let mut s = format!(
         "# Written by hgl-ai; reinstalling rewrites it.\n\
          [Unit]\n\
@@ -417,6 +420,7 @@ pub fn render_systemd(spec: &Spec) -> String {
         exec.join(" ")
     );
     if spec.service == Service::Bridge {
+        s.push_str("NotifyAccess=main\n");
         s.push_str(BRIDGE_RELOAD);
     }
     for (k, v) in &spec.env {
@@ -858,7 +862,8 @@ Description=hgl-ai bridge
 
 [Service]
 Type=notify
-ExecStart=/opt/homebrew/opt/hgl-ai/bin/hgl-ai bridge run
+ExecStart=/opt/homebrew/opt/hgl-ai/bin/hgl-ai bridge run --systemd-notify
+NotifyAccess=main
 ExecReload=/bin/kill -HUP $MAINPID
 Environment="PATH=/opt/homebrew/opt/hgl-ai/bin:/usr/bin:/bin"
 Environment="HGL_AI_CONFIG=/home/u/.config/hgl-ai/config.toml"

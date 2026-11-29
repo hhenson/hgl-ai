@@ -265,3 +265,109 @@ fn a_replacement_removes_the_sigkilled_bridge_heartbeat_before_serving() {
     assert_eq!(hosts[0].bridge.as_ref().unwrap().pid, new_pid);
     stop_bridge(new, &logs);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn systemd_readiness_environment_does_not_reach_turns_or_notify_manual_bridges() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+    let d = Scratch::new("readiness-env");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let leaked = d.0.join("service-vars");
+    let variables = [
+        "NOTIFY_SOCKET",
+        "WATCHDOG_PID",
+        "WATCHDOG_USEC",
+        "LISTEN_PID",
+        "LISTEN_PIDFDID",
+        "LISTEN_FDS",
+        "LISTEN_FDNAMES",
+    ];
+    let (a, _, cfg) = deploy_paths(
+        &d.0,
+        &hub,
+        &format!(
+            "for name in {}; do if printenv \"$name\" >/dev/null; then echo \"$name\"; fi; done > '{}'",
+            variables.join(" "),
+            leaked.display()
+        ),
+    );
+    let name = format!("hgl-bridge-cli-readiness-{}", std::process::id());
+    let receiver =
+        UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(name.as_bytes()).unwrap()).unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let socket = format!("@{name}");
+    let mut managed = hgl(&cfg, &["bridge", "run", "--systemd-notify"]);
+    isolate(&mut managed, &d.0);
+    for name in variables {
+        managed.env(
+            name,
+            if name == "NOTIFY_SOCKET" {
+                socket.as_str()
+            } else {
+                "123"
+            },
+        );
+    }
+    let path = std::env::join_paths(std::iter::once(a.join("bin")).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    let daemon = Daemon(
+        managed
+            .env("PATH", path)
+            .env("NO_COLOR", "1")
+            .env("HGL_AI_LOG", "info")
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(a.join("bridge.log")).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let logs = || log(&a);
+    let mut message = [0; 32];
+    let len = receiver
+        .recv(&mut message)
+        .unwrap_or_else(|e| panic!("expected service readiness: {e}\n{}", logs()));
+    assert_eq!(&message[..len], b"READY=1");
+    send(&cfg, "w1", "inspect the capped agent environment");
+    until("the capped agent turn finishes", 20, &logs, || {
+        logs().contains("outcome=Clean")
+    });
+    assert_eq!(std::fs::read_to_string(leaked).unwrap(), "");
+    stop_bridge(daemon, &logs);
+
+    let mut empty = Config::load(&cfg).unwrap();
+    empty.seats.clear();
+    empty.save(&cfg).unwrap();
+    // A manual child may be launched from another service that still exports
+    // a notification socket. Only the managed bridge performs the handshake.
+    let mut manual = Daemon(
+        hgl(&cfg, &["bridge", "run"])
+            .env("NOTIFY_SOCKET", &socket)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    until("manual bridge without seats exits", 10, &logs, || {
+        manual.0.try_wait().unwrap().is_some()
+    });
+    assert!(!manual.0.wait().unwrap().success());
+    let mut error = String::new();
+    use std::io::Read as _;
+    manual
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut error)
+        .unwrap();
+    assert!(error.contains("no seats to serve"), "{error}");
+    receiver.set_nonblocking(true).unwrap();
+    assert_eq!(
+        receiver.recv(&mut message).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

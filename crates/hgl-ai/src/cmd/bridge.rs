@@ -1,5 +1,6 @@
 //! `hgl-ai bridge run [--seat NAME ...]`: the bridge daemon (docs/design.md §2, §4).
 
+use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,6 +38,9 @@ struct RunArgs {
     /// Time to let running turns finish after SIGHUP (defaults to the turn timeout).
     #[arg(long, value_name = "DURATION", value_parser = handover_timeout)]
     handover_timeout: Option<Duration>,
+    /// Wait for systemd's readiness handshake when started as its managed unit.
+    #[arg(long, hide = true)]
+    systemd_notify: bool,
 }
 
 fn handover_timeout(s: &str) -> Result<Duration, String> {
@@ -45,14 +49,30 @@ fn handover_timeout(s: &str) -> Result<Duration, String> {
         .ok_or_else(|| "expected a positive duration such as 30s or 2h".into())
 }
 
-pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
+pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
     match args.cmd {
-        Cmd::Run(a) => serve(ctx, a).await,
+        Cmd::Run(a) => serve(ctx, a, notify_socket).await,
         Cmd::Status => super::state::hosts(ctx).await,
     }
 }
 
-async fn serve(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
+async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
+    let notify_socket = if a.systemd_notify {
+        anyhow::ensure!(
+            cfg!(target_os = "linux"),
+            "systemd bridge readiness requires Linux"
+        );
+        anyhow::ensure!(
+            !a.seats.iter().any(Seat::is_screen),
+            "the screen is a separate service"
+        );
+        Some(
+            notify_socket
+                .ok_or_else(|| anyhow::anyhow!("systemd did not supply a readiness socket"))?,
+        )
+    } else {
+        None
+    };
     let cfg = ctx.load_config()?;
     let timeout = a.handover_timeout.unwrap_or_else(|| cfg.turn_timeout());
     let control = if a.seats.iter().any(Seat::is_screen) {
@@ -100,8 +120,7 @@ async fn serve(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         bridge.run_screen(screen, controller, rx).await?;
     } else {
         let control = control.expect("seat bridge signals");
-        #[cfg(target_os = "linux")]
-        if let Some(socket) = std::env::var_os("NOTIFY_SOCKET") {
+        if let Some(socket) = notify_socket {
             let empty = bridge.select(&a.seats)?.is_empty();
             // The manager can hand over only after the replacement has a hub
             // connection and has installed its signal handlers.
@@ -117,6 +136,11 @@ async fn serve(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         bridge.run(&a.seats, control).await?;
     }
     Ok(EXIT_OK)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn notify_ready(_: &std::ffi::OsStr) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
 #[cfg(target_os = "linux")]
