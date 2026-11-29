@@ -37,6 +37,7 @@ pub mod pins;
 pub mod precheck;
 pub mod progress;
 pub mod release;
+pub mod review_record;
 pub mod routing;
 pub mod state;
 pub mod store;
