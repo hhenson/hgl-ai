@@ -263,6 +263,9 @@ repository per day.
   Retry after a decision-log failure to recover the record.
 - A fresh session reads the skill, `decision tail`, open threads, `main`, the rule
   list and the screen log since the last digest. Machine memory is not a record.
+- In shadow, compare each digest with the originals and use
+  `hgl-ai screen log --since SEQ` to inspect the suggested replies. Originals
+  still arrive on the controller inbox on their usual schedule.
 
 ## 6. Commands
 

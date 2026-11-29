@@ -43,7 +43,6 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         let (key, private) = match keys.as_str() {
                             "rules" => ("rules", "counter.seed"),
                             "counter.>" => ("counter.seed", "rules"),
-                            "rule.>" if role == Role::Screen => ("rule.seed", "log.seed"),
                             "rule.>" => ("rule.seed", "other"),
                             "log.>" => ("log.seed", "other"),
                             "decisions.log" => ("decisions.log", "seed.a"),
