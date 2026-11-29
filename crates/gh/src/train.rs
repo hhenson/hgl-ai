@@ -30,6 +30,9 @@ pub struct Car {
     /// A predecessor left; this car must be reset and rebuilt before use.
     #[serde(default)]
     pub rebuild: bool,
+    /// A merge was recovered without a durably recorded API response.
+    #[serde(default)]
+    pub unproven: bool,
     /// Only merges whose successful API response was durably recorded may be reset.
     #[serde(default)]
     pub tool_merges: Vec<ToolMerge>,
@@ -59,6 +62,8 @@ pub struct Pending {
     pub notes: Vec<hgl_ai_proto::Note>,
     #[serde(default)]
     pub result: Option<String>,
+    #[serde(default)]
+    pub tree: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +132,67 @@ pub trait Admission: Sync {
     ) -> impl std::future::Future<Output = Result<bool>> + Send;
 }
 
+/// The real read-only gate used for both admission and existing cars.
+pub struct GateAdapter<'a, G> {
+    pub gh: &'a G,
+    pub settings: &'a crate::Settings,
+    pub bus: &'a Bus,
+    pub repo: &'a str,
+}
+
+impl<G: crate::exec::Gh> GateAdapter<'_, G> {
+    async fn evaluate(&self, number: u64, head: &str) -> Result<crate::gate::Outcome> {
+        let pr = crate::gate::fetch_pr(self.gh, self.settings, self.repo, number).await?;
+        let opts = crate::gate::Opts {
+            by: crate::intent::Lander::Coordinator,
+            ..Default::default()
+        };
+        crate::gate::evaluate(
+            self.gh,
+            self.settings,
+            Some(self.bus),
+            self.repo,
+            number,
+            head,
+            pr,
+            &opts,
+            false,
+            None,
+            None,
+        )
+        .await
+    }
+}
+
+fn admits(outcome: &crate::gate::Outcome) -> bool {
+    outcome.approved() && outcome.kind() != crate::gate::Kind::Blocked
+}
+
+impl<G: crate::exec::Gh> Admission for GateAdapter<'_, G> {
+    async fn approved(&self, candidate: &crate::candidates::Candidate) -> Result<bool> {
+        let outcome = self.evaluate(candidate.number, &candidate.head).await?;
+        Ok(admits(&outcome))
+    }
+}
+
+impl<G: crate::exec::Gh> Inspect for GateAdapter<'_, G> {
+    async fn inspect(&self, car: &Car) -> Result<CarGate> {
+        use crate::gate::Kind;
+        let outcome = self.evaluate(car.pr, &car.head).await?;
+        Ok(match outcome.kind() {
+            Kind::Conflict | Kind::Behind | Kind::WouldUpdate => CarGate::Position,
+            Kind::Blocked if !outcome.retry => CarGate::Failed(outcome.line),
+            Kind::Blocked
+            | Kind::Wait
+            | Kind::BotLimit
+            | Kind::Hold
+            | Kind::Partial
+            | Kind::Updated => CarGate::Wait,
+            _ => CarGate::Ready,
+        })
+    }
+}
+
 /// Add newly approved Ready candidates in the supplied Ready order. A candidate that
 /// enters late is always appended; existing cars never move.
 #[allow(clippy::too_many_arguments)]
@@ -188,6 +254,7 @@ pub async fn admit<G: crate::exec::Gh, A: Admission>(
                 asked_at: None,
                 review_asked: None,
                 rebuild: false,
+                unproven: false,
                 tool_merges: vec![],
             });
             write(bus, repo, lock, snapshot).await?;
@@ -254,6 +321,16 @@ pub async fn merge_car<G: crate::exec::Gh>(
     let history::Prediction::Clean(tree) = &prediction else {
         return Ok(prediction);
     };
+    if snapshot
+        .train
+        .pending
+        .as_ref()
+        .is_some_and(|p| p.tree.as_deref() != Some(tree.as_str()))
+    {
+        return Err(Error::Invalid(
+            "pending train merge tree does not match prediction".into(),
+        ));
+    }
     let path = format!("repos/{}/pulls/{}", settings.full(repo), car.pr);
     let raw = exec::get(gh, &path).await?;
     let pr = gate::Pr::from_rest(&raw)?;
@@ -300,6 +377,9 @@ pub async fn merge_car<G: crate::exec::Gh>(
         if !dry_run {
             let tool = pending.result.as_deref() == Some(pr.head.as_str());
             let saved = &mut snapshot.train.cars[index];
+            if !tool {
+                saved.unproven = true;
+            }
             if tool {
                 saved.tool_merges.push(ToolMerge {
                     from: car.head,
@@ -309,7 +389,7 @@ pub async fn merge_car<G: crate::exec::Gh>(
             }
             saved.head = pr.head;
             saved.ahead = Some(ahead.to_string());
-            saved.merge = Some(if tool {
+            saved.merge = Some(if tool && !saved.unproven {
                 MergeKind::Tool
             } else {
                 MergeKind::Author
@@ -338,6 +418,7 @@ pub async fn merge_car<G: crate::exec::Gh>(
             to: ahead.to_string(),
             notes: vec![],
             result: None,
+            tree: Some(tree.clone()),
         });
         write(bus, repo, lock, snapshot).await?;
     }
@@ -443,6 +524,21 @@ pub async fn rebuild_reset<G: crate::exec::Gh>(
     if pr.head != car.head {
         return Err(Error::Invalid("train reset refused: branch moved".into()));
     }
+    if car.unproven {
+        if snapshot.train.pending.is_some() {
+            return Err(Error::Invalid(
+                "unproven reset intent requires controller intervention".into(),
+            ));
+        }
+        let saved = &mut snapshot.train.cars[index];
+        saved.rebuild = false;
+        saved.ahead = None;
+        saved.asked = None;
+        saved.asked_at = None;
+        saved.review_asked = None;
+        write(bus, repo, lock, snapshot).await?;
+        return Ok(());
+    }
     if !history::reset_proven(url, &car.own, &car.head, &car.tool_merges).await? {
         return Err(Error::Invalid("train reset provenance not proven".into()));
     }
@@ -454,6 +550,7 @@ pub async fn rebuild_reset<G: crate::exec::Gh>(
             to: car.own.clone(),
             notes: vec![],
             result: None,
+            tree: None,
         });
         write(bus, repo, lock, snapshot).await?;
     }
@@ -565,6 +662,7 @@ pub async fn sendback<G: crate::exec::Gh>(
             to: ahead.to_string(),
             notes,
             result: None,
+            tree: None,
         });
         write(bus, repo, lock, snapshot).await?;
     }
@@ -716,6 +814,7 @@ pub async fn request_review<G: crate::exec::Gh>(
             to: car.head.clone(),
             notes: vec![note],
             result: None,
+            tree: None,
         });
         write(bus, repo, lock, snapshot).await?;
     }
@@ -942,7 +1041,9 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                 lines.push(format!(
                     "#{}: {}",
                     car.pr,
-                    if proven {
+                    if car.unproven {
+                        "would rebuild on top"
+                    } else if proven {
                         "would reset"
                     } else {
                         "reset provenance not proven"
@@ -950,29 +1051,20 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                 ));
             } else {
                 rebuild_reset(gh, settings, bus, repo, lock, snapshot, index, url).await?;
-                lines.push(format!("#{}: reset pending read-back", car.pr));
+                lines.push(format!(
+                    "#{}: {}",
+                    car.pr,
+                    if car.unproven {
+                        "rebuilding on top"
+                    } else {
+                        "reset pending read-back"
+                    }
+                ));
             }
             break;
         }
         if car.asked.is_some() {
             lines.push(format!("#{}: waiting for author", car.pr));
-            break;
-        }
-        if car.merge == Some(MergeKind::Author)
-            && car.review_asked.as_deref() != Some(car.head.as_str())
-        {
-            if !dry_run {
-                request_review(gh, settings, bus, repo, lock, snapshot, index).await?;
-            }
-            lines.push(format!(
-                "#{}: {} merge-only review",
-                car.pr,
-                if dry_run {
-                    "would request"
-                } else {
-                    "requested"
-                }
-            ));
             break;
         }
         let ahead = if index == 0 {
@@ -1008,24 +1100,43 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                 ));
                 break;
             }
-            history::Prediction::Contained => match inspector.inspect(&car).await? {
-                CarGate::Ready => lines.push(format!("#{}: built", car.pr)),
-                CarGate::Wait => {
-                    lines.push(format!("#{}: gate waiting", car.pr));
-                    break;
-                }
-                CarGate::Position => {
-                    lines.push(format!("#{}: gate reports position changed", car.pr));
-                    break;
-                }
-                CarGate::Failed(_) => {
+            history::Prediction::Contained => {
+                if car.merge == Some(MergeKind::Author)
+                    && car.review_asked.as_deref() != Some(car.head.as_str())
+                {
+                    if !dry_run {
+                        request_review(gh, settings, bus, repo, lock, snapshot, index).await?;
+                    }
                     lines.push(format!(
-                        "#{}: gate blocked; removal requires notification",
-                        car.pr
+                        "#{}: {} merge-only review",
+                        car.pr,
+                        if dry_run {
+                            "would request"
+                        } else {
+                            "requested"
+                        }
                     ));
                     break;
                 }
-            },
+                match inspector.inspect(&car).await? {
+                    CarGate::Ready => lines.push(format!("#{}: built", car.pr)),
+                    CarGate::Wait => {
+                        lines.push(format!("#{}: gate waiting", car.pr));
+                        break;
+                    }
+                    CarGate::Position => {
+                        lines.push(format!("#{}: gate reports position changed", car.pr));
+                        break;
+                    }
+                    CarGate::Failed(_) => {
+                        lines.push(format!(
+                            "#{}: gate blocked; removal requires notification",
+                            car.pr
+                        ));
+                        break;
+                    }
+                }
+            }
         }
     }
     Ok(lines)
@@ -1122,6 +1233,7 @@ mod tests {
                     asked_at: None,
                     review_asked: None,
                     rebuild: false,
+                    unproven: false,
                     tool_merges: vec![],
                 }],
                 pending: Some(Pending {
@@ -1131,12 +1243,31 @@ mod tests {
                     to: "c".repeat(40),
                     notes: vec![],
                     result: None,
+                    tree: None,
                 }),
                 left: vec![],
             };
             let encoded = serde_json::to_string(&train).unwrap();
             assert_eq!(serde_json::from_str::<Train>(&encoded).unwrap(), train);
         }
+    }
+
+    #[test]
+    fn admission_uses_gate_approval_and_allows_position_conflict() {
+        use crate::gate::{Kind, Outcome};
+        let head = "a".repeat(40);
+        assert!(admits(
+            &Outcome::new(Kind::Conflict, "conflict".into(), false, &head).approve()
+        ));
+        assert!(!admits(&Outcome::new(
+            Kind::Conflict,
+            "conflict".into(),
+            false,
+            &head
+        )));
+        assert!(!admits(
+            &Outcome::new(Kind::Blocked, "blocked".into(), false, &head).approve()
+        ));
     }
 
     #[test]
