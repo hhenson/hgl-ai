@@ -161,7 +161,23 @@ pub async fn land<G: Gh>(
     let repo = &s.repo_name(crate::tier::landing_repo(repo)?);
     let who = holder(s, &format!("land {repo}#{number}"));
     let lock = LandLock::acquire(bus, repo, &who, o.lock_wait).await?;
-    let held = land_locked(gh, s, bus, repo, number, head, o, &lock).await;
+    land_acquired(gh, s, bus, repo, number, head, o, lock, None).await
+}
+
+/// Complete gh land with the lock under which the target was selected.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn land_acquired<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    head: &str,
+    o: &LandOpts,
+    lock: LandLock,
+    front: Option<&crate::train::Car>,
+) -> Result<Landing> {
+    let held = land_locked(gh, s, bus, repo, number, head, o, &lock, front).await;
     // Row 15 under this lock: the record goes when it says it may (a pin source's owes its
     // pins until they are raised).
     let mut kept = None;
@@ -180,7 +196,7 @@ pub async fn land<G: Gh>(
     lock.release().await;
     let (Landing { outcome, mut after }, what) = held?;
     let approved = outcome.approved();
-    let pinned = o.sync_pins && s.pin_sources().contains(&repo.as_str());
+    let pinned = o.sync_pins && s.pin_sources().contains(&repo);
     // What is said of the record is said when this returns, after the pins (r5's finding
     // 16 on #257).
     let kept_line =
@@ -293,6 +309,7 @@ async fn land_locked<G: Gh>(
     head: &str,
     o: &LandOpts,
     lock: &LandLock,
+    front: Option<&crate::train::Car>,
 ) -> Result<(Landing, String)> {
     // Every GitHub call under the lock, reads included, after the lease and hold check.
     let gh = &Checked::new(gh, Guard::new(Some(bus), Some(lock)));
@@ -361,6 +378,14 @@ async fn land_locked<G: Gh>(
         let a = landing::assess(gh, s, Some(bus), repo, number, head).await;
         let verdict = resolved(bus, repo, number, o.gate.by, head, a, lock).await;
         let pr = match verdict {
+            Verdict::Confirmed(m, _) if front.is_some() && m.head() != head => {
+                break Outcome::new(
+                    Kind::Blocked,
+                    "confirmed landing belongs to another train head BLOCKED".into(),
+                    false,
+                    head,
+                );
+            }
             Verdict::Confirmed(m, found) => {
                 return confirmed(gh, s, bus, repo, number, m, found, o, lock).await;
             }
@@ -407,6 +432,18 @@ async fn land_locked<G: Gh>(
             // The table may have taken a while: the hold and the entry read again, so the
             // gate decides on a read just made.
             continue;
+        }
+        if let Some(car) = front {
+            let pin = gate_opts.pinned_main.as_ref().expect("train main pinned");
+            let main = std::str::from_utf8(pin).expect("validated SHA");
+            if !crate::train::can_land_open(gh, s, bus, repo, car, &pr, main).await? {
+                break Outcome::new(
+                    Kind::Blocked,
+                    "train front changed before landing BLOCKED".into(),
+                    false,
+                    head,
+                );
+            }
         }
         // GitHub accepted the update but may still show the old head. Poll without
         // submitting it twice; the original requested head still identifies its receipts.
@@ -461,7 +498,7 @@ async fn land_locked<G: Gh>(
         if out.kind() == Kind::Updated && gate_opts.pinned_main.is_some() {
             updating_head = Some(out.head().to_owned());
         }
-        if out.line != shown {
+        if front.is_none() && out.line != shown {
             eprintln!("{}", out.line);
             shown = out.line.clone();
         }
@@ -1214,11 +1251,14 @@ async fn main_of<G: Gh>(gh: &G, s: &Settings, repo: &str) -> Result<Option<Strin
             Ok(sha) => return Ok(Some(sha)),
             Err(e @ (Error::RateLimited(_) | Error::Auth(_))) => return Err(e),
             Err(e) if exec::is_not_found(&e) => {
-                eprintln!("{repo}: no main ({e}); left out of {}", state::KEY_MAIN);
+                eprintln!(
+                    "{repo}: no main (HTTP 404); left out of {}",
+                    state::KEY_MAIN
+                );
                 return Ok(None);
             }
-            Err(e) if tries < MAIN_TRIES => {
-                eprintln!("{repo}: reading main: {e}; trying again in {pause:?}");
+            Err(_) if tries < MAIN_TRIES => {
+                eprintln!("{repo}: reading main failed; trying again in {pause:?}");
                 tokio::time::sleep(pause).await;
                 pause *= 2;
             }

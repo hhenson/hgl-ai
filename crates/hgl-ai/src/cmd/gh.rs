@@ -56,7 +56,7 @@ enum Cmd {
     /// Land a pull request: the gate until it decides, then `main`, `landed.log`, notes and pins.
     /// A pull request an earlier attempt merged has the steps it left finished.
     Land(LandArgs),
-    /// Build the landing train, or inspect or drop a car.
+    /// Advance the landing train, land its front, or inspect or drop a car.
     Train {
         /// Repository to advance.
         repo: Option<String>,
@@ -522,7 +522,7 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         configured_gh(&cfg)?
     } else if matches!(
         *args.cmd,
-        Cmd::Land(_) | Cmd::MergeIfClean(_) | Cmd::Pins { .. }
+        Cmd::Land(_) | Cmd::MergeIfClean(_) | Cmd::ApproveAndMerge { .. } | Cmd::Pins { .. }
     ) {
         // A landing's preflight (the hold, another lander's merged landing) comes before any
         // GitHub call, `gh auth status` included; refused credentials surface at the first
@@ -706,20 +706,38 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     let repo = repo
                         .ok_or_else(|| anyhow::anyhow!("give a repository or train subcommand"))?;
                     let url = cfg.github.clone_url_for(&repo);
-                    let lines = if dry_run {
-                        hgl_ai_gh::train::step(&ReadOnly(gh), &s, &bus, &repo, &url, true, None)
-                            .await
+                    let pass = if dry_run {
+                        hgl_ai_gh::train::step(
+                            &ReadOnly(gh.clone()),
+                            &s,
+                            &bus,
+                            &repo,
+                            &url,
+                            true,
+                            None,
+                        )
+                        .await
                     } else {
                         let builds = gate_builds(&cfg)?;
                         hgl_ai_gh::train::step(&gh, &s, &bus, &repo, &url, false, Some(&builds))
                             .await
                     }
                     .map_err(train_error)?;
-                    if lines.is_empty() {
+                    if pass.lines.is_empty() && pass.front.is_none() {
                         println!("{repo}: train is empty");
                     }
-                    for line in lines {
+                    for line in pass.lines {
                         println!("{line}");
+                    }
+                    if let Some(front) = pass.front {
+                        return crossing::run(
+                            ctx,
+                            &cfg,
+                            &s,
+                            &gh,
+                            crossing::Operation::TrainFront(front),
+                        )
+                        .await;
                     }
                 }
                 Some(TrainCmd::Status { repo }) => {

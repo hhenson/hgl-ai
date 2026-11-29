@@ -109,7 +109,7 @@ async fn conflicting_train_pair() {
     };
     let runs = || hgl_ai_build::store::runs(&r.b, Some("demo"), false, 10);
     assert_eq!(
-        pass(&gh, &r.b).await.unwrap(),
+        pass(&gh, &r.b).await.unwrap().lines,
         ["#7: entered train", "#8: entered train"]
     );
     let queued = runs().await.unwrap();
@@ -397,7 +397,8 @@ async fn train_removes_car_with_stored_not_run_after_restart() {
         Some(&controller_builds()),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .lines;
     assert_eq!(lines, ["#7: left after gate failure"]);
     let resumed = train::read(&other, "demo").await.unwrap().train;
     assert!(resumed.pending.is_none());
@@ -500,7 +501,8 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
         |pr, head, base| verdict_state(Some(&r.b), None, "demo", pr, r.name, head, base);
     let planned = train::step(&gh, &s, &r.b, "demo", url, true, Some(&builds))
         .await
-        .unwrap();
+        .unwrap()
+        .lines;
     assert!(planned.iter().any(|line| line == "#7: would enter train"));
     assert!(
         train::read(&r.b, "demo")
@@ -519,7 +521,8 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
 
     let lines = train::step(&gh, &s, &r.b, "demo", url, false, Some(&builds))
         .await
-        .unwrap();
+        .unwrap()
+        .lines;
     assert_eq!(lines, ["#7: entered train", "#8: entered train"]);
     assert_eq!(
         hgl_ai_build::store::runs(&r.b, None, false, 3)
@@ -562,7 +565,8 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
         Some(&controller_builds()),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .lines;
     assert_eq!(lines, ["#7: gate waiting", "#8: gate waiting"]);
     assert!(
         train::read(&r.b, "demo")
@@ -585,6 +589,17 @@ struct AllowMerge;
 impl train::Inspect for AllowMerge {
     async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
         Ok(train::CarGate::Ready)
+    }
+}
+
+struct WaitFront;
+impl train::Inspect for WaitFront {
+    async fn inspect(&self, car: &train::Car, _: &str) -> crate::Result<train::CarGate> {
+        Ok(if car.pr == 1 {
+            train::CarGate::Wait
+        } else {
+            train::CarGate::Ready
+        })
     }
 }
 
@@ -734,7 +749,8 @@ async fn recorded_merge_survives_lag_and_settles_without_rebuilding_followers() 
         false,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .lines;
     assert_eq!(lines, ["#7: waiting for PR head read-back"]);
     assert_eq!(snap.train.cars.len(), 2);
     assert!(!snap.train.cars[1].rebuild);
@@ -1974,8 +1990,9 @@ async fn driver_reports_built_car_without_writes() {
         true,
     )
     .await
-    .unwrap();
-    assert_eq!(lines, ["#7: built"]);
+    .unwrap()
+    .lines;
+    assert_eq!(lines, ["#7: would land front"]);
     let lines = train::step_existing(
         &gh,
         &s,
@@ -1989,8 +2006,9 @@ async fn driver_reports_built_car_without_writes() {
         false,
     )
     .await
-    .unwrap();
-    assert_eq!(lines, ["#7: built"]);
+    .unwrap()
+    .lines;
+    assert_eq!(lines, ["#7: land front"]);
     assert!(snap.train.cars[0].review_asked.is_none());
     assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
     lock.release().await;
@@ -2006,8 +2024,12 @@ async fn non_front_docs_merge_carries_before_car_ahead_lands() {
         bus: &'a Bus,
     }
     impl train::Inspect for Inspector<'_> {
-        async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
-            Ok(train::CarGate::Ready)
+        async fn inspect(&self, car: &train::Car, _: &str) -> crate::Result<train::CarGate> {
+            Ok(if car.pr == 6 {
+                train::CarGate::Wait
+            } else {
+                train::CarGate::Ready
+            })
         }
         async fn receipt_carries(&self, car: &train::Car, ahead: &str) -> crate::Result<bool> {
             crate::gate::has_carried_receipt(
@@ -2123,8 +2145,9 @@ async fn non_front_docs_merge_carries_before_car_ahead_lands() {
             dry,
         )
         .await
-        .unwrap();
-        assert_eq!(lines, ["#6: built", "#7: built"]);
+        .unwrap()
+        .lines;
+        assert_eq!(lines, ["#6: gate waiting", "#7: built"]);
         assert!(snap.train.cars[1].review_asked.is_none());
     }
     lock.release().await;
@@ -2190,7 +2213,8 @@ async fn asked_car_with_failed_gate_would_leave() {
         true,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .lines;
     assert_eq!(lines, ["#7: would leave after gate failure"]);
     lock.release().await;
 }
@@ -2450,7 +2474,8 @@ async fn dry_run_predicts_three_car_train_without_writes() {
         None,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .lines;
     assert_eq!(
         lines,
         [
@@ -2481,7 +2506,8 @@ async fn dry_run_predicts_three_car_train_without_writes() {
         None,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .lines;
     assert_eq!(
         lines,
         [
@@ -2643,7 +2669,8 @@ async fn inactive_changed_head_with_deleted_branch_leaves_in_live_and_dry_run() 
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .lines;
         assert!(
             dry.contains(&"#7: would leave (inactive)".to_string()),
             "{state}: {dry:?}"
@@ -2665,7 +2692,8 @@ async fn inactive_changed_head_with_deleted_branch_leaves_in_live_and_dry_run() 
             false,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .lines;
         assert_eq!(lines, ["#7: left (inactive)"]);
         assert_eq!(snap.train.cars.len(), 1);
         assert_eq!(snap.train.cars[0].rebuild, state != "merged");
@@ -2716,7 +2744,8 @@ async fn dry_runs_do_not_acquire_the_landing_lock() {
     let before = b.state_get("train.alpha").await.unwrap().unwrap();
     let lines = train::step(&gh, &s, &b, "alpha", "unused", true, None)
         .await
-        .unwrap();
+        .unwrap()
+        .lines;
     assert_eq!(lines, ["#7: would settle RetireInactive"]);
     let error = train::drop_car(&gh, &s, &b, "alpha", 7, "unused", true)
         .await
@@ -2803,16 +2832,6 @@ async fn three_car_step_builds_then_detects_conflict_after_restart() {
     impl train::Inspect for Ready {
         async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
             Ok(train::CarGate::Ready)
-        }
-    }
-    struct WaitFront;
-    impl train::Inspect for WaitFront {
-        async fn inspect(&self, car: &train::Car, _: &str) -> crate::Result<train::CarGate> {
-            Ok(if car.pr == 1 {
-                train::CarGate::Wait
-            } else {
-                train::CarGate::Ready
-            })
         }
     }
     let Some(h) = hub() else { return };
@@ -2930,7 +2949,8 @@ async fn three_car_step_builds_then_detects_conflict_after_restart() {
         true,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .lines;
     assert_eq!(
         lines,
         ["#1: gate waiting", "#2: would send merge-only sendback"]
@@ -3433,7 +3453,8 @@ async fn one_pass_builds_successive_clean_cars_after_read_back() {
         false,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .lines;
     assert_eq!(lines, ["#1: made or awaiting merge"]);
     train::resume(&gh, &s, &b, "alpha", &lock, &mut snap, url)
         .await
@@ -3446,14 +3467,15 @@ async fn one_pass_builds_successive_clean_cars_after_read_back() {
         "alpha",
         &lock,
         &mut snap,
-        &AllowMerge,
+        &WaitFront,
         &[],
         url,
         false,
     )
     .await
-    .unwrap();
-    assert_eq!(lines, ["#1: built", "#2: made or awaiting merge"]);
+    .unwrap()
+    .lines;
+    assert_eq!(lines, ["#1: gate waiting", "#2: made or awaiting merge"]);
     train::resume(&gh, &s, &b, "alpha", &lock, &mut snap, url)
         .await
         .unwrap();
