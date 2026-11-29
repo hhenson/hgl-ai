@@ -27,6 +27,8 @@ async fn train_state_survives_restart_and_rejects_stale_writers() {
         notes: vec![],
         result: None,
         tree: None,
+        at: None,
+        refused: false,
     });
     train::write(&a, "alpha", &lock, &mut first).await.unwrap();
     assert!(matches!(
@@ -117,6 +119,8 @@ async fn recorded_merge_survives_lag_and_settles_without_rebuilding_followers() 
         notes: vec![],
         result: Some(result.clone()),
         tree: Some(tree.clone()),
+        at: Some(hgl_ai_proto::utc_now_stamp()),
+        refused: false,
     });
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     lock.release().await;
@@ -154,7 +158,7 @@ async fn recorded_merge_survives_lag_and_settles_without_rebuilding_followers() 
     assert_eq!(lines, ["#7: waiting for PR head read-back"]);
     assert_eq!(snap.train.cars.len(), 2);
     assert!(!snap.train.cars[1].rebuild);
-    // Without a recorded result, an unexpected remote head must stay pending.
+    // Without a recorded result, an unexpected remote head is retired.
     snap.train.cars[0].head = from.clone();
     snap.train.pending = Some(train::Pending {
         op: train::Operation::Merge,
@@ -164,17 +168,160 @@ async fn recorded_merge_survives_lag_and_settles_without_rebuilding_followers() 
         notes: vec![],
         result: None,
         tree: Some("d".repeat(40)),
+        at: Some("2000-01-01T00:00:00Z".into()),
+        refused: false,
     });
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     train::resume(&gh, &s, &b, "alpha", &lock, &mut snap, url)
         .await
         .unwrap();
-    assert!(snap.train.pending.is_some());
-    // Only a confirmed unchanged remote head after the bounded settle cancels it.
+    assert_eq!(
+        snap.train.pending.as_ref().unwrap().op,
+        train::Operation::Moved
+    );
+    // An expired intent with an unchanged branch is cancelled.
+    snap.train.pending = Some(train::Pending {
+        op: train::Operation::Merge,
+        pr: 7,
+        from: from.clone(),
+        to: "b".repeat(40),
+        notes: vec![],
+        result: None,
+        tree: Some("d".repeat(40)),
+        at: Some("2000-01-01T00:00:00Z".into()),
+        refused: false,
+    });
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     git(&["update-ref", "refs/heads/car", &from]);
     train::resume(&gh, &s, &b, "alpha", &lock, &mut snap, url)
         .await
         .unwrap();
+    assert!(snap.train.pending.is_none());
+    // A remote commit outside the predicted merge atomically replaces the
+    // merge intent with a departure, which survives a restart.
+    git(&["update-ref", "refs/heads/car", &result]);
+    snap.train.pending = Some(train::Pending {
+        op: train::Operation::Merge,
+        pr: 7,
+        from: from.clone(),
+        to: "b".repeat(40),
+        notes: vec![],
+        result: Some(result.clone()),
+        tree: Some("d".repeat(40)),
+        at: Some(hgl_ai_proto::utc_now_stamp()),
+        refused: false,
+    });
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    train::resume(&gh, &s, &b, "alpha", &lock, &mut snap, url)
+        .await
+        .unwrap();
+    assert_eq!(snap.train.cars[0].head, from);
+    assert_eq!(
+        snap.train.pending.as_ref().unwrap().op,
+        train::Operation::Moved
+    );
+    lock.release().await;
+    assert!(
+        train::drop_car(&gh, &s, &b, "alpha", 7, url, false)
+            .await
+            .is_err()
+    );
+    let snap = train::read(&b, "alpha").await.unwrap();
+    assert!(snap.train.pending.is_none());
+    assert_eq!(snap.train.cars.len(), 1);
+    assert!(snap.train.cars[0].rebuild);
+}
+
+#[tokio::test]
+async fn refused_merge_response_is_durable_and_cancels_immediately() {
+    let Some(h) = hub() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| -> String {
+        let output = Command::new("git")
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dir.path().join("none"))
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().into()
+    };
+    git(&["init", "-q", "--template=", "-b", "main"]);
+    std::fs::write(dir.path().join("base"), "base").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    git(&["switch", "-qc", "car"]);
+    std::fs::write(dir.path().join("own"), "own").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "own"]);
+    let own = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "main"]);
+    std::fs::write(dir.path().join("ahead"), "ahead").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "ahead"]);
+    let ahead = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "car"]);
+    let b = bus(&h).await;
+    let s = settings();
+    let pr = serde_json::json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":own,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string();
+    let main = serde_json::json!({"object":{"sha":ahead}}).to_string();
+    let gh = FakeGh::default()
+        .on("-X POST", "")
+        .on("pulls/7", &pr)
+        .on("git/ref/heads/main", &main);
+    let lock = LandLock::acquire(&b, "alpha", "first", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    snap.train.cars.push(train::Car {
+        pr: 7,
+        own: own.clone(),
+        ready_at: "20261129T000000Z".into(),
+        head: own,
+        ahead: None,
+        merge: None,
+        asked: None,
+        asked_at: None,
+        review_asked: None,
+        rebuild: false,
+        unproven: false,
+        tool_merges: vec![],
+    });
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    train::merge_car(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snap,
+        0,
+        &ahead,
+        dir.path().to_str().unwrap(),
+        false,
+        &AllowMerge,
+    )
+    .await
+    .unwrap();
+    assert!(snap.train.pending.as_ref().unwrap().refused);
+    lock.release().await;
+    let lock = LandLock::acquire(&b, "alpha", "restart", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    train::resume(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snap,
+        dir.path().to_str().unwrap(),
+    )
+    .await
+    .unwrap();
     assert!(snap.train.pending.is_none());
     lock.release().await;
 }
@@ -213,6 +360,8 @@ async fn stale_review_intent_is_cancelled_after_restart() {
         notes: vec![],
         result: None,
         tree: None,
+        at: None,
+        refused: false,
     });
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     lock.release().await;
@@ -235,7 +384,19 @@ async fn stale_review_intent_is_cancelled_after_restart() {
     );
     assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
     lock.release().await;
-    assert!(train::drop_car(&b, "alpha", 7, false).await.unwrap());
+    assert!(
+        train::drop_car(
+            &FakeGh::default(),
+            &settings(),
+            &b,
+            "alpha",
+            7,
+            "unused",
+            false
+        )
+        .await
+        .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -270,12 +431,26 @@ async fn dropping_a_car_marks_only_following_cars_and_refuses_pending() {
         notes: vec![],
         result: None,
         tree: None,
+        at: None,
+        refused: false,
     });
     train::write(&b, "alpha", &lock, &mut snapshot)
         .await
         .unwrap();
     lock.release().await;
-    assert!(train::drop_car(&b, "alpha", 2, false).await.is_err());
+    assert!(
+        train::drop_car(
+            &FakeGh::default(),
+            &settings(),
+            &b,
+            "alpha",
+            2,
+            "unused",
+            false
+        )
+        .await
+        .is_err()
+    );
     let lock = LandLock::acquire(&b, "alpha", "setup", Duration::ZERO)
         .await
         .unwrap();
@@ -284,17 +459,65 @@ async fn dropping_a_car_marks_only_following_cars_and_refuses_pending() {
     train::write(&b, "alpha", &lock, &mut snapshot)
         .await
         .unwrap();
-    // A dry run is read-only and does not acquire or disturb the held lease.
-    assert!(train::drop_car(&b, "alpha", 2, true).await.unwrap());
     lock.release().await;
+    // A dry run reads under the same repository lock.
+    assert!(
+        train::drop_car(
+            &FakeGh::default(),
+            &settings(),
+            &b,
+            "alpha",
+            2,
+            "unused",
+            true
+        )
+        .await
+        .unwrap()
+    );
     b.state_update("landing.alpha.1", "unreadable", 0)
         .await
         .unwrap();
-    assert!(train::drop_car(&b, "alpha", 1, false).await.is_err());
+    assert!(
+        train::drop_car(
+            &FakeGh::default(),
+            &settings(),
+            &b,
+            "alpha",
+            1,
+            "unused",
+            false
+        )
+        .await
+        .is_err()
+    );
     b.state_del("landing.alpha.1").await.unwrap();
-    assert!(train::drop_car(&b, "alpha", 2, true).await.unwrap());
+    assert!(
+        train::drop_car(
+            &FakeGh::default(),
+            &settings(),
+            &b,
+            "alpha",
+            2,
+            "unused",
+            true
+        )
+        .await
+        .unwrap()
+    );
     assert_eq!(train::read(&b, "alpha").await.unwrap().train.cars.len(), 3);
-    assert!(train::drop_car(&b, "alpha", 2, false).await.unwrap());
+    assert!(
+        train::drop_car(
+            &FakeGh::default(),
+            &settings(),
+            &b,
+            "alpha",
+            2,
+            "unused",
+            false
+        )
+        .await
+        .unwrap()
+    );
     let saved = train::read(&b, "alpha").await.unwrap().train;
     assert_eq!(
         saved
@@ -305,7 +528,19 @@ async fn dropping_a_car_marks_only_following_cars_and_refuses_pending() {
         [(1, false), (3, true)]
     );
     assert_eq!(saved.left[0].pr, 2);
-    assert!(train::drop_car(&b, "alpha", 1, false).await.unwrap());
+    assert!(
+        train::drop_car(
+            &FakeGh::default(),
+            &settings(),
+            &b,
+            "alpha",
+            1,
+            "unused",
+            false
+        )
+        .await
+        .unwrap()
+    );
     let after = train::read(&b, "alpha").await.unwrap().train;
     assert_eq!(after.cars.iter().map(|c| c.pr).collect::<Vec<_>>(), [3]);
     assert!(after.cars[0].rebuild);
@@ -459,6 +694,8 @@ async fn sendback_ignores_foreign_copy_and_resumes_with_same_note() {
         notes: vec![note.clone()],
         result: None,
         tree: None,
+        at: None,
+        refused: false,
     });
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     train::sendback(
@@ -489,6 +726,8 @@ async fn sendback_ignores_foreign_copy_and_resumes_with_same_note() {
         notes: vec![note],
         result: None,
         tree: None,
+        at: None,
+        refused: false,
     });
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     let trusted = serde_json::json!([{"user":{"login":s.note_authors[0]},"body":body}]).to_string();
@@ -617,11 +856,9 @@ async fn merge_recovery_proves_tree_parents_and_recorded_response() {
     let commit =
         serde_json::json!({"tree":{"sha":tree},"parents":[{"sha":own},{"sha":ahead}]}).to_string();
     let moved_main = serde_json::json!({"object":{"sha":"c".repeat(40)}}).to_string();
-    let mut closed: serde_json::Value = serde_json::from_str(&pr(&merged)).unwrap();
-    closed["state"] = "closed".into();
     let after = FakeGh::default()
         .on("git/commits/", &commit)
-        .on("pulls/7", &closed.to_string())
+        .on("pulls/7", &pr(&merged))
         .on("git/ref/heads/main", &moved_main);
     let valid_pending = snap.train.pending.clone();
     snap.train.pending.as_mut().unwrap().tree = Some("e".repeat(40));
@@ -631,7 +868,10 @@ async fn merge_recovery_proves_tree_parents_and_recorded_response() {
             .await
             .unwrap()
     );
-    assert!(snap.train.pending.is_none());
+    assert_eq!(
+        snap.train.pending.as_ref().unwrap().op,
+        train::Operation::Moved
+    );
     snap.train.pending = valid_pending;
     snap.train.cars[0].merge = Some(train::MergeKind::Author);
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
@@ -898,6 +1138,8 @@ async fn merge_review_retry_reuses_persisted_note() {
         notes: vec![note],
         result: None,
         tree: None,
+        at: None,
+        refused: false,
     };
     snap.train.pending = Some(pending.clone());
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
@@ -1202,6 +1444,8 @@ async fn failed_car_removal_resumes_after_comment() {
         notes: vec![note],
         result: None,
         tree: None,
+        at: None,
+        refused: false,
     });
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     train::leave_failed(&gh, &s, &b, "alpha", &lock, &mut snap, 1, &Failed)
@@ -1972,6 +2216,8 @@ async fn inactive_and_moved_removals_resume_after_note_once() {
                 Some("closed".into())
             },
             tree: None,
+            at: None,
+            refused: false,
         });
         train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
         b.send(&note).await.unwrap();
@@ -2110,10 +2356,29 @@ async fn one_pass_builds_successive_clean_cars_after_read_back() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        lines,
-        ["#1: made or awaiting merge", "#2: made or awaiting merge"]
-    );
+    assert_eq!(lines, ["#1: made or awaiting merge"]);
+    train::resume(&gh, &s, &b, "alpha", &lock, &mut snap, url)
+        .await
+        .unwrap();
+    assert!(snap.train.pending.is_none());
+    let lines = train::step_existing(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snap,
+        &AllowMerge,
+        &[],
+        url,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(lines, ["#1: built", "#2: made or awaiting merge"]);
+    train::resume(&gh, &s, &b, "alpha", &lock, &mut snap, url)
+        .await
+        .unwrap();
     assert!(snap.train.pending.is_none());
     assert_eq!(snap.train.cars[0].head, merge_one);
     assert_eq!(snap.train.cars[1].head, merge_two);

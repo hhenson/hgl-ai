@@ -72,6 +72,76 @@ pub struct Pending {
     pub result: Option<String>,
     #[serde(default)]
     pub tree: Option<String>,
+    #[serde(default)]
+    pub at: Option<String>,
+    #[serde(default)]
+    pub refused: bool,
+}
+
+/// The only possible decisions for a pending merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeAction {
+    Retry,
+    Cancel,
+    RetireInactive,
+    RetireMoved,
+    Settle { head: String, proven: bool },
+}
+
+/// Decide from one PR read, one branch read and the actual branch commit.
+/// Missing timestamps are legacy intents; the caller starts their settle window.
+pub fn settle(
+    p: &Pending,
+    open: bool,
+    branch: Option<&str>,
+    commit: Option<&serde_json::Value>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> MergeAction {
+    if !open {
+        return MergeAction::RetireInactive;
+    }
+    let expired =
+        p.at.as_deref()
+            .and_then(crate::table::parse_time)
+            .is_some_and(|at| now.signed_duration_since(at) >= chrono::Duration::seconds(120));
+    let Some(head) = branch else {
+        return if expired {
+            MergeAction::RetireMoved
+        } else {
+            MergeAction::Retry
+        };
+    };
+    if head == p.from {
+        if p.refused {
+            return MergeAction::Cancel;
+        }
+        if !expired {
+            return MergeAction::Retry;
+        }
+        return if p.result.is_some() {
+            MergeAction::RetireMoved
+        } else {
+            MergeAction::Cancel
+        };
+    }
+    let matches = commit.is_some_and(|v| {
+        v.pointer("/tree/sha").and_then(serde_json::Value::as_str) == p.tree.as_deref()
+            && v.get("parents")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|parents| {
+                    parents.len() == 2
+                        && parents[0]["sha"].as_str() == Some(p.from.as_str())
+                        && parents[1]["sha"].as_str() == Some(p.to.as_str())
+                })
+    });
+    if matches {
+        MergeAction::Settle {
+            head: head.into(),
+            proven: !p.refused && p.result.as_deref() == Some(head),
+        }
+    } else {
+        MergeAction::RetireMoved
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,43 +404,29 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
     }
     hgl_ai_proto::check_head(&car.head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     hgl_ai_proto::check_head(ahead).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
-    // Recovery verifies the saved merge against its original predecessor even if the
-    // predecessor moved afterwards. Fresh actions recheck the current predecessor below.
-    if snapshot.train.pending.as_ref().is_some_and(|p| {
-        p.op != Operation::Merge || p.pr != car.pr || p.from != car.head || p.to != ahead
-    }) {
-        return Err(Error::Invalid("another train operation is pending".into()));
+    if snapshot.train.pending.is_some() {
+        return Err(Error::Invalid(
+            "settle the pending train operation before merging".into(),
+        ));
     }
-    if snapshot.train.pending.is_none() {
-        let actual = if index == 0 {
-            gate::main_head(gh, settings, repo).await?
-        } else {
-            let prior = &snapshot.train.cars[index - 1];
-            let p = gate::fetch_pr(gh, settings, repo, prior.pr).await?;
-            if p.state != "open" || p.draft || p.head != prior.head {
-                return Err(Error::Invalid("car ahead changed".into()));
-            }
-            p.head
-        };
-        if actual != ahead {
+    let actual = if index == 0 {
+        gate::main_head(gh, settings, repo).await?
+    } else {
+        let prior = &snapshot.train.cars[index - 1];
+        let p = gate::fetch_pr(gh, settings, repo, prior.pr).await?;
+        if p.state != "open" || p.draft || p.head != prior.head {
             return Err(Error::Invalid("car ahead changed".into()));
         }
+        p.head
+    };
+    if actual != ahead {
+        return Err(Error::Invalid("car ahead changed".into()));
     }
     let prediction =
         history::predict_with_token(url, &car.head, ahead, gh.git_read_token()).await?;
     let history::Prediction::Clean(tree) = &prediction else {
         return Ok(prediction);
     };
-    if snapshot
-        .train
-        .pending
-        .as_ref()
-        .is_some_and(|p| p.tree.as_deref() != Some(tree.as_str()))
-    {
-        return Err(Error::Invalid(
-            "pending train merge tree does not match prediction".into(),
-        ));
-    }
     let path = format!("repos/{}/pulls/{}", settings.full(repo), car.pr);
     let raw = exec::get(gh, &path).await?;
     let pr = gate::Pr::from_rest(&raw)?;
@@ -384,53 +440,7 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
         ));
     }
     if pr.head != car.head {
-        let pending = snapshot
-            .train
-            .pending
-            .as_ref()
-            .ok_or_else(|| Error::Invalid("train branch moved".into()))?;
-        hgl_ai_proto::check_head(&pr.head)
-            .map_err(|_| Error::Invalid("invalid commit ID".into()))?;
-        let commit = exec::get(
-            gh,
-            &format!("repos/{}/git/commits/{}", settings.full(repo), pr.head),
-        )
-        .await?;
-        let parents = commit.get("parents").and_then(serde_json::Value::as_array);
-        if commit
-            .pointer("/tree/sha")
-            .and_then(serde_json::Value::as_str)
-            != Some(tree.as_str())
-            || !parents.is_some_and(|p| {
-                p.len() == 2
-                    && p[0]["sha"].as_str() == Some(car.head.as_str())
-                    && p[1]["sha"].as_str() == Some(ahead)
-            })
-        {
-            return Err(Error::Invalid(
-                "train merge does not match the predicted tree and parents".into(),
-            ));
-        }
-        if !dry_run {
-            let tool = pending.result.as_deref() == Some(pr.head.as_str());
-            let saved = &mut snapshot.train.cars[index];
-            if !tool {
-                saved.unproven = true;
-            }
-            if tool {
-                saved.tool_merges.push(ToolMerge {
-                    from: car.head,
-                    ahead: ahead.to_string(),
-                    head: pr.head.clone(),
-                });
-            }
-            saved.head = pr.head;
-            saved.ahead = Some(ahead.to_string());
-            saved.merge.get_or_insert(MergeKind::Tool);
-            snapshot.train.pending = None;
-            write(bus, repo, lock, snapshot).await?;
-        }
-        return Ok(prediction);
+        return Err(Error::Invalid("train branch moved".into()));
     }
     if pr.merged || pr.state != "open" || pr.draft {
         return Err(Error::Invalid("train merge requires an open branch".into()));
@@ -438,26 +448,18 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
     if dry_run {
         return Ok(prediction);
     }
-    if snapshot
-        .train
-        .pending
-        .as_ref()
-        .is_some_and(|p| p.result.is_some())
-    {
-        return Err(Error::Invalid("waiting for train merge read-back".into()));
-    }
-    if snapshot.train.pending.is_none() {
-        snapshot.train.pending = Some(Pending {
-            op: Operation::Merge,
-            pr: car.pr,
-            from: car.head.clone(),
-            to: ahead.to_string(),
-            notes: vec![],
-            result: None,
-            tree: Some(tree.clone()),
-        });
-        write(bus, repo, lock, snapshot).await?;
-    }
+    snapshot.train.pending = Some(Pending {
+        op: Operation::Merge,
+        pr: car.pr,
+        from: car.head.clone(),
+        to: ahead.to_string(),
+        notes: vec![],
+        result: None,
+        tree: Some(tree.clone()),
+        at: Some(hgl_ai_proto::utc_now_stamp()),
+        refused: false,
+    });
+    write(bus, repo, lock, snapshot).await?;
     // GitHub's merge API has no expected-head parameter: check immediately before
     // calling and verify both parents and the tree after it returns.
     let latest = gate::fetch_pr(gh, settings, repo, car.pr).await?;
@@ -500,24 +502,52 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
     {
         return Err(Error::Invalid("train heads changed after gate".into()));
     }
+    if index > 0 {
+        let prior = &snapshot.train.cars[index - 1];
+        if prior.rebuild {
+            return Err(Error::Invalid("car ahead requires rebuild".into()));
+        }
+        let previous = gate::fetch_pr(gh, settings, repo, prior.pr).await?;
+        let remote = history::branch_head(url, &previous.branch, gh.git_read_token()).await?;
+        if previous.state != "open"
+            || previous.draft
+            || previous.merged
+            || previous.head != prior.head
+            || remote.as_deref() != Some(prior.head.as_str())
+        {
+            return Err(Error::Invalid("car ahead changed before merge".into()));
+        }
+    }
     if hold_now(bus).await?.is_some() {
         return Err(Error::Locked(
             "train deferred while GitHub is on hold".into(),
         ));
     }
     lock.confirm("train merge").await?;
-    let result = exec::write_json(gh, "POST", &format!("repos/{}/merges", settings.full(repo)), &serde_json::json!({"base":pr.branch,"head":ahead,"commit_message":format!("Train merge for #{} (own {})",car.pr,car.own)})).await?;
-    let sha = result
-        .get("sha")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| Error::Invalid("train merge did not return a commit".into()))?;
-    hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
-    snapshot
-        .train
-        .pending
-        .as_mut()
-        .expect("intent recorded")
-        .result = Some(sha.to_string());
+    let (out, shown) = exec::send_json(gh, "POST", &format!("repos/{}/merges", settings.full(repo)), &serde_json::json!({"base":pr.branch,"head":ahead,"commit_message":format!("Train merge for #{} (own {})",car.pr,car.own)})).await?;
+    let refused = (out.ok && out.stdout.trim().is_empty())
+        || (!out.ok
+            && ["HTTP 404", "HTTP 409", "HTTP 422"]
+                .iter()
+                .any(|status| out.stderr.contains(status)));
+    if !out.ok && !refused {
+        return Err(exec::failure(shown, &out));
+    }
+    let result = if refused {
+        None
+    } else {
+        let json: serde_json::Value = serde_json::from_str(&out.stdout)
+            .map_err(|_| Error::Invalid("train merge response invalid".into()))?;
+        let sha = json
+            .get("sha")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Error::Invalid("train merge did not return a commit".into()))?;
+        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+        Some(sha.to_string())
+    };
+    let pending = snapshot.train.pending.as_mut().expect("intent recorded");
+    pending.result = result;
+    pending.refused = refused;
     write(bus, repo, lock, snapshot).await?;
     Ok(prediction)
 }
@@ -615,6 +645,8 @@ pub async fn rebuild_reset<G: crate::exec::Gh>(
             notes: vec![],
             result: None,
             tree: None,
+            at: None,
+            refused: false,
         });
         write(bus, repo, lock, snapshot).await?;
     }
@@ -748,6 +780,8 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
             notes,
             result: None,
             tree: None,
+            at: None,
+            refused: false,
         });
         write(bus, repo, lock, snapshot).await?;
     }
@@ -976,6 +1010,8 @@ pub async fn request_review<G: crate::exec::Gh>(
             notes: vec![note],
             result: None,
             tree: None,
+            at: None,
+            refused: false,
         });
         write(bus, repo, lock, snapshot).await?;
     }
@@ -1207,6 +1243,8 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
             notes: vec![note],
             result: None,
             tree: None,
+            at: None,
+            refused: false,
         });
         write(bus, repo, lock, snapshot).await?;
     }
@@ -1367,6 +1405,8 @@ pub async fn retire_inactive<G: crate::exec::Gh>(
             notes: vec![note],
             result: Some(state.to_string()),
             tree: None,
+            at: None,
+            refused: false,
         });
         write(bus, repo, lock, snapshot).await?;
     }
@@ -1454,6 +1494,8 @@ async fn leave_without_comment(
             notes: vec![note],
             result: None,
             tree: None,
+            at: None,
+            refused: false,
         });
         write(bus, repo, lock, snapshot).await?;
     }
@@ -1553,6 +1595,8 @@ pub async fn retire_moved<G: crate::exec::Gh>(
             notes: vec![note],
             result: Some(main.clone()),
             tree: None,
+            at: None,
+            refused: false,
         });
         write(bus, repo, lock, snapshot).await?;
     }
@@ -1594,6 +1638,196 @@ pub async fn retire_moved<G: crate::exec::Gh>(
     Ok(())
 }
 
+const MERGE_DEPARTURE: &str = "merge_departure";
+
+async fn merge_decision<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    repo: &str,
+    pending: &Pending,
+    url: &str,
+) -> Result<(MergeAction, crate::gate::Pr, Option<String>)> {
+    for sha in [
+        Some(pending.from.as_str()),
+        Some(pending.to.as_str()),
+        pending.tree.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        hgl_ai_proto::check_head(sha)
+            .map_err(|_| Error::Invalid("invalid merge intent commit ID".into()))?;
+    }
+    if pending.tree.is_none() || (pending.refused && pending.result.is_some()) {
+        return Err(Error::Invalid("invalid merge intent".into()));
+    }
+    if let Some(result) = &pending.result {
+        hgl_ai_proto::check_head(result)
+            .map_err(|_| Error::Invalid("invalid merge result".into()))?;
+    }
+    let pr = crate::gate::fetch_pr(gh, settings, repo, pending.pr).await?;
+    let open = pr.state == "open" && !pr.draft && !pr.merged;
+    let branch = if open {
+        history::branch_head(url, &pr.branch, gh.git_read_token()).await?
+    } else {
+        None
+    };
+    let commit = if let Some(head) = branch.as_deref().filter(|head| *head != pending.from) {
+        Some(
+            crate::exec::get(
+                gh,
+                &format!("repos/{}/git/commits/{head}", settings.full(repo)),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    if let Some(commit) = &commit {
+        let tree = commit
+            .pointer("/tree/sha")
+            .and_then(serde_json::Value::as_str)
+            .filter(|sha| hgl_ai_proto::check_head(sha).is_ok());
+        let parents = commit.get("parents").and_then(serde_json::Value::as_array);
+        if tree.is_none()
+            || !parents.is_some_and(|parents| {
+                parents.iter().all(|parent| {
+                    parent
+                        .get("sha")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|sha| hgl_ai_proto::check_head(sha).is_ok())
+                })
+            })
+        {
+            return Err(Error::Invalid("incomplete branch commit response".into()));
+        }
+    }
+    let action = settle(
+        pending,
+        open,
+        branch.as_deref(),
+        commit.as_ref(),
+        chrono::Utc::now(),
+    );
+    Ok((action, pr, branch))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn replace_merge_with_departure(
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    index: usize,
+    pr: &crate::gate::Pr,
+    branch: Option<&str>,
+    inactive: bool,
+) -> Result<()> {
+    let car = snapshot.train.cars[index].clone();
+    check_removal(bus, repo, car.pr, lock).await?;
+    let reason = if inactive {
+        if pr.merged {
+            "merged"
+        } else if pr.state == "closed" {
+            "closed"
+        } else {
+            "draft"
+        }
+    } else {
+        "head changed"
+    };
+    let mut note = hgl_ai_proto::Note::new(
+        settings.controller.clone(),
+        settings.controller.clone(),
+        hgl_ai_proto::Kind::Note,
+        format!(
+            "[{}] Train: {}#{} at {} left ({reason}).\n",
+            settings.controller_runtime, repo, car.pr, car.head
+        ),
+    );
+    note.repo = Some(repo.into());
+    note.issue = car.pr;
+    note.head = Some(car.head.clone());
+    snapshot.train.pending = Some(Pending {
+        op: if inactive {
+            Operation::Retire
+        } else {
+            Operation::Moved
+        },
+        pr: car.pr,
+        from: car.head.clone(),
+        to: branch.unwrap_or(&car.head).into(),
+        notes: vec![note],
+        result: Some(reason.into()),
+        tree: Some(MERGE_DEPARTURE.into()),
+        at: None,
+        refused: false,
+    });
+    write(bus, repo, lock, snapshot).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_merge_departure<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    index: usize,
+    url: &str,
+) -> Result<()> {
+    let car = snapshot.train.cars[index].clone();
+    let pending = snapshot
+        .train
+        .pending
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("departure missing".into()))?;
+    if pending.tree.as_deref() != Some(MERGE_DEPARTURE)
+        || pending.pr != car.pr
+        || pending.from != car.head
+        || pending.notes.len() != 1
+    {
+        return Err(Error::Invalid("invalid departure".into()));
+    }
+    check_removal(bus, repo, car.pr, lock).await?;
+    let reason = pending
+        .result
+        .clone()
+        .ok_or_else(|| Error::Invalid("departure reason missing".into()))?;
+    let landed = reason == "merged"
+        && history::predict_with_token(
+            url,
+            &crate::gate::main_head(gh, settings, repo).await?,
+            &car.head,
+            gh.git_read_token(),
+        )
+        .await?
+            == history::Prediction::Contained;
+    if hold_now(bus).await?.is_some() {
+        return Err(Error::Locked(
+            "train deferred while GitHub is on hold".into(),
+        ));
+    }
+    lock.confirm("train departure note").await?;
+    bus.send(&pending.notes[0]).await?;
+    check_removal(bus, repo, car.pr, lock).await?;
+    snapshot.train.cars.remove(index);
+    if !landed {
+        for following in &mut snapshot.train.cars[index..] {
+            following.rebuild = true;
+        }
+    }
+    snapshot.train.left.push(Left {
+        pr: car.pr,
+        why: reason,
+        at: car.ready_at,
+    });
+    snapshot.train.pending = None;
+    write(bus, repo, lock, snapshot).await
+}
+
 /// Settle a previously recorded operation before the train makes another decision.
 /// Returns false when there is no pending operation.
 pub async fn resume<G: crate::exec::Gh>(
@@ -1615,68 +1849,65 @@ pub async fn resume<G: crate::exec::Gh>(
         .position(|car| car.pr == pending.pr)
         .ok_or_else(|| Error::Invalid("pending train car is missing".into()))?;
     if pending.op == Operation::Merge {
-        let car = snapshot.train.cars[index].clone();
-        let pr = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
-        let remote = history::branch_head(url, &pr.branch, gh.git_read_token()).await?;
-        let Some(remote) = remote else {
+        if pending.at.is_none() {
+            snapshot.train.pending.as_mut().expect("pending merge").at =
+                Some(hgl_ai_proto::utc_now_stamp());
+            write(bus, repo, lock, snapshot).await?;
             return Ok(true);
-        };
-        if remote == pending.from {
-            if pending.result.is_some() {
-                return Ok(true);
-            }
-            // The branch read is authoritative, but allow an in-flight POST a
-            // bounded interval to become visible before cancelling its intent.
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            lock.confirm("train merge settlement").await?;
-            if history::branch_head(url, &pr.branch, gh.git_read_token())
-                .await?
-                .as_deref()
-                == Some(pending.from.as_str())
-            {
+        }
+        if pending
+            .at
+            .as_deref()
+            .and_then(crate::table::parse_time)
+            .is_none()
+        {
+            return Err(Error::Invalid("invalid merge intent timestamp".into()));
+        }
+        let (action, pr, branch) = merge_decision(gh, settings, repo, &pending, url).await?;
+        match action {
+            MergeAction::Retry => (),
+            MergeAction::Cancel => {
                 snapshot.train.pending = None;
                 write(bus, repo, lock, snapshot).await?;
             }
-            return Ok(true);
-        }
-        let result = pending.result.as_deref().unwrap_or(&remote);
-        hgl_ai_proto::check_head(result).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
-        let commit = crate::exec::get(
-            gh,
-            &format!("repos/{}/git/commits/{result}", settings.full(repo)),
-        )
-        .await?;
-        let parents = commit.get("parents").and_then(serde_json::Value::as_array);
-        let matches = commit
-            .pointer("/tree/sha")
-            .and_then(serde_json::Value::as_str)
-            == pending.tree.as_deref()
-            && parents.is_some_and(|p| {
-                p.len() == 2
-                    && p[0]["sha"].as_str() == Some(pending.from.as_str())
-                    && p[1]["sha"].as_str() == Some(pending.to.as_str())
-            });
-        if !matches && pending.result.is_none() {
-            return Ok(true);
-        }
-        let saved = &mut snapshot.train.cars[index];
-        if matches && pending.result.is_some() {
-            saved.tool_merges.push(ToolMerge {
-                from: pending.from.clone(),
-                ahead: pending.to.clone(),
-                head: result.to_string(),
-            });
-        } else {
-            saved.unproven = true;
-            if !matches {
-                saved.rebuild = true;
+            MergeAction::RetireInactive | MergeAction::RetireMoved => {
+                replace_merge_with_departure(
+                    settings,
+                    bus,
+                    repo,
+                    lock,
+                    snapshot,
+                    index,
+                    &pr,
+                    branch.as_deref(),
+                    action == MergeAction::RetireInactive,
+                )
+                .await?;
+            }
+            MergeAction::Settle { head, proven } => {
+                let car = &mut snapshot.train.cars[index];
+                if proven {
+                    car.tool_merges.push(ToolMerge {
+                        from: pending.from,
+                        ahead: pending.to.clone(),
+                        head: head.clone(),
+                    });
+                } else {
+                    car.unproven = true;
+                }
+                car.head = head;
+                car.ahead = Some(pending.to);
+                car.merge.get_or_insert(MergeKind::Tool);
+                snapshot.train.pending = None;
+                write(bus, repo, lock, snapshot).await?;
             }
         }
-        saved.head = result.to_string();
-        saved.ahead = Some(pending.to.clone());
-        saved.merge.get_or_insert(MergeKind::Tool);
-        snapshot.train.pending = None;
-        write(bus, repo, lock, snapshot).await?;
+        return Ok(true);
+    }
+    if matches!(pending.op, Operation::Retire | Operation::Moved)
+        && pending.tree.as_deref() == Some(MERGE_DEPARTURE)
+    {
+        finish_merge_departure(gh, settings, bus, repo, lock, snapshot, index, url).await?;
         return Ok(true);
     }
     // Cancel intents that can no longer be performed. An already-visible
@@ -1920,6 +2151,10 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
         return Err(Error::Invalid("wrong landing lock for train".into()));
     }
     if let Some(p) = snapshot.train.pending.clone() {
+        if dry_run && p.op == Operation::Merge {
+            let (action, _, _) = merge_decision(gh, settings, repo, &p, url).await?;
+            return Ok(vec![format!("#{}: would settle {:?}", p.pr, action)]);
+        }
         if !dry_run {
             resume(gh, settings, bus, repo, lock, snapshot, url).await?;
         }
@@ -2104,29 +2339,8 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                 if dry_run {
                     break;
                 }
-                // GitHub may show the new head immediately. Settle its intent before
-                // using it as the next car's predecessor; otherwise retry next pass.
-                match resume(gh, settings, bus, repo, lock, snapshot, url).await {
-                    Ok(_)
-                        if snapshot.train.pending.is_none()
-                            && snapshot.train.cars[index].head != car.head =>
-                    {
-                        let current = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
-                        if current.head != snapshot.train.cars[index].head {
-                            lines.push(format!("#{}: waiting for PR head read-back", car.pr));
-                            break;
-                        }
-                        continue;
-                    }
-                    Ok(_) if snapshot.train.pending.is_none() => break,
-                    Ok(_) => break,
-                    Err(Error::Invalid(message))
-                        if message == "waiting for train merge read-back" =>
-                    {
-                        break;
-                    }
-                    Err(error) => return Err(error),
-                }
+                // A durable merge intent ends this pass. The next pass settles it.
+                break;
             }
             history::Prediction::Conflict => {
                 if !dry_run {
@@ -2260,6 +2474,31 @@ pub async fn step<G: crate::exec::Gh>(
         let snapshot = read(bus, repo).await?;
         let mut lines = Vec::new();
         if let Some(p) = snapshot.train.pending {
+            if p.op == Operation::Merge {
+                let lock = LandLock::acquire(
+                    bus,
+                    repo,
+                    &holder(settings, "train dry-run"),
+                    Duration::ZERO,
+                )
+                .await?;
+                let result = async {
+                    let latest = read(bus, repo).await?;
+                    let pending = latest
+                        .train
+                        .pending
+                        .as_ref()
+                        .ok_or_else(|| Error::Invalid("train intent changed".into()))?;
+                    if pending.op != Operation::Merge {
+                        return Err(Error::Invalid("train intent changed".into()));
+                    }
+                    let (action, _, _) = merge_decision(gh, settings, repo, pending, url).await?;
+                    Ok(vec![format!("#{}: would settle {:?}", pending.pr, action)])
+                }
+                .await;
+                lock.release().await;
+                return result;
+            }
             lines.push(format!("#{}: pending {:?}", p.pr, p.op));
             return Ok(lines);
         }
@@ -2521,9 +2760,62 @@ pub async fn step<G: crate::exec::Gh>(
     result
 }
 
+/// Resolve a pending merge before allowing a manual drop; each settlement action
+/// ends the pass so the caller must retry the drop against the new state.
+pub async fn drop_car<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    url: &str,
+    dry_run: bool,
+) -> Result<bool> {
+    key(repo)?;
+    let lock = LandLock::acquire(bus, repo, "train drop", std::time::Duration::ZERO).await?;
+    let result = async {
+        let mut snapshot = read(bus, repo).await?;
+        if let Some(p) = &snapshot.train.pending {
+            if p.op != Operation::Merge
+                && !(matches!(p.op, Operation::Moved | Operation::Retire)
+                    && p.tree.as_deref() == Some(MERGE_DEPARTURE))
+            {
+                return Err(Error::Invalid(
+                    "settle the pending train operation before dropping a car".into(),
+                ));
+            }
+            if hold_now(bus).await?.is_some() {
+                return Err(Error::Locked(
+                    "train deferred while GitHub is on hold".into(),
+                ));
+            }
+            if dry_run && p.op != Operation::Merge {
+                return Err(Error::Invalid(
+                    "pending departure would finish; retry drop afterwards".into(),
+                ));
+            }
+            if dry_run {
+                let (action, _, _) = merge_decision(gh, settings, repo, p, url).await?;
+                return Err(Error::Invalid(format!(
+                    "pending merge would settle as {action:?}; retry drop afterwards"
+                )));
+            }
+            resume(gh, settings, bus, repo, &lock, &mut snapshot, url).await?;
+            return Err(Error::Invalid(
+                "pending merge reconciled or waiting; retry drop afterwards".into(),
+            ));
+        }
+        Ok(())
+    }
+    .await;
+    lock.release().await;
+    result?;
+    drop_car_after_settlement(bus, repo, pr, dry_run).await
+}
+
 /// Drop a car and mark every following car for rebuilding. The marks are durable so a
 /// restart cannot accidentally treat a branch containing the dropped car as current.
-pub async fn drop_car(bus: &Bus, repo: &str, pr: u64, dry_run: bool) -> Result<bool> {
+async fn drop_car_after_settlement(bus: &Bus, repo: &str, pr: u64, dry_run: bool) -> Result<bool> {
     use std::time::Duration;
     key(repo)?;
     if dry_run {
@@ -2619,6 +2911,266 @@ pub async fn status<G: crate::exec::Gh>(
 mod tests {
     use super::*;
 
+    fn pending_for_table(result: Option<&str>, refused: bool, expired: bool) -> Pending {
+        let at = if expired {
+            "2026-01-01T00:00:00Z"
+        } else {
+            "2026-01-01T00:01:59Z"
+        };
+        Pending {
+            op: Operation::Merge,
+            pr: 1,
+            from: "f".repeat(40),
+            to: "a".repeat(40),
+            notes: vec![],
+            result: result.map(str::to_owned),
+            tree: Some("b".repeat(40)),
+            at: Some(at.into()),
+            refused,
+        }
+    }
+    fn table_case(
+        open: bool,
+        branch: Option<&str>,
+        result: Option<&str>,
+        refused: bool,
+        expired: bool,
+    ) -> MergeAction {
+        let p = pending_for_table(result, refused, expired);
+        let commit = serde_json::json!({"tree":{"sha":"b".repeat(40)},"parents":[{"sha":"f".repeat(40)},{"sha":"a".repeat(40)}]});
+        let is_merge = branch == Some("merge");
+        let actual = branch.map(|b| {
+            if b == "from" {
+                p.from.as_str()
+            } else if b == "merge" {
+                "cccccccccccccccccccccccccccccccccccccccc"
+            } else {
+                b
+            }
+        });
+        settle(
+            &p,
+            open,
+            actual,
+            is_merge.then_some(&commit),
+            chrono::DateTime::parse_from_rfc3339("2026-01-01T00:02:00Z")
+                .unwrap()
+                .into(),
+        )
+    }
+    macro_rules! table_test {
+        ($name:ident, $open:expr, $branch:expr, $result:expr, $refused:expr, $expired:expr, $expected:expr) => {
+            #[test]
+            fn $name() {
+                assert_eq!(
+                    table_case($open, $branch, $result, $refused, $expired),
+                    $expected
+                );
+            }
+        };
+    }
+    table_test!(
+        inactive_none,
+        false,
+        None,
+        None,
+        false,
+        false,
+        MergeAction::RetireInactive
+    );
+    table_test!(
+        inactive_ok,
+        false,
+        Some("from"),
+        Some("r"),
+        false,
+        false,
+        MergeAction::RetireInactive
+    );
+    table_test!(
+        inactive_refused,
+        false,
+        Some("other"),
+        None,
+        true,
+        false,
+        MergeAction::RetireInactive
+    );
+    table_test!(
+        merge_none,
+        true,
+        Some("merge"),
+        None,
+        false,
+        false,
+        MergeAction::Settle {
+            head: "c".repeat(40),
+            proven: false
+        }
+    );
+    table_test!(
+        merge_ok_same,
+        true,
+        Some("merge"),
+        Some("cccccccccccccccccccccccccccccccccccccccc"),
+        false,
+        false,
+        MergeAction::Settle {
+            head: "c".repeat(40),
+            proven: true
+        }
+    );
+    table_test!(
+        merge_ok_other,
+        true,
+        Some("merge"),
+        Some("r"),
+        false,
+        false,
+        MergeAction::Settle {
+            head: "c".repeat(40),
+            proven: false
+        }
+    );
+    table_test!(
+        merge_refused,
+        true,
+        Some("merge"),
+        None,
+        true,
+        false,
+        MergeAction::Settle {
+            head: "c".repeat(40),
+            proven: false
+        }
+    );
+    table_test!(
+        other_none,
+        true,
+        Some("other"),
+        None,
+        false,
+        false,
+        MergeAction::RetireMoved
+    );
+    table_test!(
+        other_ok,
+        true,
+        Some("other"),
+        Some("r"),
+        false,
+        false,
+        MergeAction::RetireMoved
+    );
+    table_test!(
+        other_refused,
+        true,
+        Some("other"),
+        None,
+        true,
+        false,
+        MergeAction::RetireMoved
+    );
+    table_test!(
+        from_none_wait,
+        true,
+        Some("from"),
+        None,
+        false,
+        false,
+        MergeAction::Retry
+    );
+    table_test!(
+        from_none_expired,
+        true,
+        Some("from"),
+        None,
+        false,
+        true,
+        MergeAction::Cancel
+    );
+    table_test!(
+        from_ok_wait,
+        true,
+        Some("from"),
+        Some("r"),
+        false,
+        false,
+        MergeAction::Retry
+    );
+    table_test!(
+        from_ok_expired,
+        true,
+        Some("from"),
+        Some("r"),
+        false,
+        true,
+        MergeAction::RetireMoved
+    );
+    table_test!(
+        from_refused,
+        true,
+        Some("from"),
+        None,
+        true,
+        false,
+        MergeAction::Cancel
+    );
+    table_test!(
+        absent_none_wait,
+        true,
+        None,
+        None,
+        false,
+        false,
+        MergeAction::Retry
+    );
+    table_test!(
+        absent_none_expired,
+        true,
+        None,
+        None,
+        false,
+        true,
+        MergeAction::RetireMoved
+    );
+    table_test!(
+        absent_ok_wait,
+        true,
+        None,
+        Some("r"),
+        false,
+        false,
+        MergeAction::Retry
+    );
+    table_test!(
+        absent_ok_expired,
+        true,
+        None,
+        Some("r"),
+        false,
+        true,
+        MergeAction::RetireMoved
+    );
+    table_test!(
+        absent_refused_wait,
+        true,
+        None,
+        None,
+        true,
+        false,
+        MergeAction::Retry
+    );
+    table_test!(
+        absent_refused_expired,
+        true,
+        None,
+        None,
+        true,
+        true,
+        MergeAction::RetireMoved
+    );
+
     #[tokio::test]
     async fn external_departure_authenticates_the_latest_note() {
         use crate::exec::fake::FakeGh;
@@ -2706,6 +3258,8 @@ mod tests {
                     notes: vec![],
                     result: None,
                     tree: None,
+                    at: None,
+                    refused: false,
                 }),
                 left: vec![],
             };

@@ -695,7 +695,8 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     }
                 }
                 Some(TrainCmd::Drop { repo, pr }) => {
-                    if !hgl_ai_gh::train::drop_car(&bus, &repo, pr, dry_run)
+                    let url = cfg.github.clone_url_for(&repo);
+                    if !hgl_ai_gh::train::drop_car(&gh, &s, &bus, &repo, pr, &url, dry_run)
                         .await
                         .map_err(train_error)?
                     {
