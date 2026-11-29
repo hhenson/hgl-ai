@@ -40,7 +40,7 @@ export function App({ store }: { store: Store }) {
     const d = session.data;
     store.setContext({
       openQuestions: d?.open_questions ?? null,
-      ...(d ? { staleAfterMs: d.stale_after_secs * 1000, hostsTtlMs: d.hosts_ttl_secs * 1000, githubOwner: d.github_owner } : {}),
+      ...(d ? { staleAfterMs: d.stale_after_secs * 1000, hostsTtlMs: d.hosts_ttl_secs * 1000, githubOwner: d.github_owner, githubRepos: d.github_repos ?? [] } : {}),
     });
   }, [store, session.data]);
   useEffect(() => {

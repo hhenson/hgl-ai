@@ -43,6 +43,8 @@ pub struct SessionOut {
     pub hosts_ttl_secs: u64,
     /// `[github] owner`: the page links issues and pull requests to its repositories.
     pub github_owner: String,
+    /// `[github] repos`: the page shows a landing only of one of these.
+    pub github_repos: Vec<String>,
 }
 
 /// `GET /api/session`
@@ -75,6 +77,7 @@ pub async fn session_info(State(app): AppState, h: HeaderMap) -> Response {
         stale_after_secs: app.cfg.stale_after().as_secs(),
         hosts_ttl_secs: hgl_ai_bus::HOSTS_TTL.as_secs(),
         github_owner: app.cfg.github.owner.clone(),
+        github_repos: app.cfg.github.repos.clone(),
     })
     .into_response()
 }

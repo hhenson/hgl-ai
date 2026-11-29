@@ -118,7 +118,7 @@ describe("Store", () => {
     s.put("HGL_STATE", "prs", "# read 20261128T095500Z\nalpha\t12\t2222\topen\tfindings\t1\tfail\tx\n# pr\talpha\t12\t2\t3\n");
     s.put("HGL_STATE", "landed.log", "20261127T040000Z alpha #5 0123abcd\n");
     s.put("HGL_STATE", "backlog", "# read 20261128T094500Z\n# priority beta\nalpha\t9\tcodex\t20261101T000000Z\tNine\nalpha\t7\tcodex\t20261101T000000Z\tNine\n");
-    s.setContext({ githubOwner: "o" });
+    s.setContext({ githubOwner: "o", githubRepos: ["alpha", "beta"] });
     s.flush();
     expect(s.rows("hosts").map((r) => [r.seat, r.doing, r.doing_url, r.since])).toEqual([
       ["w1", "alpha #7", "https://github.com/o/alpha/issues/7", "20261128T094000Z"],
@@ -161,7 +161,7 @@ describe("Store", () => {
     s.put("HGL_METRICS", "alpha.20261127", JSON.stringify({ repo: "alpha", date: "20261127", open: 10, opened: 1, closed: 3 }));
     s.put("HGL_STATE", "landed.log", "20261127T040000Z alpha #5 0123abcd\n20261127T040000Z alpha #5 0123abcd Bluebird /home/x\nbroken Bluebird\n");
     s.put("HGL_STATE", "hold", "20261128T120000Z gh allowance\n");
-    s.setContext({ openQuestions: { p1: 1, p2: 0, p3: 2 } });
+    s.setContext({ openQuestions: { p1: 1, p2: 0, p3: 2 }, githubRepos: ["alpha"] });
     s.flush();
     expect(s.rows("hosts").map((r) => r.id)).toEqual(["lab1/w1"]);
     expect(s.rows("builders")[0]).toMatchObject({ id: "builder.lab1", toolchains: "cargo 1.98", reachable: "yes" });
@@ -180,6 +180,13 @@ describe("Store", () => {
       ["20261127T040000Z alpha #5 0123abcd", "20261127T040000Z", 1],
       ["20261127T040000Z alpha #5 0123abcd (2)", "20261127T040000Z", 0],
     ]);
+    // Fifty newer malformed lines never displace a valid landing (#232).
+    const bad = ["..", ".", "gamma"].flatMap((r) => Array.from({ length: 50 }, (_, i) => `20261128T0100${String(i).padStart(2, "0")}Z ${r} #5 0123abcd\n`));
+    s.put("HGL_STATE", "landed.log", "20261127T040000Z alpha #5 0123abcd\n" + bad.join("") + "20261128T010000Z alpha #0 0123abcd\n".repeat(50) + "20260231T010000Z alpha #6 0123abcd\n".repeat(50));
+    s.flush();
+    expect(s.rows("landings").map((r) => r.id)).toEqual(["20261127T040000Z alpha #5 0123abcd"]);
+    s.put("HGL_STATE", "landed.log", "20261127T040000Z alpha #5 0123abcd\n20261127T040000Z alpha #5 0123abcd Bluebird /home/x\nbroken Bluebird\n");
+    s.flush();
     expect(Object.fromEntries(s.rows("fleet").map((r) => [r.id, r.value]))).toEqual({
       mode: "normal",
       hold: "20261128T120000Z gh allowance",
