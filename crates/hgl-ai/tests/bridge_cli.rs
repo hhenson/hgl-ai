@@ -1193,8 +1193,24 @@ fn pending_review_priority_orders_live_turns() {
     send("2", false);
     send("3", false);
     send("4", true);
-    // Allow the bridge to receive all three while the first turn is busy.
-    std::thread::sleep(Duration::from_secs(2));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let notes = rt.block_on(async {
+        let client = async_nats::ConnectOptions::with_token(hub.token.clone())
+            .connect(&hub.url)
+            .await
+            .unwrap();
+        async_nats::jetstream::new(client)
+            .get_stream(hgl_ai_proto::STREAM_NOTES)
+            .await
+            .unwrap()
+    });
+    until("all four reviews delivered to r1", 20, &bridge_log, || {
+        let info = rt.block_on(notes.consumer_info("inbox-r1")).unwrap();
+        info.num_pending == 0 && info.num_ack_pending == 4
+    });
     std::fs::write(release, "go").unwrap();
     until("four turns", 60, &bridge_log, || {
         std::fs::read_to_string(&calls).is_ok_and(|s| s.lines().count() == 4)

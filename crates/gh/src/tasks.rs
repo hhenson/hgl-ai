@@ -214,7 +214,7 @@ pub mod inbox_watch {
 
     use chrono::{DateTime, Utc};
     use hgl_ai_bus::{Bus, BusError, InboxCheck, InboxCheckResult, inbox_check_key};
-    use hgl_ai_owner::event::status_subject;
+    use hgl_ai_owner::{EVENT_VERSION, Status, event::status_subject};
     use hgl_ai_proto::{Seat, utc_stamp};
     use serde::{Deserialize, Serialize};
 
@@ -234,6 +234,13 @@ pub mod inbox_watch {
         /// Last sequence on the status subject before this attempt.
         after: Option<u64>,
         sender: Seat,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+    struct InboxStatus {
+        #[serde(flatten)]
+        status: Status,
+        inbox_watch: DateTime<Utc>,
     }
 
     impl InboxWatch {
@@ -266,14 +273,16 @@ pub mod inbox_watch {
                 }
             };
             let subject = status_subject();
-            let payload = serde_json::to_vec(&serde_json::json!({
-                "v": hgl_ai_owner::EVENT_VERSION,
-                "sender": pending.sender,
-                "at": utc_stamp(check.checked_at),
-                "body": body,
-                "inbox_watch": check.checked_at,
-            }))
-            .expect("inbox report encodes");
+            let report = InboxStatus {
+                status: Status {
+                    v: EVENT_VERSION,
+                    sender: pending.sender.clone(),
+                    at: utc_stamp(check.checked_at),
+                    body,
+                    review_checkpoint: None,
+                },
+                inbox_watch: check.checked_at,
+            };
             // Record the inbox result even if the owner stream is unavailable.
             if pending.after.is_none() {
                 let after = bus.owner_event_last(&subject).await?.map_or(0, |m| m.seq);
@@ -287,7 +296,14 @@ pub mod inbox_watch {
                     .and_then(|report| report.after)
                     .expect("stored status anchor");
                 if let Some(event) = bus.owner_event_next(&subject, after).await? {
-                    if event.payload == payload {
+                    if let Ok(mut sent) = serde_json::from_slice::<InboxStatus>(&event.payload)
+                        && {
+                            // The checkpoint is inherited from the predecessor and is not
+                            // part of this watchdog alert's identity.
+                            sent.status.review_checkpoint = None;
+                            sent == report
+                        }
+                    {
                         self.active = matches!(check.result, InboxCheckResult::Overdue(_));
                         if self.active {
                             self.last_alert = Some(event.time);
@@ -300,6 +316,12 @@ pub mod inbox_watch {
                     self.pending.as_mut().expect("pending report").after = Some(event.seq);
                     revision = self.save(bus, key, revision).await?;
                 } else {
+                    let mut outgoing = report.clone();
+                    if after != 0 {
+                        let previous = bus.owner_event_at(after).await?;
+                        outgoing.status.review_checkpoint = Status::checkpoint(&previous.payload);
+                    }
+                    let payload = serde_json::to_vec(&outgoing).expect("inbox report encodes");
                     match bus.publish_event_after(&subject, &payload, after).await {
                         Ok(_) | Err(BusError::Conflict { .. }) => {}
                         Err(err) => return Err(err.into()),
