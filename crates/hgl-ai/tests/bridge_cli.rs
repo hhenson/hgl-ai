@@ -762,6 +762,7 @@ fn start_bridge_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon
         bridge
             .env("PATH", &path)
             .env("HGL_AI_LOG", "info")
+            .env("NO_COLOR", "1")
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()
