@@ -669,7 +669,7 @@ async fn no_other_build_displaces_a_judged_verdict() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verdicts_are_purged_only_for_pull_requests_github_reports_ended() {
     let Some(r) = Rig::start_with(Opts {
-        ended: Some(vec![9]),
+        ended: Some(vec![9, 11]),
         ..Opts::default()
     })
     .await
@@ -695,6 +695,12 @@ async fn verdicts_are_purged_only_for_pull_requests_github_reports_ended() {
     send_pr(&r, &ended).await;
     assert_eq!(r.receipt(&ended.id).await.status, BuildStatus::Pass);
     assert_eq!(r.bus.state_keys("verdict.demo.9.").await.unwrap().len(), 1);
+    let open_slot = "train.build.demo.7.linux";
+    let closed_slot = "train.build.demo.9.linux";
+    let merged_slot = "train.build.demo.11.linux";
+    for slot in [open_slot, closed_slot, merged_slot] {
+        r.bus.state_put(slot, "queued").await.unwrap();
+    }
     // A seat's word: `closed` to the builder alone, `landed` to all, for the open one.
     let note = |kind: Kind, to: Seat, pr: u64| {
         let mut n = Note::new(Seat::new("w1").unwrap(), to, kind, format!("demo #{pr}"));
@@ -713,6 +719,10 @@ async fn verdicts_are_purged_only_for_pull_requests_github_reports_ended() {
     // Then the ended one: purged once GitHub says so.
     r.bus
         .send(&note(Kind::Closed, Seat::new("builder-lab1").unwrap(), 9))
+        .await
+        .unwrap();
+    r.bus
+        .send(&note(Kind::Landed, Seat::broadcast(), 11))
         .await
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -742,6 +752,16 @@ async fn verdicts_are_purged_only_for_pull_requests_github_reports_ended() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    while r.bus.state_exists(closed_slot).await.unwrap()
+        || r.bus.state_exists(merged_slot).await.unwrap()
+    {
+        assert!(Instant::now() < deadline, "ended PR's request stayed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        r.bus.state_get(open_slot).await.unwrap().unwrap().value,
+        "queued"
+    );
     let (_, still) = verdict(&r, &r.heads[1], &r.heads[0]).await;
     assert_eq!(
         still.as_deref(),
@@ -751,6 +771,95 @@ async fn verdicts_are_purged_only_for_pull_requests_github_reports_ended() {
     assert_eq!(
         r.bus.state_get(&fail_key).await.unwrap().unwrap().value,
         fail
+    );
+    r.stop().await;
+}
+
+/// A candidate can close before admission or its first verdict. The sweep must find it
+/// from a surviving slot, including after a partial purge or a missed end note.
+#[tokio::test]
+async fn sweep_purges_only_the_closed_candidates_train_requests() {
+    let Some(r) = Rig::start().await else { return };
+    let closed = [
+        "train.build.demo.7.linux",
+        "train.build.demo.7.macos",
+        "train.build.demo.7.windows",
+    ];
+    let open = [
+        "train.build.demo.7.fork.7.linux",
+        "train.build.demo.70.linux",
+    ];
+    for slot in closed.into_iter().chain(open) {
+        r.bus.state_put(slot, "queued").await.unwrap();
+    }
+    let now = chrono::Utc::now().timestamp();
+    let age = 15 * 86_400;
+    assert_eq!(
+        store::verdicts_sweep(&r.bus, now + 16 * 86_400, age, None)
+            .await
+            .unwrap(),
+        0
+    );
+    let unknown: store::PrEnded = Arc::new(|_, _| Box::pin(async { Err("unavailable".into()) }));
+    assert_eq!(
+        store::verdicts_sweep(&r.bus, now, age, Some(&unknown))
+            .await
+            .unwrap(),
+        0
+    );
+    let other_verdict = "verdict.demo.7.fork.7.linux.0123456789abcdef01234567";
+    r.bus.state_put(other_verdict, "pass").await.unwrap();
+    r.bus.verdict_put(other_verdict, "pass").await.unwrap();
+    let ended: store::PrEnded =
+        Arc::new(|repo, pr| Box::pin(async move { Ok(repo == "demo" && pr == 7) }));
+    // A previous cleanup stopped after deleting the first slot.
+    r.bus.state_del(closed[0]).await.unwrap();
+    assert_eq!(
+        store::verdicts_sweep(&r.bus, now, age, Some(&ended))
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        store::verdicts_purge(&r.bus, &ended, "demo", 7)
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    assert_eq!(r.bus.state_keys("train.build.").await.unwrap(), open);
+    assert!(r.bus.state_exists(other_verdict).await.unwrap());
+    assert!(r.bus.verdict_get(other_verdict).await.unwrap().is_some());
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn closure_check_keeps_a_train_request_replaced_during_cleanup() {
+    let Some(r) = Rig::start().await else { return };
+    let slot = "train.build.demo.7.macos";
+    let revision = r.bus.state_put(slot, "first request").await.unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let reader = barrier.clone();
+    let ended: store::PrEnded = Arc::new(move |_, _| {
+        let reader = reader.clone();
+        Box::pin(async move {
+            reader.wait().await;
+            reader.wait().await;
+            Ok(true)
+        })
+    });
+    let update = async {
+        barrier.wait().await;
+        r.bus
+            .state_update(slot, "reopened request", revision)
+            .await
+            .unwrap();
+        barrier.wait().await;
+    };
+    let (removed, ()) = tokio::join!(store::verdicts_purge(&r.bus, &ended, "demo", 7), update);
+    assert_eq!(removed.unwrap(), Some(0));
+    assert_eq!(
+        r.bus.state_get(slot).await.unwrap().unwrap().value,
+        "reopened request"
     );
     r.stop().await;
 }
