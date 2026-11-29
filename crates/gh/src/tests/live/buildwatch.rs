@@ -22,14 +22,25 @@ async fn put(b: &Bus, s: &Summary) {
 }
 
 fn github(author: &str, ready_at: &str, current: &str) -> FakeGh {
-    let pr =
-        |sha: &str| json!({"state":"open","number":7,"head":{"sha":sha},"title":"private title"});
+    github_reads(author, ready_at, pr(HEAD), pr(current))
+}
+
+fn pr(head: &str) -> serde_json::Value {
+    json!({"state":"open","draft":false,"number":7,"head":{"sha":head},"title":"private title"})
+}
+
+fn github_reads(
+    author: &str,
+    ready_at: &str,
+    listed: serde_json::Value,
+    current: serde_json::Value,
+) -> FakeGh {
     FakeGh::default()
         .on(
             "git/ref/heads/main",
             &json!({"object":{"sha":MAIN}}).to_string(),
         )
-        .on("pulls?state=open", &json!([pr(HEAD)]).to_string())
+        .on("pulls?state=open", &json!([listed]).to_string())
         .on(
             "issues/7/comments",
             &json!([{
@@ -38,7 +49,7 @@ fn github(author: &str, ready_at: &str, current: &str) -> FakeGh {
             }])
             .to_string(),
         )
-        .on("pulls/7", &pr(current).to_string())
+        .on("pulls/7", &current.to_string())
 }
 
 async fn notes(b: &Bus) -> Vec<hgl_ai_bus::StreamNote> {
@@ -112,6 +123,67 @@ async fn stale_foreign_and_pre_ready_failures_are_silent() {
 }
 
 #[tokio::test]
+async fn a_pr_must_be_non_draft_on_both_reads() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    let mut draft = pr(HEAD);
+    draft["draft"] = json!(true);
+    let mut unknown = pr(HEAD);
+    unknown.as_object_mut().unwrap().remove("draft");
+    for (i, (listed, current)) in [
+        (draft.clone(), pr(HEAD)),
+        (pr(HEAD), draft),
+        (unknown.clone(), pr(HEAD)),
+        (pr(HEAD), unknown),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let gh = github_reads("octo", "2026-11-29T09:00:00Z", listed, current);
+        put(
+            &b,
+            &build(
+                &format!("20261129-090948-{i:06x}"),
+                HEAD,
+                BuildStatus::Fail,
+                false,
+            ),
+        )
+        .await;
+        run(&gh, &s, &b, Some("20261129-080000-000000"))
+            .await
+            .unwrap();
+        assert!(notes(&b).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn ready_authors_use_github_login_including_the_app_suffix() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.note_authors = vec!["Octo".into(), String::new()];
+    for (id, author) in [(FIRST, ""), (SECOND, "octo[bot]")] {
+        put(&b, &build(id, HEAD, BuildStatus::Fail, false)).await;
+        run(
+            &github(author, "2026-11-29T09:00:00Z", HEAD),
+            &s,
+            &b,
+            Some("20261129-080000-000000"),
+        )
+        .await
+        .unwrap();
+    }
+    let sent = notes(&b).await;
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].note.body.contains(SECOND));
+    assert!(!sent[0].note.body.contains(FIRST));
+}
+
+#[tokio::test]
 async fn pending_build_watch_recovers_before_and_after_publish() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
@@ -180,6 +252,58 @@ async fn a_failed_github_read_does_not_drop_or_block_independent_runs() {
     let sent = notes(&b).await;
     assert_eq!(sent.len(), 2);
     assert!(sent[1].note.body.contains(FIRST));
+}
+
+#[tokio::test]
+async fn recovery_delivers_healthy_runs_and_retries_each_failed_read() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    let third = "20261129-091000-000003";
+    let new = "20261129-091001-000004";
+    let cursor = json!({"seen":[FIRST,SECOND,third], "pending":[FIRST,SECOND,third]});
+    b.state_update("buildwatch", &cursor.to_string(), 0)
+        .await
+        .unwrap();
+    b.build_put(&format!("run.{FIRST}"), b"private malformed summary")
+        .await
+        .unwrap();
+    put(&b, &build(SECOND, HEAD, BuildStatus::Fail, false)).await;
+    for id in [third, new] {
+        put(&b, &build(id, MAIN, BuildStatus::Fail, false)).await;
+    }
+    let unavailable = FakeGh::default()
+        .on(
+            "git/ref/heads/main",
+            &json!({"object":{"sha":MAIN}}).to_string(),
+        )
+        .fail("pulls?", "private GitHub error");
+    let err = run(&unavailable, &s, &b, None).await.unwrap_err();
+    assert!(!err.to_string().contains("private"));
+    let sent = notes(&b).await;
+    assert_eq!(sent.len(), 1);
+    for id in [third, new] {
+        assert!(sent[0].note.body.contains(id));
+    }
+    for id in [FIRST, SECOND] {
+        assert!(!sent[0].note.body.contains(id));
+    }
+    let staged: serde_json::Value =
+        serde_json::from_str(&b.state_get("buildwatch").await.unwrap().unwrap().value).unwrap();
+    assert_eq!(staged, json!({"seen":[third,new], "pending":[]}));
+
+    put(&b, &build(FIRST, MAIN, BuildStatus::Fail, false)).await;
+    let gh = github("octo", "2026-11-29T09:00:00Z", HEAD);
+    let (one, two) = tokio::join!(run(&gh, &s, &b, None), run(&gh, &s, &b, None));
+    one.unwrap();
+    two.unwrap();
+    run(&gh, &s, &b, None).await.unwrap();
+    let sent = notes(&b).await;
+    assert_eq!(sent.len(), 2);
+    for id in [FIRST, SECOND, third, new] {
+        assert_eq!(sent.iter().filter(|n| n.note.body.contains(id)).count(), 1);
+    }
 }
 
 #[tokio::test]

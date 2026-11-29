@@ -2,6 +2,7 @@
 //! a standing Ready head warrants a triage turn.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use chrono::Utc;
 use hgl_ai_bus::{Bus, BusError};
@@ -10,10 +11,11 @@ use hgl_ai_proto::{Kind, Note, Seat, check_head};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::bot::{Comment, ready_mark};
+use crate::bot::{Comment, is_note_author, ready_mark};
 use crate::exec::{self, Gh};
+use crate::lock::{self, LandLock};
 use crate::table::{hold_active, parse_time};
-use crate::{Result, Settings, invalid, state};
+use crate::{Error, Result, Settings, invalid, state};
 
 const KEY: &str = "buildwatch";
 const API_BYTES: usize = 8 << 20;
@@ -71,7 +73,9 @@ async fn on_watched_head(
         return Ok(false);
     };
     for pr in list(gh, &format!("{repo}/pulls?state=open&per_page=100")).await? {
-        if pr.pointer("/head/sha").and_then(Value::as_str) != Some(head) {
+        if pr["draft"].as_bool() != Some(false)
+            || pr.pointer("/head/sha").and_then(Value::as_str) != Some(head)
+        {
             continue;
         }
         let number = pr["number"]
@@ -81,12 +85,7 @@ async fn on_watched_head(
         let allowed: Vec<_> = comments
             .iter()
             .map(Comment::from_rest)
-            .filter(|c| {
-                settings
-                    .note_authors
-                    .iter()
-                    .any(|login| login.eq_ignore_ascii_case(&c.author))
-            })
+            .filter(|c| is_note_author(&c.author, &settings.note_authors))
             .collect();
         let ready = ready_mark(&allowed, head);
         let Some(at) = ready.at.as_deref().and_then(parse_time) else {
@@ -106,6 +105,7 @@ async fn on_watched_head(
         // A push or close while reading the Ready comments voids this match.
         let current = object(gh, &format!("{repo}/pulls/{number}")).await?;
         if current["state"] == "open"
+            && current["draft"].as_bool() == Some(false)
             && current.pointer("/head/sha").and_then(Value::as_str) == Some(head)
         {
             if build.base.is_some() {
@@ -123,7 +123,10 @@ async fn on_watched_head(
 async fn summary(bus: &Bus, id: &str) -> Result<Option<Summary>> {
     hgl_ai_build::store::run_get(bus, id)
         .await
-        .map_err(|_| invalid("could not read build summary"))
+        .map_err(|e| match e {
+            hgl_ai_build::store::StoreError::Bus(e @ BusError::Unreachable { .. }) => e.into(),
+            _ => invalid("could not read build summary"),
+        })
 }
 
 async fn save(bus: &Bus, cursor: &Cursor, revision: u64) -> Result<Option<u64>> {
@@ -158,24 +161,48 @@ async fn deliver(
     revision: u64,
     lines: &str,
 ) -> Result<()> {
-    if !lines.is_empty() {
-        let note = Note::new(
-            s.controller.clone(),
-            Seat::new("triage")?,
-            Kind::Note,
-            format!(
-                "[controller-timer] Build watch: inspect these failures with `hgl-ai build status ID`. File or link code, environment and recipe defects and send done.\n{lines}"
-            ),
-        );
-        bus.send_with_id(&note, &format!("buildwatch/{revision}"))
-            .await?;
-    }
+    let note = Note::new(
+        s.controller.clone(),
+        Seat::new("triage")?,
+        Kind::Note,
+        format!(
+            "[controller-timer] Build watch: inspect these failures with `hgl-ai build status ID`. File or link code, environment and recipe defects and send done.\n{lines}"
+        ),
+    );
+    bus.send_with_id(&note, &format!("buildwatch/{revision}"))
+        .await?;
     cursor.pending.clear();
     save(bus, cursor, revision).await?;
     Ok(())
 }
 
 pub async fn run(gh: &impl Gh, s: &Settings, bus: &Bus, after: Option<&str>) -> Result<()> {
+    // Recovery can restage a subset of a batch under a new revision. Serialize
+    // that decision with the original publisher until its acknowledgement.
+    let lock = match LandLock::acquire_named(
+        bus,
+        "lock.buildwatch",
+        &lock::holder(s, KEY),
+        Duration::ZERO,
+    )
+    .await
+    {
+        Ok(lock) => lock,
+        Err(Error::Locked(_)) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let result = scan(gh, s, bus, after, &lock).await;
+    lock.release().await;
+    result
+}
+
+async fn scan(
+    gh: &impl Gh,
+    s: &Settings,
+    bus: &Bus,
+    after: Option<&str>,
+    lock: &LandLock,
+) -> Result<()> {
     let (mut cursor, revision) = match bus.state_get(KEY).await? {
         Some(e) => (
             serde_json::from_str::<Cursor>(&e.value)
@@ -188,7 +215,8 @@ pub async fn run(gh: &impl Gh, s: &Settings, bus: &Bus, after: Option<&str>) -> 
         .state_get(state::KEY_HOLD)
         .await?
         .is_some_and(|e| hold_active(&e.value, Utc::now()));
-    if !cursor.pending.is_empty() {
+    let recovering = !cursor.pending.is_empty();
+    if recovering {
         // A crash after the publish must not send again, even outside the
         // duplicate window. Before the publish, recheck the current heads.
         let sent = bus
@@ -198,21 +226,14 @@ pub async fn run(gh: &impl Gh, s: &Settings, bus: &Bus, after: Option<&str>) -> 
                 &format!("buildwatch/{revision}"),
             )
             .await?;
-        let mut lines = String::new();
         if sent.is_none() {
-            if hold {
-                return Ok(());
-            }
+            // Rescan unsent IDs with new arrivals. Per-build read failures stay
+            // unseen, so the next tick can retry them after the healthy batch.
             for id in &cursor.pending {
-                if check_build_id(id).is_ok()
-                    && let Some(b) = summary(bus, id).await?
-                    && let Some(line) = report_line(gh, s, id, &b).await?
-                {
-                    lines.push_str(&line);
-                }
+                cursor.seen.remove(id);
             }
         }
-        return deliver(bus, s, &mut cursor, revision, &lines).await;
+        cursor.pending.clear();
     }
 
     let keys = bus.build_keys("run.").await?;
@@ -232,6 +253,7 @@ pub async fn run(gh: &impl Gh, s: &Settings, bus: &Bus, after: Option<&str>) -> 
         let b = match summary(bus, id).await {
             Ok(Some(b)) if b.status.is_final() => b,
             Ok(_) => continue,
+            Err(e @ Error::Bus(_)) => return Err(e),
             Err(e) => {
                 failure = Some(e);
                 continue;
@@ -256,10 +278,11 @@ pub async fn run(gh: &impl Gh, s: &Settings, bus: &Bus, after: Option<&str>) -> 
         }
         cursor.seen.insert(id.to_owned());
     }
-    if (revision == 0 || before != cursor.seen)
+    if (recovering || revision == 0 || before != cursor.seen)
         && let Some(next) = save(bus, &cursor, revision).await?
         && !cursor.pending.is_empty()
     {
+        lock.confirm("publishing build watch").await?;
         deliver(bus, s, &mut cursor, next, &lines).await?;
     }
     failure.map_or(Ok(()), Err)

@@ -599,9 +599,11 @@ fn unreachable_hub_is_status_10() {
         return;
     };
     std::fs::write(hub.dir.0.join("hub.token"), "wrong\n").unwrap();
-    let o = hub.run(&["state", "get", "prs"]);
-    assert_eq!(o.status.code(), Some(10), "{}", err(&o));
-    assert!(err(&o).contains("hub unreachable"), "{}", err(&o));
+    for args in [&["state", "get", "prs"][..], &["build", "watch"]] {
+        let o = hub.run(args);
+        assert_eq!(o.status.code(), Some(10), "{}", err(&o));
+        assert!(err(&o).contains("hub unreachable"), "{}", err(&o));
+    }
 }
 
 #[test]

@@ -224,7 +224,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let (cfg, bus) = connect(ctx).await?;
             let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
             let gh = super::gh::configured_gh(&cfg)?;
-            hgl_ai_gh::buildwatch::run(&gh, &settings, &bus, after.as_deref()).await?;
+            hgl_ai_gh::buildwatch::run(&gh, &settings, &bus, after.as_deref())
+                .await
+                .map_err(super::gh::lift)?;
             Ok(EXIT_OK)
         }
         Cmd::Log {
