@@ -21,6 +21,7 @@ use hgl_ai_proto::build::{
     new_build_id, reply_seat,
 };
 use hgl_ai_tree::Git;
+use hgl_ai_tree::layout::{CLONES, INBOX, SALVAGE, parse_task_dir_name};
 
 use super::note::{duration, read_bounded};
 use super::{Ctx, EXIT_FAIL, EXIT_OK, NotReady};
@@ -930,6 +931,49 @@ fn find_local(id: &str, arg: Option<PathBuf>, cfg: Option<&Config>) -> Option<Pa
     dirs.into_iter().find(|d| found(d))
 }
 
+fn read_task_log(
+    cfg: &Config,
+    id: &str,
+    step: Option<&str>,
+    bytes: Option<&str>,
+) -> Option<Result<Vec<u8>, String>> {
+    let root = cfg.work_root().ok()?.canonicalize().ok()?;
+    for seat in std::fs::read_dir(&root).ok()?.flatten() {
+        let seat_name = seat.file_name();
+        let Some(name) = seat_name.to_str() else {
+            continue;
+        };
+        if [CLONES, SALVAGE].contains(&name)
+            || name.parse::<Seat>().is_err()
+            || !seat.file_type().is_ok_and(|t| t.is_dir())
+        {
+            continue;
+        }
+        let Ok(tasks) = std::fs::read_dir(seat.path()) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            let task_name = task.file_name();
+            if !task_name
+                .to_str()
+                .is_some_and(|n| n == INBOX || parse_task_dir_name(n).is_some())
+            {
+                continue;
+            }
+            let run = Path::new(&seat_name)
+                .join(task_name)
+                .join("build-logs")
+                .join(id);
+            if let Some(data) =
+                hgl_ai_build::log::read_retained(&root, &run, id, &cfg.host, step, bytes)
+            {
+                return Some(data);
+            }
+        }
+    }
+    None
+}
+
 /// The local status, marked stopped when its process is gone before the end.
 /// A run of `build run` on this host keeps its process id in `pid`; a builder's runs do
 /// not (the builder service runs them), and their end is read from the hub.
@@ -1082,19 +1126,31 @@ async fn log(
 ) -> anyhow::Result<i32> {
     check_build_id(id)?;
     let cfg = ctx.load_config().ok();
+    let hint = || {
+        format!(
+            "reading build {id} log (use --log-dir DIR on the build host for moved logs, or rerun the build if they expired)"
+        )
+    };
     let data = if let Some(dir) = find_local(id, log_dir, cfg.as_ref()) {
-        let s = local_status(&dir).ok_or_else(|| anyhow::anyhow!("build {id} has no summary"))?;
+        let s = local_status(&dir)
+            .context("build has no summary")
+            .with_context(hint)?;
         hgl_ai_build::log::read(&dir, &s, step.as_deref(), bytes.as_deref())
-            .map_err(anyhow::Error::msg)?
+    } else if let Some(data) = cfg
+        .as_ref()
+        .and_then(|cfg| read_task_log(cfg, id, step.as_deref(), bytes.as_deref()))
+    {
+        data
     } else {
         let (cfg, bus) = connect(ctx).await?;
         let s = store::run_get(&bus, id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("build {id} not found"))?;
-        hgl_ai_build::log::request(&bus, sender(&cfg)?, &s.host, id, step, bytes)
-            .await
-            .map_err(anyhow::Error::msg)?
-    };
+            .context("build log is unavailable")
+            .with_context(hint)?;
+        hgl_ai_build::log::request(&bus, sender(&cfg)?, &s.host, id, step, bytes).await
+    }
+    .map_err(anyhow::Error::msg)
+    .with_context(hint)?;
     use std::io::Write;
     std::io::stdout().write_all(&data)?;
     if !data.ends_with(b"\n") {

@@ -82,6 +82,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   does not pass skips the rest unless `--keep-going`. Logs go to
   `$HGL_AI_TASK_DIR/build-logs/<id>/<step>.log` (stdout and stderr together), with
   `status.json` and `summary.json`; `hgl-ai build log ID STEP --bytes A-B` prints a range.
+  On the build host it also finds retained logs in other task directories under the
+  configured work root. Use `--log-dir` for logs saved elsewhere.
   Shared summaries omit host-local log paths; local status files retain them.
   Exit status 0 pass, 1 fail, 3 not run. Build ids are `YYYYMMDD-HHMMSS-xxxxxx` (UTC).
 - **BUILD-5 — Detached.** `--detach` returns a build id at once; `hgl-ai build status ID`

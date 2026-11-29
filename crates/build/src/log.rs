@@ -33,6 +33,40 @@ pub fn read(
     step: Option<&str>,
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
+    let dir = open_dir(dir).map_err(|e| e.to_string())?;
+    read_in(&dir, summary, step, bytes)
+}
+
+/// Read a run under a trusted local root, without following symlinks in the run path.
+pub fn read_retained(
+    root: &Path,
+    run: &Path,
+    id: &str,
+    host: &str,
+    step: Option<&str>,
+    bytes: Option<&str>,
+) -> Option<Result<Vec<u8>, String>> {
+    let dir = open_file(&open_dir(root).ok()?, run).ok()?;
+    read_saved(&dir, id, host, step, bytes)
+}
+
+fn read_saved(
+    dir: &std::fs::File,
+    id: &str,
+    host: &str,
+    step: Option<&str>,
+    bytes: Option<&str>,
+) -> Option<Result<Vec<u8>, String>> {
+    let s = read_status(dir).filter(|s| s.id == id && s.host == host)?;
+    Some(read_in(dir, &s, step, bytes))
+}
+
+fn read_in(
+    dir: &std::fs::File,
+    summary: &Summary,
+    step: Option<&str>,
+    bytes: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let step = match step {
         Some(s) => s,
         None => {
@@ -100,7 +134,7 @@ fn single_component(name: &str) -> bool {
         && !name.contains('/')
 }
 
-fn read_status(dir: &Path) -> Option<Summary> {
+fn read_status(dir: &std::fs::File) -> Option<Summary> {
     let file = open_file(dir, Path::new(crate::store::STATUS_FILE)).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_STATUS {
@@ -114,17 +148,21 @@ fn read_status(dir: &Path) -> Option<Summary> {
     serde_json::from_slice(&data).ok()
 }
 
+fn open_dir(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+}
+
 // Resolve each component under a held directory descriptor; never follow a symlink,
 // even if a build replaces one while a request is being served.
-fn open_file(dir: &Path, path: &Path) -> std::io::Result<std::fs::File> {
+fn open_file(dir: &std::fs::File, path: &Path) -> std::io::Result<std::fs::File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut current = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(dir)?;
+    let mut current = dir.try_clone()?;
     let mut parts = path.components().peekable();
     while let Some(part) = parts.next() {
         let Component::Normal(name) = part else {
@@ -228,16 +266,18 @@ pub async fn serve(
                 let _ = d.term().await;
                 continue;
             }
-            let dir = lane.logs.join(&req.id);
-            let result = read_status(&dir)
-                .ok_or_else(|| "build log is unavailable".to_string())
-                .and_then(|s| {
-                    if s.id == req.id && s.host == lane.label {
-                        read(&dir, &s, req.step.as_deref(), req.bytes.as_deref())
-                    } else {
-                        Err("build log is unavailable".into())
-                    }
-                });
+            let result = open_dir(&lane.logs.join(&req.id))
+                .ok()
+                .and_then(|dir| {
+                    read_saved(
+                        &dir,
+                        &req.id,
+                        &lane.label,
+                        req.step.as_deref(),
+                        req.bytes.as_deref(),
+                    )
+                })
+                .unwrap_or_else(|| Err("build log is unavailable".into()));
             let response = match result {
                 Ok(data) => Response {
                     data: Some(STANDARD.encode(data)),
@@ -305,15 +345,16 @@ mod tests {
     #[test]
     fn status_must_be_a_bounded_regular_file_without_symlinks() {
         let dir = tempfile::tempdir().unwrap();
+        let fd = open_dir(dir.path()).unwrap();
         let status = dir.path().join(crate::store::STATUS_FILE);
         let other = dir.path().join("other");
         std::fs::write(&other, serde_json::to_vec(&summary()).unwrap()).unwrap();
         std::os::unix::fs::symlink(&other, &status).unwrap();
-        assert!(read_status(dir.path()).is_none());
+        assert!(read_status(&fd).is_none());
         std::fs::remove_file(&status).unwrap();
         std::fs::write(&status, vec![b' '; MAX_STATUS as usize + 1]).unwrap();
-        assert!(read_status(dir.path()).is_none());
+        assert!(read_status(&fd).is_none());
         std::fs::write(&status, serde_json::to_vec(&summary()).unwrap()).unwrap();
-        assert!(read_status(dir.path()).is_some());
+        assert!(read_status(&fd).is_some());
     }
 }
