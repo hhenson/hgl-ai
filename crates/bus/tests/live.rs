@@ -261,6 +261,15 @@ async fn provision_is_idempotent_and_corrects_settings(layout: Layout) {
         (state.max_messages_per_subject, state.storage),
         (5, jetstream::stream::StorageType::File)
     );
+    let verdicts = kv("HGL_VERDICTS").await;
+    assert_eq!(
+        (
+            verdicts.max_messages_per_subject,
+            verdicts.storage,
+            verdicts.max_age
+        ),
+        (5, jetstream::stream::StorageType::File, Duration::ZERO)
+    );
     let hosts = kv("HGL_HOSTS").await;
     assert_eq!(hosts.storage, jetstream::stream::StorageType::Memory);
     assert_eq!(hosts.max_age, Duration::from_secs(120));
@@ -1731,6 +1740,14 @@ async fn owner_history_and_durable_feeds(layout: Layout) {
         count, 24,
         "six matching reads per role, regardless of unrelated events"
     );
+    let latest = console.owner_event_last(status).await.unwrap().unwrap();
+    assert_eq!(latest.seq, last);
+    let mut window = Vec::new();
+    console
+        .owner_window(filters, epoch, latest.time, |m| window.push(m.seq))
+        .await
+        .unwrap();
+    assert_eq!(window, [first, reply]);
     assert_eq!(stream.info().await.unwrap().state.consumer_count, 0);
 
     let mut owner_feed = console
