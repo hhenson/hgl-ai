@@ -41,6 +41,8 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             }
                         };
                         let (key, private) = match keys.as_str() {
+                            "rules" => ("rules", "counter.seed"),
+                            "counter.>" => ("counter.seed", "rules"),
                             "rule.>" if role == Role::Screen => ("rule.seed", "log.seed"),
                             "rule.>" => ("rule.seed", "other"),
                             "log.>" => ("log.seed", "other"),
@@ -53,7 +55,9 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "seed"
                         };
                         assert_eq!(get(key).await.as_deref(), Some(value), "{what}");
-                        assert_eq!(get(private).await, None, "{what}");
+                        if bucket != hgl_ai_proto::KV_PRECHECK || role == Role::PrecheckRules {
+                            assert_eq!(get(private).await, None, "{what}");
+                        }
                         let stream_info = role != Role::ScreenRules || bucket != KV_SCREEN;
                         if stream_info {
                             unanswered(
@@ -206,7 +210,9 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                 let subject = sample(&write_pattern(&row.target).unwrap(), &format!("ok-{role}"));
                 match &row.target {
                     Target::Keys { bucket, keys }
-                        if bucket != KV_SCREEN && keys != "decisions.log" =>
+                        if bucket != KV_SCREEN
+                            && bucket != hgl_ai_proto::KV_PRECHECK
+                            && keys != "decisions.log" =>
                     {
                         let key = subject.strip_prefix(&format!("$KV.{bucket}.")).unwrap();
                         js.get_key_value(bucket)
@@ -236,7 +242,10 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
         }
         // `doctor`'s `telemetry consumers` check lists the telemetry streams' consumers
         // (hgl-ai#105); only roles with access to all of them run it.
-        if !matches!(role, Role::Slack | Role::Screen | Role::ScreenRules) {
+        if !matches!(
+            role,
+            Role::Slack | Role::Screen | Role::ScreenRules | Role::PrecheckRules
+        ) {
             hgl_ai_install::hub::lasting_consumers(&js)
                 .await
                 .unwrap_or_else(|e| panic!("{who} ({role}): {e}"));
@@ -255,9 +264,28 @@ async fn accounts_refuse_every_write_outside_a_row() {
     let patterns: Vec<String> = access_table()
         .iter()
         .filter_map(|r| write_pattern(&r.target))
-        .chain([format!("$KV.{KV_SCREEN}.>")])
+        .chain([
+            format!("$KV.{KV_SCREEN}.>"),
+            format!("$KV.{}.>", hgl_ai_proto::KV_PRECHECK),
+        ])
         .collect();
     for (role, who) in ROLE_USERS {
+        let decisions_before = admin
+            .get_key_value(hgl_ai_proto::KV_STATE)
+            .await
+            .unwrap()
+            .entry("decisions.log")
+            .await
+            .unwrap()
+            .map(|entry| entry.revision);
+        let rules_before = admin
+            .get_key_value(hgl_ai_proto::KV_PRECHECK)
+            .await
+            .unwrap()
+            .entry("rules")
+            .await
+            .unwrap()
+            .unwrap();
         let (c, mut rx) = spy(&hub, who).await;
         let js = jetstream::with_prefix(c.clone(), hgl_ai_proto::HUB_API_PREFIX);
         let mine = writes_of(role);
@@ -288,7 +316,9 @@ async fn accounts_refuse_every_write_outside_a_row() {
         }
 
         // By the reply route: requests the role may make, replying onto each subject.
-        let request = if role == Role::ScreenRules {
+        let request = if role == Role::PrecheckRules {
+            "$JS.API.DIRECT.GET.KV_HGL_PRECHECK.$KV.HGL_PRECHECK.rules"
+        } else if role == Role::ScreenRules {
             "$JS.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.log.seed"
         } else {
             "$JS.API.INFO"
@@ -362,7 +392,32 @@ async fn accounts_refuse_every_write_outside_a_row() {
         c.flush().await.unwrap();
         tokio::time::sleep(Duration::from_secs(2)).await;
         for s in &denied {
-            assert!(!stored(&admin, s).await, "{who} ({role}) wrote {s}");
+            if s == "$KV.HGL_PRECHECK.rules" {
+                let after = admin
+                    .get_key_value(hgl_ai_proto::KV_PRECHECK)
+                    .await
+                    .unwrap()
+                    .entry("rules")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    after.revision, rules_before.revision,
+                    "{who} ({role}) wrote {s}"
+                );
+            } else if s == "$KV.HGL_STATE.decisions.log" {
+                let after = admin
+                    .get_key_value(hgl_ai_proto::KV_STATE)
+                    .await
+                    .unwrap()
+                    .entry("decisions.log")
+                    .await
+                    .unwrap()
+                    .map(|entry| entry.revision);
+                assert_eq!(after, decisions_before, "{who} ({role}) wrote {s}");
+            } else {
+                assert!(!stored(&admin, s).await, "{who} ({role}) wrote {s}");
+            }
         }
 
         // The admin's operations.

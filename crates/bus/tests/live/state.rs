@@ -393,6 +393,87 @@ async fn deployed_single_account_kv_grants_still_work() {
     kv_snapshots(Layout::OldUsers).await;
 }
 
+async fn coordination_reads_use_granted_subjects(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let coord = hub.as_role(HubRole::Coord).await;
+    let log = hub.dir.path().join("nats.log");
+    // Start after the connection-time account layout probes.
+    let start = std::fs::read(&log).unwrap().len();
+
+    let host = HostRecord {
+        host: "host-a".into(),
+        seats: vec![],
+        memcap_gb: 32,
+        work_root_free_gb: 100,
+        updated_at: "20261129T040000Z".into(),
+        accounts_capable: true,
+    };
+    let tree = TreeRecord {
+        host: host.host.clone(),
+        seat: seat("w1"),
+        task: TaskKey {
+            repo: "example".into(),
+            issue: 1,
+        },
+        review: false,
+        path: "work/example-1".into(),
+        branch: Some("codex/example-1".into()),
+        created_at: host.updated_at.clone(),
+        size_bytes: 0,
+        families: vec![],
+        class: None,
+        class_seq: None,
+        seq: None,
+        handoff_seq: None,
+    };
+    bus.host_put(&host).await.unwrap();
+    bus.tree_put(&tree).await.unwrap();
+    let rev = bus.build_put("run.example", b"summary").await.unwrap();
+    let message = note("w1", "controller", "ready to read");
+    let receipt = bus.send(&message).await.unwrap();
+
+    for reader in [&bus, &coord] {
+        assert_eq!(reader.hosts().await.unwrap(), std::slice::from_ref(&host));
+        assert_eq!(reader.trees().await.unwrap(), std::slice::from_ref(&tree));
+        assert_eq!(reader.build_keys("run.").await.unwrap(), ["run.example"]);
+        let entries = reader.build_history("run.example").await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            (entries[0].revision, entries[0].value.as_slice()),
+            (rev, b"summary".as_slice())
+        );
+        let notes = reader
+            .read_notes(
+                std::slice::from_ref(&message.recipient),
+                1,
+                1,
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].seq, receipt.seq);
+        assert_eq!(notes[0].note, message);
+    }
+
+    let log = std::fs::read(&log).unwrap();
+    let log = String::from_utf8_lossy(&log[start..]);
+    let violations: Vec<_> = log
+        .lines()
+        .filter(|line| {
+            line.contains("Publish Violation")
+                || line.contains("Subscription Violation")
+                || line.contains("Permissions Violation")
+        })
+        .collect();
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+}
+
+live_cases! { deployed_single_account: OldUsers; { coordination_reads_use_granted_subjects } }
+
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     state_put_get_delete_with_revisions,
     hosts_and_trees_round_trip,
@@ -402,4 +483,5 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     bridge_host_names_the_serving_host,
     ended_tasks_are_shared_and_a_later_end_stands,
     kv_snapshots,
+    coordination_reads_use_granted_subjects,
 } }
