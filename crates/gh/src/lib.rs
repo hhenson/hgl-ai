@@ -33,6 +33,7 @@ pub mod landing;
 pub mod lock;
 pub mod merge;
 pub mod pins;
+pub mod precheck;
 pub mod progress;
 pub mod release;
 pub mod routing;
