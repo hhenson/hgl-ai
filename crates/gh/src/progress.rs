@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use super::Lander;
 use crate::gate::LandedMerge;
-use crate::{Result, state, store};
+#[cfg(test)]
+use crate::store;
+use crate::{Result, state};
 
 /// The steps after a merge, in order. `pins` only for `gh land` of a repository the
 /// wrapper's pins follow; it runs after the landing lock is released.
@@ -125,11 +127,19 @@ pub fn key(repo: &str, pr: u64) -> String {
 }
 
 pub async fn read(bus: &Bus, repo: &str, pr: u64) -> Result<Option<Progress>> {
+    Ok(read_rev(bus, repo, pr).await?.0)
+}
+
+/// [`read`], with the revision the record was read at (0: absent). A change made on what
+/// was read is conditioned on it ([`write`], [`delete`]).
+pub async fn read_rev(bus: &Bus, repo: &str, pr: u64) -> Result<(Option<Progress>, u64)> {
+    #[cfg(test)]
+    fault(bus, "read").await?;
     let Some(e) = bus.state_get(&key(repo, pr)).await? else {
-        return Ok(None);
+        return Ok((None, 0));
     };
     match serde_json::from_str(&e.value) {
-        Ok(p) => Ok(Some(p)),
+        Ok(p) => Ok((Some(p), e.revision)),
         Err(err) => {
             // Unreadable: a record with no head, never evidence and never deleted by a
             // tool (the intent's row 17): the verdict is BLOCKED.
@@ -137,34 +147,84 @@ pub async fn read(bus: &Bus, repo: &str, pr: u64) -> Result<Option<Progress>> {
                 "{}: unreadable landing record ({err}); left as it is",
                 key(repo, pr)
             );
-            Ok(Some(Progress::default()))
+            Ok((Some(Progress::default()), e.revision))
         }
     }
 }
 
-/// Write the record: only [`crate::intent`]'s transitions do.
-pub(super) async fn write(bus: &Bus, repo: &str, pr: u64, p: &Progress) -> Result<()> {
+/// The error for a record that is no longer at the revision a change was decided on:
+/// another lander wrote or deleted it, and it is left as it is.
+fn changed(repo: &str, pr: u64) -> crate::Error {
+    crate::Error::LeaseLost(format!(
+        "the landing record {} changed since it was read (another lander's); left as it is",
+        key(repo, pr)
+    ))
+}
+
+/// Write the record only if it is still at `rev` (0: only if absent), the revision the
+/// change was decided on; returns the new revision. Only [`crate::intent`]'s transitions
+/// do.
+pub(super) async fn write(bus: &Bus, repo: &str, pr: u64, p: &Progress, rev: u64) -> Result<u64> {
+    #[cfg(test)]
+    fault(
+        bus,
+        if p.merge().is_some() {
+            "merged"
+        } else if p.sent {
+            "sent"
+        } else {
+            "intent"
+        },
+    )
+    .await?;
+    let text = serde_json::to_string(p).expect("a landing record encodes");
+    match bus.state_update(&key(repo, pr), &text, rev).await {
+        Ok(r) => Ok(r),
+        Err(hgl_ai_bus::BusError::Conflict { .. }) => Err(changed(repo, pr)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Delete the record only if it is still at `rev`; at 0 (read absent) nothing is deleted.
+/// Only [`crate::intent`]'s transitions do.
+pub(super) async fn delete(bus: &Bus, repo: &str, pr: u64, rev: u64) -> Result<()> {
+    if rev == 0 {
+        return Ok(());
+    }
+    match bus.state_update(&key(repo, pr), "", rev).await {
+        Ok(_) => Ok(()),
+        Err(hgl_ai_bus::BusError::Conflict { .. }) => Err(changed(repo, pr)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A test's injected hub failure: `test.fault.<what>` set fails the read or write `what`
+/// once it is reached (`read`; `intent`, `sent`, `merged` writes; `step` writes).
+#[cfg(test)]
+pub(crate) async fn fault(bus: &Bus, what: &str) -> Result<()> {
+    if bus
+        .state_get(&format!("test.fault.{what}"))
+        .await?
+        .is_some()
+    {
+        return Err(crate::Error::Invalid(format!("injected {what} failure")));
+    }
+    Ok(())
+}
+
+/// A blind write, for a test to set the hub up.
+#[cfg(test)]
+pub(crate) async fn put_for_test(bus: &Bus, repo: &str, pr: u64, p: &Progress) -> Result<()> {
     let text = serde_json::to_string(p).expect("a landing record encodes");
     store::put_latest(bus, &key(repo, pr), &text).await?;
     Ok(())
 }
 
-/// Delete the record: only [`crate::intent`]'s transitions do.
-pub(super) async fn delete(bus: &Bus, repo: &str, pr: u64) -> Result<()> {
-    bus.state_del(&key(repo, pr)).await?;
-    Ok(())
-}
-
-/// [`write`], for a test to set the hub up.
-#[cfg(test)]
-pub(crate) async fn put_for_test(bus: &Bus, repo: &str, pr: u64, p: &Progress) -> Result<()> {
-    write(bus, repo, pr, p).await
-}
-
-/// [`delete`], for a test to set the hub up.
+/// A blind delete, for a test to set the hub up.
 #[cfg(test)]
 pub(crate) async fn delete_for_test(bus: &Bus, repo: &str, pr: u64) -> Result<()> {
-    delete(bus, repo, pr).await
+    bus.state_del(&key(repo, pr)).await?;
+    Ok(())
 }
 
 /// Whether `landed.log` holds a line for `repo #pr` (at `merge`, when given).

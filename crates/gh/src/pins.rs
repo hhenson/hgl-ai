@@ -252,7 +252,34 @@ pub async fn sync<G: Gh>(
     // finish it first, or the pins read current and its landing is never finished.
     let mut resumed = None;
     if let Some(b) = bus {
-        let u = unfinished(gh, s, b).await?;
+        // Row 13: no GitHub call while `hold` holds, a dry run's included.
+        if let Some(until) = crate::intent::hold_now(b).await? {
+            return Ok(Synced::NotLanded(Outcome::new(
+                Kind::Hold,
+                format!(
+                    "{}: hold until {until}; the pins are not synced HOLD",
+                    s.wrapper
+                ),
+                true,
+                "",
+            )));
+        }
+        // Read only: nothing is deleted outside the wrapper's landing lock.
+        let mut u = unfinished(gh, s, b, None).await?;
+        // An obsolete pin intent (row 8) goes only under the lock, its verdict made again
+        // there (not waited for: a pin landing holding it is in flight).
+        if !dry_run && !u.obsolete.is_empty() {
+            let who = crate::lock::holder(s, "pins sync: obsolete pin intents");
+            match crate::lock::LandLock::acquire(b, &s.wrapper, &who, Duration::ZERO).await {
+                Ok(lock) => {
+                    let again = unfinished(gh, s, b, Some(&lock)).await;
+                    lock.release().await;
+                    u = again?;
+                }
+                Err(Error::Locked(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
         // A pin landing whose verdict is neither CONFIRMED nor MERGE (WAIT, BLOCKED, PARTIAL)
         // is not finished, and the pins are not taken for current over it: the source
         // landing stays PARTIAL, every record kept.
@@ -461,7 +488,7 @@ async fn unsettled<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Option<Outc
         Err(e) => return Err(e),
     };
     let r = async {
-        let u = unfinished(gh, s, bus).await?;
+        let u = unfinished(gh, s, bus, Some(&lock)).await?;
         if let Some(o) = u.stopped {
             return Ok(Some(o));
         }
@@ -491,14 +518,24 @@ async fn unsettled<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Option<Outc
 pub(crate) struct Unfinished {
     pub landings: Vec<(u64, String)>,
     pub stopped: Option<Outcome>,
+    /// Obsolete pin intents a scan without the lock left as they are.
+    pub obsolete: Vec<u64>,
 }
 
 /// Each of the wrapper's landing records on a pin branch, by its verdict
 /// ([`landing::assess`]): CONFIRMED with its record is a pin landing to finish, as (number,
 /// head); MERGE (a sync in flight, nothing merged) lets the sync go on; any other verdict
 /// stops it. A failed read is the error. Any other wrapper pull request's landing is left to
-/// its own command, which knows its notes and comment.
-pub(crate) async fn unfinished<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Unfinished> {
+/// its own command, which knows its notes and comment. Another lander's merged landing
+/// stops it with no GitHub call (row 16). Only with the wrapper's landing `lock` is a
+/// record changed (an obsolete intent deleted, row 8), the lock confirmed and the record at
+/// the revision assessed; without it the scan reads only.
+pub(crate) async fn unfinished<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    lock: Option<&crate::lock::LandLock>,
+) -> Result<Unfinished> {
     let prefix = progress::key(&s.wrapper, 0);
     let prefix = prefix.trim_end_matches('0');
     let mut out = Unfinished::default();
@@ -511,6 +548,12 @@ pub(crate) async fn unfinished<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result
         let Some(p) = progress::read(bus, &s.wrapper, n).await? else {
             continue;
         };
+        if let Some(o) =
+            crate::intent::foreign_merge(&s.wrapper, n, Lander::Controller, &p.head, &p)
+        {
+            out.stopped.get_or_insert(o);
+            continue;
+        }
         // Row 13: no read while `hold` holds; the sync stops, every record kept.
         if let Some(until) = crate::intent::hold_now(bus).await? {
             out.stopped = Some(crate::intent::held(&s.wrapper, n, &p.head, &until));
@@ -526,12 +569,23 @@ pub(crate) async fn unfinished<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result
         // The controller's command: an obsolete pin intent goes (row 8), another lander's
         // merged landing is left to it (rows 5, 16).
         let (verdict, change) =
-            crate::intent::resolve(Lander::Controller, a.verdict, a.record.as_ref());
-        if let Err(e) = crate::intent::apply(bus, &s.wrapper, n, &change).await {
-            eprintln!(
-                "{} #{n}: removing an obsolete landing intent: {e}",
-                s.wrapper
-            );
+            crate::intent::resolve(Lander::Controller, a.verdict, a.record.as_ref(), &p.head);
+        match (lock, &change) {
+            (_, crate::intent::Change::Keep) => {}
+            (None, _) => out.obsolete.push(n),
+            (Some(l), c) => {
+                l.confirm(&format!(
+                    "changing the landing record of {} #{n}",
+                    s.wrapper
+                ))
+                .await?;
+                if let Err(e) = crate::intent::apply(bus, &s.wrapper, n, c, a.rev).await {
+                    eprintln!(
+                        "{} #{n}: removing an obsolete landing intent: {e}",
+                        s.wrapper
+                    );
+                }
+            }
         }
         match verdict {
             Verdict::Confirmed(m, Found::Recorded(_)) => {

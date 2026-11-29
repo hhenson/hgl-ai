@@ -175,18 +175,19 @@ pub async fn assess<G: Gh>(
 ) -> Assessed {
     let pr = gate::fetch_pr(gh, s, repo, number).await;
     let shown = pr.as_ref().ok().cloned();
-    let (verdict, record) = assess_read(bus, repo, number, asked, pr, Put::NotSent).await;
+    let (verdict, record, rev) = assess_read(bus, repo, number, asked, pr, Put::NotSent).await;
     Assessed {
         verdict,
         pr: shown,
         record,
+        rev,
     }
 }
 
 /// A read point given the pull request read there (or its error): the record and
 /// `landed.log` read now, then the verdict, nothing between. Without the hub (a dry run
 /// without it), nothing claimed is known. Also the record the verdict was made on, when it
-/// could be read.
+/// could be read, and its revision (0: absent or not read), for a change decided on it.
 pub async fn assess_read(
     bus: Option<&Bus>,
     repo: &str,
@@ -194,16 +195,18 @@ pub async fn assess_read(
     asked: &str,
     pr: Result<Pr>,
     put: Put,
-) -> (Verdict, Option<Progress>) {
+) -> (Verdict, Option<Progress>, u64) {
     let (record, logged) = match bus {
         Some(b) => (
-            progress::read(b, repo, number).await,
+            progress::read_rev(b, repo, number).await,
             logged(b, repo, number).await,
         ),
-        None => (Ok(None), Ok(Vec::new())),
+        None => (Ok((None, 0)), Ok(Vec::new())),
     };
+    let rev = record.as_ref().map_or(0, |(_, r)| *r);
+    let record = record.map(|(p, _)| p);
     let read = record.as_ref().ok().cloned().flatten();
-    (verdict(pr, record, logged, asked, put), read)
+    (verdict(pr, record, logged, asked, put), read, rev)
 }
 
 /// [`assess`]'s verdict, the pull request it read, if it could, and the record.
@@ -212,6 +215,8 @@ pub struct Assessed {
     pub verdict: Verdict,
     pub pr: Option<Pr>,
     pub record: Option<Progress>,
+    /// The record's revision when read (0: absent or not read).
+    pub rev: u64,
 }
 
 /// The merge commits of `landed.log`'s lines for `repo #number`, oldest first.
@@ -354,9 +359,28 @@ pub fn verdict(
             names(&claimed)
         ));
     }
-    // Rule 7: closed, not merged.
+    // Rule 7: closed, not merged; GitHub says so (a state it does not give is no
+    // evidence: the read failed, rule 0b).
+    if pr.state == "closed" {
+        return Verdict::Obsolete("closed and not merged".into());
+    }
     if pr.state != "open" {
-        return Verdict::Obsolete(format!("{} and not merged", pr.state));
+        return Verdict::Unread(Error::Response {
+            what: "pull request".into(),
+            msg: format!(
+                "state {:?}, neither open nor closed",
+                pr.state.chars().take(20).collect::<String>()
+            ),
+        });
+    }
+    // After a merge request: open at another head than the one intended, the request (for
+    // the intended head) cannot merge it: obsolete (the intent's row 8 at the read back).
+    if put != Put::NotSent && !pr.head.eq_ignore_ascii_case(&intended) {
+        return Verdict::Obsolete(format!(
+            "open at {}, not at the intended {}",
+            short(&pr.head),
+            short(&intended)
+        ));
     }
     match put {
         // Rule 8.

@@ -9,29 +9,31 @@
 //! gives one; never cleared); **Merged** (`merge` set from a [`LandedMerge`], then the steps
 //! after it). The owner is `by`: only it sends the request, writes Merged and runs the
 //! steps. An obsolete intent may be deleted by any lander, since nothing can merge from it.
+//! Every change is made on the revision the attempt last read or wrote ([`apply`]), the
+//! landing lock confirmed right before it; a record changed meanwhile is left as it is.
 //!
 //! | # | State | Event | Next | Record |
 //! | --- | --- | --- | --- | --- |
 //! | 1 | none | gate allows; hold read; about to PUT | Intent, new | write; no PUT if it fails. A record there keeps `sent`, `uuid` |
-//! | 2 | Intent, new | PUT refused (4xx), verdict REFUSED | none | delete |
+//! | 2 | Intent, new (this attempt's) | PUT refused (4xx), verdict REFUSED | none | delete |
 //! | 2a | Intent, sent | a later PUT refused | Intent, sent | keep; Auth, RateLimited to the caller |
 //! | 3 | Intent | PUT no answer (EOF, timeout, 5xx, did not start) | Intent, sent | keep; set `sent` |
-//! | 4 | Intent | PUT accepted | Intent, sent + uuid | keep |
+//! | 4 | Intent | PUT accepted | Intent, sent + uuid | write before the poll; the first uuid stays |
 //! | 5 | Intent | verdict CONFIRMED | Merged | write `merge` (owner); another lander: BLOCKED |
 //! | 5a | Intent | verdict WAIT, rule 3 | same | keep, whatever the PUT said |
-//! | 6 | Intent + uuid | its poll failed, verdict REFUSED | none | delete |
+//! | 6 | Intent + uuid | the poll of that uuid failed, verdict REFUSED | none | delete; queued is no failure |
 //! | 7 | Intent | poll pending at the deadline | Intent | keep; WAIT |
-//! | 8 | Intent | verdict OBSOLETE (rule 2, 7, `C` empty), or open at another head | none | delete (any lander) |
+//! | 8 | Intent | verdict OBSOLETE (rule 2, 7, `C` empty), or open at another head, on entry or at the read back | none | delete (any lander) |
 //! | 9 | Intent | open at its head, gate allows | Intent | the owner PUTs again (a pending request of ours is adopted) |
 //! | 10 | Intent | open at its head, gate does not allow | Intent | keep |
 //! | 11 | Intent | opt-out | Intent | the coordinator's (part 4): no PUT; 5 to 8 apply |
-//! | 12 | Intent, the coordinator's | the controller lands the same head | same, `by` controller | rewrite `by` only; never the reverse |
-//! | 13 | any | hold active | same | untouched: no read, no PUT, no step |
+//! | 12 | Intent, the coordinator's | the controller lands the same head | same, `by` controller | rewrite `by` only, on entry before the gate; never the reverse |
+//! | 13 | any | hold active | same | untouched: no read, update, PUT, poll or step; read before each |
 //! | 14 | Merged | a step done / failed | Merged | mark / keep, PARTIAL |
 //! | 15 | Merged | every step done | none | delete; a failed delete is PARTIAL |
 //! | 16 | Merged | another lander | Merged | untouched; BLOCKED, no GitHub call |
 //! | 17, 18 | unreadable, or the hub and GitHub disagree (rules 1, 5, 6) | any | same | BLOCKED; no tool deletes or rewrites it |
-//! | 19 | any | a read failed (rules 0a, 0b) | same | untouched |
+//! | 19 | any | a read failed (rules 0a, 0b; `state` or `merged` missing) | same | untouched |
 
 #[path = "progress.rs"]
 pub mod progress;
@@ -101,12 +103,15 @@ pub enum Change {
     Delete,
 }
 
-/// The one place the record is written or deleted.
-pub async fn apply(bus: &Bus, repo: &str, number: u64, c: &Change) -> Result<()> {
+/// The one place the record is written or deleted: only if it is still at `rev`, the
+/// revision the change was decided on (0: read absent). Returns the record's revision after
+/// it (0: absent). A record changed meanwhile is another lander's: [`crate::Error::LeaseLost`],
+/// nothing changed.
+pub async fn apply(bus: &Bus, repo: &str, number: u64, c: &Change, rev: u64) -> Result<u64> {
     match c {
-        Change::Keep => Ok(()),
-        Change::Write(p) => progress::write(bus, repo, number, p).await,
-        Change::Delete => progress::delete(bus, repo, number).await,
+        Change::Keep => Ok(rev),
+        Change::Write(p) => progress::write(bus, repo, number, p, rev).await,
+        Change::Delete => progress::delete(bus, repo, number, rev).await.map(|()| 0),
     }
 }
 
@@ -138,7 +143,9 @@ fn bounded(t: &str) -> String {
 }
 
 /// Row 16, before any GitHub call: a record merged, the landing of another lander, is
-/// untouched: BLOCKED. A failed read is the error (row 19).
+/// untouched: BLOCKED. A record that cannot be read is not decided here: the entry read
+/// point reads it again with the pull request, so a merge GitHub shows still gives PARTIAL
+/// (rule 0a) and anything else the error (rule 0b, row 19).
 pub async fn owned_elsewhere(
     bus: &Bus,
     repo: &str,
@@ -146,9 +153,25 @@ pub async fn owned_elsewhere(
     by: Lander,
     head: &str,
 ) -> Result<Option<Outcome>> {
-    let r = progress::read(bus, repo, number).await?;
-    Ok(match r {
-        Some(p) if state_of(Some(&p)) == State::Merged && p.by != by => Some(Outcome::new(
+    let r = match progress::read(bus, repo, number).await {
+        Ok(r) => r,
+        Err(e @ crate::Error::Bus(hgl_ai_bus::BusError::Unreachable { .. })) => return Err(e),
+        Err(_) => None,
+    };
+    Ok(r.as_ref()
+        .and_then(|p| foreign_merge(repo, number, by, head, p)))
+}
+
+/// Row 16 for one record: merged, another lander's: BLOCKED.
+pub fn foreign_merge(
+    repo: &str,
+    number: u64,
+    by: Lander,
+    head: &str,
+    p: &Progress,
+) -> Option<Outcome> {
+    (state_of(Some(p)) == State::Merged && p.by != by).then(|| {
+        Outcome::new(
             Kind::Blocked,
             format!(
                 "{repo} #{number}: merged at {}, its landing is the {}'s; left to it BLOCKED",
@@ -157,15 +180,47 @@ pub async fn owned_elsewhere(
             ),
             false,
             head,
-        )),
-        _ => None,
+        )
     })
+}
+
+/// Rows 13 and 16 before any GitHub call of a command: the hold, then another lander's
+/// merged landing. `Some`: the outcome, nothing read from GitHub.
+pub async fn preflight(
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    by: Lander,
+    head: &str,
+) -> Result<Option<Outcome>> {
+    if let Some(until) = hold_now(bus).await? {
+        return Ok(Some(held(repo, number, head, &until)));
+    }
+    owned_elsewhere(bus, repo, number, by, head).await
+}
+
+/// Row 13 between steps: `Err` naming the hold while it holds, so the step is not done and
+/// the landing is PARTIAL with its record kept.
+pub async fn not_held(bus: &Bus, before: &str) -> Result<()> {
+    match hold_now(bus).await? {
+        Some(until) => Err(crate::Error::Invalid(format!(
+            "hold until {until}; stopped before {before}"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// What an entry verdict leaves `by`, with the record it was made on: pure, so the dry run
 /// says what the run does. Rows 5 (another's intent merged), 8 (obsolete), 12 (the
-/// coordinator never takes the controller's intent) and 16.
-pub fn resolve(by: Lander, v: Verdict, record: Option<&Progress>) -> (Verdict, Change) {
+/// controller takes over the coordinator's intent at the head asked for before its gate;
+/// the coordinator never takes the controller's) and 16; a merge with no landing of its own
+/// is adopted by the controller's commands only.
+pub fn resolve(
+    by: Lander,
+    v: Verdict,
+    record: Option<&Progress>,
+    asked: &str,
+) -> (Verdict, Change) {
     match (v, record) {
         // Row 8: nothing can merge from it; any lander.
         (v @ Verdict::Obsolete(_), r) if is_intent(r) => (v, Change::Delete),
@@ -173,6 +228,19 @@ pub fn resolve(by: Lander, v: Verdict, record: Option<&Progress>) -> (Verdict, C
             if is_intent(Some(p)) && !p.head.eq_ignore_ascii_case(&pr.head) =>
         {
             (Verdict::Merge(pr), Change::Delete)
+        }
+        // Row 12: before the gate, so a gate that does not allow (a draft, checks) leaves
+        // the intent the controller's; `by` only, `sent` and `uuid` stay.
+        (Verdict::Merge(pr), Some(p))
+            if is_intent(Some(p))
+                && p.by == Lander::Coordinator
+                && by == Lander::Controller
+                && p.head.eq_ignore_ascii_case(asked) =>
+        {
+            let mut p = p.clone();
+            p.by = by;
+            p.updated_at = hgl_ai_proto::utc_now_stamp();
+            (Verdict::Merge(pr), Change::Write(p))
         }
         // Row 12, never the reverse.
         (Verdict::Merge(_), Some(p))
@@ -197,8 +265,28 @@ pub fn resolve(by: Lander, v: Verdict, record: Option<&Progress>) -> (Verdict, C
             )),
             Change::Keep,
         ),
+        // Adoption (no record, no `landed.log` line) is the controller's commands' only.
+        (Verdict::Confirmed(m, Found::Unrecorded), _) if by != Lander::Controller => (
+            Verdict::Blocked(format!(
+                "merged at {} as {} with no landing record; adopting it is the controller's",
+                short(m.head()),
+                short(m.merge())
+            )),
+            Change::Keep,
+        ),
         (v, _) => (v, Change::Keep),
     }
+}
+
+/// The record to send a merge request under ([`begin`]): the change, and whether the
+/// intent is fresh (written by this attempt, so no earlier request of it can be in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Begun {
+    pub change: Change,
+    /// Written now: a refusal of this attempt's request deletes it (row 2). An intent found
+    /// there, a previous attempt's, may have a request in even when it is not `sent` (the
+    /// attempt may have stopped between its request and recording it): kept (row 2a).
+    pub fresh: bool,
 }
 
 /// Rows 1, 8 and 12: the record to write right before the merge request, from the one read
@@ -208,19 +296,27 @@ pub fn begin(
     by: Lander,
     head: &str,
     record: Option<&Progress>,
-) -> std::result::Result<Change, String> {
+) -> std::result::Result<Begun, String> {
+    let fresh = |p| Begun {
+        change: Change::Write(p),
+        fresh: true,
+    };
+    let kept = |change| Begun {
+        change,
+        fresh: false,
+    };
     match (state_of(record), record) {
-        (State::None, _) => Ok(Change::Write(Progress::intent_by(head, by))),
+        (State::None, _) => Ok(fresh(Progress::intent_by(head, by))),
         (State::New | State::Sent, Some(p)) if p.head.eq_ignore_ascii_case(head) => {
             if p.by == by {
                 // Row 1: no fresh record; `sent` and `uuid` stay.
-                Ok(Change::Keep)
+                Ok(kept(Change::Keep))
             } else if by == Lander::Controller {
                 // Row 12: `by` only; `sent` and `uuid` stay, so row 2a holds for it too.
                 let mut p = p.clone();
                 p.by = by;
                 p.updated_at = hgl_ai_proto::utc_now_stamp();
-                Ok(Change::Write(p))
+                Ok(kept(Change::Write(p)))
             } else {
                 Err(format!(
                     "the {}'s landing at {} is in flight; the {} never takes it over",
@@ -231,18 +327,20 @@ pub fn begin(
             }
         }
         // Row 8: an intent at another head, the pull request open at this one: obsolete.
-        (State::New | State::Sent, Some(_)) => Ok(Change::Write(Progress::intent_by(head, by))),
+        (State::New | State::Sent, Some(_)) => Ok(fresh(Progress::intent_by(head, by))),
         // Not after a MERGE verdict (rules 1, 6); never rewritten (row 18).
         (s, _) => Err(format!("its landing record is {s:?}; left as it is")),
     }
 }
 
-/// Rows 3 and 4: the merge request may be in: `sent`, and the id GitHub gave.
+/// Rows 3 and 4: the merge request may be in: `sent`, and the id GitHub gave. Written as
+/// soon as GitHub accepts it, before it is polled. The first id recorded stays: the request
+/// it names may still be in, and only its own failure retires the intent (row 6).
 pub fn sent(p: &Progress, res: &Merge) -> Change {
     if !res.may_be_in() {
         return Change::Keep;
     }
-    let uuid = res.uuid().map(String::from).or_else(|| p.uuid.clone());
+    let uuid = p.uuid.clone().or_else(|| res.uuid().map(String::from));
     if p.sent && uuid == p.uuid {
         return Change::Keep;
     }
@@ -254,12 +352,13 @@ pub fn sent(p: &Progress, res: &Merge) -> Change {
 }
 
 /// Rows 2, 2a and 6, on the verdict REFUSED only (rule 9: open, nothing claimed): the
-/// intent goes when no request of it may be in, or when GitHub failed the request it
-/// accepted; a refusal of a later request says nothing about an earlier one.
-pub fn refused(p: &Progress, res: &Merge) -> Change {
+/// intent goes when it is `fresh` (this attempt's) and no request of it may be in, or when
+/// GitHub failed the very request it records (`uuid`); a refusal or failure of another
+/// request says nothing about the recorded one.
+pub fn refused(p: &Progress, res: &Merge, fresh: bool) -> Change {
     match res {
-        Merge::Failed { .. } => Change::Delete,
-        _ if !p.sent => Change::Delete,
+        Merge::Failed { uuid, .. } if p.uuid.as_deref() == Some(uuid.as_str()) => Change::Delete,
+        Merge::Refused { .. } if fresh && !p.sent => Change::Delete,
         _ => Change::Keep,
     }
 }
@@ -274,14 +373,38 @@ pub fn merged(p: Option<&Progress>, m: &LandedMerge, by: Lander) -> Change {
     Change::Write(rec)
 }
 
-/// Row 14: a step after the merge done (or the notes' time chosen).
-pub async fn step(bus: &Bus, repo: &str, number: u64, p: &Progress) -> Result<()> {
-    apply(bus, repo, number, &Change::Write(p.clone())).await
+/// Row 14: a step after the merge done (or the notes' time chosen), written on the
+/// revision the landing last wrote (`rev`, updated).
+pub async fn step(bus: &Bus, repo: &str, number: u64, p: &Progress, rev: &mut u64) -> Result<()> {
+    #[cfg(test)]
+    progress::fault(bus, "step").await?;
+    *rev = apply(bus, repo, number, &Change::Write(p.clone()), *rev).await?;
+    Ok(())
 }
 
-/// Row 15: every step done; the record goes.
-pub async fn retire(bus: &Bus, repo: &str, number: u64) -> Result<()> {
-    apply(bus, repo, number, &Change::Delete).await
+/// Row 15: every step done; the record goes. Read again under the landing lock (confirmed
+/// right before the delete), and deleted at the revision read only if it is still this
+/// landing's: `by`'s, merged at `merge`. Another's record is left: `Ok(false)`.
+pub async fn retire(
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    by: Lander,
+    merge: &str,
+    lock: &crate::lock::LandLock,
+) -> Result<bool> {
+    let (r, rev) = progress::read_rev(bus, repo, number).await?;
+    let Some(p) = r else {
+        return Ok(true);
+    };
+    let ours = p.by == by && p.merge().is_some_and(|m| m.eq_ignore_ascii_case(merge));
+    if !ours {
+        return Ok(false);
+    }
+    lock.confirm(&format!("deleting {}", progress::key(repo, number)))
+        .await?;
+    apply(bus, repo, number, &Change::Delete, rev).await?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -389,12 +512,26 @@ mod tests {
                 Change::Keep,
             ),
             // Row 12, never the reverse.
+            // Before the gate (r5 on #241, finding 6): `by` only, `sent` kept.
             (
                 "12 the controller, the coordinator's intent",
                 C,
                 Verdict::Merge(open_at(HEAD)),
                 Some(intent(K, true)),
                 "MERGE",
+                Change::Write({
+                    let mut p = intent(C, true);
+                    p.updated_at = String::new();
+                    p
+                }),
+            ),
+            // An adoption is the controller's commands' only (finding 6).
+            (
+                "adoption, the coordinator",
+                K,
+                Verdict::Confirmed(m.clone(), Found::Unrecorded),
+                None,
+                "BLOCKED",
                 Change::Keep,
             ),
             (
@@ -448,7 +585,10 @@ mod tests {
             ),
         ];
         for (what, by, v, r, want, change) in cases {
-            let (v, c) = resolve(by, v, r.as_ref());
+            let (v, mut c) = resolve(by, v, r.as_ref(), HEAD);
+            if let Change::Write(p) = &mut c {
+                p.updated_at = String::new();
+            }
             assert_eq!((word(&v), c), (want, change), "{what}");
         }
     }
@@ -456,13 +596,19 @@ mod tests {
     /// Rows 1, 8 and 12 at the merge request.
     #[test]
     fn the_intent_written_before_the_request() {
-        let w = |c: std::result::Result<Change, String>| match c {
+        let w = |c: std::result::Result<Begun, String>| match c.map(|b| b.change) {
             Ok(Change::Write(p)) => Some((p.head.clone(), p.by, p.sent, p.uuid.clone())),
             Ok(Change::Keep) => None,
             other => panic!("{other:?}"),
         };
-        // Row 1.
+        let fresh = |c: std::result::Result<Begun, String>| c.unwrap().fresh;
+        // Row 1: written now, fresh.
         assert_eq!(w(begin(C, HEAD, None)), Some((HEAD.into(), C, false, None)));
+        assert!(fresh(begin(C, HEAD, None)));
+        // An intent found there, not sent: a previous attempt's, never fresh (finding 4 of
+        // r5 on #241: its request may be in).
+        assert!(!fresh(begin(C, HEAD, Some(&intent(C, false)))));
+        assert!(!fresh(begin(C, HEAD, Some(&intent(K, false)))));
         // A record there, the owner's: kept as it is, `sent` and `uuid` with it.
         let mut sent = intent(K, true);
         sent.uuid = Some("u-1".into());
@@ -499,6 +645,7 @@ mod tests {
         let accepted = Merge::Pending {
             uuid: Some("u-2".into()),
             why: "x".into(),
+            stop: None,
         };
         let failed = Merge::Failed {
             uuid: "u-2".into(),
@@ -512,16 +659,33 @@ mod tests {
             Change::Write(p) => assert!(p.sent && p.uuid.is_none()),
             c => panic!("{c:?}"),
         }
-        match sent(&was_sent, &accepted) {
+        match sent(&new, &accepted) {
             Change::Write(p) => assert_eq!((p.sent, p.uuid.as_deref()), (true, Some("u-2"))),
             c => panic!("{c:?}"),
         }
         assert_eq!(sent(&was_sent, &none), Change::Keep, "the uuid stays");
         assert_eq!(sent(&new, &refused), Change::Keep);
-        // Row 2: refused, new: deleted. Row 2a: sent: kept. Row 6: its poll failed: deleted.
-        assert_eq!(super::refused(&new, &refused), Change::Delete);
-        assert_eq!(super::refused(&was_sent, &refused), Change::Keep);
-        assert_eq!(super::refused(&was_sent, &failed), Change::Delete);
+        // r5 on #241, finding 7: a sent intent tracking u-1 keeps u-1 when a retry is
+        // accepted as u-2, and only u-1's own failure retires it.
+        assert_eq!(
+            sent(&was_sent, &accepted),
+            Change::Keep,
+            "the first id stays"
+        );
+        assert_eq!(super::refused(&was_sent, &failed, false), Change::Keep);
+        let failed_1 = Merge::Failed {
+            uuid: "u-1".into(),
+            why: "x".into(),
+        };
+        assert_eq!(super::refused(&was_sent, &failed_1, false), Change::Delete);
+        // Row 2: refused, new and this attempt's: deleted. Recovered (not fresh): kept.
+        // Row 2a: sent: kept. Row 6: its own poll failed: deleted.
+        assert_eq!(super::refused(&new, &refused, true), Change::Delete);
+        assert_eq!(super::refused(&new, &refused, false), Change::Keep);
+        assert_eq!(super::refused(&was_sent, &refused, true), Change::Keep);
+        let mut accepted_2 = intent(C, true);
+        accepted_2.uuid = Some("u-2".into());
+        assert_eq!(super::refused(&accepted_2, &failed, true), Change::Delete);
         // Row 5: the merge recorded by its owner.
         match merged(Some(&was_sent), &LandedMerge::for_test(HEAD, M), K) {
             Change::Write(p) => assert_eq!((p.merge(), p.by), (Some(M), K)),

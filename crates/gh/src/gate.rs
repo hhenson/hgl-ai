@@ -87,7 +87,12 @@ impl Pr {
                 .and_then(Value::as_u64)
                 .ok_or_else(|| resp("pull request", "no number"))?,
             state: s(&["state"]).unwrap_or_default(),
-            merged: v.get("merged").and_then(Value::as_bool).unwrap_or(false),
+            // Evidence either way, never a default: a pull request read without it is a
+            // failed read (row 19), not one closed unmerged.
+            merged: v
+                .get("merged")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| resp("pull request", "no merged"))?,
             mergeable_state: s(&["mergeable_state"])
                 .unwrap_or_else(|| "unknown".into())
                 .to_ascii_uppercase(),
@@ -1163,22 +1168,36 @@ pub async fn fetch_pr<G: Gh>(gh: &G, s: &Settings, repo: &str, number: u64) -> R
 const READ_BACK: (u32, std::time::Duration) = (5, std::time::Duration::from_secs(2));
 
 /// The pull request after a merge; when the merge was reported done, read again a few
-/// times until it shows merged.
+/// times until it shows merged. With the hub, the hold is read right before each read
+/// (row 13): `Err(until)` once it holds, nothing more read.
 async fn read_back<G: Gh>(
     gh: &G,
     s: &Settings,
+    bus: Option<&Bus>,
     repo: &str,
     number: u64,
     reported: bool,
-) -> Result<Pr> {
-    let mut pr = fetch_pr(gh, s, repo, number).await?;
+) -> Result<std::result::Result<Result<Pr>, String>> {
+    let held = async || -> Result<Option<String>> {
+        match bus {
+            Some(b) => intent::hold_now(b).await,
+            None => Ok(None),
+        }
+    };
+    if let Some(until) = held().await? {
+        return Ok(Err(until));
+    }
+    let mut pr = fetch_pr(gh, s, repo, number).await;
     let mut left = if reported { READ_BACK.0 } else { 0 };
-    while !pr.merged && left > 0 {
+    while pr.as_ref().is_ok_and(|p| !p.merged) && left > 0 {
         tokio::time::sleep(READ_BACK.1).await;
-        pr = fetch_pr(gh, s, repo, number).await?;
+        if let Some(until) = held().await? {
+            return Ok(Err(until));
+        }
+        pr = fetch_pr(gh, s, repo, number).await;
         left -= 1;
     }
-    Ok(pr)
+    Ok(Ok(pr))
 }
 
 /// The head of `main` of a repository.
@@ -1439,6 +1458,12 @@ pub async fn evaluate<G: Gh>(
                 .approve());
             }
             Step::Update(line) => {
+                // Row 13: the hold read right before the write, not only at entry.
+                if let Some(b) = bus
+                    && let Some(until) = intent::hold_now(b).await?
+                {
+                    return Ok(intent::held(repo, number, &f.pr.head, &until).approve());
+                }
                 let path = format!("repos/{}/pulls/{number}/update-branch", s.full(repo));
                 let res = exec::write(gh, "PUT", &path, &[("expected_head_sha", &f.pr.head)]).await;
                 return Ok(match res {
@@ -1456,148 +1481,213 @@ pub async fn evaluate<G: Gh>(
             }
             Step::Merge(line) => {
                 // Every outcome of the merge step is the approved gate's.
-                let r: Result<Outcome> = async {
-                    if let Some(l) = lock {
-                        l.confirm(&format!("merging {repo} #{number}")).await?;
-                    }
-                    // Read point 2: the record and `landed.log` again, the pull request the gate's
-                    // last read. Anything but MERGE: no intent, no merge request.
-                    let (v, record) = landing::assess_read(
-                        bus,
-                        repo,
-                        number,
-                        &f.pr.head,
-                        Ok(f.pr.clone()),
-                        Put::NotSent,
-                    )
-                    .await;
-                    match v {
-                        Landing::Merge(_) => {}
-                        v => return v.outcome(repo, number, &f.pr.head),
-                    }
-                    // The intent's rows 1, 8 and 12: the record this request is sent under.
-                    let change = match intent::begin(opts.by, &f.pr.head, record.as_ref()) {
-                        Ok(c) => c,
-                        Err(why) => return Landing::Blocked(why).outcome(repo, number, &f.pr.head),
-                    };
-                    let mut rec = match &change {
-                        Change::Write(p) => Some(p.clone()),
-                        _ => record,
-                    };
-                    if let Some(b) = bus {
-                        // Row 13: no merge request while the hold holds; nothing written.
-                        if let Some(until) = intent::hold_now(b).await? {
-                            return Ok(intent::held(repo, number, &f.pr.head, &until));
-                        }
-                        // The intent first: a failure from here on leaves a record a retry
-                        // resumes; no request when it cannot be written.
-                        intent::apply(b, repo, number, &change).await?;
-                    }
-                    // The lease as it is now, just confirmed: not as it was when the landing began.
-                    let lease = match (lock, bus) {
-                        (Some(_), Some(b)) => Some(b.locks_max_age().await?),
-                        _ => None,
-                    };
-                    let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
-                    let res = merge::merge(
-                        gh,
-                        &s.full(repo),
-                        number,
-                        &f.pr.head,
-                        until,
-                        merge::POLL_EVERY,
-                    )
-                    .await;
-                    let (put, stop) = match &res {
-                        Merge::Merged { .. } => (Put::ReportedMerged, None),
-                        Merge::Pending { .. } => (Put::Accepted, None),
-                        Merge::NoAnswer { why, stop } => {
-                            eprintln!("{repo} #{number}: the merge request got no answer ({why})");
-                            (Put::NoAnswer, stop.clone())
-                        }
-                        Merge::Refused { why, stop } => (Put::Refused(why.clone()), stop.clone()),
-                        Merge::Failed { why, .. } => (Put::Refused(why.clone()), None),
-                    };
-                    // Rows 3 and 4: a request that may be in makes the intent sent, before
-                    // anything else, so no later refusal deletes it.
-                    if let (Some(b), Some(p)) = (bus, rec.as_mut()) {
-                        let c = intent::sent(p, &res);
-                        intent::apply(b, repo, number, &c).await?;
-                        if let Change::Write(n) = c {
-                            *p = n;
-                        }
-                        // Row 13: the hold, read again before the read back; the record as it is.
-                        if let Some(until) = intent::hold_now(b).await? {
-                            return Ok(intent::held(repo, number, &f.pr.head, &until));
-                        }
-                    }
-                    // Read point 3: the pull request, then the lease confirmed ours, then the
-                    // record and `landed.log`, then the verdict, then the write of the merge;
-                    // nothing else read or awaited between. A lease lost by now writes nothing:
-                    // the record may be the next holder's.
-                    let reported = matches!(res, Merge::Merged { .. });
-                    let after = read_back(gh, s, repo, number, reported).await;
-                    if let Some(l) = lock {
-                        l.confirm(&format!(
-                            "recording the merge request's result for {repo} #{number}"
-                        ))
-                        .await?;
-                    }
-                    let (v, record) =
-                        landing::assess_read(bus, repo, number, &f.pr.head, after, put).await;
-                    match v {
-                        // Row 5: the owner records the merge.
-                        Landing::Confirmed(m, _) => {
-                            let c = intent::merged(record.as_ref(), &m, opts.by);
-                            if let Some(b) = bus
-                                && let Err(e) = intent::apply(b, repo, number, &c).await
-                            {
-                                let left = left_of(None, opts.after, &s.wrapper);
-                                return Outcome::partial(
-                                    repo,
-                                    number,
-                                    &f.pr.head,
-                                    Some(m.merge()),
-                                    &left,
-                                    e,
-                                );
-                            }
-                            Ok(Outcome::landed(
-                                Kind::Merged,
-                                format!("{line} -> MERGED {} MERGED", short(m.merge())),
-                                &m,
-                            ))
-                        }
-                        // Refused, still open, nothing claimed (rule 9): the intent goes when no
-                        // request of it may be in (rows 2, 2a, 6); the outcome is the verdict's,
-                        // refused credentials and a rate limit the caller's.
-                        v @ Landing::Refused(_) => {
-                            if let (Some(b), Some(p)) = (bus, record.as_ref())
-                                && let Err(e) =
-                                    intent::apply(b, repo, number, &intent::refused(p, &res)).await
-                            {
-                                eprintln!("{repo} #{number}: removing the landing record: {e}");
-                            }
-                            match stop {
-                                Some(stop) => Err(stop.into_error()),
-                                None => v.outcome(repo, number, &f.pr.head),
-                            }
-                        }
-                        // A request that got no answer, waiting: the intent is kept, the error
-                        // the caller's (row 3).
-                        Landing::Wait(_) if stop.is_some() => {
-                            Err(stop.expect("matched").into_error())
-                        }
-                        // Every other verdict keeps the intent: WAIT, BLOCKED, PARTIAL, the error.
-                        v => {
-                            let left = left_of(None, opts.after, &s.wrapper);
-                            v.outcome_with(repo, number, &f.pr.head, &left)
-                        }
-                    }
-                }
-                .await;
+                let r = merge_step(gh, s, bus, repo, number, &f.pr, &line, opts, lock).await;
                 return r.map(Outcome::approve);
             }
+        }
+    }
+}
+
+/// The gate's merge, from read point 2 to the record of what it came to. Every change of
+/// the landing record is made with the landing lock confirmed ours right before it and on
+/// the revision last read or written by this attempt, so a former holder never writes over
+/// its successor's record: a record changed by another lander stops the attempt
+/// ([`Error::LeaseLost`]), the record as it is.
+#[allow(clippy::too_many_arguments)]
+async fn merge_step<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: Option<&Bus>,
+    repo: &str,
+    number: u64,
+    pr: &Pr,
+    line: &str,
+    opts: &Opts,
+    lock: Option<&LandLock>,
+) -> Result<Outcome> {
+    let head = pr.head.as_str();
+    let confirm = async |step: &str| -> Result<()> {
+        match lock {
+            Some(l) => l.confirm(step).await,
+            None => Ok(()),
+        }
+    };
+    let held = async || -> Result<Option<String>> {
+        match bus {
+            Some(b) => intent::hold_now(b).await,
+            None => Ok(None),
+        }
+    };
+    confirm(&format!("merging {repo} #{number}")).await?;
+    // Read point 2: the record and `landed.log` again, the pull request the gate's last
+    // read. Anything but MERGE: no intent, no merge request.
+    let (v, record, rev) =
+        landing::assess_read(bus, repo, number, head, Ok(pr.clone()), Put::NotSent).await;
+    match v {
+        Landing::Merge(_) => {}
+        v => return v.outcome(repo, number, head),
+    }
+    // The intent's rows 1, 8 and 12: the record this request is sent under.
+    let begun = match intent::begin(opts.by, head, record.as_ref()) {
+        Ok(b) => b,
+        Err(why) => return Landing::Blocked(why).outcome(repo, number, head),
+    };
+    let mut rec = match &begun.change {
+        Change::Write(p) => Some(p.clone()),
+        _ => record,
+    };
+    let mut rev = rev;
+    // Row 13: no merge request while the hold holds; nothing written.
+    if let Some(until) = held().await? {
+        return Ok(intent::held(repo, number, head, &until));
+    }
+    if let Some(b) = bus {
+        // The intent first: a failure from here on leaves a record a retry resumes; no
+        // request when it cannot be written.
+        confirm(&format!("writing the landing intent of {repo} #{number}")).await?;
+        rev = intent::apply(b, repo, number, &begun.change, rev).await?;
+    }
+    // The lease as it is now, just confirmed: not as it was when the landing began.
+    let lease = match (lock, bus) {
+        (Some(_), Some(b)) => Some(b.locks_max_age().await?),
+        _ => None,
+    };
+    let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
+    let asked = merge::request(gh, &s.full(repo), number, head).await;
+    let first = match &asked {
+        merge::Asked::Done(m) => m.clone(),
+        merge::Asked::Accepted { uuid, .. } => Merge::Pending {
+            uuid: Some(uuid.clone()),
+            why: "accepted".into(),
+            stop: None,
+        },
+    };
+    // Rows 3 and 4: a request that may be in makes the intent sent, its id with it, before
+    // anything else (the poll included), so no later refusal deletes it. A failure to write
+    // it after GitHub reported the merge is PARTIAL (rule 0a): the merge is evidenced.
+    let evidenced = |e: Error| {
+        let left = left_of(None, opts.after, &s.wrapper);
+        Outcome::partial(repo, number, head, None, &left, e)
+    };
+    if let (Some(b), Some(p)) = (bus, rec.as_mut()) {
+        let c = intent::sent(p, &first);
+        if c != Change::Keep {
+            let w = async {
+                confirm(&format!("recording the merge request of {repo} #{number}")).await?;
+                intent::apply(b, repo, number, &c, rev).await
+            }
+            .await;
+            match w {
+                Ok(r) => rev = r,
+                Err(e) if matches!(first, Merge::Merged { .. }) => return evidenced(e),
+                Err(e) => return Err(e),
+            }
+            if let Change::Write(n) = c {
+                *p = n;
+            }
+        }
+    }
+    let res = match asked {
+        merge::Asked::Done(m) => m,
+        merge::Asked::Accepted { uuid, last } => {
+            merge::poll(
+                gh,
+                bus,
+                &s.full(repo),
+                number,
+                &uuid,
+                last,
+                until,
+                merge::POLL_EVERY,
+            )
+            .await
+        }
+    };
+    if let Merge::Held { until, .. } = &res {
+        return Ok(intent::held(repo, number, head, until));
+    }
+    let (put, stop) = match &res {
+        Merge::Merged { .. } => (Put::ReportedMerged, None),
+        Merge::Pending { stop, .. } => (Put::Accepted, stop.clone()),
+        Merge::Held { .. } => unreachable!("returned above"),
+        Merge::NoAnswer { why, stop } => {
+            eprintln!("{repo} #{number}: the merge request got no answer ({why})");
+            (Put::NoAnswer, stop.clone())
+        }
+        Merge::Refused { why, stop } => (Put::Refused(why.clone()), stop.clone()),
+        Merge::Failed { why, .. } => (Put::Refused(why.clone()), None),
+    };
+    // Row 13: the hold, read again before the read back (and before each read of it).
+    let reported = matches!(res, Merge::Merged { .. });
+    let after = match read_back(gh, s, bus, repo, number, reported).await? {
+        Ok(after) => after,
+        Err(until) => return Ok(intent::held(repo, number, head, &until)),
+    };
+    // Read point 3: the pull request, then the lease confirmed ours, then the record and
+    // `landed.log`, then the verdict, then the change; nothing else read or awaited between.
+    // A lease lost by now writes nothing: the record may be the next holder's.
+    confirm(&format!(
+        "recording the merge request's result for {repo} #{number}"
+    ))
+    .await?;
+    let (v, record, at) = landing::assess_read(bus, repo, number, head, after, put).await;
+    // The record as this attempt left it, or the verdict is on another lander's.
+    if bus.is_some() && at != rev && !matches!(v, Landing::Partial { .. } | Landing::Unread(_)) {
+        return Err(Error::LeaseLost(format!(
+            "the landing record {} changed during the merge request (another lander's); left as it is",
+            progress::key(repo, number)
+        )));
+    }
+    let (v, change) = intent::resolve(opts.by, v, record.as_ref(), head);
+    match v {
+        // Row 5: the owner records the merge.
+        Landing::Confirmed(m, _) => {
+            let c = intent::merged(record.as_ref(), &m, opts.by);
+            if let Some(b) = bus
+                && let Err(e) = intent::apply(b, repo, number, &c, rev).await
+            {
+                let left = left_of(None, opts.after, &s.wrapper);
+                return Outcome::partial(repo, number, head, Some(m.merge()), &left, e);
+            }
+            Ok(Outcome::landed(
+                Kind::Merged,
+                format!("{line} -> MERGED {} MERGED", short(m.merge())),
+                &m,
+            ))
+        }
+        // Row 8 at the read back: closed, merged otherwise, or open at another head, with
+        // nothing claimed: nothing can merge from the intent; it goes.
+        v @ Landing::Obsolete(_) => {
+            if let Some(b) = bus
+                && let Err(e) = intent::apply(b, repo, number, &change, rev).await
+            {
+                eprintln!("{repo} #{number}: removing an obsolete landing intent: {e}");
+            }
+            v.outcome(repo, number, head)
+        }
+        // Refused, still open, nothing claimed (rule 9): the intent goes when no request
+        // of it may be in (rows 2, 2a, 6); the outcome is the verdict's, refused
+        // credentials and a rate limit the caller's.
+        v @ Landing::Refused(_) => {
+            if let (Some(b), Some(p)) = (bus, record.as_ref())
+                && let Err(e) =
+                    intent::apply(b, repo, number, &intent::refused(p, &res, begun.fresh), rev)
+                        .await
+            {
+                eprintln!("{repo} #{number}: removing the landing record: {e}");
+            }
+            match stop {
+                Some(stop) => Err(stop.into_error()),
+                None => v.outcome(repo, number, head),
+            }
+        }
+        // A request that got no answer, or accepted and its poll stopped, waiting: the
+        // intent is kept, the error the caller's (rows 3, 7, 2a).
+        Landing::Wait(_) if stop.is_some() => Err(stop.expect("matched").into_error()),
+        // Every other verdict keeps the intent: WAIT, BLOCKED, PARTIAL, the error.
+        v => {
+            let left = left_of(None, opts.after, &s.wrapper);
+            v.outcome_with(repo, number, head, &left)
         }
     }
 }
@@ -3048,10 +3138,10 @@ mod tests {
             until,
             "polled up to the deadline"
         );
-        // Failed: refused.
+        // Accepted, then failed: refused.
         let gh = fake_with(
-            FakeGh::default().on(
-                "merge-async",
+            FakeGh::default().on("merge-async --input", pending).on(
+                "merge-async/u-9",
                 "{\"status\":\"failed\",\"details\":{\"message\":\"conflict\"}}",
             ),
             &["pr-open.json"],
@@ -3062,6 +3152,16 @@ mod tests {
             o.line
                 .contains("merge refused (asynchronous merge failed: conflict)")
         );
+        // A success saying failed with no id (r5 on #241, finding 8): no refusal; WAIT.
+        let gh = fake_with(
+            FakeGh::default().on(
+                "merge-async",
+                "{\"status\":\"failed\",\"details\":{\"message\":\"conflict\"}}",
+            ),
+            &["pr-open.json"],
+        );
+        let (o, _) = run(gh, None).await;
+        assert_eq!(o.kind, Kind::Wait, "{}", o.line);
     }
 
     #[tokio::test]

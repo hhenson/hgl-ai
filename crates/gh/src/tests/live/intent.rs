@@ -335,8 +335,15 @@ async fn another_landers_landing_is_left_to_it() {
         .unwrap();
     assert!(!l.outcome.is_landed(), "{}", l.outcome.line);
     assert_eq!(posts(&gh, "pulls/7/merge-async"), 0);
-    assert_eq!(record(&b).await, Some(rec.clone()), "row 10: kept");
+    // Row 12 before the gate (r5 on #241, finding 6): the gate not allowing leaves the
+    // intent the controller's, `sent` kept; row 10: no request.
+    let took = record(&b).await.expect("row 10: kept");
+    assert_eq!(
+        (took.by, took.sent, took.head.as_str()),
+        (Lander::Controller, true, HEAD)
+    );
     // Merged late: the controller leaves the coordinator's intent (row 5).
+    put(&b, &rec).await;
     let gh = merged_late();
     let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
         .await
@@ -439,3 +446,7 @@ async fn the_hold_is_read_before_each_transition() {
     let rec = record(&b).await.expect("kept");
     assert_eq!((rec.sent, rec.uuid.as_deref()), (true, Some("u-1")));
 }
+
+/// r5's probes on #241 (review 6101701880), kept as regression tests of its 13 findings.
+#[path = "intent_r5.rs"]
+mod r5;

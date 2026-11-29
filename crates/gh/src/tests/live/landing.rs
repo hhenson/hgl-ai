@@ -745,7 +745,10 @@ async fn a_pin_record_merged_otherwise_is_not_unfinished() {
     .unwrap();
     let gh = pins_current_gh(60, pin_merge);
     assert_eq!(
-        crate::pins::unfinished(&gh, &s, &b).await.unwrap().landings,
+        crate::pins::unfinished(&gh, &s, &b, None)
+            .await
+            .unwrap()
+            .landings,
         [(60, head.clone())],
         "merged as intended"
     );
@@ -775,7 +778,25 @@ async fn a_pin_record_merged_otherwise_is_not_unfinished() {
         )
         .await
         .unwrap();
-        let u = crate::pins::unfinished(&gh, &s, &b).await.unwrap();
+        // Without the wrapper's lock the scan reads only (r5 on #241, finding 2).
+        let u = crate::pins::unfinished(&gh, &s, &b, None).await.unwrap();
+        assert!(u.landings.is_empty(), "{what}");
+        assert!(u.stopped.is_some(), "{what}: {u:?}");
+        assert_eq!(u.obsolete, [60], "{what}");
+        assert!(
+            crate::progress::read(&b, "hgl-project", 60)
+                .await
+                .unwrap()
+                .is_some(),
+            "{what}: kept without the lock"
+        );
+        let lock = crate::lock::LandLock::acquire(&b, "hgl-project", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        let u = crate::pins::unfinished(&gh, &s, &b, Some(&lock))
+            .await
+            .unwrap();
+        lock.release().await;
         assert!(u.landings.is_empty(), "{what}");
         assert!(u.stopped.is_some(), "{what}: {u:?}");
         assert!(

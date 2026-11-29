@@ -456,6 +456,14 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     } else if matches!(*args.cmd, Cmd::Coord { .. }) {
         // The coordinator can deliver durable alerts even when GitHub auth fails.
         configured_gh(&cfg)?
+    } else if matches!(
+        *args.cmd,
+        Cmd::Land(_) | Cmd::MergeIfClean(_) | Cmd::Pins { .. }
+    ) {
+        // A landing's preflight (the hold, another lander's merged landing) comes before any
+        // GitHub call, `gh auth status` included; refused credentials surface at the first
+        // call after it.
+        configured_gh(&cfg)?
     } else {
         gh_client(&cfg).await?
     };

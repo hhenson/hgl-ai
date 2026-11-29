@@ -176,7 +176,7 @@ async fn a_lost_landing_lock_stops_the_landing() {
     let mut p = crate::progress::Progress::intent(HEAD);
     let mut lines = Vec::new();
     let r = land::after_merge(
-        &gh, &s, &a, "alpha", 7, &merged, &m, &o, &held, &mut p, &mut lines,
+        &gh, &s, &a, "alpha", 7, &merged, &m, &o, &held, &mut p, &mut 0, &mut lines,
     )
     .await;
     match r {

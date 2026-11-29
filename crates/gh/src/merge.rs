@@ -44,14 +44,21 @@ pub enum Merge {
     /// request of the same intent (row 2a). `stop`: refused credentials or a rate limit,
     /// the caller's once the intent is settled.
     Refused { why: String, stop: Option<Stop> },
-    /// Accepted as `uuid`, then reported `failed`, or put in a merge queue: nothing of this
-    /// request is pending (row 6).
+    /// Accepted as `uuid`, then reported `failed` for that id: nothing of this request is
+    /// pending (row 6).
     Failed { uuid: String, why: String },
     /// No answer of GitHub's read: the request may be in (row 3).
     NoAnswer { why: String, stop: Option<Stop> },
-    /// Accepted, and not reported done by the deadline, or its result unreadable: GitHub
-    /// may still merge it (rows 4, 7).
-    Pending { uuid: Option<String>, why: String },
+    /// Accepted, and not reported done by the deadline, queued, or its result unreadable:
+    /// GitHub may still merge it (rows 4, 7). `stop`: the poll was refused credentials or
+    /// rate limited, the caller's once the intent is kept.
+    Pending {
+        uuid: Option<String>,
+        why: String,
+        stop: Option<Stop>,
+    },
+    /// Accepted as `uuid`; the hold began before it was polled (row 13): not asked about.
+    Held { uuid: String, until: String },
 }
 
 /// A failure the caller handles itself: waiting in this attempt does not cure it.
@@ -62,12 +69,18 @@ pub enum Stop {
 }
 
 impl Stop {
+    /// The stop an error is, its text bounded (GitHub's text, shown in an error line).
     fn of(e: &Error) -> Option<Stop> {
         match e {
-            Error::Auth(m) => Some(Stop::Auth(m.clone())),
-            Error::RateLimited(m) => Some(Stop::RateLimited(m.clone())),
+            Error::Auth(m) => Some(Stop::Auth(bounded(m))),
+            Error::RateLimited(m) => Some(Stop::RateLimited(bounded(m))),
             _ => None,
         }
+    }
+    /// The stop of a failed run: its error's, or a rate limit for HTTP 429.
+    fn of_run(e: &Error, code: Option<u16>) -> Option<Stop> {
+        Stop::of(e)
+            .or_else(|| (code == Some(429)).then(|| Stop::RateLimited(bounded(&e.to_string()))))
     }
     pub fn into_error(self) -> Error {
         match self {
@@ -82,7 +95,7 @@ impl Merge {
     pub fn uuid(&self) -> Option<&str> {
         match self {
             Merge::Merged { uuid } | Merge::Pending { uuid, .. } => uuid.as_deref(),
-            Merge::Failed { uuid, .. } => Some(uuid),
+            Merge::Failed { uuid, .. } | Merge::Held { uuid, .. } => Some(uuid),
             Merge::Refused { .. } | Merge::NoAnswer { .. } => None,
         }
     }
@@ -91,9 +104,20 @@ impl Merge {
     pub fn may_be_in(&self) -> bool {
         matches!(
             self,
-            Merge::Merged { .. } | Merge::NoAnswer { .. } | Merge::Pending { .. }
+            Merge::Merged { .. }
+                | Merge::NoAnswer { .. }
+                | Merge::Pending { .. }
+                | Merge::Held { .. }
         )
     }
+}
+
+/// What the merge request itself came to ([`request`]): an end, or accepted as `uuid`, to
+/// be recorded before it is polled ([`poll`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Asked {
+    Done(Merge),
+    Accepted { uuid: String, last: String },
 }
 
 /// The request's body: `bypass_rules` is a JSON boolean (`-f` would send the string).
@@ -139,55 +163,76 @@ fn bounded(t: &str) -> String {
 /// Characters of an answer shown in a line.
 const SHOWN: usize = 200;
 
-/// The HTTP status `gh api` reports for a failed run (`... (HTTP 409)` or
-/// `HTTP 409: ...`): the last one its error output names. `None` when it names none, as
-/// for EOF, a timeout or a run that did not reach GitHub.
+/// The HTTP status of GitHub's answer as `gh api` reports a failed run: its own wording,
+/// `HTTP 409: ...` at the start of a line or `... (HTTP 409)` at its end, never a status
+/// quoted inside a message. `None` when no line says one, or when the lines disagree
+/// (`HTTP 503: upstream returned HTTP 404`: 503), as for EOF, a timeout or a run that did
+/// not reach GitHub: no answer read.
 pub fn http_status(stderr: &str) -> Option<u16> {
-    let b = stderr.as_bytes();
-    let mut found = None;
-    let mut from = 0;
-    while let Some(i) = stderr[from..].find("HTTP ") {
-        let at = from + i + 5;
-        let code = b.get(at..at + 3);
-        let after = b.get(at + 3);
-        let before_ok = from + i == 0 || !b[from + i - 1].is_ascii_alphanumeric();
-        if before_ok
-            && code.is_some_and(|c| c.iter().all(u8::is_ascii_digit))
-            && !after.is_some_and(u8::is_ascii_digit)
-        {
-            found = stderr[at..at + 3].parse().ok();
+    let code = |t: &str| -> Option<u16> {
+        let d = t.get(..3)?;
+        (d.bytes().all(|c| c.is_ascii_digit())).then(|| d.parse().ok())?
+    };
+    let mut found: Option<u16> = None;
+    for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let lead = line
+            .strip_prefix("HTTP ")
+            .filter(|r| r.as_bytes().get(3).is_none_or(|c| matches!(c, b':' | b' ')))
+            .and_then(code);
+        let tail = line
+            .strip_suffix(')')
+            .and_then(|l| l.len().checked_sub(9).map(|i| (l, i)))
+            .and_then(|(l, i)| l.get(i..))
+            .and_then(|t| t.strip_prefix("(HTTP "))
+            .and_then(code);
+        let here = match (lead, tail) {
+            (Some(a), Some(b)) if a != b => return None,
+            (a, b) => a.or(b),
+        };
+        match (found, here) {
+            (Some(f), Some(h)) if f != h => return None,
+            (None, h) => found = h,
+            _ => {}
         }
-        from = at;
     }
     found
 }
 
 /// A final answer for the request `uuid`, or `None` while it is `pending` or its status
-/// is not one this knows (kept: GitHub may still merge it).
+/// is not one this knows (kept: GitHub may still merge it). `enqueued` is no failure: a
+/// queued request may still merge; it is not polled further (WAIT). `failed` with no id to
+/// tie it to an accepted request retires nothing.
 fn terminal(v: &Value, uuid: Option<&str>) -> Option<Merge> {
-    let failed = |why: String| match uuid {
-        Some(u) => Merge::Failed {
-            uuid: u.to_string(),
-            why,
-        },
-        // A final answer to the request itself, with no id: nothing of it pending.
-        None => Merge::Refused { why, stop: None },
+    let pending = |why: String| Merge::Pending {
+        uuid: uuid.map(String::from),
+        why,
+        stop: None,
     };
     match status(v).as_str() {
         "merged" => Some(Merge::Merged {
             uuid: uuid.map(String::from),
         }),
-        "failed" => Some(failed(format!("asynchronous merge failed: {}", message(v)))),
-        "enqueued" => Some(failed(format!(
-            "added to a merge queue, not merged directly: {}",
+        "failed" => {
+            let why = format!("asynchronous merge failed: {}", message(v));
+            Some(match uuid {
+                Some(u) => Merge::Failed {
+                    uuid: u.to_string(),
+                    why,
+                },
+                None => pending(format!("{why}, with no id to tie it to the request")),
+            })
+        }
+        "enqueued" => Some(pending(format!(
+            "added to a merge queue, not merged directly; it may still merge: {}",
             message(v)
         ))),
         _ => None,
     }
 }
 
-/// Merge `full` (`owner/name`) #`number` at `head`, polling every `every` until `deadline`.
-/// Never an error: what the request came to, for the intent ([`Merge`]).
+/// Merge `full` (`owner/name`) #`number` at `head`, polling every `every` until `deadline`:
+/// [`request`], then [`poll`] with no hold read. Never an error: what the request came to,
+/// for the intent ([`Merge`]).
 pub async fn merge<G: Gh>(
     gh: &G,
     full: &str,
@@ -196,15 +241,28 @@ pub async fn merge<G: Gh>(
     deadline: Instant,
     every: Duration,
 ) -> Merge {
+    match request(gh, full, number, head).await {
+        Asked::Done(m) => m,
+        Asked::Accepted { uuid, last } => {
+            poll(gh, None, full, number, &uuid, last, deadline, every).await
+        }
+    }
+}
+
+/// The merge request itself, `PUT pulls/N/merge-async`. A refusal is GitHub's answer to it
+/// with HTTP 4xx, the status as `gh` reports GitHub's (not a status quoted in a message);
+/// only HTTP 409 naming our own pending request (this head, a merge commit) is adopted.
+pub async fn request<G: Gh>(gh: &G, full: &str, number: u64, head: &str) -> Asked {
     let path = format!("repos/{full}/pulls/{number}/merge-async");
+    let done = Asked::Done;
     let (out, shown) = match exec::send_json(gh, "PUT", &path, &body(head)).await {
         Ok(r) => r,
         // `gh` did not start, or gave no answer in time: the request may have left.
         Err(e) => {
-            return Merge::NoAnswer {
-                why: format!("{path}: {e}"),
+            return done(Merge::NoAnswer {
+                why: bounded(&format!("{path}: {e}")),
                 stop: Stop::of(&e),
-            };
+            });
         }
     };
     let answer: Option<Value> = serde_json::from_str(out.stdout.trim()).ok();
@@ -213,11 +271,11 @@ pub async fn merge<G: Gh>(
     let v = match answer {
         Some(v) if out.ok => v,
         // HTTP 409: a merge request is already pending; its uuid and options are the body.
-        Some(v) if answered_4xx && detail(&v, "uuid").is_some() => {
+        Some(v) if code == Some(409) && detail(&v, "uuid").is_some() => {
             let sha = detail(&v, "expected_head_sha").unwrap_or("");
             let method = detail(&v, "merge_method").unwrap_or("");
             if sha != head || method != "merge" {
-                return Merge::Refused {
+                return done(Merge::Refused {
                     why: format!(
                         "another merge request is pending (head {}, method {}), not this one at {}",
                         sha.chars().take(8).collect::<String>(),
@@ -229,83 +287,117 @@ pub async fn merge<G: Gh>(
                         crate::short(head)
                     ),
                     stop: None,
-                };
+                });
             }
             v
         }
         _ if !out.ok => {
             let e = exec::failure(shown, &out);
             let why = bounded(&e.to_string());
-            return if answered_4xx {
-                Merge::Refused {
-                    why,
-                    stop: Stop::of(&e),
-                }
+            let stop = Stop::of_run(&e, code);
+            return done(if answered_4xx {
+                Merge::Refused { why, stop }
             } else {
-                // EOF, a timeout, 5xx, no status: the request may be in.
-                Merge::NoAnswer {
-                    why,
-                    stop: Stop::of(&e),
-                }
-            };
+                // EOF, a timeout, 5xx, no status or an unclear one: the request may be in.
+                Merge::NoAnswer { why, stop }
+            });
         }
         // Accepted (a success) without an answer to read: GitHub may be merging it.
         _ => {
-            return Merge::Pending {
+            return done(Merge::Pending {
                 uuid: None,
                 why: format!(
                     "{path}: accepted, the answer is not JSON: {}",
                     bounded(out.stdout.trim())
                 ),
-            };
+                stop: None,
+            });
         }
     };
     let id = detail(&v, "uuid").map(String::from);
     if out.ok && status(&v).is_empty() {
-        return Merge::Pending {
+        return done(Merge::Pending {
             uuid: id,
             why: format!(
                 "{path}: accepted with no status: {}",
                 bounded(&v.to_string())
             ),
-        };
+            stop: None,
+        });
     }
-    if let Some(done) = terminal(&v, id.as_deref()) {
-        return done;
+    if let Some(end) = terminal(&v, id.as_deref()) {
+        return done(end);
     }
     let Some(id) = id else {
-        return Merge::Pending {
+        return done(Merge::Pending {
             uuid: None,
             why: format!(
                 "accepted with no details.uuid to poll: {}",
                 bounded(&v.to_string())
             ),
-        };
+            stop: None,
+        });
     };
-    let poll = format!("{path}/{id}");
-    let mut last = bounded(&status(&v));
+    Asked::Accepted {
+        uuid: id,
+        last: bounded(&status(&v)),
+    }
+}
+
+/// Ask about the accepted request `id` every `every` until `deadline`. With the hub, the
+/// hold is read right before each poll (row 13): held, nothing more is asked. Refused
+/// credentials or a rate limit stop the poll: pending, with the stop for the caller.
+#[allow(clippy::too_many_arguments)]
+pub async fn poll<G: Gh>(
+    gh: &G,
+    bus: Option<&hgl_ai_bus::Bus>,
+    full: &str,
+    number: u64,
+    id: &str,
+    mut last: String,
+    deadline: Instant,
+    every: Duration,
+) -> Merge {
+    let poll = format!("repos/{full}/pulls/{number}/merge-async/{id}");
+    let pending = |why: String, stop: Option<Stop>| Merge::Pending {
+        uuid: Some(id.to_string()),
+        why,
+        stop,
+    };
     loop {
         let now = Instant::now();
         if now >= deadline {
-            return Merge::Pending {
-                uuid: Some(id),
-                why: format!("{poll}: {last} at the deadline"),
-            };
+            return pending(format!("{poll}: {last} at the deadline"), None);
         }
         tokio::time::sleep(every.min(deadline - now)).await;
+        if let Some(b) = bus {
+            match crate::intent::hold_now(b).await {
+                Ok(Some(until)) => {
+                    return Merge::Held {
+                        uuid: id.to_string(),
+                        until,
+                    };
+                }
+                Ok(None) => {}
+                // The hold cannot be read: not asked about; the request may be in.
+                Err(e) => {
+                    return pending(
+                        format!("{poll}: the hold not read ({})", bounded(&e.to_string())),
+                        None,
+                    );
+                }
+            }
+        }
         match exec::get(gh, &poll).await {
-            Ok(v) => match terminal(&v, Some(&id)) {
+            Ok(v) => match terminal(&v, Some(id)) {
                 Some(done) => return done,
                 None => last = bounded(&status(&v)),
             },
-            // Not retried: the same credentials are refused again.
-            Err(e @ Error::Auth(_)) => {
-                return Merge::Pending {
-                    uuid: Some(id),
-                    why: format!("{poll}: {e}"),
-                };
+            // Not retried: waiting does not cure them; the merge may still happen.
+            Err(e @ (Error::Auth(_) | Error::RateLimited(_))) => {
+                return pending(format!("{poll}: {}", bounded(&e.to_string())), Stop::of(&e));
             }
-            // A 5xx, a timeout, a rate limit, an unreadable answer: asked again.
+            // A 5xx, a timeout, an unreadable answer: asked again.
             Err(e) => last = format!("unreadable ({})", bounded(&e.to_string())),
         }
     }
@@ -418,16 +510,28 @@ mod tests {
                 why: "asynchronous merge failed: Merge conflict".into()
             }
         );
+        // r5 on #241, finding 7: queued is no failure; a queued request may still merge.
         let gh = accepted().on(POLL, &answer("enqueued", "{\"message\":\"q\"}"));
+        let m = run(&gh, Duration::from_secs(5)).await;
         assert!(
-            matches!(run(&gh, Duration::from_secs(5)).await, Merge::Failed { why, .. } if why.contains("merge queue"))
+            matches!(&m, Merge::Pending { uuid: Some(u), why, stop: None } if u == "u-1" && why.contains("merge queue")),
+            "{m:?}"
         );
+        assert!(m.may_be_in());
+        // r5 on #241, finding 8: a success whose body says failed with no id ties to no
+        // accepted request: pending, never a refusal.
+        let gh = FakeGh::default().on(
+            PUT,
+            "{\"status\":\"failed\",\"details\":{\"message\":\"no\"}}",
+        );
+        let m = run(&gh, MS).await;
+        assert!(matches!(&m, Merge::Pending { uuid: None, .. }), "{m:?}");
         // An unknown status is not a refusal: GitHub may still merge it, so it is asked
         // again until the deadline.
         let gh = accepted().on(POLL, &answer("cancelled", "{\"message\":\"x\"}"));
         let m = run(&gh, Duration::from_millis(30)).await;
         assert!(
-            matches!(&m, Merge::Pending { uuid: Some(u), why } if u == "u-1" && why.contains("cancelled at the deadline")),
+            matches!(&m, Merge::Pending { uuid: Some(u), why, .. } if u == "u-1" && why.contains("cancelled at the deadline")),
             "{m:?}"
         );
         assert!(calls(&gh, POLL) > 1);
@@ -537,7 +641,21 @@ mod tests {
             http_status("HTTP 422: Validation Failed (https://x)"),
             Some(422)
         );
-        assert_eq!(http_status("gh: x (HTTP 409)\ngh: y (HTTP 502)"), Some(502));
+        // Lines that disagree: no status read (r5 on #241, finding 8).
+        assert_eq!(http_status("gh: x (HTTP 409)\ngh: y (HTTP 502)"), None);
+        assert_eq!(http_status("gh: x (HTTP 409)\ngh: y (HTTP 409)"), Some(409));
+        // A status quoted inside a message is not GitHub's answer.
+        assert_eq!(
+            http_status("HTTP 503: upstream returned HTTP 404 (https://api.github.com/x)"),
+            Some(503)
+        );
+        assert_eq!(http_status("gh: upstream returned HTTP 404"), None);
+        assert_eq!(
+            http_status("gh: upstream said (HTTP 404) (HTTP 503)"),
+            Some(503)
+        );
+        assert_eq!(http_status("HTTP 503: upstream (HTTP 404)"), None);
+        assert_eq!(http_status("gh: é (HTTP 404)"), Some(404));
         assert_eq!(http_status("Put \"https://api.github.com/x\": EOF"), None);
         assert_eq!(http_status("HTTP 4044"), None);
         assert_eq!(http_status("XHTTP 404"), None);
@@ -549,19 +667,93 @@ mod tests {
     async fn transient_poll_failures_are_asked_again() {
         let gh = accepted()
             .push_fail_once(POLL, "gh: Server Error (HTTP 502)")
-            .push_fail_once(POLL, "gh: API rate limit exceeded (HTTP 403)")
             .on(POLL, &answer("merged", "{\"message\":\"m\"}"));
         assert_eq!(
             run(&gh, Duration::from_secs(5)).await,
             merged_as(Some("u-1"))
         );
-        assert_eq!(calls(&gh, POLL), 3);
-        // Refused credentials stop the poll, and the merge may still happen: pending.
+        assert_eq!(calls(&gh, POLL), 2);
+        // r5 on #241, finding 9: refused credentials and a rate limit stop the poll; the
+        // merge may still happen: pending, the stop typed for the caller.
         let gh = accepted().fail(POLL, "gh: Bad credentials (HTTP 401)");
+        let m = run(&gh, Duration::from_secs(5)).await;
         assert!(
-            matches!(run(&gh, Duration::from_secs(5)).await, Merge::Pending { why, .. } if why.contains("credentials"))
+            matches!(&m, Merge::Pending { why, stop: Some(Stop::Auth(_)), .. } if why.contains("credentials")),
+            "{m:?}"
         );
         assert_eq!(calls(&gh, POLL), 1);
+        let gh = accepted().fail(POLL, "gh: API rate limit exceeded (HTTP 403)");
+        let m = run(&gh, Duration::from_secs(5)).await;
+        assert!(
+            matches!(
+                &m,
+                Merge::Pending {
+                    uuid: Some(_),
+                    stop: Some(Stop::RateLimited(_)),
+                    ..
+                }
+            ),
+            "{m:?}"
+        );
+        assert_eq!(calls(&gh, POLL), 1);
+    }
+
+    /// r5 on #241, findings 8 and 9: only HTTP 409 adopts a pending request; HTTP 429 is a
+    /// rate limit; a status quoted in a 5xx message is no refusal; a stop's text is bounded.
+    #[tokio::test]
+    async fn statuses_are_read_as_github_answered() {
+        // A 403 whose body names our pending request: a refusal, not adopted, not polled.
+        let busy = "gh: API rate limit exceeded (HTTP 403)";
+        let gh = refused(FakeGh::default(), PUT, &pending(), busy).on(POLL, &pending());
+        let m = run(&gh, Duration::from_secs(5)).await;
+        assert!(
+            matches!(
+                &m,
+                Merge::Refused {
+                    stop: Some(Stop::RateLimited(_)),
+                    ..
+                }
+            ),
+            "{m:?}"
+        );
+        assert_eq!(calls(&gh, POLL), 0);
+        let gh = FakeGh::default().fail(
+            PUT,
+            "HTTP 429: Too Many Requests (https://api.github.com/x)",
+        );
+        let m = run(&gh, MS).await;
+        assert!(
+            matches!(
+                &m,
+                Merge::Refused {
+                    stop: Some(Stop::RateLimited(_)),
+                    ..
+                }
+            ),
+            "{m:?}"
+        );
+        let gh = FakeGh::default().fail(
+            PUT,
+            "HTTP 503: upstream returned HTTP 404 (https://api.github.com/x)",
+        );
+        let m = run(&gh, MS).await;
+        assert!(matches!(&m, Merge::NoAnswer { .. }), "{m:?}");
+        let long = format!("gh: rate limit {} (HTTP 403)", "x".repeat(5000));
+        let gh = FakeGh::default().fail(PUT, &long);
+        match run(&gh, MS).await {
+            Merge::Refused {
+                stop: Some(s), why, ..
+            } => {
+                let e = s.into_error().to_string();
+                assert!(
+                    e.len() < 400 && why.len() < 400,
+                    "{} {}",
+                    e.len(),
+                    why.len()
+                );
+            }
+            m => panic!("{m:?}"),
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -571,7 +763,7 @@ mod tests {
         let d = Duration::from_secs(10);
         let m = merge(&gh, "o/r", 7, HEAD, start + d, Duration::from_secs(3)).await;
         assert!(
-            matches!(&m, Merge::Pending { uuid: Some(_), why } if why.contains("pending at the deadline")),
+            matches!(&m, Merge::Pending { uuid: Some(_), why, .. } if why.contains("pending at the deadline")),
             "{m:?}"
         );
         // Sleeps of 3, 3, 3, then 1 (clamped): four polls, ending at the deadline exactly.
@@ -587,7 +779,7 @@ mod tests {
         // Accepted with no uuid: pending, never polled blindly.
         let gh = FakeGh::default().on(PUT, "{\"status\":\"pending\",\"details\":{}}");
         assert!(
-            matches!(run(&gh, d).await, Merge::Pending { uuid: None, why } if why.contains("no details.uuid"))
+            matches!(run(&gh, d).await, Merge::Pending { uuid: None, why, .. } if why.contains("no details.uuid"))
         );
         assert_eq!(calls(&gh, "merge-async/"), 0);
     }

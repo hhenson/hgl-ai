@@ -402,19 +402,31 @@ read point and the merge request cannot be excluded; the third read point then b
 everything kept.
 
 The record's states (crates/gh/src/intent.rs, the table on hgl-ai#123): none; an
-intent, new (no request of it may be in); an intent, sent (a request got no answer or
-was accepted, with its `uuid`; never cleared); merged. `by` is its owner, `controller` or
-`coordinator` (a record without it is the controller's); only the owner sends the merge
-request, writes the merge and runs the steps after it. The controller takes over the
-coordinator's intent at the same head (`by` only), never the reverse; another lander's
-merged landing is `BLOCKED` before any GitHub call. Only a 4xx answer read to the merge
-request is a refusal; EOF, a timeout, 5xx or no answer makes the intent sent. A refusal
-deletes the intent only when it is new, or when GitHub failed the request it accepted;
-refused credentials and a rate limit then go to the caller. An intent at a pull request
+intent, new (written by this attempt, no request of it may be in); an intent, sent (a
+request got no answer or was accepted, with the first `uuid` GitHub gave, recorded before
+it is polled; never cleared); merged. `by` is its owner, `controller` or `coordinator` (a
+record without it is the controller's); only the owner sends the merge request, writes the
+merge and runs the steps after it. The controller takes over the coordinator's intent at
+the head asked for (`by` only) on entry, before its gate; never the reverse. Another
+lander's merged landing is `BLOCKED` before any GitHub call; a merge with no record and no
+`landed.log` line is adopted by the controller's commands only. Only a 4xx answer read to
+the merge request is a refusal, its status as `gh` reports GitHub's; only HTTP 409 naming
+this head adopts a pending request. EOF, a timeout, 5xx or an unclear status makes the
+intent sent; a queued request is not a failure. A refusal deletes the intent only when it
+is this attempt's and not sent, or when GitHub failed the very request it records; an
+intent found from an earlier attempt is kept. Refused credentials and a rate limit, on the
+request or its poll, go to the caller with the intent kept. An intent at a pull request
 merged otherwise or closed, with nothing claimed, or open at another head, is obsolete:
-any lander deletes it. A record the hub's claims disagree with, or one that cannot be
-read, is never deleted or rewritten by a tool. While `hold` holds, no entry read, no
-merge request, no read after it and no step runs: `HOLD`, every record as it is.
+any lander deletes it, on entry or after the request. A pull request read without `state`
+or `merged` is a failed read. Every change of the record is made with the landing lock
+confirmed right before it and only at the revision last read or written by the attempt:
+a record changed by another lander stops the attempt, the record as it is. A record the
+hub's claims disagree with, or one that cannot be read, is never deleted or rewritten by a
+tool. While `hold` holds, no entry read, update, merge request, poll, read after it or
+step runs (each checked right before it): `HOLD` or `PARTIAL`, every record as it is. The
+merge is recorded before the first step after it. `gh pins sync` reads the pin records
+only, except under the wrapper's landing lock; `gh land` deletes the source record after
+the pins under the source lock taken again, and only while the record is still its own.
 
 Each step after the merge (`landed.log`, `main`, the `landed` notes, the comment;
 then, for `gh land`, the pins) is recorded in `landing.<repo>.<pr>` as it is done.
