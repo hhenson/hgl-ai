@@ -402,3 +402,102 @@ async fn a_build_note_at_an_agent_seat_is_refused() {
     assert!(h.calls("codex").is_empty(), "no turn");
     stop(tx, j).await;
 }
+
+/// The host record shows a seat's running turn, its task and when it started, and drops
+/// it when the turn ends (hgl-ai#173).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_host_record_shows_the_running_turn() {
+    let h = harness();
+    let (started, release) = (h.calls.join("started"), h.calls.join("release"));
+    h.script(
+        "codex",
+        &format!(
+            "touch '{s}'; i=0; while [ ! -e '{r}' ]; do i=$((i+1)); [ \"$i\" -ge 400 ] && exit 1; sleep 0.05; done; cat '{f}'",
+            s = started.display(),
+            r = release.display(),
+            f = fixture("codex-ok.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let turn = || {
+        h.bus
+            .last_host()
+            .and_then(|r| r.seats.into_iter().find(|s| s.seat.as_str() == "w1"))
+            .and_then(|s| s.turn)
+    };
+    eventually("advertised idle", || {
+        h.bus.last_host().is_some_and(|r| r.seats.len() == 1)
+    })
+    .await;
+    assert_eq!(turn(), None);
+    let a = h.bus.push(
+        "w1",
+        note(
+            Kind::Assign,
+            "w1",
+            31,
+            "[claude] Assign: demo#31 Thirty-one",
+        ),
+    );
+    eventually("turn running", || started.exists()).await;
+    eventually("the turn advertised", || turn().is_some()).await;
+    let t = turn().unwrap();
+    assert_eq!(
+        t.task,
+        Some(TaskKey {
+            repo: "demo".into(),
+            issue: 31
+        })
+    );
+    assert!(!t.review);
+    assert!(hgl_ai_proto::parse_stamp(&t.started_at).is_some(), "{t:?}");
+    std::fs::write(&release, "").unwrap();
+    eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    eventually("idle again", || turn().is_none()).await;
+    stop(tx, j).await;
+}
+
+/// A turn that cannot run is never shown as running (r5 on #230): a note whose repository
+/// is a path, which the tree rejects, and an inbox note while the inbox's turn lock is held
+/// elsewhere leave the seat idle in every host record, and the runtime is never called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_that_cannot_run_is_never_shown_running() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let inbox = h.work().join("w1/_inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let held = crate::lock::FileLock::turn(&inbox.join(crate::lock::TURN_LOCK))
+        .unwrap()
+        .expect("the inbox's turn lock, held here");
+    let (tx, j) = h.start(&["w1"]);
+    eventually("advertised", || {
+        h.bus.last_host().is_some_and(|r| r.seats.len() == 1)
+    })
+    .await;
+    let mut bad = note(
+        Kind::Note,
+        "w1",
+        5,
+        "[claude] Note: a repository that is a path",
+    );
+    bad.repo = Some("../outside".into());
+    h.bus.push("w1", bad);
+    h.bus.push(
+        "w1",
+        Note::new(seat("claude"), seat("w1"), Kind::Note, "to the inbox"),
+    );
+    // Long enough for several beats, each of which would show a mark made too early.
+    let n = h.bus.host_records().len();
+    eventually("more heartbeats", || h.bus.host_records().len() >= n + 8).await;
+    let shown: Vec<_> = h
+        .bus
+        .host_records()
+        .into_iter()
+        .flat_map(|r| r.seats)
+        .filter_map(|s| s.turn)
+        .collect();
+    assert!(shown.is_empty(), "shown as running: {shown:?}");
+    assert!(h.calls("codex").is_empty(), "the runtime never ran");
+    drop(held);
+    stop(tx, j).await;
+}
