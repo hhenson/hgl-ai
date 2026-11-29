@@ -1342,3 +1342,121 @@ async fn changed_nonfront_car_leaves_without_rewriting_its_branch() {
     );
     lock.release().await;
 }
+
+#[tokio::test]
+async fn author_merge_keeps_position_only_after_new_ready() {
+    use crate::{
+        bot::{BotState, NoteState},
+        table::{Checks, PrInfo, Row},
+    };
+    let Some(h) = hub() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| -> String {
+        let o = Command::new("git")
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dir.path().join("none"))
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap().trim().into()
+    };
+    git(&["init", "-q", "--template=", "-b", "main"]);
+    std::fs::write(dir.path().join("base"), "base").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    git(&["switch", "-qc", "car"]);
+    std::fs::write(dir.path().join("own"), "own").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "own"]);
+    let own = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "main"]);
+    std::fs::write(dir.path().join("ahead"), "ahead").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "ahead"]);
+    let ahead = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "car"]);
+    git(&["merge", "--no-ff", "-qm", "author", &ahead]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let b = bus(&h).await;
+    let s = settings();
+    let pr=serde_json::json!({"number":2,"state":"open","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+    let gh = FakeGh::default().on("pulls/2", &pr);
+    let mut info = PrInfo {
+        row: Row {
+            repo: "alpha".into(),
+            number: 2,
+            head: head.clone(),
+            draft: false,
+            bot: BotState::Clean,
+            unresolved: 0,
+            checks: Checks::Pass,
+            updated: "20261129T010000Z".into(),
+            detail: Default::default(),
+        },
+        branch: "car".into(),
+        base: "main".into(),
+        note: Some(NoteState::Ready),
+        ready_at: Some("20261129T010000Z".into()),
+        ready_cleared: None,
+        url: String::new(),
+        review_url: None,
+    };
+    let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    snap.train.cars.push(train::Car {
+        pr: 2,
+        own: own.clone(),
+        head: own.clone(),
+        ready_at: "20261129T000000Z".into(),
+        ahead: None,
+        merge: None,
+        asked: Some(ahead),
+        asked_at: Some("20261129T010000Z".into()),
+        review_asked: None,
+        rebuild: false,
+        unproven: false,
+        tool_merges: vec![],
+    });
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    assert!(
+        !train::adopt_author(
+            &gh,
+            &s,
+            &b,
+            "alpha",
+            &lock,
+            &mut snap,
+            0,
+            &info,
+            dir.path().to_str().unwrap()
+        )
+        .await
+        .unwrap()
+    );
+    info.ready_at = Some("20261129T010001Z".into());
+    assert!(
+        train::adopt_author(
+            &gh,
+            &s,
+            &b,
+            "alpha",
+            &lock,
+            &mut snap,
+            0,
+            &info,
+            dir.path().to_str().unwrap()
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(snap.train.cars[0].own, own);
+    assert_eq!(snap.train.cars[0].head, head);
+    assert_eq!(snap.train.cars[0].merge, Some(train::MergeKind::Author));
+    assert!(snap.train.cars[0].asked.is_none());
+    lock.release().await;
+}
