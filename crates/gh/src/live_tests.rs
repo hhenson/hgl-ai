@@ -3172,55 +3172,72 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     // renewed request to r1, but are forwarded after it (empty evidence goes to the
     // controller). The forwarded copy keeps the original's sequence, so the renewed
     // request is still out after r2's second opinion and the next head goes to r1.
-    let g = "9".repeat(40);
-    let at_g = |n: Note| Note {
-        head: Some(g.clone()),
-        ..n
-    };
-    let mut early = receipt(&g);
-    let mut body = state::routed_receipt(&early).unwrap();
-    body.evidence = String::new();
-    early.body = serde_json::to_string(&body).unwrap();
-    let second = {
-        let mut r = answer(&r2, Family::Gemini, "Second opinion on G.");
-        let mut body = state::routed_receipt(&r).unwrap();
-        body.head = g.clone();
-        r.body = serde_json::to_string(&body).unwrap();
-        at_g(r)
-    };
-    b.send(&at_g(request(&r1, "Review G"))).await.unwrap();
-    let seq = b.send(&early).await.unwrap().seq;
-    b.send(&at_g(request(&r1, "Review G again on the new main")))
-        .await
-        .unwrap();
-    crate::routing::round(&no_gh, &s, &b, &read(&g))
-        .await
-        .unwrap();
-    early.recipient = s.controller.clone();
-    let notes = after(seq).await;
-    assert!(
-        notes.iter().any(|n| n.note == early),
-        "the findings were forwarded after the renewed request: {notes:?}"
-    );
-    b.send(&at_g(request(&r2, "Second opinion on G")))
-        .await
-        .unwrap();
-    b.send(&second).await.unwrap();
-    let next = "8".repeat(40);
-    let seq = b.send(&ready("alpha", &next)).await.unwrap().seq;
-    crate::routing::round(&no_gh, &s, &b, &read(&next))
-        .await
-        .unwrap();
-    let notes = after(seq).await;
-    assert_eq!(notes.len(), 2, "{notes:?}");
-    assert_eq!(
-        (notes[0].note.kind, &notes[0].note.recipient),
-        (Kind::Review, &r1)
-    );
-    assert!(notes[1].note.body.contains(&format!(
-        "alpha#7 at {next} → review by r1, retargeted from r1 at {}",
-        &g[..8]
-    )));
+    // Fourth round: the same once the original has left HGL_NOTES (retention), taken
+    // from the forward's Nats-Msg-Id.
+    let rounds: Vec<_> = [("9", "8", false), ("7", "6", true)]
+        .map(|(g, next, expire)| (g.repeat(40), next.repeat(40), expire))
+        .into();
+    for (g, next, expire) in &rounds {
+        let (g, next, expire) = (g.clone(), next.as_str(), *expire);
+        let at_g = |n: Note| Note {
+            head: Some(g.clone()),
+            ..n
+        };
+        let mut early = receipt(&g);
+        let mut body = state::routed_receipt(&early).unwrap();
+        body.evidence = String::new();
+        early.body = serde_json::to_string(&body).unwrap();
+        let second = {
+            let mut r = answer(&r2, Family::Gemini, "Second opinion on G.");
+            let mut body = state::routed_receipt(&r).unwrap();
+            body.head = g.clone();
+            r.body = serde_json::to_string(&body).unwrap();
+            at_g(r)
+        };
+        b.send(&at_g(request(&r1, "Review G"))).await.unwrap();
+        let source = b.send(&early).await.unwrap().seq;
+        b.send(&at_g(request(&r1, "Review G again on the new main")))
+            .await
+            .unwrap();
+        crate::routing::round(&no_gh, &s, &b, &read(&g))
+            .await
+            .unwrap();
+        early.recipient = s.controller.clone();
+        let notes = after(source).await;
+        assert!(
+            notes.iter().any(|n| n.note == early),
+            "the findings were forwarded after the renewed request: {notes:?}"
+        );
+        if expire {
+            let deleted = js_api(
+                &h.url,
+                "$JS.API.STREAM.MSG.DELETE.HGL_NOTES",
+                &serde_json::json!({"seq": source}).to_string(),
+            );
+            assert!(deleted.contains("\"success\":true"), "{deleted}");
+            let left = b.read_note_history_page(source, 1).await.unwrap().0;
+            assert!(left.iter().all(|n| n.seq != source), "{left:?}");
+        }
+        b.send(&at_g(request(&r2, "Second opinion on G")))
+            .await
+            .unwrap();
+        b.send(&second).await.unwrap();
+        let seq = b.send(&ready("alpha", next)).await.unwrap().seq;
+        crate::routing::round(&no_gh, &s, &b, &read(next))
+            .await
+            .unwrap();
+        let notes = after(seq).await;
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert_eq!(
+            (notes[0].note.kind, &notes[0].note.recipient),
+            (Kind::Review, &r1),
+            "expired source: {expire}"
+        );
+        assert!(notes[1].note.body.contains(&format!(
+            "alpha#7 at {next} → review by r1, retargeted from r1 at {}",
+            &g[..8]
+        )));
+    }
     assert!(no_gh.calls().is_empty());
 }
 

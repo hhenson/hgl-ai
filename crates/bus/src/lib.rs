@@ -694,6 +694,23 @@ impl Bus {
         .await
     }
 
+    /// [`Bus::read_note_history_page`], with each note's `Nats-Msg-Id` (`None`: none).
+    pub async fn read_note_history_page_with_ids(
+        &self,
+        from: u64,
+        max: usize,
+    ) -> Result<(Vec<(StreamNote, Option<String>)>, Option<u64>)> {
+        self.read_ids(
+            vec![format!("{SUBJECT_PREFIX}.*")],
+            from,
+            max,
+            Duration::ZERO,
+            None,
+            None,
+        )
+        .await
+    }
+
     /// Recover a publish by its retained ID after the JetStream deduplication window.
     /// A missing recipient searches all regular note subjects.
     pub async fn retained_note(
@@ -731,6 +748,21 @@ impl Bus {
         broadcast_start: Option<OffsetDateTime>,
         msg_id: Option<&str>,
     ) -> Result<(Vec<StreamNote>, Option<u64>)> {
+        let (notes, last) = self
+            .read_ids(subjects, from, max, wait, broadcast_start, msg_id)
+            .await?;
+        Ok((notes.into_iter().map(|(n, _)| n).collect(), last))
+    }
+
+    async fn read_ids(
+        &self,
+        subjects: Vec<String>,
+        from: u64,
+        max: usize,
+        wait: Duration,
+        broadcast_start: Option<OffsetDateTime>,
+        msg_id: Option<&str>,
+    ) -> Result<(Vec<(StreamNote, Option<String>)>, Option<u64>)> {
         let mut out = Vec::new();
         if max == 0 || subjects.is_empty() {
             return Ok((out, None));
@@ -777,7 +809,7 @@ impl Bus {
         reader: &jetstream::consumer::PullConsumer,
         max: usize,
         wait: Duration,
-        out: &mut Vec<StreamNote>,
+        out: &mut Vec<(StreamNote, Option<String>)>,
         last: &mut Option<u64>,
         broadcast_start: Option<OffsetDateTime>,
         msg_id: Option<&str>,
@@ -1434,7 +1466,7 @@ impl Inbox {
 /// Collect a stream reader batch. Return whether it held any messages and how many were eligible.
 async fn take_read(
     mut batch: pull::Batch,
-    out: &mut Vec<StreamNote>,
+    out: &mut Vec<(StreamNote, Option<String>)>,
     last: &mut Option<u64>,
     broadcast_start: Option<OffsetDateTime>,
     msg_id: Option<&str>,
@@ -1453,18 +1485,16 @@ async fn take_read(
         n += 1;
         let seq = info.stream_sequence;
         *last = Some(last.map_or(seq, |l| l.max(seq)));
-        if let Some(id) = msg_id
-            && msg
-                .headers
-                .as_ref()
-                .and_then(|h| h.get(async_nats::header::NATS_MESSAGE_ID))
-                .map(|v| v.as_str())
-                != Some(id)
-        {
+        let id = msg
+            .headers
+            .as_ref()
+            .and_then(|h| h.get(async_nats::header::NATS_MESSAGE_ID))
+            .map(|v| v.as_str().to_string());
+        if msg_id.is_some_and(|want| id.as_deref() != Some(want)) {
             continue;
         }
         match parse_note(msg.subject.as_str(), &msg.payload) {
-            Ok(note) => out.push(StreamNote { seq, note }),
+            Ok(note) => out.push((StreamNote { seq, note }, id)),
             Err(why) => tracing::debug!(seq, "skipping a malformed note: {why}"),
         }
     }

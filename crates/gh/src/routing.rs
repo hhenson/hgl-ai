@@ -133,9 +133,11 @@ struct EarlierReview {
 }
 
 impl History {
+    /// `id` is the note's `Nats-Msg-Id`.
     fn record(
         &mut self,
         item: StreamNote,
+        id: Option<&str>,
         pulls: &[Pull<'_>],
         settings: &Settings,
         hosts: &[HostRecord],
@@ -194,8 +196,10 @@ impl History {
                 {
                     let past = self.pulls.entry(key).or_default();
                     // A forwarded copy is the original with another recipient: it answers
-                    // only what the original answered, so it keeps the original's sequence.
-                    let seq = *past.originals.entry(original(n)).or_insert(item.seq);
+                    // only what the original answered, so it keeps the original's sequence,
+                    // whether or not the original is still retained.
+                    let seq = forwarded_from(id).map_or(item.seq, |source| source.min(item.seq));
+                    let seq = *past.originals.entry(original(n)).or_insert(seq);
                     let latest = past
                         .receipts
                         .entry((head, n.sender.clone()))
@@ -274,6 +278,18 @@ impl History {
             })
             .sum()
     }
+}
+
+/// The `Nats-Msg-Id` of what the coordinator sends for the input at `seq`.
+fn routed_id(seq: u64) -> String {
+    format!("coord-routing-{seq}")
+}
+
+/// The input sequence a coordinator output names in its `Nats-Msg-Id`. Any publisher can
+/// set the header, so the caller caps it at the note's own sequence: a forged one can
+/// only make a receipt older, which leaves a request out.
+fn forwarded_from(id: Option<&str>) -> Option<u64> {
+    id?.strip_prefix("coord-routing-")?.parse().ok()
 }
 
 /// A receipt's identity apart from its recipient, which a forward changes.
@@ -535,9 +551,12 @@ impl Facts<'_> {
             .collect();
         let mut history = History::default();
         let mut from = 1;
-        while let (notes, Some(last)) = bus.read_note_history_page(from, HISTORY_PAGE).await? {
-            for item in notes {
-                history.record(item, &pulls, settings, &hosts);
+        while let (notes, Some(last)) = bus
+            .read_note_history_page_with_ids(from, HISTORY_PAGE)
+            .await?
+        {
+            for (item, id) in notes {
+                history.record(item, id.as_deref(), &pulls, settings, &hosts);
             }
             from = last + 1;
         }
@@ -719,7 +738,7 @@ async fn run<G: Gh>(
     c.flush(bus, settings, lease, &mut revision, true).await?;
     let inbox = std::slice::from_ref(&settings.coord_seat);
     if let Some((seq, action)) = c.legacy.take() {
-        let id = format!("coord-routing-{seq}");
+        let id = routed_id(seq);
         if let Some(sent) = bus.retained_note(None, seq + 1, &id).await? {
             let note = sent.note;
             let line = match note.kind {
@@ -748,7 +767,7 @@ async fn run<G: Gh>(
     }
     if let Some(pending) = &c.outbox {
         let seq = pending.seq;
-        let id = format!("coord-routing-{seq}");
+        let id = routed_id(seq);
         let sent = bus.retained_note(pending.recipient(), seq + 1, &id).await?;
         let line = if let Some(sent) = sent {
             match (&pending.action, sent.note.kind) {
@@ -803,9 +822,10 @@ async fn run<G: Gh>(
         )
         .await?;
         if let (Some(facts), Some(sent)) = (&mut facts, sent) {
+            let id = routed_id(item.seq);
             facts
                 .history
-                .record(sent, &facts.pulls, settings, &facts.hosts);
+                .record(sent, Some(&id), &facts.pulls, settings, &facts.hosts);
         }
         c.finish(item.seq, line);
         c.save(bus, lease, &mut revision).await?;
@@ -953,9 +973,7 @@ async fn deliver(
     note: Note,
 ) -> Result<(Option<String>, Option<StreamNote>)> {
     lease.refresh().await?;
-    let sent = bus
-        .send_with_id(&note, &format!("coord-routing-{seq}"))
-        .await?;
+    let sent = bus.send_with_id(&note, &routed_id(seq)).await?;
     Ok((
         line,
         Some(StreamNote {
@@ -1332,6 +1350,15 @@ mod tests {
 
     /// hgl-ai#219 r6: r2's second opinion, answered after r1's review was requested,
     /// must not hide r1's review still out at the previous head.
+    #[test]
+    fn forwarded_from_reads_only_a_routed_input_sequence() {
+        assert_eq!(forwarded_from(Some("coord-routing-39")), Some(39));
+        for id in ["coord-routing-digest-41", "coord-routing-", "39", "note-39"] {
+            assert_eq!(forwarded_from(Some(id)), None, "{id}");
+        }
+        assert_eq!(forwarded_from(None), None);
+    }
+
     #[test]
     fn retarget_picks_the_review_still_out_at_the_previous_head() {
         let (old, new) = ("a".repeat(40), "b".repeat(40));
