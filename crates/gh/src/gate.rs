@@ -12,7 +12,7 @@
 //!   from a model family none of the task's authors used (ROLE-11), sent to the controller
 //!   and read from the notes stream on the hub; the authors' families come from the
 //!   implementor trees the bridges registered (`HGL_TREES`). For hgl-ai the receipt is for
-//!   the actual head, or carries through a conflict-free series of merges from main with
+//!   the actual head, or carries through merges from main with documentation-only resolutions and
 //!   a clean bot review and passing checks at the actual head;
 //! - where the repository names local build verdicts, each passed for this head on this
 //!   `main`; then the branch is not brought up to date;
@@ -1113,9 +1113,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         checks.len()
     ));
     if let Some(from) = carried {
-        line.push_str(&format!(
-            " receipt carried from {from} (conflict-free merge)"
-        ));
+        line.push_str(&format!(" receipt carried from {from} (verified merge)"));
     }
     let files = need!(f.pr_files, Need::PrFiles);
     let diff = need!(f.diff, Need::Diff);
@@ -2317,7 +2315,7 @@ mod tests {
         for asked in [head.as_str(), HEAD] {
             assert!(matches!(
                 step(&f, asked, &normal),
-                Step::Merge(l) if l.contains(&format!("receipt carried from {HEAD} (conflict-free merge)"))
+                Step::Merge(l) if l.contains(&format!("receipt carried from {HEAD} (verified merge)"))
             ));
         }
         f.authors = Some(Ok(vec![Family::Gpt, Family::Claude]));

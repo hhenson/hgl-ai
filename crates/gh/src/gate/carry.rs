@@ -67,19 +67,71 @@ pub(super) async fn from_remote(
         if !main_history.contains(merged) {
             return Ok(None);
         }
-        // A successful remerge with the recorded tree has an empty remerge-diff.
-        // The exit code also rules out conflicts even if their temporary tree was committed.
-        // Read the tracked attributes Git would see when merging from the first parent.
+        // Inspect both the conflict paths and the difference from Git's automatic tree.
+        // Checking the latter alone would miss a non-documentation conflict resolved by
+        // committing the temporary conflict-marker tree.
         let automatic = run(
             git,
-            &["merge-tree", "--write-tree", parent, merged],
+            &[
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "-z",
+                parent,
+                merged,
+            ],
             Some(parent),
         )
         .await?;
-        if automatic.status.code() == Some(1) {
-            return Ok(None);
+        if !matches!(automatic.status.code(), Some(0 | 1)) {
+            return Err(format!("git merge-tree exited with {}", automatic.status));
         }
-        if stdout("merge-tree", automatic)?.trim() != *tree {
+        let mut fields = automatic.stdout.split(|&b| b == 0);
+        let Some(auto_tree) = fields.next().and_then(|s| std::str::from_utf8(s).ok()) else {
+            return Err("git merge-tree gave invalid output".into());
+        };
+        hgl_ai_proto::check_head(auto_tree)
+            .map_err(|_| "git merge-tree gave invalid tree".to_string())?;
+        if automatic.status.code() == Some(1) {
+            let mut saw_conflict = false;
+            let mut terminated = false;
+            for path in fields {
+                if path.is_empty() {
+                    terminated = true;
+                    break;
+                }
+                saw_conflict = true;
+                if !documentation(path) {
+                    return Ok(None);
+                }
+            }
+            if !saw_conflict || !terminated {
+                return Err("git merge-tree gave invalid conflict paths".into());
+            }
+        }
+        let diff = run(
+            git,
+            &[
+                "diff-tree",
+                "-r",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                auto_tree,
+                tree,
+            ],
+            None,
+        )
+        .await?;
+        if !diff.status.success() {
+            return Err(format!("git diff-tree exited with {}", diff.status));
+        }
+        if diff
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .any(|p| !documentation(p))
+        {
             return Ok(None);
         }
         match verdicts.get(parent) {
@@ -88,6 +140,10 @@ pub(super) async fn from_remote(
             None => commit = (*parent).to_string(),
         }
     }
+}
+
+fn documentation(path: &[u8]) -> bool {
+    path.starts_with(b"docs/") || path.ends_with(b".md")
 }
 
 async fn success(git: &Path, args: &[&str]) -> Proof<String> {
@@ -180,6 +236,7 @@ mod tests {
         }
 
         fn commit(&self, file: &str, contents: &str) -> String {
+            std::fs::create_dir_all(self.0.path().join(file).parent().unwrap()).unwrap();
             std::fs::write(self.0.path().join(file), contents).unwrap();
             self.git(&["add", file]);
             self.git(&["commit", "-m", contents]);
@@ -206,6 +263,43 @@ mod tests {
             .await
             .unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn carries_docs_conflicts_but_rejects_code_conflicts_and_edits() {
+        for file in ["docs/guide.txt", "nested/guide.md"] {
+            let repo = History::new();
+            repo.commit(file, "base");
+            repo.git(&["switch", "main"]);
+            repo.commit(file, "base");
+            repo.git(&["switch", "pr"]);
+            let reviewed = repo.commit(file, "pr");
+            repo.advance_main(file, "main");
+            repo.advance_main("ordinary.rs", "main code");
+            repo.git(&["merge", "--no-ff", "--no-edit", "-Xours", "main"]);
+            assert_eq!(
+                repo.carry(&[&reviewed]).await.as_deref(),
+                Some(reviewed.as_str())
+            );
+
+            std::fs::write(repo.0.path().join("ordinary.rs"), "manual edit").unwrap();
+            repo.git(&["commit", "-a", "--amend", "--no-edit"]);
+            assert_eq!(repo.carry(&[&reviewed]).await, None);
+        }
+
+        let repo = History::new();
+        repo.commit("guide.md", "base");
+        repo.commit("code.rs", "base");
+        repo.git(&["switch", "main"]);
+        repo.commit("guide.md", "base");
+        repo.commit("code.rs", "base");
+        repo.git(&["switch", "pr"]);
+        repo.commit("guide.md", "pr");
+        let reviewed = repo.commit("code.rs", "pr");
+        repo.advance_main("guide.md", "main");
+        repo.advance_main("code.rs", "main");
+        repo.git(&["merge", "--no-ff", "--no-edit", "-Xours", "main"]);
+        assert_eq!(repo.carry(&[&reviewed]).await, None);
     }
 
     /// The owner's ruling for train merges (HPH 2026-11-29, hgl-ai#231): a car's
