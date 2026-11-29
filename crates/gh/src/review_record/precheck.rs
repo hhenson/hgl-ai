@@ -455,18 +455,20 @@ fn record_round(
             ledger.fires[index].outcome = Some(Outcome::Fixed);
         }
     }
+    let reviewer_findings = receipts.rules(round);
     for rule in round
         .fired
         .difference(&round.disputed)
         .filter(|id| valid_rule_id(id))
     {
         let index = ledger.fires.len();
+        let sent = round.sent.contains(rule);
         ledger.fires.push(Fire {
             round: round.request.seq,
             rule: rule.clone(),
-            outcome: None,
+            outcome: (!sent && reviewer_findings.contains(rule)).then_some(Outcome::Upheld),
         });
-        if round.sent.contains(rule) {
+        if sent {
             open.insert(rule.clone(), index);
         }
     }
@@ -484,7 +486,7 @@ fn record_round(
             });
         }
     }
-    for rule in receipts.rules(round) {
+    for rule in reviewer_findings {
         if !round.fired.contains(&rule)
             && !round.disputed.contains(&rule)
             && missed.insert((

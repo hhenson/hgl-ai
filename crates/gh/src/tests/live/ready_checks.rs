@@ -136,41 +136,64 @@ fn post(gh: &FakeGh) -> String {
 
 #[tokio::test]
 async fn trial_mechanical_finding_counts_without_blocking_review() {
-    let Some(mut f) = Flow::new(&[("PC-5", "mechanical", "trial")]).await else {
-        return;
-    };
-    f.settings.precheck_bot_wait = Duration::ZERO;
-    let seq = f.ready("missing validation").await;
-    let gh = f.gh(FakeGh::default());
-    let judge = Judge::default();
-    f.run(&gh, &judge).await.unwrap();
+    for receipt_main in [None, Some("b"), Some("a")] {
+        let Some(mut f) = Flow::new(&[("PC-5", "mechanical", "trial")]).await else {
+            return;
+        };
+        f.settings.precheck_bot_wait = Duration::ZERO;
+        let seq = f.ready("missing validation").await;
+        let gh = f.gh(FakeGh::default());
+        let judge = Judge::default();
+        f.run(&gh, &judge).await.unwrap();
 
-    let delivered = f.outputs(seq).await;
-    assert_eq!(delivered.len(), 1);
-    assert_eq!(delivered[0].kind, Kind::Review);
-    assert!(!delivered[0].body.contains("PC-5"));
-    assert!(gh.inputs.lock().unwrap().is_empty());
-    assert_eq!(judge.0.load(Ordering::Relaxed), 1);
+        let delivered = f.outputs(seq).await;
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].kind, Kind::Review);
+        assert!(!delivered[0].body.contains("PC-5"));
+        assert!(gh.inputs.lock().unwrap().is_empty());
+        assert_eq!(judge.0.load(Ordering::Relaxed), 1);
 
-    let mut merged = crate::landing::LandedMerge::for_test(HEAD, &"c".repeat(40));
-    merged.merged_at = Some(chrono::Utc::now());
-    let lock = crate::lock::LandLock::acquire(&f.bus, "alpha", "test", Duration::ZERO)
-        .await
-        .unwrap();
-    let line =
-        crate::review_record::landed_line(&gh, &f.settings, &f.bus, "alpha", 7, &merged, &lock)
+        if let Some(main) = receipt_main {
+            let reviewer = delivered[0].recipient.clone();
+            let mut note = Note::new(
+                reviewer.clone(), f.settings.coord_seat.clone(), Kind::Receipt,
+                json!({
+                    "repo": "alpha", "pr": 7, "head": HEAD, "main": main.repeat(40),
+                    "reviewer": reviewer, "family": "claude", "model": "test", "verdict": "findings",
+                    "evidence": "review confirmed the missing validation",
+                    "findings": [{"rule": "PC-5"}],
+                }).to_string(),
+            );
+            note.repo = Some("alpha".into());
+            note.issue = 7;
+            note.head = Some(HEAD.into());
+            f.bus.send(&note).await.unwrap();
+        }
+
+        let mut merged = crate::landing::LandedMerge::for_test(HEAD, &"c".repeat(40));
+        merged.merged_at = Some(chrono::Utc::now());
+        let lock = crate::lock::LandLock::acquire(&f.bus, "alpha", "test", Duration::ZERO)
             .await
             .unwrap();
-    lock.release().await;
-    f.bus.append_line(state::KEY_LANDED, &line).await.unwrap();
-    let report: Value = serde_json::from_str(
-        &crate::review_record::precheck_report(&f.bus, None, true)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(report["rules"]["PC-5"]["fires"], 1);
-    assert_eq!(report["rules"]["PC-5"]["catches"], 0);
+        let line =
+            crate::review_record::landed_line(&gh, &f.settings, &f.bus, "alpha", 7, &merged, &lock)
+                .await
+                .unwrap();
+        lock.release().await;
+        f.bus.append_line(state::KEY_LANDED, &line).await.unwrap();
+        let report: Value = serde_json::from_str(
+            &crate::review_record::precheck_report(&f.bus, None, true)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["rules"]["PC-5"]["fires"], 1);
+        assert_eq!(
+            report["rules"]["PC-5"]["catches"],
+            u64::from(receipt_main == Some("a")),
+            "trial confirmation at main {receipt_main:?}",
+        );
+    }
 }
 
 #[tokio::test]
