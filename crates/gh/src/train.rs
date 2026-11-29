@@ -741,10 +741,12 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
             return Ok(());
         }
         let issue = state::issue_from_branch(&pr.branch, &settings.branch_prefix).unwrap_or(car.pr);
+        let trees = bus.trees().await?;
         let seats = land::author_seats(
             gh,
             settings,
             bus,
+            &trees,
             repo,
             &pr.branch,
             car.pr,
