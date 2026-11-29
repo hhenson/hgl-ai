@@ -1477,3 +1477,29 @@ async fn r11_partial_keeps_the_approval() {
     assert!(l.outcome.approved(), "{}", l.outcome.line);
     assert_eq!(l.outcome.to_json()["approved"], true);
 }
+
+/// The bot's thread on 7f7a88d: a fresh intent whose request GitHub answered `failed`
+/// with its id, the pull request still open: deleted (row 6); a recovered one is kept.
+#[tokio::test]
+async fn a_fresh_intent_whose_request_failed_at_once_goes() {
+    let Some((_h, b, s)) = setup().await else {
+        return;
+    };
+    let failed = r#"{"status":"failed","details":{"uuid":"u-9","message":"conflict"}}"#;
+    let gh = scripted(answer(true, failed, ""), None, &open());
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+        .await
+        .unwrap();
+    assert_eq!(l.outcome.kind(), G::Blocked, "{}", l.outcome.line);
+    assert!(record(&b).await.is_none(), "{}", l.outcome.line);
+    put(&b, &Progress::intent(HEAD)).await;
+    let gh = scripted(answer(true, failed, ""), None, &open());
+    land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+        .await
+        .unwrap();
+    assert_eq!(
+        record(&b).await,
+        Some(Progress::intent(HEAD)),
+        "recovered: kept"
+    );
+}

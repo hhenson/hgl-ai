@@ -358,6 +358,9 @@ pub fn sent(p: &Progress, res: &Merge, fresh: bool) -> Change {
 pub fn refused(p: &Progress, res: &Merge, fresh: bool) -> Change {
     match res {
         Merge::Failed { uuid, .. } if p.uuid.as_deref() == Some(uuid.as_str()) => Change::Delete,
+        // This attempt's first request, failed in GitHub's answer to it (no id recorded:
+        // it never was pending): nothing of the intent is in.
+        Merge::Failed { .. } if fresh && !p.sent => Change::Delete,
         Merge::Refused { .. } if fresh && !p.sent => Change::Delete,
         _ => Change::Keep,
     }
@@ -748,6 +751,10 @@ mod tests {
         // Row 2: refused, new and this attempt's: deleted. Recovered (not fresh): kept.
         // Row 2a: sent: kept. Row 6: its own poll failed: deleted.
         assert_eq!(super::refused(&new, &refused, true), Change::Delete);
+        // The fresh intent's own request answered failed with its id: deleted; the same
+        // answer for a recovered intent: kept.
+        assert_eq!(super::refused(&new, &failed, true), Change::Delete);
+        assert_eq!(super::refused(&new, &failed, false), Change::Keep);
         assert_eq!(super::refused(&new, &refused, false), Change::Keep);
         assert_eq!(super::refused(&was_sent, &refused, true), Change::Keep);
         let mut accepted_2 = intent(C, true);
