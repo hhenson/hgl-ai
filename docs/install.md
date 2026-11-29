@@ -128,7 +128,9 @@ and that `sudo -l` grants only the intended landing command as this user.
 The helper returns the reason for a gate deferral and releases the landing
 lock. An unresolved review thread, pending check or requested build returns
 exit 3. Retry the same command after the condition clears. The new attempt
-checks the current head, main and verdict. Slow reads report their stage on stderr.
+checks the current head, main and verdict. Once GitHub accepts a merge, the
+helper polls its status within the remaining deadline and lease time.
+Slow reads report their stage on stderr.
 The delegated operation has an 18-minute ceiling (or a shorter positive
 `gh land --timeout`). On timeout or SIGTERM it drains lease releases. The
 client allows another 20 seconds for startup and cleanup, then sends TERM to

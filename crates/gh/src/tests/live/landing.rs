@@ -471,6 +471,53 @@ async fn split_pr_gate_and_landing_use_the_registered_task() {
     }
 }
 
+#[tokio::test]
+async fn delegated_land_and_merge_once_poll_an_accepted_merge() {
+    let main = "0a".repeat(20);
+    let pending = r#"{"status":"pending","details":{"uuid":"u-1"}}"#;
+    let poll = "pulls/7/merge-async/u-1";
+    for full_landing in [true, false] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        authored_and_reviewed(&b).await;
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        s.pins.clear();
+        let gh = if full_landing {
+            landing_gh(|g| g)
+        } else {
+            merge_once_gh(|g| g)
+        };
+        put_first(&gh, FakeGh::default().on(poll, MERGED_ASYNC));
+        put_first(&gh, FakeGh::default().once(poll, pending));
+        put_first(&gh, FakeGh::default().once("merge-async --input", pending));
+        let o = land::LandOpts {
+            gate: crate::gate::Opts {
+                pinned_main: Some(main.as_bytes().try_into().unwrap()),
+                merge_until: Some(tokio::time::Instant::now() + Duration::from_secs(30)),
+                ..Default::default()
+            },
+            timeout: Duration::ZERO,
+            ..Default::default()
+        };
+        let landed = if full_landing {
+            land::land(&gh, &s, &b, "alpha", 7, HEAD, &o).await
+        } else {
+            land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o).await
+        }
+        .unwrap();
+        assert_eq!(gh.calls().iter().filter(|c| c.contains(poll)).count(), 2);
+        assert_eq!(posts(&gh, "merge-async"), 1);
+        assert_eq!(landed.outcome.merge_commit(), Some(MERGE));
+        let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap();
+        assert_eq!(
+            crate::progress::log_merges_of(&log.value, "alpha", 7),
+            [MERGE]
+        );
+        assert!(b.lock_get("lock.land.alpha").await.unwrap().is_none());
+    }
+}
+
 /// An accepted `merge-async` still pending at the deadline (#21): not refused, the landing
 /// record is kept and the lock released; a later run that finds the pull request merged
 /// finishes the landing.

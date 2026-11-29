@@ -354,7 +354,7 @@ pub(super) async fn receive(
             biased;
             why = &mut stop => Err(why.into()),
             result = execute(&ctx, cfg, s, gh, &bus, request.operation,
-                Some(main.as_bytes().try_into()?)) => result,
+                Some((main.as_bytes().try_into()?, deadline))) => result,
         }
     })
     .await
@@ -368,13 +368,13 @@ async fn execute(
     gh: &GhCli,
     bus: &Bus,
     op: Operation,
-    main: Option<[u8; 40]>,
+    delegated: Option<([u8; 40], Instant)>,
 ) -> anyhow::Result<i32> {
     let mut o = op.opts();
     o.builds = Some(gate_builds(cfg)?);
-    o.gate.pinned_main = main;
-    if main.is_some() {
-        o.timeout = o.timeout.min(MAX_HELPER_TIME);
+    if let Some((main, deadline)) = delegated {
+        o.gate.pinned_main = Some(main);
+        o.gate.merge_until = Some(deadline);
         o.interval = o.interval.min(MAX_HELPER_TIME);
         o.lock_wait = op
             .gate()
@@ -388,7 +388,7 @@ async fn execute(
         Operation::Once(_) => land::merge_once(gh, s, bus, &g.repo, g.pr, &g.head, &o).await,
     };
     let mut landing = result.map_err(lift)?;
-    if main.is_some() {
+    if delegated.is_some() {
         landing.outcome.line = land::status_line(&landing.outcome.line);
         for line in &mut landing.after {
             *line = land::status_line(line);

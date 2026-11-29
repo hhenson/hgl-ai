@@ -339,7 +339,7 @@ async fn land_locked<G: Gh>(
     lock: &LandLock,
 ) -> Result<(Landing, String)> {
     let deadline = o.retry_deadline();
-    let gate_opts = with_deadline(s, repo, o, deadline);
+    let gate_opts = gate_options(s, repo, o);
     let mut updating_head: Option<String> = None;
     let mut table_read = false;
     let mut shown = String::new();
@@ -522,11 +522,15 @@ async fn confirmed<G: Gh>(
     finish(gh, s, bus, repo, number, outcome, o, lock, prog).await
 }
 
-/// The gate's options with the landing's `deadline`, which bounds the poll of an accepted
-/// merge (with the lock's lease, taken at the merge: [`crate::merge::until`]).
-fn with_deadline(s: &Settings, repo: &str, o: &LandOpts, deadline: Instant) -> gate::Opts {
+/// An accepted merge uses the helper's absolute deadline, or the landing timeout
+/// for a direct call. The lock's lease also bounds polling ([`crate::merge::until`]).
+fn gate_options(s: &Settings, repo: &str, o: &LandOpts) -> gate::Opts {
     gate::Opts {
-        merge_until: Some(tokio::time::Instant::from_std(deadline)),
+        merge_until: Some(
+            o.gate
+                .merge_until
+                .unwrap_or_else(|| tokio::time::Instant::now() + o.timeout),
+        ),
         after: steps(s, repo, o),
         ..o.gate
     }
@@ -614,7 +618,7 @@ pub(crate) async fn merge_locked<G: Gh>(
             confirmed(gh, s, bus, repo, number, m, found, o, lock).await?
         }
         Verdict::Merge(pr) => {
-            let gate_opts = with_deadline(s, repo, o, o.retry_deadline());
+            let gate_opts = gate_options(s, repo, o);
             let outcome = gate::evaluate(
                 gh,
                 s,
@@ -1301,7 +1305,7 @@ mod tests {
         };
         assert_eq!(left_of(None, &quiet), "landed.log and main are");
         // The gate's `PARTIAL` right after the merge names the same steps.
-        let g = with_deadline(&s, "alpha", &quiet, Instant::now()).after;
+        let g = gate_options(&s, "alpha", &quiet).after;
         assert_eq!(
             gate::left_of(None, g, &s.wrapper),
             "landed.log and main are"

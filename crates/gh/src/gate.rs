@@ -2017,7 +2017,7 @@ async fn evaluate_with<G: Gh>(
                     };
                     let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
                     let target = exec::MergeRequest::new(&s.full(repo), number, &f.pr.head)?;
-                    let res = merge::approve_and_merge(
+                    let merging = merge::approve_and_merge(
                         gh,
                         &target,
                         f.main.as_deref().expect("the gate read main"),
@@ -2025,6 +2025,11 @@ async fn evaluate_with<G: Gh>(
                         lock,
                         until,
                         merge::POLL_EVERY,
+                    );
+                    let res = crate::land::report_wait(
+                        merging,
+                        opts.pinned_main.is_some(),
+                        "GitHub approval and merge confirmation",
                     )
                     .await?;
                     let put = match &res {
