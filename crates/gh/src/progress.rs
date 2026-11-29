@@ -200,11 +200,8 @@ pub(crate) async fn delete(bus: &Bus, lock: &LandLock, repo: &str, pr: u64) -> R
 /// once it is reached (`read`; `intent`, `sent`, `merged` writes; `step` writes).
 #[cfg(test)]
 pub(crate) async fn fault(bus: &Bus, what: &str) -> Result<()> {
-    if bus
-        .state_get(&format!("test.fault.{what}"))
-        .await?
-        .is_some()
-    {
+    // An unreadable hub injects nothing: the operation itself meets it.
+    if let Ok(Some(_)) = bus.state_get(&format!("test.fault.{what}")).await {
         return Err(crate::Error::Invalid(format!("injected {what} failure")));
     }
     Ok(())
