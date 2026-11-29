@@ -75,6 +75,7 @@ hgl-ai state append KEY LINE|-
 hgl-ai precheck rules get
 hgl-ai precheck rules put FILE --if-revision N --reason TEXT
 hgl-ai precheck judgement REPO PR HEAD [--dry-run]
+hgl-ai precheck report [--since YYYY-MM-DD] [--json]
 hgl-ai hosts
 hgl-ai usage collect [--runtime R ...] [--dry-run]   one record per signed-in login (PROTO-23)
 hgl-ai usage show                         every login's limits, with hours to reset

@@ -839,7 +839,7 @@ pub(crate) async fn after_merge<G: Gh>(
     let mut recorded = false;
     if !p.has(progress::LANDED_LOG) {
         if !progress::landed(bus, repo, number, Some(&merge)).await? {
-            let line = review_record::landed_line(gh, s, bus, repo, number, m).await?;
+            let line = review_record::landed_line(gh, s, bus, repo, number, m, lock).await?;
             lock.confirm("recording the reviewed landing in landed.log")
                 .await?;
             append_landed(bus, repo, number, &merge, &line).await?;

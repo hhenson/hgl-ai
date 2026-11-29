@@ -14,7 +14,7 @@ use hgl_ai_build::request;
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{
     BUILD_VERSION, BuildJob, BuildStatus, BuilderRecord, VerdictValue, VerdictWord, new_build_id,
-    reply_seat, verdict_key, verdict_platform, verdict_prefix,
+    reply_seat, train_build_prefix, verdict_key, verdict_platform, verdict_prefix,
 };
 use hgl_ai_proto::{Seat, utc_now_stamp};
 use serde::{Deserialize, Serialize};
@@ -107,7 +107,7 @@ impl Want<'_> {
         format!("{}{}", verdict_prefix(self.repo, self.pr), self.name)
     }
     fn train_slot(&self) -> String {
-        format!("train.build.{}.{}.{}", self.repo, self.pr, self.name)
+        format!("{}{}", train_build_prefix(self.repo, self.pr), self.name)
     }
     fn matches(&self, a: &Asked) -> bool {
         a.head == self.head && a.main == self.main && a.recipe == self.recipe

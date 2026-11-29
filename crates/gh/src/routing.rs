@@ -13,7 +13,7 @@ use crate::exec::{self, Gh};
 use crate::lock::LandLock;
 use crate::table::PrInfo;
 use crate::{Error, Result, Settings, invalid, short, state, verdict};
-pub use checks::{CheckRequest, Judgement, JudgementResult, ready_digest};
+pub use checks::{CheckRequest, Judgement, JudgementEvaluation, JudgementResult, ready_digest};
 
 const CHECKPOINT: &str = "coord.routing";
 const LOCK: &str = "lock.coord.routing";
@@ -292,7 +292,7 @@ impl History {
 }
 
 /// The `Nats-Msg-Id` of what the coordinator sends for the input at `seq`.
-fn routed_id(seq: u64) -> String {
+pub(crate) fn routed_id(seq: u64) -> String {
     format!("coord-routing-{seq}")
 }
 
@@ -1289,6 +1289,8 @@ mod tests {
             verdict: Verdict::Clean,
             evidence: String::new(),
             limitations: String::new(),
+            findings: Vec::new(),
+            disputes: Default::default(),
         };
         for (repo, issue) in [(None, 17), (Some("hgl-compiler".into()), 0), (None, 0)] {
             let mut note = Note::new(

@@ -182,18 +182,24 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     latest request per PR and verdict on the hub, resumes dispatch with the same job ID,
     and waits for queued jobs across invocations. The train checks for merge conflicts
     before dispatching. A stored `not-run` blocks admission or removes the car unless
-    Git confirms a conflict, which follows the merge-only sendback.
+    Git confirms a conflict, which follows the merge-only sendback. Later train passes
+    keep that result for the same head, proposed base and recipe revision.
   - Verdict keys go on facts, never on a note's word (notes are not authenticated,
     hgl-ai#16). On a `landed` or `closed` note, a builder asks GitHub for the pull
-    request's state. It purges that pull request's keys only if GitHub reports it merged
-    or closed; an open one is never purged. About hourly it sweeps keys the hub wrote more
-    than 15 days ago (the hub's write time, never a requester's build id), and the keys of
-    pull requests GitHub reports merged or closed. GitHub is not asked while `hold`
-    holds. A builder where `gh` cannot read GitHub sweeps by age only.
+    request's state. Once GitHub confirms a merge or closure, the builder purges the PR's
+    verdicts and durable train requests. Its hourly sweep also finds PRs with only a
+    request slot, including candidates closed before admission. Only verdict keys expire
+    after 15 days, measured from the hub's write time. While GitHub is on hold or
+    unreachable, request slots stay queued for a later sweep.
   - `hgl-ai build gate REPO PR [--wait] [--timeout DUR]` does the same by hand. It prints
     each verdict for the head on the present `main` and asks for the missing or lost ones.
     `--wait` asks again each 30 s round, up to `--timeout` (default 2h). Exit 0 all pass,
     1 one failed or did not run, 3 still building or missing.
+    After fixing a builder fault that produced `not-run`, start a fresh
+    `hgl-ai build gate REPO PR --wait`. Verify exit 0 and a `pass` for each required
+    platform with the PR head, current `main` SHA and current `r<rev>` in its verdict.
+    For a follower with a different proposed base, let the cars ahead land first. Run
+    the command when the PR is evaluated against current `main`, then rerun the train.
   - Only a `builder` hub user writes verdicts; seat, coordinator and console users are
     refused. `builder run` connects with `[builder] credential` and asks the hub whether
     its user may write verdicts (a probe write), so a bare NKey seed works. A builder

@@ -178,6 +178,8 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
             verdict,
             evidence: "The retry loses a checkpoint.".into(),
             limitations: "Linux".into(),
+            findings: Vec::new(),
+            disputes: Default::default(),
         })
         .unwrap();
         note(Kind::Receipt, &r2, &s.coord_seat, 7, head, &body)

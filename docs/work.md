@@ -84,6 +84,12 @@ findings, and a `done` note.
   resolve it. They land in that order, so `main` only gains a pull request that
   contains every one ahead of it. A car's merge of the car ahead with no conflict carries
   its receipt once the car ahead's head is reachable from `main` (ROLE-11, HPH 2026-11-29).
+  A stored `not-run` blocks the same head, proposed base and recipe on later train passes.
+  After fixing the builder, run `hgl-ai build gate REPO PR --wait`. It targets current
+  `main`. If the proposed base is still the head of a car ahead, let the cars ahead land
+  and retry against current `main`. Verify exit 0 and each platform's `pass` for the
+  required commits and recipe revision (BUILD-15). A removed car needs a newer Ready
+  before `hgl-ai gh train REPO` can admit it again.
   A pull request that fails leaves the train, and the ones behind it are rebuilt: only the
   train tool may reset a car's branch to the head it entered with, and only when the
   branch holds no commit but the train's own merges (HPH 2026-11-29); every other

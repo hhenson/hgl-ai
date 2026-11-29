@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::Bus;
-use hgl_ai_proto::{check_head, utc_stamp};
+use hgl_ai_proto::{ReviewReceipt, check_head, utc_stamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -14,7 +14,9 @@ use crate::landing::LandedMerge;
 use crate::table::parse_time;
 use crate::{Result, Settings, invalid, routing, state};
 
+pub(crate) mod precheck;
 mod report;
+pub use precheck::{index_judgement, report as precheck_report};
 pub use report::post_status;
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +29,14 @@ pub(crate) struct ReviewRecord {
     /// Seconds from the first Ready to the confirmed merge, when a Ready is available.
     pub ready_to_landed: Option<u64>,
     pub dropped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precheck: Option<PrecheckSummary>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PrecheckSummary {
+    rounds: usize,
+    tokens: u64,
 }
 
 impl ReviewRecord {
@@ -145,19 +155,22 @@ fn comment_metrics(
     record.ready_to_landed = ready_at.map(|ready| (merged_at - ready).num_seconds() as u64);
 }
 
-async fn reviewer_turns(
+async fn review_notes(
     bus: &Bus,
     s: &Settings,
     repo: &str,
     pr: u64,
+    tier: Option<u8>,
     merged_at: DateTime<Utc>,
-) -> Result<usize> {
+) -> Result<(usize, Vec<(u64, ReviewReceipt)>)> {
     let hosts = bus.hosts().await?;
     let mut seats = vec![s.controller.clone()];
     if s.coord_seat != s.controller && !s.coord_seat.is_reserved() {
         seats.push(s.coord_seat.clone());
     }
     let mut turns = HashSet::new();
+    let mut receipts = Vec::new();
+    let mut seen = HashSet::new();
     let mut from = 1;
     while let (notes, Some(last)) = bus.read_page(&seats, from, 1000).await? {
         for item in notes {
@@ -166,15 +179,33 @@ async fn reviewer_turns(
                 && note.repo.as_deref() == Some(repo)
                 && before(&note.created_at, merged_at).is_some()
                 && let Some(receipt) = state::routed_receipt(note)
-                && state::reviewer_family_matches(&hosts, &receipt) != Some(false)
             {
+                let controller = note.sender == s.controller;
+                let family = state::reviewer_family_matches(&hosts, &receipt);
+                let original = routing::original(note);
                 // A forwarded receipt has the same identity apart from its recipient.
-                turns.insert(routing::original(note));
+                if !controller && family != Some(false) {
+                    turns.insert(original);
+                }
+                if ((!controller && family == Some(true)) || (controller && tier == Some(1)))
+                    && !(receipt.findings.is_empty() && receipt.disputes.is_empty())
+                    && seen.insert(original)
+                {
+                    receipts.push((item.seq, receipt));
+                }
             }
         }
         from = last + 1;
     }
-    Ok(turns.len())
+    Ok((turns.len(), receipts))
+}
+
+struct LandingReview<'a> {
+    repo: &'a str,
+    pr: u64,
+    merge: &'a LandedMerge,
+    at: DateTime<Utc>,
+    receipts: &'a [(u64, ReviewReceipt)],
 }
 
 pub(crate) async fn landed_line<G: Gh>(
@@ -184,6 +215,7 @@ pub(crate) async fn landed_line<G: Gh>(
     repo: &str,
     pr: u64,
     merge: &LandedMerge,
+    lock: &crate::lock::LandLock,
 ) -> Result<String> {
     let mut record = ReviewRecord {
         tier: merge.review_tier,
@@ -195,13 +227,26 @@ pub(crate) async fn landed_line<G: Gh>(
     let full = s.full(repo);
     let comments = format!("repos/{full}/issues/{pr}/comments?per_page=100");
     let reviews = format!("repos/{full}/pulls/{pr}/reviews?per_page=100");
-    let (comments, reviews, turns) = tokio::try_join!(
+    let (comments, reviews, (turns, receipts)) = tokio::try_join!(
         list(gh, &comments, "PR comments"),
         list(gh, &reviews, "PR reviews"),
-        reviewer_turns(bus, s, repo, pr, at),
+        review_notes(bus, s, repo, pr, merge.review_tier, at),
     )?;
     comment_metrics(s, &comments, &reviews, at, &mut record);
     record.reviewer_turns = turns;
+    let evidence = LandingReview {
+        repo,
+        pr,
+        merge,
+        at,
+        receipts: &receipts,
+    };
+    record.precheck = precheck::landed(gh, s, bus, lock, &evidence)
+        .await?
+        .map(|ledger| PrecheckSummary {
+            rounds: ledger.rounds,
+            tokens: ledger.tokens,
+        });
     Ok(record.line(&utc_stamp(at), repo, pr, merge.merge()))
 }
 
