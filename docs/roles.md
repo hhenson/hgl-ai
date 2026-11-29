@@ -80,20 +80,6 @@ Open decisions are issues in this repository.
   sets one of `tier-1`, `tier-2` or `tier-3` at or above the computed tier, and
   names the deciding paths in its routing comment. A Ready line can suggest a
   tier. Anyone may add `risk-high`. Only the owner removes it.
-- **Review record.** Each landing records the highest PR tier label (or `null`),
-  `batch` (or `null`), `rounds` (mirrored sendbacks), `reviewer_turns` (retained
-  receipts), `bot_rounds` (visible completed reviews), `ready_to_landed` (seconds
-  from the first mirrored Ready, or `null`), and `dropped` (left a batch).
-  Label a defect issue or fix PR `escaped` and reference the landed PR in its
-  title or body. Revert PRs count. The controller's `status post` includes each
-  complete group of 25 recorded landings, by tier, and counts late escapes across
-  retained landings. Batch drop rate uses landings that joined or left a batch.
-- **Review tier adjustments (#195, O6).** A tier 1 escape moves its path to
-  tier 2. A security, landing, state or credentials escape from tier 1 or 2 adds
-  its path to `tier3_paths` immediately. Above one batch drop in three, reduce
-  batch size by one. Below one in ten for two reports, it may rise to five. If
-  tier 2 escapes per PR exceed tier 3's for two reports, pause batching and ask
-  the owner. Only the owner can approve a lower tier for a path.
 - **ROLE-10 — Current main.** A change lands only after its gates ran on the
   `main` it merges onto. When `main` moves, the next candidate is revalidated. A
   branch the gate brings up to date keeps its parent's bot review only where `main`
@@ -146,6 +132,20 @@ Open decisions are issues in this repository.
   follow-up issue (ROLE-13) unless it is P1; a P3 found in a focused re-review is filed
   too and does not hold the pull request (HPH 2026-11-29: "Agree to the review
   changes").
+- **Review record.** Each landing records the highest PR tier label (or `null`),
+  `batch` (or `null`), `rounds` (mirrored sendbacks), `reviewer_turns` (retained
+  receipts), `bot_rounds` (visible completed reviews), `ready_to_landed` (seconds
+  from the first mirrored Ready, or `null`), and `dropped` (left a batch).
+  Label a defect issue or fix PR `escaped` and reference the landed PR in its
+  title or body. Revert PRs count. The controller's `status post` includes each
+  complete group of 25 recorded landings, by tier, and counts late escapes across
+  retained landings. Batch drop rate uses landings that joined or left a batch.
+- **Review tier adjustments (#195, O6).** A tier 1 escape moves its path to
+  tier 2. A security, landing, state or credentials escape from tier 1 or 2 adds
+  its path to `tier3_paths` immediately. Above one batch drop in three, reduce
+  batch size by one. Below one in ten for two reports, it may rise to five. If
+  tier 2 escapes per PR exceed tier 3's for two reports, pause batching and ask
+  the owner. Only the owner can approve a lower tier for a path.
 
 ## 3. Model assignment
 
