@@ -88,6 +88,7 @@ impl Hub {
             ("hub-slack", Role::Slack),
             ("screen", Role::Screen),
             ("screen-rules", Role::ScreenRules),
+            ("precheck-rules", Role::PrecheckRules),
         ] {
             let text = reg.issue(name, role, false).unwrap();
             creds.insert(name, hgl_ai_bus::parse_credential(&text).unwrap().unwrap());
@@ -424,7 +425,7 @@ use async_nats::jetstream::{self, consumer};
 use hgl_ai_install::users::{Target, access_table, local_subject};
 
 /// The user of each role with an account.
-const ROLE_USERS: [(Role, &str); 7] = [
+const ROLE_USERS: [(Role, &str); 8] = [
     (Role::Seat, "build-1"),
     (Role::Coord, "hub-coord"),
     (Role::Builder, "lab1-builder"),
@@ -432,6 +433,7 @@ const ROLE_USERS: [(Role, &str); 7] = [
     (Role::Slack, "hub-slack"),
     (Role::Screen, "screen"),
     (Role::ScreenRules, "screen-rules"),
+    (Role::PrecheckRules, "precheck-rules"),
 ];
 
 /// A NATS subject pattern matches `subject`.
@@ -520,6 +522,9 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
             }
         }
     }
+    let precheck = js.get_key_value(hgl_ai_proto::KV_PRECHECK).await.unwrap();
+    precheck.put("rules", "seed".into()).await.unwrap();
+    precheck.put("counter.seed", "seed".into()).await.unwrap();
     let screen = js.get_key_value(KV_SCREEN).await.unwrap();
     screen.put("rule.seed", "seed".into()).await.unwrap();
     screen.put("log.seed", "seed".into()).await.unwrap();
@@ -626,3 +631,6 @@ mod roles;
 mod screen;
 #[path = "users_live/viewer.rs"]
 mod viewer;
+
+#[path = "users_live/precheck.rs"]
+mod precheck;

@@ -9,6 +9,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod precheck;
 pub mod screen;
 pub mod usage;
 pub use usage::{
@@ -61,6 +62,8 @@ pub const VIEWER_INBOX: &str = "_INBOX_VIEWER";
 pub const VIEWER_STATE_KEYS: [&str; 6] = ["prs", "backlog", "landed.log", "tasks", "mode", "hold"];
 /// The Slack adapter's delivery state and thread mappings.
 pub const KV_SLACK: &str = "HGL_SLACK";
+/// Pre-check rules and counters.
+pub const KV_PRECHECK: &str = "HGL_PRECHECK";
 /// A bucket no hub role may write and every role reads: `doctor` (`hub boundary`) tries a
 /// write there that its role must not have, to detect one that arrives (hgl-ai#146).
 pub const KV_CANARY: &str = "HGL_CANARY";
