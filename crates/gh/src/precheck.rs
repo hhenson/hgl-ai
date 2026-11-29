@@ -89,10 +89,10 @@ pub(crate) async fn evaluate_rules<G: Gh>(
     }
     let pull = gate::fetch_pr(gh, s, repo, pr)
         .await
-        .map_err(|_| invalid("could not read pull request"))?;
+        .map_err(crate::redacted_gh_error("could not read pull request"))?;
     let main = gate::main_head(gh, s, repo)
         .await
-        .map_err(|_| invalid("could not read main"))?;
+        .map_err(crate::redacted_gh_error("could not read main"))?;
     hgl_ai_proto::check_head(&main).map_err(|_| invalid("invalid main head"))?;
     if !pull.head.eq_ignore_ascii_case(head) {
         return Err(invalid("pull request head changed"));
@@ -107,7 +107,9 @@ pub(crate) async fn evaluate_rules<G: Gh>(
             &format!("repos/{full}/issues/{pr}/comments?per_page=100"),
         )
         .await
-        .map_err(|_| invalid("could not read pull request comments"))?;
+        .map_err(crate::redacted_gh_error(
+            "could not read pull request comments",
+        ))?;
         if values.iter().any(|v| {
             v.pointer("/user/login").and_then(|x| x.as_str()).is_none()
                 || v.get("body").and_then(|x| x.as_str()).is_none()
@@ -160,7 +162,7 @@ pub(crate) async fn evaluate_rules<G: Gh>(
         } else {
             let comparison = exec::get(gh, &format!("repos/{full}/compare/{}...{main}", pull.head))
                 .await
-                .map_err(|_| invalid("could not compare head and main"))?;
+                .map_err(crate::redacted_gh_error("could not compare head and main"))?;
             let behind = comparison
                 .get("ahead_by")
                 .and_then(|v| v.as_u64())
@@ -169,7 +171,7 @@ pub(crate) async fn evaluate_rules<G: Gh>(
                 let feature =
                     exec::get(gh, &format!("repos/{full}/compare/{main}...{}", pull.head))
                         .await
-                        .map_err(|_| invalid("could not compare main and head"))?;
+                        .map_err(crate::redacted_gh_error("could not compare main and head"))?;
                 if overlapping_crates(&comparison, &feature, &s.gate_rules(repo).global_paths)? {
                     let names = s.gate_rules(repo).verdicts;
                     let mut passed = !names.is_empty();
@@ -204,7 +206,7 @@ pub(crate) async fn evaluate_rules<G: Gh>(
             true,
         )
         .await
-        .map_err(|_| invalid("could not read review threads"))?;
+        .map_err(crate::redacted_gh_error("could not read review threads"))?;
         if bot_threads_open(&pages, &s.review_bot, &s.note_authors, &pull.head)? {
             findings.push(finding(
                 "PC-6",
@@ -219,14 +221,14 @@ pub(crate) async fn evaluate_rules<G: Gh>(
             "application/vnd.github.v3.diff",
         )
         .await
-        .map_err(|_| invalid("could not read pull request diff"))?;
+        .map_err(crate::redacted_gh_error("could not read pull request diff"))?;
         if diff.len() > 16 * 1024 * 1024 {
             return Err(invalid("pull request diff exceeds pre-check limit"));
         }
         if enabled("PC-4") {
             let raw = exec::get(gh, &format!("repos/{full}/pulls/{pr}"))
                 .await
-                .map_err(|_| invalid("could not read pull request text"))?;
+                .map_err(crate::redacted_gh_error("could not read pull request text"))?;
             if raw
                 .pointer("/head/sha")
                 .and_then(|v| v.as_str())
@@ -273,10 +275,10 @@ pub(crate) async fn evaluate_rules<G: Gh>(
     }
     let latest = gate::fetch_pr(gh, s, repo, pr)
         .await
-        .map_err(|_| invalid("could not recheck pull request"))?;
+        .map_err(crate::redacted_gh_error("could not recheck pull request"))?;
     let latest_main = gate::main_head(gh, s, repo)
         .await
-        .map_err(|_| invalid("could not recheck main"))?;
+        .map_err(crate::redacted_gh_error("could not recheck main"))?;
     if !latest.head.eq_ignore_ascii_case(&pull.head) || !latest_main.eq_ignore_ascii_case(&main) {
         return Err(invalid("head or main changed during pre-check"));
     }

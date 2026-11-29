@@ -292,6 +292,14 @@ fn ready(mut comments: Vec<Comment>, authors: &[String], head: &str) -> Option<C
     selected
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct Obsolete(&'static str);
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct UnusableEvidence(&'static str);
+
 fn invalid(message: &str) -> anyhow::Error {
     anyhow::anyhow!("{message}")
 }
@@ -304,6 +312,9 @@ async fn ready_at(
 ) -> Result<Option<Comment>> {
     let path = format!("repos/{full}/issues/{}/comments?per_page=100", req.pr);
     let raw = gh.read_bounded(&path, true, MAX_RESPONSE).await?;
+    if raw.trim().is_empty() {
+        return Err(invalid("missing judgement comments response"));
+    }
     let mut comments = Vec::new();
     for page in serde_json::Deserializer::from_str(&raw).into_iter::<Vec<Comment>>() {
         comments.extend(page.map_err(|_| invalid("invalid judgement comments from GitHub"))?);
@@ -316,7 +327,6 @@ fn matches_request(revision: &Revision, req: &Request<'_>) -> bool {
     pull.number == req.pr
         && pull.state == "open"
         && pull.base.branch == "main"
-        && pull.base.sha.eq_ignore_ascii_case(&revision.main)
         && pull.head.sha.eq_ignore_ascii_case(req.head)
 }
 
@@ -493,7 +503,7 @@ fn prompt(
          from the input.\n{input}"
     );
     if prompt.len() > MAX_PROMPT {
-        return Err(invalid("judgement prompt exceeds the size limit"));
+        return Err(UnusableEvidence("judgement prompt exceeds the size limit").into());
     }
     Ok(prompt)
 }
@@ -667,22 +677,30 @@ pub(super) async fn evaluate_at(
         return Ok(report);
     }
 
-    let revised = || invalid("PR head, main or trusted Ready changed during judgement pre-check");
+    let revised = || {
+        anyhow::Error::new(Obsolete(
+            "PR head, main or trusted Ready changed during judgement pre-check",
+        ))
+    };
     let original = revision(gh, &full, req.pr).await?;
     if !matches_request(&original, req) {
-        return Err(invalid(
-            "PR head or base does not match the requested head and current main",
-        ));
+        return Err(
+            Obsolete("PR head or base does not match the requested head and current main").into(),
+        );
     }
     let head = original.pull.head.sha.to_ascii_lowercase();
     let main = &original.main;
     if expected.is_some_and(|e| e.main != *main) {
         return Ok(report);
     }
+    if !original.pull.base.sha.eq_ignore_ascii_case(main) {
+        // The separate PR and ref reads can straddle an update to main.
+        return Err(invalid("PR base and main ref disagree"));
+    }
     let compare = format!("repos/{full}/compare/{main}...{head}?per_page=1");
     let Comparison { files } = decode(&gh.read_bounded(&compare, false, MAX_RESPONSE).await?)?;
     if files.len() != original.pull.changed_files || files.iter().any(|f| !f.complete()) {
-        return Err(invalid("incomplete comparison for judgement pre-check"));
+        return Err(UnusableEvidence("incomplete comparison for judgement pre-check").into());
     }
     let evidence: Vec<_> = files
         .iter()
@@ -714,12 +732,12 @@ pub(super) async fn evaluate_at(
     let authors = &settings.note_authors;
     let ready = ready_at(gh, &full, req, authors)
         .await?
-        .ok_or_else(|| invalid("no trusted Ready at the exact head"))?;
+        .ok_or(Obsolete("no trusted Ready at the exact head"))?;
     let body = ready
         .body
         .as_deref()
         .filter(|b| b.len() <= MAX_READY)
-        .ok_or_else(|| invalid("Ready exceeds the judgement size limit"))?;
+        .ok_or(UnusableEvidence("Ready exceeds the judgement size limit"))?;
     if expected.is_some_and(|e| {
         e.ready_comment != ready.id
             || e.ready_digest != hgl_ai_gh::routing::ready_digest(ready.id, body)
@@ -774,14 +792,11 @@ pub(super) async fn evaluate_at(
             }
             lease.confirm("judgement model").await.map_err(lift)?;
             let reply = runner.run(model, &input).await;
-            match snapshot_matches(gh, &full, req, authors, &original, &ready).await {
-                Ok(true) => run.finish(reply, &rules),
-                current => {
-                    run.tokens = reply.tokens;
-                    if matches!(current, Ok(false)) {
-                        run.status = RunStatus::Stale;
-                    }
-                }
+            if snapshot_matches(gh, &full, req, authors, &original, &ready).await? {
+                run.finish(reply, &rules);
+            } else {
+                run.tokens = reply.tokens;
+                run.status = RunStatus::Stale;
             }
             lease.confirm("judgement record").await.map_err(lift)?;
             let value = serde_json::to_string(&run)

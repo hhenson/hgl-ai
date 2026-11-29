@@ -435,7 +435,9 @@ judgement command only records results. A dry run lists seats and applicable rul
 
 `[precheck] bot_wait` defaults to `30m` from the Ready note's timestamp. At the
 deadline or a quota limit, routing proceeds and the review note identifies the
-missing round. A pre-check is independent of review tier and landing receipts.
+missing round. The two-sendback cap still allows time for both checks. If a
+posted sendback names an obsolete main when delivery resumes, the coordinator
+forwards the current Ready to the controller. A pre-check is independent of review tier and landing receipts.
 
 Judgement runs use the current `main` base and full PR head, a Ready from a
 configured note author, and the active and trial judgement rules at one hub

@@ -73,6 +73,8 @@ pub enum Error {
     /// `gh` is missing or not signed in; waiting does not change it.
     #[error("{0}")]
     Auth(String),
+    #[error("GitHub response exceeds the size limit")]
+    ResponseTooLarge,
     #[error("unexpected GitHub response from {what}: {msg}")]
     Response { what: String, msg: String },
     #[error("{0}")]
@@ -95,6 +97,14 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) fn invalid(msg: impl Into<String>) -> Error {
     Error::Invalid(msg.into())
+}
+
+// Keep quota signals actionable without publishing raw GitHub diagnostics.
+pub(crate) fn redacted_gh_error(context: &'static str) -> impl FnOnce(Error) -> Error {
+    move |error| match error {
+        Error::RateLimited(_) => Error::RateLimited(context.into()),
+        _ => invalid(context),
+    }
 }
 
 pub(crate) fn io_err(what: impl Into<String>) -> impl FnOnce(std::io::Error) -> Error {

@@ -109,10 +109,12 @@ pub(super) fn is_precheck_comment(c: &Comment) -> bool {
 }
 
 async fn pages(gh: &impl Gh, path: &str) -> Result<Vec<Value>> {
-    let raw = gh
-        .read_bounded(path, true, 2 * 1024 * 1024)
-        .await
-        .map_err(|_| invalid("could not read bounded pre-check evidence"))?;
+    let raw =
+        gh.read_bounded(path, true, 2 * 1024 * 1024)
+            .await
+            .map_err(crate::redacted_gh_error(
+                "could not read bounded pre-check evidence",
+            ))?;
     let mut items = Vec::new();
     let mut seen = false;
     for page in serde_json::Deserializer::from_str(&raw).into_iter::<Vec<Value>>() {
@@ -244,30 +246,34 @@ fn answers(
     findings: &mut Findings,
     enabled: impl Fn(&str, bool) -> bool,
 ) -> Vec<String> {
+    enum Answer<'a> {
+        Fixed,
+        Disputed(&'a str),
+    }
+
     let mut disputes = Vec::new();
     for (id, prior) in previous {
+        let can_dispute = !prior.mechanical && !findings.get(id).is_some_and(|f| f.mechanical);
         let response = ready.lines().find_map(|line| {
             let tail = line.trim().trim_start_matches("- ").strip_prefix(id)?;
-            let tail = tail.strip_prefix(':').or_else(|| tail.strip_prefix(' '))?;
-            Some(tail.trim())
+            let answer = tail
+                .strip_prefix(':')
+                .or_else(|| tail.strip_prefix(' '))?
+                .trim();
+            if answer
+                .strip_prefix("fixed in ")
+                .is_some_and(|sha| hgl_ai_proto::check_head(sha.trim()).is_ok())
+            {
+                return Some(Answer::Fixed);
+            }
+            let reason = answer.strip_prefix("disputed:")?.trim();
+            (can_dispute && !reason.is_empty()).then_some(Answer::Disputed(reason))
         });
         match response {
-            Some(answer)
-                if answer
-                    .strip_prefix("fixed in ")
-                    .is_some_and(|sha| hgl_ai_proto::check_head(sha.trim()).is_ok()) => {}
-            Some(answer)
-                if !prior.mechanical
-                    && !findings.get(id).is_some_and(|f| f.mechanical)
-                    && answer
-                        .strip_prefix("disputed:")
-                        .is_some_and(|reason| !reason.trim().is_empty()) =>
-            {
+            Some(Answer::Fixed) => {}
+            Some(Answer::Disputed(reason)) => {
                 findings.remove(id);
-                disputes.push(format!(
-                    "{id} disputed: {}",
-                    safe_detail(answer["disputed:".len()..].trim())
-                ));
+                disputes.push(format!("{id} disputed: {}", safe_detail(reason)));
             }
             _ if enabled(id, prior.mechanical) => {
                 findings.entry(id.clone()).or_insert_with(|| Finding {
@@ -301,7 +307,7 @@ impl<G: Gh> Job<'_, G> {
     async fn owner(&self) -> Result<Option<(u64, String)>> {
         let pull = gate::fetch_pr(self.gh, self.s, self.repo, self.pr)
             .await
-            .map_err(|_| invalid("could not recheck pre-check PR"))?;
+            .map_err(crate::redacted_gh_error("could not recheck pre-check PR"))?;
         if pull.state != "open"
             || pull.merged
             || pull.draft
@@ -325,7 +331,7 @@ impl<G: Gh> Job<'_, G> {
     async fn main(&self) -> Result<String> {
         let main = gate::main_head(self.gh, self.s, self.repo)
             .await
-            .map_err(|_| invalid("could not recheck pre-check main"))?;
+            .map_err(crate::redacted_gh_error("could not recheck pre-check main"))?;
         hgl_ai_proto::check_head(&main).map_err(|_| invalid("invalid pre-check main"))?;
         Ok(main)
     }
@@ -400,16 +406,6 @@ impl<G: Gh> Job<'_, G> {
             }
         }
         let (id, ready) = comments.snapshot(s, head, seq);
-        if id == 0
-            && book
-                .rounds
-                .last()
-                .is_some_and(|last| last.seq != seq && last.posted)
-        {
-            // A repeated notification cannot start a second round using the
-            // same mirror cleared by our sendback. Wait for the next mirror.
-            return Ok(comments.withdrawn(s, seq, &item.note.created_at));
-        }
         if id == 0 && comments.withdrawn(s, seq, &item.note.created_at) {
             return Ok(true);
         }
@@ -430,6 +426,11 @@ impl<G: Gh> Job<'_, G> {
             if last.main == main && last.ready == stamp {
                 return self.sendback(&path, &mut book, &mut revision).await;
             }
+            // The posted comment used an older snapshot. Its slot stays charged,
+            // but the current Ready still needs an explicit recipient.
+            if self.owner().await?.is_some() {
+                deliver(bus, lease, seq, None, forward(&s.controller, item)).await?;
+            }
             return Ok(true);
         }
         let request = CheckRequest {
@@ -443,12 +444,14 @@ impl<G: Gh> Job<'_, G> {
             seq,
         };
         if book.waiting_bot.as_ref().is_some_and(|waiting| {
-            waiting.seq == seq && waiting.ready_comment != 0 && waiting.ready_comment != id
+            waiting.seq == seq
+                && id != 0
+                && waiting.ready_comment != 0
+                && waiting.ready_comment != id
         }) {
             return Ok(true);
         }
-        let may_wait = book.rounds.len() < 2
-            && !bot_expired(&item.note, s.precheck_bot_wait, chrono::Utc::now());
+        let may_wait = !bot_expired(&item.note, s.precheck_bot_wait, chrono::Utc::now());
         if may_wait
             && book.waiting_bot.as_ref() == Some(&request)
             && matches!(
@@ -475,7 +478,15 @@ impl<G: Gh> Job<'_, G> {
             })
             .unwrap_or_default();
         if let Some(previous) = book.rounds.last() {
-            disputes.extend(previous.disputes.iter().cloned());
+            for dispute in &previous.disputes {
+                let Some((id, _)) = dispute.split_once(" disputed: ") else {
+                    continue;
+                };
+                if !findings.get(id).is_some_and(|f| f.mechanical) {
+                    findings.remove(id);
+                    disputes.push(dispute.clone());
+                }
+            }
             disputes.sort();
             disputes.dedup();
         }
@@ -501,9 +512,7 @@ impl<G: Gh> Job<'_, G> {
                 BotState::Clean => (),
                 BotState::Findings => bot_findings = true,
                 BotState::Limit => bot_note = Some("Bot round missing (quota limit)."),
-                _ if book.rounds.len() >= 2
-                    || bot_expired(&item.note, s.precheck_bot_wait, chrono::Utc::now()) =>
-                {
+                _ if bot_expired(&item.note, s.precheck_bot_wait, chrono::Utc::now()) => {
                     bot_note = Some("Bot round missing or pending.")
                 }
                 _ => {
@@ -542,7 +551,10 @@ impl<G: Gh> Job<'_, G> {
                 .iter()
                 .any(|i| i.row.repo == repo && i.row.number == pr && i.row.head == head)
         {
-            if self.owner().await?.is_some() && self.main().await? == main {
+            if self.main().await? != main {
+                return Ok(false);
+            }
+            if self.owner().await?.is_some() {
                 deliver(bus, lease, seq, None, forward(&s.controller, item)).await?;
             }
             return Ok(true);
@@ -615,8 +627,7 @@ impl<G: Gh> Job<'_, G> {
                     .check(self.gh, self.bus, self.s, request.clone())
                     .await?
                 {
-                    JudgementResult::Pending if !capped => return Ok(None),
-                    JudgementResult::Pending => (),
+                    JudgementResult::Pending => return Ok(None),
                     JudgementResult::Finished(judged) => {
                         for (rule, detail) in judged {
                             if evaluator.enforces() && active(rules, &rule, false) {
@@ -681,9 +692,9 @@ impl<G: Gh> Job<'_, G> {
         );
         for (rule, f) in &last.findings {
             let answer = if f.mechanical {
-                "fixed in <sha>"
+                "fixed in <full 40-character SHA>"
             } else {
-                "fixed in <sha> or disputed: <reason>"
+                "fixed in <full 40-character SHA> or disputed: <reason>"
             };
             body.push_str(&format!("- {rule}: {} ({answer})\n", f.detail));
         }
@@ -716,7 +727,9 @@ impl<G: Gh> Job<'_, G> {
                 let posted = format!("{}{}", note.body, marker(last.seq));
                 exec::write_json(self.gh, "POST", path, &serde_json::json!({"body":posted}))
                     .await
-                    .map_err(|_| invalid("could not confirm pre-check comment"))?;
+                    .map_err(crate::redacted_gh_error(
+                        "could not confirm pre-check comment",
+                    ))?;
             }
             book.rounds.last_mut().unwrap().posted = true;
             self.save(book, revision).await?;
@@ -724,12 +737,13 @@ impl<G: Gh> Job<'_, G> {
         let delivered = book.rounds.last().unwrap();
         let current = Comments::read(self.gh, path).await?;
         let (id, body) = current.snapshot(self.s, self.head, delivered.seq);
-        if ready_digest(id, body) != delivered.ready
-            || current.withdrawn(self.s, delivered.seq, &self.item.note.created_at)
+        if current.withdrawn(self.s, delivered.seq, &self.item.note.created_at)
             || self.owner().await? != Some((issue, branch))
-            || self.main().await? != book.rounds.last().unwrap().main
         {
             return Ok(true);
+        }
+        if ready_digest(id, body) != delivered.ready || self.main().await? != delivered.main {
+            return Ok(false);
         }
         deliver(self.bus, self.lease, self.item.seq, None, note).await?;
         Ok(true)
@@ -785,6 +799,7 @@ pub(super) async fn drain(
             match job.advance(infos, judgement).await {
                 Ok(true) => (),
                 Ok(false) => continue,
+                Err(e @ crate::Error::RateLimited(_)) => return Err(e),
                 Err(e) => {
                     failed_prs.insert((repo.to_owned(), pr));
                     error = Some(e);
@@ -801,6 +816,24 @@ pub(super) async fn drain(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn checklist_and_short_sha_do_not_mask_a_full_fix_answer() {
+        let previous = Findings::from([(
+            "PC-1".into(),
+            Finding {
+                mechanical: true,
+                detail: String::new(),
+            },
+        )]);
+        let mut findings = Findings::new();
+        let body = format!(
+            "- PC-1 Stale head — tested\n- PC-1 fixed in abc12345\n- PC-1 fixed in {}",
+            "a".repeat(40)
+        );
+        assert!(answers(&previous, &body, &mut findings, |_, _| true).is_empty());
+        assert!(findings.is_empty());
+    }
+
     #[test]
     fn dispute_and_model_details_are_bounded_single_line_and_redacted() {
         for text in [

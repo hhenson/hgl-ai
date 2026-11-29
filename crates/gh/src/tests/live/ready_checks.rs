@@ -93,6 +93,20 @@ impl Flow {
 
 #[derive(Default)]
 struct Judge(AtomicUsize);
+
+struct Pending;
+impl Judgement for Pending {
+    async fn check(
+        &self,
+        _: &impl Gh,
+        _: &Bus,
+        _: &Settings,
+        _: CheckRequest,
+    ) -> crate::Result<JudgementResult> {
+        Ok(JudgementResult::Pending)
+    }
+}
+
 impl Judgement for Judge {
     async fn check(
         &self,
@@ -176,6 +190,12 @@ async fn mechanical_lost_post_race_replay_and_two_round_limit() {
     f.ready("gpt-6.2-astra unit tests passed\nPC-5 disputed: still disagree")
         .await;
     let capped = f.gh(FakeGh::default());
+    f.run(&capped, &Pending).await.unwrap();
+    assert!(f.outputs(seq).await.iter().all(|n| n.kind != Kind::Review));
+    assert!(!capped.calls().iter().any(|c| c.contains("/reviews")));
+    f.run(&capped, &judge).await.unwrap();
+    assert!(f.outputs(seq).await.iter().all(|n| n.kind != Kind::Review));
+    f.settings.precheck_bot_wait = Duration::ZERO;
     f.run(&capped, &judge).await.unwrap();
     let notes = f.outputs(seq).await;
     assert_eq!(notes.iter().filter(|n| n.kind == Kind::Sendback).count(), 2);
@@ -236,8 +256,10 @@ async fn pending_bot_survives_restart_then_routes_with_dispute() {
     let body = post(&gh);
     assert!(body.contains("PC-10") && !body.contains("PC-11"));
     f.comment("fleet", &body);
-    f.ready("unit tests\nPC-10 disputed: the old code covers this")
-        .await;
+    f.ready(
+        "unit tests\n- PC-10 Restart — replay passed\n- PC-10 disputed: the old code covers this",
+    )
+    .await;
     f.comment(
         "foreign",
         &format!("[codex] Ready: alpha#7 at {HEAD}\nPC-10 disputed: foreign text"),
@@ -369,4 +391,146 @@ async fn parked_ready_allows_other_notes_and_requires_the_current_signer() {
     f.comment("testbot", "reached your Codex usage limits");
     f.run(&f.gh(FakeGh::default()), &()).await.unwrap();
     assert_eq!(f.outputs(seq).await.len(), 1);
+}
+
+#[tokio::test]
+async fn lost_post_with_advanced_main_delivers_ready_to_controller_once() {
+    let Some(mut f) = Flow::new(&[("PC-5", "mechanical", "active")]).await else {
+        return;
+    };
+    let seq = f.ready("missing validation").await;
+    let failed = f.gh(FakeGh::default().fail("-X POST", "lost response"));
+    assert!(f.run(&failed, &()).await.is_err());
+    f.comment("fleet", &post(&failed));
+    let recovered = f.gh(FakeGh::default().on(
+        "git/ref/heads/main",
+        &json!({"object":{"sha":"b".repeat(40)}}).to_string(),
+    ));
+    let checkpoint = f.bus.state_get("coord.routing").await.unwrap().unwrap();
+    f.run(&recovered, &()).await.unwrap();
+    f.bus
+        .state_put("coord.routing", &checkpoint.value)
+        .await
+        .unwrap();
+    f.run(&recovered, &()).await.unwrap();
+    assert!(recovered.inputs.lock().unwrap().is_empty());
+    let outputs = f.outputs(seq).await;
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].kind, Kind::Ready);
+    assert_eq!(outputs[0].recipient.as_str(), "controller");
+}
+
+#[tokio::test]
+async fn later_ready_without_a_trusted_mirror_gets_pc1() {
+    let Some(mut f) = Flow::new(&[("PC-1", "mechanical", "active")]).await else {
+        return;
+    };
+    for body in ["first Ready", "second Ready"] {
+        let seq = f.ready(body).await;
+        f.comments.pop();
+        let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
+        f.run(&gh, &()).await.unwrap();
+        let body = post(&gh);
+        assert!(body.contains("PC-1") && body.contains("full 40-character SHA"));
+        f.comment("fleet", &body);
+        let outputs = f.outputs(seq).await;
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].kind, Kind::Sendback);
+    }
+}
+
+#[tokio::test]
+async fn disputed_rule_stays_out_of_outstanding_findings() {
+    let Some(mut f) = Flow::new(&[
+        ("PC-10", "judgement", "active"),
+        ("PC-11", "judgement", "active"),
+    ])
+    .await
+    else {
+        return;
+    };
+    f.settings.precheck_bot_wait = Duration::ZERO;
+    let judge = Judge::default();
+    for body in [
+        "unit tests",
+        "- PC-10 Restart — covered\n- PC-10 disputed: covered by replay",
+    ] {
+        f.ready(body).await;
+        let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
+        f.run(&gh, &judge).await.unwrap();
+        f.comment("fleet", &post(&gh));
+    }
+    let seq = f.ready("unit tests rerun after round two").await;
+    f.run(&f.gh(FakeGh::default()), &judge).await.unwrap();
+    let outputs = f.outputs(seq).await;
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].kind, Kind::Review);
+    assert!(
+        outputs[0]
+            .body
+            .contains("PC-10 disputed: covered by replay")
+    );
+    assert!(!outputs[0].body.contains("- PC-10:"));
+    assert!(outputs[0].body.contains("- PC-11:"));
+}
+
+#[tokio::test]
+async fn rate_limits_preserve_the_hold_signal_without_diagnostics() {
+    let Some(mut f) = Flow::new(&[("PC-5", "mechanical", "active")]).await else {
+        return;
+    };
+    let seq = f.ready("missing validation").await;
+    for endpoint in [
+        "pulls/7",
+        "comments?per_page",
+        "git/ref/heads/main",
+        "-X POST",
+    ] {
+        let gh =
+            f.gh(FakeGh::default().fail(endpoint, "API rate limit exceeded: foreign diagnostic"));
+        let err = f.run(&gh, &()).await.unwrap_err();
+        assert!(matches!(err, crate::Error::RateLimited(_)), "{err}");
+        assert!(!err.to_string().contains("foreign diagnostic"));
+        assert!(f.outputs(seq).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn advancing_main_during_forward_keeps_ready_for_retry() {
+    let Some(mut f) = Flow::new(&[]).await else {
+        return;
+    };
+    let seq = f.ready("unit tests").await;
+    f.run(&f.gh(FakeGh::default()), &()).await.unwrap();
+    let mut host = f
+        .bus
+        .hosts()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.seats.iter().any(|s| s.seat.as_str() == "r1"))
+        .unwrap();
+    host.seats.retain(|s| s.seat.as_str() != "r1");
+    f.bus.host_put(&host).await.unwrap();
+    f.comment("testbot", "reached your Codex usage limits");
+    // Change main on the final check after the planner loses its reviewer.
+    let endpoint = "git/ref/heads/main";
+    let original = json!({"object":{"sha":"a".repeat(40)}}).to_string();
+    let moved = json!({"object":{"sha":"b".repeat(40)}}).to_string();
+    let mut script = FakeGh::default();
+    for _ in 0..4 {
+        script = script.once(endpoint, &original);
+    }
+    let gh = f.gh(script.on(endpoint, &moved));
+    f.run(&gh, &()).await.unwrap();
+    assert_eq!(
+        gh.calls().iter().filter(|c| c.contains(endpoint)).count(),
+        5
+    );
+    assert!(f.outputs(seq).await.is_empty());
+    f.run(&gh, &()).await.unwrap();
+    let outputs = f.outputs(seq).await;
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].kind, Kind::Ready);
+    assert_eq!(outputs[0].recipient.as_str(), "controller");
 }

@@ -121,7 +121,7 @@ struct ScriptedGh {
     change: AtomicBool,
     change_kind: Change,
     change_before_request: bool,
-    fail_fifth_pull: bool,
+    fail_pull: Option<usize>,
 }
 
 impl Gh for ScriptedGh {
@@ -130,7 +130,7 @@ impl Gh for ScriptedGh {
         let changed = self.change.load(SeqCst);
         let stdout = if path.ends_with("/pulls/7") {
             let read = self.reads.fetch_add(1, SeqCst) + 1;
-            if self.fail_fifth_pull && read == 5 {
+            if self.fail_pull == Some(read) {
                 return Ok(Output {
                     ok: false,
                     stderr: "foreign diagnostic".into(),
@@ -260,7 +260,7 @@ async fn judgement_restarts_between_run_records_and_retains_failures() {
     );
 
     let gh = ReadOnly(ScriptedGh {
-        fail_fifth_pull: true,
+        fail_pull: Some(5),
         ..ScriptedGh::default()
     });
     let req = request();
@@ -500,6 +500,29 @@ async fn shadow_request_survives_restart_and_only_enforcing_runs_return_findings
     assert_eq!(gh.0.reads.load(SeqCst), 0);
     let queue = b.state_get("precheck.shadow.17").await.unwrap().unwrap();
     let consumer = Coordinator::for_test(models(&["terra", "hydrogen"]), true, FakeRunner::new());
+    // Fail on initial evidence, then after the model but before recording.
+    // Neither read failure acknowledges the request or poisons the run key.
+    for read in [1, 4] {
+        let transient = ReadOnly(ScriptedGh {
+            fail_pull: Some(read),
+            ..ScriptedGh::default()
+        });
+        consumer.shadow_pass(&transient, &b, &s).await.unwrap();
+        assert_eq!(
+            b.state_get("precheck.shadow.17")
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            queue.revision
+        );
+        assert!(
+            b.state_keys("precheck.judgement.")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     consumer.shadow_pass(&gh, &b, &s).await.unwrap();
     assert!(b.state_get("precheck.shadow.17").await.unwrap().is_none());
     assert_eq!(b.state_keys("precheck.judgement.").await.unwrap().len(), 2);
@@ -508,6 +531,11 @@ async fn shadow_request_survives_restart_and_only_enforcing_runs_return_findings
         .unwrap();
     consumer.shadow_pass(&gh, &b, &s).await.unwrap();
     assert_eq!(b.state_keys("precheck.judgement.").await.unwrap().len(), 2);
+    let mut obsolete = req.clone();
+    obsolete.ready_digest = "0".repeat(64);
+    producer.check(&gh, &b, &s, obsolete).await.unwrap();
+    consumer.shadow_pass(&gh, &b, &s).await.unwrap();
+    assert!(b.state_get("precheck.shadow.17").await.unwrap().is_none());
     let enforcing = Coordinator::for_test(models(&["terra"]), false, FakeRunner::new());
     assert!(
         matches!(enforcing.check(&gh,&b,&s,req).await.unwrap(),JudgementResult::Finished(f) if f.contains_key("PC-10"))

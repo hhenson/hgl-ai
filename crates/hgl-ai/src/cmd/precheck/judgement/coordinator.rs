@@ -9,6 +9,8 @@ use tokio::sync::Notify;
 
 const SHADOW: &str = "precheck.shadow.";
 
+struct RateLimited;
+
 pub(crate) struct Coordinator<R = LocalRunner> {
     models: Vec<Model>,
     shadow: bool,
@@ -46,7 +48,7 @@ impl<R: Runner> Coordinator<R> {
         bus: &Bus,
         s: &Settings,
         request: &CheckRequest,
-    ) -> JudgementResult {
+    ) -> Result<JudgementResult, RateLimited> {
         let result = evaluate::evaluate_at(
             gh,
             bus,
@@ -62,13 +64,21 @@ impl<R: Runner> Coordinator<R> {
             Some(request),
         )
         .await;
-        match result {
-            Ok(report) => report.routing_result(request, self.shadow),
-            Err(_) => {
-                tracing::warn!(pr = request.pr, "judgement unavailable for this Ready");
-                JudgementResult::Finished(Default::default())
-            }
+        let error = match result {
+            Ok(report) => return Ok(report.routing_result(request, self.shadow)),
+            Err(error) => error,
+        };
+        let github = error.downcast_ref::<hgl_ai_gh::Error>();
+        if matches!(github, Some(hgl_ai_gh::Error::RateLimited(_))) {
+            return Err(RateLimited);
         }
+        let unusable = error.is::<evaluate::UnusableEvidence>()
+            || matches!(github, Some(hgl_ai_gh::Error::ResponseTooLarge));
+        if error.is::<evaluate::Obsolete>() || (!self.shadow && unusable) {
+            return Ok(JudgementResult::Finished(Default::default()));
+        }
+        tracing::warn!(pr = request.pr, "judgement unavailable for this Ready");
+        Ok(JudgementResult::Pending)
     }
 
     // Run shadow work outside the routing lease. A process dying after a model
@@ -95,11 +105,13 @@ impl<R: Runner> Coordinator<R> {
             };
             let request: CheckRequest = serde_json::from_str(&entry.value)
                 .map_err(|_| hgl_ai_gh::Error::Invalid("invalid shadow request".into()))?;
-            if matches!(
-                self.evaluate(gh, bus, s, &request).await,
-                JudgementResult::Pending
-            ) {
-                continue;
+            match self.evaluate(gh, bus, s, &request).await {
+                Ok(JudgementResult::Finished(_)) => (),
+                Ok(JudgementResult::Pending) => continue,
+                Err(RateLimited) => {
+                    hgl_ai_gh::coord::hold_shadow_on_rate_limit(gh, bus).await;
+                    return Ok(());
+                }
             }
             match bus.state_update(&key, "", entry.revision).await {
                 Ok(_) | Err(hgl_ai_bus::BusError::Conflict { .. }) => (),
@@ -137,7 +149,12 @@ impl<R: Runner> Judgement for Coordinator<R> {
             return Ok(JudgementResult::Finished(Default::default()));
         }
         if !self.shadow {
-            return Ok(self.evaluate(gh, bus, s, &request).await);
+            return self
+                .evaluate(gh, bus, s, &request)
+                .await
+                .map_err(|RateLimited| {
+                    hgl_ai_gh::Error::RateLimited("reading judgement evidence".into())
+                });
         }
         // A retried Ready may name a newer main or edited Ready. The worker
         // acknowledges only the exact request revision it evaluated.

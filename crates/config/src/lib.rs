@@ -815,6 +815,7 @@ impl Config {
             &self.limits.stale_after,
             &self.limits.turn_timeout,
             &self.limits.failover_cooldown,
+            &self.precheck.bot_wait,
             &self.github.coord_interval,
             &self.github.release.timeout,
         ] {
@@ -1157,6 +1158,15 @@ model = "claude-opus-5-5-high"
             ..Github::default()
         };
         assert_eq!(g.clone_url_for("x"), "/srv/git/x.git");
+    }
+
+    #[test]
+    fn precheck_bot_wait_is_validated() {
+        let mut cfg = Config::new("test");
+        cfg.precheck.bot_wait = "0s".into();
+        cfg.validate().unwrap();
+        cfg.precheck.bot_wait = "bad".into();
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

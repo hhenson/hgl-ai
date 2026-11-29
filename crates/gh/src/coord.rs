@@ -150,6 +150,19 @@ async fn on_rate_limit<G: Gh>(
     v
 }
 
+/// Apply the same coordinator hold when its independent shadow worker is throttled.
+pub async fn hold_shadow_on_rate_limit(gh: &impl Gh, bus: &Bus) {
+    on_rate_limit(
+        gh,
+        Some(bus),
+        None,
+        "shadow judgement",
+        Utc::now(),
+        &mut std::io::sink(),
+    )
+    .await;
+}
+
 /// The backlog round: read every repository's issues, then write `backlog` and the day's
 /// samples (or print them in a dry run). `hold` and `last_rate` follow its allowance.
 async fn backlog_round<G: Gh>(
