@@ -2705,7 +2705,10 @@ mod tests {
         let f = healthy(d.path());
         for (version, level) in [
             ("2.15.3", Level::Ok),
+            ("2.11.8-RC.1", Level::Ok),
+            ("2.11.7+build-1", Level::Ok),
             ("2.11.7", Level::Ok),
+            ("2.11.7-RC.1", Level::Fail),
             ("2.11.6", Level::Fail),
             ("2.10.29", Level::Fail),
         ] {

@@ -451,9 +451,10 @@ it by header order (fixed in 2.11.7). On each server a connection is on, before 
 write there, it checks the server is 2.11.7 or later and that a deliberately stale fenced
 write to `landing.<repo>.p` is refused; taking the lock, or the write, fails when either
 check does. It is a precondition of landings that the hub never goes below 2.11.7 while
-one runs, the same as any other unsupported hub operation; `hgl-ai doctor` fails a hub
-below it (`hub version`). The epoch and probe keys fit wherever a record key does. `landed.log` and
-`main` are global keys, not fenced. `landed.log` gains a line (from a confirmed merge) and
+one runs. Hold landings and wait for active landings to finish before recreating or
+replacing hub stores. `hgl-ai doctor` fails a hub below the floor (`hub version`). The
+epoch and probe keys fit wherever a record key does. `landed.log` and `main` are global
+keys, not fenced. `landed.log` gains a line (from a confirmed merge) and
 is trimmed in one compare-and-set, with nothing written when the line is there. `main` is
 written at the revision read before GitHub was read (a deleted key's included). The hold
 and the lease are checked before each GitHub request for it. A conflict on either reads
