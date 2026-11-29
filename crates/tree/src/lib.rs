@@ -717,7 +717,7 @@ impl Trees {
         if let Some(clone) = &clone {
             let _ = self.git.output(clone, ["worktree", "prune"])?;
             if let Some(b) = deleted
-                && self.has_ref(clone, &format!("refs/heads/{b}"))?
+                && self.has_ref(clone, format!("refs/heads/{b}"))?
             {
                 let out = self.git.output(clone, ["branch", "-D", b])?;
                 if !out.ok {
