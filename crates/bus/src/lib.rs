@@ -43,9 +43,9 @@
 
 pub mod cred;
 mod feed;
+mod startup;
 mod usage;
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -622,17 +622,16 @@ impl Bus {
             .map_err(|e| nats(&format!("opening the inbox of {seat}"), e))?;
         // After a hub restart, CREATE can report the reload time as `created`.
         // INFO refreshes the cached creation time used to skip old broadcasts.
-        let startup_pending = consumer
+        let info = consumer
             .info()
             .await
-            .map_err(|e| nats(&format!("reading the inbox of {seat}"), e))?
-            .num_ack_pending;
+            .map_err(|e| nats(&format!("reading the inbox of {seat}"), e))?;
+        let startup = startup::Startup::new(info.num_ack_pending, info.delivered.stream_sequence);
         Ok(Inbox {
             seat: seat.clone(),
             consumer,
             client: self.client.clone(),
-            startup_pending,
-            startup_seen: HashSet::new(),
+            startup,
         })
     }
 
@@ -1247,15 +1246,28 @@ pub struct Inbox {
     seat: Seat,
     consumer: jetstream::consumer::PullConsumer,
     client: async_nats::Client,
-    startup_pending: usize,
-    startup_seen: HashSet<u64>,
+    startup: startup::Startup,
 }
 
 impl Inbox {
     /// Deliveries already outstanding when this consumer was opened. They can be
     /// temporarily invisible until their acknowledgement timers expire after a crash.
     pub fn startup_pending(&self) -> usize {
-        self.startup_pending
+        self.startup.remaining()
+    }
+
+    /// Reconcile startup state with authoritative consumer progress.
+    pub async fn reconcile_startup(&mut self) -> Result<usize> {
+        if self.startup.remaining() > 0 {
+            let info = self
+                .consumer
+                .info()
+                .await
+                .map_err(|e| nats(&format!("reading the inbox of {}", self.seat), e))?;
+            self.startup
+                .reconcile(info.ack_floor.stream_sequence, info.num_ack_pending);
+        }
+        Ok(self.startup.remaining())
     }
 
     pub fn seat(&self) -> &Seat {
@@ -1326,7 +1338,7 @@ impl Inbox {
                 Err(e) => return Err(nats(&format!("reading the inbox of {}", self.seat), e)),
             };
             received += 1;
-            let startup_info = if self.startup_pending > 0 {
+            let startup_info = if self.startup.remaining() > 0 {
                 let info = msg
                     .info()
                     .map_err(|e| nats("reading message metadata", e))?;
@@ -1337,14 +1349,8 @@ impl Inbox {
             if let Some(d) = self.accept(msg).await? {
                 out.push(d);
             }
-            if let Some((seq, delivered)) = startup_info
-                && self.startup_seen.insert(seq)
-                && delivered > 1
-            {
-                self.startup_pending -= 1;
-                if self.startup_pending == 0 {
-                    self.startup_seen.clear();
-                }
+            if let Some((seq, delivered)) = startup_info {
+                self.startup.observe(seq, delivered);
             }
         }
         Ok(received)

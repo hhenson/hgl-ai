@@ -791,6 +791,13 @@ impl<B: BusApi> Bridge<B> {
                     draining = false;
                 }
                 Ok(ds) => {
+                    if ds.is_empty()
+                        && draining
+                        && inbox.startup_pending() > 0
+                        && let Err(e) = inbox.reconcile_startup().await
+                    {
+                        tracing::warn!(%seat, "reconciling startup deliveries: {e}");
+                    }
                     for d in ds {
                         if tx.send(Some(d)).await.is_err() {
                             return;

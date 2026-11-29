@@ -103,7 +103,8 @@ before hub users takes one shared token until it moves.
   - At shutdown or a lost lease, held and running notes are naked (handed back).
 - **PROTO-9 — Idempotent sends.** Notes normally carry a `Nats-Msg-Id` of
   `<sender>-<created_at>-<sha256(envelope)[0:12]>` over recipient, kind, repo,
-  issue, head, base and body (and `by` and `class` when set), so a retried send is
+  issue, head, base and body (and `by`, `class` and non-normal `priority` when set),
+  so a retried send is
   dropped and no other note is. Coordinator PR alerts use the comparison
   table revision, repository, PR, head and finding as their message ID.
 
