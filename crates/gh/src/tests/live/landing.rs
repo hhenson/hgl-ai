@@ -36,6 +36,7 @@ async fn review_record_survives_a_landing_retry() {
     let b = bus(&h).await;
     let mut s = settings();
     s.repos = vec!["alpha".into()];
+    s.pins.clear();
     let at = chrono::Utc::now() + chrono::Duration::minutes(1);
     let mut pr: serde_json::Value = serde_json::from_str(&fixture("pr-merged.json")).unwrap();
     pr["merged_at"] = serde_json::json!(at.to_rfc3339());
