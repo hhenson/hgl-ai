@@ -437,6 +437,23 @@ lease.
 `gh merge-if-clean` and `gh release watch` hold it from before the gate until
 the merge, `landed.log`, `main` and the `landed` notes are done.
 
+For delegated landings the controller calls the fixed sudo helper with the
+repository, PR, head and main SHA. The landing user runs the gate and owns
+the lease through bookkeeping. After a branch update, it accepts the new head
+only if its ordered parents are the requested head and pinned main and its
+tree matches Git's clean merge. It runs the gate again on that head.
+After the gate passes, it records the intent and reads the owner's latest
+decisive review. An outstanding changes request blocks landing across pushes.
+Otherwise it reuses the owner's approval at this exact head or
+submits an `APPROVE` review with `commit_id` set to the gated head.
+
+Before approval and again before merge it reads the PR head and base branch,
+reads `git/ref/heads/main` independently, and confirms the lease. The merge
+PUT pins the same head and obeys repository rules. An observed racing push
+triggers dismissal of the gate's identified approval for the old commit.
+Only the approval, merge, and dismissal of that stale approval use the
+owner's token. Reads and bookkeeping use the bot.
+
 The landing lock fences the landing record (hgl-ai#123, the fencing design). Taking it
 writes the epoch `landing.<repo>.e`; that write's sequence is the holder's token. A lease
 is bound to the identity of the `HGL_LOCKS` it was taken in, its stream's creation time

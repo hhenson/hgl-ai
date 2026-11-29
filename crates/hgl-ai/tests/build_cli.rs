@@ -1041,6 +1041,122 @@ fn local_build_from_subdirectory_discovers_dirty_checkout() {
     assert_eq!(s["dirty"], true);
 }
 
+#[test]
+fn local_build_selects_integration_by_pr_paths_and_event() {
+    let dir = Scratch::new("path-selection");
+    let src = dir.0.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    git(&src, &["init", "--quiet"]);
+    std::fs::create_dir_all(src.join("integration/nested")).unwrap();
+    let case = "integration/nested/case1.rs";
+    std::fs::write(src.join(case), "fixture").unwrap();
+    git(&src, &["add", case]);
+    git(&src, &["commit", "--quiet", "-m", "base"]);
+    let base = git(&src, &["rev-parse", "HEAD"]);
+    std::fs::create_dir_all(src.join("other/integration/nested")).unwrap();
+    std::fs::write(src.join("other").join(case), "unrelated").unwrap();
+    git(&src, &["add", "other"]);
+    git(&src, &["commit", "--quiet", "-m", "unrelated change"]);
+
+    let recipe = dir.0.join("r.toml");
+    std::fs::write(
+        &recipe,
+        r#"repo = "demo"
+[[step]]
+name = "prepare"
+paths = ["tools/**"]
+run = 'touch "$HGL_AI_BUILD_DIR/prepared"'
+[[step]]
+name = "integration"
+paths = ["integration/**/case?.rs", "Cargo.lock"]
+needs = ["step:prepare"]
+run = 'test -f "$HGL_AI_BUILD_DIR/prepared" && rm "$HGL_AI_BUILD_DIR/prepared"'
+"#,
+    )
+    .unwrap();
+    let run = |event: &str, git_ref: &str, base: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai"));
+        cmd.args(["--json", "build", "run", "demo", "--recipe"])
+            .arg(&recipe)
+            .arg("--build-dir")
+            .arg(dir.0.join("build"))
+            .arg("--log-dir")
+            .arg(dir.0.join("logs"))
+            .current_dir(&src)
+            .env("HGL_AI_CONFIG", dir.0.join("none.toml"))
+            .env_remove("HGL_AI_TASK_DIR")
+            .env_remove("HGL_AI_TURN")
+            .env("GITHUB_EVENT_NAME", event)
+            .env("GITHUB_REF", git_ref)
+            .env("GIT_LITERAL_PATHSPECS", "1");
+        if let Some(base) = base {
+            cmd.args(["--pr-base", base]);
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let unrelated = run("pull_request", "refs/pull/7/merge", Some(&base));
+    assert_eq!(unrelated["status"], "pass");
+    let step = &unrelated["steps"][1];
+    assert_eq!(step["status"], "skipped");
+    assert_eq!(step["selection"], "unrelated");
+    assert!(step.get("log").is_none());
+    assert_eq!(unrelated["steps"][0]["status"], "skipped");
+
+    let missing = "0".repeat(40);
+    for (event, git_ref, pr_base, reason) in [
+        ("push", "refs/tags/v1.0", Some(base.as_str()), "release-tag"),
+        ("push", "refs/heads/main", Some(base.as_str()), "full"),
+        (
+            "workflow_dispatch",
+            "refs/heads/main",
+            Some(base.as_str()),
+            "workflow-dispatch",
+        ),
+        (
+            "schedule",
+            "refs/heads/main",
+            Some(base.as_str()),
+            "nightly",
+        ),
+        ("pull_request", "refs/pull/7/merge", None, "unavailable"),
+        (
+            "pull_request",
+            "refs/pull/7/merge",
+            Some(missing.as_str()),
+            "unavailable",
+        ),
+    ] {
+        let s = run(event, git_ref, pr_base);
+        assert_eq!(s["steps"][1]["status"], "pass");
+        assert_eq!(s["steps"][1]["selection"], reason);
+    }
+
+    // A checkout with uncommitted work cannot use a commit-only comparison.
+    std::fs::write(src.join("scratch"), "dirty").unwrap();
+    let dirty = run("pull_request", "refs/pull/7/merge", Some(&base));
+    assert_eq!(dirty["steps"][1]["status"], "pass");
+    assert_eq!(dirty["steps"][1]["selection"], "unavailable");
+    std::fs::remove_file(src.join("scratch")).unwrap();
+
+    let malformed = run(
+        "pull_request",
+        "refs/pull/7/merge",
+        Some("fixture-sensitive\x1b\n"),
+    );
+    assert_eq!(malformed["steps"][1]["selection"], "unavailable");
+    assert!(!malformed.to_string().contains("fixture-sensitive"));
+
+    // A move out of the matching directory changes its old path.
+    git(&src, &["mv", case, "moved.rs"]);
+    git(&src, &["commit", "--quiet", "-m", "move matching file"]);
+    let matched = run("pull_request", "refs/pull/7/merge", Some(&base));
+    assert_eq!(matched["steps"][0]["selection"], "required");
+    assert_eq!(matched["steps"][1]["status"], "pass");
+    assert_eq!(matched["steps"][1]["selection"], "matched");
+}
+
 /// Carbon's finding 10 on #12: a range in an XML report is read from that report, which
 /// the summary names.
 #[test]

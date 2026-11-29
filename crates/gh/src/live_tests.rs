@@ -124,6 +124,12 @@ const MERGED_ASYNC: &str = "{\"status\":\"merged\",\"details\":{\"message\":\"me
 /// A scripted GitHub under which the gate merges `alpha#7` at `HEAD`.
 fn mergeable() -> FakeGh {
     FakeGh::default()
+        .approved_landing(
+            "hhenson/alpha",
+            HEAD,
+            "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            &fixture("pr-open.json"),
+        )
         .on("pulls/7/merge-async", MERGED_ASYNC)
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on(
@@ -200,6 +206,7 @@ impl Before {
 }
 
 impl crate::exec::Gh for Before {
+    crate::exec::fake::scripted_landing!();
     async fn exec(
         &self,
         args: Vec<String>,
@@ -286,6 +293,12 @@ async fn authored_and_reviewed(b: &Bus) {
 fn entry_reads_gh(open: usize, after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
     let main = "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}";
     let mut gh = FakeGh::default()
+        .approved_landing(
+            "hhenson/alpha",
+            HEAD,
+            "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            &fixture("pr-open.json"),
+        )
         .on("pulls/7/merge-async", MERGED_ASYNC)
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on(
@@ -579,6 +592,7 @@ async fn bot_limit_row(b: &Bus, n: u64) {
 }
 
 impl crate::exec::Gh for Racing {
+    crate::exec::fake::scripted_landing!();
     async fn exec(
         &self,
         args: Vec<String>,
@@ -623,5 +637,7 @@ mod retarget;
 mod routing;
 #[path = "tests/live/table.rs"]
 mod table;
+#[path = "tests/live/tiers.rs"]
+mod tiers;
 #[path = "tests/live/train.rs"]
 mod train;

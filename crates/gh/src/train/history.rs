@@ -18,7 +18,7 @@ pub async fn predict(url: &str, head: &str, ahead: &str) -> Result<Prediction> {
     predict_with_token(url, head, ahead, None).await
 }
 
-pub(super) async fn predict_with_token(
+pub(crate) async fn predict_with_token(
     url: &str,
     head: &str,
     ahead: &str,

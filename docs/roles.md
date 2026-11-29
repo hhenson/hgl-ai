@@ -76,14 +76,15 @@ Open decisions are issues in this repository.
 - **ROLE-9 — Exact head.** Every receipt and verdict binds one 40-character
   head. A new commit requires fresh verdicts and a fresh receipt unless ROLE-11
   carries the receipt.
-- **Review routing for hgl-ai.** The controller runs `hgl-ai gh tier REPO PR HEAD`,
-  sets one of `tier-1`, `tier-2` or `tier-3` at or above the computed tier, and
-  names the deciding paths in its routing comment. A Ready line can suggest a
-  tier. `gh land` and `gh merge-if-clean` recompute the minimum at the head
+- **Review routing for hgl-ai.** At each mirrored Ready, the coordinator
+  computes the minimum review tier at that head and updates the PR's `tier-N`
+  label, preserving a higher tier. The controller uses `hgl-ai gh tier REPO PR HEAD`
+  to name the deciding paths in its routing comment. A Ready line can suggest
+  a tier. `gh land` and `gh merge-if-clean` recompute the minimum at the head
   being landed and require a tier label at or above it. The highest label
-  governs. Anyone may add `risk-high` to raise the minimum to tier 3. Only the
-  owner's removal in GitHub's label history clears that minimum on the PR or
-  an associated issue.
+  governs. Anyone may add `risk-high` to raise the minimum to tier 3. Only
+  the owner's removal in GitHub's label history clears that minimum on the PR
+  or an associated issue.
 - **ROLE-10 — Current main.** A change lands only after its gates ran on the
   `main` it merges onto. When `main` moves, the next candidate is revalidated. A
   branch the gate brings up to date keeps its parent's bot review only where `main`
@@ -114,8 +115,8 @@ Open decisions are issues in this repository.
   no author and needs none. An agent never reviews work it wrote, paired on or
   coordinated. When a receipt is required, the change waits for another family.
   Failover preserves access to an independent family (PROTO-17).
-- **ROLE-20 — Checks.** The merge bypasses the rulesets, so `gh land` and
-  `gh merge-if-clean` judge GitHub's checks (check runs and commit statuses) themselves.
+- **ROLE-20 — Checks.** `gh land` and `gh merge-if-clean` judge check runs and commit
+  statuses before approving the head. GitHub enforces its rules at merge time.
   A merge needs: GitHub computed the pull request `mergeable`; no check failed; every
   check in `[github.gate.<repo>] checks` is present and passed; every other check present
   is done and passed, apart from the `relax_optional` ones where the relaxation applies;

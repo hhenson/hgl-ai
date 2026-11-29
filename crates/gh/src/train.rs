@@ -255,7 +255,8 @@ impl BuildPosition<'_> {
 impl<G: crate::exec::Gh> GateAdapter<'_, G> {
     async fn evaluate(&self, number: u64, head: &str, base: &str) -> Result<crate::gate::Outcome> {
         let pr = crate::gate::fetch_pr(self.gh, self.settings, self.repo, number).await?;
-        crate::gate::evaluate_train(
+        // Keep the gate's large future off the train driver's worker stack.
+        Box::pin(crate::gate::evaluate_train(
             self.gh,
             self.settings,
             self.bus,
@@ -268,7 +269,7 @@ impl<G: crate::exec::Gh> GateAdapter<'_, G> {
                 url: self.url,
             },
             self.builds,
-        )
+        ))
         .await
     }
 }

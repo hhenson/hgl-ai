@@ -917,6 +917,7 @@ impl Ssh {
             }
             Some(code) => Ok(Out {
                 ok: code == 0,
+                code: Some(code),
                 stdout: String::from_utf8_lossy(&out).into_owned(),
                 stderr: String::from_utf8_lossy(&err).into_owned(),
             }),
@@ -1053,9 +1054,6 @@ impl HostOps for Ssh {
         Ok(Box::new(l))
     }
 
-    fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
-        self.exec(&self.dialect.git(cwd, args), GIT_TIMEOUT)
-    }
     fn exists(&self, path: &str) -> Result<bool, HostError> {
         Ok(self.exec(&self.dialect.exists(path), SHORT)?.ok)
     }
@@ -1102,6 +1100,10 @@ impl Executor for Ssh {
 
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
         Ok(self.exec(&self.dialect.has_tool(tool), SHORT)?.ok)
+    }
+
+    fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
+        self.exec(&self.dialect.git(cwd, args), GIT_TIMEOUT)
     }
 
     fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep> {

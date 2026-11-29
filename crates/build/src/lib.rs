@@ -10,6 +10,7 @@ pub mod log;
 pub mod parse;
 pub mod recipe;
 pub mod request;
+mod selection;
 pub mod service;
 pub mod store;
 pub mod summary;

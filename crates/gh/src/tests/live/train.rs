@@ -23,8 +23,23 @@ async fn parked_builder(r: &GateRig) -> BuilderRecord {
     builder
 }
 
-#[tokio::test]
-async fn conflicting_train_pair_skips_build_and_resumes_sendback_after_not_run() {
+#[test]
+fn conflicting_train_pair_skips_build_and_resumes_sendback_after_not_run() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(conflicting_train_pair());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn conflicting_train_pair() {
     use serde_json::{Value, json};
 
     let Some(r) = GateRig::start(false).await else {
