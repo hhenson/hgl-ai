@@ -108,8 +108,8 @@ struct PullHistory {
     receipts: BTreeMap<(String, Seat), (u64, Verdict)>,
     sendbacks: BTreeSet<String>,
     earlier: BTreeMap<Seat, EarlierReview>,
-    /// The latest review request, at a head the pull request has left, still without
-    /// a receipt: a `ready` at the new head retargets it.
+    /// The latest review request still without a receipt at the previously reviewed
+    /// head, which the pull request has left: a `ready` at the new head retargets it.
     outstanding: Option<(Seat, String)>,
     sent_back: bool,
 }
@@ -200,12 +200,22 @@ impl History {
                 continue;
             };
             let head = &pull.pr.row.head;
-            past.outstanding = past
+            // A second opinion answered later must not hide the review still out.
+            let previous = past
                 .reviews
                 .iter()
+                .filter(|(review, _)| &review.0 != head)
                 .max_by_key(|(_, seq)| **seq)
-                .filter(|(review, _)| &review.0 != head && !past.receipts.contains_key(*review))
-                .map(|((sha, seat), _)| (seat.clone(), sha.clone()));
+                .map(|(review, _)| review.0.clone());
+            past.outstanding = previous.and_then(|previous| {
+                past.reviews
+                    .iter()
+                    .filter(|(review, _)| {
+                        review.0 == previous && !past.receipts.contains_key(*review)
+                    })
+                    .max_by_key(|(_, seq)| **seq)
+                    .map(|((sha, seat), _)| (seat.clone(), sha.clone()))
+            });
             past.receipts.retain(|(sha, seat), (seq, verdict)| {
                 if sha == head {
                     return true;
@@ -276,6 +286,10 @@ enum Action {
     /// confirms it, with a digest line.
     Superseded {
         pr: u64,
+        /// The branch a `ready` was matched through; GitHub must still have the pull
+        /// request open on it.
+        #[serde(default)]
+        branch: Option<String>,
     },
     Sendback {
         pr: u64,
@@ -384,9 +398,10 @@ impl Facts<'_> {
     }
 
     /// A note naming exactly one routed pull request whose head has moved on. A receipt
-    /// names its pull request; a `ready` must come from the implementor tree on the pull
-    /// request's branch, so a new pull request missing from the batch is not mistaken
-    /// for an old one.
+    /// names its pull request. A `ready` must come from the sender's implementor tree on
+    /// the pull request's branch, and the pull request or that tree must be the task the
+    /// note names, so a new pull request missing from the batch is not mistaken for an
+    /// old one.
     fn superseded(&self, n: &Note, key: &TaskKey, head: &str) -> Action {
         let receipt = match n.kind {
             Kind::Ready => None,
@@ -402,16 +417,21 @@ impl Facts<'_> {
                 && if let Some(r) = &receipt {
                     p.number() == r.pr && r.head == head
                 } else {
+                    let named = p.number() == key.issue || p.issue == key.issue;
                     self.trees.iter().any(|t| {
                         !t.review
                             && t.seat == n.sender
                             && t.task.repo == key.repo
                             && t.branch.as_deref() == Some(&p.pr.branch)
+                            && (named || t.task.issue == key.issue)
                     })
                 }
         });
         match (same.next(), same.next()) {
-            (Some(p), None) if p.pr.row.head != head => Action::Superseded { pr: p.number() },
+            (Some(p), None) if p.pr.row.head != head => Action::Superseded {
+                pr: p.number(),
+                branch: receipt.is_none().then(|| p.pr.branch.clone()),
+            },
             _ => self.forward(),
         }
     }
@@ -851,33 +871,47 @@ async fn execute<G: Gh>(
                 head,
             );
             let mut sendback = routed_note(&owner.seat, n, Kind::Sendback, owner.task.issue, body);
-            if check_note(&sendback).is_ok()
-                && comment(gh, s, lease, item, *pr, &sendback.body).await?
-                && let Some(owner) =
-                    state::current_implementor(&bus.trees().await?, repo, branch, *issue)
-            {
-                sendback.recipient.clone_from(&owner.seat);
-                sendback.issue = owner.task.issue;
-                line = Some(sendback_line(&sendback, *pr));
-                sendback
+            let posting = if check_note(&sendback).is_ok() {
+                comment(gh, s, lease, item, *pr, branch, &sendback.body).await?
             } else {
-                line = None;
-                forward(fallback, item)
+                Posting::Refused
+            };
+            match posting {
+                // The push answers the findings: the receipt is superseded, as above.
+                Posting::Moved(to) if automatic(s, repo) => {
+                    return Ok((Some(superseded_line(n, *pr, &to)), None));
+                }
+                Posting::Posted => {
+                    if let Some(owner) =
+                        state::current_implementor(&bus.trees().await?, repo, branch, *issue)
+                    {
+                        sendback.recipient.clone_from(&owner.seat);
+                        sendback.issue = owner.task.issue;
+                        line = Some(sendback_line(&sendback, *pr));
+                        sendback
+                    } else {
+                        line = None;
+                        forward(fallback, item)
+                    }
+                }
+                Posting::Moved(_) | Posting::Refused => {
+                    line = None;
+                    forward(fallback, item)
+                }
             }
         }
-        Action::Superseded { pr } => {
-            // The batch may predate the note: drop it only if GitHub has moved on too.
-            let current = crate::gate::fetch_pr(gh, s, repo, *pr).await?;
-            if current.head == head {
-                return deliver(bus, lease, item.seq, None, forward(&s.controller, item)).await;
+        Action::Superseded { pr, branch } => {
+            // The batch may predate the note, the pull request may have closed for a
+            // replacement on its branch, or the pool may have gone since the plan (a
+            // replayed outbox): drop the note only if GitHub has the same open pull
+            // request at another head and the repository still routes automatically.
+            if automatic(s, repo) {
+                let current = crate::gate::fetch_pr(gh, s, repo, *pr).await?;
+                if moved_on(&current, head, branch.as_deref()) {
+                    return Ok((Some(superseded_line(n, *pr, &current.head)), None));
+                }
             }
-            let line = format!(
-                "{repo}#{pr} at {head} → dropped {} from {}: superseded by {}",
-                n.kind,
-                n.sender,
-                short(&current.head)
-            );
-            return Ok((Some(line), None));
+            return deliver(bus, lease, item.seq, None, forward(&s.controller, item)).await;
         }
         Action::Candidate { .. } | Action::AlreadyRouted => return Ok((line, None)),
     };
@@ -911,6 +945,43 @@ fn sendback_line(note: &Note, pr: u64) -> String {
         note.head.as_deref().unwrap_or(""),
         note.recipient
     )
+}
+
+fn superseded_line(n: &Note, pr: u64, current: &str) -> String {
+    format!(
+        "{}#{pr} at {} → dropped {} from {}: superseded by {}",
+        n.repo.as_deref().unwrap_or(""),
+        n.head.as_deref().unwrap_or(""),
+        n.kind,
+        n.sender,
+        short(current)
+    )
+}
+
+/// Whether the repository's pool still routes notes automatically, as `plan` requires.
+fn automatic(s: &Settings, repo: &str) -> bool {
+    s.review_pools
+        .get(repo)
+        .is_some_and(|p| p.automatic(repo, &s.spec_repos))
+}
+
+/// The same open pull request into `main`, on `branch` when one is given, at a head
+/// other than `head`.
+fn moved_on(current: &crate::gate::Pr, head: &str, branch: Option<&str>) -> bool {
+    current.head != head
+        && current.state == "open"
+        && !current.merged
+        && current.base == "main"
+        && branch.is_none_or(|b| current.branch == b)
+}
+
+/// What became of a coordinator sendback comment.
+enum Posting {
+    Posted,
+    /// GitHub has the same open pull request at this other head and no comment was
+    /// posted.
+    Moved(String),
+    Refused,
 }
 
 fn forward(to: &Seat, item: &StreamNote) -> Note {
@@ -947,8 +1018,9 @@ async fn comment<G: Gh>(
     lease: &mut Lease,
     item: &StreamNote,
     pr: u64,
+    branch: &str,
     body: &str,
-) -> Result<bool> {
+) -> Result<Posting> {
     let repo = item
         .note
         .repo
@@ -959,7 +1031,7 @@ async fn comment<G: Gh>(
     let marker = format!("<!-- hgl-ai coordinator sendback {head} {} -->", item.seq);
     let posted = format!("{body}\n{marker}\n");
     if posted.len() > 65_536 {
-        return Ok(false);
+        return Ok(Posting::Refused);
     }
     let comments = exec::get_list(gh, &format!("{path}?per_page=100")).await?;
     let already_posted = comments.iter().any(|c| {
@@ -973,28 +1045,32 @@ async fn comment<G: Gh>(
             .map(Comment::from_rest)
             .any(|c| bot::note_state(&[c]) == Some(NoteState::Sendback))
     {
-        return Ok(false);
+        return Ok(Posting::Refused);
     }
     let current = crate::gate::fetch_pr(gh, s, repo, pr).await?;
+    // A comment already posted at this head stays with the controller.
+    if !already_posted && moved_on(&current, head, Some(branch)) {
+        return Ok(Posting::Moved(current.head));
+    }
     if current.head != head
         || current.state != "open"
         || current.merged
         || current.draft
         || current.base != "main"
     {
-        return Ok(false);
+        return Ok(Posting::Refused);
     }
     if already_posted {
-        return Ok(true);
+        return Ok(Posting::Posted);
     }
     lease.refresh().await?;
     match exec::write_json(gh, "POST", &path, &serde_json::json!({"body": posted})).await {
-        Ok(_) => Ok(true),
+        Ok(_) => Ok(Posting::Posted),
         Err(Error::Command { msg, .. }) if msg.contains("HTTP 403") || msg.contains("HTTP 404") => {
             tracing::warn!(
                 "{repo}#{pr}: coordinator cannot comment ({msg}); forwarding the findings"
             );
-            Ok(false)
+            Ok(Posting::Refused)
         }
         Err(e) => Err(e),
     }
@@ -1095,6 +1171,177 @@ mod tests {
         check_note(&ready).unwrap();
         assert!(redirect(&g, &mut ready).is_err());
         assert_eq!(ready.recipient.as_str(), "controller");
+    }
+
+    /// Facts for repository `alpha` with pool r1 (claude), r2 (gemini) and one batch of
+    /// pull requests `(number, head, branch)`; w1 (gpt) holds a tree per `(task, branch)`.
+    fn facts<'a>(
+        settings: &'a mut Settings,
+        infos: &'a mut Vec<PrInfo>,
+        pulls: &[(u64, &str, &str)],
+        trees: &[(u64, &str)],
+    ) -> Facts<'a> {
+        use hgl_ai_config::ReviewPool;
+        use hgl_ai_proto::{Runtime, SeatRecord, utc_now_stamp};
+        let seat = |s| Seat::new(s).unwrap();
+        settings.repos = vec!["alpha".into()];
+        settings.review_pools.insert(
+            "alpha".into(),
+            ReviewPool {
+                seats: vec![seat("r1"), seat("r2")],
+                manual: false,
+            },
+        );
+        let nodes: Vec<_> = pulls
+            .iter()
+            .map(|(number, head, branch)| {
+                serde_json::json!({"number": number, "headRefOid": head,
+                    "headRefName": branch, "baseRefName": "main"})
+            })
+            .collect();
+        *infos = crate::table::parse_batch(
+            &serde_json::json!({"data": {
+                "rateLimit": {"remaining": 1000},
+                "r0": {"pullRequests": {"nodes": nodes}}
+            }}),
+            &settings.repos,
+            "bot",
+            "",
+        )
+        .unwrap()
+        .0;
+        let settings: &'a Settings = settings;
+        let pulls = infos
+            .iter()
+            .map(|pr| Pull {
+                pr,
+                issue: state::issue_from_branch(&pr.branch, &settings.branch_prefix)
+                    .unwrap_or(pr.row.number),
+            })
+            .collect();
+        let hosts = vec![HostRecord {
+            host: "test".into(),
+            seats: [("r1", Family::Claude), ("r2", Family::Gemini)]
+                .into_iter()
+                .map(|(name, family)| SeatRecord {
+                    seat: seat(name),
+                    role: Role::Reviewer,
+                    runtime: Runtime::Agy,
+                    family,
+                    model: family.to_string(),
+                })
+                .collect(),
+            memcap_gb: 64,
+            work_root_free_gb: 200,
+            updated_at: utc_now_stamp(),
+        }];
+        let trees = trees
+            .iter()
+            .map(|(issue, branch)| TreeRecord {
+                host: "test".into(),
+                seat: seat("w1"),
+                task: TaskKey {
+                    repo: "alpha".into(),
+                    issue: *issue,
+                },
+                review: false,
+                path: "tree".into(),
+                branch: Some((*branch).into()),
+                created_at: utc_now_stamp(),
+                size_bytes: 0,
+                families: vec![Family::Gpt],
+                class: None,
+                class_seq: None,
+                seq: Some(1),
+                handoff_seq: Some(1),
+            })
+            .collect();
+        Facts {
+            settings,
+            pulls,
+            hosts,
+            trees,
+            history: History::default(),
+        }
+    }
+
+    fn ready(issue: u64, head: &str) -> Note {
+        let mut n = Note::new(
+            Seat::new("w1").unwrap(),
+            Seat::new("coord").unwrap(),
+            Kind::Ready,
+            "Ready",
+        );
+        n.repo = Some("alpha".into());
+        n.issue = issue;
+        n.head = Some(head.into());
+        n
+    }
+
+    /// hgl-ai#219 r6: a seat holding the tree of an old pull request sends a `ready` for
+    /// another task whose pull request the batch does not have yet.
+    #[test]
+    fn superseded_ready_must_name_the_pull_requests_task() {
+        let (old, new) = ("a".repeat(40), "b".repeat(40));
+        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+        let f = facts(
+            &mut s,
+            &mut infos,
+            &[(7, &new, "codex/q980-fix")],
+            &[(980, "codex/q980-fix"), (999, "codex/q999-next")],
+        );
+        assert!(matches!(
+            f.plan(&ready(999, &"c".repeat(40))),
+            Action::Forward { to } if to.as_str() == "controller"
+        ));
+        // The task, or the pull request's number, named: superseded on its branch.
+        for issue in [980, 7] {
+            assert!(matches!(
+                f.plan(&ready(issue, &old)),
+                Action::Superseded { pr: 7, branch: Some(b) } if b == "codex/q980-fix"
+            ));
+        }
+    }
+
+    /// hgl-ai#219 r6: r2's second opinion, answered after r1's review was requested,
+    /// must not hide r1's review still out at the previous head.
+    #[test]
+    fn retarget_picks_the_review_still_out_at_the_previous_head() {
+        let (old, new) = ("a".repeat(40), "b".repeat(40));
+        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+        let mut f = facts(
+            &mut s,
+            &mut infos,
+            &[(7, &new, "codex/q980-fix")],
+            &[(980, "codex/q980-fix")],
+        );
+        let (r1, r2) = (Seat::new("r1").unwrap(), Seat::new("r2").unwrap());
+        let key = TaskKey {
+            repo: "alpha".into(),
+            issue: 7,
+        };
+        let past = f.history.pulls.entry(key.clone()).or_default();
+        past.reviews.insert((old.clone(), r1.clone()), 10);
+        past.reviews.insert((old.clone(), r2.clone()), 11);
+        past.receipts
+            .insert((old.clone(), r2.clone()), (12, Verdict::Clean));
+        f.history.keep_current(&f.pulls);
+        assert_eq!(
+            f.history.pulls[&key].outstanding,
+            Some((r1.clone(), old.clone()))
+        );
+        match f.plan(&ready(980, &new)) {
+            Action::Review {
+                pr: 7,
+                to,
+                retargets,
+                ..
+            } => {
+                assert_eq!(to, r1);
+                assert_eq!(retargets, Some((r1, old)));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

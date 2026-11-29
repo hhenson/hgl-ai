@@ -2863,7 +2863,11 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
         .unwrap();
         note(Kind::Receipt, &r1, "alpha", 7, head, &body)
     };
-    let at = |head: &str| fixture("pr-open.json").replace(HEAD, head);
+    let at = |head: &str| {
+        fixture("pr-open.json")
+            .replace(HEAD, head)
+            .replace("codex/980-format-patterns", "codex/q980-fix")
+    };
     let everyone = [r1.clone(), r2.clone(), w1.clone(), s.controller.clone()];
     let after = |from| {
         let b = &b;
@@ -3009,6 +3013,69 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert_eq!(notes[0].note, other);
     assert!(no_gh.calls().is_empty());
+
+    // r6: #7 closed and a replacement opened on its branch, which the batch still lacks.
+    // GitHub has #7 closed at its old head: the replacement's ready goes to the
+    // controller as sent.
+    let closed = at(&newer).replace("\"state\": \"open\"", "\"state\": \"closed\"");
+    assert_ne!(closed, at(&newer));
+    let gh = FakeGh::default().on("pulls/7", &closed);
+    let mut replacement = ready("alpha", &"e".repeat(40));
+    let seq = b.send(&replacement).await.unwrap().seq;
+    crate::routing::round(&gh, &s, &b, &read(&newer))
+        .await
+        .unwrap();
+    replacement.recipient = s.controller.clone();
+    let notes = after(seq).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].note, replacement);
+    assert_eq!(gh.calls().len(), 1);
+
+    // r6: findings at the batch's head, but the sendback check finds a push: the receipt
+    // is dropped as superseded, with no comment and nothing for the implementor.
+    let gh = FakeGh::default()
+        .on("comments?per_page", "[]")
+        .on("pulls/7", &at(&latest));
+    let seq = b.send(&receipt(&newer)).await.unwrap().seq;
+    crate::routing::round(&gh, &s, &b, &read(&newer))
+        .await
+        .unwrap();
+    let notes = after(seq).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].note.kind, Kind::Note);
+    assert!(
+        notes[0].note.body.contains(&format!(
+            "alpha#7 at {newer} → dropped receipt from r1: superseded by {}",
+            &latest[..8]
+        )),
+        "{}",
+        notes[0].note.body
+    );
+    assert_eq!(posts(&gh, "comments"), 0);
+    assert_eq!(gh.calls().len(), 2);
+
+    // r6: the confirming read fails and leaves the drop in the outbox; the pool is then
+    // removed. The replay forwards the receipt as sent, without reading GitHub.
+    let failing = FakeGh::default().push_fail_once("pulls/7", "HTTP 502: Bad Gateway");
+    let mut late = receipt(&new);
+    let seq = b.send(&late).await.unwrap().seq;
+    assert!(
+        crate::routing::round(&failing, &s, &b, &read(&newer))
+            .await
+            .is_err()
+    );
+    assert!(after(seq).await.is_empty());
+    let mut manual = s.clone();
+    manual.review_pools.remove("alpha");
+    let gh = FakeGh::default().on("pulls/7", &at(&latest));
+    crate::routing::round(&gh, &manual, &b, &read(&newer))
+        .await
+        .unwrap();
+    late.recipient = s.controller.clone();
+    let notes = after(seq).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].note, late);
+    assert!(gh.calls().is_empty());
 }
 
 #[tokio::test]
