@@ -548,14 +548,12 @@ async fn live_screen_recovers_a_dead_lease_and_naks_on_shutdown_or_lease_loss() 
         ));
 
         let mut intake = admin.shadow_inbox(&controller).await.unwrap();
-        let check_blocked = tokio::time::timeout(
-            Duration::from_secs(1),
-            intake.next_shadow(Duration::from_millis(100)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(check_blocked.is_none());
+        let check_blocked =
+            tokio::time::timeout(Duration::from_secs(2), intake.fetch(1, Duration::ZERO))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(check_blocked.is_empty());
         let replacement = if lease_loss {
             let held = holder::holder(&bridge.cfg.host, &bridge.host_id, "bridge");
             Some(
@@ -574,9 +572,10 @@ async fn live_screen_recovers_a_dead_lease_and_naks_on_shutdown_or_lease_loss() 
             .unwrap();
         assert_eq!(end.is_err(), lease_loss);
         let retried = intake
-            .next_shadow(Duration::from_secs(2))
+            .fetch(1, Duration::from_secs(2))
             .await
             .unwrap()
+            .pop()
             .unwrap();
         assert_eq!((retried.seq, retried.delivered), (seq, 2));
         assert!(admin.screen_log_get(seq).await.unwrap().is_none());

@@ -225,11 +225,11 @@ pub fn check_head(h: &str) -> Result<(), ProtoError> {
 }
 
 macro_rules! string_enum {
-    ($(#[$m:meta])* $name:ident, $what:literal, { $($var:ident => $s:literal),+ $(,)? }) => {
+    ($(#[$m:meta])* $name:ident, $what:literal, { $($(#[$vm:meta])* $var:ident => $s:literal),+ $(,)? }) => {
         $(#[$m])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
         #[serde(rename_all = "lowercase")]
-        pub enum $name { $($var),+ }
+        pub enum $name { $($(#[$vm])* $var),+ }
         impl $name {
             pub const ALL: &'static [$name] = &[$($name::$var),+];
             pub fn as_str(self) -> &'static str { match self { $($name::$var => $s),+ } }
@@ -244,6 +244,17 @@ macro_rules! string_enum {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
         }
     };
+}
+
+string_enum!(
+    /// Priority when choosing a seat’s next pending turn.
+    #[derive(Default)]
+    NotePriority, "note priority", { #[default] Normal => "normal", High => "high" });
+
+impl NotePriority {
+    fn is_normal(&self) -> bool {
+        *self == Self::Normal
+    }
 }
 
 string_enum!(
@@ -369,6 +380,9 @@ pub struct Note {
     #[serde(default)]
     pub issue: u64,
     pub kind: Kind,
+    /// Missing on older notes means normal priority.
+    #[serde(default, skip_serializing_if = "NotePriority::is_normal")]
+    pub priority: NotePriority,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     /// Base branch or commit for `assign`; merge commit for `landed`.
@@ -423,6 +437,7 @@ impl Note {
             repo: None,
             issue: 0,
             kind,
+            priority: NotePriority::Normal,
             head: None,
             base: None,
             by: None,
@@ -494,6 +509,12 @@ impl Note {
         Ok(())
     }
 
+    /// High priority is reserved for the controller and triage assignments, never self-sent.
+    pub fn may_prioritize(&self, controller: &Seat, is_triage: bool, seat: &Seat) -> bool {
+        self.sender != *seat
+            && (self.sender == *controller || (is_triage && self.kind == Kind::Assign))
+    }
+
     /// The ordinary recipient subject or a dedicated owner or screen subject (PROTO-20).
     pub fn subject(&self) -> String {
         if self.sender.is_owner() {
@@ -513,6 +534,8 @@ impl Note {
         let issue = self.issue.to_string();
         // `class=` cannot be a handle (no `=` in one), so it never reads as `by`.
         let class = self.class.map(|c| format!("class={c}"));
+        let priority =
+            (self.priority != NotePriority::Normal).then(|| format!("priority={}", self.priority));
         for field in [
             Some(self.recipient.as_str()),
             Some(self.kind.as_str()),
@@ -526,6 +549,7 @@ impl Note {
         // `by` only when set, so notes without it keep the ids they always had.
         .chain(self.by.as_deref().map(Some))
         .chain(class.as_deref().map(Some))
+        .chain(priority.as_deref().map(Some))
         {
             // Tagged and length-prefixed: no two envelopes encode alike.
             match field {
@@ -854,6 +878,22 @@ mod tests {
 
         let b = Note::new(Seat::broadcast(), seat("w1"), Kind::Note, "x");
         assert!(b.validate().is_err());
+    }
+
+    #[test]
+    fn priority_changes_message_id_and_authorization() {
+        let mut n = Note::new(seat("boss"), seat("w1"), Kind::Assign, "work");
+        let normal = n.msg_id();
+        n.priority = NotePriority::High;
+        assert_ne!(n.msg_id(), normal);
+        assert_eq!(n.msg_id(), n.clone().msg_id());
+        assert!(n.may_prioritize(&seat("boss"), false, &seat("w1")));
+        assert!(!n.may_prioritize(&seat("boss"), false, &seat("boss")));
+        n.sender = seat("triage");
+        assert!(n.may_prioritize(&seat("boss"), true, &seat("w1")));
+        n.kind = Kind::Review;
+        assert!(!n.may_prioritize(&seat("boss"), true, &seat("w1")));
+        assert!(!n.may_prioritize(&seat("boss"), false, &seat("w1")));
     }
 
     #[test]

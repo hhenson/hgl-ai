@@ -696,9 +696,8 @@ impl<B: BusApi> Bridge<B> {
         lock(&self.lease_timing).every
     }
 
-    /// Serve until shutdown or a lost lease; the notes held at the end are naked. This loop
-    /// stops the inbox fetcher when it starts stopping: the fetcher does not watch the
-    /// shutdown, so its channel cannot close first and leave a running turn unstopped.
+    /// Serve until shutdown or a lost lease; the notes held at the end are naked. The
+    /// fetcher finishes its in-flight pull and hands its deliveries back before stopping.
     async fn seat_loop(
         self: Arc<Self>,
         seat: &Arc<SeatRt>,
@@ -706,24 +705,57 @@ impl<B: BusApi> Bridge<B> {
     ) -> LoopEnd {
         let mut lost = seat.lost.subscribe();
         let mut end = LoopEnd { lost: None };
-        let (tx, mut rx) = mpsc::channel::<B::Delivery>(64);
-        let fetcher = tokio::spawn(self.clone().fetch_loop(seat.name().clone(), tx));
+        let (tx, mut rx) = mpsc::channel::<Option<B::Delivery>>(64);
+        let (sync_tx, sync_rx) = mpsc::unbounded_channel();
+        let (fetch_stop, fetch_stop_rx) = watch::channel(false);
+        let fetcher =
+            tokio::spawn(
+                self.clone()
+                    .fetch_loop(seat.name().clone(), tx, sync_rx, fetch_stop_rx),
+            );
+        let mut fetch_done = false;
+        let mut fetch_deadline = None;
         let mut st: SeatState<B::Delivery> = SeatState::new();
         let mut stopping = false;
+        let mut caught_up = false;
+        let mut sync_pending = false;
         // Removals owed from before (a restart) are tried at once.
         let mut cleanup_at = Instant::now();
         let every = self.opts.in_progress_every;
         let mut tick = tokio::time::interval_at(Instant::now() + every, every);
         loop {
             if !stopping && st.running.is_none() {
-                st.running = self.start_next(seat, &mut st).await;
+                // A marker follows a nonblocking drain of JetStream, including batches
+                // beyond the channel capacity. Process all buffered events before deciding.
+                while let Ok(event) = rx.try_recv() {
+                    match event {
+                        Some(d) => {
+                            caught_up = false;
+                            self.on_delivery(seat, Arc::new(d), &mut st).await;
+                        }
+                        None => {
+                            caught_up = true;
+                            sync_pending = false;
+                        }
+                    }
+                }
+                if !st.pending.is_empty() && !caught_up && !sync_pending && sync_tx.send(()).is_ok()
+                {
+                    sync_pending = true;
+                }
+                if caught_up {
+                    st.running = self.start_next(seat, &mut st).await;
+                    if st.running.is_some() {
+                        caught_up = false;
+                    }
+                }
             }
-            if stopping && st.running.is_none() {
+            if stopping && st.running.is_none() && fetch_done {
                 break;
             }
             // When an idle seat may start something it holds: a target no longer busy, the
             // end of a quota hold.
-            let wake = if st.running.is_none() && !st.pending.is_empty() {
+            let wake = if !stopping && st.running.is_none() && !st.pending.is_empty() {
                 let quota = *lock(&seat.quota_until);
                 st.busy.values().copied().chain(quota).min()
             } else {
@@ -734,7 +766,8 @@ impl<B: BusApi> Bridge<B> {
             tokio::select! {
                 _ = down(&mut shutdown), if !stopping => {
                     stopping = true;
-                    fetcher.abort();
+                    fetch_stop.send_replace(true);
+                    fetch_deadline = Some(Instant::now() + FETCH_STOP_TIMEOUT);
                     stop_turn(&st.running, Stop::Graceful(self.opts.shutdown_grace));
                 }
                 _ = down(&mut lost), if !stopping => {
@@ -743,24 +776,39 @@ impl<B: BusApi> Bridge<B> {
                     stopping = true;
                     #[cfg(test)]
                     self.bus.seat_lease_stop(seat.name(), false);
-                    fetcher.abort();
+                    fetch_stop.send_replace(true);
+                    fetch_deadline = Some(Instant::now() + FETCH_STOP_TIMEOUT);
                     end.lost = Some(st.running.is_some());
                     stop_turn(&st.running, Stop::Graceful(Duration::ZERO));
                 }
-                d = rx.recv(), if !stopping => match d {
-                    Some(d) => self.on_delivery(seat, Arc::new(d), &mut st).await,
+                d = rx.recv(), if !fetch_done => match d {
+                    Some(Some(d)) if stopping => st.pending.push(Arc::new(d)),
+                    Some(Some(d)) => {
+                        caught_up = false;
+                        self.on_delivery(seat, Arc::new(d), &mut st).await;
+                    }
+                    Some(None) if !stopping => { caught_up = true; sync_pending = false; },
+                    Some(None) => {},
                     None => {
-                        // The fetcher failed: stop as at shutdown.
-                        tracing::error!(seat = %seat.name(), "the inbox fetcher ended; stopping the seat");
-                        stopping = true;
-                        stop_turn(&st.running, Stop::Graceful(self.opts.shutdown_grace));
+                        fetch_done = true;
+                        if !stopping {
+                            tracing::error!(seat = %seat.name(), "the inbox fetcher ended; stopping the seat");
+                            stopping = true;
+                            stop_turn(&st.running, Stop::Graceful(self.opts.shutdown_grace));
+                        }
                     }
                 },
+                _ = tokio::time::sleep_until(fetch_deadline.unwrap_or_else(Instant::now)), if !fetch_done && fetch_deadline.is_some() => {
+                    tracing::warn!(seat = %seat.name(), "inbox fetcher did not stop in time");
+                    fetcher.abort();
+                    rx.close();
+                    fetch_done = true;
+                }
                 out = join(&mut st.running) => {
                     let r = st.running.take().expect("a running turn");
                     self.finish(seat, r, out, &mut st, None).await;
                 }
-                _ = tick.tick() => self.keep_alive(&st).await,
+                _ = tick.tick(), if !stopping => self.keep_alive(&st).await,
                 _ = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {
                     let now = Instant::now();
                     st.busy.retain(|_, until| *until > now);
@@ -781,17 +829,25 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
         }
-        fetcher.abort();
         let _ = fetcher.await;
-        while let Ok(d) = rx.try_recv() {
-            st.pending.push(Arc::new(d));
+        while let Ok(event) = rx.try_recv() {
+            if let Some(d) = event {
+                st.pending.push(Arc::new(d));
+            }
         }
         let held = st
             .pending
             .drain(..)
             .chain(st.deferred.drain(..).map(|(d, _)| d));
-        for d in held {
-            let _ = d.nak(self.opts.nak_delay).await;
+        let nak_delay = self.opts.nak_delay;
+        let naks = held.map(|d| async move {
+            let _ = d.nak(nak_delay).await;
+        });
+        if tokio::time::timeout(FETCH_STOP_TIMEOUT, futures::future::join_all(naks))
+            .await
+            .is_err()
+        {
+            tracing::warn!(seat = %seat.name(), "timed out returning held deliveries; they will be redelivered");
         }
         #[cfg(test)]
         if end.lost.is_some() {
@@ -800,33 +856,42 @@ impl<B: BusApi> Bridge<B> {
         end
     }
 
-    /// Fetch the seat's inbox into `tx` until the seat loop aborts it (or drops the receiver).
-    /// It does not watch the shutdown itself: ending on its own, it would close the channel
-    /// and race the seat loop's own shutdown branch, which stops the running turn.
-    async fn fetch_loop(self: Arc<Self>, seat: Seat, tx: mpsc::Sender<B::Delivery>) {
+    /// Open the inbox, then serve it until stopped between pulls.
+    async fn fetch_loop(
+        self: Arc<Self>,
+        seat: Seat,
+        tx: mpsc::Sender<Option<B::Delivery>>,
+        sync: mpsc::UnboundedReceiver<()>,
+        mut stopped: watch::Receiver<bool>,
+    ) {
         let pause = Duration::from_secs(5);
-        let mut inbox = loop {
-            match self.bus.inbox(&seat).await {
+        let inbox = loop {
+            if *stopped.borrow() {
+                return;
+            }
+            let opened = tokio::select! {
+                result = self.bus.inbox(&seat) => result,
+                _ = down(&mut stopped) => return,
+            };
+            match opened {
                 Ok(i) => break i,
                 Err(e) => tracing::warn!(%seat, "opening the inbox: {e}"),
             }
-            tokio::time::sleep(pause).await;
-        };
-        loop {
-            match inbox.fetch(self.opts.fetch_max, self.opts.fetch_wait).await {
-                Ok(ds) => {
-                    for d in ds {
-                        if tx.send(d).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(%seat, "fetching: {e}");
-                    tokio::time::sleep(pause).await;
-                }
+            tokio::select! {
+                _ = tokio::time::sleep(pause) => {},
+                _ = down(&mut stopped) => return,
             }
-        }
+        };
+        fetch_inbox(
+            seat,
+            tx,
+            sync,
+            stopped,
+            inbox,
+            self.opts.fetch_max,
+            self.opts.fetch_wait,
+        )
+        .await;
     }
 
     async fn on_delivery(
@@ -1212,8 +1277,74 @@ impl<B: BusApi> Bridge<B> {
                 *h = true;
             }
         }
-        let idx = (0..plans.len())
-            .find(|&i| !held[i] && st.busy.get(&plans[i].target).is_none_or(|u| *u <= now))?;
+        // Review trees may belong to a prior host of this seat. The hub registry
+        // supplies their identity without relying on that host's filesystem.
+        let review_trees = if st.pending.iter().any(|d| d.note().kind == Kind::Review) {
+            self.bus.trees().await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let controller = self.cfg.controller().expect("validated controller");
+        let triage_seats: HashSet<Seat> = if st.pending.iter().any(|d| {
+            d.note().priority == hgl_ai_proto::NotePriority::High && d.note().kind == Kind::Assign
+        }) {
+            self.bus
+                .hosts()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|h| h.seats)
+                .filter(|s| s.role == Role::Triage)
+                .map(|s| s.seat)
+                .chain(
+                    self.cfg
+                        .seats
+                        .iter()
+                        .filter(|s| s.role == Role::Triage)
+                        .map(|s| s.name.clone()),
+                )
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        // Rank whole eligible turns: sendbacks and reviews of an existing review tree
+        // precede new work, then high priority precedes normal. Ties keep stream order.
+        let mut best: Option<(usize, bool, bool, u64)> = None;
+        for i in 0..plans.len() {
+            if held[i] || st.busy.get(&plans[i].target).is_some_and(|u| *u > now) {
+                continue;
+            }
+            let mut followup = false;
+            let mut high = false;
+            let mut first = u64::MAX;
+            for j in 0..plans.len() {
+                if held[j] || plans[j].target != plans[i].target {
+                    continue;
+                }
+                let note = st.pending[j].note();
+                first = first.min(st.pending[j].seq());
+                followup |= note.kind == Kind::Sendback
+                    || (note.kind == Kind::Review
+                        && note.task().is_some_and(|task| {
+                            review_trees
+                                .iter()
+                                .any(|r| r.seat == *seat.name() && r.task == task && r.review)
+                                || self.trees.existing(seat.name(), &task, true).is_some()
+                        }));
+                high |= note.priority == hgl_ai_proto::NotePriority::High
+                    && note.may_prioritize(
+                        &controller,
+                        note.sender.as_str() == "triage" || triage_seats.contains(&note.sender),
+                        seat.name(),
+                    );
+            }
+            if best.is_none_or(|(_, f, h, seq)| {
+                (followup, high) > (f, h) || ((followup, high) == (f, h) && first < seq)
+            }) {
+                best = Some((i, followup, high, first));
+            }
+        }
+        let idx = best?.0;
         let target = plans[idx].target.clone();
         let mut group = Vec::new();
         let mut creates = Vec::new();
@@ -1227,6 +1358,8 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         st.pending = rest;
+        // A deferred or redelivered note may have arrived after a newer one.
+        group.sort_by_key(|d| d.seq());
         if let Target::Tree { task, review } = &target {
             // A turn of the task after its end is a restart: the tree is its now, not a
             // removal still owed (older notes of the task are moot, so these are later).
@@ -1703,6 +1836,75 @@ fn newest<D: DeliveryApi>(ds: Vec<Arc<D>>) -> Vec<Arc<D>> {
     out
 }
 
+/// Short pulls bound sync and shutdown latency without cancelling a pull holding deliveries.
+const FETCH_POLL: Duration = Duration::from_millis(200);
+/// Allow an in-flight pull to hand its deliveries back, even if the hub is down.
+const FETCH_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn fetch_inbox<I: InboxApi>(
+    seat: Seat,
+    tx: mpsc::Sender<Option<I::Delivery>>,
+    mut sync: mpsc::UnboundedReceiver<()>,
+    mut stopped: watch::Receiver<bool>,
+    mut inbox: I,
+    max: usize,
+    fetch_wait: Duration,
+) {
+    let mut draining = false;
+    loop {
+        if *stopped.borrow() {
+            return;
+        }
+        if sync.try_recv().is_ok() {
+            draining = true;
+        }
+        let wait = if draining && inbox.startup_pending() == 0 {
+            Duration::ZERO
+        } else if draining {
+            fetch_wait.min(FETCH_POLL).min(inbox.startup_time_left())
+        } else {
+            fetch_wait.min(FETCH_POLL)
+        };
+        // A fetch owns deliveries until it returns. Never select against another
+        // future here: dropping it can strand those deliveries in ack_pending.
+        match inbox.fetch(max, wait).await {
+            Ok(ds) if ds.is_empty() && draining && inbox.startup_pending() == 0 => {
+                if tx.send(None).await.is_err() {
+                    return;
+                }
+                draining = false;
+            }
+            Ok(ds) => {
+                let mut deliveries = ds.into_iter();
+                while let Some(d) = deliveries.next() {
+                    if let Err(e) = tx.send(Some(d)).await {
+                        // The seat loop is gone. Hand back every delivery that it
+                        // did not receive, including the failed send itself.
+                        if let Some(d) = e.0
+                            && let Err(err) = d.nak(Duration::ZERO).await
+                        {
+                            tracing::warn!(%seat, "returning a delivery: {err}");
+                        }
+                        for d in deliveries {
+                            if let Err(err) = d.nak(Duration::ZERO).await {
+                                tracing::warn!(%seat, "returning a delivery: {err}");
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(%seat, "fetching: {e}");
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+                    _ = down(&mut stopped) => return,
+                }
+            }
+        }
+    }
+}
+
 /// A note as `note wait` prints it: a header line, then the body.
 fn describe_note(seq: u64, n: &Note) -> String {
     let mut h = format!(
@@ -1720,6 +1922,9 @@ fn describe_note(seq: u64, n: &Note) -> String {
     }
     if let Some(x) = n.class {
         h.push_str(&format!(" class={x}"));
+    }
+    if n.priority != hgl_ai_proto::NotePriority::Normal {
+        h.push_str(&format!(" priority={}", n.priority));
     }
     format!("{h} at {}\n{}", n.created_at, n.body)
 }

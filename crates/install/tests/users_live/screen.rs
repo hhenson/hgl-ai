@@ -40,17 +40,11 @@ async fn shadow_intake_and_digest_use_scoped_grants_on_both_layouts() {
             .await
             .unwrap();
         let mut intake = screen.shadow_inbox(&controller).await.unwrap();
-        assert!(
-            intake
-                .next_shadow(Duration::from_secs(2))
-                .await
-                .unwrap()
-                .is_none()
-        );
         let found = intake
-            .next_shadow(Duration::from_secs(2))
+            .fetch(1, Duration::from_secs(2))
             .await
             .unwrap()
+            .pop()
             .unwrap();
         assert_eq!(found.seq, seq);
         assert_eq!(found.note, original);

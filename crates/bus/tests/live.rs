@@ -400,3 +400,6 @@ mod notes;
 mod state;
 #[path = "live/usage.rs"]
 mod usage;
+
+#[path = "live/priority.rs"]
+mod priority;

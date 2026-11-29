@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::usage::UsageQueues;
-use crate::{Bridge, BridgeError, LeaseTiming, Result, down, holder, lock::FileLock};
+use crate::{Bridge, BridgeError, FETCH_POLL, LeaseTiming, Result, down, holder, lock::FileLock};
 
 const CADENCE: Duration = Duration::from_secs(600);
 const DIGEST_SIZE: usize = 10;
@@ -134,10 +134,8 @@ impl Screen<'_> {
             self.flush(&mut digest, revision).await?;
             return Ok(());
         }
-        let wait = digest
-            .remaining(self.cadence, Utc::now())
-            .min(Duration::from_secs(5));
-        if let Some(delivery) = inbox.next_shadow(wait).await? {
+        let wait = digest.remaining(self.cadence, Utc::now()).min(FETCH_POLL);
+        if let Some(delivery) = inbox.fetch(1, wait).await?.pop() {
             let result = tokio::select! {
                 biased;
                 _ = down(stop) => None,

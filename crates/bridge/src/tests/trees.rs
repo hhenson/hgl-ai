@@ -260,10 +260,9 @@ async fn landed_drops_the_queued_notes_of_its_task() {
     );
     eventually("the turn of demo#11 runs", || h.calls("codex").len() == 1).await;
     // Queued behind the running turn, then ended before it could start.
-    let a = h.bus.push(
-        "w1",
-        note(Kind::Assign, "w1", 12, "[claude] Assign: demo#12 Moot"),
-    );
+    let mut moot = note(Kind::Assign, "w1", 12, "[claude] Assign: demo#12 Moot");
+    moot.priority = hgl_ai_proto::NotePriority::High;
+    let a = h.bus.push("w1", moot);
     let s = h.bus.push(
         "w1",
         note(Kind::Sendback, "w1", 12, "[claude] Sendback: demo#12"),
