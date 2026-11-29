@@ -34,6 +34,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
                 runtime: Runtime::Agy,
                 family,
                 model: family.to_string(),
+                turn: None,
             })
             .collect(),
         memcap_gb: 64,

@@ -871,7 +871,7 @@ mod tests {
         let comment = |author: &str, sha: &str| serde_json::json!({"author":{"login":author}, "body":crate::bot_request::body(sha)});
         p["late"]["nodes"] = serde_json::json!([comment("other", head)]);
         assert_eq!(
-            pr_info("alpha", &p, BOT, &fleet(), "owner", READ)
+            pr_info("alpha", &p, BOT, &fleet(), "owner", READ, None)
                 .unwrap()
                 .row
                 .bot,
@@ -880,14 +880,14 @@ mod tests {
         p["late"]["nodes"] =
             serde_json::json!([comment("owner", "2222222222222222222222222222222222222222")]);
         assert_eq!(
-            pr_info("alpha", &p, BOT, &fleet(), "owner", READ)
+            pr_info("alpha", &p, BOT, &fleet(), "owner", READ, None)
                 .unwrap()
                 .row
                 .bot,
             BotState::None
         );
         p["late"]["nodes"] = serde_json::json!([comment("owner", head)]);
-        let row = pr_info("alpha", &p, BOT, &fleet(), "owner", READ)
+        let row = pr_info("alpha", &p, BOT, &fleet(), "owner", READ, None)
             .unwrap()
             .row;
         assert_eq!(row.bot, BotState::Requested);

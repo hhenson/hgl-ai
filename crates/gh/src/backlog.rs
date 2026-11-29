@@ -787,7 +787,7 @@ mod tests {
                 {"number": 1, "title": title, "headRefOid": "h", "isDraft": false}
             ]}}))
         }});
-        let (infos, _, _) = table::parse_batch(&prs, &repos, "bot", "T").unwrap();
+        let (infos, _, _) = table::parse_batch(&prs, &repos, "bot", &[], "owner", "T").unwrap();
         let prs = table::Table {
             read: "T".into(),
             rate: None,
