@@ -13,8 +13,8 @@ use hgl_ai_bus::{Bus, BusError, Credential, InboxOptions, ProvisionOptions, pars
 use hgl_ai_install::nats::{Auth, render_conf};
 use hgl_ai_install::users::{Registry, Role as HubRole};
 use hgl_ai_proto::{
-    Family, HostRecord, Kind, Note, Role, Runtime, SLACK_FEED, SLACK_OWNER_FILTER, STREAM_OWNER,
-    Seat, SeatRecord, TaskKey, TreeRecord,
+    Family, HUB_API_PREFIX, HostRecord, KV_LOCKS, Kind, Note, Role, Runtime, SLACK_FEED,
+    SLACK_OWNER_FILTER, STREAM_OWNER, Seat, SeatRecord, TaskKey, TreeRecord,
 };
 
 struct Hub {
@@ -24,6 +24,7 @@ struct Hub {
     credentials: BTreeMap<HubRole, String>,
 }
 
+#[derive(Clone, Copy)]
 enum Layout {
     Token,
     Users,
@@ -141,12 +142,13 @@ impl Hub {
     }
 
     async fn as_role(&self, role: HubRole) -> Bus {
-        Bus::connect_with(
-            &self.url,
-            parse_credential(&self.credentials[&role]).unwrap(),
-        )
-        .await
-        .expect("connect")
+        self.connect_at(&self.url, role).await
+    }
+
+    async fn connect_at(&self, url: &str, role: HubRole) -> Bus {
+        Bus::connect_with(url, parse_credential(&self.credentials[&role]).unwrap())
+            .await
+            .expect("connect")
     }
 
     async fn ready(&self) -> Bus {
@@ -1732,40 +1734,6 @@ async fn owner_history_and_durable_feeds(layout: Layout) {
     );
 }
 
-live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
-    provision_is_idempotent_and_corrects_settings,
-    send_fetch_ack,
-    connect_with_config_reads_the_token_file,
-    fetch_returns_at_the_first_note_and_respects_max,
-    duplicate_send_is_reported,
-    same_body_to_other_recipients_or_tasks_is_not_a_duplicate,
-    broadcasts_reach_only_inboxes_created_before_publish,
-    unread_broadcast_survives_hub_restart,
-    nak_redelivers_with_the_count_incremented,
-    in_progress_holds_a_note_past_ack_wait,
-    malformed_messages_are_terminated,
-    state_put_get_delete_with_revisions,
-    hosts_and_trees_round_trip,
-    refused_or_absent_hub_is_unreachable,
-    unprovisioned_hub_says_to_run_init,
-    compare_and_set,
-    concurrent_tree_merges_lose_nothing,
-    concurrent_appends_keep_every_line,
-    oversized_notes_are_refused_and_terminated,
-    bridge_host_names_the_serving_host,
-    one_of_two_concurrent_acquirers_holds_the_lease,
-    a_released_lease_can_be_taken_again,
-    ended_tasks_are_shared_and_a_later_end_stands,
-    a_refreshed_lease_outlives_max_age_and_an_abandoned_one_expires,
-    peeks_spend_no_delivery_and_naks_never_drop,
-    pages_go_on_past_a_malformed_message,
-    usage_keeps_the_newest_observation,
-    usage_labels_come_off_and_history_catches_up,
-    usage_history_never_repeats_an_observation,
-    kv_snapshots,
-    owner_history_and_durable_feeds,
-} }
-
 /// A loopback proxy in front of the hub that holds back the hub's answer to the next
 /// publish on one subject, to stand for a slow PubAck.
 struct SlowAck {
@@ -1799,9 +1767,14 @@ impl SlowAck {
         SlowAck { url, state }
     }
 
-    /// Hold back the hub's answer to the next publish on `subject` for `delay`.
-    fn delay_next(&self, subject: &str, delay: Duration) {
-        self.state.lock().unwrap().armed = Some((subject.to_string(), delay));
+    /// Hold back the hub's answer to the next write to this lease.
+    fn delay_next_lease_write(&self, layout: Layout, name: &str, delay: Duration) {
+        let subject = format!("$KV.{KV_LOCKS}.{name}");
+        let subject = match layout {
+            Layout::Accounts => format!("{HUB_API_PREFIX}.{subject}"),
+            _ => subject,
+        };
+        self.state.lock().unwrap().armed = Some((subject, delay));
     }
 
     fn late(&self) -> usize {
@@ -1902,16 +1875,13 @@ async fn read_frame(
 /// A refresh whose PubAck comes after the caller's timeout dropped it, though the hub
 /// committed the write, keeps the lease: the next refresh takes the committed revision
 /// rather than reporting it lost (hgl-ai#132).
-#[tokio::test]
-async fn a_refresh_whose_answer_came_late_keeps_the_lease() {
-    let Some(hub) = Hub::start(Layout::Token) else {
+async fn a_refresh_whose_answer_came_late_keeps_the_lease(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
         return;
     };
     let direct = hub.ready().await;
     let proxy = SlowAck::start(&hub.url).await;
-    let bus = Bus::connect_url(&proxy.url, Some(hub.credentials[&HubRole::Seat].clone()))
-        .await
-        .expect("connect through the proxy");
+    let bus = hub.connect_at(&proxy.url, HubRole::Seat).await;
     let name = "builder.slow-ack";
     let mut lease = bus.lock_acquire(name, "builder-1 pid 1").await.unwrap();
     let kv = hub.raw().await.get_key_value("HGL_LOCKS").await.unwrap();
@@ -1919,10 +1889,7 @@ async fn a_refresh_whose_answer_came_late_keeps_the_lease() {
 
     // The caller gives up on the refresh; the hub commits it and answers late.
     let before = lease.revision();
-    proxy.delay_next(
-        &format!("$KV.HGL_LOCKS.{name}"),
-        Duration::from_millis(1500),
-    );
+    proxy.delay_next_lease_write(layout, name, Duration::from_millis(1500));
     assert!(
         tokio::time::timeout(Duration::from_millis(300), lease.refresh())
             .await
@@ -1970,23 +1937,17 @@ async fn a_refresh_whose_answer_came_late_keeps_the_lease() {
 /// A release whose lease was moved on by a refresh the caller dropped (the hub committed
 /// it; its answer came late) still deletes the lease, rather than leaving it to expire
 /// after `max_age` (hgl-ai#134).
-#[tokio::test]
-async fn a_release_after_a_refresh_whose_answer_came_late_deletes_the_lease() {
-    let Some(hub) = Hub::start(Layout::Token) else {
+async fn a_release_after_a_refresh_whose_answer_came_late_deletes_the_lease(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
         return;
     };
     let direct = hub.ready().await;
     let proxy = SlowAck::start(&hub.url).await;
-    let bus = Bus::connect_url(&proxy.url, Some(hub.credentials[&HubRole::Seat].clone()))
-        .await
-        .expect("connect through the proxy");
+    let bus = hub.connect_at(&proxy.url, HubRole::Seat).await;
     let name = "seat.slow-release";
     let mut lease = bus.lock_acquire(name, "bridge-1 pid 1").await.unwrap();
     let before = lease.revision();
-    proxy.delay_next(
-        &format!("$KV.HGL_LOCKS.{name}"),
-        Duration::from_millis(1500),
-    );
+    proxy.delay_next_lease_write(layout, name, Duration::from_millis(1500));
     assert!(
         tokio::time::timeout(Duration::from_millis(300), lease.refresh())
             .await
@@ -2026,9 +1987,8 @@ async fn a_release_after_a_refresh_whose_answer_came_late_deletes_the_lease() {
 /// one taken over by the same holder, nor one with the same holder and `acquired_at` (an
 /// expired lease re-acquired in the same second). Before the token the two ping-ponged,
 /// each refresh adopting the other's write (hgl-ai#134).
-#[tokio::test]
-async fn a_lease_with_the_same_holder_and_second_is_not_ours() {
-    let Some(hub) = Hub::start(Layout::Token) else {
+async fn a_lease_with_the_same_holder_and_second_is_not_ours(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
         return;
     };
     let bus = hub.ready().await;
@@ -2074,3 +2034,40 @@ async fn a_lease_with_the_same_holder_and_second_is_not_ours() {
     assert_eq!(entry.revision, at, "neither old lease wrote over it");
     assert_eq!(bus.lock_get(name).await.unwrap(), Some(twin));
 }
+
+live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
+    provision_is_idempotent_and_corrects_settings,
+    send_fetch_ack,
+    connect_with_config_reads_the_token_file,
+    fetch_returns_at_the_first_note_and_respects_max,
+    duplicate_send_is_reported,
+    same_body_to_other_recipients_or_tasks_is_not_a_duplicate,
+    broadcasts_reach_only_inboxes_created_before_publish,
+    unread_broadcast_survives_hub_restart,
+    nak_redelivers_with_the_count_incremented,
+    in_progress_holds_a_note_past_ack_wait,
+    malformed_messages_are_terminated,
+    state_put_get_delete_with_revisions,
+    hosts_and_trees_round_trip,
+    refused_or_absent_hub_is_unreachable,
+    unprovisioned_hub_says_to_run_init,
+    compare_and_set,
+    concurrent_tree_merges_lose_nothing,
+    concurrent_appends_keep_every_line,
+    oversized_notes_are_refused_and_terminated,
+    bridge_host_names_the_serving_host,
+    one_of_two_concurrent_acquirers_holds_the_lease,
+    a_released_lease_can_be_taken_again,
+    ended_tasks_are_shared_and_a_later_end_stands,
+    a_refreshed_lease_outlives_max_age_and_an_abandoned_one_expires,
+    a_refresh_whose_answer_came_late_keeps_the_lease,
+    a_release_after_a_refresh_whose_answer_came_late_deletes_the_lease,
+    a_lease_with_the_same_holder_and_second_is_not_ours,
+    peeks_spend_no_delivery_and_naks_never_drop,
+    pages_go_on_past_a_malformed_message,
+    usage_keeps_the_newest_observation,
+    usage_labels_come_off_and_history_catches_up,
+    usage_history_never_repeats_an_observation,
+    kv_snapshots,
+    owner_history_and_durable_feeds,
+} }
