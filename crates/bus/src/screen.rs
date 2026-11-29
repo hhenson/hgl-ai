@@ -29,6 +29,11 @@ pub struct ScreenRuleEntry {
     pub decision_at: Option<String>,
 }
 
+pub struct ScreenAnswer {
+    pub seq: u64,
+    pub answered_at: chrono::DateTime<chrono::Utc>,
+}
+
 struct ScopedKv<'a> {
     bus: &'a Bus,
     api: &'static str,
@@ -172,24 +177,32 @@ impl Bus {
             .transpose()
     }
 
-    pub async fn screen_digest_put<T: Serialize>(&self, digest: &T, revision: u64) -> Result<()> {
+    pub async fn screen_digest_put<T: Serialize>(&self, digest: &T, revision: u64) -> Result<u64> {
         let payload = encode(DIGEST, digest)?;
         self.screen_kv()
             .await?
             .update(DIGEST, Publish::build().payload(payload.into()), revision)
-            .await?;
-        Ok(())
+            .await
     }
 
     /// Most recent would-be answer for this matter (keyed by a digest of its identity).
-    pub async fn screen_answered(&self, matter: &str) -> Result<Option<u64>> {
+    pub async fn screen_answered(&self, matter: &str) -> Result<Option<ScreenAnswer>> {
         let key = matter_key(matter)?;
         self.screen_kv()
             .await?
             .get(&key)
             .await?
             .filter(is_put)
-            .map(|m| decode(&key, &m))
+            .map(|m| {
+                Ok(ScreenAnswer {
+                    seq: decode(&key, &m)?,
+                    answered_at: chrono::DateTime::from_timestamp(
+                        m.time.unix_timestamp(),
+                        m.time.nanosecond(),
+                    )
+                    .ok_or_else(|| nats("reading a screen answer", "invalid time"))?,
+                })
+            })
             .transpose()
     }
 
@@ -197,15 +210,15 @@ impl Bus {
     pub async fn screen_mark_answered(&self, matter: &str, seq: u64) -> Result<()> {
         let key = matter_key(matter)?;
         let payload = encode(&key, &seq)?;
-        match self
-            .screen_kv()
-            .await?
-            .update(&key, Publish::build().payload(payload.into()), 0)
-            .await
-        {
-            Ok(_) | Err(BusError::Conflict { .. }) => Ok(()),
-            Err(e) => Err(e),
-        }
+        let kv = self.screen_kv().await?;
+        let revision = match kv.get(&key).await? {
+            Some(m) if is_put(&m) && decode::<u64>(&key, &m)? >= seq => return Ok(()),
+            Some(m) => m.sequence,
+            None => 0,
+        };
+        kv.update(&key, Publish::build().payload(payload.into()), revision)
+            .await?;
+        Ok(())
     }
 
     /// Find the last screen note using the bridge's ordinary host credential. Publishing

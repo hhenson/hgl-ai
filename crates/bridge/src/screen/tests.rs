@@ -118,6 +118,8 @@ done
 [ "$valid" = yes ] || exit 2
 printf '%s\n' "$model" >> "$0.calls"
 input=$(cat)
+case "$PWD" in */data/screen) ;; *) exit 2 ;; esac
+case "$input" in *'"role":"implementor"'*) ;; *) exit 2 ;; esac
 printf '%s\n' '{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}'
 case "$input" in
   *'quota sample'*) if [ "$model" = claude-test-first ]; then
@@ -129,8 +131,10 @@ case "$input" in
   *'known build flaw'*) printf '%s\n' '{"type":"result","subtype":"success","result":"{\"rule\":\"knownblock\",\"action\":\"answer\",\"reply\":\"Record test#9 as a validation limit.\"}"}'; exit 0 ;;
   *'bad action'*) printf '%s\n' '{"type":"result","subtype":"success","result":"{\"rule\":\"progress\",\"action\":\"answer\",\"reply\":\"extra reply\"}"}'; exit 0 ;;
   *'existing report'*) printf '%s\n' '{"type":"result","subtype":"success","result":"{\"rule\":\"question\",\"action\":\"answer\",\"reply\":\"20261129T010000Z Use the existing web step for the report.\"}"}'; exit 0 ;;
+  *'near digest'*) sleep 1 ;;
+  *'slow sample'*) touch "$0.started"; sleep 30 ;;
 esac
-printf '%s\n' '{"type":"result","subtype":"success","result":"{\"rule\":\"progress\",\"action\":\"close\",\"reply\":\"\"}"}'
+printf '%s\n' '{"type":"result","subtype":"success","result":"```json\n{\"rule\":\"progress\",\"action\":\"close\",\"reply\":\"\"}\n```"}'
 "#;
     std::fs::write(&script, source).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -163,6 +167,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"{\"rule\":\"progre
         disk: Arc::new(Statvfs),
     };
     let mut opts = Options::from_config(&cfg);
+    opts.heartbeat_every = Duration::from_millis(100);
     opts.bins.insert(Runtime::Claude, script);
     opts.bins.insert(Runtime::Codex, dir.join("must-not-run"));
     opts.cap_method = Some(CapMethod::Rlimit);
@@ -196,7 +201,12 @@ async fn seed(bus: &Bus) {
     ] {
         bus.screen_rule_update(&r, 0, None).await.unwrap();
     }
-    bus.decision_update(DECISION, 0).await.unwrap();
+    let decisions = format!(
+        "{DECISION}\n{}",
+        "A newer entry for the audit.\n".repeat(22)
+    );
+    assert!(!policy::tail(&decisions).contains(&DECISION.to_owned()));
+    bus.decision_update(&decisions, 0).await.unwrap();
     bus.state_put(
         "backlog",
         &format!(
@@ -221,6 +231,7 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
     seed(&bus).await;
     let bridge = scripted_bridge(hub._dir.path(), hub.bus().await, true);
     let usage = UsageQueues::new();
+    let (_serve, mut stop) = watch::channel(false);
     let screen = Screen {
         bridge: &bridge,
         bus: &bus,
@@ -322,9 +333,9 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
             .unwrap();
         assert_eq!((original.seq, &original.note), (seq, &n));
         original.ack().await.unwrap();
-        screen.step(&mut intake).await.unwrap();
+        screen.step(&mut intake, &mut stop).await.unwrap();
         if bus.screen_log_get(seq).await.unwrap().is_none() {
-            screen.step(&mut intake).await.unwrap(); // a due digest ran first
+            screen.step(&mut intake, &mut stop).await.unwrap(); // a due digest ran first
         }
         let log = bus.screen_log_get(seq).await.unwrap().unwrap();
         assert_eq!(
@@ -336,7 +347,7 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
         expected.push(seq);
         // Drain only the digest when it becomes due, to keep the next read an original.
         if expected.len() == DIGEST_SIZE {
-            screen.step(&mut intake).await.unwrap();
+            screen.step(&mut intake, &mut stop).await.unwrap();
             let digest = originals
                 .fetch(1, Duration::from_secs(2))
                 .await
@@ -367,7 +378,7 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
     quota.repo = Some("test".into());
     quota.issue = 7;
     let seq = bus.send(&quota).await.unwrap().seq;
-    worker.step(&mut intake).await.unwrap();
+    worker.step(&mut intake, &mut stop).await.unwrap();
     let log = bus.screen_log_get(seq).await.unwrap().unwrap();
     assert_eq!(
         (log.action, log.model.as_str()),
@@ -376,9 +387,7 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
 
     let mut late = Delivery::detached(12345, 1, note(Kind::Note, "Routine again"));
     late.published_at -= chrono::Duration::minutes(10);
-    let log = worker
-        .classify(&late, &policy::matter(&late.note), CADENCE)
-        .await;
+    let log = worker.classify(&late, &policy::matter(&late.note)).await;
     assert_eq!(
         (log.action, log.model.as_str()),
         (ScreenAction::Forward, "none")
@@ -403,6 +412,7 @@ async fn live_screen_resumes_each_write_and_flushes_the_timed_digest_once() {
         .unwrap();
     let bridge = scripted_bridge(hub._dir.path(), hub.bus().await, true);
     let usage = UsageQueues::new();
+    let (_serve, mut stop) = watch::channel(false);
     let mut intake = bus.inbox(&Seat::screen()).await.unwrap();
     let n = note(Kind::Question, "What is the existing report?");
     let seq = bus.send(&n).await.unwrap().seq;
@@ -437,7 +447,10 @@ async fn live_screen_resumes_each_write_and_flushes_the_timed_digest_once() {
         .unwrap();
     assert_eq!(bus.screen_log_get(seq).await.unwrap(), Some(saved));
     assert_eq!(
-        bus.screen_answered(&policy::matter(&n)).await.unwrap(),
+        bus.screen_answered(&policy::matter(&n))
+            .await
+            .unwrap()
+            .map(|a| a.seq),
         Some(seq)
     );
 
@@ -445,7 +458,7 @@ async fn live_screen_resumes_each_write_and_flushes_the_timed_digest_once() {
     delivery.nak(Duration::ZERO).await.unwrap();
     drop(intake);
     let mut intake = restarted_bus.inbox(&Seat::screen()).await.unwrap();
-    screen.step(&mut intake).await.unwrap();
+    screen.step(&mut intake, &mut stop).await.unwrap();
     let (mut pending, rev): (Digest, _) = bus.screen_digest_get().await.unwrap().unwrap();
     assert_eq!(pending.rows.len(), 1);
     pending.opened = Some(Utc::now() - chrono::Duration::minutes(10));
@@ -461,7 +474,7 @@ async fn live_screen_resumes_each_write_and_flushes_the_timed_digest_once() {
     bus.screen_send_digest(&bridge.bus, &digest, &format!("screen-shadow.{seq}.{seq}"))
         .await
         .unwrap();
-    screen.step(&mut intake).await.unwrap();
+    screen.step(&mut intake, &mut stop).await.unwrap();
     let (cleared, _): (Digest, _) = bus.screen_digest_get().await.unwrap().unwrap();
     assert!(cleared.rows.is_empty());
     assert_eq!(cleared.through, seq);
@@ -486,6 +499,149 @@ async fn live_screen_resumes_each_write_and_flushes_the_timed_digest_once() {
     assert!(lease.release().await.unwrap());
 }
 
+#[tokio::test]
+async fn live_screen_recovers_a_dead_lease_and_naks_on_shutdown_or_lease_loss() {
+    for lease_loss in [false, true] {
+        let Some(hub) = Broker::start().await else {
+            return;
+        };
+        let admin = hub.bus().await;
+        let controller = seat("tier-two");
+        admin
+            .provision_for(Default::default(), Some(&controller))
+            .await
+            .unwrap();
+        seed(&admin).await;
+        let bridge = scripted_bridge(hub._dir.path(), hub.bus().await, true);
+        let key = seat_lock_key(&Seat::screen());
+        let mut dead = Command::new("true").spawn().unwrap();
+        let pid = dead.id();
+        dead.wait().unwrap();
+        let stale = format!("test-host pid {pid} (bridge) id {}", bridge.host_id);
+        let _stale = admin.lock_acquire(&key, &stale).await.unwrap();
+        let (shutdown, stopped) = watch::channel(false);
+        let worker = tokio::spawn(bridge.clone().run_screen(
+            hub.bus().await,
+            controller.clone(),
+            stopped,
+        ));
+        let seq = admin
+            .send(&note(Kind::Note, "slow sample"))
+            .await
+            .unwrap()
+            .seq;
+        let started = hub._dir.path().join("scripted-claude.started");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !started.exists() {
+                assert!(!worker.is_finished());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // The local file lock prevents another service on this host from adopting
+        // a lease whose holder points at this process.
+        let (_other_stop, other_stopped) = watch::channel(false);
+        assert!(matches!(
+            bridge.clone().run_screen(hub.bus().await, controller.clone(), other_stopped).await,
+            Err(BridgeError::Invalid(message)) if message == "the local screen seat is already held"
+        ));
+
+        let mut intake = admin.shadow_inbox(&controller).await.unwrap();
+        let check_blocked = tokio::time::timeout(
+            Duration::from_secs(1),
+            intake.next_shadow(Duration::from_millis(100)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(check_blocked.is_none());
+        let replacement = if lease_loss {
+            let held = holder::holder(&bridge.cfg.host, &bridge.host_id, "bridge");
+            Some(
+                admin
+                    .lock_take_over(&key, "replacement", &held)
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            shutdown.send_replace(true);
+            None
+        };
+        let end = tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(end.is_err(), lease_loss);
+        let retried = intake
+            .next_shadow(Duration::from_secs(2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((retried.seq, retried.delivered), (seq, 2));
+        assert!(admin.screen_log_get(seq).await.unwrap().is_none());
+        retried.ack().await.unwrap();
+        if let Some(lease) = replacement {
+            assert!(lease.release().await.unwrap());
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_due_digest_does_not_cut_short_a_fresh_turn() {
+    let Some(hub) = Broker::start().await else {
+        return;
+    };
+    let bus = hub.bus().await;
+    let controller = seat("tier-two");
+    bus.provision_for(Default::default(), Some(&controller))
+        .await
+        .unwrap();
+    seed(&bus).await;
+    let mut intake = bus.shadow_inbox(&controller).await.unwrap();
+    let mut originals = bus.inbox(&controller).await.unwrap();
+    let bridge = scripted_bridge(hub._dir.path(), hub.bus().await, true);
+    let usage = UsageQueues::new();
+    let (_serve, mut stop) = watch::channel(false);
+    let screen = Screen {
+        bridge: &bridge,
+        bus: &bus,
+        controller,
+        usage: &usage,
+        cadence: Duration::from_millis(500),
+    };
+    let old = bus
+        .send(&note(Kind::Done, "Earlier update"))
+        .await
+        .unwrap()
+        .seq;
+    screen.step(&mut intake, &mut stop).await.unwrap();
+    let fresh = bus
+        .send(&note(Kind::Note, "near digest"))
+        .await
+        .unwrap()
+        .seq;
+    for original in originals.fetch(2, Duration::from_secs(2)).await.unwrap() {
+        original.ack().await.unwrap();
+    }
+    let (stepped, ()) = tokio::join!(screen.step(&mut intake, &mut stop), async {
+        let digest = originals
+            .fetch(1, Duration::from_secs(3))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(digest.note.sender, Seat::screen());
+        assert!(digest.note.body.contains(&format!("seq {old} |")));
+        assert!(bus.screen_log_get(fresh).await.unwrap().is_none());
+    });
+    stepped.unwrap();
+    assert_eq!(
+        bus.screen_log_get(fresh).await.unwrap().unwrap().action,
+        ScreenAction::Close
+    );
+}
+
 #[test]
 fn protected_requests_and_late_notes_do_not_reach_the_model() {
     let cfg = Config::new("test-host");
@@ -497,6 +653,11 @@ fn protected_requests_and_late_notes_do_not_reach_the_model() {
         "Merge current head",
         "Deploy it today",
         "Need an owner decision",
+        "Need a decision on this",
+        "Please approve #246",
+        "Please land #246",
+        "Review hgl_spec work",
+        "Review hgl_core work",
         "https://example.test/?token=test",
         "Should I do this?",
     ] {
@@ -505,13 +666,67 @@ fn protected_requests_and_late_notes_do_not_reach_the_model() {
             "{body}"
         );
     }
+    let mut landed = note(Kind::Note, "[coord] Landed: an ordinary PR");
+    landed.sender = seat(&cfg.github.coord_seat);
+    assert!(!policy::mandatory(&landed, &cfg, now, now));
+    landed.body.push_str(" hgl_core");
+    assert!(policy::mandatory(&landed, &cfg, now, now));
+    let test_seed = format!("SU{}", "A".repeat(56));
+    for wrapped in [
+        format!("Found `{test_seed}`"),
+        format!("Found \"{test_seed}\","),
+        format!("Found key:{test_seed}."),
+    ] {
+        assert!(policy::mandatory(
+            &note(Kind::Note, &wrapped),
+            &cfg,
+            now,
+            now
+        ));
+    }
     let text = "# read 20261129T062900Z\n# screen test 1\n";
     assert!(policy::screenable("test", 1, text, now));
+    assert!(policy::screenable(
+        "test",
+        1,
+        text,
+        now + chrono::Duration::minutes(18)
+    ));
     assert!(!policy::screenable("test", 2, text, now));
     assert!(!policy::screenable(
         "test",
         1,
         text,
-        now + chrono::Duration::minutes(15)
+        now + chrono::Duration::minutes(19)
     ));
+}
+
+#[test]
+fn old_quotes_are_eligible_and_unscoped_answers_expire() {
+    let now = Utc::now();
+    let rule = rule(
+        "question",
+        Kind::Question,
+        ScreenAction::Answer,
+        DECISION,
+        DECISION,
+    );
+    let recent = "A newer entry.\n".repeat(22);
+    let decisions = format!("{DECISION}\n{recent}");
+    let eligible =
+        |value| policy::eligible(&rule, Kind::Question, Role::Implementor, now, None, value);
+    assert!(eligible(&decisions));
+    assert!(!eligible(&recent));
+
+    let answer = || hgl_ai_bus::ScreenAnswer {
+        seq: 1,
+        answered_at: now,
+    };
+    let mut later = Delivery::detached(2, 1, note(Kind::Note, "Another update"));
+    assert!(policy::is_followup(&later, answer()));
+    later.published_at = now + chrono::Duration::minutes(10);
+    assert!(!policy::is_followup(&later, answer()));
+    later.note.repo = Some("test".into());
+    later.note.issue = 9;
+    assert!(policy::is_followup(&later, answer()));
 }

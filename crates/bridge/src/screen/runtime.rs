@@ -21,7 +21,7 @@ impl Screen<'_> {
         within: Duration,
     ) -> Option<(String, Option<Proposal>)> {
         let screen = self.bridge.cfg.screen.as_ref()?;
-        let path = self.bridge.cfg.data_dir().ok()?;
+        let path = self.bridge.cfg.data_dir().ok()?.join("screen");
         std::fs::create_dir_all(&path).ok()?;
         let deadline = Instant::now() + within;
         let mut last = None;
@@ -140,7 +140,7 @@ fn command(bin: &Path, model: &Resolved, prompt: &str, cwd: &Path, marker: &str)
 
 #[derive(Default)]
 struct Events {
-    no_tools: bool,
+    init_seen: bool,
     invalid: bool,
     result: Option<Proposal>,
 }
@@ -153,9 +153,11 @@ impl Events {
         };
         match (event["type"].as_str(), event["subtype"].as_str()) {
             (Some("system"), Some("init")) => {
-                self.no_tools = ["tools", "mcp_servers"]
-                    .iter()
-                    .all(|key| event[key].as_array().is_some_and(Vec::is_empty));
+                self.invalid |= self.init_seen
+                    || !["tools", "mcp_servers"]
+                        .iter()
+                        .all(|key| event[key].as_array().is_some_and(Vec::is_empty));
+                self.init_seen = true;
             }
             (Some("assistant"), _) => {
                 self.invalid |= event
@@ -164,19 +166,69 @@ impl Events {
                     .is_some_and(|parts| parts.iter().any(|p| p["type"] == "tool_use"));
             }
             (Some("result"), Some("success")) => {
-                self.result = event["result"]
-                    .as_str()
-                    .and_then(|s| serde_json::from_str(s).ok());
+                self.result = event["result"].as_str().and_then(parse_proposal);
             }
             _ => {}
         }
     }
 
     fn proposal(self) -> Option<Proposal> {
-        if self.no_tools && !self.invalid {
+        if self.init_seen && !self.invalid {
             self.result
         } else {
             None
         }
+    }
+}
+
+fn parse_proposal(text: &str) -> Option<Proposal> {
+    let text = text.trim();
+    let json = if text.starts_with("```") {
+        let (open, rest) = text.split_once('\n')?;
+        let language = open.trim().strip_prefix("```")?.trim();
+        let (body, close) = rest.rsplit_once('\n')?;
+        if !(language.is_empty() || language.eq_ignore_ascii_case("json")) || close.trim() != "```"
+        {
+            return None;
+        }
+        body
+    } else {
+        text
+    };
+    serde_json::from_str(json).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_a_single_json_proposal_with_an_optional_fence() {
+        let valid = r#"{"rule":"ack","action":"close","reply":""}"#;
+        for text in [
+            valid.to_owned(),
+            format!("  ```json\n{valid}\n``` \n"),
+            format!("``` JSON \r\n{valid}\r\n```"),
+            format!("```\n{valid}\n```"),
+        ] {
+            assert!(parse_proposal(&text).is_some(), "{text:?}");
+        }
+        for text in [
+            format!("Reply:\n```json\n{valid}\n```"),
+            format!("```json\n{valid}\n```\nExtra"),
+            format!("```json\n{valid}\n```\n```json\n{valid}\n```"),
+            format!("```js\n{valid}\n```"),
+        ] {
+            assert!(parse_proposal(&text).is_none(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_second_init_cannot_clear_a_tool_manifest() {
+        let mut events = Events::default();
+        events.line(r#"{"type":"system","subtype":"init","tools":["Read"],"mcp_servers":[]}"#);
+        events.line(r#"{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}"#);
+        events.line(r#"{"type":"result","subtype":"success","result":"{\"rule\":\"ack\",\"action\":\"close\",\"reply\":\"\"}"}"#);
+        assert!(events.proposal().is_none());
     }
 }

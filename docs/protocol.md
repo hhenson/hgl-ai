@@ -195,7 +195,8 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   Set `[github] screen_intake = "screen"` on the hub and provision it to attach
   that inbox to the controller's ordinary and owner note subjects. Each inbox
   acknowledges independently. The original keeps its recipient and stream
-  sequence, including when the screen is offline.
+  sequence, including when the screen is offline. Provisioning records the
+  activation sequence in the durable inbox. Restarts keep that cursor.
 
   In shadow the screen records `log.<sequence>` and sends a digest to the
   controller after ten items or ten minutes. Each row carries the original
@@ -203,6 +204,8 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   interrupted during publication. The screen forwards receipts, sensitive
   requests, replies on previously answered matters, notes ten minutes old,
   and issue notes without a recent complete non-security label observation.
+  For notes without an issue, the follow-up window is ten minutes for the
+  same sender and repository.
 ## 5. Worktrees
 
 - **PROTO-12 — The bridge owns worktrees.** On `assign` or `review` the

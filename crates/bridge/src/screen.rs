@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::usage::UsageQueues;
-use crate::{Bridge, BridgeError, LeaseTiming, Result, down};
+use crate::{Bridge, BridgeError, LeaseTiming, Result, down, holder, lock::FileLock};
 
 const CADENCE: Duration = Duration::from_secs(600);
 const DIGEST_SIZE: usize = 10;
@@ -30,12 +30,16 @@ impl Bridge<Bus> {
         controller: Seat,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
+        let seat = Seat::screen();
+        let path = self.cfg.seat_lock_path(&seat)?;
+        let _seat_lock = FileLock::try_exclusive(&path)
+            .map_err(|_| BridgeError::Invalid("could not take the local screen seat lock".into()))?
+            .ok_or_else(|| BridgeError::Invalid("the local screen seat is already held".into()))?;
         let timing = LeaseTiming::of(self.bus.locks_max_age().await?, self.opts.heartbeat_every);
         let mut lease = self
-            .bus
-            .lock_acquire(
-                &seat_lock_key(&Seat::screen()),
-                &self.next_marker(&Seat::screen()),
+            .acquire_seat_lease(
+                &seat_lock_key(&seat),
+                &holder::holder(&self.cfg.host, &self.host_id, "bridge"),
             )
             .await?;
         let (stop, stopped) = watch::channel(false);
@@ -49,9 +53,12 @@ impl Bridge<Bus> {
                 usage: &usage,
                 cadence: CADENCE,
             };
-            tokio::select! {
-                _ = down(&mut shutdown) => Ok(()),
-                r = worker.run() => r,
+            let (cancel, cancelled) = watch::channel(false);
+            let work = worker.run(cancelled);
+            tokio::pin!(work);
+            let (reason, stopping) = tokio::select! {
+                _ = down(&mut shutdown) => (Ok(()), true),
+                r = &mut work => (r, false),
                 r = async {
                     let mut last = tokio::time::Instant::now();
                     loop {
@@ -65,7 +72,13 @@ impl Bridge<Bus> {
                             return Err(BridgeError::Invalid("screen seat lease lost".into()));
                         }
                     }
-                } => r,
+                } => (r, true),
+            };
+            if stopping {
+                cancel.send_replace(true);
+                reason.and(work.await)
+            } else {
+                reason
             }
         };
         if lease.release().await.is_err() {
@@ -88,58 +101,93 @@ struct Screen<'a> {
 }
 
 impl Screen<'_> {
-    async fn run(&self) -> Result<()> {
+    async fn run(&self, mut stop: watch::Receiver<bool>) -> Result<()> {
         let mut inbox = self.bus.shadow_inbox(&self.controller).await?;
-        loop {
-            match self.step(&mut inbox).await {
+        while !*stop.borrow() {
+            match self.step(&mut inbox, &mut stop).await {
                 Ok(()) => {}
                 Err(_) => {
                     // The controller already has the original. Retrying this feed only
                     // recovers the screen's audit and digest.
                     tracing::warn!("screen hub operation failed; retrying the audit");
-                    tokio::time::sleep(self.bridge.opts.hub_retry).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(self.bridge.opts.hub_retry) => {}
+                        _ = down(&mut stop) => break,
+                    }
                 }
             }
         }
+        Ok(())
     }
 
-    async fn step(&self, inbox: &mut hgl_ai_bus::Inbox) -> Result<()> {
+    async fn step(
+        &self,
+        inbox: &mut hgl_ai_bus::Inbox,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
         let (mut digest, revision) = self
             .bus
             .screen_digest_get()
             .await?
             .unwrap_or_else(|| (Digest::default(), 0));
         if digest.due(self.cadence, Utc::now()) {
-            self.flush(digest, revision).await?;
+            self.flush(&mut digest, revision).await?;
             return Ok(());
         }
         let wait = digest
             .remaining(self.cadence, Utc::now())
             .min(Duration::from_secs(5));
-        if let Some(delivery) = inbox.fetch(1, wait).await?.pop() {
-            if delivery.seq > digest.through
-                && let Err(error) = self.record(&mut digest, revision, &delivery).await
-            {
-                let _ = delivery.nak(self.bridge.opts.hub_retry).await;
-                return Err(error);
+        if let Some(delivery) = inbox.next_shadow(wait).await? {
+            let result = tokio::select! {
+                biased;
+                _ = down(stop) => None,
+                result = async {
+                    if delivery.seq > digest.through {
+                        self.record(&mut digest, revision, &delivery).await?;
+                    }
+                    delivery.ack().await?;
+                    Ok(())
+                } => Some(result),
+            };
+            match result {
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    let _ = delivery.nak(self.bridge.opts.hub_retry).await;
+                    return Err(e);
+                }
+                None => {
+                    if !matches!(
+                        tokio::time::timeout(Duration::from_secs(5), delivery.nak(Duration::ZERO))
+                            .await,
+                        Ok(Ok(()))
+                    ) {
+                        tracing::warn!(
+                            seq = delivery.seq,
+                            "screen redelivery request did not complete"
+                        );
+                    }
+                }
             }
-            delivery.ack().await?;
         }
         Ok(())
     }
 
     async fn record(&self, digest: &mut Digest, revision: u64, delivery: &Delivery) -> Result<()> {
+        let mut revision = revision;
         let matter = policy::matter(&delivery.note);
         let log = match self.bus.screen_log_get(delivery.seq).await? {
             Some(saved) => saved,
             None => {
-                let checked = self
-                    .classify(
-                        delivery,
-                        &matter,
-                        digest.remaining(self.cadence, Utc::now()),
-                    )
-                    .await;
+                let classify = self.classify(delivery, &matter);
+                tokio::pin!(classify);
+                let wait = digest.remaining(self.cadence, Utc::now());
+                let checked = tokio::select! {
+                    log = &mut classify => log,
+                    _ = tokio::time::sleep(wait), if digest.opened.is_some() => {
+                        revision = self.flush(digest, revision).await?;
+                        classify.await
+                    }
+                };
                 self.bus.screen_log_put(&checked).await?;
                 self.bus
                     .screen_log_get(delivery.seq)
@@ -165,10 +213,10 @@ impl Screen<'_> {
         Ok(())
     }
 
-    async fn flush(&self, mut digest: Digest, revision: u64) -> Result<()> {
+    async fn flush(&self, digest: &mut Digest, revision: u64) -> Result<u64> {
         use std::fmt::Write;
         let Some(first) = digest.rows.first() else {
-            return Ok(());
+            return Ok(revision);
         };
         let id = format!("screen-shadow.{}.{}", first.seq, digest.through);
         let mut body = String::from("[screen] Shadow digest\n");
@@ -194,16 +242,10 @@ impl Screen<'_> {
             .await?;
         digest.rows.clear();
         digest.opened = None;
-        self.bus.screen_digest_put(&digest, revision).await?;
-        Ok(())
+        Ok(self.bus.screen_digest_put(digest, revision).await?)
     }
 
-    async fn classify(
-        &self,
-        delivery: &Delivery,
-        matter: &str,
-        digest_wait: Duration,
-    ) -> ScreenLog {
+    async fn classify(&self, delivery: &Delivery, matter: &str) -> ScreenLog {
         let seq = delivery.seq;
         let mut forward = policy::forward(seq);
         let Some(context) = self.context(delivery, matter).await else {
@@ -213,8 +255,7 @@ impl Screen<'_> {
             return forward;
         };
         let remaining = CADENCE.saturating_sub(policy::age(delivery.published_at, Utc::now()));
-        let Some((model, proposal)) = self.ask(seq, &prompt, remaining.min(digest_wait)).await
-        else {
+        let Some((model, proposal)) = self.ask(seq, &prompt, remaining).await else {
             return forward;
         };
         forward.model = model.clone();
@@ -227,7 +268,7 @@ impl Screen<'_> {
         if policy::age(delivery.published_at, Utc::now()) >= CADENCE {
             return forward;
         }
-        policy::check(seq, &delivery.note, &context, &current, proposal, model).unwrap_or(forward)
+        policy::check(seq, &context, &current, proposal, model).unwrap_or(forward)
     }
 
     async fn context(&self, delivery: &Delivery, matter: &str) -> Option<policy::Context> {
@@ -239,7 +280,7 @@ impl Screen<'_> {
                 .screen_answered(matter)
                 .await
                 .ok()?
-                .is_some_and(|seq| seq < delivery.seq)
+                .is_some_and(|answer| policy::is_followup(delivery, answer))
         {
             return None;
         }
@@ -275,6 +316,13 @@ impl Screen<'_> {
                 seat.role
             }
         };
+        let decisions = self
+            .bus
+            .decision_get()
+            .await
+            .ok()?
+            .map(|e| e.value)
+            .unwrap_or_default();
         let mut rules = Vec::new();
         for rule in self.bus.screen_rules().await.ok()? {
             if policy::eligible(
@@ -283,6 +331,7 @@ impl Screen<'_> {
                 role,
                 now,
                 backlog.as_ref().map(|b| b.value.as_str()),
+                &decisions,
             ) {
                 let entry = self.bus.screen_rule_get(&rule.id).await.ok()??;
                 if entry.rule == rule && entry.decision_at.is_none() {
@@ -293,17 +342,10 @@ impl Screen<'_> {
         if rules.is_empty() {
             return None;
         }
-        let decisions = self
-            .bus
-            .decision_get()
-            .await
-            .ok()?
-            .map(|e| e.value)
-            .unwrap_or_default();
-        let decisions = policy::tail(&decisions);
         Some(policy::Context {
             rules,
-            decisions,
+            decisions: policy::tail(&decisions),
+            role,
             backlog: backlog.map(|b| b.revision),
         })
     }

@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 
 pub use cred::{Credential, parse_credential, read_credential};
 pub use feed::{Feed, StreamMsg};
-pub use screen::ScreenRuleEntry;
+pub use screen::{ScreenAnswer, ScreenRuleEntry};
 pub use usage::UsagePut;
 
 use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
@@ -162,6 +162,7 @@ const DEFAULT_API_PREFIX: &str = "$JS.API";
 const MAX_PULL: Duration = Duration::from_secs(30);
 /// Shortest pull expiry worth sending to the server.
 const MIN_PULL: Duration = Duration::from_millis(10);
+const SHADOW_START: &str = "hgl-shadow-after";
 /// JetStream API error code for a missing stream.
 const STREAM_NOT_FOUND: &str = "error code 10059";
 
@@ -790,6 +791,7 @@ impl Bus {
         if cfg.max_ack_pending != 1
             || !cfg.filter_subjects.contains(&controller.subject())
             || !cfg.filter_subjects.contains(&controller.owner_subject())
+            || shadow_start(cfg).is_none()
         {
             return Err(nats(
                 "opening the shadow inbox",
@@ -861,6 +863,28 @@ impl Bus {
             .get_stream(STREAM_NOTES)
             .await
             .map_err(|e| missing(&format!("stream {STREAM_NOTES}"), e))?;
+        let mut metadata = std::collections::HashMap::new();
+        if let Some(controller) = controller {
+            let previous = match stream.consumer_info(seat.consumer()).await {
+                Ok(info)
+                    if info.config.filter_subjects.contains(&controller.subject())
+                        && info
+                            .config
+                            .filter_subjects
+                            .contains(&controller.owner_subject()) =>
+                {
+                    shadow_start(&info.config)
+                }
+                Ok(_) => None,
+                Err(e) if e.kind() == jetstream::context::ConsumerInfoErrorKind::NotFound => None,
+                Err(e) => return Err(nats("reading the shadow intake cursor", e)),
+            };
+            // JetStream keeps the existing delivery policy when a durable is updated.
+            // Store the activation sequence with its filters so re-provisioning and
+            // restarts retain the same floor.
+            let start = previous.unwrap_or(stream.cached_info().state.last_sequence);
+            metadata.insert(SHADOW_START.to_owned(), start.to_string());
+        }
         stream
             .create_consumer(pull::Config {
                 durable_name: Some(seat.consumer()),
@@ -872,6 +896,7 @@ impl Bus {
                 filter_subjects: filters,
                 // One outstanding note makes the intake cursor restartable.
                 max_ack_pending: if controller.is_some() { 1 } else { 0 },
+                metadata,
                 ..Default::default()
             })
             .await
@@ -1704,9 +1729,39 @@ pub struct Inbox {
     client: async_nats::Client,
 }
 
+fn shadow_start(config: &jetstream::consumer::Config) -> Option<u64> {
+    config.metadata.get(SHADOW_START)?.parse().ok()
+}
+
 impl Inbox {
     pub fn seat(&self) -> &Seat {
         &self.seat
+    }
+
+    /// A single, bounded pull for the serial shadow consumer. A full ack window can
+    /// leave a no-wait pull without a response, so use a server expiry and client deadline.
+    pub async fn next_shadow(&mut self, wait: Duration) -> Result<Option<Delivery>> {
+        let wait = wait.clamp(2 * MIN_PULL, MAX_PULL);
+        let pull = async {
+            let mut batch = self
+                .consumer
+                .batch()
+                .max_messages(1)
+                .expires(wait - MIN_PULL)
+                .messages()
+                .await
+                .map_err(|e| nats("pulling shadow intake", e))?;
+            batch
+                .next()
+                .await
+                .transpose()
+                .map_err(|e| nats("pulling shadow intake", e))
+        };
+        match tokio::time::timeout(wait, pull).await {
+            Ok(Ok(Some(msg))) => self.accept(msg).await,
+            Ok(Err(e)) => Err(e),
+            _ => Ok(None),
+        }
     }
 
     /// Wait up to `wait` for at least one note; return at most `max`.
@@ -1786,6 +1841,15 @@ impl Inbox {
             .info()
             .map_err(|e| nats("reading message metadata", e))?;
         let seq = info.stream_sequence;
+        if self.seat.is_screen()
+            && shadow_start(&self.consumer.cached_info().config).is_some_and(|start| seq <= start)
+            && self.consumer.cached_info().config.max_ack_pending == 1
+        {
+            msg.double_ack()
+                .await
+                .map_err(|e| nats("skipping pre-activation shadow intake", e))?;
+            return Ok(None);
+        }
         if broadcast_before(&msg, &info, self.consumer.cached_info().created) {
             msg.double_ack()
                 .await
