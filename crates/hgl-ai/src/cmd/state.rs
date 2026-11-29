@@ -192,7 +192,15 @@ fn host_line(h: &HostRecord) -> String {
                     Some(k) => format!(" (in a turn: {}#{})", k.repo, k.issue),
                 },
             };
-            format!("{} {}/{}/{}{turn}", s.seat, s.role, s.runtime, s.model)
+            let effort = s
+                .effort
+                .as_ref()
+                .map(|e| format!(" effort {e}"))
+                .unwrap_or_default();
+            format!(
+                "{} {}/{}/{}{effort}{turn}",
+                s.seat, s.role, s.runtime, s.model
+            )
         })
         .collect();
     let seats = if seats.is_empty() {
@@ -221,7 +229,7 @@ mod tests {
 
     #[test]
     fn host_lines() {
-        let mut h = HostRecord {
+        let h = HostRecord {
             host: "build-1".into(),
             seats: vec![SeatRecord {
                 seat: Seat::new("w3").unwrap(),
@@ -229,6 +237,7 @@ mod tests {
                 runtime: Runtime::Codex,
                 family: Family::Gpt,
                 model: "gpt-6.1-sol".into(),
+                effort: None,
                 turn: None,
             }],
             memcap_gb: 64,
@@ -241,6 +250,12 @@ mod tests {
             host_line(&h),
             "build-1 at 20261127T083000Z memcap 64G free 812 GB: w3 implementor/codex/gpt-6.1-sol"
         );
+        let old = serde_json::to_value(&h).unwrap();
+        let mut h: HostRecord = serde_json::from_value(old).unwrap();
+        assert_eq!(h.seats[0].effort, None);
+        h.seats[0].effort = Some("high".into());
+        assert!(host_line(&h).ends_with("gpt-6.1-sol effort high"));
+        h.seats[0].effort = None;
         h.seats[0].turn = Some(hgl_ai_proto::SeatTurn {
             task: Some(hgl_ai_proto::TaskKey {
                 repo: "alpha".into(),

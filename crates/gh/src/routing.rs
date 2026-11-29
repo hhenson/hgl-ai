@@ -1289,6 +1289,7 @@ mod tests {
                     runtime: Runtime::Agy,
                     family,
                     model: family.to_string(),
+                    effort: None,
                     turn: None,
                 })
                 .collect(),
