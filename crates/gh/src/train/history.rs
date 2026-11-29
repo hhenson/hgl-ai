@@ -209,7 +209,7 @@ pub async fn reset_proven(
 
 /// Reset with an exact remote-head lease. The caller must have proved the train's
 /// ownership of the commits and durably recorded its intent first.
-pub async fn push_reset(
+pub(super) async fn push_reset(
     url: &str,
     branch: &str,
     from: &str,

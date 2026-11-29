@@ -171,9 +171,11 @@ async fn rebuild_reset_resumes_after_push() {
         .unwrap();
     let mut snap = train::read(&b, "alpha").await.unwrap();
     let after = FakeGh::default().on("pulls/7", &pr(&own));
-    train::rebuild_reset(&after, &s, &b, "alpha", &lock, &mut snap, 0, url)
-        .await
-        .unwrap();
+    assert!(
+        train::resume(&after, &s, &b, "alpha", &lock, &mut snap, url)
+            .await
+            .unwrap()
+    );
     assert!(snap.train.pending.is_none());
     assert_eq!(snap.train.cars[0].head, own);
     assert!(!snap.train.cars[0].rebuild);
@@ -363,15 +365,16 @@ async fn merge_recovery_proves_tree_parents_and_recorded_response() {
     let mut snap = train::read(&b, "alpha").await.unwrap();
     let commit =
         serde_json::json!({"tree":{"sha":tree},"parents":[{"sha":own},{"sha":ahead}]}).to_string();
+    let moved_main = serde_json::json!({"object":{"sha":"c".repeat(40)}}).to_string();
     let after = FakeGh::default()
         .on("git/commits/", &commit)
         .on("pulls/7", &pr(&merged))
-        .on("git/ref/heads/main", &main);
-    train::merge_car(
-        &after, &s, &b, "alpha", &lock, &mut snap, 0, &ahead, url, false,
-    )
-    .await
-    .unwrap();
+        .on("git/ref/heads/main", &moved_main);
+    assert!(
+        train::resume(&after, &s, &b, "alpha", &lock, &mut snap, url)
+            .await
+            .unwrap()
+    );
     assert!(snap.train.pending.is_none());
     assert_eq!(snap.train.cars[0].head, merged);
     assert_eq!(snap.train.cars[0].merge, Some(train::MergeKind::Tool));
@@ -523,5 +526,77 @@ async fn merge_review_retry_reuses_persisted_note() {
         snap.train.cars[0].review_asked.as_deref(),
         Some(head.as_str())
     );
+    lock.release().await;
+}
+
+#[tokio::test]
+async fn driver_reports_built_car_without_writes() {
+    struct Ready;
+    impl train::Inspect for Ready {
+        async fn inspect(&self, _: &train::Car) -> crate::Result<train::CarGate> {
+            Ok(train::CarGate::Ready)
+        }
+    }
+    let Some(h) = hub() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| -> String {
+        let o = Command::new("git")
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dir.path().join("none"))
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap().trim().into()
+    };
+    git(&["init", "-q", "--template=", "-b", "main"]);
+    std::fs::write(dir.path().join("file"), "base").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let url = dir.path().to_str().unwrap();
+    let b = bus(&h).await;
+    let s = settings();
+    let pr=serde_json::json!({"number":7,"state":"open","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+    let main = serde_json::json!({"object":{"sha":head}}).to_string();
+    let gh = FakeGh::default()
+        .on("pulls/7", &pr)
+        .on("git/ref/heads/main", &main);
+    let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    snap.train.cars.push(train::Car {
+        pr: 7,
+        own: head.clone(),
+        head,
+        ready_at: "20261129T000000Z".into(),
+        ahead: None,
+        merge: None,
+        asked: None,
+        asked_at: None,
+        review_asked: None,
+        rebuild: false,
+        tool_merges: vec![],
+    });
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    let lines = train::step_existing(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snap,
+        &Ready,
+        &[],
+        url,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(lines, ["#7: built"]);
+    assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
     lock.release().await;
 }

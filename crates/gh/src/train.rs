@@ -228,23 +228,27 @@ pub async fn merge_car<G: crate::exec::Gh>(
     }
     hgl_ai_proto::check_head(&car.head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     hgl_ai_proto::check_head(ahead).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
-    let actual_ahead = if index == 0 {
-        gate::main_head(gh, settings, repo).await?
-    } else {
-        let prior = &snapshot.train.cars[index - 1];
-        let p = gate::fetch_pr(gh, settings, repo, prior.pr).await?;
-        if p.state != "open" || p.draft || p.head != prior.head {
-            return Err(Error::Invalid("car ahead changed".into()));
-        }
-        p.head
-    };
-    if actual_ahead != ahead {
-        return Err(Error::Invalid("car ahead changed".into()));
-    }
+    // Recovery verifies the saved merge against its original predecessor even if the
+    // predecessor moved afterwards. Fresh actions recheck the current predecessor below.
     if snapshot.train.pending.as_ref().is_some_and(|p| {
         p.op != Operation::Merge || p.pr != car.pr || p.from != car.head || p.to != ahead
     }) {
         return Err(Error::Invalid("another train operation is pending".into()));
+    }
+    if snapshot.train.pending.is_none() {
+        let actual = if index == 0 {
+            gate::main_head(gh, settings, repo).await?
+        } else {
+            let prior = &snapshot.train.cars[index - 1];
+            let p = gate::fetch_pr(gh, settings, repo, prior.pr).await?;
+            if p.state != "open" || p.draft || p.head != prior.head {
+                return Err(Error::Invalid("car ahead changed".into()));
+            }
+            p.head
+        };
+        if actual != ahead {
+            return Err(Error::Invalid("car ahead changed".into()));
+        }
     }
     let prediction = history::predict(url, &car.head, ahead).await?;
     let history::Prediction::Clean(tree) = &prediction else {
@@ -808,6 +812,223 @@ pub async fn adopt_author<G: crate::exec::Gh>(
     saved.review_asked = None;
     write(bus, repo, lock, snapshot).await?;
     Ok(true)
+}
+
+/// Settle a previously recorded operation before the train makes another decision.
+/// Returns false when there is no pending operation.
+pub async fn resume<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    url: &str,
+) -> Result<bool> {
+    let Some(pending) = snapshot.train.pending.clone() else {
+        return Ok(false);
+    };
+    let index = snapshot
+        .train
+        .cars
+        .iter()
+        .position(|car| car.pr == pending.pr)
+        .ok_or_else(|| Error::Invalid("pending train car is missing".into()))?;
+    match pending.op {
+        Operation::Merge => {
+            merge_car(
+                gh,
+                settings,
+                bus,
+                repo,
+                lock,
+                snapshot,
+                index,
+                &pending.to,
+                url,
+                false,
+            )
+            .await?;
+        }
+        Operation::Reset => {
+            rebuild_reset(gh, settings, bus, repo, lock, snapshot, index, url).await?
+        }
+        Operation::Sendback => {
+            sendback(gh, settings, bus, repo, lock, snapshot, index, &pending.to).await?
+        }
+        Operation::Review => request_review(gh, settings, bus, repo, lock, snapshot, index).await?,
+    }
+    Ok(true)
+}
+
+/// Gate classification used by the train driver. The gate remains authoritative;
+/// the train never interprets checks or receipts itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CarGate {
+    Ready,
+    Wait,
+    Position,
+    Failed(String),
+}
+
+pub trait Inspect: Sync {
+    fn inspect(&self, car: &Car) -> impl std::future::Future<Output = Result<CarGate>> + Send;
+}
+
+/// Advance existing cars from front to back. Returns after a durable action so the
+/// next invocation first reconciles its read-back. It never lands a car.
+#[allow(clippy::too_many_arguments)]
+pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    inspector: &I,
+    infos: &[crate::table::PrInfo],
+    url: &str,
+    dry_run: bool,
+) -> Result<Vec<String>> {
+    key(repo)?;
+    if lock.name() != hgl_ai_proto::land_lock_key(repo) {
+        return Err(Error::Invalid("wrong landing lock for train".into()));
+    }
+    if let Some(p) = snapshot.train.pending.clone() {
+        if !dry_run {
+            resume(gh, settings, bus, repo, lock, snapshot, url).await?;
+        }
+        return Ok(vec![format!(
+            "#{}: {} pending {:?}",
+            p.pr,
+            if dry_run {
+                "would settle"
+            } else {
+                "settled or waiting for"
+            },
+            p.op
+        )]);
+    }
+    let mut lines = Vec::new();
+    for index in 0..snapshot.train.cars.len() {
+        let car = snapshot.train.cars[index].clone();
+        let pr = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
+        if pr.state != "open" || pr.draft || pr.merged {
+            lines.push(format!("#{}: no longer an open car", car.pr));
+            break;
+        }
+        if pr.head != car.head {
+            let info = infos
+                .iter()
+                .find(|i| i.row.repo == repo && i.row.number == car.pr);
+            if !dry_run
+                && car.asked.is_some()
+                && let Some(info) = info
+                && adopt_author(gh, settings, bus, repo, lock, snapshot, index, info, url).await?
+            {
+                lines.push(format!("#{}: adopted author merge", car.pr));
+            } else {
+                lines.push(format!(
+                    "#{}: head changed; awaiting verified author response",
+                    car.pr
+                ));
+            }
+            break;
+        }
+        if car.rebuild {
+            if dry_run {
+                let proven =
+                    history::reset_proven(url, &car.own, &car.head, &car.tool_merges).await?;
+                lines.push(format!(
+                    "#{}: {}",
+                    car.pr,
+                    if proven {
+                        "would reset"
+                    } else {
+                        "reset provenance not proven"
+                    }
+                ));
+            } else {
+                rebuild_reset(gh, settings, bus, repo, lock, snapshot, index, url).await?;
+                lines.push(format!("#{}: reset pending read-back", car.pr));
+            }
+            break;
+        }
+        if car.asked.is_some() {
+            lines.push(format!("#{}: waiting for author", car.pr));
+            break;
+        }
+        if car.merge == Some(MergeKind::Author)
+            && car.review_asked.as_deref() != Some(car.head.as_str())
+        {
+            if !dry_run {
+                request_review(gh, settings, bus, repo, lock, snapshot, index).await?;
+            }
+            lines.push(format!(
+                "#{}: {} merge-only review",
+                car.pr,
+                if dry_run {
+                    "would request"
+                } else {
+                    "requested"
+                }
+            ));
+            break;
+        }
+        let ahead = if index == 0 {
+            crate::gate::main_head(gh, settings, repo).await?
+        } else {
+            snapshot.train.cars[index - 1].head.clone()
+        };
+        match merge_car(
+            gh, settings, bus, repo, lock, snapshot, index, &ahead, url, dry_run,
+        )
+        .await?
+        {
+            history::Prediction::Clean(_) => {
+                lines.push(format!(
+                    "#{}: {} merge",
+                    car.pr,
+                    if dry_run {
+                        "would make"
+                    } else {
+                        "made or awaiting"
+                    }
+                ));
+                break;
+            }
+            history::Prediction::Conflict => {
+                if !dry_run {
+                    sendback(gh, settings, bus, repo, lock, snapshot, index, &ahead).await?;
+                }
+                lines.push(format!(
+                    "#{}: {} merge-only sendback",
+                    car.pr,
+                    if dry_run { "would send" } else { "sent" }
+                ));
+                break;
+            }
+            history::Prediction::Contained => match inspector.inspect(&car).await? {
+                CarGate::Ready => lines.push(format!("#{}: built", car.pr)),
+                CarGate::Wait => {
+                    lines.push(format!("#{}: gate waiting", car.pr));
+                    break;
+                }
+                CarGate::Position => {
+                    lines.push(format!("#{}: gate reports position changed", car.pr));
+                    break;
+                }
+                CarGate::Failed(_) => {
+                    lines.push(format!(
+                        "#{}: gate blocked; removal requires notification",
+                        car.pr
+                    ));
+                    break;
+                }
+            },
+        }
+    }
+    Ok(lines)
 }
 
 /// Drop a car and mark every following car for rebuilding. The marks are durable so a
