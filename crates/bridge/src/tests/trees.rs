@@ -469,28 +469,41 @@ async fn a_tree_that_cannot_be_prepared_yet_is_tried_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn turn_updates_tree_branch_after_agent_checks_out_another_branch() {
-    let h = harness();
-    h.script(
-        "codex",
-        &format!(
-            "git checkout -b codex/q328-replacement && cat '{}'",
-            fixture("codex-ok.jsonl")
-        ),
-    );
+async fn assignment_during_hold_waits_for_merged_branch_lookup() {
+    let mut h = harness();
+    h.opts.prep_retry = Duration::from_millis(100);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    h.bus.set_state("hold", "rate limit");
     let (tx, j) = h.start(&["w1"]);
     let a = h.bus.push("w1", note(Kind::Assign, "w1", 328, "Original"));
-    eventually("assignment acked", || h.bus.events(a) == [Ev::Ack]).await;
-    let dir = h.work().join("w1/demo-328");
-    assert_eq!(
-        hgl_ai_tree::read_task(&dir).unwrap().branch.as_deref(),
-        Some("codex/q328-replacement")
-    );
-    assert_eq!(
-        h.bus.trees()["build-1.w1.demo-328"].branch.as_deref(),
-        Some("codex/q328-replacement")
-    );
+    eventually("assignment held", || h.bus.progressed(a)).await;
+    assert!(!h.bus.events(a).contains(&Ev::Ack));
+    assert!(h.calls("codex").is_empty());
+    h.bus.clear_state("hold");
+    eventually("assignment resumes", || h.bus.events(a) == [Ev::Ack]).await;
     stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turn_does_not_adopt_unverified_checkout_branches() {
+    for branch in ["codex/q999-other", "unrelated", "codex/q328-unpushed"] {
+        let h = harness();
+        h.script(
+            "codex",
+            &format!(
+                "git checkout -b {branch} && cat '{}'",
+                fixture("codex-ok.jsonl")
+            ),
+        );
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 328, "Original"));
+        eventually("assignment acked", || h.bus.events(a) == [Ev::Ack]).await;
+        let dir = h.work().join("w1/demo-328");
+        let file = hgl_ai_tree::read_task(&dir).unwrap();
+        assert_ne!(file.branch.as_deref(), Some(branch));
+        assert_eq!(h.bus.trees()["build-1.w1.demo-328"].branch, file.branch);
+        stop(tx, j).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

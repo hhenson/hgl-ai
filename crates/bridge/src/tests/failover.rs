@@ -463,6 +463,28 @@ async fn refusal_after_tool_activity_keeps_the_author() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registry_outage_after_clean_turn_does_not_repeat_agent() {
+    let h = harness();
+    let flag = h.root.join("release-clean");
+    h.script(
+        "codex",
+        &format!(
+            "while [ ! -e '{}' ]; do sleep 0.05; done; cat '{}'",
+            flag.display(),
+            fixture("codex-ok.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let seq = h.bus.push("w1", note(Kind::Assign, "w1", 984, "Original"));
+    eventually("started", || !h.calls("codex").is_empty()).await;
+    h.bus.set_tree_put_down(true);
+    std::fs::write(flag, "").unwrap();
+    eventually("clean turn acked", || h.bus.events(seq) == [Ev::Ack]).await;
+    assert_eq!(h.calls("codex").len(), 1);
+    stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rollback_publication_failure_holds_notes_and_author() {
     let mut h = harness();
     h.opts.prep_retry = Duration::from_secs(60);

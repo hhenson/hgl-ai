@@ -583,16 +583,22 @@ impl Trees {
         let starts = slug::branch_starts(prefix, task.issue);
         let remote = self.remote_heads(clone)?;
         let local = self.local_heads(clone)?;
-        let mut candidates: Vec<_> = remote
-            .iter()
-            .chain(&local)
-            .filter(|h| !h.contains('@') && starts.iter().any(|p| h.starts_with(p)))
-            .cloned()
-            .collect();
-        candidates.sort();
-        candidates.dedup();
-        if let Some(i) = candidates.iter().position(|b| b == &from_note) {
-            candidates.swap(0, i);
+        let mut candidates = Vec::new();
+        for heads in [&remote, &local] {
+            let mut group: Vec<_> = heads
+                .iter()
+                .filter(|h| !h.contains('@') && starts.iter().any(|p| h.starts_with(p)))
+                .cloned()
+                .collect();
+            group.sort();
+            if let Some(i) = group.iter().position(|b| b == &from_note) {
+                group.swap(0, i);
+            }
+            for branch in group {
+                if !candidates.contains(&branch) {
+                    candidates.push(branch);
+                }
+            }
         }
         for branch in &candidates {
             if (naming.branch_ok)(branch)? {
@@ -829,35 +835,6 @@ impl Trees {
         }
         self.git
             .run(&src, ["branch", &format!("--set-upstream-to={tracking}")])?;
-        file.branch = Some(branch.to_string());
-        file.local_branch = None;
-        write_task(dir, file)?;
-        Ok(true)
-    }
-
-    /// Reconcile an implementor record after a turn changed its checkout branch.
-    pub fn checkout_branch(&self, dir: &Path, file: &mut TaskFile) -> Result<bool> {
-        if file.review {
-            return Ok(false);
-        }
-        let out = self.git.output(
-            &dir.join("src"),
-            ["symbolic-ref", "--quiet", "--short", "HEAD"],
-        )?;
-        if !out.ok {
-            if out.code == Some(1) {
-                return Ok(false);
-            }
-            return Err(TreeError::Invalid(
-                "could not read the checkout branch".into(),
-            ));
-        }
-        let branch = out.stdout.trim();
-        hgl_ai_proto::check_branch(branch)
-            .map_err(|_| TreeError::Invalid("invalid checkout branch".into()))?;
-        if file.local() == Some(branch) {
-            return Ok(false);
-        }
         file.branch = Some(branch.to_string());
         file.local_branch = None;
         write_task(dir, file)?;

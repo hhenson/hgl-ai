@@ -329,7 +329,7 @@ async fn branch_pr_head<G: Gh>(
             && source_repo.eq_ignore_ascii_case(repo)
         {
             hgl_ai_proto::check_head(head).map_err(|_| "invalid PR response")?;
-            if found.is_some() {
+            if found.is_some() && state != "merged" {
                 return Err("multiple matching PRs".into());
             }
             found = Some(head.to_string());
@@ -436,6 +436,25 @@ mod tests {
         let gh = fake_gh(d.path(), "echo invalid");
         assert!(
             merged_branch(&gh, "o", "r", "codex/q328-old")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn reused_branch_with_multiple_merged_prs_is_merged() {
+        let d = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            d.path(),
+            r#"echo '[{"headRefName":"codex/q328-old","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRepository":{"name":"r"},"headRepositoryOwner":{"login":"o"}},{"headRefName":"codex/q328-old","headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","headRepository":{"name":"r"},"headRepositoryOwner":{"login":"o"}}]'"#,
+        );
+        assert!(
+            merged_branch(&gh, "o", "r", "codex/q328-old")
+                .await
+                .unwrap()
+        );
+        assert!(
+            branch_pr_head(&gh, "o", "r", "codex/q328-old", "open")
                 .await
                 .is_err()
         );

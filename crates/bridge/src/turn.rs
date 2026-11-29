@@ -693,6 +693,12 @@ impl<B: BusApi> Bridge<B> {
                         .await;
                         if let Ok(Ok(Some(head))) = proof {
                             let key = self.trees.record(&dir, &file, 0).key();
+                            let size_dir = dir.clone();
+                            let size = tokio::task::spawn_blocking(move || {
+                                hgl_ai_tree::dir_size(&size_dir)
+                            })
+                            .await
+                            .unwrap_or(0);
                             let _local = self.registry_lock(&key).await;
                             let _shared =
                                 match FileLock::registry(self.trees.layout().root(), &key).await {
@@ -714,8 +720,7 @@ impl<B: BusApi> Bridge<B> {
                             {
                                 Ok(Ok((true, updated))) => {
                                     file = updated;
-                                    let rec =
-                                        self.trees.record(&dir, &file, hgl_ai_tree::dir_size(&dir));
+                                    let rec = self.trees.record(&dir, &file, size);
                                     if self.bus.tree_put(&rec).await.is_err() {
                                         return Outcome::PrepFailed(
                                             "registering the adopted branch failed".into(),
@@ -952,25 +957,49 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
         }
-        // Serialize the read, local update and publication with reports, so an older
-        // report cannot put the pre-turn branch back into the registry.
+        // Only a verified task PR may replace the recorded branch. The common case
+        // does not acquire registry locks, so a report cannot delay a finished turn.
         if run.reaped
-            && let Some(f) = file.as_mut()
-            && !f.review
+            && job.hold.is_none()
+            && let (
+                Some(f),
+                Target::Tree {
+                    task,
+                    review: false,
+                },
+            ) = (file.as_mut(), &job.target)
+            && let Ok(Some(branch)) = self.trees.adoption_candidate(&dir, f)
+            && let Some(old) = f.branch.clone()
         {
-            let key = self.trees.record(&dir, f, 0).key();
-            let _local = self.registry_lock(&key).await;
-            match FileLock::registry(self.trees.layout().root(), &key).await {
-                Ok(_shared) => match self.trees.checkout_branch(&dir, f) {
-                    Ok(_) => {
-                        let rec = self.trees.record(&dir, f, hgl_ai_tree::dir_size(&dir));
-                        if self.bus.tree_put(&rec).await.is_err() {
-                            rollback_error = Some("registering the checkout branch failed".into());
+            let lookup = self.deps.title.clone();
+            let repo = task.repo.clone();
+            let candidate = branch.clone();
+            let proof = tokio::task::spawn_blocking(move || {
+                if !lookup.branch_merged(&repo, &old)? {
+                    return Ok(None);
+                }
+                lookup.open_branch_head(&repo, &candidate)
+            })
+            .await;
+            if let Ok(Ok(Some(head))) = proof {
+                let key = self.trees.record(&dir, f, 0).key();
+                let _local = self.registry_lock(&key).await;
+                if let Ok(_shared) = FileLock::registry(self.trees.layout().root(), &key).await {
+                    let (trees, d, mut updated) = (self.trees.clone(), dir.clone(), f.clone());
+                    if let Ok(Ok((true, adopted))) = tokio::task::spawn_blocking(move || {
+                        trees
+                            .adopt_branch(&d, &mut updated, &branch, &head)
+                            .map(|adopted| (adopted, updated))
+                    })
+                    .await
+                    {
+                        *f = adopted;
+                        let rec = self.trees.record(&dir, f, 0);
+                        if let Err(e) = self.bus.tree_put(&rec).await {
+                            tracing::warn!("registering the adopted branch: {e}");
                         }
                     }
-                    Err(_) => rollback_error = Some("reading the checkout branch failed".into()),
-                },
-                Err(_) => rollback_error = Some("locking the tree record failed".into()),
+                }
             }
         }
         if let (Some(id), Target::Tree { .. }) = (&parsed.session_id, &job.target)
