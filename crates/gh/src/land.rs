@@ -518,7 +518,7 @@ async fn confirmed<G: Gh>(
                 "{repo} #{number} was merged at {} by an earlier attempt; finishing its landing MERGED",
                 short(m.merge())
             ),
-            Some(p),
+            Some(*p),
         ),
         // Only the intent recorded, or nothing: merged, its landing not finished.
         Found::Recorded(p) => (
@@ -526,7 +526,7 @@ async fn confirmed<G: Gh>(
                 "{repo} #{number} is merged at {} and its landing was not finished; finishing it MERGED",
                 short(m.merge())
             ),
-            Some(p),
+            Some(*p),
         ),
         Found::Unrecorded => (
             format!(
@@ -782,14 +782,22 @@ async fn finish<G: Gh>(
         // with the pins due, when they are.
         c => {
             let mut n = match intent::merged(c.as_ref(), &m, by) {
-                intent::Change::Write(n) => n,
+                intent::Change::Write(n) => *n,
                 _ => unreachable!("merged writes"),
             };
             if let Some(c) = c.as_ref().filter(|c| c.merge().is_some()) {
                 n = c.clone();
             }
             n.pins |= pins_due;
-            match intent::change(bus, lock, repo, number, &intent::Change::Write(n.clone())).await {
+            match intent::change(
+                bus,
+                lock,
+                repo,
+                number,
+                &intent::Change::Write(Box::new(n.clone())),
+            )
+            .await
+            {
                 Ok(()) => n,
                 Err(e) => return partial(c.as_ref(), e, after),
             }

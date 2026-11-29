@@ -2097,7 +2097,7 @@ async fn merge_step<G: Gh>(
         Err(why) => return Landing::Blocked(why).outcome(repo, number, head),
     };
     let mut rec = match &begun.change {
-        Change::Write(p) => Some(p.clone()),
+        Change::Write(p) => Some(p.as_ref().clone()),
         _ => record,
     };
     // The lease's max age, read before the request.
@@ -2157,7 +2157,7 @@ async fn merge_step<G: Gh>(
                 Err(e) => return Err(e),
             }
             if let Change::Write(n) = c {
-                *p = n;
+                *p = *n;
             }
         }
     }

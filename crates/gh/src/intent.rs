@@ -100,7 +100,7 @@ fn is_intent(r: Option<&Progress>) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     Keep,
-    Write(Progress),
+    Write(Box<Progress>),
     Delete,
 }
 
@@ -227,7 +227,7 @@ pub fn resolve(
             let mut p = p.clone();
             p.by = by;
             p.updated_at = hgl_ai_proto::utc_now_stamp();
-            (Verdict::Merge(pr), Change::Write(p))
+            (Verdict::Merge(pr), Change::Write(Box::new(p)))
         }
         // Row 12, never the reverse.
         (Verdict::Merge(_), Some(p))
@@ -293,7 +293,7 @@ pub fn begin(
         p.branch = Some(branch.to_string()).filter(|b| !b.is_empty());
         p.pins = pins;
         Begun {
-            change: Change::Write(p),
+            change: Change::Write(Box::new(p)),
             fresh: true,
         }
     };
@@ -323,7 +323,7 @@ pub fn begin(
                 return Ok(kept(Change::Keep));
             }
             n.updated_at = hgl_ai_proto::utc_now_stamp();
-            Ok(kept(Change::Write(n)))
+            Ok(kept(Change::Write(Box::new(n))))
         }
         // Row 8: an intent at another head, the pull request open at this one: obsolete.
         (State::New | State::Sent, Some(_)) => Ok(fresh(Progress::intent_by(head, by))),
@@ -355,7 +355,7 @@ pub fn sent(p: &Progress, res: &Merge, fresh: bool) -> Change {
     p.sent = true;
     p.uuid = uuid;
     p.updated_at = hgl_ai_proto::utc_now_stamp();
-    Change::Write(p)
+    Change::Write(Box::new(p))
 }
 
 /// Rows 2, 2a and 6, on the verdict REFUSED only (rule 9: open, nothing claimed): the
@@ -386,7 +386,7 @@ pub fn merged(p: Option<&Progress>, m: &LandedMerge, by: Lander) -> Change {
         rec.branch = p.branch.clone();
         rec.pins = p.pins;
     }
-    Change::Write(rec)
+    Change::Write(Box::new(rec))
 }
 
 /// A record change, fenced by the landing lock: `Keep` writes nothing.
@@ -570,11 +570,11 @@ mod tests {
                 Verdict::Merge(open_at(HEAD)),
                 Some(intent(K, true)),
                 "MERGE",
-                Change::Write({
+                Change::Write(Box::new({
                     let mut p = intent(C, true);
                     p.updated_at = String::new();
                     p
-                }),
+                })),
             ),
             // An adoption is the controller's commands' only (finding 6).
             (
@@ -605,7 +605,7 @@ mod tests {
             (
                 "5 confirmed, the coordinator's intent",
                 C,
-                Verdict::Confirmed(m.clone(), Found::Recorded(intent(K, true))),
+                Verdict::Confirmed(m.clone(), Found::Recorded(Box::new(intent(K, true)))),
                 Some(intent(K, true)),
                 "BLOCKED",
                 Change::Keep,
@@ -613,7 +613,7 @@ mod tests {
             (
                 "16 confirmed, the coordinator's merged record",
                 C,
-                Verdict::Confirmed(m.clone(), Found::Recorded(merged_rec.clone())),
+                Verdict::Confirmed(m.clone(), Found::Recorded(Box::new(merged_rec.clone()))),
                 Some(merged_rec.clone()),
                 "BLOCKED",
                 Change::Keep,
@@ -621,7 +621,7 @@ mod tests {
             (
                 "5 confirmed, its own",
                 K,
-                Verdict::Confirmed(m.clone(), Found::Recorded(merged_rec.clone())),
+                Verdict::Confirmed(m.clone(), Found::Recorded(Box::new(merged_rec.clone()))),
                 Some(merged_rec.clone()),
                 "CONFIRMED",
                 Change::Keep,
@@ -784,7 +784,7 @@ mod tests {
         // later request's id is never recorded, so its failure keeps the intent.
         let mut unanswered = intent(C, false);
         if let Change::Write(p) = sent(&unanswered, &none, true) {
-            unanswered = p;
+            unanswered = *p;
         }
         assert_eq!((unanswered.sent, unanswered.uuid.as_deref()), (true, None));
         assert_eq!(sent(&unanswered, &accepted, false), Change::Keep);

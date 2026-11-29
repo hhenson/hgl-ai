@@ -85,7 +85,7 @@ pub enum Put {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Found {
     /// Its landing record: the steps it does not show done are left (Resumed).
-    Recorded(Progress),
+    Recorded(Box<Progress>),
     /// No record, its `landed.log` line there: landed earlier (AlreadyMerged).
     Logged,
     /// Neither: merged at the head asked for with no landing of its own (adopted).
@@ -349,7 +349,7 @@ pub fn verdict(
         }
         // Rule 4.
         let found = match (record, claimed.is_empty()) {
-            (Some(p), _) => Found::Recorded(p),
+            (Some(p), _) => Found::Recorded(Box::new(p)),
             (None, false) => Found::Logged,
             (None, true) => Found::Unrecorded,
         };
