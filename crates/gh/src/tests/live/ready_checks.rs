@@ -135,9 +135,14 @@ fn post(gh: &FakeGh) -> String {
 }
 
 #[tokio::test]
-async fn trial_mechanical_finding_counts_without_blocking_review() {
-    for receipt_main in [None, Some("b"), Some("a")] {
-        let Some(mut f) = Flow::new(&[("PC-5", "mechanical", "trial")]).await else {
+async fn trial_mechanical_and_judgement_receipts_count_catches_without_misses() {
+    for receipt_main in [Some("a"), Some("b"), None] {
+        let Some(mut f) = Flow::new(&[
+            ("PC-5", "mechanical", "trial"),
+            ("PC-11", "judgement", "trial"),
+        ])
+        .await
+        else {
             return;
         };
         f.settings.precheck_bot_wait = Duration::ZERO;
@@ -150,6 +155,7 @@ async fn trial_mechanical_finding_counts_without_blocking_review() {
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0].kind, Kind::Review);
         assert!(!delivered[0].body.contains("PC-5"));
+        assert!(!delivered[0].body.contains("PC-11"));
         assert!(gh.inputs.lock().unwrap().is_empty());
         assert_eq!(judge.0.load(Ordering::Relaxed), 1);
 
@@ -161,7 +167,7 @@ async fn trial_mechanical_finding_counts_without_blocking_review() {
                     "repo": "alpha", "pr": 7, "head": HEAD, "main": main.repeat(40),
                     "reviewer": reviewer, "family": "claude", "model": "test", "verdict": "findings",
                     "evidence": "review confirmed the missing validation",
-                    "findings": [{"rule": "PC-5"}],
+                    "findings": [{"rule": "PC-5"}, {"rule": "PC-11"}],
                 }).to_string(),
             );
             note.repo = Some("alpha".into());
@@ -187,12 +193,16 @@ async fn trial_mechanical_finding_counts_without_blocking_review() {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(report["rules"]["PC-5"]["fires"], 1);
-        assert_eq!(
-            report["rules"]["PC-5"]["catches"],
-            u64::from(receipt_main == Some("a")),
-            "trial confirmation at main {receipt_main:?}",
-        );
+        for id in ["PC-5", "PC-11"] {
+            let counts = &report["rules"][id];
+            assert_eq!(counts["misses"], 0, "{id} at main {receipt_main:?}");
+            assert_eq!(counts["fires"], 1, "{id} at main {receipt_main:?}");
+            assert_eq!(
+                counts["catches"],
+                u64::from(receipt_main == Some("a")),
+                "{id} at main {receipt_main:?}",
+            );
+        }
     }
 }
 
@@ -640,6 +650,7 @@ async fn precheck_ledger_replays_once_and_counts_only_exact_authenticated_receip
         ("PC-10", "judgement", "active"),
         ("PC-12", "judgement", "trial"),
         ("PC-13", "judgement", "trial"),
+        ("PC-14", "judgement", "trial"),
     ])
     .await
     else {
@@ -705,7 +716,7 @@ async fn precheck_ledger_replays_once_and_counts_only_exact_authenticated_receip
             json!({
                 "repo": "alpha", "pr": 7, "head": HEAD, "main": main.repeat(40),
                 "reviewer": reviewer, "family": "claude", "model": "test", "verdict": "findings",
-                "evidence": "review", "findings": [{"rule": rule}, {"rule": rule}, {"rule":"PC-99"}],
+                "evidence": "review", "findings": [{"rule": rule}, {"rule": rule}, {"rule":"PC-99"}, {"rule":"PC-14"}],
                 "disputes": {"PC-10": "false-positive", "PC-5": "upheld"}
             }).to_string(),
         );
@@ -746,6 +757,7 @@ async fn precheck_ledger_replays_once_and_counts_only_exact_authenticated_receip
             false,
             json!([
                 {"rule": "PC-10", "file": "lib.rs", "line": 10},
+                {"rule": "PC-14", "file": "lib.rs", "line": 14},
                 {"rule": "PC-99", "file": "lib.rs", "line": 99}
             ]),
         ),
@@ -831,6 +843,10 @@ async fn precheck_ledger_replays_once_and_counts_only_exact_authenticated_receip
     assert_eq!(report["rules"]["PC-12"]["misses"], 1);
     assert_eq!(report["rules"]["PC-13"]["fires"], 0);
     assert_eq!(report["rules"]["PC-13"]["misses"], 0);
+    // A stored model run supplies a fire missing from the older Ready record.
+    assert_eq!(report["rules"]["PC-14"]["fires"], 1);
+    assert_eq!(report["rules"]["PC-14"]["catches"], 1);
+    assert_eq!(report["rules"]["PC-14"]["misses"], 0);
     assert!(report["rules"].get("PC-99").is_none());
     assert_eq!(report["tiers"]["2"]["prs"], 1);
     assert_eq!(report["tiers"]["2"]["precheck_tokens"], 35);

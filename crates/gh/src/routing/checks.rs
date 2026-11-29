@@ -312,13 +312,23 @@ struct Job<'a, G> {
 }
 
 impl<G: Gh> Job<'_, G> {
+    fn rule_status<'a>(&self, rules: &'a Rules, id: &str, mechanical: bool) -> Option<&'a Status> {
+        rules
+            .rules
+            .iter()
+            .find(|r| {
+                r.id == id
+                    && matches!(r.kind, RuleKind::Mechanical) == mechanical
+                    && r.applies_to_repo(self.repo, &self.s.full(self.repo))
+            })
+            .map(|r| &r.status)
+    }
+
     fn active(&self, rules: &Rules, id: &str, mechanical: bool) -> bool {
-        rules.rules.iter().any(|r| {
-            r.id == id
-                && matches!(r.status, Status::Active)
-                && matches!(r.kind, RuleKind::Mechanical) == mechanical
-                && r.applies_to_repo(self.repo, &self.s.full(self.repo))
-        })
+        matches!(
+            self.rule_status(rules, id, mechanical),
+            Some(Status::Active)
+        )
     }
 
     async fn owner(&self) -> Result<Option<(u64, String)>> {
@@ -697,10 +707,15 @@ impl<G: Gh> Job<'_, G> {
                     .await?
                 {
                     JudgementResult::Pending => return Ok(None),
-                    JudgementResult::Finished(judged) => {
+                    JudgementResult::Finished(judged) if evaluator.enforces() => {
                         for (rule, detail) in judged {
-                            if evaluator.enforces() && self.active(rules, &rule, false) {
-                                assessment.fired.insert(rule.clone());
+                            let Some(status @ (Status::Active | Status::Trial)) =
+                                self.rule_status(rules, &rule, false)
+                            else {
+                                continue;
+                            };
+                            assessment.fired.insert(rule.clone());
+                            if matches!(status, Status::Active) {
                                 assessment.findings.insert(
                                     rule,
                                     Finding {
@@ -711,6 +726,7 @@ impl<G: Gh> Job<'_, G> {
                             }
                         }
                     }
+                    JudgementResult::Finished(_) => (),
                 }
             }
         }

@@ -446,7 +446,6 @@ fn record_round(
     round: &Observation,
     receipts: &Receipts<'_>,
     open: &mut BTreeMap<String, usize>,
-    missed: &mut BTreeSet<(String, String, String)>,
 ) {
     ledger.rounds += 1;
     ledger.known.extend(round.known.iter().cloned());
@@ -486,17 +485,27 @@ fn record_round(
             });
         }
     }
-    for rule in reviewer_findings {
-        if !round.fired.contains(&rule)
-            && !round.disputed.contains(&rule)
-            && missed.insert((
-                round.request.head.clone(),
-                round.request.main.clone(),
-                rule.clone(),
-            ))
-        {
-            *ledger.misses.entry(rule).or_default() += 1;
+}
+
+fn record_misses(ledger: &mut Ledger, rounds: &[Observation], receipts: &Receipts<'_>) {
+    // Score stored model runs first so a fire recovered from an older Ready
+    // record receives the same treatment as one observed during routing.
+    let fired: BTreeSet<_> = ledger
+        .fires
+        .iter()
+        .map(|fire| (fire.round, fire.rule.as_str()))
+        .collect();
+    let mut missed = BTreeSet::new();
+    for round in rounds {
+        let request = &round.request;
+        for rule in receipts.rules(round) {
+            if !round.disputed.contains(&rule) && !fired.contains(&(request.seq, rule.as_str())) {
+                missed.insert((&request.head, &request.main, rule));
+            }
         }
+    }
+    for (_, _, rule) in missed {
+        *ledger.misses.entry(rule).or_default() += 1;
     }
 }
 
@@ -646,9 +655,8 @@ pub(super) async fn landed(
     };
     let receipts = Receipts { entries: receipts };
     let mut open = BTreeMap::new();
-    let mut missed = BTreeSet::new();
     for round in &rounds {
-        record_round(&mut ledger, round, &receipts, &mut open, &mut missed);
+        record_round(&mut ledger, round, &receipts, &mut open);
     }
     let mut models = Vec::new();
     let mut seen = BTreeSet::new();
@@ -686,6 +694,7 @@ pub(super) async fn landed(
     for (round, run, shadow) in models {
         score(&mut ledger, round, run, shadow, &locations, &receipts);
     }
+    record_misses(&mut ledger, &rounds, &receipts);
     ledger.tally();
     lock.confirm("pre-check landing record").await?;
     match bus
