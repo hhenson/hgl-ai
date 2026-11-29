@@ -137,7 +137,8 @@ Open decisions are issues in this repository.
   receipts), `bot_rounds` (visible completed reviews), `ready_to_landed` (seconds
   from the first mirrored Ready, or `null`), and `dropped` (left a batch).
   Label a defect issue or fix PR `escaped` and reference the landed PR in its
-  title or body. Revert PRs count. The controller's `status post` includes each
+  title or body. Issues and fixes authored by the owner or a configured note
+  author count, including reverts. The controller's `status post` includes each
   complete group of 25 recorded landings, by tier, and counts late escapes across
   retained landings. Batch drop rate uses landings that joined or left a batch.
 - **Review tier adjustments (#195, O6).** A tier 1 escape moves its path to

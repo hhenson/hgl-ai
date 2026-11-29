@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use hgl_ai_bus::{Bus, BusError};
-use hgl_ai_owner::{self as owner, Status};
+use hgl_ai_owner::{self as owner, ReviewCheckpoint, Status};
 use hgl_ai_proto::build::check_repo;
 use hgl_ai_proto::{Seat, check_head};
 use regex::Regex;
@@ -13,14 +13,13 @@ use serde_json::Value;
 use super::{ReviewRecord, list};
 use crate::exec::Gh;
 use crate::table::{hold_active, parse_time};
-use crate::{Error, Result, Settings, invalid, state};
+use crate::{Error, Result, Settings, bot, invalid, state};
 
 const WINDOW: usize = 25;
 const ESCAPED: &str = "escaped";
 type Pull = (String, u64);
 
 struct Landing {
-    at: DateTime<Utc>,
     pull: Pull,
     merge: String,
     record: ReviewRecord,
@@ -30,7 +29,7 @@ impl Landing {
     fn parse(line: &str) -> Option<Self> {
         let (prefix, data) = line.split_once('\t')?;
         let mut fields = prefix.split_whitespace();
-        let at = parse_time(fields.next()?)?;
+        parse_time(fields.next()?)?;
         let repo = fields.next()?;
         check_repo(repo).ok()?;
         let pr = fields.next()?.strip_prefix('#')?.parse().ok()?;
@@ -38,7 +37,6 @@ impl Landing {
         check_head(merge).ok()?;
         let record: ReviewRecord = serde_json::from_str(data).ok()?;
         (fields.next().is_none() && pr > 0).then(|| Self {
-            at,
             pull: (repo.to_ascii_lowercase(), pr),
             merge: merge.to_string(),
             record,
@@ -109,12 +107,16 @@ async fn escapes<G: Gh>(
 ) -> Result<BTreeMap<Pull, usize>> {
     let targets: BTreeSet<_> = landings.iter().map(|landing| &landing.pull).collect();
     let mut counts = BTreeMap::new();
-    // The label allows a GitHub issue or fix to supply defect references as reporting data.
-    // Include both open and closed issues, and fix PRs (including revert PRs).
+    // Include open and closed issues and fix PRs (including reverts) whose naming
+    // text comes from a configured note author or the owner.
     for repo in &s.repos {
         let full = s.full(repo);
         let path = format!("repos/{full}/issues?state=all&labels={ESCAPED}&per_page=100");
         for defect in list(gh, &path, "escaped defects").await? {
+            let login = defect.pointer("/user/login").and_then(Value::as_str);
+            if !login.is_some_and(|login| bot::is_note_author(login, &s.note_authors)) {
+                continue;
+            }
             for pr in escaped_pulls(&s.owner, repo, &defect) {
                 if targets.contains(&pr) {
                     *counts.entry(pr).or_insert(0) += 1;
@@ -174,13 +176,6 @@ fn render(window: &[Landing], escapes: &BTreeMap<Pull, usize>, all: &[Landing]) 
     report
 }
 
-fn checkpoint(payload: &[u8], sender: &Seat) -> Option<String> {
-    let report: Status = serde_json::from_slice(payload).ok()?;
-    (report.sender == *sender)
-        .then_some(report.review_through)
-        .flatten()
-}
-
 fn status_error(err: owner::Error) -> Error {
     match err {
         owner::Error::Bus(err) => err.into(),
@@ -208,7 +203,8 @@ pub async fn post_status<G: Gh>(
         let previous = last.as_ref().map_or(0, |event| event.seq);
         let mut through = last
             .as_ref()
-            .and_then(|event| checkpoint(&event.payload, sender));
+            .and_then(|event| Status::checkpoint(&event.payload))
+            .filter(|checkpoint| checkpoint.controller == *sender);
         let mut report = body.trim_end().to_string();
         let log = bus.state_get(state::KEY_LANDED).await?;
         let mut seen = BTreeSet::new();
@@ -219,22 +215,12 @@ pub async fn post_status<G: Gh>(
             .filter(|landing| seen.insert(landing.pull.clone()))
             .collect();
         if landings.len() >= WINDOW {
-            if through.is_none()
-                && let Some(last) = &last
-            {
-                // Older CLI versions and watchdog reports have no review checkpoint.
-                let since = landings.iter().map(|landing| landing.at).min().unwrap();
-                let before = last.time + chrono::Duration::nanoseconds(1);
-                bus.owner_window(vec![subject.clone()], since, before, |event| {
-                    if event.seq < previous
-                        && let Some(found) = checkpoint(&event.payload, sender)
-                    {
-                        through = Some(found);
-                    }
-                })
-                .await?;
-            }
-            let ready = pending(&landings, through.as_deref());
+            let ready = pending(
+                &landings,
+                through
+                    .as_ref()
+                    .map(|checkpoint| checkpoint.through.as_str()),
+            );
             if !ready.is_empty()
                 && !bus
                     .state_get(state::KEY_HOLD)
@@ -248,7 +234,10 @@ pub async fn post_status<G: Gh>(
                     report.push_str("\n\n");
                     report.push_str(&render(window, &found, &landings));
                 }
-                through = ready.last().map(Landing::checkpoint);
+                through = ready.last().map(|landing| ReviewCheckpoint {
+                    controller: sender.clone(),
+                    through: landing.checkpoint(),
+                });
             }
         }
         match owner::status_post_after(bus, sender, &report, through, previous).await {

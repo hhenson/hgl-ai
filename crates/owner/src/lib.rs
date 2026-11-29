@@ -16,7 +16,9 @@ use std::time::Duration;
 use hgl_ai_bus::{Bus, BusError, MAX_NOTE_BYTES, StreamMsg};
 use hgl_ai_proto::{STREAM_OWNER, Seat, utc_now_stamp};
 
-pub use event::{Ask, Body, EVENT_VERSION, Effects, Event, Origin, Refused, Status, fold};
+pub use event::{
+    Ask, Body, EVENT_VERSION, Effects, Event, Origin, Refused, ReviewCheckpoint, Status, fold,
+};
 pub use model::{
     Answer, Choice, Message, Priority, QOption, Thread, ThreadKind, ThreadState, check_id, new_id,
     parse_issue,
@@ -114,12 +116,18 @@ pub async fn withdraw(bus: &Bus, sender: &Seat, id: &str, reason: &str) -> Resul
 
 /// Post a status report (OWN-1).
 pub async fn status_post(bus: &Bus, sender: &Seat, body: &str) -> Result<u64> {
-    let payload = status_payload(sender, body, None)?;
-    let id = status_message_id();
-    Ok(bus
-        .publish_event(&event::status_subject(), &payload, &id)
-        .await?
-        .seq)
+    let mut status = new_status(sender, body, None)?;
+    let subject = event::status_subject();
+    for _ in 0..8 {
+        let last = bus.owner_event_last(&subject).await?;
+        let previous = last.as_ref().map_or(0, |message| message.seq);
+        status.review_checkpoint = last.and_then(|message| Status::checkpoint(&message.payload));
+        match publish_status_after(bus, &status, previous).await {
+            Err(Error::Bus(BusError::Conflict { .. })) => continue,
+            result => return result,
+        }
+    }
+    Err(invalid("the owner status subject kept changing"))
 }
 
 /// Compare-and-publish a status and its review reporting checkpoint together.
@@ -127,33 +135,37 @@ pub async fn status_post_after(
     bus: &Bus,
     sender: &Seat,
     body: &str,
-    review_through: Option<String>,
+    review_checkpoint: Option<ReviewCheckpoint>,
     previous: u64,
 ) -> Result<u64> {
-    let payload = status_payload(sender, body, review_through)?;
+    let status = new_status(sender, body, review_checkpoint)?;
+    publish_status_after(bus, &status, previous).await
+}
+
+async fn publish_status_after(bus: &Bus, status: &Status, previous: u64) -> Result<u64> {
+    let payload = serde_json::to_vec(status).map_err(|e| invalid(e.to_string()))?;
     Ok(bus
         .publish_event_after(&event::status_subject(), &payload, previous)
         .await?
         .seq)
 }
 
-fn status_payload(sender: &Seat, body: &str, review_through: Option<String>) -> Result<Vec<u8>> {
+fn new_status(
+    sender: &Seat,
+    body: &str,
+    review_checkpoint: Option<ReviewCheckpoint>,
+) -> Result<Status> {
     sender_ok(sender)?;
     if body.trim().is_empty() {
         return Err(invalid("an empty status report"));
     }
-    let st = Status {
+    Ok(Status {
         v: EVENT_VERSION,
         sender: sender.clone(),
         at: utc_now_stamp(),
         body: body.to_string(),
-        review_through,
-    };
-    serde_json::to_vec(&st).map_err(|e| invalid(e.to_string()))
-}
-
-fn status_message_id() -> String {
-    format!("status-{}", hex::encode(model::random_bytes::<16>()))
+        review_checkpoint,
+    })
 }
 
 /// Status reports stored since `since`, newest first, at most `max`.

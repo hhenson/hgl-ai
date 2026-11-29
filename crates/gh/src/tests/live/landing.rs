@@ -147,7 +147,8 @@ async fn review_status_reports_each_window_once_across_writers() {
     let (a, b) = (bus(&h).await, bus(&h).await);
     let mut s = settings();
     s.repos = vec!["alpha".into()];
-    let stamp = hgl_ai_proto::utc_now_stamp();
+    // GitHub's merge times can be ahead of the hub's status-event timestamps.
+    let stamp = hgl_ai_proto::utc_stamp(chrono::Utc::now() + chrono::Duration::hours(1));
     let row = |pr| {
         ReviewRecord {
             tier: Some(2),
@@ -178,8 +179,10 @@ async fn review_status_reports_each_window_once_across_writers() {
 
     let github = || {
         Some(FakeGh::default().on("issues?state=all&labels=escaped", &serde_json::json!([
-        {"number":100, "title":"An escape from #1", "body":"Records alpha#1 twice. Other: foreign/alpha#2."},
-        {"number":101, "title":"Revert", "body":format!("Reverts https://github.com/{}/alpha/pull/1", s.owner)},
+        {"number":100, "user":{"login":"OCTO"}, "title":"An escape from #1", "body":"Records alpha#1 twice. Other: foreign/alpha#2."},
+        {"number":101, "user":{"login":s.owner}, "title":"Revert", "body":format!("Reverts https://github.com/{}/alpha/pull/1", s.owner)},
+        {"number":102, "user":{"login":"outside"}, "title":"Edited to name #1", "body":"[octo] Escape from #2"},
+        {"number":103, "title":"Unknown author names #3"},
     ]).to_string()))
     };
     let (first, second) = tokio::join!(
@@ -187,7 +190,19 @@ async fn review_status_reports_each_window_once_across_writers() {
         post_status(&b, &s, &s.controller, "Second status", github)
     );
     assert_ne!(first.unwrap(), second.unwrap());
-    hgl_ai_owner::status_post(&b, &s.controller, "Older writer with no checkpoint")
+    let author = Seat::new("w1").unwrap();
+    hgl_ai_owner::status_post(&b, &author, "Ordinary status")
+        .await
+        .unwrap();
+    b.send(&Note::new(
+        author,
+        s.controller.clone(),
+        Kind::Note,
+        "waiting",
+    ))
+    .await
+    .unwrap();
+    crate::tasks::inbox_watch::check(&b, &s.controller, &s.coord_seat, Duration::ZERO)
         .await
         .unwrap();
     post_status::<FakeGh>(&a, &s, &s.controller, "Restarted", || {
@@ -198,7 +213,7 @@ async fn review_status_reports_each_window_once_across_writers() {
     let statuses = hgl_ai_owner::statuses(&a, chrono::DateTime::UNIX_EPOCH, 10)
         .await
         .unwrap();
-    assert_eq!(statuses.len(), 5);
+    assert_eq!(statuses.len(), 6);
     let reports: Vec<_> = statuses
         .iter()
         .filter(|(_, status)| status.body.contains("Median rounds"))
@@ -213,9 +228,15 @@ async fn review_status_reports_each_window_once_across_writers() {
         reports[0].1.body
     );
     assert_eq!(
-        reports[0].1.review_through,
-        Some(format!("alpha#25@{MERGE}"))
+        reports[0].1.review_checkpoint,
+        Some(hgl_ai_owner::ReviewCheckpoint {
+            controller: s.controller.clone(),
+            through: format!("alpha#25@{MERGE}"),
+        })
     );
+    for (_, status) in &statuses[..3] {
+        assert_eq!(status.review_checkpoint, reports[0].1.review_checkpoint);
+    }
 }
 
 /// An accepted `merge-async` still pending at the deadline (#21): not refused, the landing

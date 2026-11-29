@@ -75,7 +75,29 @@ pub struct Status {
     pub at: String,
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_through: Option<String>,
+    pub review_checkpoint: Option<ReviewCheckpoint>,
+}
+
+/// The last landing covered by a controller's review report. Other status writers
+/// carry it forward so the next report only needs the latest status event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewCheckpoint {
+    pub controller: Seat,
+    pub through: String,
+}
+
+impl Status {
+    pub fn checkpoint(payload: &[u8]) -> Option<ReviewCheckpoint> {
+        let checkpoint = serde_json::from_slice::<Self>(payload)
+            .ok()?
+            .review_checkpoint?;
+        let (repo, pull) = checkpoint.through.split_once('#')?;
+        let (number, merge) = pull.split_once('@')?;
+        hgl_ai_proto::build::check_repo(repo).ok()?;
+        number.parse::<std::num::NonZeroU64>().ok()?;
+        hgl_ai_proto::check_head(merge).ok()?;
+        Some(checkpoint)
+    }
 }
 
 /// A question as asked (OWN-2).

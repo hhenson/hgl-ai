@@ -100,7 +100,12 @@ fn comment_metrics(
             continue;
         };
         if bot::is_note_author(&comment.author, &s.note_authors)
-            && let Some((kind, Some(_))) = comment.body.lines().next().and_then(bot::note_header)
+            && let Some((kind, Some(_))) = comment
+                .body
+                .lines()
+                .next()
+                .map(str::trim)
+                .and_then(bot::note_header)
         {
             match kind {
                 NoteState::Ready => {
@@ -218,11 +223,15 @@ mod tests {
                 "2026-01-01T03:10:00Z",
                 "[claude] Sent back at 12345678",
             ),
-            comment("octo", "2026-01-01T04:00:00Z", "[codex] Ready at 12345678"),
+            comment(
+                "octo",
+                "2026-01-01T04:00:00Z",
+                "  [codex] Ready at 12345678  ",
+            ),
             comment(
                 "octo",
                 "2026-01-01T04:30:00Z",
-                "[claude] Sent back at 12345678",
+                "\t[claude] Sent back at 12345678 ",
             ),
             comment(
                 "octo",
