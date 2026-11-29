@@ -54,6 +54,93 @@ fn implement(title: &str) -> Create {
 }
 
 #[test]
+fn pr_binding_recovers_after_upstream_write_and_serializes_retries() {
+    let e = env();
+    let (seat, task) = (seat("w1"), task(254));
+    let made = e
+        .trees
+        .create(&seat, &task, &implement("Legacy branch"))
+        .unwrap();
+    let src = made.dir.join("src");
+    let branch = "codex/q241b-landing-fence";
+    e.git.run(&e.seed, ["checkout", "-b", branch]).unwrap();
+    let pushed = commit(&e.git, &e.seed, "remote.txt", "remote", "remote");
+    e.git.run(&e.seed, ["push", "origin", branch]).unwrap();
+    std::fs::write(src.join("local.txt"), "local").unwrap();
+    let pr = Create::PullRequest {
+        branch: branch.into(),
+        head: pushed.clone(),
+        base: None,
+    };
+
+    // Stop the first attempt after the fast-forward and upstream change.
+    let tmp = made.dir.join("task.json.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    assert!(
+        matches!(e.trees.create(&seat, &task, &pr), Err(TreeError::Io { path, .. }) if path == tmp)
+    );
+    assert_eq!(read_task(&made.dir).unwrap(), made.file);
+    assert_eq!(
+        e.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(),
+        pushed
+    );
+    assert_eq!(
+        e.git
+            .run(&src, ["rev-parse", "--symbolic-full-name", "@{u}"])
+            .unwrap()
+            .trim(),
+        format!("refs/remotes/origin/{branch}")
+    );
+    std::fs::remove_dir(tmp).unwrap();
+
+    let restart = || {
+        let github = Github {
+            clone_url: format!("{}/{{repo}}.git", e.root.display()),
+            ..Github::default()
+        };
+        Trees::with(
+            Layout::new(e.root.join("work")).unwrap(),
+            "build-1",
+            &github,
+            e.git.clone(),
+        )
+    };
+    let barrier = std::sync::Barrier::new(2);
+    let retry = || {
+        let trees = restart();
+        barrier.wait();
+        let rebound = trees.create(&seat, &task, &pr).unwrap();
+        assert!(rebound.reused);
+        assert_eq!(rebound.dir, made.dir);
+        assert_eq!(
+            trees.refresh_branch(&rebound.dir, &rebound.file).unwrap(),
+            Refresh::Current
+        );
+        rebound.file
+    };
+    let file = std::thread::scope(|scope| {
+        let a = scope.spawn(retry);
+        let b = scope.spawn(retry);
+        let file = a.join().unwrap();
+        assert_eq!(b.join().unwrap(), file);
+        file
+    });
+    assert_eq!(file.branch.as_deref(), Some(branch));
+    assert_eq!(file.local(), made.file.local());
+    assert_eq!(
+        std::fs::read_to_string(src.join("local.txt")).unwrap(),
+        "local"
+    );
+    assert_eq!(
+        e.git
+            .run(&src, ["rev-list", "--count", "origin/main..HEAD"])
+            .unwrap()
+            .trim(),
+        "1"
+    );
+}
+
+#[test]
 fn implementor_tree_on_a_new_branch() {
     let e = env();
     let c = e

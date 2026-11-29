@@ -49,6 +49,9 @@ pub struct Note {
     pub priority: NotePriority,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// The PR's head branch on origin, for an implementor verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// Base branch or commit for `assign`; merge commit for `landed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
@@ -103,6 +106,7 @@ impl Note {
             kind,
             priority: NotePriority::Normal,
             head: None,
+            branch: None,
             base: None,
             by: None,
             class: None,
@@ -144,6 +148,17 @@ impl Note {
                 "a `{}` note needs a full head",
                 self.kind
             )));
+        }
+        if let Some(branch) = &self.branch {
+            if !matches!(self.kind, Kind::Sendback | Kind::Approved)
+                || self.repo.is_none()
+                || self.issue == 0
+            {
+                return Err(ProtoError::Note(
+                    "a PR branch needs a verdict on a task".into(),
+                ));
+            }
+            check_branch(branch)?;
         }
         if (self.kind.starts_task() || self.kind.ends_task())
             && (self.repo.is_none() || self.issue == 0)
@@ -200,6 +215,7 @@ impl Note {
         let class = self.class.map(|c| format!("class={c}"));
         let priority =
             (self.priority != NotePriority::Normal).then(|| format!("priority={}", self.priority));
+        let branch = self.branch.as_ref().map(|b| format!("branch={b}"));
         for field in [
             Some(self.recipient.as_str()),
             Some(self.kind.as_str()),
@@ -214,6 +230,7 @@ impl Note {
         .chain(self.by.as_deref().map(Some))
         .chain(class.as_deref().map(Some))
         .chain(priority.as_deref().map(Some))
+        .chain(branch.as_deref().map(Some))
         {
             // Tagged and length-prefixed: no two envelopes encode alike.
             match field {
@@ -242,5 +259,73 @@ impl Note {
             }),
             _ => None,
         }
+    }
+}
+
+/// A bounded, unambiguous Git branch name. Never echo the input on failure.
+pub fn check_branch(branch: &str) -> Result<(), ProtoError> {
+    if branch.is_empty()
+        || branch.len() > 255
+        || branch.starts_with('-')
+        || branch == "HEAD"
+        || branch == "@"
+        || branch.ends_with('.')
+        || branch.contains("..")
+        || branch.contains("@{")
+        || branch
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c))
+        || branch
+            .split('/')
+            .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
+    {
+        return Err(ProtoError::Note("invalid PR head branch".into()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pr_branch_is_optional_bounded_and_in_verdict_identity() {
+        let mut note = Note::new(
+            Seat::new("controller").unwrap(),
+            Seat::new("w1").unwrap(),
+            Kind::Sendback,
+            "findings",
+        );
+        note.repo = Some("alpha".into());
+        note.issue = 254;
+        note.head = Some("a".repeat(40));
+        note.validate().unwrap();
+        let original = note.msg_id();
+        assert!(
+            !serde_json::to_value(&note)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("branch")
+        );
+        note.branch = Some("codex/q241b-landing-fence".into());
+        note.validate().unwrap();
+        assert_ne!(note.msg_id(), original);
+        for bad in [
+            "--flag",
+            "topic\nsecret",
+            "refs/*",
+            "topic..escape",
+            &"x".repeat(256),
+        ] {
+            note.branch = Some(bad.into());
+            assert_eq!(
+                note.validate().unwrap_err().to_string(),
+                check_branch("").unwrap_err().to_string()
+            );
+        }
+        note.branch = Some("codex/q241b-landing-fence".into());
+        note.kind = Kind::Review;
+        assert!(note.validate().is_err());
     }
 }

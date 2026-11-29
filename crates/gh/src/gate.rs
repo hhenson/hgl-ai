@@ -57,6 +57,7 @@ pub struct Pr {
     pub mergeable: Option<bool>,
     pub head: String,
     pub branch: String,
+    pub head_repo: Option<String>,
     pub base: String,
     pub draft: bool,
     pub title: String,
@@ -84,6 +85,12 @@ const MERGEABLE_STATES: [&str; 8] = [
 ];
 
 impl Pr {
+    pub(crate) fn head_is_on(&self, full_repo: &str) -> bool {
+        self.head_repo
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(full_repo))
+    }
+
     /// A pull request read, parsed (hgl-ai#123, the fencing design's section 5): built only
     /// when every field a verdict uses is present and well formed. `state` is `open` or
     /// `closed`, `merged` a boolean (only when closed), `head.sha` 40 hex, `head.ref` and
@@ -158,6 +165,7 @@ impl Pr {
             mergeable,
             head,
             branch,
+            head_repo: s(&["head", "repo", "full_name"]),
             base,
             draft,
             title: s(&["title"]).unwrap_or_default(),

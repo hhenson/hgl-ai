@@ -534,7 +534,7 @@ fn added_lines(diff: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
-fn sensitive(text: &str) -> bool {
+pub(crate) fn sensitive(text: &str) -> bool {
     static PATTERNS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?:/Users/[a-zA-Z0-9_.-]+\b|(?i:/home/[a-z0-9_.-]+\b|/t{1}mp/[a-z0-9_.-]+|[a-z]:\\users\\[a-z0-9_.-]+|\bgh[pousr]_[a-z0-9]{20,}\b|\bgithub_pat_[a-z0-9_]{20,}\b|\bsk-(?:proj-)?[a-z0-9_-]{20,}\b|\bAKIA[A-Z0-9]{16}\b|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----))").unwrap()
     });

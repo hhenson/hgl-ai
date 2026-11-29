@@ -119,7 +119,8 @@ in numeric order.
   - At shutdown or a lost lease, held and running notes are naked (handed back).
 - **PROTO-9 — Idempotent sends.** Notes normally carry a `Nats-Msg-Id` of
   `<sender>-<created_at>-<sha256(envelope)[0:12]>` over recipient, kind, repo,
-  issue, head, base and body (and `by`, `class` and non-normal `priority` when set),
+  issue, head, base and body (and `by`, `class`, `branch` and non-normal
+  `priority` when set),
   so a retried send is
   dropped and no other note is. Coordinator PR alerts use the comparison
   table revision, repository, PR, head and finding as their message ID.
@@ -152,6 +153,10 @@ in numeric order.
 
 - **PROTO-10 — Revisions are exact.** A note about a pull request revision
   carries its full 40-character `head`. Any verdict applies to that head only.
+  A PR verdict also carries the head `branch` on origin. Routing prefers an
+  implementor tree keyed to the PR, then a task registered for the exact branch.
+  The bridge checks the pushed head before starting the turn. It can update a
+  kept tree's push destination while preserving its own checkout and local work.
 - **PROTO-11 — Body.** UTF-8 Markdown. First line names runtime and action,
   for example `[codex] Ready: ...` or `[claude] Approved: ...`.
 

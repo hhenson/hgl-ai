@@ -68,6 +68,14 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, from = %d.note().sender, "note");
+        if d.note().branch.is_some()
+            && !self.cfg.controller().is_ok_and(|s| d.note().sender == s)
+            && d.note().sender.as_str() != self.cfg.github.coord_seat
+        {
+            tracing::warn!(target: "hgl_ai_bridge", %seq, "PR branch verdict from an unexpected seat; terminated");
+            let _ = d.term().await;
+            return;
+        }
         if d.note().kind == Kind::Build {
             // Only builders take `build` jobs (docs/build.md BUILD-6, hgl-ai#15): no turn.
             self.refuse_build(seat.name(), &d).await;

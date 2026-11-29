@@ -121,7 +121,7 @@ struct VerdictArgs {
     /// Seat to send to (default: the author's, from the trees, branch or Ready comment).
     #[arg(long = "to")]
     to: Vec<Seat>,
-    /// The task's issue (default: the one in the branch name, else PR).
+    /// The task's issue (default: the tree registered for the PR head branch, else PR).
     #[arg(long)]
     issue: Option<u64>,
     #[arg(long)]

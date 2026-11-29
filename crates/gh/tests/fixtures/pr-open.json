@@ -12,7 +12,8 @@
  },
  "head": {
   "sha": "1f461fa77bba922fe81383df4c475feb58b7c233",
-  "ref": "codex/980-format-patterns"
+  "ref": "codex/980-format-patterns",
+  "repo": {"full_name": "hhenson/alpha"}
  },
  "base": {
   "sha": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
