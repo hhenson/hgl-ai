@@ -2443,9 +2443,10 @@ fn adoption_refuses_other_tasks_and_a_moved_remote_head() {
     e.git
         .run(&src, ["push", "origin", "codex/q231-new"])
         .unwrap();
+    e.git.run(&src, ["reset", "--hard", "HEAD~1"]).unwrap();
     commit(&e.git, &src, "two", "two", "two");
     e.git
-        .run(&src, ["push", "origin", "codex/q231-new"])
+        .run(&src, ["push", "--force", "origin", "codex/q231-new"])
         .unwrap();
     assert!(
         e.trees
@@ -2575,5 +2576,31 @@ fn adoption_fast_forwards_without_a_collision() {
     assert_eq!(
         std::fs::read_to_string(src.join("untracked")).unwrap(),
         "keep"
+    );
+}
+
+#[test]
+fn adoption_uses_fetched_tip_when_pr_advances() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let branch = "codex/q231-new";
+    e.git.run(&src, ["checkout", "-b", branch]).unwrap();
+    let observed = commit(&e.git, &src, "one", "one", "one");
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    let pushed = commit(&e.git, &src, "two", "two", "two");
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    e.git.run(&src, ["reset", "--hard", &observed]).unwrap();
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut c.file, branch, &observed)
+            .unwrap()
+    );
+    assert_eq!(
+        e.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(),
+        pushed
     );
 }
