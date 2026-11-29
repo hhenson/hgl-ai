@@ -55,6 +55,7 @@ use std::time::{Duration, Instant};
 
 pub use cred::{Credential, parse_credential, read_credential};
 pub use feed::{Feed, StreamMsg};
+pub use fence::{FENCE_MIN_SERVER, fence_supported, server_version};
 pub use screen::{ScreenAnswer, ScreenRuleEntry};
 pub use usage::UsagePut;
 
@@ -929,6 +930,9 @@ pub struct Lease {
     record: LockRecord,
     value: bytes::Bytes,
     revision: u64,
+    /// The identity of the `HGL_LOCKS` the lease was taken in ([`Bus::locks_identity`]): a
+    /// bucket made again restarts its revisions, so a revision is ours only under it.
+    identity: i128,
 }
 
 impl Lease {

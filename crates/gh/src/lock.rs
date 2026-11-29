@@ -11,10 +11,13 @@
 //! `landing.<repo>.` asserts the token ([`LandLock::record_write`]) and takes the next one
 //! from its answer. A later holder's epoch moves the sequence, so every write of a former
 //! holder is refused by the store. The epoch itself is installed in lease order: it carries
-//! the lease's generation (the revision that created it in `HGL_LOCKS`), and is replaced
-//! only by a compare-and-set at the revision read, from an older generation; so a delayed
-//! former holder cannot install its epoch over a later holder's. The lease is the queue;
-//! the fence is the safety.
+//! the lease's generation (the revision that created it in `HGL_LOCKS`) and the identity of
+//! that bucket (its creation time), and is replaced only by a compare-and-set at the
+//! revision read, after the lease is confirmed ours in that same bucket; so a delayed former
+//! holder cannot install its epoch over a later holder's, nor take the lease back in a
+//! bucket made again whose revisions repeat. A record write is made only while `HGL_LOCKS`
+//! is still the bucket the lease was taken in: a fresh store's sequences may repeat a token.
+//! The lease is the queue; the fence is the safety.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,8 +44,11 @@ pub struct LandLock {
     task: Option<JoinHandle<()>>,
     /// A landing lock's fence; `None` for another named lease.
     fence: Option<Fence>,
-    /// The revision that created the lease in `HGL_LOCKS`: a later holder's is greater.
+    /// The revision that created the lease in `HGL_LOCKS`: a later holder's is greater, in
+    /// the same bucket.
     generation: u64,
+    /// The identity of that `HGL_LOCKS` ([`Bus::locks_identity`]).
+    identity: i128,
 }
 
 /// The holder's fence over `landing.<repo>.`.
@@ -51,6 +57,9 @@ struct Fence {
     prefix: String,
     /// [`probe_key`]
     probe: String,
+    /// The identity of the `HGL_LOCKS` the token's lease is in: under another, the token is
+    /// never ours.
+    identity: i128,
     /// [`Bus::state_filter`] of `prefix`.
     filter: String,
     /// The sequence of the holder's last write under the filter; `None` once a write got
@@ -82,6 +91,16 @@ fn epoch_generation(value: &str) -> u64 {
         .ok()
         .and_then(|v| v.get("generation").and_then(|g| g.as_u64()))
         .unwrap_or(0)
+}
+
+/// The `HGL_LOCKS` identity an epoch value names, if any.
+fn epoch_identity(value: &str) -> Option<i128> {
+    serde_json::from_str::<serde_json::Value>(value)
+        .ok()?
+        .get("locks")?
+        .as_str()?
+        .parse()
+        .ok()
 }
 
 /// The lease, shared by the holder's checks and the background refresher.
@@ -168,11 +187,12 @@ impl LandLock {
     /// fence checked (nats-server 2.11.7 or later, and a stale fenced write refused), before
     /// any record is read or written.
     ///
-    /// The epoch read (its revision, a delete marker included) names the generation of the
-    /// lease that wrote it. An older one is replaced by a compare-and-set at that revision;
-    /// a conflict reads again. A newer one (or ours) is a later holder's, and the lease is
-    /// lost: unless the lease is still confirmed ours, when it can only be from before
-    /// `HGL_LOCKS` was made again (its revisions restarted), and it is replaced.
+    /// Each attempt reads the epoch (its revision, a delete marker included), then confirms
+    /// the lease ours ([`Lease::refresh`](hgl_ai_bus::Lease::refresh): a compare-and-set in
+    /// the bucket the lease was taken in, so never in one made again), then writes by a
+    /// compare-and-set at that revision; a conflict reads again. An epoch of a later
+    /// generation in the same bucket stops it too. An epoch from another bucket is older
+    /// than the lease confirmed ours, and is replaced.
     async fn fence(&self, bus: &Bus, repo: &str, holder: &str) -> Result<Fence> {
         let prefix = format!("landing.{repo}.");
         let filter = Bus::state_filter(&prefix);
@@ -181,13 +201,23 @@ impl LandLock {
             "holder": holder,
             "at": hgl_ai_proto::utc_now_stamp(),
             "generation": self.generation,
+            "locks": self.identity.to_string(),
         })
         .to_string();
         let mut token = None;
         for _ in 0..EPOCH_ATTEMPTS {
             let (cur, rev) = bus.state_last(&key).await?;
-            let theirs = cur.as_ref().map_or(0, |e| epoch_generation(&e.value));
-            if theirs >= self.generation && !self.shared.refresh().await? {
+            // After the read: the lease, in its own bucket, confirmed ours.
+            if !self.shared.refresh().await? {
+                return Err(Error::LeaseLost(format!(
+                    "{}: the lease is no longer ours (it expired, was taken, or {} was made again); the epoch is not installed",
+                    self.name,
+                    hgl_ai_proto::KV_LOCKS
+                )));
+            }
+            let value = cur.as_ref().map(|e| e.value.as_str()).unwrap_or("");
+            let theirs = epoch_generation(value);
+            if epoch_identity(value) == Some(self.identity) && theirs > self.generation {
                 return Err(Error::LeaseLost(format!(
                     "{}: {key} is a later holder's (lease generation {theirs}, ours {}); the epoch is not installed",
                     self.name, self.generation
@@ -213,6 +243,7 @@ impl LandLock {
         Ok(Fence {
             prefix,
             probe,
+            identity: self.identity,
             filter,
             token: std::sync::Mutex::new(Some(token)),
         })
@@ -228,6 +259,12 @@ impl LandLock {
         refresh: Duration,
     ) -> Result<LandLock> {
         Self::lease_every(bus, name, holder, Duration::ZERO, refresh).await
+    }
+
+    /// The lease's generation, for a test.
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// The second half of [`LandLock::acquire_every`] for a lease from
@@ -269,6 +306,7 @@ impl LandLock {
             }
         };
         let generation = lease.revision();
+        let identity = lease.identity();
         let shared = Arc::new(Shared {
             lease: Mutex::new(Some(lease)),
             lost: AtomicBool::new(false),
@@ -282,6 +320,7 @@ impl LandLock {
             task: Some(task),
             fence: None,
             generation,
+            identity,
         })
     }
 
@@ -319,8 +358,24 @@ impl LandLock {
                 self.name
             )));
         };
+        // The token is the store's that issued it only while `HGL_LOCKS` is the bucket the
+        // lease is in: a fresh store's sequences start again (r6 at a29ab713 on #254). Read
+        // before the write and after it; another, and the token stays unknown.
+        let other = |when: &str| {
+            Error::LeaseLost(format!(
+                "{}: {} is not the bucket the lease was taken in {when}; the token is not ours, and nothing more is written",
+                self.name,
+                hgl_ai_proto::KV_LOCKS
+            ))
+        };
+        if bus.locks_identity().await? != f.identity {
+            return Err(other(&format!("(before writing {key}, not written)")));
+        }
         match bus.fenced_write(key, value, &f.filter, token).await {
             Ok(next) => {
+                if bus.locks_identity().await? != f.identity {
+                    return Err(other(&format!("(after writing {key})")));
+                }
                 *f.token.lock().expect("the token lock") = Some(next);
                 Ok(())
             }
@@ -429,5 +484,10 @@ mod tests {
         assert_eq!(epoch_generation("{\"generation\":7,\"holder\":\"x\"}"), 7);
         assert_eq!(epoch_generation("{\"holder\":\"x\"}"), 0);
         assert_eq!(epoch_generation("not json"), 0);
+        assert_eq!(
+            epoch_identity("{\"locks\":\"1764400000123456789\"}"),
+            Some(1764400000123456789)
+        );
+        assert_eq!(epoch_identity("{\"generation\":7}"), None);
     }
 }
