@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use hgl_ai_bus::{Bus, InboxOptions};
+use hgl_ai_bus::{Bus, Delivery, Inbox, InboxOptions};
 use hgl_ai_proto::{Kind, Note, Seat};
 
 struct Hub {
@@ -66,6 +66,20 @@ impl Drop for Hub {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+async fn collect_deliveries(inbox: &mut Inbox, count: usize) -> Vec<Delivery> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut deliveries = Vec::new();
+    while deliveries.len() < count {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "timed out collecting deliveries");
+        // A single delivery per pull also exercises partial batches deterministically.
+        let batch = inbox.fetch(1, remaining).await.unwrap();
+        assert!(!batch.is_empty(), "timed out collecting deliveries");
+        deliveries.extend(batch);
+    }
+    deliveries
 }
 
 #[tokio::test]
@@ -199,14 +213,21 @@ async fn startup_barrier_times_out_after_out_of_order_old_ack() {
         .await
         .unwrap();
     }
-    let old = old_inbox.fetch(3, Duration::from_secs(5)).await.unwrap();
-    assert_eq!(old.len(), 3);
+    let old = collect_deliveries(&mut old_inbox, 3).await;
+    let mut old_ids: Vec<_> = old.iter().map(|delivery| delivery.seq).collect();
+    old_ids.sort_unstable();
+    old_ids.dedup();
+    assert_eq!(old_ids.len(), 3, "original deliveries must be distinct");
     let opened_at = Instant::now();
     let mut inbox = bus.inbox_with(&seat, opts).await.unwrap();
     old[0].nak(Duration::ZERO).await.unwrap();
     old[1].nak(Duration::ZERO).await.unwrap();
-    let held = inbox.fetch(2, Duration::from_secs(5)).await.unwrap();
-    assert_eq!(held.len(), 2);
+    let held = collect_deliveries(&mut inbox, 2).await;
+    let mut held_ids: Vec<_> = held.iter().map(|delivery| delivery.seq).collect();
+    held_ids.sort_unstable();
+    let mut expected_ids = vec![old[0].seq, old[1].seq];
+    expected_ids.sort_unstable();
+    assert_eq!(held_ids, expected_ids, "expected the two NAKed deliveries");
     old[2].ack().await.unwrap();
     assert_eq!(inbox.startup_pending(), 1);
     tokio::time::sleep(Duration::from_millis(2400)).await;
