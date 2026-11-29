@@ -4,8 +4,8 @@ use anyhow::Context as _;
 use hgl_ai_bus::{Bus, BusError, MAX_VALUE_BYTES};
 use hgl_ai_proto::build::{KV_BUILD, KV_VERDICTS};
 use hgl_ai_proto::{
-    HostRecord, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_SCREEN, KV_SLACK,
-    KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
+    HostRecord, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_PRECHECK, KV_SCREEN,
+    KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
 };
 
 use super::note::read_bounded;
@@ -117,6 +117,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
 }
 
 pub async fn init(ctx: &Ctx) -> anyhow::Result<i32> {
+    let cfg = ctx.load_config()?;
     let bus = connect(ctx).await?;
     let who = bus.who().to_string();
     bus.provision().await.with_context(|| {
@@ -129,6 +130,14 @@ pub async fn init(ctx: &Ctx) -> anyhow::Result<i32> {
             )
         }
     })?;
+    // What an upgrade must undo too, the same on every provisioning path (hgl-ai#173):
+    // the viewer's tree consumers.
+    for line in hgl_ai_install::hub::upgrade_cleanup(&cfg)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+    {
+        eprintln!("{line}");
+    }
     let names = [
         STREAM_NOTES,
         STREAM_OWNER,
@@ -143,6 +152,7 @@ pub async fn init(ctx: &Ctx) -> anyhow::Result<i32> {
         KV_CONSOLE,
         KV_SLACK,
         KV_SCREEN,
+        KV_PRECHECK,
         KV_USAGE,
         KV_BUILD,
         KV_VERDICTS,
@@ -171,7 +181,17 @@ fn host_line(h: &HostRecord) -> String {
     let seats: Vec<String> = h
         .seats
         .iter()
-        .map(|s| format!("{} {}/{}/{}", s.seat, s.role, s.runtime, s.model))
+        .map(|s| {
+            let turn = match &s.turn {
+                None => String::new(),
+                Some(t) => match &t.task {
+                    None => " (in a turn: inbox)".into(),
+                    Some(k) if t.review => format!(" (in a turn: {}#{} review)", k.repo, k.issue),
+                    Some(k) => format!(" (in a turn: {}#{})", k.repo, k.issue),
+                },
+            };
+            format!("{} {}/{}/{}{turn}", s.seat, s.role, s.runtime, s.model)
+        })
         .collect();
     let seats = if seats.is_empty() {
         "no seats".to_string()
@@ -199,6 +219,7 @@ mod tests {
                 runtime: Runtime::Codex,
                 family: Family::Gpt,
                 model: "gpt-6.1-sol".into(),
+                turn: None,
             }],
             memcap_gb: 64,
             work_root_free_gb: 812,
@@ -209,6 +230,15 @@ mod tests {
             host_line(&h),
             "build-1 at 20261127T083000Z memcap 64G free 812 GB: w3 implementor/codex/gpt-6.1-sol"
         );
+        h.seats[0].turn = Some(hgl_ai_proto::SeatTurn {
+            task: Some(hgl_ai_proto::TaskKey {
+                repo: "alpha".into(),
+                issue: 7,
+            }),
+            review: false,
+            started_at: "20261127T082900Z".into(),
+        });
+        assert!(host_line(&h).ends_with("gpt-6.1-sol (in a turn: alpha#7)"));
         h.seats.clear();
         assert!(host_line(&h).ends_with(": no seats"));
     }

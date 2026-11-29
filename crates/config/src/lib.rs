@@ -205,6 +205,12 @@ pub struct Github {
         skip_serializing_if = "github::is_controller"
     )]
     pub controller: String,
+    /// How long the oldest unread controller note may wait before the coordinator alerts.
+    #[serde(
+        default = "default_controller_inbox_overdue",
+        skip_serializing_if = "is_default_controller_inbox_overdue"
+    )]
+    pub controller_inbox_overdue: String,
     /// Sender seat of the coordinator's notes.
     #[serde(
         default = "github::coord_seat",
@@ -216,6 +222,10 @@ pub struct Github {
         skip_serializing_if = "github::is_coord_interval"
     )]
     pub coord_interval: String,
+    /// Repositories whose claimable issues the backlog's queue puts first, in this order
+    /// (within `codex-priority`, then within `codex`); the rest follow.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queue_priority: Vec<String>,
     /// GraphQL allowance at or below which the coordinator writes `hold`.
     #[serde(
         default = "github::hold_below",
@@ -299,6 +309,14 @@ impl Github {
     }
 }
 
+fn default_controller_inbox_overdue() -> String {
+    "20m".into()
+}
+
+fn is_default_controller_inbox_overdue(value: &str) -> bool {
+    value == "20m"
+}
+
 impl Default for Github {
     fn default() -> Self {
         Github {
@@ -317,8 +335,10 @@ impl Default for Github {
             review_bot: github::review_bot(),
             note_authors: Vec::new(),
             controller: github::controller(),
+            controller_inbox_overdue: default_controller_inbox_overdue(),
             coord_seat: github::coord_seat(),
             coord_interval: github::coord_interval(),
+            queue_priority: Vec::new(),
             hold_below: github::hold_below(),
             spec_repos: Vec::new(),
             review_pools: BTreeMap::new(),
@@ -685,6 +705,11 @@ impl Config {
         self.controller()?;
         github::validate_pins(&self.github.pins).map_err(ConfigError::Invalid)?;
         github::validate_gates(&self.github.gate).map_err(ConfigError::Invalid)?;
+        if !parse_duration(&self.github.controller_inbox_overdue).is_some_and(|d| !d.is_zero()) {
+            return Err(ConfigError::Invalid(
+                "github.controller_inbox_overdue: expected a positive duration".into(),
+            ));
+        }
         if let Some(c) = &self.console {
             c.validate().map_err(ConfigError::Invalid)?;
         }
@@ -758,6 +783,10 @@ impl Config {
             return Err(invalid(format!("`{s}` is reserved by the protocol")));
         }
         Ok(s)
+    }
+
+    pub fn controller_inbox_overdue(&self) -> Duration {
+        parse_duration(&self.github.controller_inbox_overdue).expect("validated")
     }
 
     pub fn work_root(&self) -> Result<PathBuf> {
@@ -1041,6 +1070,7 @@ model = "claude-opus-5-5-high"
         // Defaults fill in, and a saved file does not repeat them.
         let c: Config = toml::from_str("host = \"h\"\n").unwrap();
         assert_eq!(c.github, Github::default());
+        assert_eq!(c.controller_inbox_overdue(), Duration::from_secs(20 * 60));
         assert_eq!(c.github.review_bot, "chatgpt-codex-connector");
         assert_eq!(c.github.gate["hgl-compiler"].verdicts.len(), 3);
         let text = toml::to_string_pretty(&c).unwrap();

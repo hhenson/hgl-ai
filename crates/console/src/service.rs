@@ -1324,6 +1324,27 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
+        let watchdog = bus
+            .publish_event(
+                &owner::event::status_subject(),
+                &serde_json::to_vec(&serde_json::json!({
+                    "v": owner::EVENT_VERSION,
+                    "sender": app.cfg.github.coord_seat,
+                    "at": hgl_ai_proto::utc_now_stamp(),
+                    "body": "Controller inbox overdue",
+                    "inbox_watch": Utc::now(),
+                }))
+                .unwrap(),
+                "inbox-watch-test",
+            )
+            .await
+            .unwrap()
+            .seq;
+        for n in 0..6 {
+            owner::status_post(&bus, &app.controller, &format!("Routine report {n}"))
+                .await
+                .unwrap();
+        }
         let decision = format!("{} controller: Proceed", hgl_ai_proto::utc_now_stamp());
         owner::decision_append(&bus, &decision).await.unwrap();
         let ask = |title: &str, priority| owner::Ask {
@@ -1354,7 +1375,7 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        for _ in 0..6 {
+        for _ in 0..13 {
             fold_batch(&app, &bus, &mut feed, Duration::from_millis(500))
                 .await
                 .unwrap();
@@ -1382,8 +1403,10 @@ pub(crate) mod tests {
         assert!(p2_batch(&app).is_none());
         let stored = bus.owner_event_last(&subject).await.unwrap().unwrap();
         let batch: Digest = serde_json::from_slice(&stored.payload).unwrap();
-        assert_eq!(batch.reports.len(), 1);
-        assert_eq!(batch.reports[0].seq, report);
+        assert_eq!(batch.reports.len(), 6);
+        assert_eq!(batch.more_reports, 2);
+        assert_eq!(batch.reports[0].seq, watchdog);
+        assert!(batch.reports.iter().all(|r| r.seq > report));
         assert!(batch.decisions.is_empty());
         assert_eq!(batch.questions.len(), 1);
         assert_eq!(batch.questions[0].id, open);

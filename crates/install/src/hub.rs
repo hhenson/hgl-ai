@@ -8,8 +8,8 @@ use hgl_ai_config::Config;
 use hgl_ai_proto::build::{KV_BUILD, KV_VERDICTS};
 use hgl_ai_proto::{
     HUB_API_PREFIX, HostRecord, KV_CANARY, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS,
-    KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, STREAM_NOTES, STREAM_OWNER,
-    STREAM_USAGE,
+    KV_PRECHECK, KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, STREAM_NOTES,
+    STREAM_OWNER, STREAM_USAGE,
 };
 
 use crate::users::Role;
@@ -24,6 +24,11 @@ pub trait Hub {
     fn health(&self, cfg: &Config) -> impl Future<Output = Result<Vec<String>, String>>;
     /// Slack startup status: `None` if unrecorded, `ok` on success, otherwise the error.
     fn slack_startup(&self, cfg: &Config) -> impl Future<Output = Result<Option<String>, String>>;
+    /// Latest sample stored by the controller inbox watchdog.
+    fn controller_inbox(
+        &self,
+        cfg: &Config,
+    ) -> impl Future<Output = Result<Option<hgl_ai_bus::InboxCheck>, String>>;
     /// Doctor: `Some(true)` when the hub lets this host's hub user subscribe to `_INBOX.>`,
     /// every client's replies (a `nats.conf` from before hgl-ai#111), `Some(false)` when it
     /// refuses. `None`: cannot tell (unreachable, no answer in time, the shared token, or a
@@ -48,10 +53,15 @@ pub const LASTING: Duration = Duration::from_secs(3600);
 /// ([`crate::users::VIEWER_BUCKETS`]) that outlive a page ([`LASTING`]), as
 /// `<stream>/<name>`. No part of the fleet makes one there, but the `viewer` user can:
 /// subjects cannot stop a `durable_name` or an `inactive_threshold` in a consumer create's
-/// body (docs/design.md §9).
+/// body (docs/design.md §9). Also every viewer consumer, lasting or not, on a bucket the
+/// viewer no longer reads ([`crate::users::VIEWER_RETIRED_BUCKETS`]).
 pub async fn lasting_consumers(js: &async_nats::jetstream::Context) -> Result<Vec<String>, String> {
     use futures::StreamExt;
     let mut out = Vec::new();
+    // Of a bucket the viewer no longer reads, every consumer of its, lasting or not.
+    for b in crate::users::VIEWER_RETIRED_BUCKETS {
+        out.extend(viewer_consumers(js, b).await?);
+    }
     for b in crate::users::VIEWER_BUCKETS {
         let name = format!("KV_{b}");
         let stream = js
@@ -68,6 +78,95 @@ pub async fn lasting_consumers(js: &async_nats::jetstream::Context) -> Result<Ve
     }
     out.sort();
     Ok(out)
+}
+
+/// Whether a consumer delivers to the viewer's inbox: one the page's `viewer` user made.
+fn delivers_to_viewer(c: &async_nats::jetstream::consumer::Config) -> bool {
+    c.deliver_subject
+        .as_deref()
+        .is_some_and(|d| d.starts_with(&format!("{}.", hgl_ai_proto::VIEWER_INBOX)))
+}
+
+/// The consumers on bucket `b`'s stream that deliver to the viewer, as `<stream>/<name>`.
+async fn viewer_consumers(
+    js: &async_nats::jetstream::Context,
+    b: &str,
+) -> Result<Vec<String>, String> {
+    use futures::StreamExt;
+    let name = format!("KV_{b}");
+    let stream = js
+        .get_stream(&name)
+        .await
+        .map_err(|e| format!("{name}: {e}"))?;
+    let mut out = Vec::new();
+    let mut list = stream.consumers();
+    while let Some(c) = list.next().await {
+        let c = c.map_err(|e| format!("listing the consumers of {name}: {e}"))?;
+        if delivers_to_viewer(&c.config) {
+            out.push(format!("{name}/{}", c.name));
+        }
+    }
+    Ok(out)
+}
+
+/// Delete the viewer's consumers on the buckets it no longer reads
+/// ([`crate::users::VIEWER_RETIRED_BUCKETS`]): a page of an earlier version may hold one,
+/// and it would go on delivering what the viewer may no longer read. Returns them.
+/// A consumer delete refused because the consumer is gone (JetStream 10014), as the bus
+/// reads it (hgl-ai#192).
+fn consumer_gone(e: &async_nats::jetstream::stream::ConsumerError) -> bool {
+    matches!(
+        e.kind(),
+        async_nats::jetstream::stream::ConsumerErrorKind::JetStream(j)
+            if j.error_code() == async_nats::jetstream::ErrorCode::CONSUMER_NOT_FOUND
+    )
+}
+
+/// Each retired one is named by the cleanup that deleted it; one another cleanup deleted
+/// first counts as done, any other refusal is returned.
+pub async fn retire_viewer_consumers(
+    js: &async_nats::jetstream::Context,
+) -> Result<Vec<String>, String> {
+    let mut gone = Vec::new();
+    for b in crate::users::VIEWER_RETIRED_BUCKETS {
+        for c in viewer_consumers(js, b).await? {
+            let (stream, name) = c.split_once('/').expect("stream/name");
+            let s = js
+                .get_stream(stream)
+                .await
+                .map_err(|e| format!("{stream}: {e}"))?;
+            match s.delete_consumer(name).await {
+                Ok(_) => gone.push(c),
+                // Retired already, by a cleanup running beside this one: done.
+                Err(e) if consumer_gone(&e) => {}
+                Err(e) => return Err(format!("deleting {c}: {e}")),
+            }
+        }
+    }
+    Ok(gone)
+}
+
+/// What every path that provisions the hub runs after the provisioning (`server install`,
+/// `hgl-ai init`), as `cfg`'s hub user (the admin): retire the viewer's consumers on the
+/// buckets it no longer reads. A failure is returned, for the caller to fail on; running it
+/// again finishes it. Returns what it did, a line each.
+pub async fn upgrade_cleanup(cfg: &Config) -> Result<Vec<String>, String> {
+    let mut did = Vec::new();
+    let gone = retire_viewer_consumers_as(cfg)
+        .await
+        .map_err(|e| format!("retiring the viewer's consumers: {e}"))?;
+    if !gone.is_empty() {
+        did.push(format!(
+            "retired the viewer's consumers: {}",
+            gone.join(", ")
+        ));
+    }
+    Ok(did)
+}
+
+/// [`retire_viewer_consumers`] as `cfg`'s hub user.
+pub async fn retire_viewer_consumers_as(cfg: &Config) -> Result<Vec<String>, String> {
+    retire_viewer_consumers(&jetstream_of(cfg).await?).await
 }
 
 /// A plain connection as `cfg`'s credential (no bus, whose permission warnings would
@@ -168,7 +267,7 @@ async fn jetstream_of(cfg: &Config) -> Result<async_nats::jetstream::Context, St
 
 /// Every stream `doctor` looks for, and every bucket.
 const STREAMS: [&str; 3] = [STREAM_NOTES, STREAM_OWNER, STREAM_USAGE];
-const BUCKETS: [&str; 14] = [
+const BUCKETS: [&str; 15] = [
     KV_STATE,
     KV_HOSTS,
     KV_TREES,
@@ -183,6 +282,7 @@ const BUCKETS: [&str; 14] = [
     KV_VERDICTS,
     KV_CANARY,
     KV_SCREEN,
+    KV_PRECHECK,
 ];
 
 /// The streams and buckets `who` may look up, of [`STREAMS`] and [`BUCKETS`]: by the access
@@ -251,8 +351,13 @@ impl Hub for BusHub {
         Bus::connect(cfg).await.map(drop)
     }
 
+    /// Then [`upgrade_cleanup`]; a failure there fails the provisioning.
     async fn provision(&self, cfg: &Config) -> Result<(), BusError> {
-        Bus::connect(cfg).await?.provision().await
+        Bus::connect(cfg).await?.provision().await?;
+        for line in upgrade_cleanup(cfg).await.map_err(BusError::Nats)? {
+            eprintln!("{line}");
+        }
+        Ok(())
     }
 
     async fn slack_startup(&self, cfg: &Config) -> Result<Option<String>, String> {
@@ -261,6 +366,31 @@ impl Hub for BusHub {
             .await
             .map(|record| record.map(|entry| entry.value))
             .map_err(|e| e.to_string())
+    }
+
+    async fn controller_inbox(
+        &self,
+        cfg: &Config,
+    ) -> Result<Option<hgl_ai_bus::InboxCheck>, String> {
+        #[derive(serde::Deserialize)]
+        struct Record {
+            check: Option<hgl_ai_bus::InboxCheck>,
+        }
+
+        let seat = cfg.controller().map_err(|_| "invalid controller seat")?;
+        let bus = Bus::connect(cfg)
+            .await
+            .map_err(|_| "hub connection failed")?;
+        let entry = bus
+            .state_get(&hgl_ai_bus::inbox_check_key(&seat))
+            .await
+            .map_err(|_| "cannot read inbox check state")?;
+        match entry {
+            Some(entry) => serde_json::from_str::<Record>(&entry.value)
+                .map(|record| record.check)
+                .map_err(|_| "invalid inbox check state".into()),
+            None => Ok(None),
+        }
     }
 
     /// Read-only: the bus API has no existence check that does not create, so this looks
@@ -460,6 +590,7 @@ pub(crate) mod fake {
         pub calls: RefCell<Vec<&'static str>>,
         /// What `durables` finds.
         pub durables: Vec<String>,
+        pub controller_inbox: Option<hgl_ai_bus::InboxCheck>,
         /// The credential file each call connected with.
         pub creds: RefCell<Vec<String>>,
         /// What [`Hub::shared_inbox`] answers when reachable.
@@ -477,6 +608,7 @@ pub(crate) mod fake {
                 missing: Vec::new(),
                 slack_error: Some("ok".into()),
                 durables: Vec::new(),
+                controller_inbox: None,
                 calls: RefCell::new(Vec::new()),
                 creds: RefCell::new(Vec::new()),
                 shared_inbox: None,
@@ -517,6 +649,14 @@ pub(crate) mod fake {
         async fn slack_startup(&self, cfg: &Config) -> Result<Option<String>, String> {
             self.answer("slack_startup", cfg)
                 .map(|()| self.slack_error.clone())
+                .map_err(|e| e.to_string())
+        }
+        async fn controller_inbox(
+            &self,
+            cfg: &Config,
+        ) -> Result<Option<hgl_ai_bus::InboxCheck>, String> {
+            self.answer("controller_inbox", cfg)
+                .map(|()| self.controller_inbox)
                 .map_err(|e| e.to_string())
         }
         async fn health(&self, cfg: &Config) -> Result<Vec<String>, String> {

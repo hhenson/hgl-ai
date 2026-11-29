@@ -72,6 +72,8 @@ hgl-ai note wait SEAT [--timeout DUR]     block, print, ack; holds the seat lock
 hgl-ai note peek SEAT                     print what the inbox has not acked; spends no delivery
 hgl-ai state get|put|del KEY [VALUE|-] [--if-revision N]
 hgl-ai state append KEY LINE|-
+hgl-ai precheck rules get
+hgl-ai precheck rules put FILE --if-revision N --reason TEXT
 hgl-ai hosts
 hgl-ai usage collect [--runtime R ...] [--dry-run]   one record per signed-in login (PROTO-23)
 hgl-ai usage show                         every login's limits, with hours to reset
@@ -143,6 +145,7 @@ branch_prefix = "codex/"
 wrapper = "hgl-project"
 clone_url = "https://github.com/{owner}/{repo}.git"   # default
 controller = "controller"              # default; the seat that gets the bridge's and coordinator's notes
+queue_priority = ["hgl-compiler"]      # optional: these repositories first in the backlog's queue
 # note_authors = ["<fleet login>"]     # logins whose Ready/Approved/Sent back/Blocked/Landed comments
                                        # count; `owner` always does, nobody else (default: owner only)
 
@@ -400,10 +403,19 @@ What subjects cannot stop:
 - A `durable_name` in a filtered create's body makes a durable consumer, and a long
   `inactive_threshold` one that lasts as long; either outlives the page. No part of the
   fleet makes one on the telemetry streams, so `doctor` on the hub's host lists any
-  durable or idle for over an hour (`telemetry consumers`).
+  durable or idle for over an hour (`telemetry consumers`). It also lists every consumer
+  delivering to `_INBOX_VIEWER.` on `HGL_TREES`, which the viewer read until hgl-ai#173;
+  `hgl-ai server install` and `hgl-ai init` (the system installer's upgrade) delete
+  those, and fail if they cannot.
 - `deliver_subject` may be any subject: the consumer delivers only the allowed keys'
   values, and only to a subject with interest.
 - `STREAM.INFO` with `subjects_filter` lists `HGL_STATE`'s key names, not their values.
 - `viewer` may make many consumers at once; each without a durable name ends once
   idle for its threshold (5 s unless the body says otherwise).
 
+
+The pre-check rules live in `HGL_PRECHECK`, not in this repository. The controller
+uses an owner-held `precheck-rules` credential to apply a proposed JSON file; the
+architect proposes changes to the controller. `get` returns the rules, reason and
+revision; `put` validates the file and atomically compares the supplied revision.
+See docs/protocol.md for the schema and account permissions.

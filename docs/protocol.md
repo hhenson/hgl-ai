@@ -75,6 +75,7 @@ before hub users takes one shared token until it moves.
 | Build verdicts | KV `HGL_VERDICTS` | file storage, history 5 |
 | Hosts | KV `HGL_HOSTS` | memory storage, TTL 120 s |
 | Trees | KV `HGL_TREES` | file storage, history 1 |
+| Pre-check | KV `HGL_PRECHECK` | file storage, history 5; `rules` and `counter.<id>` keys |
 | Screen | KV `HGL_SCREEN` | file storage, history 5, `rule.>` and `log.>` keys |
 | Locks | KV `HGL_LOCKS` | file storage, history 1, `max_age` 30 min |
 | Ended | KV `HGL_ENDED` | file storage, history 1, `max_age` 15 d |
@@ -345,13 +346,13 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
 | Key | Writer | Content |
 | --- | --- | --- |
 | `main` | controller | `updated <UTC>`, then `<repo> main <sha>` lines and the wrapper's pins. Rewritten after each merge. |
-| `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`. At most every 5 min; stale after 15 min. |
+| `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). At most every 5 min; stale after 15 min. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
 | `landed.log` | controller | `<UTC> <repo> #<pr> <merge sha>` per merge. |
 | `hold` | coordinator, controller | Present while the GitHub API allowance is spent; value is the reset time. Defer every call that can wait. |
 | `mode` | controller | `normal` (default) or `drain`: finish in-flight work, take nothing new. |
 | `backlog` | coordinator service | Open issues by label and the claimable queue (docs/owner.md §3). Every 15 min. |
-| `tasks` | coordinator service | The last note about each task with a worktree: rows `REPO ISSUE KIND SENDER RECIPIENT AT`, tab-separated, sorted. Read from the notes stream every 10 s; written when it changes. |
+| `tasks` | coordinator service | The last note about each task with a worktree: rows `REPO ISSUE KIND SENDER RECIPIENT AT`, tab-separated, sorted; then `# tree HOST SEAT REPO ISSUE implement\|review CREATED KIND SENDER RECIPIENT AT` per worktree (no path; the newest note about the task that the seat sent or got, or that went to `all`; `-` with none). Read from the notes stream every 10 s; written when it changes. |
 | `decisions.log` | controller, console | The controller's decision log (OWN-8): newest 2000 lines. |
 | `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","notes_at","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call; deleted when every step is done. |
 | `botreq.<digest>` | controller | A bot request intent (repository, PR and head), saved before posting and removed after the decision log is recorded. The bot loop retries intents independently of the PR table. |
@@ -362,7 +363,8 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
 Builders write verdicts to both buckets until cutover. Gate readers prefer a final `HGL_VERDICTS` verdict, then a final legacy verdict; otherwise they use the newest matching non-final copy by the hub's write time. Only builder users may write either copy.
 
 `BOT` is `clean`, `findings`, `running`, `requested`, `none` or `limit`. `requested` means an owner-authored bot request marker for this head was seen; `none` is pending a request. The coordinator samples early and late comments, so the request command also checks all comments before posting. `CHECKS` is
-`pass`, `fail`, `pending` or `none`.
+`pass`, `fail`, `pending` or `none`. A `#` line a reader does not know is skipped,
+so the `# pr` and `# tree` lines are invisible to older readers.
 
 Intake scans open issues and PRs across `[github].repos` every 15 minutes under
 `hold`. The first scan looks back 15 minutes. Later scans resume from the saved
@@ -436,18 +438,23 @@ earlier one; a record outlives the notes stream by a day.
 
 ## 9. Host record
 
-Each bridge writes `HGL_HOSTS/<host>` every 30 s:
+Each bridge writes `HGL_HOSTS/<host>` every 30 s, and at once when a turn starts or
+ends:
 
 ```json
 {
   "host": "build-1",
-  "seats": [{"seat": "w3", "role": "implementor", "runtime": "codex", "family": "gpt", "model": "gpt-6.1-sol"}],
+  "seats": [{"seat": "w3", "role": "implementor", "runtime": "codex", "family": "gpt", "model": "gpt-6.1-sol",
+             "turn": {"task": {"repo": "hgl-ai", "issue": 173}, "started_at": "20261127T082500Z"}}],
   "memcap_gb": 64,
   "work_root_free_gb": 812,
   "updated_at": "20261127T083000Z",
   "accounts_capable": true
 }
 ```
+
+`turn` is the seat's running turn, absent when it runs none: its task (absent for the
+inbox), `"review": true` in a review tree, and when it started.
 
 `host` is a configured label, never a network name or address.
 `accounts_capable` says the bridge supports role accounts. It defaults to false
@@ -501,3 +508,20 @@ selected CLI of the host's agent user, by slash command or file, never a model p
   signed-in account cannot be resolved, the bridge logs the failure. `usage show` gives
   each record the label in force. Seat and coordinator users may publish both, and every
   role reads the history. A host is to publish only the accounts its registration lists (#36).
+
+### Pre-check rule store
+
+`HGL_PRECHECK/rules` is a JSON object with `reason` and `rules`. The rules key's
+JetStream revision is the list version. A rule has `id` (`PC-` followed by a
+positive 32-bit integer), `status` (`trial`, `active`, `retired`), `kind`
+(`mechanical`, `judgement`), `catches`, `check`, `applies` (array of patterns),
+`ask`, `example`, `sources` (array) and optional `repos` (array). Text fields and
+arrays must be nonempty, IDs unique, and the list has at most 30 rules.
+`counter.<id>` holds JSON counters `fires`, `catches`, `false_positives`, and
+`misses`; it is independent of the rule list.
+
+On the isolated account layout, SEAT, COORD, BUILDER and SCREEN read rules;
+PRECHECK_RULES reads and writes the list. COORD writes counters. The list write uses
+compare-and-set, with revision 0 for creation or recreation after deletion; the
+reason and list are committed together. PRECHECK_RULES holds no other write permission. A shared-token or
+single-account hub does not provide this isolation.

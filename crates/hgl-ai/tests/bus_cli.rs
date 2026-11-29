@@ -184,6 +184,64 @@ fn ok(o: &Output) -> String {
     out(o)
 }
 
+/// `hgl-ai init`, the system installer's upgrade step, retires the viewer's consumers on
+/// `HGL_TREES`, which it no longer reads (hgl-ai#173), and leaves the fleet's alone.
+#[test]
+fn init_retires_the_viewers_tree_consumers() {
+    let Some(hub) = Hub::start("retire") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let token = std::fs::read_to_string(hub.dir.0.join("hub.token")).unwrap();
+    let url = hub.url.clone();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // Which of the two consumers are there.
+    let there = |js: &async_nats::jetstream::Context| {
+        rt.block_on(async {
+            let s = js.get_stream("KV_HGL_TREES").await.unwrap();
+            let mut out = Vec::new();
+            for n in ["fleet", "page"] {
+                if s.consumer_info(n).await.is_ok() {
+                    out.push(n);
+                }
+            }
+            out
+        })
+    };
+    let js = rt.block_on(async {
+        let c = async_nats::ConnectOptions::with_token(token.trim().into())
+            .connect(url.as_str())
+            .await
+            .unwrap();
+        let js = async_nats::jetstream::new(c);
+        let s = js.get_stream("KV_HGL_TREES").await.unwrap();
+        for (name, deliver) in [
+            ("page", format!("{}.p", hgl_ai_proto::VIEWER_INBOX)),
+            ("fleet", "_INBOX.build-1.w".to_string()),
+        ] {
+            s.create_consumer(async_nats::jetstream::consumer::push::Config {
+                name: Some(name.into()),
+                durable_name: (name == "page").then(|| name.into()),
+                deliver_subject: deliver,
+                inactive_threshold: Duration::from_secs(60),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        js
+    });
+    assert_eq!(there(&js), ["fleet", "page"]);
+    let o = hub.run(&["init"]);
+    ok(&o);
+    assert!(
+        err(&o).contains("retired the viewer's consumers: KV_HGL_TREES/page"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(there(&js), ["fleet"]);
+}
+
 #[test]
 fn notes_send_wait_peek() {
     let Some(hub) = Hub::start("notes") else {
@@ -191,7 +249,7 @@ fn notes_send_wait_peek() {
     };
     assert_eq!(
         ok(&hub.run(&["init"])),
-        "provisioned HGL_NOTES HGL_OWNER HGL_USAGE_LOG HGL_STATE HGL_HOSTS HGL_TREES HGL_LOCKS HGL_ENDED HGL_THREADS HGL_METRICS HGL_CONSOLE HGL_SLACK HGL_SCREEN HGL_USAGE HGL_BUILD HGL_VERDICTS\n"
+        "provisioned HGL_NOTES HGL_OWNER HGL_USAGE_LOG HGL_STATE HGL_HOSTS HGL_TREES HGL_LOCKS HGL_ENDED HGL_THREADS HGL_METRICS HGL_CONSOLE HGL_SLACK HGL_SCREEN HGL_PRECHECK HGL_USAGE HGL_BUILD HGL_VERDICTS\n"
     );
     let json: serde_json::Value = serde_json::from_str(&ok(&hub.run(&["--json", "init"]))).unwrap();
     assert!(
@@ -310,6 +368,7 @@ fn bridged_seats_refuse_interactive_waits() {
                 runtime: Runtime::Codex,
                 family: Family::Gpt,
                 model: "gpt-6.1-sol".into(),
+                turn: None,
             }],
             memcap_gb: 64,
             work_root_free_gb: 812,
@@ -746,6 +805,7 @@ fn high_priority_is_restricted_to_controller_and_triage_assignments() {
                 runtime: Runtime::Codex,
                 family: Family::Gpt,
                 model: "test".into(),
+                turn: None,
             }],
             memcap_gb: 64,
             work_root_free_gb: 100,
@@ -791,6 +851,48 @@ fn high_priority_is_restricted_to_controller_and_triage_assignments() {
     }
     let peek = ok(&hub.run(&["note", "peek", "w1"]));
     assert_eq!(peek.matches("priority=high").count(), 3, "{peek}");
+}
+
+#[test]
+fn precheck_rules_cli_validates_and_compares_revision() {
+    let Some(hub) = Hub::start("precheck") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    assert_eq!(
+        hub.run(&["precheck", "rules", "get"]).status.code(),
+        Some(1)
+    );
+    let file = hub.dir.0.join("rules.json");
+    std::fs::write(&file, r#"{"rules":[{"id":"PC-1","status":"trial","kind":"judgement","catches":"x","check":"x","applies":["*"],"ask":"x","example":"x","sources":["example"]}]}"#).unwrap();
+    let path = file.to_str().unwrap();
+    let put = |rev: &str, reason: &str| {
+        hub.run(&[
+            "--json",
+            "precheck",
+            "rules",
+            "put",
+            path,
+            "--if-revision",
+            rev,
+            "--reason",
+            reason,
+        ])
+    };
+    let first = put("0", "initial");
+    let json: serde_json::Value = serde_json::from_str(&ok(&first)).unwrap();
+    let rev = json["revision"].as_u64().unwrap();
+    let got: serde_json::Value =
+        serde_json::from_str(&ok(&hub.run(&["precheck", "rules", "get"]))).unwrap();
+    assert_eq!(got["revision"], rev);
+    assert_eq!(got["rules"][0]["id"], "PC-1");
+    assert_eq!(put("0", "stale").status.code(), Some(3));
+    assert_eq!(put(&rev.to_string(), "\n").status.code(), Some(1));
+    std::fs::write(&file, r#"{"rules":[{"id":"PC-1"}]}"#).unwrap();
+    assert_eq!(put(&rev.to_string(), "invalid").status.code(), Some(1));
+    let after: serde_json::Value =
+        serde_json::from_str(&ok(&hub.run(&["precheck", "rules", "get"]))).unwrap();
+    assert_eq!(after["revision"], rev);
 }
 
 #[tokio::test]
