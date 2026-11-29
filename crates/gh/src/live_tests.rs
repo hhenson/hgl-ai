@@ -629,6 +629,8 @@ mod lock;
 mod pins;
 #[path = "tests/live/precheck.rs"]
 mod precheck;
+#[path = "tests/live/ready_checks.rs"]
+mod ready_checks;
 #[path = "tests/live/retarget.rs"]
 mod retarget;
 #[path = "tests/live/routing.rs"]

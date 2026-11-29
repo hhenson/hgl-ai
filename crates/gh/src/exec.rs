@@ -55,15 +55,39 @@ pub trait Gh: Sync {
         max: usize,
     ) -> impl Future<Output = Result<String>> + Send {
         async move {
-            let out = self.exec(read_args(path, paginate), None).await?;
-            if out.stdout.len() > max {
-                return Err(crate::invalid("GitHub response exceeds the size limit"));
-            }
+            let out = self.exec(read_args(path, paginate), None).await.map_err(
+                crate::redacted_gh_error("could not read bounded GitHub response"),
+            )?;
             if !out.ok {
-                return Err(crate::invalid("could not read bounded GitHub response"));
+                return Err(bounded_read_error(
+                    out.stderr.as_bytes(),
+                    out.stdout.as_bytes(),
+                ));
+            }
+            if out.stdout.len() > max {
+                return Err(Error::ResponseTooLarge);
             }
             Ok(out.stdout)
         }
+    }
+}
+
+fn bounded_read_error(stderr: &[u8], stdout: &[u8]) -> Error {
+    const MESSAGE: &str = "could not read bounded GitHub response";
+    #[derive(serde::Deserialize)]
+    struct Diagnostic<'a> {
+        message: &'a str,
+    }
+    let stderr = String::from_utf8_lossy(&stderr[..stderr.len().min(4096)]);
+    let from_body = || {
+        stdout.len() <= 4096
+            && serde_json::from_slice::<Diagnostic>(stdout)
+                .is_ok_and(|d| is_rate_limit_text(d.message))
+    };
+    if is_rate_limit_text(&stderr) || from_body() {
+        Error::RateLimited(MESSAGE.into())
+    } else {
+        crate::invalid(MESSAGE)
     }
 }
 
@@ -145,7 +169,7 @@ impl Gh for GhCli {
         cmd.args(read_args(path, paginate))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .env("GH_PROMPT_DISABLED", "1")
             .env_remove("GH_DEBUG")
             .kill_on_drop(true);
@@ -153,15 +177,21 @@ impl Gh for GhCli {
             cmd.env("GH_TOKEN", token);
         }
         let mut child = cmd.spawn().map_err(|_| failed())?;
-        let mut pipe = child.stdout.take().expect("piped").take(max as u64 + 1);
+        let stdout = child.stdout.take().expect("piped");
+        let diagnostics = child.stderr.take().expect("piped");
         tokio::time::timeout(self.timeout, async {
             let mut bytes = Vec::new();
-            pipe.read_to_end(&mut bytes).await.map_err(|_| failed())?;
+            let mut stderr = Vec::new();
+            tokio::try_join!(
+                async { stdout.take(max as u64 + 1).read_to_end(&mut bytes).await },
+                async { diagnostics.take(4096).read_to_end(&mut stderr).await }
+            )
+            .map_err(|_| failed())?;
             if bytes.len() > max {
-                return Err(crate::invalid("GitHub response exceeds the size limit"));
+                return Err(Error::ResponseTooLarge);
             }
             if !child.wait().await.map_err(|_| failed())?.success() {
-                return Err(failed());
+                return Err(bounded_read_error(&stderr, &bytes));
             }
             String::from_utf8(bytes).map_err(|_| failed())
         })

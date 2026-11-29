@@ -171,6 +171,9 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
         if let Some(c) = n.class {
             let _ = write!(s, ", class {c}");
         }
+        if let Some(source) = n.sendback_class {
+            let _ = write!(s, ", sendback source {source}");
+        }
         if n.priority != hgl_ai_proto::NotePriority::Normal {
             let _ = write!(s, ", priority {}", n.priority);
         }

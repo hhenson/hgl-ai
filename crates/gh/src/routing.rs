@@ -2,15 +2,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hgl_ai_bus::{Bus, BusError, Lease, StreamNote, check_note};
+use hgl_ai_bus::{Bus, StreamNote, check_note};
 use hgl_ai_config::Github;
 use hgl_ai_proto::{Family, HostRecord, Kind, Note, Role, Seat, TaskKey, TreeRecord, Verdict};
 use serde::{Deserialize, Serialize};
 
+mod checks;
 use crate::bot::{self, Comment, NoteState};
 use crate::exec::{self, Gh};
+use crate::lock::LandLock;
 use crate::table::PrInfo;
 use crate::{Error, Result, Settings, invalid, short, state, verdict};
+pub use checks::{CheckRequest, Judgement, JudgementResult, ready_digest};
 
 const CHECKPOINT: &str = "coord.routing";
 const LOCK: &str = "lock.coord.routing";
@@ -157,6 +160,9 @@ impl History {
             return;
         };
         if n.kind == Kind::Sendback {
+            if n.sendback_class.is_some() {
+                return;
+            }
             if n.sender != settings.controller && n.sender != settings.coord_seat {
                 return;
             }
@@ -641,6 +647,9 @@ struct Checkpoint {
     digest: Vec<String>,
     #[serde(default)]
     outbox: Option<Pending>,
+    /// Source sequence to PR number. Bodies stay in HGL_NOTES.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    waiting: BTreeMap<u64, u64>,
     // The previous checkpoint format kept a tentative plan. Recover any message
     // it already published before processing the original input again.
     #[serde(rename = "pending", skip_serializing_if = "Option::is_none")]
@@ -648,8 +657,8 @@ struct Checkpoint {
 }
 
 impl Checkpoint {
-    async fn save(&self, bus: &Bus, lease: &mut Lease, revision: &mut u64) -> Result<()> {
-        lease.refresh().await?;
+    async fn save(&self, bus: &Bus, lease: &LandLock, revision: &mut u64) -> Result<()> {
+        lease.confirm("routing").await?;
         *revision = bus
             .state_update(
                 CHECKPOINT,
@@ -674,7 +683,7 @@ impl Checkpoint {
         &mut self,
         bus: &Bus,
         settings: &Settings,
-        lease: &mut Lease,
+        lease: &LandLock,
         revision: &mut u64,
         retry: bool,
     ) -> Result<()> {
@@ -692,7 +701,7 @@ impl Checkpoint {
                     Kind::Note,
                     format!("[coord] Review routing\n\n- {}\n", self.digest.join("\n- ")),
                 );
-                lease.refresh().await?;
+                lease.confirm("routing").await?;
                 bus.send_with_id(&note, &id).await?;
             }
             self.digest.clear();
@@ -702,26 +711,41 @@ impl Checkpoint {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn round<G: Gh>(
     gh: &G,
     settings: &Settings,
     bus: &Bus,
     infos: &[PrInfo],
 ) -> Result<()> {
+    round_with(gh, settings, bus, infos, &()).await
+}
+
+pub(crate) async fn round_with<G: Gh>(
+    gh: &G,
+    settings: &Settings,
+    bus: &Bus,
+    infos: &[PrInfo],
+    judgement: &impl Judgement,
+) -> Result<()> {
     if settings.coord_seat == settings.controller || settings.coord_seat.is_reserved() {
         return Ok(());
     }
-    let mut lease = match bus
-        .lock_acquire(LOCK, &crate::lock::holder(settings, "review routing"))
-        .await
+    let lease = match LandLock::acquire_named(
+        bus,
+        LOCK,
+        &crate::lock::holder(settings, "review routing"),
+        std::time::Duration::ZERO,
+    )
+    .await
     {
         Ok(lease) => lease,
-        Err(BusError::Held { .. }) => return Ok(()),
-        Err(e) => return Err(e.into()),
+        Err(Error::Locked(_)) => return Ok(()),
+        Err(e) => return Err(e),
     };
-    let result = run(gh, settings, bus, infos, &mut lease).await;
-    let released = lease.release().await;
-    result.and(released.map(|_| ()).map_err(Error::from))
+    let result = run(gh, settings, bus, infos, &lease, judgement).await;
+    lease.release().await;
+    result
 }
 
 async fn run<G: Gh>(
@@ -729,7 +753,8 @@ async fn run<G: Gh>(
     settings: &Settings,
     bus: &Bus,
     infos: &[PrInfo],
-    lease: &mut Lease,
+    lease: &LandLock,
+    judgement: &impl Judgement,
 ) -> Result<()> {
     let (mut c, mut revision) = if let Some(e) = bus.state_get(CHECKPOINT).await? {
         let c = serde_json::from_str::<Checkpoint>(&e.value)
@@ -786,7 +811,24 @@ async fn run<G: Gh>(
                 Some(item) => {
                     if matches!(pending.action, Action::Review { .. }) {
                         let facts = Facts::load(bus, settings, infos).await?;
-                        c.outbox = Some(Pending::new(item, facts.plan(&item.note)));
+                        let action = facts.plan(&item.note);
+                        if let Some(pr) = checks::screen_pr(bus, &action).await? {
+                            c.waiting.insert(seq, pr);
+                            c.finish(seq, None);
+                            c.save(bus, lease, &mut revision).await?;
+                            return checks::drain(
+                                gh,
+                                settings,
+                                bus,
+                                infos,
+                                lease,
+                                judgement,
+                                &mut c,
+                                &mut revision,
+                            )
+                            .await;
+                        }
+                        c.outbox = Some(Pending::new(item, action));
                         c.save(bus, lease, &mut revision).await?;
                     }
                     execute(
@@ -810,10 +852,16 @@ async fn run<G: Gh>(
         c.finish(seq, line);
         c.save(bus, lease, &mut revision).await?;
     }
-    let (notes, Some(last)) = bus.read_page(inbox, c.after + 1, ROUND_NOTES).await? else {
-        return c.flush(bus, settings, lease, &mut revision, false).await;
+    // A parked Ready occupies at most 43 bytes in the checkpoint map. Leave
+    // ample room for the normal outbox and digest under the hub's value limit.
+    let room = 4096usize.saturating_sub(c.waiting.len());
+    let (notes, last) = if room == 0 {
+        (Vec::new(), None)
+    } else {
+        bus.read_page(inbox, c.after + 1, ROUND_NOTES.min(room))
+            .await?
     };
-    let mut facts = if settings.review_pools.is_empty() {
+    let mut facts = if notes.is_empty() || settings.review_pools.is_empty() {
         None
     } else {
         Some(Facts::load(bus, settings, infos).await?)
@@ -825,6 +873,12 @@ async fn run<G: Gh>(
             },
             |facts| facts.plan(&item.note),
         );
+        if let Some(pr) = checks::screen_pr(bus, &action).await? {
+            c.waiting.insert(item.seq, pr);
+            c.finish(item.seq, None);
+            c.save(bus, lease, &mut revision).await?;
+            continue;
+        }
         c.outbox = Some(Pending::new(&item, action));
         c.save(bus, lease, &mut revision).await?;
         let (line, sent) = execute(
@@ -846,18 +900,61 @@ async fn run<G: Gh>(
         c.finish(item.seq, line);
         c.save(bus, lease, &mut revision).await?;
     }
-    if c.after != last {
+    if let Some(last) = last
+        && c.after != last
+    {
         c.after = last;
         c.save(bus, lease, &mut revision).await?;
     }
-    c.flush(bus, settings, lease, &mut revision, false).await
+    c.flush(bus, settings, lease, &mut revision, false).await?;
+    checks::drain(
+        gh,
+        settings,
+        bus,
+        infos,
+        lease,
+        judgement,
+        &mut c,
+        &mut revision,
+    )
+    .await
+}
+
+fn review_note(action: &Action, n: &Note, url: &str) -> Note {
+    let Action::Review {
+        pr,
+        to,
+        earlier,
+        retargets,
+        ..
+    } = action
+    else {
+        unreachable!("review plan")
+    };
+    let repo = n.repo.as_deref().expect("review repo");
+    let head = n.head.as_deref().expect("review head");
+    let prior = earlier.as_ref().map_or_else(String::new, |sha| {
+                format!("\nEarlier reviewed head: {sha}. Check the fixes and their diff if the changes are limited to the findings (hgl-ai#118).")
+            });
+    let moved = retargets.as_ref().map_or_else(String::new, |(seat, old)| {
+        format!(
+            "\nReplaces the review by {seat} at {}; a receipt there is dropped as superseded.",
+            short(old)
+        )
+    });
+    let body = format!(
+        "[coord] Review: {repo}#{pr} at {}\n\nReady from {}.\n{url}\n{moved}{prior}",
+        short(head),
+        n.sender,
+    );
+    routed_note(to, n, Kind::Review, *pr, body)
 }
 
 async fn execute<G: Gh>(
     gh: &G,
     s: &Settings,
     bus: &Bus,
-    lease: &mut Lease,
+    lease: &LandLock,
     infos: &[PrInfo],
     item: &StreamNote,
     pending: &Pending,
@@ -868,29 +965,7 @@ async fn execute<G: Gh>(
     let mut line = pending.line.clone();
     let note = match &pending.action {
         Action::Forward { to } => forward(to, item),
-        Action::Review {
-            pr,
-            to,
-            earlier,
-            url,
-            retargets,
-        } => {
-            let prior = earlier.as_ref().map_or_else(String::new, |sha| {
-                format!("\nEarlier reviewed head: {sha}. Check the fixes and their diff if the changes are limited to the findings (hgl-ai#118).")
-            });
-            let moved = retargets.as_ref().map_or_else(String::new, |(seat, old)| {
-                format!(
-                    "\nReplaces the review by {seat} at {}; a receipt there is dropped as superseded.",
-                    short(old)
-                )
-            });
-            let body = format!(
-                "[coord] Review: {repo}#{pr} at {}\n\nReady from {}.\n{url}\n{moved}{prior}",
-                short(head),
-                n.sender,
-            );
-            routed_note(to, n, Kind::Review, *pr, body)
-        }
+        action @ Action::Review { url, .. } => review_note(action, n, url),
         Action::Sendback {
             pr,
             branch,
@@ -988,12 +1063,12 @@ async fn execute<G: Gh>(
 
 async fn deliver(
     bus: &Bus,
-    lease: &mut Lease,
+    lease: &LandLock,
     seq: u64,
     line: Option<String>,
     note: Note,
 ) -> Result<(Option<String>, Option<StreamNote>)> {
-    lease.refresh().await?;
+    lease.confirm("routing").await?;
     let sent = bus.send_with_id(&note, &routed_id(seq)).await?;
     Ok((
         line,
@@ -1081,7 +1156,7 @@ fn routed_note(to: &Seat, source: &Note, kind: Kind, issue: u64, body: String) -
 async fn comment<G: Gh>(
     gh: &G,
     s: &Settings,
-    lease: &mut Lease,
+    lease: &LandLock,
     item: &StreamNote,
     pr: u64,
     branch: &str,
@@ -1106,9 +1181,10 @@ async fn comment<G: Gh>(
         .iter()
         .any(|c| c.body.trim_end().ends_with(&marker));
     if !already_posted
-        && authored
-            .iter()
-            .any(|c| bot::note_state(std::slice::from_ref(c)) == Some(NoteState::Sendback))
+        && authored.iter().any(|c| {
+            bot::note_state(std::slice::from_ref(c)) == Some(NoteState::Sendback)
+                && !checks::is_precheck_comment(c)
+        })
     {
         return Ok(Posting::Refused);
     }
@@ -1130,7 +1206,7 @@ async fn comment<G: Gh>(
     if already_posted {
         return Ok(Posting::Posted);
     }
-    lease.refresh().await?;
+    lease.confirm("routing").await?;
     match exec::write_json(gh, "POST", &path, &serde_json::json!({"body": posted})).await {
         Ok(_) => Ok(Posting::Posted),
         Err(Error::Command { msg, .. }) if msg.contains("HTTP 403") || msg.contains("HTTP 404") => {
