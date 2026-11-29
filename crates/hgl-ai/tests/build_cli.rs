@@ -880,10 +880,31 @@ fn turn_term_build(
     }
     // Signal the whole group, as turn cleanup does.
     if interrupt_first {
+        // Keep the group alive until both signals are queued, even if
+        // cancellation would otherwise finish before SIGTERM is sent.
+        assert_eq!(unsafe { libc::kill(-pid, libc::SIGSTOP) }, 0);
+        let mut status = 0;
+        loop {
+            let waited =
+                unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED | libc::WNOHANG) };
+            assert_ne!(waited, -1, "waitpid: {}", std::io::Error::last_os_error());
+            if waited == pid {
+                assert!(libc::WIFSTOPPED(status), "runner exited before SIGINT");
+                break;
+            }
+            if Instant::now() >= deadline {
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                let output = child.wait_with_output().unwrap();
+                panic!("build did not stop for signals: {}", text(&output));
+            }
+            std::thread::sleep(poll);
+        }
         assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
-        std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(unsafe { libc::kill(-pid, libc::SIGTERM) }, 0);
+    if interrupt_first {
+        assert_eq!(unsafe { libc::kill(-pid, libc::SIGCONT) }, 0);
+    }
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {
             // SAFETY: signal only the process group created for this build.
