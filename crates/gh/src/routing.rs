@@ -465,9 +465,8 @@ impl Facts<'_> {
                 } else {
                     let named = p.number() == key.issue || p.issue == key.issue;
                     self.trees.iter().any(|t| {
-                        !t.review
+                        p.matches_tree(t)
                             && t.seat == n.sender
-                            && t.task.repo == key.repo
                             && t.branch.as_deref() == Some(&p.pr.branch)
                             && (named || t.task.issue == key.issue)
                     })

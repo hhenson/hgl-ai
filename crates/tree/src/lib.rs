@@ -187,7 +187,11 @@ struct Naming<'a> {
 
 enum ImplementBranch<'a> {
     Discover(Naming<'a>),
-    PullRequest { branch: &'a str, tracking: &'a str },
+    PullRequest {
+        branch: &'a str,
+        head: &'a str,
+        tracking: &'a str,
+    },
 }
 
 /// A tree that exists after [`Trees::create`].
@@ -402,13 +406,17 @@ impl Trees {
                 base.as_deref(),
             ),
             Create::PullRequest { base, .. } => {
-                let (_, branch, _, tracking) = pr.as_ref().expect("prepared PR branch");
+                let (_, branch, head, tracking) = pr.as_ref().expect("prepared PR branch");
                 self.add_implementor(
                     &clone,
                     &dir,
                     seat,
                     task,
-                    ImplementBranch::PullRequest { branch, tracking },
+                    ImplementBranch::PullRequest {
+                        branch,
+                        head,
+                        tracking,
+                    },
                     base.as_deref(),
                 )
                 .map_err(|_| TreeError::Invalid("could not create the PR branch checkout".into()))
@@ -455,8 +463,10 @@ impl Trees {
         // base. Local state names its ref only: `<branch>`, or `<branch>@<seat>` while a live
         // tree of this host has that (hgl-ai#55), so neither moves the other's HEAD.
         let tracking = format!("refs/remotes/origin/{branch}");
-        let from = if let ImplementBranch::PullRequest { tracking, .. } = source {
-            tracking
+        let from = if let ImplementBranch::PullRequest { head, .. } = source {
+            // Another worktree can fetch while we hold the bridge's clone lock.
+            // Start from the verified commit even if its tracking ref moves.
+            head
         } else if on_remote {
             // A fetch that fails fails the create: the note is held (hgl-ai#89).
             self.git.run(
@@ -497,7 +507,7 @@ impl Trees {
                 },
             )?;
         }
-        let track = if on_remote {
+        let track = if on_remote && matches!(source, ImplementBranch::Discover(_)) {
             "--track"
         } else {
             // So a plain `git push` never targets the base branch.
@@ -513,6 +523,10 @@ impl Trees {
             from.as_ref(),
         ];
         self.git.run(clone, args)?;
+        if let ImplementBranch::PullRequest { tracking, .. } = source {
+            self.git
+                .run(&src, ["branch", &format!("--set-upstream-to={tracking}")])?;
+        }
         let local_branch = (own != branch).then_some(own);
         let start = self.rev(&src, "HEAD")?;
         let main = self.rev(clone, &base_ref).ok();
