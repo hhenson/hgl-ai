@@ -502,6 +502,34 @@ mod tests {
         assert!(matches!(&m, Merge::NoAnswer { stop: None, .. }), "{m:?}");
     }
 
+    /// GitHub's text in a line is bounded and cut on a character, never at a byte: a 409
+    /// body naming a long non-ASCII head and method, a long refusal message.
+    #[tokio::test]
+    async fn answers_shown_are_bounded() {
+        let body = format!(
+            "{{\"details\":{{\"uuid\":\"u-9\",\"expected_head_sha\":\"{}\",\"merge_method\":\"{}\"}}}}",
+            "é".repeat(300),
+            "ü".repeat(500)
+        );
+        let gh = refused(FakeGh::default(), PUT, &body, "gh: busy (HTTP 409)");
+        match run(&gh, MS).await {
+            Merge::Refused { why, stop: None } => {
+                assert!(why.chars().count() < 400, "{why}");
+                assert!(
+                    why.contains("éééééééé,") || why.contains("head éééééééé"),
+                    "{why}"
+                );
+            }
+            m => panic!("{m:?}"),
+        }
+        let long = format!("gh: {} (HTTP 422)", "ø".repeat(5000));
+        let gh = FakeGh::default().fail(PUT, &long);
+        match run(&gh, MS).await {
+            Merge::Refused { why, .. } => assert!(why.chars().count() <= SHOWN + 3, "{why}"),
+            m => panic!("{m:?}"),
+        }
+    }
+
     #[test]
     fn the_http_status_read() {
         assert_eq!(http_status("gh: Not Found (HTTP 404)"), Some(404));
