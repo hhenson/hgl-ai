@@ -74,8 +74,11 @@ impl Bus {
         let Some(latest) = live_entry(store, key).await? else {
             return Ok(Vec::new());
         };
+        if self.uses_local_nkey_api() {
+            return history_by_sequence(store, key, latest.revision).await;
+        }
         let mut out = Vec::new();
-        let read = kv_read::read(self, store, key, DeliverPolicy::All, false, |m| {
+        kv_read::read(self, store, key, DeliverPolicy::All, false, |m| {
             if kv_read::is_put(m.headers.as_ref()) {
                 let info = m
                     .info()
@@ -88,13 +91,7 @@ impl Bus {
             }
             Ok(())
         })
-        .await;
-        match read {
-            Err(e) if self.legacy_kv_pull_denied(&e) => {
-                return legacy_history(store, key, latest.revision).await;
-            }
-            other => other?,
-        }
+        .await?;
         Ok(out)
     }
 
@@ -204,8 +201,8 @@ impl Bus {
     }
 }
 
-/// Older single-account grants allow reads by sequence but no KV pulls.
-async fn legacy_history(store: &kv::Store, key: &str, latest: u64) -> Result<Vec<BuildEntry>> {
+/// Read through the sequence API available under deployed single-account NKey grants.
+async fn history_by_sequence(store: &kv::Store, key: &str, latest: u64) -> Result<Vec<BuildEntry>> {
     let subject = format!("{}{key}", store.prefix);
     let mut out = Vec::new();
     let mut next = 1;
