@@ -143,6 +143,8 @@ branch_prefix = "codex/"
 wrapper = "hgl-project"
 clone_url = "https://github.com/{owner}/{repo}.git"   # default
 controller = "controller"              # default; the seat that gets the bridge's and coordinator's notes
+# note_authors = ["<fleet login>"]     # logins whose Ready/Approved/Sent back/Blocked/Landed comments
+                                       # count; `owner` always does, nobody else (default: owner only)
 
 # hgl_spec and hgl_core always go to the controller. List additional spec repos here.
 # spec_repos = ["another-spec"]
@@ -160,6 +162,8 @@ relax_required = ["lint", "test (ubuntu-latest)", "cpp (plain, runtime and core)
 
 [github.gate.hgl-ai]
 checks = ["lint", "lint (macos-latest)", "test (ubuntu-latest)", "test (macos-latest)"]
+# coordinator_lands = true             # explicit opt-in, default false in every repository;
+                                       # refused for hgl_spec, hgl_core in any case (owner merges)
 # tier3_paths defaults to the built-in hgl-ai prefix list. Set it to replace that list.
 # tier3_new_exceptions = ["crates/gh/tests/example.rs"]  # clear an exact new path
 
