@@ -74,6 +74,107 @@ pub async fn predict(url: &str, head: &str, ahead: &str) -> Result<Prediction> {
     }
 }
 
+/// Predict a whole ordered train in one scratch repository. Clean merges become
+/// synthetic commits so the next car is merged against the complete predicted history.
+pub async fn predict_chain(
+    url: &str,
+    main: &str,
+    cars: &[(u64, String)],
+) -> Result<Vec<(u64, Prediction)>> {
+    hgl_ai_proto::check_head(main).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    for (_, head) in cars {
+        hgl_ai_proto::check_head(head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    }
+    let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
+    let path = dir.path();
+    success(
+        path,
+        &[
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            "--object-format=sha1",
+        ],
+        None,
+    )
+    .await?;
+    let mut args = vec![
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-auto-gc",
+        "--",
+        url,
+        main,
+    ];
+    args.extend(cars.iter().map(|(_, head)| head.as_str()));
+    success(path, &args, None).await?;
+    let mut ahead = main.to_string();
+    let mut output = Vec::new();
+    for (pr, head) in cars {
+        match run(path, &["merge-base", "--is-ancestor", &ahead, head], None)
+            .await?
+            .status
+            .code()
+        {
+            Some(0) => {
+                output.push((*pr, Prediction::Contained));
+                ahead = head.clone();
+                continue;
+            }
+            Some(1) => (),
+            _ => return Err(Error::Invalid("git merge-base failed".into())),
+        }
+        let merged = run(
+            path,
+            &["merge-tree", "--write-tree", head, &ahead],
+            Some(head),
+        )
+        .await?;
+        match merged.status.code() {
+            Some(1) => {
+                output.push((*pr, Prediction::Conflict));
+                break;
+            }
+            Some(0) => (),
+            _ => return Err(Error::Invalid("git merge-tree failed".into())),
+        }
+        let stdout = String::from_utf8(merged.stdout)
+            .map_err(|_| Error::Invalid("git merge-tree gave invalid output".into()))?;
+        let tree = stdout.lines().next().unwrap_or_default();
+        hgl_ai_proto::check_head(tree)
+            .map_err(|_| Error::Invalid("invalid merge tree ID".into()))?;
+        let commit = run(
+            path,
+            &[
+                "commit-tree",
+                tree,
+                "-p",
+                head,
+                "-p",
+                &ahead,
+                "-m",
+                "train dry-run",
+            ],
+            None,
+        )
+        .await?;
+        if !commit.status.success() {
+            return Err(Error::Invalid("git commit-tree failed".into()));
+        }
+        let text = String::from_utf8(commit.stdout)
+            .map_err(|_| Error::Invalid("git commit-tree gave invalid output".into()))?;
+        let synthetic = text.trim();
+        hgl_ai_proto::check_head(synthetic)
+            .map_err(|_| Error::Invalid("invalid synthetic commit ID".into()))?;
+        output.push((*pr, Prediction::Clean(tree.to_string())));
+        ahead = synthetic.to_string();
+    }
+    Ok(output)
+}
+
 /// A merge-only author response retains own, contains the requested predecessor,
 /// and introduces no non-merge commits outside that predecessor's history.
 pub async fn author_merge_valid(url: &str, own: &str, head: &str, ahead: &str) -> Result<bool> {
@@ -323,6 +424,14 @@ async fn run(path: &Path, args: &[&str], source: Option<&str>) -> Result<Output>
     if let Some(source) = source {
         cmd.arg(format!("--attr-source={source}"));
     }
+    if args[0] == "commit-tree" {
+        cmd.env("GIT_AUTHOR_NAME", "Train dry-run")
+            .env("GIT_AUTHOR_EMAIL", "train@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Train dry-run")
+            .env("GIT_COMMITTER_EMAIL", "train@example.invalid")
+            .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z");
+    }
     tokio::time::timeout(Duration::from_secs(60), cmd.args(args).output())
         .await
         .map_err(|_| Error::Invalid(format!("git {} timed out", args[0])))?
@@ -473,5 +582,27 @@ mod tests {
         assert!(!author_merge_valid(url, &own, &own, &ahead).await.unwrap());
         let extra = repo.commit("extra", "extra");
         assert!(!author_merge_valid(url, &own, &extra, &ahead).await.unwrap());
+    }
+    #[tokio::test]
+    async fn dry_run_predicts_conflict_against_synthetic_car_ahead() {
+        let repo = Repo(tempfile::tempdir().unwrap());
+        repo.git(&["init", "-q", "--template=", "-b", "main"]);
+        let base = repo.commit("shared", "base\n");
+        repo.git(&["switch", "-qc", "one"]);
+        let one = repo.commit("shared", "one\n");
+        repo.git(&["switch", "-q", "main"]);
+        repo.git(&["switch", "-qc", "two", &base]);
+        let two = repo.commit("shared", "two\n");
+        repo.git(&["switch", "-q", "main"]);
+        let main = repo.commit("main", "main\n");
+        let planned = predict_chain(
+            repo.0.path().to_str().unwrap(),
+            &main,
+            &[(1, one), (2, two)],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(&planned[0], (1, Prediction::Clean(_))));
+        assert_eq!(planned[1], (2, Prediction::Conflict));
     }
 }

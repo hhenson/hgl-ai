@@ -1400,45 +1400,39 @@ pub async fn step<G: crate::exec::Gh>(
             lines.push(format!("#{}: pending {:?}", p.pr, p.op));
             return Ok(lines);
         }
-        let mut ahead = gate::main_head(gh, settings, repo).await?;
+        let main = gate::main_head(gh, settings, repo).await?;
+        let mut cars = Vec::new();
         for car in snapshot.train.cars {
             let pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
             if pr.head != car.head || pr.state != "open" || pr.draft {
                 lines.push(format!("#{}: head or state changed", car.pr));
                 break;
             }
-            if car.rebuild {
-                lines.push(format!(
-                    "#{}: {}",
-                    car.pr,
-                    if car.unproven {
-                        "would rebuild on top"
-                    } else {
-                        "requires guarded reset"
-                    }
-                ));
-                break;
-            }
             if car.asked.is_some() {
                 lines.push(format!("#{}: waiting for author", car.pr));
                 break;
             }
-            let pred = history::predict(url, &car.head, &ahead).await?;
-            match pred {
-                history::Prediction::Contained => lines.push(format!("#{}: built", car.pr)),
-                history::Prediction::Clean(_) => {
-                    lines.push(format!(
-                        "#{}: would merge; following heads depend on its result",
-                        car.pr
-                    ));
+            let head = if car.rebuild && !car.unproven {
+                if !history::reset_proven(url, &car.own, &car.head, &car.tool_merges).await? {
+                    lines.push(format!("#{}: reset provenance not proven", car.pr));
                     break;
                 }
-                history::Prediction::Conflict => {
-                    lines.push(format!("#{}: would send merge-only request", car.pr));
-                    break;
+                lines.push(format!("#{}: would reset", car.pr));
+                car.own
+            } else {
+                if car.rebuild {
+                    lines.push(format!("#{}: would rebuild on top", car.pr));
                 }
-            }
-            ahead = car.head;
+                car.head
+            };
+            cars.push((car.pr, head));
+        }
+        for (pr, prediction) in history::predict_chain(url, &main, &cars).await? {
+            lines.push(match prediction {
+                history::Prediction::Contained => format!("#{pr}: built"),
+                history::Prediction::Clean(_) => format!("#{pr}: would make clean merge"),
+                history::Prediction::Conflict => format!("#{pr}: would send merge-only request"),
+            });
         }
         return Ok(lines);
     }
