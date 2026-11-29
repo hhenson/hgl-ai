@@ -317,6 +317,9 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
     assert_eq!(l.outcome.kind(), crate::gate::Kind::Partial);
     assert!(!l.outcome.satisfied(), "exit 3");
     assert_eq!(l.outcome.merge_commit(), Some(MERGE));
+    // r5's finding 1 on #252: the gate approved the head it merged; a step after the
+    // merge failing keeps that.
+    assert!(l.outcome.approved(), "{}", l.outcome.line);
     assert!(
         l.outcome.line.starts_with(&format!(
             "alpha #7 is merged at {}, but the comment is not done (",
@@ -356,6 +359,8 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
         l.outcome.line
     );
     assert_eq!(l.after, ["commented on alpha#7"]);
+    // A resume at entry is not the gate's: unapproved.
+    assert!(!l.outcome.approved(), "{}", l.outcome.line);
     assert_eq!(
         posts(&gh, "issues/7/comments"),
         2,
@@ -1938,4 +1943,94 @@ async fn record_exists_reports_any_landing_record() {
     );
     b.state_del(&key).await.unwrap();
     assert!(!exists(7).await.unwrap(), "deleted");
+}
+
+/// Replaces alpha #7's landing record with an intent at `other` (a second JetStream
+/// client) when the merge request is sent.
+struct RecordRace {
+    gh: FakeGh,
+    bus: Bus,
+    other: String,
+    raced: std::sync::atomic::AtomicBool,
+}
+
+impl crate::exec::Gh for RecordRace {
+    async fn exec(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+    ) -> crate::Result<crate::exec::Output> {
+        if args.join(" ").contains("merge-async --input")
+            && !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            put_alpha_record(&self.bus, &crate::progress::Progress::intent(&self.other)).await;
+        }
+        self.gh.exec(args, stdin).await
+    }
+}
+
+/// r5's finding 2 on #252: the record replaced by one for head B during the merge request
+/// for A, then the read back failing. The verdict names B, which never passed the gate:
+/// PARTIAL about B, not approved.
+#[tokio::test]
+async fn a_record_replaced_during_the_merge_is_not_approved() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins = vec![];
+    let other = "b".repeat(40);
+    let gh = RecordRace {
+        gh: merge_once_gh(|g| g.push_fail_once("pulls/7", "gh: Server Error (HTTP 502)")),
+        bus: bus(&h).await,
+        other: other.clone(),
+        raced: Default::default(),
+    };
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default())
+        .await
+        .unwrap();
+    assert!(
+        gh.raced.load(std::sync::atomic::Ordering::SeqCst),
+        "the race ran"
+    );
+    assert_eq!(
+        (l.outcome.kind(), l.outcome.head()),
+        (crate::gate::Kind::Partial, other.as_str()),
+        "{}",
+        l.outcome.line
+    );
+    assert!(!l.outcome.approved(), "{}", l.outcome.line);
+}
+
+/// r5's finding 5 on #252: a merged read for #8 at the asked head, answering the read of
+/// #7, is a failed read: nothing recorded as #7's landing.
+#[tokio::test]
+async fn a_read_naming_another_pull_request_records_no_landing() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins = vec![];
+    let eight = fixture("pr-merged.json").replace("\"number\": 7", "\"number\": 8");
+    assert_ne!(eight, fixture("pr-merged.json"), "the fixture's form");
+    let gh = merge_once_gh(|g| g.on("pulls/7", &eight));
+    let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default()).await;
+    assert!(
+        r.as_ref().is_err() || r.as_ref().is_ok_and(|l| !l.outcome.is_landed()),
+        "{r:?}"
+    );
+    assert!(
+        b.state_get(state::KEY_LANDED).await.unwrap().is_none(),
+        "no landed.log line"
+    );
+    // The entry read naming #8: no merge request at all.
+    let gh = FakeGh::default().on("pulls/7", &eight);
+    let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default()).await;
+    assert!(
+        r.as_ref().is_err_and(|e| e.to_string().contains("got #8")),
+        "{r:?}"
+    );
+    assert_eq!(posts(&gh, "merge-async"), 0);
 }

@@ -71,6 +71,18 @@ fn resp(what: &str, msg: &str) -> Error {
     }
 }
 
+/// The values of `mergeable_state` GitHub defines; any other is a failed read.
+const MERGEABLE_STATES: [&str; 8] = [
+    "behind",
+    "blocked",
+    "clean",
+    "dirty",
+    "draft",
+    "has_hooks",
+    "unknown",
+    "unstable",
+];
+
 impl Pr {
     /// A pull request read, parsed (hgl-ai#123, the fencing design's section 5): built only
     /// when every field a verdict uses is present and well formed. `state` is `open` or
@@ -110,11 +122,31 @@ impl Pr {
         };
         let branch = nonempty(&["head", "ref"], "head.ref")?;
         let base = nonempty(&["base", "ref"], "base.ref")?;
+        // Present, and null or 40 hex: an absent member is a failed read, not "no merge
+        // commit" (r5's finding 3 on #252).
         let merge_commit = match v.get("merge_commit_sha") {
-            None | Some(Value::Null) => None,
+            Some(Value::Null) => None,
             Some(Value::String(m)) if hgl_ai_proto::check_head(m).is_ok() => Some(m.clone()),
+            None => return Err(bad("no merge_commit_sha")),
             Some(_) => return Err(bad("merge_commit_sha neither null nor 40 hex")),
         };
+        // The fields the gate decides on, never defaulted (r5's finding 4 on #252): `draft`
+        // a boolean, `mergeable` a boolean or null (not computed yet), `mergeable_state` one
+        // of GitHub's values (`unknown` is the pending one).
+        let draft = v
+            .get("draft")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| bad("no draft boolean"))?;
+        let mergeable = match v.get("mergeable") {
+            Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            None => return Err(bad("no mergeable")),
+            Some(_) => return Err(bad("mergeable neither null nor a boolean")),
+        };
+        let mergeable_state = s(&["mergeable_state"])
+            .filter(|m| MERGEABLE_STATES.contains(&m.as_str()))
+            .ok_or_else(|| bad("no mergeable_state GitHub defines"))?
+            .to_ascii_uppercase();
         Ok(Pr {
             number: v
                 .get("number")
@@ -122,14 +154,12 @@ impl Pr {
                 .ok_or_else(|| bad("no number"))?,
             state,
             merged,
-            mergeable_state: s(&["mergeable_state"])
-                .unwrap_or_else(|| "unknown".into())
-                .to_ascii_uppercase(),
-            mergeable: v.get("mergeable").and_then(Value::as_bool),
+            mergeable_state,
+            mergeable,
             head,
             branch,
             base,
-            draft: v.get("draft").and_then(Value::as_bool).unwrap_or(false),
+            draft,
             title: s(&["title"]).unwrap_or_default(),
             merge_commit,
             url: s(&["html_url"]).unwrap_or_default(),
@@ -567,6 +597,12 @@ impl Outcome {
     pub(crate) fn approve(mut self) -> Outcome {
         self.approved = true;
         self
+    }
+
+    /// [`Outcome::approve`] when `yes`: a `PARTIAL` after an approved merge keeps the
+    /// approval (r5's finding 1 on #252); an unapproved outcome stays unapproved.
+    pub(crate) fn approve_if(self, yes: bool) -> Outcome {
+        if yes { self.approve() } else { self }
     }
 
     /// Whether the gate got past the bot, the threads and the receipt (ROLE-11) at
@@ -1194,8 +1230,18 @@ pub fn unresolved_threads(pages: &[Value]) -> u64 {
 }
 
 /// The pull request as `pulls/N` gives it.
+/// A read naming another pull request is a failed read, never evidence about this one
+/// (r5's finding 5 on #252).
 pub async fn fetch_pr<G: Gh>(gh: &G, s: &Settings, repo: &str, number: u64) -> Result<Pr> {
-    Pr::from_rest(&exec::get(gh, &format!("repos/{}/pulls/{number}", s.full(repo))).await?)
+    let pr =
+        Pr::from_rest(&exec::get(gh, &format!("repos/{}/pulls/{number}", s.full(repo))).await?)?;
+    if pr.number != number {
+        return Err(resp(
+            "pull request",
+            &format!("read #{number}, got #{}", pr.number),
+        ));
+    }
+    Ok(pr)
 }
 
 /// How many times, and how far apart, a merge GitHub reported done is looked for on the
@@ -1611,7 +1657,13 @@ pub async fn evaluate<G: Gh>(
                     }
                 }
                 .await;
-                return r.map(Outcome::approve);
+                // Approved only about the head that passed: a verdict on another (a record
+                // replaced during the merge, r5's finding 2 on #252) is not.
+                let passed = f.pr.head.clone();
+                return r.map(|o| {
+                    let same = o.head() == passed;
+                    o.approve_if(same)
+                });
             }
         }
     }
@@ -1724,6 +1776,11 @@ mod tests {
                 &["head", "sha"],
                 &["head", "ref"],
                 &["base", "ref"],
+                // r5's findings 3 and 4 on #252: no member defaults.
+                &["merge_commit_sha"],
+                &["draft"],
+                &["mergeable"],
+                &["mergeable_state"],
             ] {
                 let v = edit(name, &|v| drop(v, path));
                 assert!(Pr::from_rest(&v).is_err(), "{name} without {path:?}");
@@ -1736,17 +1793,27 @@ mod tests {
                 (&["base", "ref"], Value::from("")),
                 (&["merge_commit_sha"], Value::from("")),
                 (&["merge_commit_sha"], Value::from(7)),
+                (&["draft"], Value::from("true")),
+                (&["draft"], Value::Null),
+                (&["mergeable"], Value::from("false")),
+                (&["mergeable"], Value::from(1)),
+                (&["mergeable_state"], Value::from("")),
+                (&["mergeable_state"], Value::from("CLEAN")),
+                (&["mergeable_state"], Value::from("whatever")),
+                (&["mergeable_state"], Value::Null),
             ] {
                 let v = edit(name, &|v| set(v, path, to.clone()));
                 assert!(Pr::from_rest(&v).is_err(), "{name} with {path:?} = {to}");
             }
-            // A merge commit not given yet, or null: no merge commit.
-            for v in [
-                edit(name, &|v| drop(v, &["merge_commit_sha"])),
-                edit(name, &|v| set(v, &["merge_commit_sha"], Value::Null)),
-            ] {
-                assert_eq!(Pr::from_rest(&v).unwrap().merge_commit, None, "{name}");
-            }
+            // An explicit null: no merge commit; `mergeable` null: not computed yet.
+            let v = edit(name, &|v| set(v, &["merge_commit_sha"], Value::Null));
+            assert_eq!(Pr::from_rest(&v).unwrap().merge_commit, None, "{name}");
+            let v = edit(name, &|v| {
+                set(v, &["mergeable"], Value::Null);
+                set(v, &["mergeable_state"], "unknown".into());
+            });
+            let p = Pr::from_rest(&v).unwrap();
+            assert_eq!((p.mergeable, p.mergeable_state.as_str()), (None, "UNKNOWN"));
         }
         // Merged but open: the answer disagrees with itself.
         let v = edit("pr-merged.json", &|v| set(v, &["state"], "open".into()));
