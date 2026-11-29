@@ -58,3 +58,32 @@ async fn intervening_push_is_refused_and_foreign_ready_is_ignored() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn sensitive_pr_text_is_reported_without_echoing_it() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let value = serde_json::json!({"reason":"test", "rules":[
+        {"id":"PC-4","status":"active","kind":"mechanical","catches":"x","check":"x","applies":["*"],"ask":"x","example":"x","sources":["x"]}
+    ]}).to_string();
+    b.precheck_rules_set(&value, 0).await.unwrap();
+    let mut s = settings();
+    s.owner = "owner".into();
+    s.repos = vec!["alpha".into()];
+    let mut pull: serde_json::Value = serde_json::from_str(&fixture("pr-open.json")).unwrap();
+    let secret = format!("ghp_{}", "a".repeat(36));
+    pull["title"] = secret.as_str().into();
+    let gh = FakeGh::default()
+        .on("Accept: application/vnd.github.v3.diff", "")
+        .on("issues/7/comments", "[]")
+        .on(
+            "git/ref/heads/main",
+            "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}",
+        )
+        .on("pulls/7", &pull.to_string());
+    let result = crate::precheck::evaluate(&gh, &s, &b, "alpha", 7, HEAD)
+        .await
+        .unwrap();
+    assert_eq!(result.findings[0].rule, "PC-4");
+    assert!(!serde_json::to_string(&result).unwrap().contains(&secret));
+}

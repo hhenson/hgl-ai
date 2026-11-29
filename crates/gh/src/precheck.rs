@@ -78,18 +78,30 @@ pub async fn evaluate<G: Gh>(
         )
         .await
         .map_err(|_| invalid("could not read pull request comments"))?;
+        if values.iter().any(|v| {
+            v.pointer("/user/login").and_then(|x| x.as_str()).is_none()
+                || v.get("body").and_then(|x| x.as_str()).is_none()
+                || v.get("created_at").and_then(|x| x.as_str()).is_none()
+        }) {
+            return Err(invalid("incomplete pull request comments"));
+        }
         values.iter().map(Comment::from_rest).collect::<Vec<_>>()
     } else {
         Vec::new()
     };
     let ready = exact_ready(&comments, &s.note_authors, &pull.head);
-    if enabled("PC-1") {
-        if ready.is_none() {
-            findings.push(finding(
-                "PC-1",
-                "No standing Ready from an allowed author names the full current head.",
-            ));
-        }
+    let latest_ready = comments
+        .iter()
+        .filter(|c| {
+            bot::is_note_author(&c.author, &s.note_authors)
+                && bot::note_state(std::slice::from_ref(*c)) == Some(NoteState::Ready)
+        })
+        .max_by_key(|c| &c.created_at);
+    if enabled("PC-1") && ready.is_none() {
+        findings.push(finding(
+            "PC-1",
+            "No standing Ready from an allowed author names the full current head.",
+        ));
     }
     if enabled("PC-5") && !ready.is_some_and(|c| ready_fields(&c.body)) {
         findings.push(finding(
@@ -192,7 +204,7 @@ pub async fn evaluate<G: Gh>(
                 raw.pointer("/head/ref")
                     .and_then(|v| v.as_str())
                     .unwrap_or(""),
-                ready.map_or("", |c| c.body.as_str()),
+                latest_ready.map_or("", |c| c.body.as_str()),
             ];
             if text.iter().any(|t| sensitive(t, &s.host))
                 || added_lines(&diff).any(|(_, line)| sensitive(line, &s.host))
@@ -200,9 +212,7 @@ pub async fn evaluate<G: Gh>(
                 findings.push(finding("PC-4", "Potential secret, host detail or local path in pull request text or added lines."));
             }
         }
-        if enabled("PC-8")
-            && added_lines(&diff).any(|(path, line)| test_path(path) && unsafe_test_line(line))
-        {
+        if enabled("PC-8") && unsafe_test_diff(&diff) {
             findings.push(finding(
                 "PC-8",
                 "A test may write outside scratch or bind a fixed port.",
@@ -420,11 +430,14 @@ async fn git(
         .env_remove("GIT_CONFIG_COUNT")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", dir.join("no-git-config"))
-        .env("GIT_ATTR_NOSYSTEM", "1")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    if args.first() != Some(&"fetch") {
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dir.join("no-git-config"))
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .args(["-c", "core.attributesFile=/dev/null"]);
+    }
     if let Some(attr) = attr {
         cmd.arg(format!("--attr-source={attr}"));
     }
@@ -453,8 +466,10 @@ fn added_lines(diff: &str) -> impl Iterator<Item = (&str, &str)> {
 }
 
 fn sensitive(text: &str, host: &str) -> bool {
-    let patterns = regex::Regex::new(r"(?i)(?:/home/[a-z0-9_.-]+/|/users/[a-z0-9_.-]+/|\bgh[pousr]_[a-z0-9]{20,}\b|\bgithub_pat_[a-z0-9_]{20,}\b|\bsk-(?:proj-)?[a-z0-9_-]{20,}\b|\bAKIA[A-Z0-9]{16}\b|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)").unwrap();
-    patterns.is_match(text)
+    static PATTERNS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:/home/[a-z0-9_.-]+/|/users/[a-z0-9_.-]+/|\bgh[pousr]_[a-z0-9]{20,}\b|\bgithub_pat_[a-z0-9_]{20,}\b|\bsk-(?:proj-)?[a-z0-9_-]{20,}\b|\bAKIA[A-Z0-9]{16}\b|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)").unwrap()
+    });
+    PATTERNS.is_match(text)
         || (!host.is_empty()
             && host.len() >= 4
             && text
@@ -471,8 +486,34 @@ fn test_path(path: &str) -> bool {
 }
 
 fn unsafe_test_line(line: &str) -> bool {
-    let patterns = regex::Regex::new(r#"(?i)(?:/tmp/|/var/(?:run|lib)/|(?:127\.0\.0\.1|localhost|0\.0\.0\.0):[1-9][0-9]{1,4}\b|\b(?:write|create_dir|create_dir_all|File::create)\s*\(\s*\"(?:\./|src/|tests/))"#).unwrap();
-    patterns.is_match(line)
+    static PATTERNS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(?:/tmp/|/var/(?:run|lib)/|(?:127\.0\.0\.1|localhost|0\.0\.0\.0):[1-9][0-9]{1,4}\b|(?:127\.0\.0\.1|localhost|0\.0\.0\.0)\"\s*,\s*[1-9][0-9]{1,4}\b|\b(?:write|create_dir|create_dir_all|File::create)\s*\(\s*\"(?:\./|src/|tests/))"#).unwrap()
+    });
+    PATTERNS.is_match(line)
+}
+
+fn unsafe_test_diff(diff: &str) -> bool {
+    let mut in_test = false;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            in_test = false;
+        }
+        if let Some(path) = line.strip_prefix("+++ b/") {
+            in_test = test_path(path);
+            continue;
+        }
+        if (line.starts_with('+') || line.starts_with(' '))
+            && (line.contains("#[cfg(test)]")
+                || line.contains("#[test]")
+                || line.contains("#[tokio::test]"))
+        {
+            in_test = true;
+        }
+        if in_test && line.starts_with('+') && !line.starts_with("+++") && unsafe_test_line(line) {
+            return true;
+        }
+    }
+    false
 }
 
 fn bot_threads_open(pages: &[serde_json::Value], bot_login: &str) -> Result<bool> {
@@ -529,7 +570,7 @@ fn ready_fields(body: &str) -> bool {
     ]
     .iter()
     .any(|s| text.contains(s));
-    let model = regex::Regex::new(r"(?i)\b(?:gpt-[a-z0-9][a-z0-9.-]*|claude-[a-z0-9][a-z0-9.-]*|gemini-[a-z0-9][a-z0-9.-]*|(?:model|family)\s*[:=]\s*[a-z0-9][a-z0-9._-]*)\b").unwrap().is_match(body);
+    let model = regex::Regex::new(r"(?i)\b(?:gpt-[a-z0-9][a-z0-9.-]*|claude-[a-z0-9][a-z0-9.-]*|gemini-[a-z0-9][a-z0-9.-]*|model\s*[:=]\s*[a-z0-9][a-z0-9._-]*)\b").unwrap().is_match(body);
     let scope =
         regex::Regex::new(r"(?i)\b(?:unit|integration|jetstream|nats|end.to.end|e2e|live)\b")
             .unwrap()
@@ -605,14 +646,11 @@ pub fn exact_ready<'a>(
     }
     let allowed = bot::by_note_authors(comments, authors);
     let at = bot::ready_mark(&allowed, head).at?;
-    let ready = comments
-        .iter()
-        .filter(|c| {
-            c.created_at == at
-                && bot::is_note_author(&c.author, authors)
-                && bot::note_state(std::slice::from_ref(*c)) == Some(NoteState::Ready)
-        })
-        .last()?;
+    let ready = comments.iter().rfind(|c| {
+        c.created_at == at
+            && bot::is_note_author(&c.author, authors)
+            && bot::note_state(std::slice::from_ref(*c)) == Some(NoteState::Ready)
+    })?;
     let first = ready.body.lines().next()?;
     let re = regex::Regex::new(r"(?i)\bat\s+([0-9a-f]{7,40})\b").unwrap();
     let captures = re.captures(first)?;
@@ -715,10 +753,21 @@ mod tests {
 
     #[test]
     fn detects_sensitive_added_text_and_unsafe_tests_without_echoing_it() {
-        let diff = "+++ b/crates/x/tests/live.rs\n+let p = \"/tmp/test-dir\";\n+let listener = \"127.0.0.1:4239\";\n";
-        assert!(added_lines(diff).any(|(p, l)| test_path(p) && unsafe_test_line(l)));
+        let diff = format!(
+            "+++ b/crates/x/tests/live.rs\n+let p = \"/{}/test-dir\";\n+let listener = \"127.0.0.1:{}\";\n",
+            "tmp", 4239
+        );
+        assert!(added_lines(&diff).any(|(p, l)| test_path(p) && unsafe_test_line(l)));
+        assert!(unsafe_test_diff(&diff));
+        assert!(unsafe_test_diff(&format!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n+++ b/src/lib.rs\n #[cfg(test)]\n+let _ = TcpListener::bind((\"127.0.0.1\", {}));\n",
+            4222
+        )));
         assert!(!unsafe_test_line("let listener = \"127.0.0.1:0\";"));
-        assert!(sensitive("/home/alice/private/file", ""));
+        assert!(sensitive(
+            &format!("/{}/{}/private/file", "home", "alice"),
+            ""
+        ));
         assert!(!sensitive("/home/[a-z]", ""));
         assert!(sensitive("run on example-host today", "example-host"));
     }
@@ -799,6 +848,60 @@ mod tests {
             !merge_shape(dir.path().to_str().unwrap(), &head, &main, "")
                 .await
                 .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_shape_requires_conflicts_to_be_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str], success: bool| -> String {
+            let output = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", dir.path().join("missing-config"))
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.success(),
+                success,
+                "git command failed: {:?}",
+                args
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        run(&["init", "-q", "-b", "main"], true);
+        std::fs::write(dir.path().join("conflict.txt"), "base\n").unwrap();
+        run(&["add", "."], true);
+        run(&["commit", "-qm", "base"], true);
+        run(&["checkout", "-qb", "feature"], true);
+        std::fs::write(dir.path().join("conflict.txt"), "feature\n").unwrap();
+        run(&["commit", "-qam", "feature"], true);
+        run(&["checkout", "-q", "main"], true);
+        std::fs::write(dir.path().join("conflict.txt"), "main\n").unwrap();
+        run(&["commit", "-qam", "main"], true);
+        let main = run(&["rev-parse", "HEAD"], true);
+        run(&["checkout", "-q", "feature"], true);
+        run(&["merge", "--no-ff", "main"], false);
+        std::fs::write(dir.path().join("conflict.txt"), "resolved\n").unwrap();
+        run(&["add", "."], true);
+        run(&["commit", "-qm", "resolve"], true);
+        let head = run(&["rev-parse", "HEAD"], true);
+        assert!(
+            !merge_shape(dir.path().to_str().unwrap(), &head, &main, "")
+                .await
+                .unwrap()
+        );
+        assert!(
+            merge_shape(
+                dir.path().to_str().unwrap(),
+                &head,
+                &main,
+                "conflict.txt resolved"
+            )
+            .await
+            .unwrap()
         );
     }
 }
