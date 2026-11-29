@@ -151,24 +151,29 @@ On the hub, `hgl-ai doctor` shows the latest check. The check does not pull or a
 `/telemetry`, a page of its own (React, TypeScript, AG Grid; docs/design.md §1) that
 reads the hub itself: it watches the telemetry buckets over the hub's WebSocket
 listener, at `<console url>/nats` on the console's own origin, as the hub user
-`viewer`. `viewer` reads those six buckets (of `HGL_STATE`, only the keys the page
-shows) and nothing else, and sees no other client's replies. Its subject permissions
-are read-only, but replies are not enforced until hgl-ai#141 (docs/install.md,
+`viewer`. `viewer` reads five buckets, `HGL_HOSTS`, `HGL_STATE` (only the keys the page
+shows), `HGL_METRICS`, `HGL_BUILD` and `HGL_USAGE`, and nothing else (not `HGL_TREES`:
+its records hold paths), and sees no other client's replies. The page shows no titles
+but one exception: an issue or pull request is `repo #N` and a link to it on GitHub
+(`[github] owner`, from `GET /api/session`), save on the Queue tab, which still shows the
+titles `backlog` stores, those of private repositories included, as before this page
+(titles of public repositories only follow in hgl-ai#173). The header names
+the user by handle only. Its subject permissions are read-only, but replies are not enforced until hgl-ai#141 (docs/install.md,
 docs/design.md §9). The console hands its credential to a signed-in page
 (`GET /api/viewer`), which keeps it in memory only. A tab per area; the selected tab
 is the URL fragment (`/telemetry#prs`):
 
 | Tab | Shows | Source |
 | --- | --- | --- |
-| Hosts and seats | live hosts: seat, role, runtime, model, memory cap, free disk | `HGL_HOSTS` |
-| Tasks | seat, issue, implement or review, stage (assigned, working, ready, review, sendback, approved, blocked), last note, host, age, stale | `HGL_TREES`, `HGL_STATE/tasks` |
-| Pull requests | head, state, bot, threads, checks; when read | `HGL_STATE/prs` |
-| Queue | claimable issues in order, priority first | `HGL_STATE/backlog` |
-| Backlog | open issues by label and repository; open, opened, closed and net per day (burndown, 14 days) | `HGL_STATE/backlog`, `HGL_METRICS` |
-| Landings | the newest 50 | `HGL_STATE/landed.log` |
-| Fleet | `mode`, `hold`, stale trees, open questions by priority | `HGL_STATE`, `HGL_TREES`, `GET /api/session` |
+| Hosts and seats | live hosts: seat, what it does now (idle, or the task of its running turn), role, runtime, model, memory cap, free disk | `HGL_HOSTS`, `HGL_STATE/tasks` |
+| Tasks | issue, seat, implement or review, stage (assigned, in progress, ready, in review, sent back, approved, blocked, done), whether a turn runs now, the seat's last note and when, tree age, stale | `HGL_STATE/tasks`, `HGL_HOSTS` |
+| Pull requests | number, draft, review bot, unresolved threads, checks passed of all; when read | `HGL_STATE/prs` |
+| Queue | claimable issues in the order work is handed out (`codex-priority`, then `queue_priority`, then oldest), with the titles `backlog` stores (every repository's, private ones too, until hgl-ai#173) | `HGL_STATE/backlog` |
+| Backlog | open issues per repository and label as bars; open, opened, closed and net per day (burndown, 14 days) | `HGL_STATE/backlog`, `HGL_METRICS` |
+| Landings | the newest 50; the merge commit on a row's detail | `HGL_STATE/landed.log` |
+| Fleet | `mode`, `hold`, stale trees, open questions by priority | `HGL_STATE`, `GET /api/session` |
 | Builds | the newest 40 runs; live builders: platform, executor, state, reachable, slots and busy, free disk, toolchains | `HGL_BUILD/run.*`, `HGL_HOSTS/builder.*` |
-| Usage | per login and limit: runtime, host, plan, scope, window, percent used, reset, observed | `HGL_USAGE` |
+| Usage | per login and limit: a bar of percent used, reset, and run-out risk (the window's burn rate so far against the time to reset; "no forecast" early in a window; a reading from a window that has since reset says so); runtime, host, plan, observed | `HGL_USAGE` |
 
 A put or delete in a bucket changes rows, never the page: per table, the rows it
 changes are one grid transaction by row id (the KV key where a key is a row; else a
@@ -188,9 +193,11 @@ repository per day.
   Each class is its own connection, read to its last page.
 - `HGL_METRICS/<repo>.<YYYYMMDD>`: `{repo, date, open, opened, closed, labels,
   taken_at}`, rewritten each backlog round; the day's last write is its sample.
-- A task's stage is its last note's kind: `assign` assigned, `ready` ready, `review` or
-  `receipt` review, `sendback` sendback, `approved`, `blocked`, else working; a
-  reviewer's tree is in review. The coordinator keeps each task's last note in
+- A tree's stage is the kind of its seat's last note about the task (sent, got, or to
+  `all`): `done`, `landed` or `closed` done (a review tree too), else a reviewer's tree
+  is in review; `assign` assigned, `ready` ready, `review` or `receipt` in review,
+  `sendback` sent back, `approved`, `blocked`, else in progress. Whether a turn runs is
+  the seat's `turn` in `HGL_HOSTS` (docs/protocol.md §9), not the tree. The coordinator keeps each task's last note in
   `HGL_STATE/tasks` (docs/protocol.md §8), so the page reads no notes.
 
 ## 4. Storage

@@ -1276,6 +1276,7 @@ mod tests {
                     runtime: Runtime::Agy,
                     family,
                     model: family.to_string(),
+                    turn: None,
                 })
                 .collect(),
             memcap_gb: 64,

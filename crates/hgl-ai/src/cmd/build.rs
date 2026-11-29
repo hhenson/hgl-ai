@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -327,8 +328,15 @@ fn print_summary(ctx: &Ctx, s: &Summary) {
     }
 }
 
+const TERM_SIGNAL: u32 = 1 << libc::SIGTERM;
+const INT_SIGNAL: u32 = 1 << libc::SIGINT;
+const TURN_SIGNALS: u32 = TERM_SIGNAL | INT_SIGNAL;
+const TURN_TERM_WAIT: Duration = Duration::from_millis(250);
+
 #[derive(Default)]
 struct TurnSignal {
+    pending: Arc<AtomicU32>,
+    term_wait: Duration,
     active: Option<String>,
     interrupted: HashSet<String>,
     failed_tests: HashSet<String>,
@@ -336,49 +344,110 @@ struct TurnSignal {
 }
 
 impl TurnSignal {
-    fn progress(&mut self, s: &Summary) {
-        if let Some(step) = s.steps.last() {
-            if step.status == StepStatus::Running {
-                self.active = Some(step.name.clone());
-            } else {
-                if s.tests.failed > self.tests_failed {
-                    self.failed_tests.insert(step.name.clone());
-                }
-                self.tests_failed = s.tests.failed;
-                self.active = None;
+    fn progress(&mut self, s: &Summary) -> bool {
+        let Some(step) = s.steps.last() else {
+            return false;
+        };
+        if step.status == StepStatus::Running {
+            self.active = Some(step.name.clone());
+            return self.record_pending_signal(TURN_SIGNALS);
+        }
+        let mut signalled = self.record_pending_signal(TURN_SIGNALS);
+        let failed_tests = s.tests.failed > self.tests_failed;
+        if failed_tests {
+            self.failed_tests.insert(step.name.clone());
+        }
+        // The child can die before the OS runs our handler. Keep this step active
+        // briefly for matching evidence, since a command can also exit 143 on its own.
+        if !self.term_wait.is_zero()
+            && step.status == StepStatus::Fail
+            && step.exit == Some(128 + libc::SIGTERM)
+            && step.limit.is_none()
+            && step.reason.is_none()
+            && step.errors == 0
+            && !failed_tests
+            && !self.interrupted.contains(&step.name)
+        {
+            self.wait_for_pending_term();
+            signalled |= self.record_pending_signal(TERM_SIGNAL);
+        }
+        self.tests_failed = s.tests.failed;
+        self.active = None;
+        signalled
+    }
+
+    fn wait_for_pending_term(&self) {
+        let until = Instant::now() + self.term_wait;
+        // The driver holds the attribution lock here, but the OS handler only sets bits.
+        while self.pending.load(Ordering::SeqCst) & TERM_SIGNAL == 0 {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
             }
+            std::thread::sleep(remaining.min(Duration::from_millis(5)));
         }
     }
 
-    fn signal(&mut self) {
-        if let Some(step) = &self.active {
+    fn record_pending_signal(&mut self, matching: u32) -> bool {
+        let received = self.pending.swap(0, Ordering::SeqCst);
+        if received & matching != 0
+            && let Some(step) = &self.active
+        {
             self.interrupted.insert(step.clone());
+        }
+        received != 0
+    }
+}
+
+struct TurnSignalHooks(Vec<signal_hook_registry::SigId>);
+
+impl Drop for TurnSignalHooks {
+    fn drop(&mut self) {
+        for hook in self.0.drain(..) {
+            signal_hook_registry::unregister(hook);
         }
     }
 }
 
 /// Cancel on either signal, and keep listening after SIGINT for the turn's SIGTERM.
-fn cancel_on_signal(cancel: Cancel) -> Arc<Mutex<TurnSignal>> {
-    let state = Arc::new(Mutex::new(TurnSignal::default()));
+fn cancel_on_signal(
+    cancel: Cancel,
+    term_wait: Duration,
+) -> std::io::Result<Arc<Mutex<TurnSignal>>> {
     use tokio::signal::unix::{SignalKind, signal};
-    let (Ok(mut term), Ok(mut interrupt)) = (
-        signal(SignalKind::terminate()),
-        signal(SignalKind::interrupt()),
-    ) else {
-        return state;
+    let signals = TurnSignal {
+        term_wait,
+        ..TurnSignal::default()
     };
+    // Register before Tokio so the flag is set before its handler wakes the reactor.
+    let mut hooks = TurnSignalHooks(Vec::new());
+    for sig in [libc::SIGTERM, libc::SIGINT] {
+        let pending = signals.pending.clone();
+        // SAFETY: the handler only performs a lock-free atomic operation.
+        hooks.0.push(unsafe {
+            signal_hook_registry::register(sig, move || {
+                pending.fetch_or(1 << sig, Ordering::SeqCst);
+            })?
+        });
+    }
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let state = Arc::new(Mutex::new(signals));
     let seen = state.clone();
     tokio::spawn(async move {
+        let _hooks = hooks;
         loop {
             tokio::select! {
                 _ = interrupt.recv() => {},
                 _ = term.recv() => {},
             }
-            seen.lock().unwrap_or_else(|e| e.into_inner()).signal();
+            seen.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_pending_signal(TURN_SIGNALS);
             cancel.cancel();
         }
     });
-    state
+    Ok(state)
 }
 
 fn mark_turn_interruption(s: &mut Summary, state: &TurnSignal) {
@@ -455,8 +524,8 @@ fn detach(id: &str, run_dir: &Path, log_root: &Path) -> anyhow::Result<()> {
 async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     // The bridge ends a turn with every process of its slice and every process that
     // carries its marker: a build detached here would end with the turn.
-    if a.detach && a.id.is_none() && std::env::var_os("HGL_AI_TURN").is_some_and(|v| !v.is_empty())
-    {
+    let in_turn = std::env::var_os("HGL_AI_TURN").is_some_and(|v| !v.is_empty());
+    if a.detach && a.id.is_none() && in_turn {
         let p = Platform::current().map_or("linux", Platform::as_str);
         return Err(NotReady(format!(
             "a build detached inside an agent turn ends with the turn; hand it to this \
@@ -569,7 +638,13 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         log_dir: run_dir.clone(),
     };
     let cancel = Cancel::default();
-    let signal_state = cancel_on_signal(cancel.clone());
+    let term_wait = if in_turn {
+        TURN_TERM_WAIT
+    } else {
+        Duration::ZERO
+    };
+    let signal_state =
+        cancel_on_signal(cancel.clone(), term_wait).context("setting up build signal handlers")?;
     let bus = bus.map(Arc::new);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Summary>();
     let fwd = {
@@ -592,10 +667,13 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let progress_state = signal_state.clone();
     let driven = tokio::task::spawn_blocking(move || {
         driver::drive(&exec, &ws, &recipe, &meta, &opts, &c2, &mut |s| {
-            progress_state
+            let interrupted = progress_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .progress(s);
+            if interrupted {
+                c2.cancel();
+            }
             let _ = tx.send(s.clone());
         })
     })
@@ -603,7 +681,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     .context("the build stopped")?;
     let _ = fwd.await;
     let mut s = driven.summary;
-    if std::env::var_os("HGL_AI_TURN").is_some_and(|v| !v.is_empty()) {
+    if in_turn {
         let state = signal_state.lock().unwrap_or_else(|e| e.into_inner());
         mark_turn_interruption(&mut s, &state);
     }
@@ -1261,7 +1339,8 @@ mod tests {
             let mut state = TurnSignal::default();
             s.steps.push(signal_step("a", StepStatus::Running, None));
             state.progress(&s);
-            state.signal();
+            state.pending.store(TERM_SIGNAL, Ordering::SeqCst);
+            state.record_pending_signal(TURN_SIGNALS);
             s.steps[0] = signal_step("a", StepStatus::Stopped, Some(143));
             if tests {
                 s.tests.failed = 1;
@@ -1285,12 +1364,83 @@ mod tests {
         s.steps
             .push(signal_step("second", StepStatus::Running, None));
         state.progress(&s);
-        state.signal();
+        state.pending.store(TERM_SIGNAL, Ordering::SeqCst);
+        state.record_pending_signal(TURN_SIGNALS);
         s.steps[1] = signal_step("second", StepStatus::Fail, Some(143));
         state.progress(&s);
         mark_turn_interruption(&mut s, &state);
         assert_eq!(s.steps[0].status, StepStatus::Fail);
         assert_eq!(s.steps[1].status, StepStatus::Stopped);
+        assert_eq!(s.status, BuildStatus::Fail);
+    }
+
+    #[test]
+    fn step_reaped_before_turn_signal_task_runs() {
+        const CHILD: &str = "HGL_AI_TEST_LATE_TURN_SIGNAL";
+        if std::env::var_os(CHILD).is_none() {
+            // Isolate the process-wide signal handlers from the other tests.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cmd::build::tests::step_reaped_before_turn_signal_task_runs",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap()
+            .block_on(async {
+                // With no await, the Tokio signal task cannot run while the driver reports
+                // the exit. Raise delivers SIGTERM to this thread before returning.
+                let cancel = Cancel::default();
+                let state = cancel_on_signal(cancel.clone(), Duration::ZERO).unwrap();
+                let mut state = state.lock().unwrap();
+                let mut s = signal_summary();
+                s.steps
+                    .push(signal_step("first", StepStatus::Fail, Some(143)));
+                state.progress(&s);
+                s.steps
+                    .push(signal_step("second", StepStatus::Running, None));
+                state.progress(&s);
+                // SAFETY: this subprocess installed the SIGTERM handler above.
+                assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+                assert!(!cancel.is_cancelled());
+                s.steps[1] = signal_step("second", StepStatus::Fail, Some(143));
+                assert!(state.progress(&s));
+                assert!(!state.record_pending_signal(TURN_SIGNALS));
+                mark_turn_interruption(&mut s, &state);
+                assert_eq!(s.steps[0].status, StepStatus::Fail);
+                assert_eq!(s.steps[1].status, StepStatus::Stopped);
+                assert_eq!(s.status, BuildStatus::Fail);
+            });
+    }
+
+    #[test]
+    fn exit_143_without_parent_signal_stays_failed() {
+        let mut s = signal_summary();
+        let mut state = TurnSignal {
+            term_wait: Duration::from_millis(10),
+            ..TurnSignal::default()
+        };
+        s.steps.push(signal_step("a", StepStatus::Running, None));
+        state.progress(&s);
+        s.steps[0] = signal_step("a", StepStatus::Fail, Some(143));
+        let started = Instant::now();
+        assert!(!state.progress(&s));
+        assert!(started.elapsed() >= state.term_wait);
+        mark_turn_interruption(&mut s, &state);
+        assert_eq!(s.steps[0].status, StepStatus::Fail);
         assert_eq!(s.status, BuildStatus::Fail);
     }
 
@@ -1302,7 +1452,8 @@ mod tests {
         state.progress(&s);
         s.steps[0] = signal_step("a", StepStatus::Pass, Some(0));
         state.progress(&s);
-        state.signal();
+        state.pending.store(TERM_SIGNAL, Ordering::SeqCst);
+        state.record_pending_signal(TURN_SIGNALS);
         mark_turn_interruption(&mut s, &state);
         assert_eq!(s.status, BuildStatus::Pass);
     }
@@ -1313,7 +1464,8 @@ mod tests {
         let mut state = TurnSignal::default();
         s.steps.push(signal_step("a", StepStatus::Running, None));
         state.progress(&s);
-        state.signal();
+        state.pending.store(INT_SIGNAL, Ordering::SeqCst);
+        state.record_pending_signal(TURN_SIGNALS);
         s.steps[0] = signal_step("a", StepStatus::Fail, Some(130));
         state.progress(&s);
         mark_turn_interruption(&mut s, &state);

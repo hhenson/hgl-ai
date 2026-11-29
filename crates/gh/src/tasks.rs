@@ -1,14 +1,17 @@
-//! `HGL_STATE/tasks`: the last note about each task that has a worktree, kept by the
-//! coordinator so the console's page shows a task's stage from the hub's buckets alone
-//! (docs/owner.md §3). One line per task, sorted:
-//! `REPO<TAB>ISSUE<TAB>KIND<TAB>SENDER<TAB>RECIPIENT<TAB>AT`. Written only when it changes.
+//! `HGL_STATE/tasks`: the worktrees and the last note about each task that has one, kept by
+//! the coordinator so the console's page shows them from viewer-readable keys alone, without
+//! the trees' paths (docs/owner.md §3). One line per task, sorted:
+//! `REPO<TAB>ISSUE<TAB>KIND<TAB>SENDER<TAB>RECIPIENT<TAB>AT`; then one per tree:
+//! `# tree<TAB>HOST<TAB>SEAT<TAB>REPO<TAB>ISSUE<TAB>implement|review<TAB>CREATED<TAB>KIND<TAB>SENDER<TAB>RECIPIENT<TAB>AT`,
+//! the last four the newest note about the task that the tree's seat sent or got (or that
+//! went to `all`), `-` with none. Written only when it changes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::Bus;
-use hgl_ai_proto::{Kind, Note, STREAM_NOTES, TreeRecord};
+use hgl_ai_proto::{Kind, Note, STREAM_NOTES, Seat, TreeRecord};
 
 use crate::{state, store};
 
@@ -21,18 +24,23 @@ const NOTES_MAX: usize = 20_000;
 /// The last note about one task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LastNote {
+    /// The note's stream sequence.
+    pub seq: u64,
     pub kind: Kind,
     pub sender: String,
     pub recipient: String,
     pub at: String,
 }
 
-/// The notes stream, folded to the last note per task, read incrementally.
+/// The notes stream, folded to the last note per task and per task and seat, read
+/// incrementally.
 #[derive(Default)]
 pub struct NotesIndex {
     last_seq: u64,
     last_time: Option<DateTime<Utc>>,
     by_task: BTreeMap<(String, u64), LastNote>,
+    /// By task and seat (sender or recipient; `all` for a broadcast).
+    by_seat: BTreeMap<(String, u64, String), LastNote>,
 }
 
 impl NotesIndex {
@@ -42,15 +50,18 @@ impl NotesIndex {
         }
         self.last_seq = seq;
         if let Some(t) = n.task() {
-            self.by_task.insert(
-                (t.repo, t.issue),
-                LastNote {
-                    kind: n.kind,
-                    sender: n.sender.to_string(),
-                    recipient: n.recipient.to_string(),
-                    at: n.created_at.clone(),
-                },
-            );
+            let l = LastNote {
+                seq,
+                kind: n.kind,
+                sender: n.sender.to_string(),
+                recipient: n.recipient.to_string(),
+                at: n.created_at.clone(),
+            };
+            for seat in [&l.sender, &l.recipient] {
+                self.by_seat
+                    .insert((t.repo.clone(), t.issue, seat.clone()), l.clone());
+            }
+            self.by_task.insert((t.repo, t.issue), l);
         }
     }
 
@@ -73,16 +84,32 @@ impl NotesIndex {
     pub fn get(&self, repo: &str, issue: u64) -> Option<&LastNote> {
         self.by_task.get(&(repo.to_string(), issue))
     }
+
+    /// The newest note about the task that `seat` sent or got, or that went to `all`.
+    pub fn get_seat(&self, repo: &str, issue: u64, seat: &str) -> Option<&LastNote> {
+        let at = |s: &str| self.by_seat.get(&(repo.to_string(), issue, s.to_string()));
+        let all = Seat::broadcast();
+        match (at(seat), at(all.as_str())) {
+            (Some(a), Some(b)) => Some(if a.seq >= b.seq { a } else { b }),
+            (a, b) => a.or(b),
+        }
+    }
 }
 
-/// The value of `tasks`: the tasks of `trees` that have a note.
-pub fn render(idx: &NotesIndex, trees: &[TreeRecord]) -> String {
-    let tasks: BTreeSet<(&str, u64)> = trees
+/// The tasks of `trees`, once each.
+fn tasks_of(trees: &[TreeRecord]) -> BTreeSet<(&str, u64)> {
+    trees
         .iter()
         .map(|t| (t.task.repo.as_str(), t.task.issue))
-        .collect();
+        .collect()
+}
+
+/// The value of `tasks`: the tasks of `trees` that have a note, each tree with its seat's
+/// last note.
+pub fn render(idx: &NotesIndex, trees: &[TreeRecord]) -> String {
+    let tasks = tasks_of(trees);
     let mut s = String::new();
-    for (repo, issue) in tasks {
+    for &(repo, issue) in &tasks {
         if let Some(l) = idx.get(repo, issue) {
             s.push_str(&format!(
                 "{repo}\t{issue}\t{}\t{}\t{}\t{}\n",
@@ -92,6 +119,28 @@ pub fn render(idx: &NotesIndex, trees: &[TreeRecord]) -> String {
                 l.at
             ));
         }
+    }
+    let mut sorted: Vec<&TreeRecord> = trees.iter().collect();
+    sorted.sort_by_key(|t| t.key());
+    for t in sorted {
+        let (repo, issue) = (t.task.repo.as_str(), t.task.issue);
+        let last = match idx.get_seat(repo, issue, t.seat.as_str()) {
+            Some(l) => format!(
+                "{}\t{}\t{}\t{}",
+                l.kind.as_str(),
+                l.sender,
+                l.recipient,
+                l.at
+            ),
+            None => "-\t-\t-\t-".into(),
+        };
+        s.push_str(&format!(
+            "# tree\t{}\t{}\t{repo}\t{issue}\t{}\t{}\t{last}\n",
+            t.host,
+            t.seat,
+            if t.review { "review" } else { "implement" },
+            t.created_at
+        ));
     }
     s
 }
@@ -391,10 +440,49 @@ mod tests {
             .unwrap()
         };
         // Issue 7 twice (an implementor and a reviewer), 9 without a note; 8 has no tree.
-        let text = render(&idx, &[tree(7, "w1"), tree(7, "r1"), tree(9, "w2")]);
+        let trees = [tree(7, "w1"), tree(7, "r1"), tree(9, "w2")];
+        let at = &n.created_at;
+        let text = render(&idx, &trees);
         assert_eq!(
             text,
-            format!("alpha\t7\tsendback\tcontroller\tw1\t{}\n", n.created_at)
+            format!(
+                "alpha\t7\tsendback\tcontroller\tw1\t{at}\n\
+                 # tree\tlab1\tr1\talpha\t7\timplement\t20261128T000000Z\t-\t-\t-\t-\n\
+                 # tree\tlab1\tw1\talpha\t7\timplement\t20261128T000000Z\tsendback\tcontroller\tw1\t{at}\n\
+                 # tree\tlab1\tw2\talpha\t9\timplement\t20261128T000000Z\t-\t-\t-\t-\n"
+            )
         );
+        assert!(!text.contains("/w"), "no path: {text}");
+    }
+
+    /// After a handoff each seat's tree shows its own last note; a note to `all` (`landed`)
+    /// reaches every seat's.
+    #[test]
+    fn each_seat_its_own_last_note() {
+        let mut idx = NotesIndex::default();
+        let note = |from: &str, to: &str, kind: Kind| {
+            let mut n = Note::new(Seat::new(from).unwrap(), Seat::new(to).unwrap(), kind, "x");
+            n.repo = Some("alpha".into());
+            n.issue = 7;
+            n
+        };
+        idx.add(1, &note("controller", "w1", Kind::Assign));
+        idx.add(2, &note("w1", "controller", Kind::Blocked));
+        idx.add(3, &note("controller", "w2", Kind::Assign));
+        assert_eq!(idx.get_seat("alpha", 7, "w1").unwrap().kind, Kind::Blocked);
+        assert_eq!(idx.get_seat("alpha", 7, "w2").unwrap().kind, Kind::Assign);
+        assert_eq!(idx.get("alpha", 7).unwrap().seq, 3);
+        assert!(idx.get_seat("alpha", 7, "r1").is_none());
+        idx.add(4, &note("controller", "all", Kind::Landed));
+        for seat in ["w1", "w2", "r1"] {
+            assert_eq!(
+                idx.get_seat("alpha", 7, seat).unwrap().kind,
+                Kind::Landed,
+                "{seat}"
+            );
+        }
+        idx.add(5, &note("controller", "w2", Kind::Note));
+        assert_eq!(idx.get_seat("alpha", 7, "w2").unwrap().kind, Kind::Note);
+        assert_eq!(idx.get_seat("alpha", 7, "w1").unwrap().kind, Kind::Landed);
     }
 }

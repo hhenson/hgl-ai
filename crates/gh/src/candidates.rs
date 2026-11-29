@@ -142,6 +142,7 @@ mod tests {
                 unresolved: 0,
                 checks: Checks::Pass,
                 updated: "20261128T120000Z".into(),
+                detail: Default::default(),
             },
             branch: format!("codex/q{number}-x"),
             base: "main".into(),
