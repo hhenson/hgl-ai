@@ -1070,6 +1070,163 @@ async fn rebuild_reset_resumes_after_push() {
 }
 
 #[tokio::test]
+async fn split_pr_sendback_saves_the_registered_task_and_head_branch() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let branch = "codex/q231-automate-the-landing-train-in-gh-land";
+    let ahead = "b".repeat(40);
+    register_pr_author(&b, "alpha").await;
+    let mut tree = b.trees().await.unwrap().pop().unwrap();
+    b.tree_del(&tree.key()).await.unwrap();
+    tree.task.issue = 238;
+    tree.branch = Some("codex/q238-title-derived".into());
+    b.tree_put(&tree).await.unwrap();
+    let task_key = tree.key();
+    tree.task.issue = 231;
+    tree.seat = Seat::new("w2").unwrap();
+    tree.branch = Some(branch.into());
+    tree.handoff_seq = Some(100);
+    b.tree_put(&tree).await.unwrap();
+
+    let pr = fixture("pr-open.json")
+        .replace("\"number\": 7", "\"number\": 238")
+        .replace("codex/980-format-patterns", branch);
+    let main = serde_json::json!({"object":{"sha":ahead}}).to_string();
+    let gh = FakeGh::default()
+        .on("pulls/238", &pr)
+        .on("git/ref/heads/main", &main)
+        .on("-X POST", "{}")
+        .once("issues/238/comments?", "[]")
+        .once("issues/238/comments?", "[]")
+        .push_fail_once("issues/238/comments?", "gh: Server Error (HTTP 502)");
+    let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    snap.train.cars.push(train::Car {
+        pr: 238,
+        own: HEAD.into(),
+        head: HEAD.into(),
+        ready_at: "20261129T000000Z".into(),
+        ahead: None,
+        merge: None,
+        asked: None,
+        asked_at: None,
+        review_asked: None,
+        rebuild: false,
+        unproven: false,
+        tool_merges: vec![],
+    });
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    let sensitive = format!("codex/ghp_{}", "a".repeat(36));
+    let unsafe_gh = FakeGh::default()
+        .on("pulls/238", &pr.replace(branch, &sensitive))
+        .on("git/ref/heads/main", &main);
+    let err = train::sendback(
+        &unsafe_gh,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snap,
+        0,
+        &ahead,
+        &AllowMerge,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.to_string(), "PR head branch contains sensitive text");
+    assert!(snap.train.pending.is_none());
+
+    for changed in [
+        pr.replace(HEAD, &"c".repeat(40)),
+        pr.replace(branch, "codex/renamed"),
+    ] {
+        let changed_gh = FakeGh::default()
+            .once("pulls/238", &pr)
+            .once("pulls/238", &pr)
+            .on("pulls/238", &changed)
+            .on("git/ref/heads/main", &main)
+            .on("issues/238/comments?", "[]");
+        let err = train::sendback(
+            &changed_gh,
+            &s,
+            &b,
+            "alpha",
+            &lock,
+            &mut snap,
+            0,
+            &ahead,
+            &AllowMerge,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "train heads changed after gate");
+        assert_eq!(posts(&changed_gh, "issues/238/comments"), 0);
+        assert!(
+            train::resume(&changed_gh, &s, &b, "alpha", &lock, &mut snap, "unused")
+                .await
+                .unwrap()
+        );
+        assert!(snap.train.pending.is_none());
+    }
+
+    let err = train::sendback(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snap,
+        0,
+        &ahead,
+        &AllowMerge,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("HTTP 502"), "{err}");
+    assert_eq!(posts(&gh, "issues/238/comments"), 1);
+    lock.release().await;
+
+    // Restart after the comment, with the task tree no longer available.
+    let b = bus(&h).await;
+    b.tree_del(&task_key).await.unwrap();
+    let lock = LandLock::acquire(&b, "alpha", "restart", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    let notes = &snap.train.pending.as_ref().unwrap().notes;
+    assert_eq!(notes.len(), 1);
+    let saved = notes[0].clone();
+    assert_eq!(saved.recipient.as_str(), "w1");
+    assert_eq!(saved.issue, 238);
+    assert_eq!(saved.branch.as_deref(), Some(branch));
+    assert_eq!(saved.head.as_deref(), Some(HEAD));
+    let trusted =
+        serde_json::json!([{"user":{"login":s.note_authors[0]},"body":saved.body}]).to_string();
+    let gh = FakeGh::default()
+        .on("pulls/238", &pr)
+        .on("git/ref/heads/main", &main)
+        .on("issues/238/comments?", &trusted);
+    assert!(
+        train::resume(&gh, &s, &b, "alpha", &lock, &mut snap, "unused")
+            .await
+            .unwrap()
+    );
+    assert!(snap.train.pending.is_none());
+    assert_eq!(snap.train.cars[0].asked.as_deref(), Some(ahead.as_str()));
+    assert_eq!(posts(&gh, "issues/238/comments"), 0);
+    let (received, _) = b
+        .read_page(&[saved.recipient.clone(), tree.seat], 1, 100)
+        .await
+        .unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].note, saved);
+    lock.release().await;
+}
+
+#[tokio::test]
 async fn sendback_ignores_foreign_copy_and_resumes_with_same_note() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;

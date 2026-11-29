@@ -401,8 +401,7 @@ pub struct Opts {
     pub triaged: bool,
     pub hygiene_read: bool,
     pub no_update: bool,
-    /// The issue the pull request closes (its task, for the authors' families); else the
-    /// issue in its branch name, else its number.
+    /// Override the task used to find author families. Defaults to the registered PR task.
     pub closes: Option<u64>,
     /// A pull request the tool made, not an agent (the wrapper's pin pull requests): it has
     /// no author family for a review receipt to differ from, so none is asked for.
@@ -1405,7 +1404,7 @@ async fn fill<G: Gh>(
     repo: &str,
     f: &mut Facts,
     need: Need,
-    issue: u64,
+    closes: Option<u64>,
     requests: Requests<'_>,
 ) -> Result<()> {
     let r = s.full(repo);
@@ -1529,12 +1528,12 @@ async fn fill<G: Gh>(
         }
         Need::Authors => {
             f.authors = Some(match bus {
-                Some(b) => Ok(state::author_families(
-                    &b.trees().await?,
-                    repo,
-                    &f.pr.branch,
-                    issue,
-                )),
+                Some(b) => {
+                    let trees = b.trees().await?;
+                    let issue =
+                        closes.unwrap_or_else(|| state::pr_task(&trees, repo, &f.pr.branch, n));
+                    Ok(state::author_families(&trees, repo, issue))
+                }
                 None => Err(NO_HUB.into()),
             });
         }
@@ -1663,13 +1662,9 @@ async fn evaluate_with<G: Gh>(
         verdict_base: verdict_base.map(str::to_owned),
         ..Facts::default()
     };
-    let issue = opts
-        .closes
-        .or_else(|| state::issue_from_branch(&f.pr.branch, &s.branch_prefix))
-        .unwrap_or(number);
     loop {
         match decide(&f, repo, asked, &rules, opts) {
-            Step::Need(n) => fill(gh, s, bus, repo, &mut f, n, issue, requests).await?,
+            Step::Need(n) => fill(gh, s, bus, repo, &mut f, n, opts.closes, requests).await?,
             Step::Done(ref o) if o.waiting_for_verdict && train_builds.is_some() => {
                 // A train requests builds only after review approval. Its initial
                 // read still catches failed builds even while review is pending.
@@ -1704,7 +1699,7 @@ async fn evaluate_with<G: Gh>(
                     repo,
                     &mut f,
                     Need::Verdicts,
-                    issue,
+                    opts.closes,
                     Requests::Train(train_builds.take()),
                 )
                 .await?;
