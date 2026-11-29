@@ -158,7 +158,11 @@ impl Web {
             let code = body
                 .get("error")
                 .and_then(|v| v.as_str())
-                .filter(|s| s.len() <= 64 && s.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'))
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 64
+                        && s.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+                })
                 .unwrap_or("unknown_error");
             bail!("{method}: {code}");
         }
@@ -192,7 +196,7 @@ impl Web {
         let now = chrono::Utc::now().timestamp().to_string();
         self.history(channel, None, &now, None, "")
             .await
-            .context("checking the private Slack Q&A channel")?;
+            .context("checking access to the private Slack channel")?;
         Ok(())
     }
 

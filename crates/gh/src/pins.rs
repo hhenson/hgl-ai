@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use crate::exec::{self, Gh};
 use crate::gate::{self, Kind, Outcome};
 use crate::land::{self, LandOpts};
+use crate::landing::{self, Found, Verdict};
 use crate::progress;
 use crate::{Error, Result, Settings, invalid, short};
 
@@ -183,7 +184,9 @@ pub enum Synced {
     Current(String),
     /// Dry run: what it would do.
     Would(String),
-    Landed(Outcome),
+    /// A pin pull request landed: only from an outcome landed on its confirmed merge
+    /// ([`gate::LandedOutcome`]).
+    Landed(gate::LandedOutcome),
     NotLanded(Outcome),
 }
 
@@ -191,7 +194,8 @@ impl Synced {
     pub fn line(&self) -> String {
         match self {
             Synced::Current(l) | Synced::Would(l) => l.clone(),
-            Synced::Landed(o) | Synced::NotLanded(o) => o.line.clone(),
+            Synced::Landed(o) => o.outcome().line.clone(),
+            Synced::NotLanded(o) => o.line.clone(),
         }
     }
     pub fn ok(&self) -> bool {
@@ -247,7 +251,14 @@ pub async fn sync<G: Gh>(
     // finish it first, or the pins read current and its landing is never finished.
     let mut resumed = None;
     if let Some(b) = bus {
-        for (n, head) in unfinished(gh, s, b).await? {
+        let u = unfinished(gh, s, b).await?;
+        // A pin landing whose verdict is neither CONFIRMED nor MERGE (WAIT, BLOCKED, PARTIAL)
+        // is not finished, and the pins are not taken for current over it: the source
+        // landing stays PARTIAL, every record kept.
+        if let Some(o) = u.stopped {
+            return Ok(Synced::NotLanded(o));
+        }
+        for (n, head) in u.landings {
             if dry_run {
                 return Ok(Synced::Would(format!(
                     "would finish the landing of the pin pull request {}#{n}",
@@ -264,11 +275,12 @@ pub async fn sync<G: Gh>(
                 &land_opts(o, None),
             ))
             .await?;
-            match l.outcome.kind {
-                k if k.landed() => resumed = Some(l.outcome),
+            let finished_meanwhile = l.outcome.kind() == Kind::AlreadyMerged;
+            match l.outcome.into_landed() {
                 // Finished meanwhile by another sync: done; the plan says what is left.
-                Kind::AlreadyMerged => {}
-                _ => return Ok(Synced::NotLanded(l.outcome)),
+                Ok(_) if finished_meanwhile => {}
+                Ok(landed) => resumed = Some(landed),
+                Err(o) => return Ok(Synced::NotLanded(*o)),
             }
         }
     }
@@ -277,6 +289,15 @@ pub async fn sync<G: Gh>(
         return Ok(Synced::Current("no pins configured".into()));
     };
     if p.current() {
+        // Pins read current: reported so only with no pin landing between the scan above
+        // and that read. Under the wrapper's landing lock (not waited for), the pin
+        // records are assessed again.
+        if let Some(b) = bus
+            && !dry_run
+            && let Some(o) = unsettled(gh, s, b).await?
+        {
+            return Ok(Synced::NotLanded(o));
+        }
         return Ok(match resumed {
             Some(o) => Synced::Landed(o),
             None => Synced::Current(format!("pins current at {}", short(&primary))),
@@ -388,11 +409,11 @@ pub async fn sync<G: Gh>(
         &land_opts(o, Some(title)),
     )
     .await?;
-    Ok(match l.outcome.kind {
-        k if k.landed() => Synced::Landed(l.outcome),
-        // Landed meanwhile by another sync, which held the lock while this one waited: done.
-        Kind::AlreadyMerged => Synced::Landed(l.outcome),
-        _ => Synced::NotLanded(l.outcome),
+    // Landed (or landed meanwhile by another sync, which held the lock while this one
+    // waited): only on a confirmed merge.
+    Ok(match l.outcome.into_landed() {
+        Ok(landed) => Synced::Landed(landed),
+        Err(o) => Synced::NotLanded(*o),
     })
 }
 
@@ -415,27 +436,101 @@ fn land_opts(o: &PinOpts, what: Option<String>) -> LandOpts {
     }
 }
 
-/// The wrapper's pin pull requests with a landing record that are merged and not finished,
-/// as (number, head): a record with the merge commit, or only the intent of a pull request
-/// GitHub shows merged. An intent whose pull request is not merged is left to the sync
-/// itself; any other wrapper pull request's landing to its own command, which knows its
-/// notes and comment.
-async fn unfinished<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Vec<(u64, String)>> {
+/// Right before the pins are reported current: under the wrapper's landing lock, taken
+/// without waiting, the pin records' verdicts again. `Some` (WAIT, or the outcome that
+/// stops) when a pin landing holds the lock, or has merged since the scan, or stops: the
+/// source landing then stays PARTIAL. No pin landing is in flight while this holds the lock,
+/// so a pin intent whose pull request is open is none.
+async fn unsettled<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Option<Outcome>> {
+    let wait = |why: String| {
+        Some(Outcome::new(
+            Kind::Wait,
+            format!(
+                "{}: {why}; the pins are not reported current WAIT",
+                s.wrapper
+            ),
+            true,
+            "",
+        ))
+    };
+    let who = crate::lock::holder(s, "pins sync: pins current");
+    let lock = match crate::lock::LandLock::acquire(bus, &s.wrapper, &who, Duration::ZERO).await {
+        Ok(l) => l,
+        Err(Error::Locked(m)) => return Ok(wait(format!("a pin landing holds the lock ({m})"))),
+        Err(e) => return Err(e),
+    };
+    let r = async {
+        let u = unfinished(gh, s, bus).await?;
+        if let Some(o) = u.stopped {
+            return Ok(Some(o));
+        }
+        if !u.landings.is_empty() {
+            let ns: Vec<String> = u.landings.iter().map(|(n, _)| format!("#{n}")).collect();
+            return Ok(wait(format!(
+                "pin pull request {} merged since the scan, its landing not finished",
+                ns.join(", ")
+            )));
+        }
+        // The scan counts only while the lease held: lost meanwhile (expired, taken by
+        // another lander), a pin landing may have begun that the scan did not see.
+        match lock.confirm("reporting the pins current").await {
+            Ok(()) => Ok(None),
+            Err(Error::LeaseLost(m)) => Ok(wait(m)),
+            Err(e) => Err(e),
+        }
+    }
+    .await;
+    lock.release().await;
+    r
+}
+
+/// [`unfinished`]: the pin landings to finish, and the outcome of the first pin record whose
+/// verdict stops the sync.
+#[derive(Debug, Default)]
+pub(crate) struct Unfinished {
+    pub landings: Vec<(u64, String)>,
+    pub stopped: Option<Outcome>,
+}
+
+/// Each of the wrapper's landing records on a pin branch, by its verdict
+/// ([`landing::assess`]): CONFIRMED with its record is a pin landing to finish, as (number,
+/// head); MERGE (a sync in flight, nothing merged) lets the sync go on; any other verdict
+/// stops it. A failed read is the error. Any other wrapper pull request's landing is left to
+/// its own command, which knows its notes and comment.
+pub(crate) async fn unfinished<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Unfinished> {
     let prefix = progress::key(&s.wrapper, 0);
     let prefix = prefix.trim_end_matches('0');
-    let mut out = Vec::new();
+    let mut out = Unfinished::default();
     for key in bus.state_keys(prefix).await? {
         let Some(n) = key.strip_prefix(prefix).and_then(|n| n.parse::<u64>().ok()) else {
             continue;
         };
+        // The head its record names, as the head asked for: the verdict reads the record
+        // itself.
         let Some(p) = progress::read(bus, &s.wrapper, n).await? else {
             continue;
         };
-        let pr = gate::fetch_pr(gh, s, &s.wrapper, n).await?;
-        if !is_pin_branch(s, &pr.branch) || (p.merge.is_none() && !pr.merged) {
+        let a = landing::assess(gh, s, Some(bus), &s.wrapper, n, &p.head).await;
+        if a.pr
+            .as_ref()
+            .is_some_and(|pr| !is_pin_branch(s, &pr.branch))
+        {
             continue;
         }
-        out.push((n, if p.head.is_empty() { pr.head } else { p.head }));
+        match a.verdict {
+            Verdict::Confirmed(m, Found::Recorded(_)) => {
+                out.landings.push((n, m.head().to_string()))
+            }
+            // Its record gone meanwhile: finished by another sync.
+            Verdict::Confirmed(..) => {}
+            Verdict::Merge(_) => {}
+            Verdict::Unread(e) => return Err(e),
+            v => {
+                if out.stopped.is_none() {
+                    out.stopped = Some(v.outcome(&s.wrapper, n, &p.head)?);
+                }
+            }
+        }
     }
     Ok(out)
 }
