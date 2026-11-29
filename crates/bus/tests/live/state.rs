@@ -433,6 +433,13 @@ async fn deployed_single_account_kv_grants_still_work() {
     kv_snapshots(Layout::OldUsers).await;
 }
 
+/// The history read falls back to a push consumer where the deployed grants allow no
+/// pull reader on a KV stream.
+#[tokio::test]
+async fn deployed_single_account_grants_still_read_the_history() {
+    state_rollup_drops_the_history(Layout::OldUsers).await;
+}
+
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     state_put_get_delete_with_revisions,
     state_rollup_drops_the_history,

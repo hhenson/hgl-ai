@@ -1177,7 +1177,8 @@ impl Bus {
             )));
         }
         check_value_size(key, value.len())?;
-        let subject = format!("$KV.{KV_STATE}.{key}");
+        // The store's put subject: under the hub's import prefix in a role account.
+        let subject = self.kv_subject(KV_STATE, key);
         let publish = Publish::build()
             .payload(value.as_bytes().to_vec().into())
             .header("Nats-Rollup", "sub")
@@ -1230,6 +1231,22 @@ impl Bus {
         if last.is_none() {
             return Ok(Vec::new());
         }
+        // A pull reader, as every finite KV read: a role account cannot take a push
+        // consumer's deliveries ([`kv_read::read`]).
+        let mut out = Vec::new();
+        let read = kv_read::read(self, store, key, DeliverPolicy::All, false, |m| {
+            out.push(String::from_utf8_lossy(&m.payload).into_owned());
+            Ok(())
+        })
+        .await;
+        match read {
+            Err(e) if self.legacy_kv_pull_denied(&e) => {}
+            other => {
+                other?;
+                return Ok(out);
+            }
+        }
+        // A single-account hub that permits only push consumers on KV streams.
         let mut h = store
             .history(key)
             .await
