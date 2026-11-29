@@ -2009,8 +2009,8 @@ impl crate::exec::Gh for RecordRace {
 }
 
 /// r5's finding 2 on #252: the record replaced by one for head B during the merge request
-/// for A, then the read back failing. The verdict names B, which never passed the gate:
-/// PARTIAL about B, not approved.
+/// for A, then the read back failing. Under the fence (part c) the foreign write stops the
+/// landing: an error, no outcome to approve, B's record left as written.
 #[tokio::test]
 async fn a_record_replaced_during_the_merge_is_not_approved() {
     let Some(h) = hub() else { return };
@@ -2026,20 +2026,17 @@ async fn a_record_replaced_during_the_merge_is_not_approved() {
         other: other.clone(),
         raced: Default::default(),
     };
-    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default())
-        .await
-        .unwrap();
+    let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default()).await;
     assert!(
         gh.raced.load(std::sync::atomic::Ordering::SeqCst),
         "the race ran"
     );
-    assert_eq!(
-        (l.outcome.kind(), l.outcome.head()),
-        (crate::gate::Kind::Partial, other.as_str()),
-        "{}",
-        l.outcome.line
-    );
-    assert!(!l.outcome.approved(), "{}", l.outcome.line);
+    assert!(matches!(r, Err(Error::LeaseLost(_))), "{r:?}");
+    let rec = crate::progress::read(&b, "alpha", 7)
+        .await
+        .unwrap()
+        .expect("B's record kept");
+    assert_eq!((rec.head.as_str(), rec.merge()), (other.as_str(), None));
 }
 
 /// r5's finding 5 on #252: a merged read for #8 at the asked head, answering the read of
