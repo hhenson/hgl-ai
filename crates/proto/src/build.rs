@@ -87,7 +87,7 @@ pub enum StepStatus {
     Fail,
     /// A need is missing; the step did not start.
     NotRun,
-    /// Not run because an earlier step failed or one it needs did not pass.
+    /// Omitted by selection, or because an earlier step failed or did not pass.
     Skipped,
     Stopped,
 }
@@ -101,6 +101,35 @@ impl StepStatus {
             StepStatus::NotRun => "not-run",
             StepStatus::Skipped => "skipped",
             StepStatus::Stopped => "stopped",
+        }
+    }
+}
+
+/// Why a step with a path filter was selected or skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StepSelection {
+    Unrelated,
+    Matched,
+    Unavailable,
+    Required,
+    Full,
+    ReleaseTag,
+    WorkflowDispatch,
+    Nightly,
+}
+
+impl StepSelection {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Unrelated => "no changed paths matched",
+            Self::Matched => "changed paths matched",
+            Self::Unavailable => "changed paths unavailable",
+            Self::Required => "required by a selected step",
+            Self::Full => "full build",
+            Self::ReleaseTag => "release tag",
+            Self::WorkflowDispatch => "workflow dispatch",
+            Self::Nightly => "nightly build",
         }
     }
 }
@@ -131,6 +160,9 @@ pub struct StepSummary {
     /// Why it did not run, or what stopped it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Why the path policy selected or omitted this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<StepSelection>,
     /// The step's log (stdout and stderr together), which byte ranges refer to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<String>,
@@ -158,6 +190,7 @@ impl StepSummary {
             cache: None,
             limit: None,
             reason: None,
+            selection: None,
             log: None,
             log_bytes: 0,
             errors: 0,
@@ -291,8 +324,8 @@ pub struct BuildJob {
     pub keep_going: bool,
     /// A gate build: write the verdict `<name>` of pull request `issue` from its result, in
     /// the key of its head, `base` and recipe revision ([`verdict_key`], docs/build.md
-    /// BUILD-15). Needs a pull request, a `base` commit, every step of the current recipe,
-    /// and a builder of the platform the name stands for.
+    /// BUILD-15). Needs a pull request, a `base` commit, the current recipe's step
+    /// selection, and a builder of the platform the name stands for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<String>,
     /// Where the `receipt` goes ([`reply_seat`]).
@@ -443,7 +476,7 @@ impl BuildJob {
             }
             if self.steps.is_some() || self.keep_going {
                 return Err(format!(
-                    "verdict {v}: a gate build runs every step, stopping at the first failure"
+                    "verdict {v}: a gate build runs every step selected by the recipe, stopping at the first failure"
                 ));
             }
             if verdict_platform(v).is_none() {
