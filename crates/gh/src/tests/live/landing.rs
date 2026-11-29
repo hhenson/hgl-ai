@@ -30,6 +30,112 @@ async fn a_landing_is_recorded() {
     assert!(main.contains("hgl-project pins hgl_spec 5555555555555555555555555555555555555555\n"));
 }
 
+#[tokio::test]
+async fn split_pr_gate_and_landing_use_the_registered_task() {
+    use hgl_ai_proto::{Family, ReviewReceipt};
+
+    for (pr, branch, task, parent) in [
+        (254, "codex/q241b-landing-fence", 254, Some(241)),
+        (257, "codex/q241c-intent-table-on-the-fence", 257, Some(241)),
+        (
+            238,
+            "codex/q231-automate-the-landing-train-in-gh-land",
+            238,
+            Some(231),
+        ),
+        (7, "codex/980-format-patterns", 980, None),
+    ] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        register_pr_author(&b, "alpha").await;
+        if let Some(parent) = parent {
+            let mut author = b.trees().await.unwrap().pop().unwrap();
+            b.tree_del(&author.key()).await.unwrap();
+            author.task.issue = task;
+            author.branch = Some(format!("codex/q{task}-title-derived"));
+            b.tree_put(&author).await.unwrap();
+
+            author.task.issue = parent;
+            author.seat = Seat::new("w2").unwrap();
+            author.branch = Some(branch.into());
+            author.families = vec![Family::Claude];
+            author.handoff_seq = Some(100);
+            b.tree_put(&author).await.unwrap();
+        }
+
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        s.pins.clear();
+        let o = land::LandOpts::default();
+        let fake = |open_reads| {
+            let gh = entry_reads_gh(open_reads, |g| g);
+            for (path, response, _) in gh.rules.lock().unwrap().iter_mut() {
+                *path = path
+                    .replace("pulls/7", &format!("pulls/{pr}"))
+                    .replace("issues/7", &format!("issues/{pr}"));
+                response.stdout = response
+                    .stdout
+                    .replace("\"number\": 7", &format!("\"number\": {pr}"))
+                    .replace("codex/980-format-patterns", branch);
+            }
+            gh
+        };
+        let mut receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
+        receipt.pr = pr;
+        let mut note = Note::new(
+            receipt.reviewer.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&receipt).unwrap(),
+        );
+        note.repo = Some("alpha".into());
+        note.issue = pr;
+        note.head = Some(HEAD.into());
+        b.send(&note).await.unwrap();
+
+        let plan = land::plan(&fake(1), &s, Some(&b), "alpha", pr, HEAD, &o)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.outcome.kind(),
+            crate::gate::Kind::WouldMerge,
+            "{}",
+            plan.outcome.line
+        );
+        assert!(
+            plan.after
+                .iter()
+                .any(|line| line.starts_with(&format!("would send landed for alpha-{task} ")))
+        );
+
+        let gh = fake(1);
+        let run = land::merge_once(&gh, &s, &b, "alpha", pr, HEAD, &o)
+            .await
+            .unwrap();
+        assert_eq!(
+            run.outcome.kind(),
+            crate::gate::Kind::Merged,
+            "{}",
+            run.outcome.line
+        );
+        assert!(
+            crate::progress::landed(&b, "alpha", pr, Some(MERGE))
+                .await
+                .unwrap()
+        );
+        let mut expected = vec![("w1".into(), task), ("all".into(), task)];
+        if task != pr {
+            expected.push(("all".into(), pr));
+        }
+        assert_eq!(landed_notes(&b).await, expected);
+        assert!(
+            !run.after.iter().any(|line| line.ends_with("to w2")),
+            "{:?}",
+            run.after
+        );
+    }
+}
+
 /// An accepted `merge-async` still pending at the deadline (#21): not refused, the landing
 /// record is kept and the lock released; a later run that finds the pull request merged
 /// finishes the landing.
@@ -360,6 +466,10 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
         ]
     );
     assert_eq!(landed_notes(&b).await.len(), 3);
+    assert_eq!(rec.task, Some(980));
+    // The bridge can remove the task's tree as soon as it receives its landed note.
+    let tree = b.trees().await.unwrap().pop().unwrap();
+    b.tree_del(&tree.key()).await.unwrap();
 
     let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o)
         .await
@@ -379,6 +489,13 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
         "the failed post and one more"
     );
     assert_eq!(posts(&gh, "pulls/7/merge-async"), 1, "not merged again");
+    assert!(
+        gh.calls()
+            .iter()
+            .rfind(|call| call.contains("POST") && call.contains("issues/7/comments"))
+            .unwrap()
+            .contains("Closes #980.")
+    );
     assert_eq!(landed_notes(&b).await.len(), 3, "no note sent again");
     assert!(
         crate::progress::read(&b, "alpha", 7)
@@ -431,7 +548,9 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
 
     let mut s = settings();
     s.receipt_carry_url = path.to_str().unwrap().into();
-    s.gates.entry(repo.into()).or_default().checks = vec!["lint".into()];
+    let gate = s.gates.entry(repo.into()).or_default();
+    gate.checks = vec!["lint".into()];
+    gate.verdicts.clear();
     let gh = FakeGh::default()
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))

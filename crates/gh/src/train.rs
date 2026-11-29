@@ -78,6 +78,16 @@ pub struct Pending {
     pub refused: bool,
 }
 
+impl Pending {
+    fn sendback_branch_is_current(&self, pr: &crate::gate::Pr, repo: &str) -> bool {
+        self.notes.iter().all(|note| {
+            note.branch
+                .as_deref()
+                .is_none_or(|branch| branch == pr.branch && pr.head_is_on(repo))
+        })
+    }
+}
+
 /// The only possible decisions for a pending merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeAction {
@@ -712,6 +722,7 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
         .ok_or_else(|| Error::Invalid("train car missing".into()))?;
     check_removal(bus, repo, car.pr, lock).await?;
     hgl_ai_proto::check_head(&car.head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    let full_repo = settings.full(repo);
     let pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
     let first = format!(
         "[{}] Sent back: {}#{} at {} merge {}",
@@ -753,8 +764,19 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
         if car.asked.as_deref() == Some(ahead) {
             return Ok(());
         }
-        let issue = state::issue_from_branch(&pr.branch, &settings.branch_prefix).unwrap_or(car.pr);
+        if !pr.head_is_on(&full_repo) {
+            return Err(Error::Invalid(
+                "train sendback requires a same-repository branch".into(),
+            ));
+        }
+        hgl_ai_proto::check_branch(&pr.branch)?;
+        if crate::precheck::sensitive(&pr.branch) {
+            return Err(Error::Invalid(
+                "PR head branch contains sensitive text".into(),
+            ));
+        }
         let trees = bus.trees().await?;
+        let issue = state::pr_task(&trees, repo, &pr.branch, car.pr);
         let seats = land::author_seats(
             gh,
             settings,
@@ -784,6 +806,7 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
                 note.repo = Some(repo.to_string());
                 note.issue = issue;
                 note.head = Some(car.head.clone());
+                note.branch = Some(pr.branch.clone());
                 note
             })
             .collect();
@@ -800,11 +823,12 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
         });
         write(bus, repo, lock, snapshot).await?;
     }
-    let path = format!(
-        "repos/{}/issues/{}/comments?per_page=100",
-        settings.full(repo),
-        car.pr
-    );
+    let pending = snapshot
+        .train
+        .pending
+        .as_ref()
+        .expect("intent was recorded");
+    let path = format!("repos/{full_repo}/issues/{}/comments?per_page=100", car.pr);
     let comments = exec::get_list(gh, &path)
         .await?
         .iter()
@@ -849,6 +873,7 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
         if final_pr.head != car.head
             || final_pr.state != "open"
             || final_pr.draft
+            || !pending.sendback_branch_is_current(&final_pr, &full_repo)
             || final_ahead != ahead
             || gate::main_head(gh, settings, repo).await? != gate_main
         {
@@ -863,7 +888,7 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
         exec::write(
             gh,
             "POST",
-            &format!("repos/{}/issues/{}/comments", settings.full(repo), car.pr),
+            &format!("repos/{full_repo}/issues/{}/comments", car.pr),
             &[("body", &body)],
         )
         .await?;
@@ -881,13 +906,7 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
             ));
         }
     }
-    for note in &snapshot
-        .train
-        .pending
-        .as_ref()
-        .expect("intent was recorded")
-        .notes
-    {
+    for note in &pending.notes {
         if hold_now(bus).await?.is_some() {
             return Err(Error::Locked(
                 "train deferred while GitHub is on hold".into(),
@@ -897,12 +916,7 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
         bus.send(note).await?;
     }
     snapshot.train.cars[index].asked = Some(ahead.to_string());
-    snapshot.train.cars[index].asked_at = snapshot
-        .train
-        .pending
-        .as_ref()
-        .and_then(|p| p.notes.first())
-        .map(|n| n.created_at.clone());
+    snapshot.train.cars[index].asked_at = pending.notes.first().map(|n| n.created_at.clone());
     snapshot.train.pending = None;
     write(bus, repo, lock, snapshot).await?;
     Ok(())
@@ -920,6 +934,7 @@ pub async fn request_review<G: crate::exec::Gh>(
     snapshot: &mut Snapshot,
     index: usize,
 ) -> Result<()> {
+    use crate::state;
     use hgl_ai_proto::{Kind, Note, Verdict};
     key(repo)?;
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
@@ -957,9 +972,9 @@ pub async fn request_review<G: crate::exec::Gh>(
             write(bus, repo, lock, snapshot).await?;
             return Ok(());
         }
-        let issue =
-            crate::state::issue_from_branch(&pr.branch, &settings.branch_prefix).unwrap_or(car.pr);
-        let authors = crate::state::author_families(&bus.trees().await?, repo, &pr.branch, issue);
+        let trees = bus.trees().await?;
+        let issue = state::pr_task(&trees, repo, &pr.branch, car.pr);
+        let authors = state::author_families(&trees, repo, issue);
         let hosts = bus.hosts().await?;
         let receipts = crate::gate::receipts(bus, settings, repo, car.pr).await?;
         // Coordinator routing and the train share review requests. Do not
@@ -1987,7 +2002,9 @@ pub async fn resume<G: crate::exec::Gh>(
             } else if !open || pr.head != car.head {
                 true
             } else if pending.op == Operation::Sendback {
-                if ahead.await? != pending.to {
+                if !pending.sendback_branch_is_current(&pr, &settings.full(repo))
+                    || ahead.await? != pending.to
+                {
                     true
                 } else {
                     let inspector = GateAdapter {

@@ -398,8 +398,7 @@ pub struct Opts {
     pub triaged: bool,
     pub hygiene_read: bool,
     pub no_update: bool,
-    /// The issue the pull request closes (its task, for the authors' families); else the
-    /// issue in its branch name, else its number.
+    /// Override the task used to find author families. Defaults to the registered PR task.
     pub closes: Option<u64>,
     /// A pull request the tool made, not an agent (the wrapper's pin pull requests): it has
     /// no author family for a review receipt to differ from, so none is asked for.
@@ -1422,7 +1421,7 @@ async fn fill<G: Gh>(
     repo: &str,
     f: &mut Facts,
     need: Need,
-    issue: u64,
+    closes: Option<u64>,
     builds: Option<&GateBuilds>,
 ) -> Result<()> {
     let r = s.full(repo);
@@ -1541,12 +1540,12 @@ async fn fill<G: Gh>(
         }
         Need::Authors => {
             f.authors = Some(match bus {
-                Some(b) => Ok(state::author_families(
-                    &b.trees().await?,
-                    repo,
-                    &f.pr.branch,
-                    issue,
-                )),
+                Some(b) => {
+                    let trees = b.trees().await?;
+                    let issue =
+                        closes.unwrap_or_else(|| state::pr_task(&trees, repo, &f.pr.branch, n));
+                    Ok(state::author_families(&trees, repo, issue))
+                }
                 None => Err(NO_HUB.into()),
             });
         }
@@ -1612,13 +1611,9 @@ pub async fn evaluate<G: Gh>(
         pr,
         ..Facts::default()
     };
-    let issue = opts
-        .closes
-        .or_else(|| state::issue_from_branch(&f.pr.branch, &s.branch_prefix))
-        .unwrap_or(number);
     loop {
         match decide(&f, repo, asked, &rules, opts) {
-            Step::Need(n) => fill(gh, s, bus, repo, &mut f, n, issue, builds).await?,
+            Step::Need(n) => fill(gh, s, bus, repo, &mut f, n, opts.closes, builds).await?,
             Step::Done(o) => return Ok(o),
             Step::Update(line) if !act => {
                 return Ok(Outcome::new(
@@ -2279,6 +2274,7 @@ mod tests {
             compare_files(&json("compare-docs.json")).unwrap(),
         ));
         let mut rules = settings().gate_rules(RECEIPT_CARRY_REPO);
+        rules.verdicts.clear();
         rules.required_checks = vec!["lint".into()];
         let step =
             |f: &Facts, asked, opts: &Opts| decide(f, RECEIPT_CARRY_REPO, asked, &rules, opts);
@@ -2663,6 +2659,27 @@ mod tests {
                 VerdictState::Fail(v)
             },
         )
+    }
+
+    #[test]
+    fn hgl_ai_requires_macos_build_verdict() {
+        let r = settings().gate_rules("hgl-ai");
+        let mut f = allowed();
+        f.verdicts = Some(vec![("macos".into(), VerdictState::Missing(None))]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(o.kind, Kind::Wait);
+        assert!(
+            o.line.contains("no-local-build-verdict (macos)"),
+            "{}",
+            o.line
+        );
+        f.verdicts = Some(vec![verdict("macos", false)]);
+        assert_eq!(outcome(&f, &r, &Opts::default()).kind, Kind::Blocked);
+        f.verdicts = Some(vec![verdict("macos", true)]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(o.kind, Kind::Wait);
+        assert!(o.line.contains("local-build-pass-on-main"), "{}", o.line);
+        assert!(o.line.contains("required-checks-missing"), "{}", o.line);
     }
 
     #[test]
