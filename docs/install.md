@@ -154,7 +154,7 @@ hgl-ai server user ...`).
 | `builder` | a seat's, and the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15) |
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log` |
 | `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
-| `screen` | publishes `hgl.notes.screen.<seat>` and `HGL_SCREEN/log.>`; pulls and acknowledges `inbox-screen`; reads `HGL_STATE`, `HGL_TREES` `HGL_SCREEN/rule.>` and `HGL_PRECHECK` rules and counters |
+| `screen` | publishes `hgl.notes.screen.<seat>`; reads and writes `HGL_SCREEN/log.>`; pulls and acknowledges `inbox-screen`; reads `HGL_STATE`, `HGL_TREES`, `HGL_SCREEN/rule.>` and `HGL_PRECHECK` rules and counters |
 | `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` |
 | `precheck-rules` | reads and writes `HGL_PRECHECK/rules` only |
 | `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold` (the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
@@ -221,6 +221,14 @@ Rerun `hgl-ai server install` on an existing hub to load the updated grants.
 
 Use that key as `HGL_AI_HUB_CREDENTIAL` with `hgl-ai screen rule add FILE`,
 `rule retire ID`, `rule list`, `rule show ID` and `screen log [--since SEQ]`.
+
+Set `[github] screen_intake = "screen"` and provision the hub to subscribe the
+screen to the controller's notes. Give `[screen] credential_file` the screen
+role's NKey credential and run `hgl-ai bridge run --seat screen` alongside
+the ordinary bridge. The ordinary host credential records usage and holds
+the screen lease. The screen runs Claude Haiku with tools disabled. The
+configured Terra primary is skipped until the Codex CLI can enforce an empty
+tool list.
 Load one JSON rule with `id`, `kinds`, `roles`, a one-sentence `when`,
 `action` (`close` or `answer`), `reply` for an answer, `cites`
 (`repo#number` or an exact decision line), and `expires` (UTC

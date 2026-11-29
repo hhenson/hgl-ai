@@ -1,0 +1,523 @@
+use super::*;
+
+impl<B: BusApi> Bridge<B> {
+    /// Start the next turn from `pending`: the first group of notes sharing a target that
+    /// is not busy. A note of a task whose tree a queued `assign` or `review` makes joins
+    /// that tree's turn. While the gate is closed (ROLE-18, ROLE-19) a note that would make
+    /// a new tree stays held in `pending`, kept alive, until it opens: an `assign` under
+    /// `drain` or low disk, any new tree (a review, a moved task's tree) under low disk.
+    /// Nothing starts during a quota hold.
+    pub(super) async fn start_next(
+        self: &Arc<Self>,
+        seat: &Arc<SeatRt>,
+        st: &mut SeatState<B::Delivery>,
+    ) -> Option<Running<B::Delivery>> {
+        if st.pending.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        self.back_to_primary(seat).await;
+        if lock(&seat.quota_until).is_some_and(|t| t > now) {
+            return None;
+        }
+        let mut plans: Vec<turn::Plan> = st
+            .pending
+            .iter()
+            .map(|d| self.plan(seat, d.note()))
+            .collect();
+        // A note for no tree yet, of a task whose tree a queued note makes: into that turn.
+        let makers: Vec<(TaskKey, Target)> = plans
+            .iter()
+            .filter(|p| p.create.is_some())
+            .filter_map(|p| Some((p.target.task()?.clone(), p.target.clone())))
+            .collect();
+        for (d, p) in st.pending.iter().zip(plans.iter_mut()) {
+            if p.target == Target::Inbox
+                && let Some(t) = d.note().task()
+                && let Some((_, target)) = makers.iter().find(|(k, _)| *k == t)
+            {
+                p.target = target.clone();
+            }
+        }
+        let mut gate = None;
+        let mut held = Vec::with_capacity(plans.len());
+        for (d, p) in st.pending.iter().zip(&plans) {
+            let new_tree = match &p.target {
+                Target::Tree { task, review } => {
+                    p.create.is_some()
+                        && (*review || self.trees.existing(seat.name(), task, *review).is_none())
+                }
+                Target::Inbox => false,
+            };
+            let gated = if new_tree {
+                let g = match gate {
+                    Some(g) => g,
+                    None => *gate.insert(self.gate_check().await),
+                };
+                (d.note().kind == Kind::Assign && g != Gate::Open) || g == Gate::LowDisk
+            } else {
+                false
+            };
+            held.push(gated);
+        }
+        // A note that joins a held maker's tree is held with it.
+        let held_targets: HashSet<Target> = plans
+            .iter()
+            .zip(&held)
+            .filter(|(p, h)| **h && p.create.is_some())
+            .map(|(p, _)| p.target.clone())
+            .collect();
+        for (p, h) in plans.iter().zip(held.iter_mut()) {
+            if !*h && p.create.is_none() && held_targets.contains(&p.target) {
+                *h = true;
+            }
+        }
+        // Review trees may belong to a prior host of this seat. The hub registry
+        // supplies their identity without relying on that host's filesystem.
+        let review_trees = if st.pending.iter().any(|d| d.note().kind == Kind::Review) {
+            self.bus.trees().await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let controller = self.cfg.controller().expect("validated controller");
+        let triage_seats: HashSet<Seat> = if st.pending.iter().any(|d| {
+            d.note().priority == hgl_ai_proto::NotePriority::High && d.note().kind == Kind::Assign
+        }) {
+            self.bus
+                .hosts()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|h| h.seats)
+                .filter(|s| s.role == Role::Triage)
+                .map(|s| s.seat)
+                .chain(
+                    self.cfg
+                        .seats
+                        .iter()
+                        .filter(|s| s.role == Role::Triage)
+                        .map(|s| s.name.clone()),
+                )
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        // Rank whole eligible turns: sendbacks and reviews of an existing review tree
+        // precede new work, then high priority precedes normal. Ties keep stream order.
+        let mut best: Option<(usize, bool, bool, u64)> = None;
+        for i in 0..plans.len() {
+            if held[i] || st.busy.get(&plans[i].target).is_some_and(|u| *u > now) {
+                continue;
+            }
+            let mut followup = false;
+            let mut high = false;
+            let mut first = u64::MAX;
+            for j in 0..plans.len() {
+                if held[j] || plans[j].target != plans[i].target {
+                    continue;
+                }
+                let note = st.pending[j].note();
+                first = first.min(st.pending[j].seq());
+                followup |= note.kind == Kind::Sendback
+                    || (note.kind == Kind::Review
+                        && note.task().is_some_and(|task| {
+                            review_trees
+                                .iter()
+                                .any(|r| r.seat == *seat.name() && r.task == task && r.review)
+                                || self.trees.existing(seat.name(), &task, true).is_some()
+                        }));
+                high |= note.priority == hgl_ai_proto::NotePriority::High
+                    && note.may_prioritize(
+                        &controller,
+                        note.sender.as_str() == "triage" || triage_seats.contains(&note.sender),
+                        seat.name(),
+                    );
+            }
+            if best.is_none_or(|(_, f, h, seq)| {
+                (followup, high) > (f, h) || ((followup, high) == (f, h) && first < seq)
+            }) {
+                best = Some((i, followup, high, first));
+            }
+        }
+        let idx = best?.0;
+        let target = plans[idx].target.clone();
+        let mut group = Vec::new();
+        let mut creates = Vec::new();
+        let mut rest = Vec::new();
+        for ((d, p), h) in st.pending.drain(..).zip(plans).zip(held) {
+            if p.target == target && !h {
+                creates.push((d.seq(), p.create));
+                group.push(d);
+            } else {
+                rest.push(d);
+            }
+        }
+        st.pending = rest;
+        // A deferred or redelivered note may have arrived after a newer one.
+        group.sort_by_key(|d| d.seq());
+        if let Target::Tree { task, review } = &target {
+            // A turn of the task after its end is a restart: the tree is its now, not a
+            // removal still owed (older notes of the task are moot, so these are later).
+            lock(&seat.cleanup).settle(task, *review);
+        }
+        let create = turn::choose_create(creates);
+        // The tree the turn runs in: one kept from before (a review always gets a new one),
+        // or the one its creating note makes.
+        let start = match &target {
+            Target::Inbox => None,
+            Target::Tree { task, review } => {
+                let fresh = matches!(create, Some((_, Create::Review { .. })));
+                match self.trees.existing(seat.name(), task, *review) {
+                    Some(dir) if !fresh => hgl_ai_tree::read_task(&dir).ok().and_then(|f| f.seq),
+                    _ => create.as_ref().map(|(seq, _)| *seq),
+                }
+            }
+        };
+        let hold = self.bus.state_get("hold").await.ok().flatten();
+        let mode = self.bus.state_get("mode").await.ok().flatten();
+        let (binding_idx, _) = seat.current();
+        let notes = group
+            .iter()
+            .map(|d| (d.seq(), d.delivered(), d.note().clone()))
+            .collect();
+        let (stop_tx, stop_rx) = watch::channel(Stop::None);
+        let slot = TreeSlot::default();
+        let job = turn::Job {
+            seat: seat.clone(),
+            target: target.clone(),
+            create,
+            notes,
+            hold,
+            mode,
+            binding_idx,
+            stop: stop_rx,
+            slot: slot.clone(),
+        };
+        let handle = tokio::spawn(self.clone().turn(job));
+        Some(Running {
+            target,
+            start,
+            deliveries: Arc::new(Mutex::new(group)),
+            stop: stop_tx,
+            handle,
+            slot,
+        })
+    }
+
+    /// Settle the notes of an ended turn by its outcome; `end` is the stream sequence of
+    /// the ending note that stopped it, if one did. A real failure is counted and naked (or
+    /// dead-lettered); an administrative hold keeps the notes in `pending`, alive, and spends
+    /// no delivery (PROTO-8).
+    pub(super) async fn finish(
+        &self,
+        seat: &Arc<SeatRt>,
+        r: Running<B::Delivery>,
+        out: std::result::Result<TurnOut, JoinError>,
+        st: &mut SeatState<B::Delivery>,
+        end: Option<u64>,
+    ) {
+        let ds: Vec<Arc<B::Delivery>> = lock(&r.deliveries).clone();
+        let out = match out {
+            Ok(o) => o,
+            Err(e) => {
+                // The turn task panicked or was cancelled: kill its tree, then count it.
+                let tree = lock(&r.slot).clone();
+                if let Some(t) = tree {
+                    proc::reap(&t, self.opts.kill_grace, Duration::from_secs(10)).await;
+                }
+                tracing::error!(
+                    target: "hgl_ai_bridge",
+                    seat = %seat.name(), "turn task failed: {e}"
+                );
+                return self
+                    .failed(seat, &ds, &format!("the turn task failed: {e}"))
+                    .await;
+            }
+        };
+        let seqs: Vec<u64> = ds.iter().map(|d| d.seq()).collect();
+        tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), ?seqs, target = %r.target, outcome = ?out.outcome, "turn ended");
+        if !matches!(out.outcome, Outcome::Busy(_)) {
+            lock(&seat.busy_told).remove(&r.target);
+        }
+        if !matches!(out.outcome, Outcome::PrepFailed(_) | Outcome::Blocked(_)) {
+            st.prep_failures.remove(&r.target);
+            lock(&seat.prep_told).remove(&r.target);
+        }
+        match out.outcome {
+            Outcome::Clean => {
+                seat.exhausted_told.store(false, Ordering::Relaxed);
+                for d in &ds {
+                    let _ = d.ack().await;
+                }
+                let mut f = lock(&seat.failures);
+                seqs.iter().for_each(|s| f.clear(*s));
+            }
+            Outcome::Stopped => {
+                // Its task ended (`landed`, `closed`): the notes sent before the end are moot;
+                // later ones are newer intent and run again.
+                for d in ds {
+                    if end.is_none_or(|e| d.seq() < e) {
+                        let _ = d.ack().await;
+                        lock(&seat.failures).clear(d.seq());
+                    } else {
+                        let _ = d.nak(self.opts.nak_delay).await;
+                    }
+                }
+            }
+            Outcome::Quota(msg) => {
+                // Held, not naked: a quota refusal is no failure of the notes.
+                if !self.failover(seat, out.binding_idx, &msg, &r.target).await {
+                    *lock(&seat.quota_until) = Some(Instant::now() + self.opts.quota_retry);
+                }
+                st.pending.splice(0..0, newest(ds));
+            }
+            Outcome::PrepFailed(ref msg) | Outcome::Blocked(ref msg) => {
+                // It may heal (the network, the hub, a fetch, a push resolving a stale tree):
+                // held and tried again, backing off.
+                let n = st.prep_failures.entry(r.target.clone()).or_insert(0);
+                *n += 1;
+                let wait = self.opts.prep_retry * (1u32 << (*n - 1).min(4));
+                st.busy.insert(r.target.clone(), Instant::now() + wait);
+                st.pending.splice(0..0, newest(ds));
+                if lock(&seat.prep_told).insert(r.target.clone()) {
+                    let (kind, what) = match out.outcome {
+                        Outcome::Blocked(_) => {
+                            (Kind::Blocked, "blocked: a turn would run on a stale tree")
+                        }
+                        _ => (Kind::Note, "could not prepare"),
+                    };
+                    let body = format!(
+                        "[bridge] {}/{}: {what} {} for a turn: {msg}. Its notes are held and tried again (backing off to {:?}); a `closed` note for the task drops them.",
+                        self.cfg.host,
+                        seat.name(),
+                        r.target,
+                        self.opts.prep_retry * 16
+                    );
+                    self.tell(seat.name(), kind, r.target.task(), body).await;
+                }
+            }
+            Outcome::CannotStart(msg) => {
+                // A retry fails alike: drop the notes at once and say which.
+                for d in &ds {
+                    let _ = d.term().await;
+                    lock(&seat.failures).clear(d.seq());
+                }
+                let notes: Vec<String> = ds
+                    .iter()
+                    .map(|d| format!("seq {} {} from {}", d.seq(), d.note().kind, d.note().sender))
+                    .collect();
+                let body = format!(
+                    "[bridge] {}/{}: cannot start a turn in {}: {msg}. A retry would fail alike, so its notes are dropped, not retried: {}. Fix the cause and send them again.",
+                    self.cfg.host,
+                    seat.name(),
+                    r.target,
+                    notes.join("; ")
+                );
+                self.tell(seat.name(), Kind::Note, r.target.task(), body)
+                    .await;
+            }
+            Outcome::Failed(msg) => self.failed(seat, &ds, &msg).await,
+            Outcome::Shutdown => nak_all(&ds, self.opts.nak_delay).await,
+            Outcome::Busy(who) => {
+                // Another process holds the task's turn lock: wait, do not start a second turn.
+                st.busy
+                    .insert(r.target.clone(), Instant::now() + self.opts.busy_retry);
+                st.pending.splice(0..0, newest(ds));
+                if lock(&seat.busy_told).insert(r.target.clone()) {
+                    let body = format!(
+                        "[bridge] {}/{}: another process ({who}) still holds the turn lock of {}; its notes wait.",
+                        self.cfg.host,
+                        seat.name(),
+                        r.target
+                    );
+                    self.tell(seat.name(), Kind::Note, r.target.task(), body)
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// A real failure of a turn (PROTO-8): count it for each of its notes; nak a note below
+    /// [`Options::max_failures`], dead-letter one that reached it.
+    async fn failed(&self, seat: &Arc<SeatRt>, ds: &[Arc<B::Delivery>], why: &str) {
+        let mut done: Vec<u64> = Vec::new();
+        for d in newest(ds.to_vec()) {
+            let n = lock(&seat.failures).record(d.seq(), why);
+            if n < self.opts.max_failures {
+                continue;
+            }
+            done.push(d.seq());
+            self.dead_letter(seat, &d, n, why).await;
+        }
+        for d in ds {
+            if !done.contains(&d.seq()) {
+                let _ = d.nak(self.opts.nak_delay).await;
+            }
+        }
+    }
+
+    /// The seat's binding after the cool-down: back to its primary (PROTO-17).
+    async fn back_to_primary(&self, seat: &Arc<SeatRt>) {
+        let since = *lock(&seat.failed_over_at);
+        let Some(since) = since else { return };
+        if since.elapsed() < self.opts.failover_cooldown {
+            return;
+        }
+        let from = {
+            let mut b = lock(&seat.binding);
+            *lock(&seat.failed_over_at) = None;
+            if *b == 0 {
+                return;
+            }
+            std::mem::replace(&mut *b, 0)
+        };
+        *lock(&seat.quota_until) = None;
+        seat.exhausted_told.store(false, Ordering::Relaxed);
+        let from = self.describe(&seat.binding_at(from));
+        let to = self.describe(&seat.binding_at(0));
+        tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), %from, %to, "cool-down over; back to the primary binding");
+        let body = format!(
+            "[bridge] Seat {} on {} returns from {from} to its primary {to} after the {:?} cool-down.",
+            seat.name(),
+            self.cfg.host,
+            self.opts.failover_cooldown
+        );
+        self.tell(seat.name(), Kind::Note, None, body).await;
+    }
+
+    /// PROTO-17: move the seat to its next binding after a quota refusal on `used`, skipping
+    /// one whose family would break ROLE-11 for the refused turn's task. Whether it moved
+    /// (or another refusal moved it already).
+    async fn failover(&self, seat: &Arc<SeatRt>, used: usize, msg: &str, target: &Target) -> bool {
+        let cur = self
+            .cfg
+            .resolve(&seat.binding_at(used))
+            .ok()
+            .map(|r| r.family);
+        let mut skipped = Vec::new();
+        let mut to = None;
+        for i in used + 1..=seat.cfg.fallback.len() {
+            let b = seat.binding_at(i);
+            let family = match self.cfg.resolve(&b) {
+                Ok(r) => r.family,
+                Err(e) => {
+                    skipped.push(format!("{} ({e})", b.runtime));
+                    continue;
+                }
+            };
+            match self.role9_block(seat, target, cur, family).await {
+                None => {
+                    to = Some(i);
+                    break;
+                }
+                Some(why) => skipped.push(format!("{} ({why})", self.describe(&b))),
+            }
+        }
+        {
+            let mut b = lock(&seat.binding);
+            if *b != used {
+                return true;
+            }
+            if let Some(i) = to {
+                *b = i;
+                *lock(&seat.failed_over_at) = Some(Instant::now());
+            }
+        }
+        let from = self.describe(&seat.binding_at(used));
+        let msg: String = msg.chars().take(200).collect();
+        let skipped = if skipped.is_empty() {
+            String::new()
+        } else {
+            format!(" Skipped: {}.", skipped.join("; "))
+        };
+        match to {
+            Some(i) => {
+                let to = self.describe(&seat.binding_at(i));
+                tracing::warn!(
+                    target: "hgl_ai_bridge",
+                    seat = %seat.name(), %from, %to, "quota refusal; failing over"
+                );
+                let body = format!(
+                    "[bridge] Failover: seat {} on {} moved from {from} to {to} after a quota refusal ({msg}). Later turns use {to}, and the seat returns to its primary after {:?}; ROLE-11 applies to the new family.{skipped}",
+                    seat.name(),
+                    self.cfg.host,
+                    self.opts.failover_cooldown
+                );
+                self.tell(seat.name(), Kind::Note, None, body).await;
+                true
+            }
+            None => {
+                if !seat.exhausted_told.swap(true, Ordering::Relaxed) {
+                    let body = format!(
+                        "[bridge] Quota: seat {} on {} was refused on {from} ({msg}) and has no fallback left to move to.{skipped} Its notes are held and tried again every {:?}.",
+                        seat.name(),
+                        self.cfg.host,
+                        self.opts.quota_retry
+                    );
+                    self.tell(seat.name(), Kind::Note, None, body).await;
+                }
+                false
+            }
+        }
+    }
+
+    /// Why moving the turn of `target` from family `cur` to `to` would break ROLE-11, if it
+    /// would. A review keeps the family the controller gave it (it was chosen to differ from
+    /// the author's). An implementor's task must leave a live reviewer family that is none of
+    /// its authors'. Unknown (the hub unreadable, no reviewer live): allowed.
+    async fn role9_block(
+        &self,
+        seat: &SeatRt,
+        target: &Target,
+        cur: Option<Family>,
+        to: Family,
+    ) -> Option<String> {
+        let Target::Tree { task, review } = target else {
+            return None;
+        };
+        if *review {
+            if Some(to) == cur {
+                return None;
+            }
+            return Some(format!(
+                "a review keeps its family ({}), which differs from the author's",
+                cur.map(|f| f.to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            ));
+        }
+        let mut authors: HashSet<Family> = HashSet::new();
+        if let Some(dir) = self.trees.existing(seat.name(), task, false)
+            && let Ok(f) = hgl_ai_tree::read_task(&dir)
+        {
+            authors.extend(f.families);
+        }
+        if Some(to) == cur && authors.contains(&to) {
+            return None;
+        }
+        authors.insert(to);
+        let reviewers: HashSet<Family> = match self.bus.hosts().await {
+            Ok(hosts) => hosts
+                .iter()
+                .flat_map(|h| h.seats.iter())
+                .filter(|s| s.role == Role::Reviewer)
+                .map(|s| s.family)
+                .collect(),
+            Err(e) => {
+                tracing::warn!(
+                    target: "hgl_ai_bridge",
+                    "reading the hosts for ROLE-11: {e}; not checked"
+                );
+                return None;
+            }
+        };
+        if reviewers.is_empty() || reviewers.iter().any(|f| !authors.contains(f)) {
+            return None;
+        }
+        let mut names: Vec<String> = reviewers.iter().map(|f| f.to_string()).collect();
+        names.sort();
+        Some(format!(
+            "every live reviewer family ({}) would then be among the task's authors",
+            names.join(", ")
+        ))
+    }
+}
