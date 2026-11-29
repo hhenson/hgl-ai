@@ -1625,10 +1625,12 @@ pub async fn evaluate<G: Gh>(
                                 record(bus, lock, repo, number, Some(&Progress::merged(&m))).await
                             {
                                 let left = left_of(None, opts.after, &s.wrapper);
+                                // The head GitHub shows merged, not the one asked for: a
+                                // replaced intent's merge is not this head's (r5 at 7c22d907).
                                 return Outcome::partial(
                                     repo,
                                     number,
-                                    &f.pr.head,
+                                    m.head(),
                                     Some(m.merge()),
                                     &left,
                                     e,

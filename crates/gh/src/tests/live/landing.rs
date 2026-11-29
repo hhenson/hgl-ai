@@ -2093,3 +2093,92 @@ async fn a_read_naming_another_pull_request_records_no_landing() {
     );
     assert_eq!(posts(&gh, "merge-async"), 0);
 }
+
+/// Replaces alpha #7's record with an intent at `other` (when given) at the merge request,
+/// then, at the read back, makes the state stream refuse every write (a one-byte maximum
+/// message size): reads go on, the merged record's write fails.
+struct WriteRefused {
+    gh: FakeGh,
+    bus: Bus,
+    url: String,
+    other: Option<String>,
+    step: std::sync::atomic::AtomicU8,
+}
+
+impl crate::exec::Gh for WriteRefused {
+    async fn exec(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+    ) -> crate::Result<crate::exec::Output> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let call = args.join(" ");
+        if call.contains("merge-async --input") && self.step.load(SeqCst) == 0 {
+            if let Some(other) = &self.other {
+                put_alpha_record(&self.bus, &crate::progress::Progress::intent(other)).await;
+            }
+            self.step.store(1, SeqCst);
+        } else if call.contains("pulls/7") && self.step.load(SeqCst) == 1 {
+            let js = async_nats::jetstream::new(async_nats::connect(&self.url).await.unwrap());
+            let name = format!("KV_{}", hgl_ai_proto::KV_STATE);
+            let mut config = js
+                .get_stream(&name)
+                .await
+                .unwrap()
+                .info()
+                .await
+                .unwrap()
+                .config
+                .clone();
+            config.max_message_size = 1;
+            js.update_stream(config).await.unwrap();
+            self.step.store(2, SeqCst);
+        }
+        self.gh.exec(args, stdin).await
+    }
+}
+
+/// r5 at 7c22d907 on #252 (finding 2, the last path): A passes the gate, the intent is
+/// replaced by B's during the merge request, GitHub shows B merged, and the merged
+/// record's write is refused. PARTIAL names B, not approved. The control, no replacement:
+/// PARTIAL at A, approved.
+#[tokio::test]
+async fn a_refused_merged_write_after_a_replaced_intent_is_not_approved() {
+    let other = "b".repeat(40);
+    for replaced in [true, false] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        authored_and_reviewed(&b).await;
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        s.pins = vec![];
+        let shown = if replaced {
+            merged_otherwise("another head")
+        } else {
+            fixture("pr-merged.json")
+        };
+        let gh = WriteRefused {
+            gh: merge_once_gh(|g| g.once("pulls/7", &shown)),
+            bus: bus(&h).await,
+            url: h.url.clone(),
+            other: replaced.then(|| other.clone()),
+            step: Default::default(),
+        };
+        let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            gh.step.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the race ran"
+        );
+        let want = if replaced { other.as_str() } else { HEAD };
+        assert_eq!(
+            (l.outcome.kind(), l.outcome.head(), l.outcome.merge_commit()),
+            (crate::gate::Kind::Partial, want, Some(MERGE)),
+            "replaced {replaced}: {}",
+            l.outcome.line
+        );
+        assert_eq!(l.outcome.approved(), !replaced, "{}", l.outcome.line);
+    }
+}
