@@ -56,6 +56,18 @@ enum Cmd {
     /// Land a pull request: the gate until it decides, then `main`, `landed.log`, notes and pins.
     /// A pull request an earlier attempt merged has the steps it left finished.
     Land(LandArgs),
+    /// Release a landing lease after proving its process is gone on this installation.
+    ReleaseStaleLand {
+        repo: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Fixed recovery operation of the installed helper.
+    #[command(hide = true)]
+    ReleaseStaleLocal {
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Build the landing train, or inspect or drop a car.
     Train {
         /// Repository to advance.
@@ -508,10 +520,28 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         );
     }
     let cfg = ctx.load_config()?;
-    let s = Settings::from_config(&cfg)?;
+    let mut s = Settings::from_config(&cfg)?;
+    if let Cmd::ReleaseStaleLand { repo, dry_run } = args.cmd.as_ref() {
+        return crossing::release_stale(ctx, &cfg, repo, *dry_run).await;
+    }
+    if let Cmd::ReleaseStaleLocal { dry_run } = args.cmd.as_ref() {
+        return crossing::release_local(ctx, &cfg, "hgl-ai", *dry_run).await;
+    }
+    let takes_lock = match args.cmd.as_ref() {
+        Cmd::Land(a) => !a.gate.dry_run && !cfg.github.landing_via_sudo,
+        Cmd::MergeIfClean(g) => !g.dry_run && !cfg.github.landing_via_sudo,
+        Cmd::ApproveAndMerge { .. } => true,
+        _ => false,
+    };
+    if takes_lock {
+        s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
+    }
     let gh = if matches!(args.cmd.as_ref(), Cmd::Bot { .. }) {
         GhCli::default()
-    } else if matches!(*args.cmd, Cmd::Coord { .. } | Cmd::Train { .. }) {
+    } else if matches!(
+        *args.cmd,
+        Cmd::Coord { .. } | Cmd::Train { .. } | Cmd::ApproveAndMerge { .. }
+    ) {
         // The coordinator can deliver durable alerts even when GitHub auth fails.
         configured_gh(&cfg)?
     } else {
@@ -672,6 +702,9 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             }
             Ok(EXIT_OK)
         }
+        Cmd::ReleaseStaleLand { .. } | Cmd::ReleaseStaleLocal { .. } => {
+            unreachable!("handled before GitHub auth")
+        }
         Cmd::MergeIfClean(a) => {
             crossing::run(ctx, &cfg, &s, &gh, crossing::Operation::Once(a)).await
         }
@@ -681,7 +714,13 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             pr,
             head,
             main,
-        } => crossing::receive(&cfg, &s, &gh, &repo, pr, &head, &main).await,
+        } => match crossing::receive(&cfg, &s, &gh, &repo, pr, &head, &main).await {
+            Ok(code) => Ok(code),
+            Err(e) => {
+                eprintln!("{}", land::status_line(&e.to_string()));
+                Ok(super::exit_code_for(&e))
+            }
+        },
         Cmd::Train { repo, dry_run, cmd } => {
             if repo.is_some() && cmd.is_some() {
                 anyhow::bail!("give a repository or train subcommand, not both");

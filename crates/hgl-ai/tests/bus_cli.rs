@@ -1094,3 +1094,94 @@ async fn nats_for(hub: &Hub, credential: &str) -> async_nats::jetstream::Context
             .unwrap(),
     )
 }
+
+#[tokio::test]
+async fn terminated_landing_helper_releases_its_lease_before_exit() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(hub) = Hub::start("helper-stop") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    let token = hub.dir.0.join("test-token");
+    std::fs::write(&token, "fixture").unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    cfg.github.token_file = Some(token.display().to_string());
+    cfg.github.merge_token_file = cfg.github.token_file.clone();
+    cfg.save(&hub.config).unwrap();
+    let gh = hub.dir.0.join("gh");
+    std::fs::write(&gh, "#!/bin/sh\n[ \"$1\" = auth ]\n").unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let bus = Bus::connect_url(&hub.url, Some(hub.token()))
+        .await
+        .unwrap();
+    let key = "lock.land.hgl-ai";
+    bus.state_put("hold", "test hold").await.unwrap();
+    let head = "1".repeat(40);
+    let main = "2".repeat(40);
+    let land = |timeout| {
+        let mut child = hub
+            .cmd(&["gh", "approve-and-merge", "hgl-ai", "7", &head, &main])
+            .env("PATH", &hub.dir.0)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let body = serde_json::json!({"operation":{"Land":{
+            "gate":{"repo":"hgl-ai","pr":7,"head":head,"triaged":false,"hygiene_read":false,"no_update":false,"dry_run":false,"seats":[],"no_comment":true},
+            "timeout":{"secs":timeout,"nanos":0},"interval":{"secs":60,"nanos":0},"no_pins":true
+        }},"json":false});
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.to_string().as_bytes())
+            .unwrap();
+        child
+    };
+    let recovery = ["gh", "release-stale-land", "hgl-ai"];
+    for sig in [Some(libc::SIGTERM), Some(libc::SIGKILL), None] {
+        let child = land(if sig.is_some() { 120 } else { 2 });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while bus.lock_get(key).await.unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("helper acquired lock");
+        if let Some(sig) = sig {
+            assert_eq!(hub.run(&recovery).status.code(), Some(3), "live holder");
+            assert_eq!(unsafe { libc::kill(child.id() as i32, sig) }, 0);
+        }
+        let done = tokio::time::timeout(
+            Duration::from_secs(8),
+            tokio::task::spawn_blocking(move || child.wait_with_output().unwrap()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        if sig == Some(libc::SIGKILL) {
+            let snapshot = bus.lock_snapshot(key).await.unwrap().unwrap();
+            assert!(
+                ok(&hub.run(&["gh", "release-stale-land", "hgl-ai", "--dry-run"]))
+                    .contains("would release")
+            );
+            assert!(ok(&hub.run(&recovery)).contains("released"));
+            let replacement = bus.lock_acquire(key, "another holder").await.unwrap();
+            assert!(
+                !snapshot.release_unchanged().await.unwrap(),
+                "replacement survived"
+            );
+            assert_eq!(hub.run(&recovery).status.code(), Some(3));
+            replacement.release().await.unwrap();
+        } else {
+            assert_eq!(done.status.code(), Some(3), "{}", err(&done));
+            assert!(
+                err(&done).contains(if sig.is_some() { "SIGTERM" } else { "deadline" }),
+                "{}",
+                err(&done)
+            );
+        }
+        assert!(bus.lock_get(key).await.unwrap().is_none());
+    }
+}

@@ -78,6 +78,32 @@ pub struct Landing {
     pub after: Vec<String>,
 }
 
+/// A single terminal-safe diagnostic. Redact before truncation to avoid printing a
+/// prefix of a credential at the boundary.
+pub fn status_line(text: &str) -> String {
+    crate::precheck::redact(text)
+        .chars()
+        .map(|c| if c.is_ascii_graphic() { c } else { ' ' })
+        .take(512)
+        .collect()
+}
+
+/// Report a slow delegated read once, while continuing the original future.
+pub(crate) async fn report_wait<F: Future>(
+    work: F,
+    delegated: bool,
+    stage: impl std::fmt::Debug,
+) -> F::Output {
+    tokio::pin!(work);
+    if delegated {
+        tokio::select! {
+            result = &mut work => return result,
+            _ = tokio::time::sleep(Duration::from_secs(2)) => eprintln!("landing helper waiting for {stage:?}"),
+        }
+    }
+    work.await
+}
+
 /// Wait on the shared table until it says the pull request can land, before any GitHub
 /// call (the shell `land-when-ready`). `Some` is a decision without GitHub: the bot's limit.
 async fn wait_for_table(
@@ -85,7 +111,7 @@ async fn wait_for_table(
     repo: &str,
     number: u64,
     head: &str,
-    triaged: bool,
+    opts: &gate::Opts,
     deadline: Instant,
 ) -> Result<Option<Outcome>> {
     let mut shown = String::new();
@@ -96,7 +122,7 @@ async fn wait_for_table(
             repo,
             number,
             head,
-            triaged,
+            opts.triaged,
             chrono::Utc::now(),
         ) {
             TableWord::Ask(_) => return Ok(None),
@@ -104,6 +130,12 @@ async fn wait_for_table(
                 let line =
                     format!("{repo} #{number}: the review bot reports its usage limit BOTLIMIT");
                 return Ok(Some(Outcome::new(Kind::BotLimit, line, false, head)));
+            }
+            TableWord::NotYet(why) if opts.pinned_main.is_some() => {
+                // A fresh verdict cannot change an unresolved thread in the advisory
+                // table. Read the live gate now and return its decision to the caller.
+                eprintln!("landing helper checking GitHub after table reported {why}");
+                return Ok(None);
             }
             TableWord::NotYet(why) => {
                 if Instant::now() + TABLE_POLL >= deadline {
@@ -135,7 +167,7 @@ async fn wait_for_hold(bus: &Bus, deadline: Instant) -> Result<Option<String>> {
         if Instant::now() >= deadline {
             return Ok(Some(h.value.trim().to_string()));
         }
-        eprintln!("hold until {}: waiting", h.value.trim());
+        eprintln!("hold until {}: waiting", status_line(h.value.trim()));
         tokio::time::sleep(
             Duration::from_secs(60).min(deadline.saturating_duration_since(Instant::now())),
         )
@@ -312,14 +344,22 @@ async fn land_locked<G: Gh>(
         }
         // Read point 1, each attempt: what GitHub and the hub say together. The gate decides
         // on this pull request read, the one the verdict was MERGE on.
-        let a = landing::assess(gh, s, Some(bus), repo, number, head).await;
+        let a = report_wait(
+            landing::assess(gh, s, Some(bus), repo, number, head),
+            gate_opts.pinned_main.is_some(),
+            "pull request and landing record",
+        )
+        .await;
         let pr = match a.verdict {
             Verdict::Confirmed(m, found) => {
                 return confirmed(gh, s, bus, repo, number, m, found, o, lock).await;
             }
             Verdict::Merge(pr) => pr,
             Verdict::Unread(Error::RateLimited(m)) if Instant::now() + o.interval < deadline => {
-                eprintln!("{repo} #{number}: GitHub rate limit ({m}); trying again");
+                eprintln!(
+                    "{repo} #{number}: GitHub rate limit ({}); trying again",
+                    status_line(&m)
+                );
                 tokio::time::sleep(o.interval).await;
                 continue;
             }
@@ -329,7 +369,7 @@ async fn land_locked<G: Gh>(
                     break out;
                 }
                 if out.line != shown {
-                    eprintln!("{}", out.line);
+                    eprintln!("{}", status_line(&out.line));
                     shown = out.line.clone();
                 }
                 tokio::time::sleep(o.interval).await;
@@ -339,7 +379,7 @@ async fn land_locked<G: Gh>(
         if !table_read {
             table_read = true;
             if let Some(outcome) =
-                wait_for_table(bus, repo, number, head, o.gate.triaged, deadline).await?
+                wait_for_table(bus, repo, number, head, &o.gate, deadline).await?
             {
                 let after = Vec::new();
                 return Ok((Landing { outcome, after }, String::new()));
@@ -377,7 +417,10 @@ async fn land_locked<G: Gh>(
         let out = match result {
             Ok(out) => out,
             Err(Error::RateLimited(m)) if Instant::now() + o.interval < deadline => {
-                eprintln!("{repo} #{number}: GitHub rate limit ({m}); trying again");
+                eprintln!(
+                    "{repo} #{number}: GitHub rate limit ({}); trying again",
+                    status_line(&m)
+                );
                 tokio::time::sleep(o.interval).await;
                 continue;
             }
@@ -387,13 +430,30 @@ async fn land_locked<G: Gh>(
             updating_head = Some(out.head().to_owned());
         }
         if out.line != shown {
-            eprintln!("{}", out.line);
+            eprintln!("{}", status_line(&out.line));
             shown = out.line.clone();
         }
-        if !out.retry || Instant::now() + o.interval >= deadline {
+        if !out.retry || Instant::now() >= deadline {
             break out;
         }
-        tokio::time::sleep(o.interval).await;
+        if let Some(main) = gate_opts.pinned_main.filter(|_| out.waiting_for_verdict) {
+            let main =
+                std::str::from_utf8(&main).map_err(|_| crate::invalid("invalid pinned main"))?;
+            crate::builds::wait_for_verdicts(
+                bus,
+                repo,
+                number,
+                out.head(),
+                main,
+                &s.gate_rules(repo).verdicts,
+                deadline.min(Instant::now() + o.interval).into(),
+            )
+            .await?;
+        } else if Instant::now() + o.interval >= deadline {
+            break out;
+        } else {
+            tokio::time::sleep(o.interval).await;
+        }
     };
     settle(gh, s, bus, repo, number, outcome, o, lock).await
 }
@@ -454,7 +514,7 @@ async fn confirmed<G: Gh>(
         }
     };
     let outcome = Outcome::landed(Kind::Resumed, line, &m);
-    eprintln!("{}", outcome.line);
+    eprintln!("{}", status_line(&outcome.line));
     finish(gh, s, bus, repo, number, outcome, o, lock, prog).await
 }
 
@@ -1037,11 +1097,18 @@ async fn main_of<G: Gh>(
             Ok(sha) => return Ok(Some(sha)),
             Err(e @ (Error::RateLimited(_) | Error::Auth(_))) => return Err(e),
             Err(e) if exec::is_not_found(&e) => {
-                eprintln!("{repo}: no main ({e}); left out of {}", state::KEY_MAIN);
+                eprintln!(
+                    "{repo}: no main ({}); left out of {}",
+                    status_line(&e.to_string()),
+                    state::KEY_MAIN
+                );
                 return Ok(None);
             }
             Err(e) if tries < MAIN_TRIES => {
-                eprintln!("{repo}: reading main: {e}; trying again in {pause:?}");
+                eprintln!(
+                    "{repo}: reading main: {}; trying again in {pause:?}",
+                    status_line(&e.to_string())
+                );
                 tokio::time::sleep(pause).await;
                 pause *= 2;
             }

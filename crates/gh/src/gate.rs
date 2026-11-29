@@ -1883,7 +1883,11 @@ async fn evaluate_with<G: Gh>(
         }
         match decide(&f, repo, asked, &rules, opts) {
             Step::Need(n) => {
-                fill(gh, s, bus, repo, &mut f, n, opts.closes, requests).await?;
+                if opts.pinned_main.is_some() && n == Need::Verdicts {
+                    eprintln!("landing helper checking or requesting build verdicts");
+                }
+                let read = fill(gh, s, bus, repo, &mut f, n, opts.closes, requests);
+                crate::land::report_wait(read, opts.pinned_main.is_some(), n).await?;
                 if n == Need::Verdicts
                     && let Some(position) = position
                     && f.verdicts

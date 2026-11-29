@@ -427,10 +427,19 @@ const GATE_RECIPE: &str = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"
 
 impl GateRig {
     async fn start(builder: bool) -> Option<GateRig> {
-        use hgl_ai_build::service::{self, Settings};
-        use std::sync::Arc;
         let h = hub()?;
         let b = bus(&h).await;
+        let builder_bus = if builder {
+            Some(Bus::connect_url(&h.url, None).await.unwrap())
+        } else {
+            None
+        };
+        Some(Self::with_hub(h, b, builder_bus).await)
+    }
+
+    async fn with_hub(h: Hub, b: Bus, builder_bus: Option<Bus>) -> GateRig {
+        use hgl_ai_build::service::{self, Settings};
+        use std::sync::Arc;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         let bare = root.join("origin.git");
@@ -450,7 +459,7 @@ impl GateRig {
             .unwrap();
         let name = hgl_ai_proto::build::Platform::current().unwrap().as_str();
         let (mut stop, mut svc) = (None, None);
-        if builder {
+        if let Some(builder_bus) = builder_bus {
             let mut cfg = hgl_ai_config::Config::new("lab1");
             cfg.paths.work_root = root.join("work").display().to_string();
             cfg.paths.data_dir = root.join("data").display().to_string();
@@ -463,7 +472,7 @@ impl GateRig {
                 verdicts: true,
                 pr_ended: None,
             };
-            let svc_bus = Arc::new(Bus::connect_url(&h.url, None).await.unwrap());
+            let svc_bus = Arc::new(builder_bus);
             let (tx, rx) = tokio::sync::watch::channel(false);
             svc = Some(tokio::spawn(service::serve(svc_bus, lanes, settings, rx)));
             stop = Some(tx);
@@ -473,7 +482,7 @@ impl GateRig {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
-        Some(GateRig {
+        GateRig {
             h,
             b,
             _tmp: tmp,
@@ -483,7 +492,7 @@ impl GateRig {
             name,
             stop,
             svc,
-        })
+        }
     }
 
     async fn rev(&self) -> u64 {

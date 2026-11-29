@@ -2988,3 +2988,136 @@ async fn delegated_landing_finishes_its_own_branch_update() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delegated_landing_requests_a_missing_verdict_and_merges_when_it_arrives() {
+    use hgl_ai_install::{
+        nats::{Auth, render_conf},
+        users::{Registry, Role},
+    };
+    let Some(bin) = on_path("nats-server") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut users = Registry::default();
+    let lander = users.issue("lander", Role::Seat, false).unwrap();
+    let builder = users.issue("builder", Role::Builder, false).unwrap();
+    let admin = users.issue("admin", Role::Admin, false).unwrap();
+    std::fs::create_dir(dir.path().join("store")).unwrap();
+    let conf = dir.path().join("nats.conf");
+    let rendered = render_conf(
+        "127.0.0.1",
+        0,
+        &dir.path().join("store"),
+        &Auth::Users(&users),
+    );
+    std::fs::write(&conf, rendered.replace("port: 0\n", "port: -1\n")).unwrap();
+    let child = Command::new(bin)
+        .arg("-c")
+        .arg(conf)
+        .arg("--ports_file_dir")
+        .arg(dir.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut h = Hub {
+        child,
+        _dir: dir,
+        url: String::new(),
+    };
+    h.url = hub_url(&h);
+    let connect = async |credential: &str| {
+        Bus::connect_with(&h.url, hgl_ai_bus::parse_credential(credential).unwrap())
+            .await
+            .unwrap()
+    };
+    let (admin, builder, lander) = (
+        connect(&admin).await,
+        connect(&builder).await,
+        connect(&lander).await,
+    );
+    admin.provision().await.unwrap();
+    let r = GateRig::with_hub(h, admin, Some(builder)).await;
+    let repo = "hgl-ai";
+    let mut s = settings();
+    s.pins.clear();
+    let rules = s.gates.get_mut(repo).unwrap();
+    rules.verdicts = vec![r.name.into()];
+    rules.checks = vec!["lint".into()];
+    let (head, main) = (&r.head, &r.m1);
+    let rev = hgl_ai_build::store::recipe_put(&r.b, &GATE_RECIPE.replace("demo", repo), None)
+        .await
+        .unwrap()
+        .1;
+    let key = hgl_ai_proto::build::verdict_key(repo, 7, r.name, head, main, rev);
+    assert!(r.b.verdict_get(&key).await.unwrap().is_none());
+    let now = hgl_ai_proto::utc_now_stamp();
+    r.b.state_put(
+        state::KEY_PRS,
+        &format!("# read {now}\n{repo}\t7\t{head}\topen\tclean\t1\tpass\t{now}"),
+    )
+    .await
+    .unwrap();
+    let pr = tiered_pr(&s, head, main, &["tier-1"]).to_string();
+    let files = r#"{"ahead_by":0,"files":[{"filename":"docs/help.md","status":"modified","additions":1,"deletions":0}]}"#;
+    let approval =
+        serde_json::json!({"user":{"login":"hhenson"},"state":"APPROVED","commit_id":head,"id":12});
+    let gh = FakeGh::default()
+        .on("git/ref/heads/main", &serde_json::json!({"object":{"sha":main}}).to_string())
+        .on("pulls/7/files", &fixture("pr-files.json"))
+        .on("v3.diff", &fixture("pr.diff"))
+        .on("/events?per_page=100", "[]")
+        .on("issues/980", r#"{"number":980,"labels":[],"repository_url":"https://api.github.com/repos/hhenson/hgl-ai"}"#)
+        .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
+        .once("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"isResolved":false}]}}}}}"#)
+        .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#)
+        .on("compare/", files)
+        .on("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
+        .on("/status?per_page", r#"{"statuses":[]}"#)
+        .on("reviews?per_page", "[]")
+        .on("-X POST repos/hhenson/hgl-ai/pulls/7/reviews", &approval.to_string())
+        .on("merge-async", MERGED_ASYNC);
+    let gh = BehindPr {
+        gh,
+        open: pr.clone(),
+        updated: pr,
+        merged: fixture("pr-merged.json").replace(HEAD, head),
+        lagged: false.into(),
+    };
+    let opts = land::LandOpts {
+        gate: crate::gate::Opts {
+            pinned_main: Some(main.as_bytes().try_into().unwrap()),
+            ..Default::default()
+        },
+        interval: Duration::from_secs(90),
+        timeout: Duration::from_secs(120),
+        builds: Some(std::sync::Arc::new(controller_builds())),
+        notify: false,
+        comment: false,
+        ..Default::default()
+    };
+    let land = || {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            land::land(&gh, &s, &lander, repo, 7, head, &opts),
+        )
+    };
+    let blocked = land().await.unwrap().unwrap();
+    assert_eq!(blocked.outcome.kind(), crate::gate::Kind::Blocked);
+    assert!(blocked.outcome.line.contains("unresolved threads"));
+    assert!(r.b.build_keys("run.").await.unwrap().is_empty());
+    let merged = land().await.unwrap().unwrap();
+    assert_eq!(
+        merged.outcome.merge_commit(),
+        Some(MERGE),
+        "{}",
+        merged.outcome.line
+    );
+    let verdict = r.b.verdict_get(&key).await.unwrap().unwrap();
+    assert!(verdict.value.starts_with(&format!("{head} {main} pass ")));
+    assert_eq!(r.b.build_keys("run.").await.unwrap().len(), 1);
+    assert_eq!(posts(&gh.gh, "/reviews"), 1);
+    assert_eq!(posts(&gh.gh, "merge-async"), 1);
+    r.stop().await;
+}
