@@ -54,7 +54,9 @@ async fn a_pin_landing_cut_off_after_its_merge_is_finished_by_the_retry() {
     let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
     assert_eq!(log.lines().count(), 1, "{log}");
     assert!(
-        log.trim_end()
+        log.split_once('\t')
+            .unwrap()
+            .0
             .ends_with(&format!("hgl-project #50 {pin_merge}")),
         "{log}"
     );
@@ -112,7 +114,12 @@ async fn a_pin_landing_cut_off_after_its_merge_is_finished_by_the_retry() {
     );
     let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
     assert!(
-        log.trim_end()
+        log.lines()
+            .last()
+            .unwrap()
+            .split_once('\t')
+            .unwrap()
+            .0
             .ends_with(&format!("hgl-project #51 {pin_merge}")),
         "{log}"
     );
