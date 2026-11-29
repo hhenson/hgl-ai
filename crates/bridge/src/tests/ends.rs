@@ -91,7 +91,9 @@ async fn a_seat_moved_to_another_host_keeps_its_ended_tasks() {
 /// Without the hub's `HGL_ENDED`, no turn starts for a task and no end is acked unrecorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ended_tasks_wait_for_the_hub() {
-    let h = harness();
+    let mut h = harness();
+    // The fake hub stays down until the assertions below observe the held note.
+    h.opts.hub_retry = Duration::from_millis(300);
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
     let (tx, j) = h.start(&["w1"]);
     h.bus.ended_down(true, false);
