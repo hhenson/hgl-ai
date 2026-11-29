@@ -1849,23 +1849,22 @@ pub async fn resume<G: crate::exec::Gh>(
         .position(|car| car.pr == pending.pr)
         .ok_or_else(|| Error::Invalid("pending train car is missing".into()))?;
     if pending.op == Operation::Merge {
-        if pending.at.is_none() {
-            snapshot.train.pending.as_mut().expect("pending merge").at =
-                Some(hgl_ai_proto::utc_now_stamp());
-            write(bus, repo, lock, snapshot).await?;
-            return Ok(true);
-        }
         if pending
             .at
             .as_deref()
-            .and_then(crate::table::parse_time)
-            .is_none()
+            .is_some_and(|at| crate::table::parse_time(at).is_none())
         {
             return Err(Error::Invalid("invalid merge intent timestamp".into()));
         }
         let (action, pr, branch) = merge_decision(gh, settings, repo, &pending, url).await?;
         match action {
-            MergeAction::Retry => (),
+            MergeAction::Retry => {
+                if pending.at.is_none() {
+                    snapshot.train.pending.as_mut().expect("pending merge").at =
+                        Some(hgl_ai_proto::utc_now_stamp());
+                    write(bus, repo, lock, snapshot).await?;
+                }
+            }
             MergeAction::Cancel => {
                 snapshot.train.pending = None;
                 write(bus, repo, lock, snapshot).await?;
