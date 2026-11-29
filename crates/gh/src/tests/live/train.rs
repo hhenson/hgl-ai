@@ -17,6 +17,8 @@ async fn train_state_survives_restart_and_rejects_stale_writers() {
         pr: 7,
         from: "a".repeat(40),
         to: "b".repeat(40),
+        notes: vec![],
+        result: None,
     });
     train::write(&a, "alpha", &lock, &mut first).await.unwrap();
     assert!(matches!(
@@ -52,6 +54,7 @@ async fn dropping_a_car_marks_only_following_cars_and_refuses_pending() {
             asked: None,
             review_asked: None,
             rebuild: false,
+            tool_merges: vec![],
         });
     }
     snapshot.train.pending = Some(train::Pending {
@@ -59,6 +62,8 @@ async fn dropping_a_car_marks_only_following_cars_and_refuses_pending() {
         pr: 2,
         from: "b".repeat(40),
         to: "a".repeat(40),
+        notes: vec![],
+        result: None,
     });
     train::write(&b, "alpha", &lock, &mut snapshot)
         .await
@@ -87,4 +92,286 @@ async fn dropping_a_car_marks_only_following_cars_and_refuses_pending() {
         [(1, false), (3, true)]
     );
     assert_eq!(saved.left[0].pr, 2);
+}
+
+/// Stop after the reset push but before read-back; the next invocation completes the
+/// durable intent without a second push.
+#[tokio::test]
+async fn rebuild_reset_resumes_after_push() {
+    let Some(h) = hub() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| -> String {
+        let o = Command::new("git")
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dir.path().join("none"))
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap().trim().into()
+    };
+    git(&["init", "-q", "--template=", "-b", "main"]);
+    std::fs::write(dir.path().join("base"), "base").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    git(&["switch", "-qc", "car"]);
+    std::fs::write(dir.path().join("own"), "own").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "own"]);
+    let own = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "main"]);
+    std::fs::write(dir.path().join("ahead"), "ahead").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "ahead"]);
+    let ahead = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "car"]);
+    git(&["merge", "--no-ff", "-qm", "train", &ahead]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let remote = tempfile::tempdir().unwrap();
+    let url = remote.path().to_str().unwrap();
+    git(&["clone", "-q", "--bare", ".", url]);
+    let b = bus(&h).await;
+    let s = settings();
+    let pr = |sha: &str| {
+        serde_json::json!({"number": 7, "state":"open", "head":{"sha":sha,"ref":"car","repo":{"full_name":s.full("alpha")}}, "base":{"ref":"main"}, "draft":false}).to_string()
+    };
+    let before = FakeGh::default().on("pulls/7", &pr(&head));
+    let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    snap.train.cars.push(train::Car {
+        pr: 7,
+        own: own.clone(),
+        head: head.clone(),
+        ready_at: "20261129T000000Z".into(),
+        ahead: Some(ahead.clone()),
+        merge: Some(train::MergeKind::Tool),
+        asked: None,
+        review_asked: None,
+        rebuild: true,
+        tool_merges: vec![train::ToolMerge {
+            from: own.clone(),
+            ahead,
+            head,
+        }],
+    });
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    train::rebuild_reset(&before, &s, &b, "alpha", &lock, &mut snap, 0, url)
+        .await
+        .unwrap();
+    assert!(snap.train.pending.is_some());
+    lock.release().await;
+    let lock = LandLock::acquire(&b, "alpha", "restart", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    let after = FakeGh::default().on("pulls/7", &pr(&own));
+    train::rebuild_reset(&after, &s, &b, "alpha", &lock, &mut snap, 0, url)
+        .await
+        .unwrap();
+    assert!(snap.train.pending.is_none());
+    assert_eq!(snap.train.cars[0].head, own);
+    assert!(!snap.train.cars[0].rebuild);
+    lock.release().await;
+}
+
+#[tokio::test]
+async fn sendback_ignores_foreign_copy_and_resumes_with_same_note() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let head = "a".repeat(40);
+    let ahead = "b".repeat(40);
+    let first = format!(
+        "[{}] Sent back: alpha#7 at {} merge {}",
+        s.controller_runtime, head, ahead
+    );
+    let body = format!(
+        "{first}\n\nMerge {ahead} into the branch at {head} and resolve conflicts only; send Ready at the resulting head.\n"
+    );
+    let mut note = Note::new(
+        s.controller.clone(),
+        Seat::new("w1").unwrap(),
+        Kind::Sendback,
+        body.clone(),
+    );
+    note.repo = Some("alpha".into());
+    note.issue = 7;
+    note.head = Some(head.clone());
+    let pr = serde_json::json!({"number":7,"state":"open","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+    let main = serde_json::json!({"object":{"sha":ahead}}).to_string();
+    let comments = serde_json::json!([{"user":{"login":"stranger"},"body":body}]).to_string();
+    let own_comment =
+        serde_json::json!([{"user":{"login":s.note_authors[0]},"body":body}]).to_string();
+    let gh = FakeGh::default()
+        .on("-X POST", "{}")
+        .once("issues/7/comments?", &comments)
+        .on("issues/7/comments?", &own_comment)
+        .on("pulls/7", &pr)
+        .on("git/ref/heads/main", &main);
+    let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    snap.train.cars.push(train::Car {
+        pr: 7,
+        own: head.clone(),
+        head: head.clone(),
+        ready_at: "20261129T000000Z".into(),
+        ahead: None,
+        merge: None,
+        asked: None,
+        review_asked: None,
+        rebuild: false,
+        tool_merges: vec![],
+    });
+    snap.train.pending = Some(train::Pending {
+        op: train::Operation::Sendback,
+        pr: 7,
+        from: head.clone(),
+        to: ahead.clone(),
+        notes: vec![note.clone()],
+        result: None,
+    });
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    train::sendback(&gh, &s, &b, "alpha", &lock, &mut snap, 0, &ahead)
+        .await
+        .unwrap();
+    assert_eq!(
+        gh.calls().iter().filter(|c| c.contains("-X POST")).count(),
+        1
+    );
+    assert_eq!(snap.train.cars[0].asked.as_deref(), Some(ahead.as_str()));
+    // Model a crash after the note was sent: the same stored envelope is resent and
+    // the existing authenticated comment prevents a second GitHub comment.
+    snap.train.pending = Some(train::Pending {
+        op: train::Operation::Sendback,
+        pr: 7,
+        from: head,
+        to: ahead.clone(),
+        notes: vec![note],
+        result: None,
+    });
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    let trusted = serde_json::json!([{"user":{"login":s.note_authors[0]},"body":body}]).to_string();
+    let gh = FakeGh::default()
+        .on("issues/7/comments?", &trusted)
+        .on("pulls/7", &pr)
+        .on("git/ref/heads/main", &main);
+    train::sendback(&gh, &s, &b, "alpha", &lock, &mut snap, 0, &ahead)
+        .await
+        .unwrap();
+    assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
+    let (received, _) = b
+        .read_page(&[Seat::new("w1").unwrap()], 1, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        received
+            .iter()
+            .filter(|n| n.note.kind == Kind::Sendback)
+            .count(),
+        1
+    );
+    lock.release().await;
+}
+
+#[tokio::test]
+async fn merge_recovery_proves_tree_parents_and_recorded_response() {
+    let Some(h) = hub() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| -> String {
+        let o = Command::new("git")
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dir.path().join("none"))
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap().trim().into()
+    };
+    git(&["init", "-q", "--template=", "-b", "main"]);
+    std::fs::write(dir.path().join("base"), "base").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    git(&["switch", "-qc", "car"]);
+    std::fs::write(dir.path().join("own"), "own").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "own"]);
+    let own = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "main"]);
+    std::fs::write(dir.path().join("ahead"), "ahead").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "ahead"]);
+    let ahead = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "car"]);
+    git(&["merge", "--no-ff", "-qm", "train", &ahead]);
+    let merged = git(&["rev-parse", "HEAD"]);
+    let tree = git(&["rev-parse", "HEAD^{tree}"]);
+    let remote = tempfile::tempdir().unwrap();
+    let url = remote.path().to_str().unwrap();
+    git(&["clone", "-q", "--bare", ".", url]);
+    let b = bus(&h).await;
+    let s = settings();
+    let pr = |sha: &str| {
+        serde_json::json!({"number":7,"state":"open","head":{"sha":sha,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
+    };
+    let main = serde_json::json!({"object":{"sha":ahead}}).to_string();
+    let before = FakeGh::default()
+        .on("-X POST", &serde_json::json!({"sha":merged}).to_string())
+        .on("pulls/7", &pr(&own))
+        .on("git/ref/heads/main", &main);
+    let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    snap.train.cars.push(train::Car {
+        pr: 7,
+        own: own.clone(),
+        head: own.clone(),
+        ready_at: "20261129T000000Z".into(),
+        ahead: None,
+        merge: None,
+        asked: None,
+        review_asked: None,
+        rebuild: false,
+        tool_merges: vec![],
+    });
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    train::merge_car(
+        &before, &s, &b, "alpha", &lock, &mut snap, 0, &ahead, url, false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        snap.train.pending.as_ref().unwrap().result.as_deref(),
+        Some(merged.as_str())
+    );
+    lock.release().await;
+    let lock = LandLock::acquire(&b, "alpha", "restart", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    let commit =
+        serde_json::json!({"tree":{"sha":tree},"parents":[{"sha":own},{"sha":ahead}]}).to_string();
+    let after = FakeGh::default()
+        .on("git/commits/", &commit)
+        .on("pulls/7", &pr(&merged))
+        .on("git/ref/heads/main", &main);
+    train::merge_car(
+        &after, &s, &b, "alpha", &lock, &mut snap, 0, &ahead, url, false,
+    )
+    .await
+    .unwrap();
+    assert!(snap.train.pending.is_none());
+    assert_eq!(snap.train.cars[0].head, merged);
+    assert_eq!(snap.train.cars[0].merge, Some(train::MergeKind::Tool));
+    assert_eq!(snap.train.cars[0].tool_merges.len(), 1);
+    assert!(!after.calls().iter().any(|c| c.contains("-X POST")));
+    lock.release().await;
 }

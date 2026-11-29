@@ -16,7 +16,7 @@ pub enum Prediction {
 /// Git's stderr and the remote URL are deliberately omitted from errors.
 pub async fn predict(url: &str, head: &str, ahead: &str) -> Result<Prediction> {
     for sha in [head, ahead] {
-        hgl_ai_proto::check_head(sha)?;
+        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     }
     let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
     let path = dir.path();
@@ -65,11 +65,164 @@ pub async fn predict(url: &str, head: &str, ahead: &str) -> Result<Prediction> {
             let output = String::from_utf8(merged.stdout)
                 .map_err(|_| Error::Invalid("git merge-tree gave invalid output".into()))?;
             let tree = output.lines().next().unwrap_or_default();
-            hgl_ai_proto::check_head(tree)?;
+            hgl_ai_proto::check_head(tree)
+                .map_err(|_| Error::Invalid("invalid merge tree ID".into()))?;
             Ok(Prediction::Clean(tree.to_string()))
         }
         Some(1) => Ok(Prediction::Conflict),
         _ => Err(Error::Invalid("git merge-tree failed".into())),
+    }
+}
+
+/// Verify that the first-parent chain from own to head consists exactly of recorded
+/// train merges. An author's merge, an unrecorded merge, or an ordinary commit refuses
+/// reset, even if its tree is identical to a train merge.
+pub async fn reset_proven(
+    url: &str,
+    own: &str,
+    head: &str,
+    merges: &[super::ToolMerge],
+) -> Result<bool> {
+    for sha in [own, head] {
+        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    }
+    for m in merges {
+        for sha in [&m.from, &m.ahead, &m.head] {
+            hgl_ai_proto::check_head(sha)
+                .map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+        }
+    }
+    let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
+    let path = dir.path();
+    success(
+        path,
+        &[
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            "--object-format=sha1",
+        ],
+        None,
+    )
+    .await?;
+    success(
+        path,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-auto-gc",
+            "--",
+            url,
+            head,
+        ],
+        None,
+    )
+    .await?;
+    let mut current = own;
+    for m in merges {
+        if m.from != current {
+            return Ok(false);
+        }
+        let output = run(
+            path,
+            &["show", "-s", "--no-notes", "--format=%P", &m.head, "--"],
+            None,
+        )
+        .await?;
+        if !output.status.success() {
+            return Ok(false);
+        }
+        let parents = String::from_utf8(output.stdout)
+            .map_err(|_| Error::Invalid("git show gave invalid output".into()))?;
+        if parents.split_whitespace().collect::<Vec<_>>() != [m.from.as_str(), m.ahead.as_str()] {
+            return Ok(false);
+        }
+        current = &m.head;
+    }
+    Ok(current == head)
+}
+
+/// Reset with an exact remote-head lease. The caller must have proved the train's
+/// ownership of the commits and durably recorded its intent first.
+pub async fn push_reset(
+    url: &str,
+    branch: &str,
+    from: &str,
+    own: &str,
+    merges: &[super::ToolMerge],
+) -> Result<()> {
+    hgl_ai_proto::build::check_base(branch)
+        .map_err(|_| Error::Invalid("invalid branch name".into()))?;
+    hgl_ai_proto::check_head(from).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    hgl_ai_proto::check_head(own).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    if !reset_proven(url, own, from, merges).await? {
+        return Err(Error::Invalid("train reset provenance not proven".into()));
+    }
+    let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
+    let path = dir.path();
+    success(
+        path,
+        &[
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            "--object-format=sha1",
+        ],
+        None,
+    )
+    .await?;
+    success(
+        path,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-auto-gc",
+            "--",
+            url,
+            own,
+        ],
+        None,
+    )
+    .await?;
+    let target = format!("refs/heads/{branch}");
+    let lease = format!("--force-with-lease={target}:{from}");
+    let refspec = format!("{own}:{target}");
+    // Fetch and push use host authentication; errors deliberately omit Git's output and URL.
+    let mut cmd = tokio::process::Command::new("git");
+    let result = tokio::time::timeout(
+        Duration::from_secs(60),
+        cmd.current_dir(path)
+            .arg("--git-dir=.")
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(["push", "--quiet", &lease, "--", url, &refspec])
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_GRAFT_FILE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_SHALLOW_FILE")
+            .env_remove("GIT_WORK_TREE")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| Error::Invalid("git push timed out".into()))?
+    .map_err(|_| Error::Invalid("could not run git push".into()))?;
+    if result.status.success() {
+        Ok(())
+    } else {
+        Err(Error::Invalid(
+            "train reset refused by remote or branch moved".into(),
+        ))
     }
 }
 
@@ -169,5 +322,72 @@ mod tests {
             predict(url, &car, &conflict).await.unwrap(),
             Prediction::Conflict
         );
+    }
+    #[tokio::test]
+    async fn reset_requires_every_first_parent_merge_to_be_recorded() {
+        let repo = Repo(tempfile::tempdir().unwrap());
+        repo.git(&["init", "-q", "--template=", "-b", "main"]);
+        repo.commit("base", "base");
+        repo.git(&["switch", "-qc", "car"]);
+        let own = repo.commit("own", "own");
+        repo.git(&["switch", "-q", "main"]);
+        let ahead = repo.commit("ahead", "ahead");
+        repo.git(&["switch", "-q", "car"]);
+        repo.git(&["merge", "--no-ff", "-qm", "train", &ahead]);
+        let merged = repo.git(&["rev-parse", "HEAD"]);
+        let recorded = super::super::ToolMerge {
+            from: own.clone(),
+            ahead: ahead.clone(),
+            head: merged.clone(),
+        };
+        let url = repo.0.path().to_str().unwrap();
+        assert!(
+            reset_proven(url, &own, &merged, std::slice::from_ref(&recorded))
+                .await
+                .unwrap()
+        );
+        assert!(!reset_proven(url, &own, &merged, &[]).await.unwrap());
+        let foreign = repo.commit("foreign", "foreign");
+        assert!(
+            !reset_proven(url, &own, &foreign, std::slice::from_ref(&recorded))
+                .await
+                .unwrap()
+        );
+        let mut wrong = recorded;
+        wrong.ahead = own.clone();
+        assert!(!reset_proven(url, &own, &merged, &[wrong]).await.unwrap());
+    }
+    #[tokio::test]
+    async fn reset_lease_rejects_intervening_push() {
+        let repo = Repo(tempfile::tempdir().unwrap());
+        repo.git(&["init", "-q", "--template=", "-b", "main"]);
+        repo.commit("base", "base");
+        repo.git(&["switch", "-qc", "car"]);
+        let own = repo.commit("own", "own");
+        repo.git(&["switch", "-q", "main"]);
+        let ahead = repo.commit("ahead", "ahead");
+        repo.git(&["switch", "-q", "car"]);
+        repo.git(&["merge", "--no-ff", "-qm", "train", &ahead]);
+        let merged = repo.git(&["rev-parse", "HEAD"]);
+        let ledger = [super::super::ToolMerge {
+            from: own.clone(),
+            ahead,
+            head: merged.clone(),
+        }];
+        let remote = tempfile::tempdir().unwrap();
+        let remote_url = remote.path().to_str().unwrap();
+        repo.git(&["clone", "-q", "--bare", ".", remote_url]);
+        let foreign = repo.commit("foreign", "foreign");
+        repo.git(&["push", "-q", remote_url, "car"]);
+        assert!(
+            push_reset(remote_url, "car", &merged, &own, &ledger)
+                .await
+                .is_err()
+        );
+        let current = Command::new("git")
+            .args(["--git-dir", remote_url, "rev-parse", "refs/heads/car"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(current.stdout).unwrap().trim(), foreign);
     }
 }
