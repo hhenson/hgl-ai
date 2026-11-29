@@ -638,8 +638,12 @@ impl<B: BusApi> Bridge<B> {
                         task,
                         &newer,
                     ));
-                    // Never a turn on a stale tree: one that cannot be brought to the pushed
-                    // branch holds its notes and tells the controller.
+                }
+                // Before every turn of an implementor tree, new or kept (TREE-START, hgl-ai#89):
+                // never one on a stale tree. One whose HEAD is off its own branch, or that
+                // cannot be brought to the pushed branch, holds its notes and tells the
+                // controller.
+                if !*review {
                     let (trees, d, f) = (self.trees.clone(), dir.clone(), file.clone());
                     match tokio::task::spawn_blocking(move || trees.refresh_branch(&d, &f)).await {
                         Ok(Ok(Refresh::Current)) => {}

@@ -255,10 +255,13 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   checkout goes, so no turn reuses it) does not undo the end: it is kept in `<data_dir>/bridge/cleanup/<seat>.json`, said in the cleanup
   receipt, tried again every 5 min until it works, and reported then; a later note
   of the task that runs a turn there takes the tree over instead. A tree whose removal
-  stopped part way is not taken over: the next create finishes the removal, its local
-  branch included unless another tree has it checked out now, and makes the tree anew
-  from the fetched task head; refused, the note is held. A salvage unchanged since the
-  last try is not written again.
+  stopped part way (`task.removing.json` left) is no tree: the next create finishes the
+  removal first, its local branch included unless a live tree has it now; refused, the
+  note is held. Every create makes the tree at the task head fetched from origin in that
+  create, else at the base when the branch is not on origin (TREE-START); nothing local
+  chooses the commit. A local branch is never adopted: one left over is salvaged of the
+  commits origin lacks, then set to that head in the step that makes the checkout. A
+  salvage unchanged since the last try is not written again.
 - **PROTO-15 — Leftovers are visible.** `hgl-ai tree list --stale` lists
   trees whose issue is closed or that are older than `stale_after` (default
   3 days). The bridge posts that list and the disk use of `work_root` to the
@@ -282,11 +285,16 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   reaches takes the class set last, if newer than its own (hgl-ai#55). When another tree
   took a handoff in between, the first newer one moved the task back, and its class, if
   any, is the task's. Two trees of a host never share a local branch: a tree made while
-  another has the task's branch checked out takes `<branch>@<seat>`, which pushes to
-  `<branch>` and goes with the tree. A kept tree fast-forwards to the pushed branch,
-  keeping its uncommitted changes; when its branch has diverged, or such a change is in a
-  file the pushed commits change, no turn runs: the notes are held and retried, and the
-  bridge sends the controller one `blocked` note naming the tree and the files. Each `HGL_TREES` record carries the
+  a live tree (the branch checked out, or named in its `task.json`) has the task's branch
+  takes `<branch>@<seat>`, which pushes to `<branch>` and goes with the tree. It starts at
+  the pushed task head like any new tree (PROTO-14); the other tree's unpushed work stays
+  there until that tree pushes or its removal salvages it. Before every turn of an
+  implementor tree, new or kept, `HEAD` must be on the tree's own branch and the pushed
+  task head an ancestor of it: a kept tree fast-forwards to the pushed branch, keeping its
+  uncommitted changes; when `HEAD` is detached or on another branch, its branch has
+  diverged, or such a change is in a file the pushed commits change, no turn runs: the
+  notes are held and retried, and the bridge sends the controller one `blocked` note
+  naming the tree and the files. Each `HGL_TREES` record carries the
   stream sequence of the note that made its tree (`seq`) and of the newest `assign` or
   `sendback` a turn in it ran (`handoff_seq`; a reused tree takes the later one, hgl-ai#44):
   the seat of the task's implementor tree with the newest handoff (else `seq`) is its current

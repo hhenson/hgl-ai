@@ -471,10 +471,17 @@ fn a_task_moved_to_another_seat_of_the_host_keeps_its_branch() {
         .unwrap();
     assert_eq!(w1.file.branch, w2.file.branch);
     assert_eq!(w1.file.branch.as_deref(), Some("codex/q3-three"));
-    assert!(
-        w1.dir.join("src/w2.txt").exists(),
-        "the unpushed work follows"
+    // TREE-START (hgl-ai#89): nothing local chooses the commit. The branch is not on
+    // origin, so w1 starts at the base; w2's unpushed work stays in w2's tree.
+    assert!(!w1.dir.join("src/w2.txt").exists());
+    assert_eq!(
+        w1.file.start,
+        e.git
+            .run(&e.seed, ["rev-parse", "origin/main"])
+            .unwrap()
+            .trim()
     );
+    assert!(w2.dir.join("src/w2.txt").exists());
     // hgl-ai#55: the second tree has a local branch of its own, pushing to the task's.
     assert_eq!(w1.file.local(), Some("codex/q3-three@w1"));
     assert_eq!(w2.file.local(), Some("codex/q3-three"));
@@ -1303,4 +1310,317 @@ fn a_removal_tried_again_writes_unchanged_salvage_once() {
         .unwrap()
         .unwrap();
     assert_eq!(patches().len(), 2, "the last one reused: {:?}", rm.salvage);
+}
+
+/// The salvage patches of `who` (a seat) for task `n`, read.
+fn salvaged(e: &Env, who: &str, n: u64) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(e.root.join("work/salvage")) else {
+        return Vec::new();
+    };
+    rd.map(|d| d.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&format!("{who}-demo-{n}-"))
+        })
+        .map(|p| String::from_utf8_lossy(&std::fs::read(p).unwrap()).into_owned())
+        .collect()
+}
+
+fn origin_head(e: &Env, branch: &str) -> String {
+    e.git
+        .run(
+            &e.root.join("demo.git"),
+            ["rev-parse", &format!("refs/heads/{branch}")],
+        )
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+/// r6's first open case at 1ff27f92: after w1's interrupted removal w2 takes the branch,
+/// pushes, then commits privately. The handoff back to w1 fails once on a held ref; the
+/// retry still starts at the task head, not at w2's private commit (TREE-START).
+#[test]
+fn a_retried_handoff_back_starts_at_the_task_head() {
+    let e = env();
+    let w1 = e
+        .trees
+        .create(&seat("w1"), &task(89), &implement("Back"))
+        .unwrap();
+    let src1 = w1.dir.join("src");
+    let branch = w1.file.branch.clone().unwrap();
+    commit(&e.git, &src1, "a.txt", "w1\n", "w1's work");
+    push(&e, &src1, &branch);
+    let refs = e.root.join("work/clones/demo/refs/heads");
+    let lock = |name: &str| {
+        let l = refs.join(format!("{name}.lock"));
+        std::fs::create_dir_all(l.parent().unwrap()).unwrap();
+        std::fs::write(&l, "").unwrap();
+        l
+    };
+    let held = lock(&branch);
+    assert!(e.trees.remove(&seat("w1"), &task(89), false).is_err());
+    std::fs::remove_file(&held).unwrap();
+    let w2 = e
+        .trees
+        .create(&seat("w2"), &task(89), &implement("Back"))
+        .unwrap();
+    let src2 = w2.dir.join("src");
+    assert_eq!(w2.file.local(), Some(branch.as_str()));
+    let pushed = commit(&e.git, &src2, "b.txt", "w2\n", "w2 pushes");
+    push(&e, &src2, &branch);
+    let private = commit(&e.git, &src2, "c.txt", "w2 private\n", "w2 private");
+    let own = format!("{branch}@w1");
+    let held = lock(&own);
+    assert!(
+        e.trees
+            .create(&seat("w1"), &task(89), &implement("Back"))
+            .is_err(),
+        "the held ref fails the create"
+    );
+    assert_eq!(e.trees.existing(&seat("w1"), &task(89), false), None);
+    std::fs::remove_file(&held).unwrap();
+    let back = e
+        .trees
+        .create(&seat("w1"), &task(89), &implement("Back"))
+        .unwrap();
+    assert_eq!(back.file.local(), Some(own.as_str()));
+    assert_eq!(head(&e, &back.dir.join("src")), pushed, "the task head");
+    assert_eq!(
+        head(&e, &src2),
+        private,
+        "w2's private commit stays in w2's tree"
+    );
+    assert_eq!(
+        e.trees.refresh_branch(&back.dir, &back.file).unwrap(),
+        Refresh::Current
+    );
+}
+
+/// r6's second open case at 1ff27f92: after w2 pushed and its removal was interrupted, w1
+/// commits privately and detaches HEAD. w1's tree still names the task's branch, so w2 is
+/// made on a branch of its own at the task head; w1's commit stays, and w1's next turn is
+/// blocked until its HEAD is back on its branch.
+#[test]
+fn a_detached_tree_keeps_its_branch_and_is_blocked() {
+    let e = env();
+    let (w1, src1, src2, branch) = two_trees(&e, 88);
+    let pushed = commit(&e.git, &src2, "w2.txt", "w2\n", "w2 pushes");
+    push(&e, &src2, &branch);
+    let own = format!("{branch}@w2");
+    let held = e
+        .root
+        .join(format!("work/clones/demo/refs/heads/{own}.lock"));
+    std::fs::write(&held, "").unwrap();
+    assert!(e.trees.remove(&seat("w2"), &task(88), false).is_err());
+    std::fs::remove_file(&held).unwrap();
+    let private = commit(&e.git, &src1, "w1.txt", "w1 private\n", "w1 private");
+    e.git
+        .run(&src1, ["checkout", "--quiet", "--detach"])
+        .unwrap();
+    let w2 = e
+        .trees
+        .create(&seat("w2"), &task(88), &implement("Paths"))
+        .unwrap();
+    assert_eq!(w2.file.local(), Some(own.as_str()), "the branch is w1's");
+    assert_eq!(head(&e, &w2.dir.join("src")), pushed, "the task head");
+    let clone = e.root.join("work/clones/demo");
+    assert_eq!(
+        e.git
+            .run(&clone, ["rev-parse", &format!("refs/heads/{branch}")])
+            .unwrap()
+            .trim(),
+        private,
+        "w1's branch untouched"
+    );
+    match e.trees.refresh_branch(&w1.dir, &w1.file).unwrap() {
+        Refresh::Blocked { why, files } => {
+            assert!(why.contains("detached"), "{why}");
+            assert!(files.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(head(&e, &src1), private, "left as it was");
+    // Back on its branch: the check passes, and the refresh finds w1's private commit
+    // diverged from what w2 pushed.
+    e.git.run(&src1, ["checkout", "--quiet", &branch]).unwrap();
+    match e.trees.refresh_branch(&w1.dir, &w1.file).unwrap() {
+        Refresh::Blocked { why, .. } => assert!(why.contains("diverged"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Item 4 of the TREE-START design: a kept tree whose HEAD is on another branch is blocked.
+#[test]
+fn a_tree_on_another_branch_is_blocked() {
+    let e = env();
+    let c = e
+        .trees
+        .create(&seat("w1"), &task(87), &implement("Other"))
+        .unwrap();
+    let src = c.dir.join("src");
+    e.git
+        .run(&src, ["checkout", "--quiet", "-b", "elsewhere"])
+        .unwrap();
+    match e.trees.refresh_branch(&c.dir, &c.file).unwrap() {
+        Refresh::Blocked { why, .. } => assert!(why.contains("elsewhere"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// TREE-START (hgl-ai#89), per pre-state of the clone: a new tree's HEAD is the task head on
+/// origin, and every commit that was only local is in salvage or still in its live tree.
+#[test]
+fn a_new_tree_starts_at_the_task_head_whatever_the_clone_holds() {
+    #[derive(Debug, Clone, Copy)]
+    enum Pre {
+        /// A leftover `<branch>`, no tree: ahead, behind, diverged.
+        Leftover(Tip),
+        /// A leftover `<branch>@w2` while w3's live tree has `<branch>`.
+        LeftoverOwn(Tip),
+        /// w3's tree has `<branch>`, with a private commit, attached or detached.
+        Live { detached: bool },
+        /// A leftover `<branch>` ahead, its ref held on the first try.
+        HeldOnce,
+    }
+    #[derive(Debug, Clone, Copy)]
+    enum Tip {
+        Ahead,
+        Behind,
+        Diverged,
+    }
+    let cases = [
+        Pre::Leftover(Tip::Ahead),
+        Pre::Leftover(Tip::Behind),
+        Pre::Leftover(Tip::Diverged),
+        Pre::LeftoverOwn(Tip::Ahead),
+        Pre::LeftoverOwn(Tip::Behind),
+        Pre::LeftoverOwn(Tip::Diverged),
+        Pre::Live { detached: false },
+        Pre::Live { detached: true },
+        Pre::HeldOnce,
+    ];
+    for (i, pre) in cases.into_iter().enumerate() {
+        let n = 60 + i as u64;
+        let e = env();
+        let clone = e.root.join("work/clones/demo");
+        // w1 pushes P; L (on P) and D (on main) are commits only this clone has.
+        let w1 = e
+            .trees
+            .create(&seat("w1"), &task(n), &implement("Pre"))
+            .unwrap();
+        let src1 = w1.dir.join("src");
+        let branch = w1.file.branch.clone().unwrap();
+        let base = head(&e, &src1);
+        let p = commit(&e.git, &src1, "p.txt", "p\n", "pushed P");
+        push(&e, &src1, &branch);
+        let l = commit(&e.git, &src1, "l.txt", "l\n", "local L");
+        e.git
+            .run(&src1, ["checkout", "--quiet", "--detach", &base])
+            .unwrap();
+        let d = commit(&e.git, &src1, "d.txt", "d\n", "local D");
+        e.git.run(&src1, ["checkout", "--quiet", &branch]).unwrap();
+        e.git
+            .run(&src1, ["reset", "--quiet", "--hard", &p])
+            .unwrap();
+        e.trees.remove(&seat("w1"), &task(n), false).unwrap();
+        let tip = |t: Tip| match t {
+            Tip::Ahead => (l.clone(), Some("local L")),
+            Tip::Behind => (base.clone(), None),
+            Tip::Diverged => (d.clone(), Some("local D")),
+        };
+        let set = |name: &str, at: &str| {
+            e.git
+                .run(&clone, ["branch", "--force", "--no-track", name, at])
+                .unwrap();
+        };
+        let mut want_ref = branch.clone();
+        let mut only_local: Option<&str> = None;
+        let mut live = None;
+        let mut held = None;
+        match pre {
+            Pre::Leftover(t) => {
+                let (at, subject) = tip(t);
+                set(&branch, &at);
+                only_local = subject;
+            }
+            Pre::LeftoverOwn(t) => {
+                let w3 = e
+                    .trees
+                    .create(&seat("w3"), &task(n), &implement("Pre"))
+                    .unwrap();
+                live = Some((w3.dir.join("src"), head(&e, &w3.dir.join("src"))));
+                let (at, subject) = tip(t);
+                want_ref = format!("{branch}@w2");
+                set(&want_ref, &at);
+                only_local = subject;
+            }
+            Pre::Live { detached } => {
+                let w3 = e
+                    .trees
+                    .create(&seat("w3"), &task(n), &implement("Pre"))
+                    .unwrap();
+                let src3 = w3.dir.join("src");
+                let mine = commit(&e.git, &src3, "w3.txt", "w3\n", "w3 private");
+                if detached {
+                    e.git
+                        .run(&src3, ["checkout", "--quiet", "--detach"])
+                        .unwrap();
+                }
+                live = Some((src3, mine));
+                want_ref = format!("{branch}@w2");
+            }
+            Pre::HeldOnce => {
+                set(&branch, &l);
+                only_local = Some("local L");
+                let lock = clone.join(format!("refs/heads/{branch}.lock"));
+                std::fs::write(&lock, "").unwrap();
+                held = Some(lock);
+            }
+        }
+        if let Some(lock) = &held {
+            assert!(
+                e.trees
+                    .create(&seat("w2"), &task(n), &implement("Pre"))
+                    .is_err(),
+                "{pre:?}: the held ref fails the create"
+            );
+            assert_eq!(e.trees.existing(&seat("w2"), &task(n), false), None);
+            std::fs::remove_file(lock).unwrap();
+        }
+        let c = e
+            .trees
+            .create(&seat("w2"), &task(n), &implement("Pre"))
+            .unwrap();
+        let src = c.dir.join("src");
+        assert_eq!(head(&e, &src), origin_head(&e, &branch), "{pre:?}");
+        assert_eq!(head(&e, &src), p, "{pre:?}");
+        assert_eq!(c.file.local(), Some(want_ref.as_str()), "{pre:?}");
+        assert_eq!(
+            e.git
+                .run(&src, ["branch", "--show-current"])
+                .unwrap()
+                .trim(),
+            want_ref,
+            "{pre:?}"
+        );
+        assert_eq!(
+            e.trees.refresh_branch(&c.dir, &c.file).unwrap(),
+            Refresh::Current,
+            "{pre:?}"
+        );
+        let patches = salvaged(&e, "w2", n);
+        match only_local {
+            Some(subject) => {
+                assert_eq!(patches.len(), 1, "{pre:?}: salvaged once");
+                assert!(patches[0].contains(subject), "{pre:?}: {}", patches[0]);
+            }
+            None => assert!(patches.is_empty(), "{pre:?}: nothing only local"),
+        }
+        if let Some((src3, at)) = live {
+            assert_eq!(head(&e, &src3), at, "{pre:?}: the live tree untouched");
+        }
+    }
 }

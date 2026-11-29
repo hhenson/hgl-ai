@@ -162,8 +162,9 @@ impl TaskFile {
 /// What to create.
 #[derive(Debug, Clone)]
 pub enum Create {
-    /// An implementor tree from `base` (default `main`). A pushed or local
-    /// `<prefix>q<issue>-*` branch is resumed whatever its slug; a new one is
+    /// An implementor tree at the task head fetched from origin, else at `base` (default
+    /// `main`): nothing local chooses the commit (TREE-START, hgl-ai#89). A pushed or local
+    /// `<prefix>q<issue>-*` branch names it whatever its slug; a new one is
     /// `<prefix>q<issue>-<slug>` of the issue's title ([`Trees::create_for`]), else of
     /// `title`, the note's first line ([`slug::note_slug`]).
     Implement { title: String, base: Option<String> },
@@ -176,8 +177,6 @@ pub enum Create {
 struct Naming<'a> {
     note_line: &'a str,
     issue_title: &'a dyn Fn() -> Option<String>,
-    /// Made after an interrupted removal: a branch of its own starts from the task head.
-    recovered: bool,
 }
 
 /// A tree that exists after [`Trees::create`].
@@ -345,11 +344,9 @@ impl Trees {
             });
         }
         let clone = self.ensure_clone(&task.repo)?;
-        let recovered = dir.join(REMOVING_FILE).is_file();
-        if recovered {
-            // A removal that stopped part way (hgl-ai#89): finished first, its local branch
-            // deleted (unless another tree has taken it since), so the tree is made anew
-            // from the task head just fetched. Refused again, nothing is made.
+        if dir.join(REMOVING_FILE).is_file() {
+            // A removal that stopped part way (hgl-ai#89): the directory is no tree, and its
+            // removal is finished first. Refused again, nothing is made.
             let dir = self.layout.confine_existing(&dir)?;
             self.remove_locked(seat, task, review, &dir)
                 .map_err(|e| TreeError::Invalid(format!("finishing an earlier removal: {e}")))?;
@@ -371,7 +368,6 @@ impl Trees {
                 Naming {
                     note_line: title,
                     issue_title,
-                    recovered,
                 },
                 base.as_deref(),
             ),
@@ -410,7 +406,6 @@ impl Trees {
         let Naming {
             note_line,
             issue_title,
-            recovered,
         } = naming;
         let src = dir.join("src");
         let prefix = &self.github.branch_prefix;
@@ -438,62 +433,12 @@ impl Trees {
                 None => from_note,
             },
         };
-        let local = locals.contains(&branch);
         let base_ref = self.resolve_base(clone, base)?;
-        let src_os = src.as_os_str();
-        let other = if local {
-            self.checked_out_at(clone, &branch)?
-        } else {
-            None
-        };
-        let mut local_branch = None;
-        if let Some(other) = other {
-            // Another tree of this host has the branch checked out (the task moved to this
-            // seat, ROLE-15): this one takes a local branch of its own, so neither moves the
-            // other's HEAD (hgl-ai#55). It starts from the pushed branch when that has the
-            // other's commits, else from the other's (its unpushed work follows), and pushes
-            // to the task's branch. Made after an interrupted removal it starts from the
-            // pushed branch whatever the other has: the task head (hgl-ai#89).
-            let own = format!("{branch}@{seat}");
-            tracing::info!(%branch, %own, other = %other.display(), "the branch is checked out in another tree of this host; taking a local branch of its own");
-            if !locals.contains(&own) {
-                let tracking = format!("refs/remotes/origin/{branch}");
-                let pushed = on_remote.is_some()
-                    && self.has_commit(clone, &tracking)?
-                    && (recovered
-                        || self
-                            .git
-                            .check(clone, ["merge-base", "--is-ancestor", &branch, &tracking])?);
-                let from = if pushed {
-                    tracking.as_str()
-                } else {
-                    branch.as_str()
-                };
-                self.git.run(clone, ["branch", "--no-track", &own, from])?;
-                if on_remote.is_some() {
-                    self.git.run(
-                        clone,
-                        [
-                            "branch",
-                            &format!("--set-upstream-to=origin/{branch}"),
-                            &own,
-                        ],
-                    )?;
-                }
-            }
-            self.git.run(
-                clone,
-                ["worktree".as_ref(), "add".as_ref(), src_os, own.as_ref()],
-            )?;
-            local_branch = Some(own);
-        } else if local {
-            self.git.run(
-                clone,
-                ["worktree".as_ref(), "add".as_ref(), src_os, branch.as_ref()],
-            )?;
-        } else if on_remote.is_some() {
-            // A sendback or a resumed task: continue the pushed branch.
-            let tracking = format!("origin/{branch}");
+        // TREE-START (hgl-ai#89): the tree starts at the task head fetched now, else at the
+        // base. Local state names its ref only: `<branch>`, or `<branch>@<seat>` while a live
+        // tree of this host has that (hgl-ai#55), so neither moves the other's HEAD.
+        let tracking = format!("origin/{branch}");
+        let from = if on_remote.is_some() {
             self.git.run(
                 clone,
                 [
@@ -503,29 +448,41 @@ impl Trees {
                     &format!("+refs/heads/{branch}:refs/remotes/{tracking}"),
                 ],
             )?;
-            let args: [&std::ffi::OsStr; 7] = [
-                "worktree".as_ref(),
-                "add".as_ref(),
-                "--track".as_ref(),
-                "-b".as_ref(),
-                branch.as_ref(),
-                src_os,
-                tracking.as_ref(),
-            ];
-            self.git.run(clone, args)?;
+            tracking.as_str()
         } else {
-            // `--no-track`, so a plain `git push` never targets the base branch.
-            let args: [&std::ffi::OsStr; 7] = [
-                "worktree".as_ref(),
-                "add".as_ref(),
-                "--no-track".as_ref(),
-                "-b".as_ref(),
-                branch.as_ref(),
-                src_os,
-                base_ref.as_ref(),
-            ];
-            self.git.run(clone, args)?;
+            base_ref.as_str()
+        };
+        let own = match self.live_tree_of(clone, &task.repo, &branch, None)? {
+            Some(other) => {
+                let own = format!("{branch}@{seat}");
+                tracing::info!(%branch, %own, other = %other.display(), "the branch is another live tree's; taking a local branch of its own");
+                own
+            }
+            None => branch.clone(),
+        };
+        if locals.contains(&own) {
+            // A leftover ref, never adopted: what only it has is salvaged first (keyed by
+            // its tip, so a retry writes nothing new), then `-B` sets it to `from` in the
+            // step that makes the checkout. A held ref fails that step alone.
+            self.salvage_ref(clone, seat, task, &own)?;
         }
+        let track = if on_remote.is_some() {
+            "--track"
+        } else {
+            // So a plain `git push` never targets the base branch.
+            "--no-track"
+        };
+        let args: [&std::ffi::OsStr; 7] = [
+            "worktree".as_ref(),
+            "add".as_ref(),
+            track.as_ref(),
+            "-B".as_ref(),
+            own.as_ref(),
+            src.as_os_str(),
+            from.as_ref(),
+        ];
+        self.git.run(clone, args)?;
+        let local_branch = (own != branch).then_some(own);
         let start = self.rev(&src, "HEAD")?;
         let main = self.rev(clone, &base_ref).ok();
         Ok(TaskFile {
@@ -718,9 +675,10 @@ impl Trees {
             let _ = self.git.output(clone, ["worktree", "prune"])?;
             if let Some(b) = file.as_ref().and_then(|f| f.local()) {
                 let r = format!("refs/heads/{b}");
-                // Its own worktree is gone: a tree that has it checked out now took it over
-                // after an interrupted removal (hgl-ai#89), and keeps it.
-                let taken = self.checked_out_at(clone, b)?;
+                // Its own worktree is gone: a live tree that has it now (checked out, or named
+                // in its `task.json`) took it over after an interrupted removal (hgl-ai#89),
+                // and keeps it.
+                let taken = self.live_tree_of(clone, &task.repo, b, Some(&dir))?;
                 if let Some(t) = &taken {
                     tracing::info!(branch = %b, by = %t.display(), "the local branch is another tree's now; kept");
                 }
@@ -831,6 +789,50 @@ impl Trees {
             let _ = std::fs::remove_file(&index);
             patch.extend(diffed?);
         }
+        self.write_salvage(seat, task, &now, patch).map(Some)
+    }
+
+    /// Salvage the commits of a leftover local branch `name` (no tree has it) that origin
+    /// lacks, before a create sets it anew (TREE-START, PROTO-14). `None` when there are none.
+    fn salvage_ref(
+        &self,
+        clone: &Path,
+        seat: &Seat,
+        task: &TaskKey,
+        name: &str,
+    ) -> Result<Option<PathBuf>> {
+        let r = format!("refs/heads/{name}");
+        let range = [r.as_str(), "--not", "--remotes=origin"];
+        let mut rl = vec!["rev-list"];
+        rl.extend(range);
+        let only_local = self.git.run(clone, &rl)?.lines().count();
+        if only_local == 0 {
+            return Ok(None);
+        }
+        let now = hgl_ai_proto::utc_now_stamp();
+        let tip = self.rev(clone, &r)?;
+        let mut patch = format!(
+            "# hgl-ai salvage of {seat} {}#{} at {now}\n# leftover branch {name} at {tip}; unpushed commits: {only_local}; uncommitted changes: no\n",
+            task.repo, task.issue
+        )
+        .into_bytes();
+        let mut fp = vec!["format-patch", "--stdout", "--binary"];
+        fp.extend(range);
+        patch.extend(self.git.run_bytes_env(clone, &fp, &[])?);
+        let path = self.write_salvage(seat, task, &now, patch)?;
+        tracing::info!(branch = %name, salvage = %path.display(), "a leftover local branch's own commits salvaged before it is set anew");
+        Ok(Some(path))
+    }
+
+    /// Write `patch` (its first line names the seat, task and `now`) under
+    /// `<work_root>/salvage/`, unless a patch of this seat and task already says the same.
+    fn write_salvage(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        now: &str,
+        patch: Vec<u8>,
+    ) -> Result<PathBuf> {
         let dir = self.layout.salvage_dir();
         mkdir(&dir)?;
         // A removal tried again before it could finish (hgl-ai#89) finds the same changes:
@@ -852,7 +854,7 @@ impl Trees {
             }
             let p = e.path();
             if std::fs::read(&p).ok().as_deref().and_then(body) == ours {
-                return Ok(Some(p));
+                return Ok(p);
             }
         }
         let stem = format!("{seat}-{}-{}-{now}", task.repo, task.issue);
@@ -863,11 +865,11 @@ impl Trees {
             n += 1;
         }
         std::fs::write(&path, patch).map_err(|e| TreeError::io(&path, e))?;
-        Ok(Some(path))
+        Ok(path)
     }
 
-    /// Every task directory under `work_root`, with its measured size.
-    pub fn list(&self) -> Result<Vec<LocalTree>> {
+    /// Every task directory under `work_root`: its seat, task, kind and path.
+    fn task_dirs(&self) -> Result<Vec<(Seat, TaskKey, bool, PathBuf)>> {
         let mut out = Vec::new();
         for seat_ent in read_dir(self.layout.root())? {
             let Ok(seat) = Seat::new(seat_ent.file_name().to_string_lossy().into_owned()) else {
@@ -882,31 +884,66 @@ impl Trees {
                     continue;
                 };
                 let dir = ent.path();
-                if !dir.is_dir() {
-                    continue;
+                if dir.is_dir() {
+                    out.push((seat.clone(), task, review, dir));
                 }
-                let size = dir_size(&dir);
-                let file = read_task(&dir).ok();
-                let record = match &file {
-                    Some(f) => self.record(&dir, f, size),
-                    None => TreeRecord {
-                        host: self.host.clone(),
-                        seat: seat.clone(),
-                        task,
-                        review,
-                        path: dir.display().to_string(),
-                        branch: None,
-                        created_at: mtime_stamp(&dir),
-                        size_bytes: size,
-                        families: Vec::new(),
-                        class: None,
-                        class_seq: None,
-                        handoff_seq: None,
-                        seq: None,
-                    },
-                };
-                out.push(LocalTree { dir, record, file });
             }
+        }
+        Ok(out)
+    }
+
+    /// A live tree of this host that has local branch `name` of `repo`'s clone: checked
+    /// out, or named in an implementor tree's `task.json` (a detached one included).
+    /// `except` is a task directory left out.
+    fn live_tree_of(
+        &self,
+        clone: &Path,
+        repo: &str,
+        name: &str,
+        except: Option<&Path>,
+    ) -> Result<Option<PathBuf>> {
+        if let Some(at) = self.checked_out_at(clone, name)? {
+            return Ok(Some(at));
+        }
+        for (_, _, review, dir) in self.task_dirs()? {
+            if review || except.is_some_and(|e| e == dir) {
+                continue;
+            }
+            if let Ok(f) = read_task(&dir)
+                && f.repo == repo
+                && f.local() == Some(name)
+            {
+                return Ok(Some(dir));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Every task directory under `work_root`, with its measured size.
+    pub fn list(&self) -> Result<Vec<LocalTree>> {
+        let mut out = Vec::new();
+        for (seat, task, review, dir) in self.task_dirs()? {
+            let size = dir_size(&dir);
+            let file = read_task(&dir).ok();
+            let record = match &file {
+                Some(f) => self.record(&dir, f, size),
+                None => TreeRecord {
+                    host: self.host.clone(),
+                    seat: seat.clone(),
+                    task,
+                    review,
+                    path: dir.display().to_string(),
+                    branch: None,
+                    created_at: mtime_stamp(&dir),
+                    size_bytes: size,
+                    families: Vec::new(),
+                    class: None,
+                    class_seq: None,
+                    handoff_seq: None,
+                    seq: None,
+                },
+            };
+            out.push(LocalTree { dir, record, file });
         }
         out.sort_by_key(|t| t.record.key());
         Ok(out)
@@ -931,11 +968,12 @@ impl Trees {
         }
     }
 
-    /// Bring a kept implementor tree to its pushed branch (hgl-ai#55): a seat the task moved
-    /// to in between may have pushed. Its own local branch is fast-forwarded when behind,
-    /// keeping uncommitted changes. When a change of the tree's own is in a file the pushed
-    /// commits change, or the branch has diverged from the pushed one, it is left as it is
-    /// and `Blocked`: a turn would run on a stale tree.
+    /// The check before every turn of an implementor tree (TREE-START, hgl-ai#89): `HEAD`
+    /// is on the tree's recorded local branch, and the task head fetched now is an ancestor
+    /// of it. A seat the task moved to in between may have pushed (hgl-ai#55): the branch is
+    /// fast-forwarded when behind, keeping uncommitted changes. A detached or other `HEAD`,
+    /// a change of the tree's own in a file the pushed commits change, or a branch diverged
+    /// from the pushed one is left as it is and `Blocked`: a turn would run on a stale tree.
     pub fn refresh_branch(&self, dir: &Path, f: &TaskFile) -> Result<Refresh> {
         let Some(branch) = f.branch.as_deref().filter(|_| !f.review) else {
             return Ok(Refresh::Current);
@@ -944,6 +982,18 @@ impl Trees {
         let src = dir.join("src");
         // A git killed in an earlier turn may have left its lock behind.
         clear_stale_index_lock(&src);
+        let local = f.local().unwrap_or(branch);
+        let on = self.git.output(&src, ["symbolic-ref", "--quiet", "HEAD"])?;
+        let on = on.stdout.trim();
+        if !on.strip_prefix("refs/heads/").is_some_and(|b| b == local) {
+            return Ok(Refresh::Blocked {
+                why: match on.strip_prefix("refs/heads/") {
+                    Some(b) => format!("HEAD is on branch {b}, not the tree's own {local}"),
+                    None => format!("HEAD is detached, not on the tree's own branch {local}"),
+                },
+                files: Vec::new(),
+            });
+        }
         let tracking = format!("refs/remotes/origin/{branch}");
         let fetched = {
             let clone = self.ensure_clone(&f.repo)?;

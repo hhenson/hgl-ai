@@ -500,3 +500,44 @@ async fn an_assignment_after_a_blocked_record_rename_runs() {
     assert_eq!(status(&h, &dir2.join("src")), "");
     stop(tx, j).await;
 }
+
+/// TREE-START item 4 (hgl-ai#89): the check runs before every turn, not only a handoff's.
+/// A question to w1's kept tree, whose HEAD is detached, runs no turn: it is held and the
+/// controller gets one `blocked` note. Back on its branch, the held note runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_detached_tree_blocks_any_turn() {
+    let Moved {
+        h,
+        branch,
+        dir1,
+        theirs,
+        ..
+    } = moved_to_w2().await;
+    let src1 = dir1.join("src");
+    h.git
+        .run(&src1, ["checkout", "--quiet", "--detach"])
+        .unwrap();
+    let calls = h.calls("codex").len();
+    let (tx, j) = start_w1(&h).await;
+    let q = h.bus.push(
+        "w1",
+        note(Kind::Question, "w1", 55, "[claude] Question: still there?"),
+    );
+    eventually("blocked told", || blocked_told(&h) == 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(blocked_told(&h), 1, "told once");
+    assert!(h.bus.events(q).is_empty(), "held: {:?}", h.bus.events(q));
+    assert_eq!(h.calls("codex").len(), calls, "no turn");
+    let body = h
+        .bus
+        .sent()
+        .into_iter()
+        .find(|n| n.kind == Kind::Blocked)
+        .unwrap()
+        .body;
+    assert!(body.contains("detached"), "{body}");
+    h.git.run(&src1, ["checkout", "--quiet", &branch]).unwrap();
+    eventually("acked once it heals", || h.bus.events(q) == [Ev::Ack]).await;
+    assert_eq!(head(&h, &src1), theirs, "fast-forwarded to the task head");
+    stop(tx, j).await;
+}
