@@ -143,6 +143,8 @@ mod tests {
                 checks: Checks::Pass,
                 updated: "20261128T120000Z".into(),
             },
+            branch: format!("codex/q{number}-x"),
+            base: "main".into(),
             note,
             ready_at: ready_at.map(String::from),
             ready_cleared: None,

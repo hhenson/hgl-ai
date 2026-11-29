@@ -159,6 +159,8 @@ impl Table {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrInfo {
     pub row: Row,
+    pub branch: String,
+    pub base: String,
     pub note: Option<NoteState>,
     /// `created_at` of the `Ready` comment at this head that still stands
     /// ([`crate::bot::ready_mark`]): its place in Ready order (WORK-6).
@@ -355,6 +357,16 @@ fn pr_info(
             updated: read.to_string(),
             head: head.clone(),
         },
+        branch: p
+            .get("headRefName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .into(),
+        base: p
+            .get("baseRefName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .into(),
         note: note_state(&notes),
         ready_at: mark.at,
         ready_cleared: mark.cleared,
