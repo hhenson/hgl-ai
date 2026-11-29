@@ -79,6 +79,12 @@ pub(crate) struct Observation {
     at: String,
     fired: BTreeSet<String>,
     pub(crate) known: BTreeSet<String>,
+    #[serde(default)]
+    pub(crate) checked: Option<BTreeSet<String>>,
+    #[serde(default)]
+    pub(crate) enabled: Option<BTreeSet<String>>,
+    #[serde(default)]
+    pub(crate) outstanding: Option<BTreeSet<String>>,
     pub(crate) sent: BTreeSet<String>,
     fixed: BTreeSet<String>,
     disputed: BTreeSet<String>,
@@ -94,6 +100,8 @@ struct Route {
     sender: Seat,
     recipient: Seat,
     issue: u64,
+    #[serde(default)]
+    body_digest: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -109,6 +117,9 @@ impl Observation {
             at: at.into(),
             fired,
             known: BTreeSet::new(),
+            checked: None,
+            enabled: None,
+            outstanding: None,
             sent: BTreeSet::new(),
             fixed: BTreeSet::new(),
             disputed: BTreeSet::new(),
@@ -120,6 +131,7 @@ impl Observation {
 
     pub(crate) fn mark_disputed(&mut self, disputed: BTreeSet<String>) {
         self.fired.retain(|rule| !disputed.contains(rule));
+        self.fixed.retain(|rule| !disputed.contains(rule));
         self.disputed = disputed;
     }
 
@@ -135,11 +147,14 @@ impl Observation {
             sender: sender.clone(),
             recipient: recipient.clone(),
             issue,
+            body_digest: None,
         });
     }
 
     pub(crate) fn expect_note(&mut self, note: &Note) {
         self.expect(note.kind, &note.sender, &note.recipient, note.issue);
+        self.expected.as_mut().expect("route set").body_digest =
+            Some(hex::encode(Sha256::digest(note.body.as_bytes())));
     }
 
     fn delivery(&self, sent: &StreamNote) -> Option<Delivery> {
@@ -152,6 +167,10 @@ impl Observation {
             && note.sender == expected.sender
             && note.recipient == expected.recipient
             && note.issue == expected.issue
+            && expected
+                .body_digest
+                .as_ref()
+                .is_none_or(|digest| *digest == hex::encode(Sha256::digest(note.body.as_bytes())))
             && if self.sendback {
                 note.kind == Kind::Sendback && note.sendback_class == Some(SendbackClass::Precheck)
             } else {
@@ -202,15 +221,16 @@ pub(crate) async fn complete(
     pr: u64,
     seq: u64,
     sent: &StreamNote,
-) -> Result<()> {
+) -> Result<bool> {
     let key = format!("{}{seq}", ready_prefix(full, pr));
     let Some(entry) = bus.state_get(&key).await? else {
-        return Ok(());
+        return Ok(false);
     };
     let mut round: Observation = decode(&entry.value)?;
-    if round.delivered.is_none()
-        && let Some(delivered) = round.delivery(sent)
-    {
+    let Some(delivered) = round.delivery(sent) else {
+        return Ok(false);
+    };
+    if round.delivered.is_none() {
         round.delivered = Some(delivered);
         lock.confirm("pre-check delivery record").await?;
         bus.state_update(
@@ -220,7 +240,16 @@ pub(crate) async fn complete(
         )
         .await?;
     }
-    Ok(())
+    Ok(true)
+}
+
+pub(crate) async fn was_delivered(bus: &Bus, full: &str, pr: u64, seq: u64) -> Result<bool> {
+    let key = format!("{}{seq}", ready_prefix(full, pr));
+    let Some(entry) = bus.state_get(&key).await? else {
+        return Ok(false);
+    };
+    let round: Observation = decode(&entry.value)?;
+    Ok(round.delivered.is_some())
 }
 
 async fn observations(
@@ -262,7 +291,6 @@ enum Outcome {
 
 #[derive(Debug)]
 struct Fire {
-    round: u64,
     rule: String,
     outcome: Option<Outcome>,
 }
@@ -359,6 +387,8 @@ struct ModelRun {
     seat: Seat,
     model: String,
     status: String,
+    #[serde(default)]
+    checked_rules: BTreeSet<String>,
     findings: Vec<Prediction>,
     tokens: Option<Tokens>,
 }
@@ -447,71 +477,85 @@ impl Receipts<'_> {
     }
 }
 
-fn record_round(
-    ledger: &mut Ledger,
-    round: &Observation,
-    receipts: &Receipts<'_>,
-    open: &mut BTreeMap<String, usize>,
-) {
-    ledger.rounds += 1;
-    ledger.known.extend(round.known.iter().cloned());
-    for rule in &round.fixed {
-        if let Some(index) = open.remove(rule) {
-            ledger.fires[index].outcome = Some(Outcome::Fixed);
-        }
-    }
-    let reviewer_findings = receipts.rules(round);
-    for rule in round
-        .fired
-        .difference(&round.disputed)
-        .filter(|id| valid_rule_id(id))
-    {
-        let index = ledger.fires.len();
-        let sent = round.sent.contains(rule);
-        ledger.fires.push(Fire {
-            round: round.request.seq,
-            rule: rule.clone(),
-            outcome: (!sent && reviewer_findings.contains(rule)).then_some(Outcome::Upheld),
-        });
-        if sent {
-            open.insert(rule.clone(), index);
-        }
-    }
-    for rule in &round.disputed {
-        let decision = receipts
-            .at(round)
-            .filter_map(|r| r.disputes.get(rule))
-            .last();
-        if let Some(outcome) = decision
-            && let Some(index) = open.remove(rule)
-        {
-            ledger.fires[index].outcome = Some(match outcome {
-                DisputeOutcome::Upheld => Outcome::Upheld,
-                DisputeOutcome::FalsePositive => Outcome::FalsePositive,
-            });
-        }
-    }
+#[derive(Default)]
+struct FindingHistory {
+    open: BTreeMap<String, usize>,
+    missed: BTreeSet<(String, String, String)>,
 }
 
-fn record_misses(ledger: &mut Ledger, rounds: &[Observation], receipts: &Receipts<'_>) {
-    // Score stored model runs first so a fire recovered from an older Ready
-    // record receives the same treatment as one observed during routing.
-    let fired: BTreeSet<_> = ledger
-        .fires
-        .iter()
-        .map(|fire| (fire.round, fire.rule.as_str()))
-        .collect();
-    let mut missed = BTreeSet::new();
-    for round in rounds {
-        let request = &round.request;
-        for rule in receipts.rules(round) {
-            if !round.disputed.contains(&rule) && !fired.contains(&(request.seq, rule.as_str())) {
-                missed.insert((&request.head, &request.main, rule));
+impl FindingHistory {
+    fn record(&mut self, ledger: &mut Ledger, round: &Observation, receipts: &Receipts<'_>) {
+        ledger.rounds += 1;
+        ledger.known.extend(round.known.iter().cloned());
+        for rule in &round.fixed {
+            if let Some(index) = self.open.remove(rule) {
+                ledger.fires[index].outcome = Some(Outcome::Fixed);
             }
         }
-    }
-    for (_, _, rule) in missed {
-        *ledger.misses.entry(rule).or_default() += 1;
+
+        let checked = |rule: &str| round.checked.as_ref().is_some_and(|ids| ids.contains(rule));
+        let enabled = round.enabled.as_ref().unwrap_or(&round.known);
+        self.open.retain(|rule, index| {
+            let keep = round.disputed.contains(rule)
+                || (enabled.contains(rule)
+                    && (!checked(rule)
+                        || round.fired.contains(rule)
+                        || round
+                            .outstanding
+                            .as_ref()
+                            .is_none_or(|ids| ids.contains(rule))));
+            if !keep {
+                ledger.fires[*index].outcome = None;
+            }
+            keep
+        });
+        for rule in round
+            .fired
+            .difference(&round.disputed)
+            .filter(|id| valid_rule_id(id) && enabled.contains(*id))
+        {
+            self.open.entry(rule.clone()).or_insert_with(|| {
+                let index = ledger.fires.len();
+                ledger.fires.push(Fire {
+                    rule: rule.clone(),
+                    outcome: None,
+                });
+                index
+            });
+        }
+
+        for rule in &round.disputed {
+            let decision = receipts
+                .at(round)
+                .filter_map(|r| r.disputes.get(rule))
+                .last();
+            if let Some(&index) = self.open.get(rule) {
+                ledger.fires[index].outcome = decision.map(|outcome| match outcome {
+                    DisputeOutcome::Upheld => Outcome::Upheld,
+                    DisputeOutcome::FalsePositive => Outcome::FalsePositive,
+                });
+                if decision.is_some() {
+                    self.open.remove(rule);
+                }
+            }
+        }
+        for rule in receipts.rules(round) {
+            if round.disputed.contains(&rule) {
+                continue;
+            }
+            if let Some(&index) = self.open.get(&rule) {
+                ledger.fires[index].outcome = Some(Outcome::Upheld);
+            } else if checked(&rule)
+                && enabled.contains(&rule)
+                && self.missed.insert((
+                    round.request.head.clone(),
+                    round.request.main.clone(),
+                    rule.clone(),
+                ))
+            {
+                *ledger.misses.entry(rule).or_default() += 1;
+            }
+        }
     }
 }
 
@@ -519,12 +563,10 @@ fn score(
     ledger: &mut Ledger,
     round: &Observation,
     run: ModelRun,
-    shadow: bool,
     locations: &BTreeMap<String, Locations>,
     receipts: &Receipts<'_>,
 ) {
     let tokens = run.tokens.map_or(0, |t| t.input.saturating_add(t.output));
-    ledger.tokens = ledger.tokens.saturating_add(tokens);
     let model = if run.model.len() <= 100
         && run
             .model
@@ -585,48 +627,24 @@ fn score(
             confirmed.insert(f.rule.as_str());
         }
     }
-    if shadow {
-        ledger.shadow.entry(model).or_default().add(&Shadow {
-            runs: 1,
-            completed: u64::from(complete),
-            tokens,
-            predictions: predictions.len() as u64,
-            bot_findings: bot.map_or(0, |found| found.len() as u64),
-            bot_catches: bot_hits.len() as u64,
-            reviewer_findings: reference.len() as u64,
-            reviewer_catches: reference
-                .iter()
-                .filter(|id| predictions.contains(id.as_str()))
-                .count() as u64,
-            unconfirmed: predictions
-                .difference(&confirmed)
-                .filter(|rule| !false_positives.contains(*rule))
-                .count() as u64,
-            false_positives: predictions.intersection(&false_positives).count() as u64,
-        });
-        return;
-    }
-    for rule in predictions
-        .into_iter()
-        .filter(|rule| round.known.contains(*rule) && !round.disputed.contains(*rule))
-    {
-        let outcome = confirmed.contains(rule).then_some(Outcome::Upheld);
-        if let Some(fire) = ledger
-            .fires
-            .iter_mut()
-            .find(|f| f.round == round.request.seq && f.rule == rule)
-        {
-            if fire.outcome.is_none() && !round.sent.contains(rule) {
-                fire.outcome = outcome;
-            }
-        } else {
-            ledger.fires.push(Fire {
-                round: round.request.seq,
-                rule: rule.into(),
-                outcome,
-            });
-        }
-    }
+    ledger.shadow.entry(model).or_default().add(&Shadow {
+        runs: 1,
+        completed: u64::from(complete),
+        tokens,
+        predictions: predictions.len() as u64,
+        bot_findings: bot.map_or(0, |found| found.len() as u64),
+        bot_catches: bot_hits.len() as u64,
+        reviewer_findings: reference.len() as u64,
+        reviewer_catches: reference
+            .iter()
+            .filter(|id| predictions.contains(id.as_str()))
+            .count() as u64,
+        unconfirmed: predictions
+            .difference(&confirmed)
+            .filter(|rule| !false_positives.contains(*rule))
+            .count() as u64,
+        false_positives: predictions.intersection(&false_positives).count() as u64,
+    });
 }
 
 pub(super) async fn landed(
@@ -649,7 +667,7 @@ pub(super) async fn landed(
     if let Some(entry) = bus.state_get(&key).await? {
         return decode(&entry.value).map(Some);
     }
-    let rounds = observations(bus, &full, pr, at).await?;
+    let mut rounds = observations(bus, &full, pr, at).await?;
     if rounds.is_empty() {
         return Ok(None);
     }
@@ -660,10 +678,6 @@ pub(super) async fn landed(
         ..Ledger::default()
     };
     let receipts = Receipts { entries: receipts };
-    let mut open = BTreeMap::new();
-    for round in &rounds {
-        record_round(&mut ledger, round, &receipts, &mut open);
-    }
     let mut models = Vec::new();
     let mut seen = BTreeSet::new();
     for key in bus.state_keys(&judgement_prefix(&full, pr)).await? {
@@ -671,7 +685,7 @@ pub(super) async fn landed(
             continue;
         };
         let index: ModelIndex = decode(&entry.value)?;
-        let Some(round) = rounds.iter().find(|r| r.request == index.request) else {
+        let Some(round) = rounds.iter().position(|r| r.request == index.request) else {
             continue;
         };
         if seen.insert(index.key.clone())
@@ -679,7 +693,7 @@ pub(super) async fn landed(
             && entry.created <= at.timestamp()
         {
             let run: ModelRun = decode(&entry.value)?;
-            let r = &round.request;
+            let r = &rounds[round].request;
             if run.head == r.head
                 && run.main == r.main
                 && run.ready_comment == r.ready_comment
@@ -689,18 +703,44 @@ pub(super) async fn landed(
             }
         }
     }
-    let locations = if models
-        .iter()
-        .any(|(_, run, shadow)| *shadow || (run.status == "complete" && !run.findings.is_empty()))
-    {
+    let locations = if models.iter().any(|(_, _, shadow)| *shadow) {
         bot_locations(gh, s, &full, pr, at).await?
     } else {
         BTreeMap::new()
     };
-    for (round, run, shadow) in models {
-        score(&mut ledger, round, run, shadow, &locations, &receipts);
+    let mut legacy_checked: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    for (index, run, shadow) in models {
+        let tokens = run
+            .tokens
+            .as_ref()
+            .map_or(0, |t| t.input.saturating_add(t.output));
+        ledger.tokens = ledger.tokens.saturating_add(tokens);
+        let round = &mut rounds[index];
+        if shadow {
+            score(&mut ledger, round, run, &locations, &receipts);
+        } else if round.checked.is_none() && run.status == "complete" {
+            let checked = legacy_checked.entry(index).or_default();
+            checked.extend(
+                run.checked_rules
+                    .into_iter()
+                    .filter(|id| round.known.contains(id)),
+            );
+            round.fired.extend(
+                run.findings
+                    .into_iter()
+                    .map(|f| f.rule)
+                    .filter(|id| round.known.contains(id)),
+            );
+            checked.extend(round.fired.iter().cloned());
+        }
     }
-    record_misses(&mut ledger, &rounds, &receipts);
+    for (index, checked) in legacy_checked {
+        rounds[index].checked = Some(checked);
+    }
+    let mut history = FindingHistory::default();
+    for round in &rounds {
+        history.record(&mut ledger, round, &receipts);
+    }
     ledger.tally();
     lock.confirm("pre-check landing record").await?;
     match bus
@@ -719,5 +759,171 @@ pub(super) async fn landed(
             decode(&entry.value).map(Some)
         }
         Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn round(seq: u64, checked: bool, fired: bool) -> Observation {
+        let mut observation = Observation::new(
+            &CheckRequest {
+                repo: "alpha".into(),
+                pr: 7,
+                head: "a".repeat(40),
+                main: "b".repeat(40),
+                rules_version: 1,
+                ready_comment: seq,
+                ready_digest: String::new(),
+                seq,
+            },
+            "20261129T000000Z",
+            if fired {
+                ["PC-10".into()].into()
+            } else {
+                BTreeSet::new()
+            },
+        );
+        observation.known.insert("PC-10".into());
+        observation.enabled = Some(observation.known.clone());
+        observation.checked = Some(if checked {
+            observation.known.clone()
+        } else {
+            BTreeSet::new()
+        });
+        observation.outstanding = Some(BTreeSet::new());
+        observation.delivered = Some(Delivery {
+            seq: seq + 1,
+            reviewer: Some(Seat::new("r1").unwrap()),
+        });
+        observation
+    }
+
+    fn receipt(named: bool, decision: Option<&str>) -> [(u64, ReviewReceipt); 1] {
+        [(
+            9,
+            serde_json::from_value(json!({
+                "repo": "alpha", "pr": 7, "head": "a".repeat(40), "main": "b".repeat(40),
+                "reviewer": "r1", "family": "claude", "model": "test", "verdict": "findings",
+                "evidence": "review",
+                "findings": if named { json!([{"rule": "PC-10"}]) } else { json!([]) },
+                "disputes": decision.map_or_else(|| json!({}), |mark| json!({"PC-10": mark})),
+            }))
+            .unwrap(),
+        )]
+    }
+
+    #[test]
+    fn landing_table_open_trial_capped_or_carried() {
+        for named in [false, true] {
+            let entries = receipt(named, None);
+            let receipts = Receipts { entries: &entries };
+            for kind in ["trial", "capped", "carried"] {
+                let mut ledger = Ledger::default();
+                let mut history = FindingHistory::default();
+                let mut reviewed = round(3, kind != "carried", kind != "carried");
+                if kind == "carried" {
+                    let mut earlier = round(1, true, true);
+                    earlier.sendback = true;
+                    history.record(&mut ledger, &earlier, &receipts);
+                    reviewed.outstanding = Some(reviewed.known.clone());
+                }
+                history.record(&mut ledger, &reviewed, &receipts);
+                assert_eq!(ledger.fires.len(), 1, "{kind}");
+                assert_eq!(
+                    ledger.fires[0].outcome,
+                    named.then_some(Outcome::Upheld),
+                    "{kind}"
+                );
+                assert!(ledger.misses.is_empty(), "{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn landing_table_disputed_uses_only_the_dispute_mark() {
+        for named in [false, true] {
+            for (mark, outcome) in [
+                (None, None),
+                (Some("upheld"), Some(Outcome::Upheld)),
+                (Some("false-positive"), Some(Outcome::FalsePositive)),
+            ] {
+                let entries = receipt(named, mark);
+                let receipts = Receipts { entries: &entries };
+                let mut ledger = Ledger::default();
+                let mut history = FindingHistory::default();
+                let mut earlier = round(1, true, true);
+                earlier.sendback = true;
+                history.record(&mut ledger, &earlier, &receipts);
+                let mut reviewed = round(3, true, true);
+                reviewed.mark_disputed(reviewed.known.clone());
+                history.record(&mut ledger, &reviewed, &receipts);
+                assert_eq!(ledger.fires.len(), 1);
+                assert_eq!(ledger.fires[0].outcome, outcome);
+                assert!(ledger.misses.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn landing_table_no_open_finding_checked() {
+        for named in [false, true] {
+            let entries = receipt(named, None);
+            let mut ledger = Ledger::default();
+            FindingHistory::default().record(
+                &mut ledger,
+                &round(3, true, false),
+                &Receipts { entries: &entries },
+            );
+            assert!(ledger.fires.is_empty());
+            assert_eq!(
+                ledger.misses.get("PC-10").copied().unwrap_or(0),
+                u64::from(named)
+            );
+        }
+    }
+
+    #[test]
+    fn landing_table_no_open_finding_unchecked_or_off() {
+        for named in [false, true] {
+            let entries = receipt(named, None);
+            for enabled in [true, false] {
+                let mut ledger = Ledger::default();
+                let mut reviewed = round(3, false, false);
+                if !enabled {
+                    reviewed.enabled = Some(BTreeSet::new());
+                }
+                FindingHistory::default().record(
+                    &mut ledger,
+                    &reviewed,
+                    &Receipts { entries: &entries },
+                );
+                assert!(ledger.fires.is_empty());
+                assert!(ledger.misses.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_fire_counts_once_until_clear_or_drop() {
+        for drop in [false, true] {
+            let receipts = Receipts { entries: &[] };
+            let mut history = FindingHistory::default();
+            let mut ledger = Ledger::default();
+            for seq in [1, 3] {
+                history.record(&mut ledger, &round(seq, true, true), &receipts);
+            }
+            assert_eq!(ledger.fires.len(), 1);
+            let mut closed = round(5, !drop, false);
+            if drop {
+                closed.enabled = Some(BTreeSet::new());
+            }
+            history.record(&mut ledger, &closed, &receipts);
+            history.record(&mut ledger, &round(7, true, true), &receipts);
+            assert_eq!(ledger.fires.len(), 2);
+            assert!(ledger.fires.iter().all(|fire| fire.outcome.is_none()));
+        }
     }
 }

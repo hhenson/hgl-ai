@@ -134,11 +134,6 @@ impl Report {
         }
         let mut evaluation = JudgementEvaluation::default();
         if !shadow {
-            if let Some((scope_request, excluded)) = &self.out_of_scope
-                && scope_request == req
-            {
-                evaluation.out_of_scope.clone_from(excluded);
-            }
             for run in self.runs.iter().filter(|r| {
                 r.status == RunStatus::Complete
                     && r.repo == req.repo
@@ -157,6 +152,12 @@ impl Report {
                         .entry(f.rule.clone())
                         .or_insert_with(|| format!("{}:{} {}", f.file, f.line, f.why));
                 }
+            }
+            if let Some((scope_request, excluded)) = &self.out_of_scope
+                && scope_request == req
+                && (self.checked_rules.is_empty() || !evaluation.checked_rules.is_empty())
+            {
+                evaluation.checked_rules.extend(excluded.iter().cloned());
             }
         }
         JudgementResult::Finished(evaluation)

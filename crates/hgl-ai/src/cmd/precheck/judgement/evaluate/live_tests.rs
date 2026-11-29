@@ -523,13 +523,13 @@ async fn judgement_proves_scope_exit_only_for_a_complete_current_ready() {
     assert!(
         matches!(coordinator.check(&gh, &b, &s, req.clone()).await.unwrap(),
         JudgementResult::Finished(result)
-            if result.out_of_scope.contains("PC-10") && result.checked_rules.is_empty())
+            if result.checked_rules.contains("PC-10") && result.findings.is_empty())
     );
     let mut edited = req.clone();
     edited.ready_digest = "0".repeat(64);
     assert!(
         matches!(coordinator.check(&gh, &b, &s, edited).await.unwrap(),
-        JudgementResult::Finished(result) if result.out_of_scope.is_empty())
+        JudgementResult::Finished(result) if result.checked_rules.is_empty())
     );
 
     let incomplete = ReadOnly(ScriptedGh {
@@ -539,7 +539,7 @@ async fn judgement_proves_scope_exit_only_for_a_complete_current_ready() {
     });
     assert!(
         matches!(coordinator.check(&incomplete, &b, &s, req).await.unwrap(),
-        JudgementResult::Finished(result) if result.out_of_scope.is_empty())
+        JudgementResult::Finished(result) if result.checked_rules.is_empty())
     );
     assert!(
         b.state_keys("precheck.judgement.")
