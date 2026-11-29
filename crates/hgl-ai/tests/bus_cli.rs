@@ -1112,9 +1112,7 @@ async fn terminated_landing_helper_releases_its_lease_before_exit() {
     let gh = hub.dir.0.join("gh");
     std::fs::write(&gh, "#!/bin/sh\n[ \"$1\" = auth ]\n").unwrap();
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let bus = Bus::connect_url(&hub.url, Some(hub.token()))
-        .await
-        .unwrap();
+    let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
     let key = "lock.land.hgl-ai";
     bus.state_put("hold", "test hold").await.unwrap();
     let head = "1".repeat(40);
