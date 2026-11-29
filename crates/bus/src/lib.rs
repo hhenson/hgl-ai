@@ -45,6 +45,7 @@ pub mod cred;
 mod feed;
 mod kv_read;
 mod screen;
+mod startup;
 mod usage;
 
 use std::path::Path;
@@ -53,7 +54,7 @@ use std::time::{Duration, Instant};
 
 pub use cred::{Credential, parse_credential, read_credential};
 pub use feed::{Feed, StreamMsg};
-pub use screen::ScreenRuleEntry;
+pub use screen::{ScreenAnswer, ScreenRuleEntry};
 pub use usage::UsagePut;
 
 use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
@@ -162,6 +163,7 @@ const DEFAULT_API_PREFIX: &str = "$JS.API";
 const MAX_PULL: Duration = Duration::from_secs(30);
 /// Shortest pull expiry worth sending to the server.
 const MIN_PULL: Duration = Duration::from_millis(10);
+const SHADOW_START: &str = "hgl-shadow-after";
 /// JetStream API error code for a missing stream.
 const STREAM_NOT_FOUND: &str = "error code 10059";
 
@@ -471,16 +473,76 @@ impl Bus {
         }
     }
 
-    async fn create_inbox_consumer(
+    async fn publish_note(
+        &self,
+        note: &Note,
+        msg_id: &str,
+        expected: Option<u64>,
+    ) -> Result<SendReceipt> {
+        let payload = encode_note(note)?;
+        let subject = note.subject();
+        let mut publish = Publish::build().payload(payload.into()).message_id(msg_id);
+        if let Some(seq) = expected {
+            publish = publish.expected_last_subject_sequence(seq);
+        }
+        let ack = self
+            .guarded(&subject, async {
+                self.js
+                    .send_publish(subject.clone(), publish)
+                    .await
+                    .map_err(|e| publish_error(&subject, e))?
+                    .await
+                    .map_err(|e| publish_error(&subject, e))
+            })
+            .await?;
+        Ok(SendReceipt {
+            seq: ack.sequence,
+            duplicate: ack.duplicate,
+        })
+    }
+
+    async fn configure_inbox(
         &self,
         seat: &Seat,
         opts: InboxOptions,
+        controller: Option<&Seat>,
     ) -> Result<jetstream::consumer::Consumer<pull::Config>> {
+        let mut filters = vec![
+            seat.subject(),
+            seat.owner_subject(),
+            seat.screen_subject(),
+            Seat::broadcast().subject(),
+        ];
+        if let Some(controller) = controller {
+            filters.extend([controller.subject(), controller.owner_subject()]);
+        }
         let stream = self
             .js
             .get_stream(STREAM_NOTES)
             .await
             .map_err(|e| missing(&format!("stream {STREAM_NOTES}"), e))?;
+        let mut metadata = std::collections::HashMap::new();
+        if let Some(controller) = controller {
+            let previous = match stream.consumer_info(seat.consumer()).await {
+                Ok(info)
+                    if info.config.filter_subjects.contains(&controller.subject())
+                        && info
+                            .config
+                            .filter_subjects
+                            .contains(&controller.owner_subject()) =>
+                {
+                    shadow_start(&info.config)
+                }
+                Ok(_) => None,
+                Err(e) if e.kind() == jetstream::context::ConsumerInfoErrorKind::NotFound => None,
+                Err(e) => return Err(nats("reading the shadow intake cursor", e)),
+            };
+            // JetStream keeps the existing delivery policy when a durable is updated.
+            // Store the activation sequence with its filters so re-provisioning and
+            // restarts retain the same floor.
+            let start = previous.unwrap_or(stream.cached_info().state.last_sequence);
+            metadata.insert(SHADOW_START.to_owned(), start.to_string());
+        }
         stream
             .create_consumer(pull::Config {
                 durable_name: Some(seat.consumer()),
@@ -489,12 +551,11 @@ impl Bus {
                 ack_policy: AckPolicy::Explicit,
                 ack_wait: opts.ack_wait,
                 max_deliver: opts.max_deliver,
-                filter_subjects: vec![
-                    seat.subject(),
-                    seat.owner_subject(),
-                    seat.screen_subject(),
-                    Seat::broadcast().subject(),
-                ],
+                // Shadow intake advances one note at a time. Other inboxes hold
+                // the complete backlog while choosing a turn.
+                max_ack_pending: if controller.is_some() { 1 } else { -1 },
+                filter_subjects: filters,
+                metadata,
                 ..Default::default()
             })
             .await
@@ -650,6 +711,11 @@ pub struct Inbox {
     seat: Seat,
     consumer: jetstream::consumer::PullConsumer,
     client: async_nats::Client,
+    startup: startup::Startup,
+}
+
+fn shadow_start(config: &jetstream::consumer::Config) -> Option<u64> {
+    config.metadata.get(SHADOW_START)?.parse().ok()
 }
 
 impl Inbox {
@@ -659,6 +725,15 @@ impl Inbox {
             .info()
             .map_err(|e| nats("reading message metadata", e))?;
         let seq = info.stream_sequence;
+        if self.seat.is_screen()
+            && shadow_start(&self.consumer.cached_info().config).is_some_and(|start| seq <= start)
+            && self.consumer.cached_info().config.max_ack_pending == 1
+        {
+            msg.double_ack()
+                .await
+                .map_err(|e| nats("skipping pre-activation shadow intake", e))?;
+            return Ok(None);
+        }
         if broadcast_before(&msg, &info, self.consumer.cached_info().created) {
             msg.double_ack()
                 .await
@@ -671,13 +746,22 @@ impl Inbox {
                 seq,
                 delivered,
                 note,
+                published_at: chrono::DateTime::from_timestamp(
+                    info.published.unix_timestamp(),
+                    info.published.nanosecond(),
+                )
+                .expect("JetStream timestamp is in range"),
                 handle: Some(Handle {
                     msg,
                     client: self.client.clone(),
                 }),
             })),
             Err(reason) => {
-                tracing::warn!(seat = %self.seat, seq, subject = %msg.subject, "terminating a malformed note: {reason}");
+                if self.seat.is_screen() {
+                    tracing::warn!(seq, "terminating malformed screen intake");
+                } else {
+                    tracing::warn!(seat = %self.seat, seq, subject = %msg.subject, "terminating a malformed note: {reason}");
+                }
                 msg.ack_with(AckKind::Term)
                     .await
                     .map_err(|e| nats("terminating a malformed note", e))?;
@@ -812,6 +896,7 @@ pub struct Delivery {
     /// How many times JetStream has delivered it, this one included.
     pub delivered: u64,
     pub note: Note,
+    pub published_at: chrono::DateTime<chrono::Utc>,
     handle: Option<Handle>,
 }
 

@@ -1,33 +1,42 @@
 use super::*;
 
 impl<B: BusApi> Bridge<B> {
-    /// Fetch the seat's inbox into `tx` until the seat loop aborts it (or drops the receiver).
-    /// It does not watch the shutdown itself: ending on its own, it would close the channel
-    /// and race the seat loop's own shutdown branch, which stops the running turn.
-    pub(super) async fn fetch_loop(self: Arc<Self>, seat: Seat, tx: mpsc::Sender<B::Delivery>) {
+    /// Open the inbox, then serve it until stopped between pulls.
+    pub(super) async fn fetch_loop(
+        self: Arc<Self>,
+        seat: Seat,
+        tx: mpsc::Sender<Option<B::Delivery>>,
+        sync: mpsc::UnboundedReceiver<()>,
+        mut stopped: watch::Receiver<bool>,
+    ) {
         let pause = Duration::from_secs(5);
-        let mut inbox = loop {
-            match self.bus.inbox(&seat).await {
+        let inbox = loop {
+            if *stopped.borrow() {
+                return;
+            }
+            let opened = tokio::select! {
+                result = self.bus.inbox(&seat) => result,
+                _ = down(&mut stopped) => return,
+            };
+            match opened {
                 Ok(i) => break i,
                 Err(e) => tracing::warn!(target: "hgl_ai_bridge", %seat, "opening the inbox: {e}"),
             }
-            tokio::time::sleep(pause).await;
-        };
-        loop {
-            match inbox.fetch(self.opts.fetch_max, self.opts.fetch_wait).await {
-                Ok(ds) => {
-                    for d in ds {
-                        if tx.send(d).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(target: "hgl_ai_bridge", %seat, "fetching: {e}");
-                    tokio::time::sleep(pause).await;
-                }
+            tokio::select! {
+                _ = tokio::time::sleep(pause) => {},
+                _ = down(&mut stopped) => return,
             }
-        }
+        };
+        fetch_inbox(
+            seat,
+            tx,
+            sync,
+            stopped,
+            inbox,
+            self.opts.fetch_max,
+            self.opts.fetch_wait,
+        )
+        .await;
     }
 
     pub(super) async fn on_delivery(

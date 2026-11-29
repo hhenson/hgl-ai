@@ -44,6 +44,9 @@ pub struct Note {
     #[serde(default)]
     pub issue: u64,
     pub kind: Kind,
+    /// Missing on older notes means normal priority.
+    #[serde(default, skip_serializing_if = "NotePriority::is_normal")]
+    pub priority: NotePriority,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     /// Base branch or commit for `assign`; merge commit for `landed`.
@@ -98,6 +101,7 @@ impl Note {
             repo: None,
             issue: 0,
             kind,
+            priority: NotePriority::Normal,
             head: None,
             base: None,
             by: None,
@@ -169,6 +173,12 @@ impl Note {
         Ok(())
     }
 
+    /// High priority is reserved for the controller and triage assignments, never self-sent.
+    pub fn may_prioritize(&self, controller: &Seat, is_triage: bool, seat: &Seat) -> bool {
+        self.sender != *seat
+            && (self.sender == *controller || (is_triage && self.kind == Kind::Assign))
+    }
+
     /// The ordinary recipient subject or a dedicated owner or screen subject (PROTO-20).
     pub fn subject(&self) -> String {
         if self.sender.is_owner() {
@@ -188,6 +198,8 @@ impl Note {
         let issue = self.issue.to_string();
         // `class=` cannot be a handle (no `=` in one), so it never reads as `by`.
         let class = self.class.map(|c| format!("class={c}"));
+        let priority =
+            (self.priority != NotePriority::Normal).then(|| format!("priority={}", self.priority));
         for field in [
             Some(self.recipient.as_str()),
             Some(self.kind.as_str()),
@@ -201,6 +213,7 @@ impl Note {
         // `by` only when set, so notes without it keep the ids they always had.
         .chain(self.by.as_deref().map(Some))
         .chain(class.as_deref().map(Some))
+        .chain(priority.as_deref().map(Some))
         {
             // Tagged and length-prefixed: no two envelopes encode alike.
             match field {

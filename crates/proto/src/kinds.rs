@@ -1,6 +1,11 @@
 use super::*;
 
 string_enum!(
+    /// Priority when choosing a seat’s next pending turn.
+    #[derive(Default)]
+    NotePriority, "note priority", { #[default] Normal => "normal", High => "high" });
+
+string_enum!(
     /// Note kinds (§4).
     Kind, "note kind", {
     Assign => "assign", Ready => "ready", Blocked => "blocked", Question => "question",

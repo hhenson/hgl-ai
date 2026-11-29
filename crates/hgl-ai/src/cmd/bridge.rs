@@ -42,6 +42,28 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
 
 async fn serve(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
+    let screen = if a.seats.iter().any(Seat::is_screen) {
+        anyhow::ensure!(
+            a.seats == [Seat::screen()],
+            "the screen runs as its own bridge service"
+        );
+        let settings = cfg
+            .screen
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing [screen]"))?;
+        let controller = cfg.screen_controller()?.ok_or_else(|| {
+            anyhow::anyhow!("set github.screen_intake to screen and provision the hub")
+        })?;
+        let cred = hgl_ai_bus::read_credential(&hgl_ai_config::expand(&settings.credential_file)?)?;
+        anyhow::ensure!(
+            matches!(&cred, Some(hgl_ai_bus::Credential::Nkey { role, .. })
+                if role.as_deref() == Some("screen")),
+            "the screen needs its own screen-role hub credential"
+        );
+        Some((Bus::connect_with(&cfg.hub.url, cred).await?, controller))
+    } else {
+        None
+    };
     let bus = Bus::connect(&cfg).await?;
     let trees = Trees::new(&cfg, Git::default())?;
     let deps = Deps {
@@ -57,7 +79,11 @@ async fn serve(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         tracing::info!("stopping: finishing running turns within the grace");
         let _ = tx.send(true);
     });
-    bridge.run(&a.seats, rx).await?;
+    if let Some((screen, controller)) = screen {
+        bridge.run_screen(screen, controller, rx).await?;
+    } else {
+        bridge.run(&a.seats, rx).await?;
+    }
     Ok(EXIT_OK)
 }
 

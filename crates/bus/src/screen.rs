@@ -4,11 +4,12 @@ use async_nats::jetstream::{
     self,
     context::{Publish, PublishErrorKind},
     message::StreamMessage,
-    stream::{DirectGetErrorKind, Stream},
+    stream::{DirectGetErrorKind, LastRawMessageErrorKind, Stream},
 };
 use futures::TryStreamExt;
 use hgl_ai_proto::{
-    HUB_API_PREFIX, KEY_DECISIONS, KV_SCREEN, KV_STATE, SCREEN_LOG_KEYS, parse_stamp,
+    HUB_API_PREFIX, KEY_DECISIONS, KV_SCREEN, KV_STATE, Note, SCREEN_LOG_KEYS, STREAM_NOTES,
+    parse_stamp,
     screen::{ScreenLog, ScreenRule, check_rule_id},
 };
 use serde::Serialize;
@@ -19,12 +20,18 @@ use crate::{APPEND_ATTEMPTS, Bus, BusError, Result, StateEntry, backoff, check_v
 const RULE_IDS: &str = "rule._ids";
 const DECISION_AT: &str = "Hgl-Screen-Decision-At";
 const LEGACY_API: &str = "$JS.API";
+const DIGEST: &str = "log._digest";
 
 pub struct ScreenRuleEntry {
     pub rule: ScreenRule,
     pub revision: u64,
     /// When the rule was written, if its decision-log entry still needs recording.
     pub decision_at: Option<String>,
+}
+
+pub struct ScreenAnswer {
+    pub seq: u64,
+    pub answered_at: chrono::DateTime<chrono::Utc>,
 }
 
 struct ScopedKv<'a> {
@@ -71,11 +78,19 @@ impl Bus {
         self.scoped_kv(KV_SCREEN, RULE_IDS).await
     }
 
-    /// Verify the controller's log-read grant, even for a bare NKey with no role label.
+    /// Verify the controller's log listing grant, even for a bare NKey with no role label.
     pub async fn screen_check_controller(&self) -> Result<()> {
-        // Sequence zero is reserved, so an authorized request will normally get a 404.
-        self.screen_kv().await?.get("log.0").await?;
-        Ok(())
+        let kv = self.screen_kv().await?;
+        let name = format!("KV_{KV_SCREEN}");
+        let subject = format!("{}.STREAM.INFO.{name}", kv.api);
+        self.guarded(&subject, async {
+            kv.js
+                .get_stream(&name)
+                .await
+                .map(drop)
+                .map_err(|e| nats("checking screen log listing permission", e))
+        })
+        .await
     }
 
     pub async fn screen_rule_get(&self, id: &str) -> Result<Option<ScreenRuleEntry>> {
@@ -137,6 +152,102 @@ impl Bus {
             Ok(_) | Err(BusError::Conflict { .. }) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    pub async fn screen_log_get(&self, seq: u64) -> Result<Option<ScreenLog>> {
+        let key = format!("log.{seq}");
+        let Some(m) = self.screen_kv().await?.get(&key).await?.filter(is_put) else {
+            return Ok(None);
+        };
+        let entry: ScreenLog = decode(&key, &m)?;
+        entry.validate()?;
+        if entry.seq != seq {
+            return Err(nats(&key, "record sequence differs from key"));
+        }
+        Ok(Some(entry))
+    }
+
+    pub async fn screen_digest_get<T: DeserializeOwned>(&self) -> Result<Option<(T, u64)>> {
+        self.screen_kv()
+            .await?
+            .get(DIGEST)
+            .await?
+            .filter(is_put)
+            .map(|m| Ok((decode(DIGEST, &m)?, m.sequence)))
+            .transpose()
+    }
+
+    pub async fn screen_digest_put<T: Serialize>(&self, digest: &T, revision: u64) -> Result<u64> {
+        let payload = encode(DIGEST, digest)?;
+        self.screen_kv()
+            .await?
+            .update(DIGEST, Publish::build().payload(payload.into()), revision)
+            .await
+    }
+
+    /// Most recent would-be answer for this matter (keyed by a digest of its identity).
+    pub async fn screen_answered(&self, matter: &str) -> Result<Option<ScreenAnswer>> {
+        let key = matter_key(matter)?;
+        self.screen_kv()
+            .await?
+            .get(&key)
+            .await?
+            .filter(is_put)
+            .map(|m| {
+                Ok(ScreenAnswer {
+                    seq: decode(&key, &m)?,
+                    answered_at: chrono::DateTime::from_timestamp(
+                        m.time.unix_timestamp(),
+                        m.time.nanosecond(),
+                    )
+                    .ok_or_else(|| nats("reading a screen answer", "invalid time"))?,
+                })
+            })
+            .transpose()
+    }
+
+    /// Remember a would-be answer once, even if its intake acknowledgement was lost.
+    pub async fn screen_mark_answered(&self, matter: &str, seq: u64) -> Result<()> {
+        let key = matter_key(matter)?;
+        let payload = encode(&key, &seq)?;
+        let kv = self.screen_kv().await?;
+        let revision = match kv.get(&key).await? {
+            Some(m) if is_put(&m) && decode::<u64>(&key, &m)? >= seq => return Ok(()),
+            Some(m) => m.sequence,
+            None => 0,
+        };
+        kv.update(&key, Publish::build().payload(payload.into()), revision)
+            .await?;
+        Ok(())
+    }
+
+    /// Find the last screen note using the bridge's ordinary host credential. Publishing
+    /// on the screen connection then checks this subject sequence at the broker.
+    pub async fn screen_send_digest(&self, host: &Bus, note: &Note, id: &str) -> Result<()> {
+        if !note.sender.is_screen() || note.kind != hgl_ai_proto::Kind::Note {
+            return Err(nats("sending screen digest", "invalid envelope"));
+        }
+        let stream = host
+            .js
+            .get_stream_no_info(STREAM_NOTES)
+            .await
+            .map_err(|e| nats("opening the notes stream", e))?;
+        let subject = note.subject();
+        let latest = match stream.get_last_raw_message_by_subject(&subject).await {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == LastRawMessageErrorKind::NoMessageFound => None,
+            Err(e) => return Err(nats("reading last screen digest", e)),
+        };
+        if latest
+            .as_ref()
+            .and_then(|m| m.headers.get(async_nats::header::NATS_MESSAGE_ID))
+            .is_some_and(|value| value.as_str() == id)
+        {
+            return Ok(());
+        }
+        self.publish_note(note, id, Some(latest.map_or(0, |m| m.sequence)))
+            .await?;
+        Ok(())
     }
 
     /// Read screen results strictly after the original HGL_NOTES sequence.
@@ -229,6 +340,13 @@ impl Bus {
         )
         .await
     }
+}
+
+fn matter_key(matter: &str) -> Result<String> {
+    if matter.len() != 64 || !matter.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(nats("screen matter", "invalid digest"));
+    }
+    Ok(format!("log.matter.{matter}"))
 }
 
 impl ScopedKv<'_> {

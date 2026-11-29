@@ -9,29 +9,30 @@ impl Bus {
 
     /// Send a note keyed by its source event when the note contents alone are not unique.
     pub async fn send_with_id(&self, note: &Note, msg_id: &str) -> Result<SendReceipt> {
-        let payload = encode_note(note)?;
-        let subject = note.subject();
-        let publish = Publish::build().payload(payload.into()).message_id(msg_id);
-        let ack = self
-            .guarded(&subject, async {
-                self.js
-                    .send_publish(subject.clone(), publish)
-                    .await
-                    .map_err(|e| publish_error(&subject, e))?
-                    .await
-                    .map_err(|e| publish_error(&subject, e))
-            })
-            .await?;
-        Ok(SendReceipt {
-            seq: ack.sequence,
-            duplicate: ack.duplicate,
-        })
+        self.publish_note(note, msg_id, None).await
     }
 
     /// The durable inbox of `seat`, created on first use (at provisioning for the screen).
     /// Only broadcasts published from its creation onward are delivered.
     pub async fn inbox(&self, seat: &Seat) -> Result<Inbox> {
         self.inbox_with(seat, InboxOptions::default()).await
+    }
+
+    /// The shadow worker requires the configured controller filters and serial delivery.
+    pub async fn shadow_inbox(&self, controller: &Seat) -> Result<Inbox> {
+        let inbox = self.inbox(&Seat::screen()).await?;
+        let cfg = &inbox.consumer.cached_info().config;
+        if cfg.max_ack_pending != 1
+            || !cfg.filter_subjects.contains(&controller.subject())
+            || !cfg.filter_subjects.contains(&controller.owner_subject())
+            || shadow_start(cfg).is_none()
+        {
+            return Err(nats(
+                "opening the shadow inbox",
+                "provision the hub with github.screen_intake first",
+            ));
+        }
+        Ok(inbox)
     }
 
     /// The durable inbox of `seat` with explicit consumer settings. The consumer
@@ -49,15 +50,29 @@ impl Bus {
         };
         // After a hub restart, CREATE can report the reload time as `created`.
         // INFO refreshes the cached creation time used to skip old broadcasts.
-        consumer
+        let info = consumer
             .info()
             .await
             .map_err(|e| nats(&format!("reading the inbox of {seat}"), e))?;
+        let startup = startup::Startup::new(
+            info.num_ack_pending,
+            info.delivered.stream_sequence,
+            info.config.ack_wait,
+        );
         Ok(Inbox {
             seat: seat.clone(),
             consumer,
             client: self.client.clone(),
+            startup,
         })
+    }
+
+    async fn create_inbox_consumer(
+        &self,
+        seat: &Seat,
+        opts: InboxOptions,
+    ) -> Result<jetstream::consumer::Consumer<pull::Config>> {
+        self.configure_inbox(seat, opts, None).await
     }
 
     /// The notes for `seats` from stream sequence `from` on, oldest first, at most `max`;
@@ -179,6 +194,17 @@ impl Bus {
 }
 
 impl Inbox {
+    /// Deliveries already outstanding when this consumer was opened. They can be
+    /// temporarily invisible until their acknowledgement timers expire after a crash.
+    pub fn startup_pending(&self) -> usize {
+        self.startup.remaining()
+    }
+
+    /// Time remaining in the bounded startup window.
+    pub fn startup_time_left(&self) -> Duration {
+        self.startup.time_left()
+    }
+
     pub fn seat(&self) -> &Seat {
         &self.seat
     }
@@ -212,7 +238,7 @@ impl Inbox {
                 .messages()
                 .await
                 .map_err(|e| nats(&format!("waiting on the inbox of {}", self.seat), e))?;
-            self.take(batch, &mut out).await?;
+            self.take(batch, &mut out, false).await?;
             if !out.is_empty() {
                 break;
             }
@@ -227,16 +253,32 @@ impl Inbox {
                 .messages()
                 .await
                 .map_err(|e| nats(&format!("reading the inbox of {}", self.seat), e))?;
-            if self.take(batch, &mut out).await? < remaining {
+            if self.take(batch, &mut out, true).await? < remaining {
                 break;
             }
         }
         Ok(out)
     }
 
-    async fn take(&mut self, mut batch: pull::Batch, out: &mut Vec<Delivery>) -> Result<usize> {
+    async fn take(
+        &mut self,
+        mut batch: pull::Batch,
+        out: &mut Vec<Delivery>,
+        nonblocking: bool,
+    ) -> Result<usize> {
         let mut received = 0;
-        while let Some(m) = batch.next().await {
+        loop {
+            // A no-wait pull can otherwise wait forever for a reply from a lost hub.
+            // Bound only the next response, keeping any deliveries already accepted.
+            let next = if nonblocking {
+                match tokio::time::timeout(Duration::from_secs(1), batch.next()).await {
+                    Ok(next) => next,
+                    Err(_) => break,
+                }
+            } else {
+                batch.next().await
+            };
+            let Some(m) = next else { break };
             let msg = match m {
                 Ok(msg) => msg,
                 // Keep what already arrived; the caller sees an error only when nothing did.
@@ -250,8 +292,19 @@ impl Inbox {
                 Err(e) => return Err(nats(&format!("reading the inbox of {}", self.seat), e)),
             };
             received += 1;
+            let startup_info = if self.startup.remaining() > 0 {
+                let info = msg
+                    .info()
+                    .map_err(|e| nats("reading message metadata", e))?;
+                Some((info.stream_sequence, info.delivered))
+            } else {
+                None
+            };
             if let Some(d) = self.accept(msg).await? {
                 out.push(d);
+            }
+            if let Some((seq, delivered)) = startup_info {
+                self.startup.observe(seq, delivered);
             }
         }
         Ok(received)
@@ -266,6 +319,7 @@ impl Delivery {
             seq,
             delivered,
             note,
+            published_at: chrono::Utc::now(),
             handle: None,
         }
     }

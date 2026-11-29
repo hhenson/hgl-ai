@@ -8,7 +8,7 @@ use anyhow::{Context as _, bail};
 use hgl_ai_bridge::holder;
 use hgl_ai_bridge::lock::{self, FileLock};
 use hgl_ai_bus::{Bus, BusError, Delivery, Lease, MAX_NOTE_BYTES, StreamNote};
-use hgl_ai_proto::{Kind, Note, Seat, TaskClass, seat_lock_key};
+use hgl_ai_proto::{Kind, Note, NotePriority, Seat, TaskClass, seat_lock_key};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
@@ -52,6 +52,9 @@ struct SendArgs {
     /// approved, landed, closed, done or note.
     #[arg(long)]
     kind: Kind,
+    /// Priority for the next pending turn (normal or high).
+    #[arg(long, default_value = "normal")]
+    priority: NotePriority,
     /// Repository name, such as hgl-compiler.
     #[arg(long, value_name = "REPO")]
     repo: Option<String>,
@@ -153,6 +156,7 @@ async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
         );
     }
     let mut note = Note::new(a.from, a.to, a.kind, body);
+    note.priority = a.priority;
     note.repo = a.repo;
     note.issue = a.issue.unwrap_or(0);
     note.head = a.head;
@@ -161,7 +165,32 @@ async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
     note.validate()?;
     let cfg = ctx.load_config()?;
     hgl_ai_gh::routing::redirect(&cfg.github, &mut note)?;
+    if note.priority == NotePriority::High && note.sender == note.recipient {
+        bail!("high priority cannot be sent to yourself");
+    }
     let bus = Bus::connect(&cfg).await?;
+    if note.priority == NotePriority::High {
+        let controller = cfg.controller()?;
+        let local_triage = note.sender.as_str() == "triage"
+            || cfg
+                .seats
+                .iter()
+                .any(|s| s.name == note.sender && s.role == hgl_ai_proto::Role::Triage);
+        let triage = if local_triage || note.sender == controller {
+            local_triage
+        } else {
+            bus.hosts()
+                .await?
+                .iter()
+                .flat_map(|h| &h.seats)
+                .any(|s| s.seat == note.sender && s.role == hgl_ai_proto::Role::Triage)
+        };
+        if !note.may_prioritize(&controller, triage, &note.recipient) {
+            bail!(
+                "high priority is reserved for the controller and triage assignments, never self-sent"
+            );
+        }
+    }
     let r = bus.send(&note).await?;
     if ctx.json {
         println!(
@@ -519,6 +548,9 @@ fn header(d: &Delivery, seat: &Seat) -> String {
     if let Some(x) = n.class {
         h.push_str(&format!(" class={x}"));
     }
+    if n.priority != NotePriority::Normal {
+        h.push_str(&format!(" priority={}", n.priority));
+    }
     if d.delivered > 1 {
         h.push_str(&format!(" delivered={}", d.delivered));
     }
@@ -558,7 +590,10 @@ mod tests {
         a.repo = Some("hgl-ai".into());
         a.issue = 17;
         a.class = Some(TaskClass::Simple);
-        let d = Delivery::detached(14, 1, a);
+        let d = Delivery::detached(14, 1, a.clone());
+        let mut high = a;
+        high.priority = NotePriority::High;
+        assert!(header(&Delivery::detached(15, 1, high), &seat("w1")).contains(" priority=high "));
         assert_eq!(
             header(&d, &seat("w1")),
             "--- seq=14 from=triage kind=assign hgl-ai#17 class=simple at 20261127T041100Z"

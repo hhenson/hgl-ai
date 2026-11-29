@@ -8,6 +8,15 @@ impl Bus {
 
     /// [`Bus::provision`] with explicit settings.
     pub async fn provision_with(&self, opts: ProvisionOptions) -> Result<()> {
+        self.provision_for(opts, None).await
+    }
+
+    /// Provision the hub and its optional shadow subscription in one pass.
+    pub async fn provision_for(
+        &self,
+        opts: ProvisionOptions,
+        screen_controller: Option<&Seat>,
+    ) -> Result<()> {
         self.js
             .create_or_update_stream(stream::Config {
                 name: STREAM_NOTES.to_string(),
@@ -24,8 +33,7 @@ impl Bus {
             })
             .await
             .map_err(|e| nats(&format!("provisioning stream {STREAM_NOTES}"), e))?;
-        self.create_inbox_consumer(&Seat::screen(), InboxOptions::default())
-            .await?;
+        self.provision_screen_inbox(screen_controller).await?;
         self.js
             .create_or_update_stream(stream::Config {
                 name: STREAM_OWNER.to_string(),
@@ -232,5 +240,13 @@ impl Bus {
             }
         }
         Ok(())
+    }
+
+    /// A second durable consumer of the controller's original notes. The two inboxes
+    /// consume the same stored message independently, including during a screen outage.
+    pub async fn provision_screen_inbox(&self, controller: Option<&Seat>) -> Result<()> {
+        self.configure_inbox(&Seat::screen(), InboxOptions::default(), controller)
+            .await
+            .map(drop)
     }
 }

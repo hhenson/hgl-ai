@@ -68,7 +68,11 @@ impl<B: BusApi> Bridge<B> {
     /// (its label and id, [`holder`]) whose process is gone (a crashed bridge or `note wait`;
     /// or this process, after a refresh whose answer was lost) is taken over at once rather
     /// than left to expire.
-    async fn acquire_seat_lease(&self, key: &str, holder: &str) -> hgl_ai_bus::Result<B::Lease> {
+    pub(super) async fn acquire_seat_lease(
+        &self,
+        key: &str,
+        holder: &str,
+    ) -> hgl_ai_bus::Result<B::Lease> {
         match self.bus.lock_acquire(key, holder).await {
             Err(BusError::Held { holder: h, .. })
                 if holder::dead_own(&h, &self.cfg.host, &self.host_id) =>

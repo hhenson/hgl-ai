@@ -34,11 +34,11 @@ pub enum ProtoError {
 }
 
 macro_rules! string_enum {
-    ($(#[$m:meta])* $name:ident, $what:literal, { $($var:ident => $s:literal),+ $(,)? }) => {
+    ($(#[$m:meta])* $name:ident, $what:literal, { $($(#[$vm:meta])* $var:ident => $s:literal),+ $(,)? }) => {
         $(#[$m])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
         #[serde(rename_all = "lowercase")]
-        pub enum $name { $($var),+ }
+        pub enum $name { $($(#[$vm])* $var),+ }
         impl $name {
             pub const ALL: &'static [$name] = &[$($name::$var),+];
             pub fn as_str(self) -> &'static str { match self { $($name::$var => $s),+ } }
@@ -66,6 +66,12 @@ pub use names::*;
 pub use note::*;
 pub use records::*;
 pub use seat::*;
+
+impl NotePriority {
+    fn is_normal(&self) -> bool {
+        *self == Self::Normal
+    }
+}
 
 /// Build recipes, jobs, summaries and builder records (docs/build.md).
 pub mod build;
@@ -145,6 +151,22 @@ mod tests {
 
         let b = Note::new(Seat::broadcast(), seat("w1"), Kind::Note, "x");
         assert!(b.validate().is_err());
+    }
+
+    #[test]
+    fn priority_changes_message_id_and_authorization() {
+        let mut n = Note::new(seat("boss"), seat("w1"), Kind::Assign, "work");
+        let normal = n.msg_id();
+        n.priority = NotePriority::High;
+        assert_ne!(n.msg_id(), normal);
+        assert_eq!(n.msg_id(), n.clone().msg_id());
+        assert!(n.may_prioritize(&seat("boss"), false, &seat("w1")));
+        assert!(!n.may_prioritize(&seat("boss"), false, &seat("boss")));
+        n.sender = seat("triage");
+        assert!(n.may_prioritize(&seat("boss"), true, &seat("w1")));
+        n.kind = Kind::Review;
+        assert!(!n.may_prioritize(&seat("boss"), true, &seat("w1")));
+        assert!(!n.may_prioritize(&seat("boss"), false, &seat("w1")));
     }
 
     #[test]
