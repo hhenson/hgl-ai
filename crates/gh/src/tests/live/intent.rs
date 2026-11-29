@@ -504,6 +504,24 @@ async fn record_exists_reports_any_landing_record() {
         .await
         .unwrap();
     assert!(exists(7).await.unwrap(), "an unreadable record");
+    // r5 at 7f7a88d, finding 12: bytes that are not UTF-8 are a record too: Ok(true).
+    let raw = async_nats::connect(&h.url).await.unwrap();
+    async_nats::jetstream::new(raw)
+        .get_key_value(hgl_ai_proto::KV_STATE)
+        .await
+        .unwrap()
+        .put(
+            crate::progress::key("alpha", 7),
+            vec![0xff, 0xfe, 0x00].into(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        b.state_get(&crate::progress::key("alpha", 7))
+            .await
+            .is_err()
+    );
+    assert!(exists(7).await.unwrap(), "a record that is not UTF-8");
     crate::progress::delete_for_test(&b, "alpha", 7)
         .await
         .unwrap();
