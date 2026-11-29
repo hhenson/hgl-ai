@@ -143,6 +143,8 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
     } else {
         None
     };
+    let key = hgl_ai_proto::tree_key(&cfg.host, &a.seat, &task, a.review);
+    let _registry = FileLock::registry(trees.layout().root(), &key).await?;
     let (t2, seat, review) = (trees.clone(), a.seat.clone(), a.review);
     let removed = tokio::task::spawn_blocking(move || t2.remove(&seat, &task, review)).await??;
     let Some(rm) = removed else {
@@ -164,6 +166,7 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
             "key": rm.key,
             "dir": rm.dir,
             "branch": rm.branch,
+            "local_branch": rm.local_branch,
             "freed_bytes": rm.freed_bytes,
             "salvage": rm.salvage,
             "deregistered": deregistered.is_ok(),

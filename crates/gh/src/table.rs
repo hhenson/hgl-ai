@@ -5,9 +5,13 @@
 //! # read <UTC>
 //! # cost <n> remaining <n> resetAt <ISO>
 //! REPO<TAB>NUMBER<TAB>HEAD<TAB>draft|open<TAB>BOT<TAB>UNRESOLVED<TAB>CHECKS<TAB>UPDATED
+//! # pr<TAB>REPO<TAB>NUMBER<TAB>PASSED<TAB>TOTAL
 //! ```
 //!
 //! UPDATED is the UTC time of the reading, in the compact form of a note's `created_at`.
+//! The `# pr` line after a row gives its checks passed and in all, for the console's page;
+//! a row without a rollup has none. A reader of the rows alone skips it, and a reader of it
+//! skips fields after TOTAL.
 //! Also here: `hold` from the GraphQL allowance, and the alerts a round raises.
 
 use std::collections::{BTreeMap, HashSet};
@@ -15,7 +19,9 @@ use std::collections::{BTreeMap, HashSet};
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use serde_json::Value;
 
-use crate::bot::{BotState, BotView, Comment, NoteState, Review, note_state};
+use crate::bot::{
+    BotState, BotView, Comment, NoteState, Review, by_note_authors, note_state, ready_mark_across,
+};
 use crate::{Error, Result, short};
 
 /// `CHECKS` of a row: the head commit's status check rollup.
@@ -67,6 +73,15 @@ pub struct Row {
     pub unresolved: u64,
     pub checks: Checks,
     pub updated: String,
+    /// The `# pr` line: the head's checks passed and in all.
+    pub detail: PrDetail,
+}
+
+/// What the `# pr` line after a row adds.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PrDetail {
+    /// Check runs and status contexts passed (success, neutral, skipped) and in all.
+    pub counts: Option<(u64, u64)>,
 }
 
 /// GraphQL's own `rateLimit` (the REST figure for GraphQL is not reliable).
@@ -105,6 +120,9 @@ impl Table {
                 r.checks.as_str(),
                 r.updated
             ));
+            if let Some((p, n)) = r.detail.counts {
+                s.push_str(&format!("# pr\t{}\t{}\t{p}\t{n}\n", r.repo, r.number));
+            }
         }
         s
     }
@@ -113,7 +131,20 @@ impl Table {
     pub fn parse(text: &str) -> Table {
         let mut t = Table::default();
         for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("# read ") {
+            if let Some(rest) = line.strip_prefix("# pr\t") {
+                if let [repo, num, p, n, ..] = rest.split('\t').collect::<Vec<_>>()[..]
+                    && let (Ok(p), Ok(n)) = (p.trim().parse(), n.trim().parse())
+                    && let Some(r) = t
+                        .rows
+                        .iter_mut()
+                        .rev()
+                        .find(|r| r.repo == repo && num.parse() == Ok(r.number))
+                {
+                    r.detail = PrDetail {
+                        counts: Some((p, n)),
+                    };
+                }
+            } else if let Some(rest) = line.strip_prefix("# read ") {
                 t.read = rest.trim().to_string();
             } else if let Some(rest) = line.strip_prefix("# cost ") {
                 let w: Vec<&str> = rest.split_whitespace().collect();
@@ -129,6 +160,9 @@ impl Table {
             } else if let [repo, num, head, kind, bot, unres, checks, updated] =
                 line.split('\t').collect::<Vec<_>>()[..]
             {
+                if !matches!(kind, "open" | "draft") {
+                    continue;
+                }
                 let (Ok(number), Ok(unresolved), Some(bot), Some(checks)) = (
                     num.parse(),
                     unres.parse(),
@@ -146,6 +180,7 @@ impl Table {
                     unresolved,
                     checks,
                     updated: updated.into(),
+                    detail: PrDetail::default(),
                 });
             }
         }
@@ -157,7 +192,14 @@ impl Table {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrInfo {
     pub row: Row,
+    pub branch: String,
+    pub base: String,
     pub note: Option<NoteState>,
+    /// `created_at` of the `Ready` comment at this head that still stands
+    /// ([`crate::bot::ready_mark`]): its place in Ready order (WORK-6).
+    pub ready_at: Option<String>,
+    /// `created_at` of the latest note comment that cleared Ready at this head.
+    pub ready_cleared: Option<String>,
     pub url: String,
     pub review_url: Option<String>,
 }
@@ -181,10 +223,13 @@ fragment R on Repository {{
     nodes {{
       number isDraft headRefOid headRefName baseRefName updatedAt url
       reviewThreads(first: 100) {{ totalCount nodes {{ isResolved }} }}
-      early: comments(first: 10) {{ nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
-      late: comments(last: 30) {{ nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
+      early: comments(first: {EARLY}) {{ totalCount nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
+      late: comments(last: {LATE}) {{ nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
       reviews(last: 30) {{ nodes {{ author {{ login }} commit {{ oid }} state url }} }}
-      commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ state }} }} }} }}
+      commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ state contexts(first: 0) {{
+        checkRunCount checkRunCountsByState {{ state count }}
+        statusContextCount statusContextCountsByState {{ state count }}
+      }} }} }} }} }}
     }}
   }}
 }}"
@@ -219,6 +264,8 @@ pub fn parse_batch(
     v: &Value,
     repos: &[String],
     bot: &str,
+    note_authors: &[String],
+    owner: &str,
     read: &str,
 ) -> Result<(Vec<PrInfo>, RateLimit, Vec<String>)> {
     let data = v.get("data").ok_or_else(|| resp("no data"))?;
@@ -232,7 +279,7 @@ pub fn parse_batch(
         };
         let mut infos: Vec<PrInfo> = nodes(r, &["pullRequests"])
             .iter()
-            .filter_map(|p| pr_info(repo, p, bot, read))
+            .filter_map(|p| pr_info(repo, p, bot, note_authors, owner, read))
             .collect();
         infos.sort_by_key(|i| i.row.number);
         out.extend(infos);
@@ -257,7 +304,42 @@ pub fn parse_rate(data: &Value) -> Result<RateLimit> {
     })
 }
 
-fn pr_info(repo: &str, p: &Value, bot: &str, read: &str) -> Option<PrInfo> {
+/// Comments read from each end of a pull request (`early`, `late` in [`batch_query`]).
+const EARLY: usize = 10;
+const LATE: usize = 30;
+
+/// When the comments read from both ends do not meet, the `createdAt` of the first `late`
+/// comment: the comments before it back to the `early` ones were not read. Without
+/// `totalCount`, both full windows count as a gap. A gap with no `late` time to give is
+/// `now` (fail closed: nothing before it is known).
+fn unread_gap(p: &Value, read: usize, now: &str) -> Option<String> {
+    let (early, late) = (nodes(p, &["early"]), nodes(p, &["late"]));
+    let total = p
+        .get("early")
+        .and_then(|e| e.get("totalCount"))
+        .and_then(Value::as_u64);
+    let gap = match total {
+        Some(t) => t > read as u64,
+        None => early.len() >= EARLY && late.len() >= LATE,
+    };
+    if !gap {
+        return None;
+    }
+    let first = late
+        .iter()
+        .filter_map(|c| c.get("createdAt").and_then(Value::as_str))
+        .min();
+    Some(first.unwrap_or(now).to_string())
+}
+
+fn pr_info(
+    repo: &str,
+    p: &Value,
+    bot: &str,
+    note_authors: &[String],
+    owner: &str,
+    read: &str,
+) -> Option<PrInfo> {
     let number = p.get("number")?.as_u64()?;
     let head = p.get("headRefOid")?.as_str()?.to_string();
     let unresolved = nodes(p, &["reviewThreads"])
@@ -279,25 +361,60 @@ fn pr_info(repo: &str, p: &Value, bot: &str, read: &str) -> Option<PrInfo> {
         .map(Review::from_graphql)
         .collect();
     let view = BotView::of(bot, &comments, &reviews);
+    // Across an unread run only the late comments count: the run may hold a later note.
+    let gap = unread_gap(p, comments.len(), read);
+    let late: Vec<Comment>;
+    let read_notes = match gap {
+        Some(_) => {
+            late = nodes(p, &["late"])
+                .iter()
+                .map(Comment::from_graphql)
+                .collect();
+            &late
+        }
+        None => &comments,
+    };
+    // Only the fleet's own comments change a note state (anyone can comment).
+    let notes = by_note_authors(read_notes, note_authors);
+    let mark = ready_mark_across(&notes, &head, gap.as_deref());
     let rollup = nodes(p, &["commits"])
         .first()
         .and_then(|c| c.get("commit"))
         .filter(|c| c.get("oid").and_then(Value::as_str) == Some(head.as_str()))
-        .and_then(|c| c.get("statusCheckRollup"))
-        .and_then(|r| r.get("state"))
-        .and_then(Value::as_str);
+        .and_then(|c| c.get("statusCheckRollup"));
+    let state = rollup.and_then(|r| r.get("state")).and_then(Value::as_str);
     Some(PrInfo {
         row: Row {
             repo: repo.to_string(),
             number,
             draft: p.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
-            bot: view.state_at(&head),
+            bot: match view.state_at(&head) {
+                BotState::None if crate::bot_request::requested(&comments, owner, &head) => {
+                    BotState::Requested
+                }
+                state => state,
+            },
             unresolved,
-            checks: Checks::from_rollup(rollup),
+            checks: Checks::from_rollup(state),
             updated: read.to_string(),
             head: head.clone(),
+            detail: PrDetail {
+                counts: rollup.and_then(check_counts),
+            },
         },
-        note: note_state(&comments),
+        branch: p
+            .get("headRefName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .into(),
+        base: p
+            .get("baseRefName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .into(),
+        note: note_state(&notes),
+        ready_at: mark.at,
+        ready_cleared: mark.cleared,
         url: p
             .get("url")
             .and_then(Value::as_str)
@@ -305,6 +422,30 @@ fn pr_info(repo: &str, p: &Value, bot: &str, read: &str) -> Option<PrInfo> {
             .to_string(),
         review_url: view.review_url(&head).map(String::from),
     })
+}
+
+/// Checks passed and in all of a `statusCheckRollup`: check runs that succeeded, were
+/// neutral or skipped, and status contexts that succeeded.
+fn check_counts(rollup: &Value) -> Option<(u64, u64)> {
+    let c = rollup.get("contexts")?;
+    let n = |k: &str| c.get(k).and_then(Value::as_u64);
+    let passed = |k: &str, ok: &[&str]| -> u64 {
+        c.get(k)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|s| {
+                s.get("state")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| ok.contains(&s))
+            })
+            .filter_map(|s| s.get("count").and_then(Value::as_u64))
+            .sum()
+    };
+    let total = n("checkRunCount")? + n("statusContextCount").unwrap_or(0);
+    let ok = passed("checkRunCountsByState", &["SUCCESS", "NEUTRAL", "SKIPPED"])
+        + passed("statusContextCountsByState", &["SUCCESS"]);
+    Some((ok, total))
 }
 
 /// A time as the protocol writes it: RFC 3339 (`2026-11-27T08:55:49Z`) or the compact
@@ -526,7 +667,216 @@ mod tests {
     }
 
     fn batch() -> (Vec<PrInfo>, RateLimit, Vec<String>) {
-        parse_batch(&json("coord-batch.json"), &repos(), BOT, READ).unwrap()
+        parse_batch(
+            &json("coord-batch.json"),
+            &repos(),
+            BOT,
+            &fleet(),
+            "owner",
+            READ,
+        )
+        .unwrap()
+    }
+
+    /// The fixtures' fleet account.
+    fn fleet() -> Vec<String> {
+        vec!["octo".into()]
+    }
+
+    /// alpha#11 of the fixture with more late comments: `(author, body, created_at)`.
+    fn alpha11_with(extra: &[(&str, &str, &str)]) -> PrInfo {
+        let mut v = json("coord-batch.json");
+        let late = v
+            .pointer_mut("/data/r0/pullRequests/nodes")
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .iter_mut()
+            .find(|p| p["number"] == 11)
+            .unwrap()
+            .pointer_mut("/late/nodes")
+            .and_then(Value::as_array_mut)
+            .unwrap();
+        for (i, (author, body, at)) in extra.iter().enumerate() {
+            late.push(serde_json::json!({
+                "databaseId": 900_000 + i, "author": {"login": author}, "body": body,
+                "createdAt": at, "updatedAt": at,
+            }));
+        }
+        let (infos, ..) = parse_batch(&v, &repos(), BOT, &fleet(), "owner", READ).unwrap();
+        infos.into_iter().find(|i| i.row.number == 11).unwrap()
+    }
+
+    /// alpha#11 of the fixture as a round reads it when `early` reports `total` comments; its
+    /// `Ready` (the first comment) only in `early` when `total` is over 2.
+    fn alpha11_total(total: Option<u64>, extra: &[(&str, &str, &str)]) -> PrInfo {
+        alpha11_shaped(total, extra, |_| {})
+    }
+
+    /// [`alpha11_total`], with `shape` applied to the pull request's JSON last.
+    fn alpha11_shaped(
+        total: Option<u64>,
+        extra: &[(&str, &str, &str)],
+        shape: impl Fn(&mut Value),
+    ) -> PrInfo {
+        let mut v = json("coord-batch.json");
+        let pr = v
+            .pointer_mut("/data/r0/pullRequests/nodes")
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .iter_mut()
+            .find(|p| p["number"] == 11)
+            .unwrap();
+        match total {
+            Some(t) => pr["early"]["totalCount"] = t.into(),
+            None => {
+                pr["early"].as_object_mut().unwrap().remove("totalCount");
+            }
+        }
+        let late = pr["late"]["nodes"].as_array_mut().unwrap();
+        if total.is_some_and(|t| t > 2) {
+            late.remove(0);
+        }
+        for (i, (author, body, at)) in extra.iter().enumerate() {
+            late.push(serde_json::json!({
+                "databaseId": 900_000 + i, "author": {"login": author}, "body": body,
+                "createdAt": at, "updatedAt": at,
+            }));
+        }
+        shape(pr);
+        let (infos, ..) = parse_batch(&v, &repos(), BOT, &fleet(), "owner", READ).unwrap();
+        infos.into_iter().find(|i| i.row.number == 11).unwrap()
+    }
+
+    #[test]
+    fn across_a_gap_early_comments_are_not_read() {
+        // The early Ready in the same second as the first late comment: still not read.
+        let same = alpha11_shaped(Some(99), &[], |pr| {
+            pr["early"]["nodes"][0]["createdAt"] = "2026-01-05T09:01:00Z".into();
+        });
+        assert_eq!((same.note, &same.ready_at), (None, &None));
+        assert_eq!(same.ready_cleared.as_deref(), Some("2026-01-05T09:01:00Z"));
+        // Fail closed: a gap with no late comment, or none with a time, clears at the read.
+        for shape in [
+            (|pr: &mut Value| pr["late"]["nodes"] = serde_json::json!([])) as fn(&mut Value),
+            |pr: &mut Value| {
+                for c in pr["late"]["nodes"].as_array_mut().unwrap() {
+                    c.as_object_mut().unwrap().remove("createdAt");
+                }
+            },
+        ] {
+            let i = alpha11_shaped(Some(99), &[], shape);
+            assert_eq!((i.note, &i.ready_at), (None, &None));
+            assert_eq!(i.ready_cleared.as_deref(), Some(READ));
+        }
+    }
+
+    #[test]
+    fn an_unread_run_of_comments_clears_ready() {
+        let read = alpha11_total(None, &[]);
+        let n = 2; // the fixture's alpha#11 comments, each in both windows
+        assert_eq!(read.ready_at.as_deref(), Some("2026-01-05T09:00:00Z"));
+        assert_eq!(
+            alpha11_total(Some(n), &[]).ready_at,
+            read.ready_at,
+            "all read"
+        );
+        // More comments than were read: the first late comment starts after a gap.
+        let gapped = alpha11_total(Some(n + 1), &[]);
+        assert_eq!(gapped.ready_at, None);
+        assert_eq!(gapped.note, None, "the latest note may be in the gap");
+        let first_late = "2026-01-05T09:01:00Z";
+        assert_eq!(gapped.ready_cleared.as_deref(), Some(first_late));
+        // An approval after the gap does not bring the early Ready back; a Ready does.
+        let approved = [("octo", "[claude] Approved.", "2026-01-05T10:00:00Z")];
+        let after = alpha11_total(Some(99), &approved);
+        assert_eq!(
+            (after.note, after.ready_at),
+            (Some(NoteState::Approved), None)
+        );
+        let ready = [(
+            "octo",
+            "[codex] Ready: alpha#11 at 11111111",
+            "2026-01-05T11:00:00Z",
+        )];
+        assert_eq!(
+            alpha11_total(Some(99), &ready).ready_at.as_deref(),
+            Some("2026-01-05T11:00:00Z")
+        );
+    }
+
+    #[test]
+    fn only_the_fleets_comments_are_notes() {
+        const READY_AT: &str = "2026-01-05T09:00:00Z";
+        const T10: &str = "2026-01-05T10:00:00Z";
+        const T11: &str = "2026-01-05T11:00:00Z";
+        const BACK: &str = "[claude] Sent back: no";
+        const READY: &str = "[codex] Ready: alpha#11 at 11111111";
+        // The fixture's Ready is by the fleet account; read with another fleet, it is not.
+        let (infos, ..) = parse_batch(
+            &json("coord-batch.json"),
+            &repos(),
+            BOT,
+            &["x".into()],
+            "owner",
+            READ,
+        )
+        .unwrap();
+        let alpha11 = infos.iter().find(|i| i.row.number == 11).unwrap();
+        assert_eq!((alpha11.note, &alpha11.ready_at), (None, &None));
+        // A stranger's later Sent back changes nothing; the fleet's clears Ready.
+        let foreign = alpha11_with(&[("stranger", BACK, T10)]);
+        assert_eq!(foreign.note, Some(NoteState::Ready));
+        assert_eq!(foreign.ready_at.as_deref(), Some(READY_AT));
+        assert_eq!(foreign.ready_cleared, None);
+        let own = alpha11_with(&[("octo", BACK, T10)]);
+        assert_eq!(own.note, Some(NoteState::Sendback));
+        assert_eq!(
+            (own.ready_at, own.ready_cleared.as_deref()),
+            (None, Some(T10))
+        );
+        // After the fleet's Sent back, a stranger's Ready at the head gives no place back;
+        // the fleet's does.
+        let foreign = alpha11_with(&[("octo", BACK, T10), ("stranger", READY, T11)]);
+        assert_eq!(foreign.note, Some(NoteState::Sendback));
+        assert_eq!(foreign.ready_at, None);
+        let own = alpha11_with(&[("octo", BACK, T10), ("octo", READY, T11)]);
+        assert_eq!(own.note, Some(NoteState::Ready));
+        assert_eq!(own.ready_at.as_deref(), Some(T11));
+    }
+
+    #[test]
+    fn request_marker_is_scoped_to_owner_and_head() {
+        let head = "1111111111111111111111111111111111111111";
+        let mut p = serde_json::json!({"number":7, "headRefOid":head, "isDraft":false,
+            "early":{"nodes":[]}, "late":{"nodes":[]}});
+        let comment = |author: &str, sha: &str| serde_json::json!({"author":{"login":author}, "body":crate::bot_request::body(sha)});
+        p["late"]["nodes"] = serde_json::json!([comment("other", head)]);
+        assert_eq!(
+            pr_info("alpha", &p, BOT, &fleet(), "owner", READ)
+                .unwrap()
+                .row
+                .bot,
+            BotState::None
+        );
+        p["late"]["nodes"] =
+            serde_json::json!([comment("owner", "2222222222222222222222222222222222222222")]);
+        assert_eq!(
+            pr_info("alpha", &p, BOT, &fleet(), "owner", READ)
+                .unwrap()
+                .row
+                .bot,
+            BotState::None
+        );
+        p["late"]["nodes"] = serde_json::json!([comment("owner", head)]);
+        let row = pr_info("alpha", &p, BOT, &fleet(), "owner", READ)
+            .unwrap()
+            .row;
+        assert_eq!(row.bot, BotState::Requested);
+        let table = Table {
+            rows: vec![row],
+            ..Table::default()
+        };
+        assert_eq!(Table::parse(&table.render()), table);
     }
 
     #[test]
@@ -555,6 +905,11 @@ mod tests {
             Some("https://github.com/o/alpha/pull/12#pullrequestreview-9")
         );
         assert_eq!(by(13).note, None);
+        // Ready order (WORK-6): the Ready comment at the head; an approval with no Ready
+        // comment read gives no place.
+        assert_eq!(by(11).ready_at.as_deref(), Some("2026-01-05T09:00:00Z"));
+        assert_eq!(by(12).ready_at, None);
+        assert_eq!(by(13).ready_at, None);
     }
 
     #[test]
@@ -564,6 +919,32 @@ mod tests {
         assert_eq!(t.render(), text);
         assert_eq!(t.rows.len(), 6);
         assert!(Table::parse("garbage\nalpha\tx\n").rows.is_empty());
+        assert_eq!(t.rows[0].detail.counts, Some((3, 3)));
+        // A line before its row, for no row or without counts: nothing, and nothing written.
+        let row = "alpha\t9\t9999\topen\tnone\t0\tnone\tT\n";
+        let t = Table::parse(&format!(
+            "# pr\talpha\t9\t1\t1\n{row}# pr\tbeta\t9\t1\t1\n# pr\talpha\t9\t-\t-\n"
+        ));
+        assert_eq!(t.rows[0].detail, PrDetail::default());
+        assert_eq!(t.render(), format!("# read \n{row}"));
+        // A later field (a newer writer's) is skipped, not written back.
+        let t = Table::parse(&format!("{row}# pr\talpha\t9\t2\t5\tlater\n"));
+        assert_eq!(t.rows[0].detail.counts, Some((2, 5)));
+        assert_eq!(t.render(), format!("# read \n{row}# pr\talpha\t9\t2\t5\n"));
+    }
+
+    #[test]
+    fn check_counts_of_a_rollup() {
+        let v = serde_json::json!({"state": "FAILURE", "contexts": {
+            "checkRunCount": 4,
+            "checkRunCountsByState": [
+                {"state": "SUCCESS", "count": 1}, {"state": "NEUTRAL", "count": 1},
+                {"state": "SKIPPED", "count": 1}, {"state": "FAILURE", "count": 1}],
+            "statusContextCount": 2,
+            "statusContextCountsByState": [{"state": "SUCCESS", "count": 1}, {"state": "PENDING", "count": 1}]
+        }});
+        assert_eq!(check_counts(&v), Some((4, 6)));
+        assert_eq!(check_counts(&serde_json::json!({"state": "SUCCESS"})), None);
     }
 
     #[test]

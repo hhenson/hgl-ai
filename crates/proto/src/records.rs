@@ -1,0 +1,243 @@
+use super::*;
+
+/// A repository and issue (or pull request) number: the unit a worktree belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TaskKey {
+    pub repo: String,
+    pub issue: u64,
+}
+
+impl fmt::Display for TaskKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}-{}", self.repo, self.issue)
+    }
+}
+
+/// Review receipt (PROTO-19), carried as JSON in a `receipt` note's body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewReceipt {
+    pub repo: String,
+    pub pr: u64,
+    pub head: String,
+    pub main: String,
+    pub reviewer: Seat,
+    pub family: Family,
+    pub model: String,
+    pub verdict: Verdict,
+    pub evidence: String,
+    #[serde(default)]
+    pub limitations: String,
+}
+
+/// Desk exit codes (PROTO-18).
+pub mod desk_exit {
+    pub const OK: i32 = 0;
+    pub const NO_MERGE: i32 = 3;
+    pub const BUILD: i32 = 4;
+    pub const LOCKED: i32 = 5;
+    pub const DISK: i32 = 6;
+}
+
+/// One seat as a host advertises it (§9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatRecord {
+    pub seat: Seat,
+    pub role: Role,
+    pub runtime: Runtime,
+    pub family: Family,
+    pub model: String,
+    /// The turn the seat runs now; absent when it runs none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<SeatTurn>,
+}
+
+/// A seat's running turn, as its host advertises it (§9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatTurn {
+    /// The task whose tree it runs in; absent for the seat's inbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskKey>,
+    /// In the task's review tree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review: bool,
+    pub started_at: String,
+}
+
+/// A bridge process's heartbeat metadata. Older bridges advertise only the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeInstance {
+    pub id: String,
+    pub pid: u32,
+    pub upgrading: bool,
+}
+
+/// `HGL_HOSTS/bridge.<host>.<id>` (§9), or `HGL_HOSTS/<host>` for older bridges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRecord {
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<BridgeInstance>,
+    pub seats: Vec<SeatRecord>,
+    pub memcap_gb: u64,
+    pub work_root_free_gb: u64,
+    pub updated_at: String,
+    /// This bridge's client supports role accounts. Older heartbeats lack the field.
+    #[serde(default)]
+    pub accounts_capable: bool,
+}
+
+impl HostRecord {
+    pub fn key(&self) -> String {
+        self.bridge.as_ref().map_or_else(
+            || self.host.clone(),
+            |bridge| bridge_key(&self.host, &bridge.id),
+        )
+    }
+}
+
+pub fn bridge_key(host: &str, id: &str) -> String {
+    format!("bridge.{host}.{id}")
+}
+
+/// `HGL_TREES/<host>.<seat>.<repo>-<issue>` (PROTO-13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeRecord {
+    pub host: String,
+    pub seat: Seat,
+    pub task: TaskKey,
+    /// `true` for a reviewer's detached tree.
+    #[serde(default)]
+    pub review: bool,
+    pub path: String,
+    pub branch: Option<String>,
+    pub created_at: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    /// Model families whose turns ran in an implementor tree: the task's authors (ROLE-11).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub families: Vec<Family>,
+    /// The task's class, as its notes last set it (docs/roles.md §3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<TaskClass>,
+    /// The stream sequence of the note that last set `class` (PROTO-21).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_seq: Option<u64>,
+    /// The stream sequence of the note whose turn made the tree (PROTO-14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    /// The stream sequence of the newest `assign` or `sendback` a turn in this tree ran:
+    /// of a task's implementor trees, the one with the newest (or else `seq`) is its current
+    /// seat, which verdicts go to (PROTO-21). A reused tree takes the later handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_seq: Option<u64>,
+}
+
+impl TreeRecord {
+    /// KV key; dots separate the parts, so the repo's own characters stay valid.
+    pub fn key(&self) -> String {
+        tree_key(&self.host, &self.seat, &self.task, self.review)
+    }
+
+    /// Fold in `held`, the record already registered under this key, keeping what is
+    /// fresher there: `families` only grow, and `handoff_seq` and `class` (by `class_seq`)
+    /// never go back (hgl-ai#51). Of two trees made at this path (another `created_at` or
+    /// `seq`), the later made, by `(seq, created_at)`, is kept whole. A record of another
+    /// key changes nothing.
+    pub fn merge_held(&mut self, held: &TreeRecord) {
+        if (&held.host, &held.seat, &held.task, held.review)
+            != (&self.host, &self.seat, &self.task, self.review)
+        {
+            return;
+        }
+        if (&held.created_at, held.seq) != (&self.created_at, self.seq) {
+            if (held.seq, &held.created_at) > (self.seq, &self.created_at) {
+                *self = held.clone();
+            }
+            return;
+        }
+        for f in &held.families {
+            if !self.families.contains(f) {
+                self.families.push(*f);
+            }
+        }
+        self.handoff_seq = self.handoff_seq.max(held.handoff_seq);
+        match (held.class_seq, self.class_seq) {
+            // No note sequence to order them: keep the held class, if it has one.
+            (None, None) => self.class = held.class.or(self.class),
+            (h, s) if h > s => {
+                self.class = held.class;
+                self.class_seq = h;
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn tree_key(host: &str, seat: &Seat, task: &TaskKey, review: bool) -> String {
+    let suffix = if review { "-review" } else { "" };
+    format!("{host}.{seat}.{}-{}{suffix}", task.repo, task.issue)
+}
+
+/// `HGL_LOCKS/<name>`: a lease, held until released or until it is not refreshed
+/// within the bucket's `max_age` (§3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockRecord {
+    /// Who holds it: host label, process and purpose.
+    pub holder: String,
+    pub acquired_at: String,
+    /// Random per acquisition, so no two leases share a value even with the same holder
+    /// in the same second. Absent from an older writer's record.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token: String,
+}
+
+/// `HGL_METRICS/<repo>.<YYYYMMDD>`: one sample per repository and day (docs/owner.md §3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricsSample {
+    pub repo: String,
+    /// UTC day, `YYYYMMDD`.
+    pub date: String,
+    /// Open issues when sampled.
+    pub open: u64,
+    /// Issues opened that day.
+    pub opened: u64,
+    /// Issues closed that day.
+    pub closed: u64,
+    /// Open issues per label when sampled.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, u64>,
+    pub taken_at: String,
+}
+
+impl MetricsSample {
+    pub fn key(&self) -> String {
+        metrics_key(&self.repo, &self.date)
+    }
+}
+
+pub fn metrics_key(repo: &str, date: &str) -> String {
+    format!("{repo}.{date}")
+}
+
+/// The landing lock of `repo` (§8): one landing or release watch at a time, on any host.
+pub fn land_lock_key(repo: &str) -> String {
+    format!("lock.land.{repo}")
+}
+
+/// The seat lease of `seat` (PROTO-6): held by the one bridge, on any host, that serves it.
+pub fn seat_lock_key(seat: &Seat) -> String {
+    format!("seat.{seat}")
+}
+
+/// `HGL_ENDED/<seat>.<repo>-<issue>`: a task that ended for a seat (`landed`, `closed`;
+/// PROTO-14). Notes of the task to that seat at a lower stream sequence are moot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndedRecord {
+    /// Stream sequence of the ending note.
+    pub seq: u64,
+    pub ended_at: String,
+}
+
+pub fn ended_key(seat: &Seat, task: &TaskKey) -> String {
+    format!("{seat}.{}-{}", task.repo, task.issue)
+}

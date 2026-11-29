@@ -29,6 +29,7 @@ export interface Entry {
   operation: string;
   created: Date;
   isUpdate: boolean;
+  revision?: number;
   string(): string;
 }
 
@@ -52,7 +53,7 @@ export async function follow(
   let quiet: ReturnType<typeof setTimeout> | undefined = setTimeout(() => store.synced(source), QUIET_MS);
   try {
     for await (const e of iter) {
-      store.put(source.bucket, e.key, e.operation === "PUT" ? e.string() : null, e.created.getTime(), e.isUpdate);
+      store.put(source.bucket, e.key, e.operation === "PUT" ? e.string() : null, e.created.getTime(), e.isUpdate, e.revision);
       clearTimeout(quiet);
       quiet = undefined;
       if (e.isUpdate) store.synced(source);
@@ -143,7 +144,7 @@ export function start(viewer: Viewer, store: Store): () => Promise<void> {
           maxReconnectAttempts: -1,
           reconnectDelayHandler: () => backoff.next(),
         }),
-      (err) => store.setConnection("failed", String(err)),
+      (err) => { if (!stop) store.setConnection("failed", String(err)); },
       () => stop,
       backoff,
     );
@@ -153,6 +154,7 @@ export function start(viewer: Viewer, store: Store): () => Promise<void> {
     store.setConnection("connected");
     void (async () => {
       for await (const s of c.status()) {
+        if (stop) break;
         if (s.type === "disconnect") store.setConnection("reconnecting");
         else if (s.type === "reconnecting") store.setConnection("reconnecting");
         else if (s.type === "reconnect") {
@@ -168,6 +170,7 @@ export function start(viewer: Viewer, store: Store): () => Promise<void> {
   })();
   return async () => {
     stop = true;
+    store.setConnection("disconnected");
     await nc?.close();
   };
 }

@@ -5,6 +5,7 @@ import * as Tabs from "@radix-ui/react-tabs";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { getSession, getViewer } from "./api";
+import { BacklogBars, UsageMeters } from "./Charts";
 import { Grid } from "./Grid";
 import { start } from "./hub";
 import type { Connection, Store } from "./store";
@@ -24,8 +25,9 @@ function tabFromHash(): string {
 }
 
 export function App({ store }: { store: Store }) {
-  const session = useQuery({ queryKey: ["session"], queryFn: getSession, refetchInterval: 30_000 });
-  const viewer = useQuery({ queryKey: ["viewer"], queryFn: getViewer, staleTime: Infinity, gcTime: Infinity });
+  const session = useQuery({ queryKey: ["session"], queryFn: getSession, refetchInterval: 30_000, refetchIntervalInBackground: true, retry: false });
+  const sessionValid = session.isSuccess && !session.isError;
+  const viewer = useQuery({ queryKey: ["viewer"], queryFn: getViewer, enabled: sessionValid, staleTime: Infinity, gcTime: Infinity });
   const meta = useSyncExternalStore(store.onMeta, store.getMeta);
   const [tab, setTab] = useState(tabFromHash);
 
@@ -38,14 +40,14 @@ export function App({ store }: { store: Store }) {
     const d = session.data;
     store.setContext({
       openQuestions: d?.open_questions ?? null,
-      ...(d ? { staleAfterMs: d.stale_after_secs * 1000, hostsTtlMs: d.hosts_ttl_secs * 1000 } : {}),
+      ...(d ? { staleAfterMs: d.stale_after_secs * 1000, hostsTtlMs: d.hosts_ttl_secs * 1000, githubOwner: d.github_owner, githubRepos: d.github_repos ?? [] } : {}),
     });
   }, [store, session.data]);
   useEffect(() => {
-    if (!viewer.data) return;
+    if (!sessionValid || !viewer.data) return;
     const close = start(viewer.data, store);
     return () => void close();
-  }, [store, viewer.data]);
+  }, [store, viewer.data, sessionValid]);
   // On a narrow screen the tab strip scrolls sideways: keep the selected tab in view.
   useEffect(() => {
     document.getElementById(`tab-${tab}`)?.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -71,7 +73,7 @@ export function App({ store }: { store: Store }) {
   return (
     <>
       <a className="skip" href="#main">Skip to content</a>
-      <header className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-line px-4 py-3">
+      <header className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-line bg-panel px-4 py-3">
         <p className="m-0 font-semibold">hgl-ai console</p>
         <nav aria-label="Main">
           <ul className="m-0 flex list-none flex-wrap gap-x-4 gap-y-1 p-0">
@@ -106,6 +108,7 @@ export function App({ store }: { store: Store }) {
             // Every panel stays mounted, so a grid keeps its sort, filter and scroll.
             <Tabs.Content key={t.id} value={t.id} forceMount className="panel">
               {meta.notes[t.id] ? <p className="meta mt-3">{meta.notes[t.id]}</p> : null}
+              {t.chart === "usage" ? <UsageMeters store={store} /> : t.chart === "backlog" ? <BacklogBars store={store} /> : null}
               {t.tables.map((d) => (
                 <section key={d.id} aria-label={d.caption}>
                   <p className="caption">{d.caption}</p>

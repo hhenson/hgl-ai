@@ -46,9 +46,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 - `needs`: `sdk:NAME` is met by `[builder.sdk] NAME = PREFIX` on the builder's host (steps
   see `HGL_SDK_NAME`); `tool:NAME` by a command on `PATH`; `step:NAME` by that earlier step
   passing. A missing SDK or tool is *not run*, not a failure.
-- Steps see `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR` (CMake trees go there) and,
-  in a builder's checkout, `CARGO_TARGET_DIR` and `TMPDIR` inside the job directory. `env`
-  values expand `$VAR` from these. Cached jobs also set `CARGO_BUILD_BUILD_DIR`.
+- Steps see `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR` (CMake trees go there),
+  `CARGO_TARGET_DIR` and `TMPDIR` inside the build workspace. Cached jobs also set
+  `CARGO_BUILD_BUILD_DIR`. Values in `env` expand `$VAR` from these variables.
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the
   `.xml` ones (else the log). `lines` takes `patterns = { error = [...], warning = [...] }`
   with named groups `file`, `line`, `col`, `code`, `message`.
@@ -75,13 +75,14 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   - failing tests with their assertion or panic message (at most 20), and counts of passed,
     failed and skipped;
   - warnings counted by kind;
-  - the log's path and the byte ranges of each error, for reading more.
+  - the byte ranges of each error, for reading more.
 
   An agent reads the summary, not the log. The summary is bounded (at most 4 KiB of text;
   `summary.json` keeps 200 errors and failures). Steps run in recipe order; the first that
   does not pass skips the rest unless `--keep-going`. Logs go to
   `$HGL_AI_TASK_DIR/build-logs/<id>/<step>.log` (stdout and stderr together), with
   `status.json` and `summary.json`; `hgl-ai build log ID STEP --bytes A-B` prints a range.
+  Shared summaries omit host-local log paths; local status files retain them.
   Exit status 0 pass, 1 fail, 3 not run. Build ids are `YYYYMMDD-HHMMSS-xxxxxx` (UTC).
 - **BUILD-5 — Detached.** `--detach` returns a build id at once; `hgl-ai build status ID`
   and `hgl-ai build wait ID` report progress and the summary. A long build costs an agent no
@@ -136,11 +137,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `base` that is not a commit, one limited to some steps, or one pinned to a recipe
     revision. It merges the head onto `base`, runs every step of the current recipe, and
     records the commit it merged onto (`base_sha` in the summary).
-  - It writes `HGL_STATE/verdict.<repo>.<pr>.<name>.<pair>` (`docs/protocol.md` §8): the
-    key of exactly what it judges, the head, the `main` commit and the recipe revision.
+  - It writes `HGL_VERDICTS/verdict.<repo>.<pr>.<name>.<pair>` and, until cutover, the same key in
+    `HGL_STATE` (`docs/protocol.md` §8): the key of exactly what it judges, the head, the `main` commit and the recipe revision.
     It writes `running` once checked out, bounded by `until` (its steps' time limits and
     15 minutes). Then it writes `pass`, `fail` (the failing step) or `not-run` (why), with
-    the build id, its label and `r<rev>`, before the final `run.<id>`.
+    the build id, its label and `r<rev>`, before the final `run.<id>`. The gate and
+    `build gate` prefer a final verdict in the new bucket, then a final legacy verdict.
+    Otherwise they use the newest matching non-final copy by the hub's write time.
+    Provision the new bucket and updated hub permissions before deploying these readers
+    and builders.
   - In a key, `pass` and `fail` are final. A later build of the same pair replaces only
     `running` or `not-run` (compare-and-set on the key's revision). A build of anything
     else, a bogus head or a skewed clock writes another key, so nothing displaces a

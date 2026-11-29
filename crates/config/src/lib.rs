@@ -16,7 +16,7 @@ pub use console::{
     AppleOAuth, Console, GithubOAuth, GoogleOAuth, Identity, Ids, LinkedEntry, Member, Notify,
     Person, SmtpTls, Unresolved, User,
 };
-pub use github::{Pin, ReleaseWatch, RepoGate, Tap};
+pub use github::{Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -60,10 +60,15 @@ pub struct Config {
     pub limits: Limits,
     #[serde(default)]
     pub github: Github,
+    #[serde(default, skip_serializing_if = "Precheck::is_default")]
+    pub precheck: Precheck,
     #[serde(default = "default_models")]
     pub models: BTreeMap<Family, TierModels>,
     #[serde(default, rename = "seat")]
     pub seats: Vec<SeatConfig>,
+    /// Tool-free controller screen, served by `bridge run --seat screen`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<Screen>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<Server>,
     /// The owner's console (hub host only; docs/owner.md).
@@ -78,6 +83,30 @@ pub struct Config {
     pub server_user: Option<ServerUser>,
     #[serde(default, skip_serializing_if = "Builder::is_default")]
     pub builder: Builder,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Precheck {
+    /// Local seats whose primary model bindings run the judgement rules.
+    pub models: Vec<Seat>,
+    /// Reserved for coordinator enforcement. The judgement command always records only.
+    pub shadow: bool,
+}
+
+impl Default for Precheck {
+    fn default() -> Self {
+        Self {
+            models: Vec::new(),
+            shadow: true,
+        }
+    }
+}
+
+impl Precheck {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// The OS user the hub, coordinator and console run as (docs/install.md).
@@ -193,6 +222,11 @@ pub struct Github {
         skip_serializing_if = "github::is_review_bot"
     )]
     pub review_bot: String,
+    /// GitHub logins whose pull request comments count as note comments (`Ready`,
+    /// `Approved`, `Sent back`, `Blocked`, `Landed`): the fleet's and the controller's
+    /// accounts. `owner` always counts; a comment by anyone else is not read as a note.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub note_authors: Vec<String>,
     /// The controller's seat (ROLE-2): it gets the bridge's and the coordinator's alerts
     /// and sends `landed` notes.
     #[serde(
@@ -200,6 +234,15 @@ pub struct Github {
         skip_serializing_if = "github::is_controller"
     )]
     pub controller: String,
+    /// Attach the screen's durable inbox to this controller's note subjects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_intake: Option<Seat>,
+    /// How long the oldest unread controller note may wait before the coordinator alerts.
+    #[serde(
+        default = "default_controller_inbox_overdue",
+        skip_serializing_if = "is_default_controller_inbox_overdue"
+    )]
+    pub controller_inbox_overdue: String,
     /// Sender seat of the coordinator's notes.
     #[serde(
         default = "github::coord_seat",
@@ -211,12 +254,22 @@ pub struct Github {
         skip_serializing_if = "github::is_coord_interval"
     )]
     pub coord_interval: String,
+    /// Repositories whose claimable issues the backlog's queue puts first, in this order
+    /// (within `codex-priority`, then within `codex`); the rest follow.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queue_priority: Vec<String>,
     /// GraphQL allowance at or below which the coordinator writes `hold`.
     #[serde(
         default = "github::hold_below",
         skip_serializing_if = "github::is_hold_below"
     )]
     pub hold_below: u64,
+    /// Additional specification repositories handled by the controller.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_repos: Vec<String>,
+    /// Reviewer seats by repository. An absent or manual pool leaves routing to the controller.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub review_pools: BTreeMap<String, ReviewPool>,
     /// Path prefixes where a move of `main` brings every pull request up to date first.
     #[serde(
         default = "github::global_paths",
@@ -260,8 +313,8 @@ pub struct Github {
     /// Clone URL template; `{owner}` and `{repo}` are replaced.
     #[serde(default = "default_clone_url")]
     pub clone_url: String,
-    /// A GitHub token for `gh` (`GH_TOKEN`), mode 0600: the coordinator's own read-only
-    /// token when it runs as the server user. Without it, `gh`'s own sign-in.
+    /// The coordinator's GitHub token, mode 0600. Automatic sendbacks require permission to
+    /// comment on pull requests. Without this file, use `gh`'s own sign-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<String>,
 }
@@ -271,12 +324,29 @@ pub fn default_clone_url() -> String {
 }
 
 impl Github {
+    /// Repositories whose ordinary ready and receipt notes go to the coordinator.
+    pub fn routes_notes(&self, repo: &str) -> bool {
+        self.repos.iter().any(|r| r == repo)
+            && self
+                .review_pools
+                .get(repo)
+                .is_some_and(|pool| pool.automatic(repo, &self.spec_repos))
+    }
+
     /// The clone URL of `repo` (`clone_url` with `{owner}` and `{repo}` filled in).
     pub fn clone_url_for(&self, repo: &str) -> String {
         self.clone_url
             .replace("{owner}", &self.owner)
             .replace("{repo}", repo)
     }
+}
+
+fn default_controller_inbox_overdue() -> String {
+    "20m".into()
+}
+
+fn is_default_controller_inbox_overdue(value: &str) -> bool {
+    value == "20m"
 }
 
 impl Default for Github {
@@ -295,10 +365,16 @@ impl Default for Github {
             branch_prefix: "codex/".into(),
             wrapper: "hgl-project".into(),
             review_bot: github::review_bot(),
+            note_authors: Vec::new(),
             controller: github::controller(),
+            screen_intake: None,
+            controller_inbox_overdue: default_controller_inbox_overdue(),
             coord_seat: github::coord_seat(),
             coord_interval: github::coord_interval(),
+            queue_priority: Vec::new(),
             hold_below: github::hold_below(),
+            spec_repos: Vec::new(),
+            review_pools: BTreeMap::new(),
             global_paths: github::global_paths(),
             hygiene_files: github::hygiene_files(),
             hygiene_lines: github::hygiene_lines(),
@@ -383,6 +459,33 @@ pub struct SeatConfig {
     /// without it a controller is interactive (PROTO-6). Only for role `controller`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub headless: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Screen {
+    pub credential_file: String,
+    #[serde(default = "screen_bindings")]
+    pub bindings: Vec<Binding>,
+}
+
+fn screen_bindings() -> Vec<Binding> {
+    vec![
+        Binding {
+            runtime: Runtime::Codex,
+            family: None,
+            tier: None,
+            model: Some("gpt-6.1-terra".into()),
+            effort: Some("low".into()),
+        },
+        Binding {
+            runtime: Runtime::Claude,
+            family: None,
+            tier: Some(Tier::Fast),
+            model: None,
+            effort: None,
+        },
+    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -552,8 +655,10 @@ impl Config {
             paths: Paths::default(),
             limits: Limits::default(),
             github: Github::default(),
+            precheck: Precheck::default(),
             models: default_models(),
             seats: Vec::new(),
+            screen: None,
             server: None,
             console: None,
             slack: None,
@@ -618,17 +723,21 @@ impl Config {
                 self.host
             )));
         }
-        if self.host == hgl_ai_proto::BROADCAST {
-            // The bridge's notes about the host are sent from its label.
-            return Err(ConfigError::Invalid(
-                "host label `all` is the broadcast address; choose another".into(),
-            ));
+        // The bridge's notes about the host are sent from its label.
+        if matches!(
+            self.host.as_str(),
+            hgl_ai_proto::BROADCAST | hgl_ai_proto::SCREEN
+        ) {
+            return Err(ConfigError::Invalid(format!(
+                "host label `{}` is reserved by the protocol",
+                self.host
+            )));
         }
         let mut seen = std::collections::BTreeSet::new();
         for s in &self.seats {
             if s.name.is_reserved() {
                 return Err(ConfigError::Invalid(format!(
-                    "a seat cannot be named `{}`: `all`, `owner` and `console` are reserved",
+                    "seat name `{}` is reserved by the protocol",
                     s.name
                 )));
             }
@@ -655,8 +764,42 @@ impl Config {
                     .map_err(|e| ConfigError::Invalid(format!("seat {}: {e}", s.name)))?;
             }
         }
+        let mut precheck = std::collections::BTreeSet::new();
+        for seat in &self.precheck.models {
+            if !seen.contains(seat) || !precheck.insert(seat) {
+                return Err(ConfigError::Invalid(format!(
+                    "precheck.models: {seat} must name a configured seat once"
+                )));
+            }
+        }
         self.controller()?;
+        if self
+            .github
+            .screen_intake
+            .as_ref()
+            .is_some_and(|s| !s.is_screen())
+        {
+            return Err(ConfigError::Invalid(
+                "github.screen_intake: expected `screen`".into(),
+            ));
+        }
+        if let Some(screen) = &self.screen {
+            if screen.credential_file.trim().is_empty() || screen.bindings.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "screen needs a credential file and at least one binding".into(),
+                ));
+            }
+            for binding in &screen.bindings {
+                self.resolve(binding).map_err(ConfigError::Invalid)?;
+            }
+        }
         github::validate_pins(&self.github.pins).map_err(ConfigError::Invalid)?;
+        github::validate_gates(&self.github.gate).map_err(ConfigError::Invalid)?;
+        if !parse_duration(&self.github.controller_inbox_overdue).is_some_and(|d| !d.is_zero()) {
+            return Err(ConfigError::Invalid(
+                "github.controller_inbox_overdue: expected a positive duration".into(),
+            ));
+        }
         if let Some(c) = &self.console {
             c.validate().map_err(ConfigError::Invalid)?;
         }
@@ -727,11 +870,22 @@ impl Config {
         let invalid = |why: String| ConfigError::Invalid(format!("github.controller: {why}"));
         let s = Seat::new(self.github.controller.clone()).map_err(|e| invalid(e.to_string()))?;
         if s.is_reserved() {
-            return Err(invalid(
-                "not `all`, `owner` or `console`; name one seat".into(),
-            ));
+            return Err(invalid(format!("`{s}` is reserved by the protocol")));
         }
         Ok(s)
+    }
+
+    /// Whose original inbox subjects the shadow screen receives.
+    pub fn screen_controller(&self) -> Result<Option<Seat>> {
+        self.github
+            .screen_intake
+            .as_ref()
+            .map(|_| self.controller())
+            .transpose()
+    }
+
+    pub fn controller_inbox_overdue(&self) -> Duration {
+        parse_duration(&self.github.controller_inbox_overdue).expect("validated")
     }
 
     pub fn work_root(&self) -> Result<PathBuf> {
@@ -908,7 +1062,7 @@ model = "claude-opus-5-5-high"
         c.github.controller = "boss".into();
         assert_eq!(c.controller().unwrap().as_str(), "boss");
         assert!(c.validate().is_ok());
-        for bad in ["all", "owner", "console", "Not A Seat"] {
+        for bad in ["all", "owner", "console", "screen", "Not A Seat"] {
             c.github.controller = bad.into();
             assert!(c.validate().is_err(), "{bad}");
         }
@@ -925,11 +1079,24 @@ model = "claude-opus-5-5-high"
     }
 
     #[test]
+    fn reserved_host_labels() {
+        for label in ["all", "screen"] {
+            let error = Config::new(label).validate().unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("host label `{label}` is reserved"))
+            );
+        }
+    }
+
+    #[test]
     fn reserved_seat_names() {
         for name in [
             "all",
             "owner",
             "console",
+            "screen",
             "builder-lab1",
             "r-20261127-083000-3fa9c1",
         ] {
@@ -1002,6 +1169,7 @@ model = "claude-opus-5-5-high"
         // Defaults fill in, and a saved file does not repeat them.
         let c: Config = toml::from_str("host = \"h\"\n").unwrap();
         assert_eq!(c.github, Github::default());
+        assert_eq!(c.controller_inbox_overdue(), Duration::from_secs(20 * 60));
         assert_eq!(c.github.review_bot, "chatgpt-codex-connector");
         assert_eq!(c.github.gate["hgl-compiler"].verdicts.len(), 3);
         let text = toml::to_string_pretty(&c).unwrap();

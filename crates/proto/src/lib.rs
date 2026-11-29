@@ -9,60 +9,13 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod precheck;
+pub mod screen;
 pub mod usage;
 pub use usage::{
-    KV_USAGE, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel, UsageRecord,
+    KV_USAGE, QuotaRefusal, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel, UsageRecord,
     account_fingerprint, check_account, check_label, usage_key, usage_label_key,
 };
-
-/// Current note envelope version.
-pub const NOTE_VERSION: u32 = 1;
-
-pub const STREAM_NOTES: &str = "HGL_NOTES";
-pub const SUBJECT_PREFIX: &str = "hgl.notes";
-pub const KV_STATE: &str = "HGL_STATE";
-pub const KV_HOSTS: &str = "HGL_HOSTS";
-pub const KV_TREES: &str = "HGL_TREES";
-pub const KV_LOCKS: &str = "HGL_LOCKS";
-pub const KV_ENDED: &str = "HGL_ENDED";
-/// The broadcast seat (PROTO-7).
-pub const BROADCAST: &str = "all";
-
-/// The owner channel (docs/owner.md §4): status reports, thread events, no age limit.
-pub const STREAM_OWNER: &str = "HGL_OWNER";
-/// One record per owner thread; only the console writes it.
-pub const KV_THREADS: &str = "HGL_THREADS";
-/// Daily samples per repository; the coordinator writes them.
-pub const KV_METRICS: &str = "HGL_METRICS";
-/// The console's own state (sign-in sessions, the pending `p2` batch); only the console
-/// reads or writes it.
-pub const KV_CONSOLE: &str = "HGL_CONSOLE";
-/// The inbox prefix of the `viewer` hub user (the console's page, docs/owner.md §3): its
-/// replies and deliveries come here, the only subjects it may subscribe to, so it never
-/// sees another client's replies on `_INBOX.>`. The page uses the same (`web/src/hub.ts`).
-pub const VIEWER_INBOX: &str = "_INBOX_VIEWER";
-/// The `HGL_STATE` keys the console's page reads (`web/src/tables.ts`, `STATE_KEYS`);
-/// the `viewer` user may read no other.
-pub const VIEWER_STATE_KEYS: [&str; 6] = ["prs", "backlog", "landed.log", "tasks", "mode", "hold"];
-/// The Slack adapter's delivery state and thread mappings.
-pub const KV_SLACK: &str = "HGL_SLACK";
-/// Owner words (OWN-5).
-pub const OWNER_PREFIX: &str = "hgl.owner";
-/// One owner event per Slack workspace, channel and reply or action timestamp in a thread.
-pub const SLACK_OWNER_FILTER: &str = "hgl.owner.thread.*.slack.*.*.*";
-/// The Slack adapter's durable owner feed.
-pub const SLACK_FEED: &str = "slack";
-/// Agent traffic for the owner: `hgl.console.status`, `hgl.console.thread.<id>`.
-pub const CONSOLE_PREFIX: &str = "hgl.console";
-/// Owner notes to a seat travel on `hgl.notes.owner.<seat>`, which only the console's hub
-/// user may publish; a note with sender `owner` is valid only there (OWN-5).
-pub const OWNER_NOTES_PREFIX: &str = "hgl.notes.owner";
-/// The sender of the owner's words; never a seat.
-pub const OWNER: &str = "owner";
-/// The sender of the console's own notes (`tick`); never a seat.
-pub const CONSOLE: &str = "console";
-/// Names no configured seat may take.
-pub const RESERVED_SEATS: [&str; 3] = [BROADCAST, OWNER, CONSOLE];
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ProtoError {
@@ -76,112 +29,16 @@ pub enum ProtoError {
     Unknown { what: &'static str, value: String },
     #[error("note: {0}")]
     Note(String),
-}
-
-static SEAT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9_-]{0,31}$").unwrap());
-static KEY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_./=-]{1,64}$").unwrap());
-static HEAD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{40}$").unwrap());
-
-/// A logical address on the bus (PROTO-7).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct Seat(String);
-
-impl Seat {
-    pub fn new(s: impl Into<String>) -> Result<Self, ProtoError> {
-        let s = s.into();
-        if SEAT_RE.is_match(&s) {
-            Ok(Seat(s))
-        } else {
-            Err(ProtoError::Seat(s))
-        }
-    }
-    pub fn broadcast() -> Self {
-        Seat(BROADCAST.to_string())
-    }
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-    pub fn is_broadcast(&self) -> bool {
-        self.0 == BROADCAST
-    }
-    /// The owner's sender name (OWN-5).
-    pub fn owner() -> Self {
-        Seat(OWNER.to_string())
-    }
-    /// The console's sender name.
-    pub fn console() -> Self {
-        Seat(CONSOLE.to_string())
-    }
-    pub fn is_owner(&self) -> bool {
-        self.0 == OWNER
-    }
-    /// `all`, `owner` or `console`: an address or sender, never a configured seat.
-    pub fn is_reserved(&self) -> bool {
-        RESERVED_SEATS.contains(&self.0.as_str())
-    }
-    /// `hgl.notes.<seat>`
-    pub fn subject(&self) -> String {
-        format!("{SUBJECT_PREFIX}.{}", self.0)
-    }
-    /// `hgl.notes.owner.<seat>`: the owner's notes to this seat (OWN-5).
-    pub fn owner_subject(&self) -> String {
-        format!("{OWNER_NOTES_PREFIX}.{}", self.0)
-    }
-    /// Durable consumer name `inbox-<seat>`.
-    pub fn consumer(&self) -> String {
-        format!("inbox-{}", self.0)
-    }
-}
-
-impl TryFrom<String> for Seat {
-    type Error = ProtoError;
-    fn try_from(s: String) -> Result<Self, ProtoError> {
-        Seat::new(s)
-    }
-}
-impl From<Seat> for String {
-    fn from(s: Seat) -> String {
-        s.0
-    }
-}
-impl FromStr for Seat {
-    type Err = ProtoError;
-    fn from_str(s: &str) -> Result<Self, ProtoError> {
-        Seat::new(s)
-    }
-}
-impl fmt::Display for Seat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// Validate an `HGL_STATE` key (§8).
-pub fn check_state_key(k: &str) -> Result<(), ProtoError> {
-    if KEY_RE.is_match(k) {
-        Ok(())
-    } else {
-        Err(ProtoError::StateKey(k.to_string()))
-    }
-}
-
-/// Validate a full commit id (PROTO-10).
-pub fn check_head(h: &str) -> Result<(), ProtoError> {
-    if HEAD_RE.is_match(h) {
-        Ok(())
-    } else {
-        Err(ProtoError::Head(h.to_string()))
-    }
+    #[error("screen: {0}")]
+    Screen(String),
 }
 
 macro_rules! string_enum {
-    ($(#[$m:meta])* $name:ident, $what:literal, { $($var:ident => $s:literal),+ $(,)? }) => {
+    ($(#[$m:meta])* $name:ident, $what:literal, { $($(#[$vm:meta])* $var:ident => $s:literal),+ $(,)? }) => {
         $(#[$m])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
         #[serde(rename_all = "lowercase")]
-        pub enum $name { $($var),+ }
+        pub enum $name { $($(#[$vm])* $var),+ }
         impl $name {
             pub const ALL: &'static [$name] = &[$($name::$var),+];
             pub fn as_str(self) -> &'static str { match self { $($name::$var => $s),+ } }
@@ -198,504 +55,22 @@ macro_rules! string_enum {
     };
 }
 
-string_enum!(
-    /// Note kinds (§4).
-    Kind, "note kind", {
-    Assign => "assign", Ready => "ready", Blocked => "blocked", Question => "question",
-    Answer => "answer", Review => "review", Receipt => "receipt", Sendback => "sendback",
-    Approved => "approved", Landed => "landed", Closed => "closed", Done => "done", Note => "note",
-    Build => "build",
-    Tick => "tick",
-});
+mod kinds;
+mod names;
+mod note;
+mod records;
+mod seat;
 
-impl Kind {
-    /// Kinds that also get one GitHub comment from their sender (PROTO-1).
-    pub fn mirrored_on_github(self) -> bool {
-        matches!(
-            self,
-            Kind::Ready | Kind::Blocked | Kind::Sendback | Kind::Approved | Kind::Landed
-        )
+pub use kinds::*;
+pub use names::*;
+pub use note::*;
+pub use records::*;
+pub use seat::*;
+
+impl NotePriority {
+    fn is_normal(&self) -> bool {
+        *self == Self::Normal
     }
-    /// Kinds that must carry `head` (PROTO-10).
-    pub fn needs_head(self) -> bool {
-        matches!(
-            self,
-            Kind::Ready
-                | Kind::Review
-                | Kind::Receipt
-                | Kind::Sendback
-                | Kind::Approved
-                | Kind::Build
-        )
-    }
-    /// Kinds after which the bridge removes the issue's worktrees (PROTO-14).
-    pub fn ends_task(self) -> bool {
-        matches!(self, Kind::Landed | Kind::Closed)
-    }
-    /// Kinds for which the bridge creates a worktree before the turn (PROTO-12).
-    pub fn starts_task(self) -> bool {
-        matches!(self, Kind::Assign | Kind::Review)
-    }
-}
-
-string_enum!(
-    /// Team roles (docs/roles.md §1).
-    Role, "role", {
-    Controller => "controller", Architect => "architect", Triage => "triage", Implementor => "implementor", Reviewer => "reviewer",
-});
-
-string_enum!(
-    /// Agent command-line runtimes.
-    Runtime, "runtime", { Claude => "claude", Codex => "codex", Agy => "agy" });
-
-string_enum!(
-    /// Model vendor families (ROLE-11).
-    Family, "family", { Claude => "claude", Gpt => "gpt", Gemini => "gemini" });
-
-string_enum!(
-    /// Capability tiers (docs/roles.md §3).
-    Tier, "tier", { Frontier => "frontier", Balanced => "balanced", Fast => "fast" });
-
-string_enum!(
-    /// Task classes (docs/roles.md §3), in order: ROLE-15 moves a task up one.
-    TaskClass, "task class", { Simple => "simple", Standard => "standard", Complex => "complex" });
-
-impl TaskClass {
-    /// The next class up (ROLE-15); `complex` stays.
-    pub fn up(self) -> Self {
-        match self {
-            TaskClass::Simple => TaskClass::Standard,
-            TaskClass::Standard | TaskClass::Complex => TaskClass::Complex,
-        }
-    }
-}
-
-string_enum!(
-    /// Review receipt verdicts (PROTO-19).
-    Verdict, "verdict", { Clean => "clean", Findings => "findings" });
-
-string_enum!(
-    /// Fleet mode (`HGL_STATE/mode`).
-    Mode, "mode", { Normal => "normal", Drain => "drain" });
-
-/// UTC timestamp in the protocol's compact form, `YYYYMMDDTHHMMSSZ`.
-pub fn utc_stamp(t: chrono::DateTime<chrono::Utc>) -> String {
-    t.format("%Y%m%dT%H%M%SZ").to_string()
-}
-pub fn utc_now_stamp() -> String {
-    utc_stamp(chrono::Utc::now())
-}
-
-/// A compact stamp read back: exactly `YYYYMMDDTHHMMSSZ`, ASCII digits, a real time.
-pub fn parse_stamp(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    let b = s.as_bytes();
-    let shape = b.len() == 16
-        && b[8] == b'T'
-        && b[15] == b'Z'
-        && b[..8].iter().chain(&b[9..15]).all(u8::is_ascii_digit);
-    if !shape {
-        return None;
-    }
-    chrono::NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%SZ")
-        .ok()
-        .map(|n| n.and_utc())
-}
-
-/// Validate a compact stamp (`created_at`, an event's `at`).
-pub fn check_stamp(s: &str) -> Result<(), ProtoError> {
-    parse_stamp(s)
-        .map(drop)
-        .ok_or_else(|| ProtoError::Note(format!("time {s:?}: expected YYYYMMDDTHHMMSSZ")))
-}
-
-/// The note envelope (§4).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Note {
-    pub v: u32,
-    pub created_at: String,
-    pub sender: Seat,
-    pub recipient: Seat,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo: Option<String>,
-    /// Issue or pull request number; 0 where there is none.
-    #[serde(default)]
-    pub issue: u64,
-    pub kind: Kind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub head: Option<String>,
-    /// Base branch or commit for `assign`; merge commit for `landed`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base: Option<String>,
-    /// For a note from `owner`: the handle of the signed-in owner who wrote it (OWN-10).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub by: Option<String>,
-    /// The task's class (docs/roles.md §3): set on `assign`, and on a `sendback` that moves
-    /// the task up a class (ROLE-15).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub class: Option<TaskClass>,
-    pub body: String,
-}
-
-/// An owner's handle (OWN-10): the name they choose to sign with, 1 to 31 characters of
-/// letters, digits, spaces and `-_.'`, without leading or trailing space.
-pub fn check_handle(h: &str) -> Result<(), ProtoError> {
-    let n = h.chars().count();
-    let ok = (1..=31).contains(&n)
-        && h.trim() == h
-        && h.chars()
-            .all(|c| c.is_alphanumeric() || " -_.'".contains(c));
-    if ok {
-        Ok(())
-    } else {
-        Err(ProtoError::Note(format!(
-            "handle {h:?}: 1 to 31 letters, digits, spaces or -_.' with no space at either end"
-        )))
-    }
-}
-
-/// Handles are the same when they match ignoring case and runs of spaces.
-pub fn handle_key(h: &str) -> String {
-    h.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
-
-impl Note {
-    pub fn new(sender: Seat, recipient: Seat, kind: Kind, body: impl Into<String>) -> Self {
-        let mut body = body.into();
-        if !body.ends_with('\n') {
-            body.push('\n');
-        }
-        Note {
-            v: NOTE_VERSION,
-            created_at: utc_now_stamp(),
-            sender,
-            recipient,
-            repo: None,
-            issue: 0,
-            kind,
-            head: None,
-            base: None,
-            by: None,
-            class: None,
-            body,
-        }
-    }
-
-    /// Check the envelope against the protocol's rules before sending.
-    pub fn validate(&self) -> Result<(), ProtoError> {
-        if self.v != NOTE_VERSION {
-            return Err(ProtoError::Note(format!("unsupported version {}", self.v)));
-        }
-        if self.sender.is_broadcast() {
-            return Err(ProtoError::Note("sender cannot be `all`".into()));
-        }
-        check_stamp(&self.created_at)?;
-        if self.recipient.is_owner() || self.recipient.as_str() == CONSOLE {
-            return Err(ProtoError::Note(format!(
-                "`{}` has no inbox; ask the owner with `hgl-ai ask`",
-                self.recipient
-            )));
-        }
-        if self.sender.is_owner() && self.recipient.is_broadcast() {
-            return Err(ProtoError::Note(
-                "owner notes go to one seat, not `all`".into(),
-            ));
-        }
-        if let Some(h) = &self.head {
-            check_head(h)?;
-        } else if self.kind.needs_head() {
-            return Err(ProtoError::Note(format!(
-                "a `{}` note needs a full head",
-                self.kind
-            )));
-        }
-        if (self.kind.starts_task() || self.kind.ends_task())
-            && (self.repo.is_none() || self.issue == 0)
-        {
-            return Err(ProtoError::Note(format!(
-                "a `{}` note needs repo and issue",
-                self.kind
-            )));
-        }
-        if let Some(h) = &self.by {
-            if !self.sender.is_owner() {
-                return Err(ProtoError::Note(
-                    "only an owner note names its writer (`by`)".into(),
-                ));
-            }
-            check_handle(h)?;
-        }
-        if self.class.is_some() && !matches!(self.kind, Kind::Assign | Kind::Sendback) {
-            return Err(ProtoError::Note(format!(
-                "a `{}` note carries no class; only `assign` and `sendback` do",
-                self.kind
-            )));
-        }
-        if self.body.trim().is_empty() {
-            return Err(ProtoError::Note("empty body".into()));
-        }
-        Ok(())
-    }
-
-    /// The subject the note travels on: `hgl.notes.<recipient>`, or for a note from the
-    /// owner `hgl.notes.owner.<recipient>`, which only the console may publish (OWN-5).
-    pub fn subject(&self) -> String {
-        if self.sender.is_owner() {
-            self.recipient.owner_subject()
-        } else {
-            self.recipient.subject()
-        }
-    }
-
-    /// `Nats-Msg-Id` for deduplication (PROTO-9): `<sender>-<created_at>-<digest>`, the
-    /// digest over the rest of the envelope, so a retry of this note gets the same id and
-    /// a note to another recipient or task does not.
-    pub fn msg_id(&self) -> String {
-        let mut h = Sha256::new();
-        let issue = self.issue.to_string();
-        // `class=` cannot be a handle (no `=` in one), so it never reads as `by`.
-        let class = self.class.map(|c| format!("class={c}"));
-        for field in [
-            Some(self.recipient.as_str()),
-            Some(self.kind.as_str()),
-            self.repo.as_deref(),
-            Some(issue.as_str()),
-            self.head.as_deref(),
-            self.base.as_deref(),
-            Some(self.body.as_str()),
-        ]
-        .into_iter()
-        // `by` only when set, so notes without it keep the ids they always had.
-        .chain(self.by.as_deref().map(Some))
-        .chain(class.as_deref().map(Some))
-        {
-            // Tagged and length-prefixed: no two envelopes encode alike.
-            match field {
-                None => h.update([0u8]),
-                Some(s) => {
-                    h.update([1u8]);
-                    h.update((s.len() as u64).to_be_bytes());
-                    h.update(s.as_bytes());
-                }
-            }
-        }
-        format!(
-            "{}-{}-{}",
-            self.sender,
-            self.created_at,
-            &hex::encode(h.finalize())[..12]
-        )
-    }
-
-    /// The task this note belongs to, if it names one.
-    pub fn task(&self) -> Option<TaskKey> {
-        match (&self.repo, self.issue) {
-            (Some(r), n) if n > 0 => Some(TaskKey {
-                repo: r.clone(),
-                issue: n,
-            }),
-            _ => None,
-        }
-    }
-}
-
-/// A repository and issue (or pull request) number: the unit a worktree belongs to.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct TaskKey {
-    pub repo: String,
-    pub issue: u64,
-}
-
-impl fmt::Display for TaskKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}-{}", self.repo, self.issue)
-    }
-}
-
-/// Review receipt (PROTO-19), carried as JSON in a `receipt` note's body.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewReceipt {
-    pub repo: String,
-    pub pr: u64,
-    pub head: String,
-    pub main: String,
-    pub reviewer: Seat,
-    pub family: Family,
-    pub model: String,
-    pub verdict: Verdict,
-    pub evidence: String,
-    #[serde(default)]
-    pub limitations: String,
-}
-
-/// Desk exit codes (PROTO-18).
-pub mod desk_exit {
-    pub const OK: i32 = 0;
-    pub const NO_MERGE: i32 = 3;
-    pub const BUILD: i32 = 4;
-    pub const LOCKED: i32 = 5;
-    pub const DISK: i32 = 6;
-}
-
-/// One seat as a host advertises it (§9).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SeatRecord {
-    pub seat: Seat,
-    pub role: Role,
-    pub runtime: Runtime,
-    pub family: Family,
-    pub model: String,
-}
-
-/// `HGL_HOSTS/<host>` (§9).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostRecord {
-    pub host: String,
-    pub seats: Vec<SeatRecord>,
-    pub memcap_gb: u64,
-    pub work_root_free_gb: u64,
-    pub updated_at: String,
-}
-
-/// `HGL_TREES/<host>.<seat>.<repo>-<issue>` (PROTO-13).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TreeRecord {
-    pub host: String,
-    pub seat: Seat,
-    pub task: TaskKey,
-    /// `true` for a reviewer's detached tree.
-    #[serde(default)]
-    pub review: bool,
-    pub path: String,
-    pub branch: Option<String>,
-    pub created_at: String,
-    #[serde(default)]
-    pub size_bytes: u64,
-    /// Model families whose turns ran in an implementor tree: the task's authors (ROLE-11).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub families: Vec<Family>,
-    /// The task's class, as its notes last set it (docs/roles.md §3).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub class: Option<TaskClass>,
-    /// The stream sequence of the note that last set `class` (PROTO-21).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub class_seq: Option<u64>,
-    /// The stream sequence of the note whose turn made the tree (PROTO-14).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seq: Option<u64>,
-    /// The stream sequence of the newest `assign` or `sendback` a turn in this tree ran:
-    /// of a task's implementor trees, the one with the newest (or else `seq`) is its current
-    /// seat, which verdicts go to (PROTO-21). A reused tree takes the later handoff.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff_seq: Option<u64>,
-}
-
-impl TreeRecord {
-    /// KV key; dots separate the parts, so the repo's own characters stay valid.
-    pub fn key(&self) -> String {
-        tree_key(&self.host, &self.seat, &self.task, self.review)
-    }
-
-    /// Fold in `held`, the record already registered under this key, keeping what is
-    /// fresher there: `families` only grow, and `handoff_seq` and `class` (by `class_seq`)
-    /// never go back (hgl-ai#51). Of two trees made at this path (another `created_at` or
-    /// `seq`), the later made, by `(seq, created_at)`, is kept whole. A record of another
-    /// key changes nothing.
-    pub fn merge_held(&mut self, held: &TreeRecord) {
-        if (&held.host, &held.seat, &held.task, held.review)
-            != (&self.host, &self.seat, &self.task, self.review)
-        {
-            return;
-        }
-        if (&held.created_at, held.seq) != (&self.created_at, self.seq) {
-            if (held.seq, &held.created_at) > (self.seq, &self.created_at) {
-                *self = held.clone();
-            }
-            return;
-        }
-        for f in &held.families {
-            if !self.families.contains(f) {
-                self.families.push(*f);
-            }
-        }
-        self.handoff_seq = self.handoff_seq.max(held.handoff_seq);
-        match (held.class_seq, self.class_seq) {
-            // No note sequence to order them: keep the held class, if it has one.
-            (None, None) => self.class = held.class.or(self.class),
-            (h, s) if h > s => {
-                self.class = held.class;
-                self.class_seq = h;
-            }
-            _ => {}
-        }
-    }
-}
-
-pub fn tree_key(host: &str, seat: &Seat, task: &TaskKey, review: bool) -> String {
-    let suffix = if review { "-review" } else { "" };
-    format!("{host}.{seat}.{}-{}{suffix}", task.repo, task.issue)
-}
-
-/// `HGL_LOCKS/<name>`: a lease, held until released or until it is not refreshed
-/// within the bucket's `max_age` (§3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LockRecord {
-    /// Who holds it: host label, process and purpose.
-    pub holder: String,
-    pub acquired_at: String,
-}
-
-/// `HGL_METRICS/<repo>.<YYYYMMDD>`: one sample per repository and day (docs/owner.md §3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MetricsSample {
-    pub repo: String,
-    /// UTC day, `YYYYMMDD`.
-    pub date: String,
-    /// Open issues when sampled.
-    pub open: u64,
-    /// Issues opened that day.
-    pub opened: u64,
-    /// Issues closed that day.
-    pub closed: u64,
-    /// Open issues per label when sampled.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub labels: std::collections::BTreeMap<String, u64>,
-    pub taken_at: String,
-}
-
-impl MetricsSample {
-    pub fn key(&self) -> String {
-        metrics_key(&self.repo, &self.date)
-    }
-}
-
-pub fn metrics_key(repo: &str, date: &str) -> String {
-    format!("{repo}.{date}")
-}
-
-/// The landing lock of `repo` (§8): one landing or release watch at a time, on any host.
-pub fn land_lock_key(repo: &str) -> String {
-    format!("lock.land.{repo}")
-}
-
-/// The seat lease of `seat` (PROTO-6): held by the one bridge, on any host, that serves it.
-pub fn seat_lock_key(seat: &Seat) -> String {
-    format!("seat.{seat}")
-}
-
-/// `HGL_ENDED/<seat>.<repo>-<issue>`: a task that ended for a seat (`landed`, `closed`;
-/// PROTO-14). Notes of the task to that seat at a lower stream sequence are moot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EndedRecord {
-    /// Stream sequence of the ending note.
-    pub seq: u64,
-    pub ended_at: String,
-}
-
-pub fn ended_key(seat: &Seat, task: &TaskKey) -> String {
-    format!("{seat}.{}-{}", task.repo, task.issue)
 }
 
 /// Build recipes, jobs, summaries and builder records (docs/build.md).
@@ -707,6 +82,24 @@ mod tests {
 
     fn seat(s: &str) -> Seat {
         Seat::new(s).unwrap()
+    }
+
+    #[test]
+    fn lock_records_without_a_token_still_parse() {
+        let old: LockRecord =
+            serde_json::from_str(r#"{"holder":"h","acquired_at":"20261128T000000Z"}"#).unwrap();
+        assert_eq!(old.token, "");
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"holder":"h","acquired_at":"20261128T000000Z"}"#
+        );
+        let new = LockRecord {
+            token: "ab".into(),
+            ..old
+        };
+        let wire = serde_json::to_string(&new).unwrap();
+        assert!(wire.contains(r#""token":"ab""#));
+        assert_eq!(serde_json::from_str::<LockRecord>(&wire).unwrap(), new);
     }
 
     #[test]
@@ -758,6 +151,22 @@ mod tests {
 
         let b = Note::new(Seat::broadcast(), seat("w1"), Kind::Note, "x");
         assert!(b.validate().is_err());
+    }
+
+    #[test]
+    fn priority_changes_message_id_and_authorization() {
+        let mut n = Note::new(seat("boss"), seat("w1"), Kind::Assign, "work");
+        let normal = n.msg_id();
+        n.priority = NotePriority::High;
+        assert_ne!(n.msg_id(), normal);
+        assert_eq!(n.msg_id(), n.clone().msg_id());
+        assert!(n.may_prioritize(&seat("boss"), false, &seat("w1")));
+        assert!(!n.may_prioritize(&seat("boss"), false, &seat("boss")));
+        n.sender = seat("triage");
+        assert!(n.may_prioritize(&seat("boss"), true, &seat("w1")));
+        n.kind = Kind::Review;
+        assert!(!n.may_prioritize(&seat("boss"), true, &seat("w1")));
+        assert!(!n.may_prioritize(&seat("boss"), false, &seat("w1")));
     }
 
     #[test]

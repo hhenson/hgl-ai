@@ -43,6 +43,9 @@
 
 pub mod cred;
 mod feed;
+mod kv_read;
+mod screen;
+mod startup;
 mod usage;
 
 use std::path::Path;
@@ -51,6 +54,7 @@ use std::time::{Duration, Instant};
 
 pub use cred::{Credential, parse_credential, read_credential};
 pub use feed::{Feed, StreamMsg};
+pub use screen::{ScreenAnswer, ScreenRuleEntry};
 pub use usage::UsagePut;
 
 use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
@@ -58,18 +62,22 @@ use async_nats::jetstream::{self, AckKind, context::Publish, kv, stream};
 use futures::StreamExt;
 use hgl_ai_config::Config;
 use hgl_ai_proto::{
-    BROADCAST, CONSOLE_PREFIX, EndedRecord, HostRecord, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS,
-    KV_METRICS, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, LockRecord, Note, OWNER_PREFIX,
-    STREAM_NOTES, STREAM_OWNER, STREAM_USAGE, SUBJECT_PREFIX, Seat, TaskKey, TreeRecord,
-    USAGE_PREFIX, ended_key, utc_now_stamp,
+    BROADCAST, CONSOLE_PREFIX, EndedRecord, HUB_API_PREFIX, HostRecord, KV_CANARY, KV_CONSOLE,
+    KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_PRECHECK, KV_SCREEN, KV_SLACK, KV_STATE,
+    KV_THREADS, KV_TREES, KV_USAGE, LockRecord, Note, OWNER_PREFIX, STREAM_NOTES, STREAM_OWNER,
+    STREAM_USAGE, SUBJECT_PREFIX, Seat, TaskKey, TreeRecord, USAGE_PREFIX, ended_key,
+    utc_now_stamp,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 use tokio::sync::OnceCell;
 
+use kv_read::keys;
+
 mod build;
 pub use build::BUILD_HISTORY;
+use hgl_ai_proto::build::KV_VERDICTS;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BusError {
@@ -101,6 +109,8 @@ pub enum BusError {
     /// The hub refused a publish this connection's hub user may not make (OWN-5).
     #[error("the hub refused {subject}: this hub user ({who}) may not publish there")]
     Denied { subject: String, who: String },
+    #[error("no responder for {0}")]
+    NoRoute(String),
     #[error("{0}")]
     Nats(String),
 }
@@ -148,10 +158,12 @@ pub const USAGE_MAX_AGE: Duration = Duration::from_secs(35 * 86_400);
 const APPEND_ATTEMPTS: u32 = 200;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_API_PREFIX: &str = "$JS.API";
 /// Longest single pull request; longer waits are split so a reconnect is noticed.
 const MAX_PULL: Duration = Duration::from_secs(30);
 /// Shortest pull expiry worth sending to the server.
 const MIN_PULL: Duration = Duration::from_millis(10);
+const SHADOW_START: &str = "hgl-shadow-after";
 /// JetStream API error code for a missing stream.
 const STREAM_NOT_FOUND: &str = "error code 10059";
 
@@ -169,6 +181,32 @@ pub struct StreamNote {
     pub note: Note,
 }
 
+/// An unread note's stream sequence and the hub's publish time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, Serialize)]
+pub struct InboxNote {
+    pub seq: u64,
+    pub published_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Latest observation recorded by the coordinator's controller inbox watchdog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, Serialize)]
+pub struct InboxCheck {
+    pub checked_at: chrono::DateTime<chrono::Utc>,
+    pub result: InboxCheckResult,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxCheckResult {
+    Clear,
+    Overdue(InboxNote),
+    Unavailable,
+}
+
+pub fn inbox_check_key(seat: &Seat) -> String {
+    format!("coord.inbox.{seat}")
+}
+
 /// What a send returned: the stream sequence (the bus receipt id) and whether
 /// JetStream dropped it as a duplicate (PROTO-9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +222,8 @@ pub struct StateEntry {
     pub revision: u64,
     /// Unix seconds of the write, by the hub's clock.
     pub created: i64,
+    /// Unix nanoseconds of the write, by the hub's clock.
+    pub created_nanos: i128,
 }
 
 /// Inbox consumer settings. [`Default`] is the protocol's (§3); other values
@@ -233,13 +273,17 @@ pub fn read_token(path: &Path) -> Result<Option<String>> {
 pub struct Bus {
     client: async_nats::Client,
     js: jetstream::Context,
+    api_prefix: &'static str,
+    uses_nkey: bool,
     url: String,
     who: String,
     /// The hub's permissions violations on this connection, newest last (a few kept).
     denied: Arc<Mutex<Vec<String>>>,
     /// Woken on each violation, so a refused publish fails at once.
     denied_tick: Arc<tokio::sync::Notify>,
+    scoped_api: OnceCell<&'static str>,
     state: OnceCell<kv::Store>,
+    verdicts: OnceCell<kv::Store>,
     hosts: OnceCell<kv::Store>,
     trees: OnceCell<kv::Store>,
     locks: OnceCell<kv::Store>,
@@ -252,40 +296,44 @@ pub struct Bus {
     build: OnceCell<kv::Store>,
 }
 
+mod connect;
+mod hosts;
+mod leases;
+mod notes;
+mod precheck;
+mod provision;
+mod state;
+mod verdicts;
+
 impl Bus {
-    /// Connect with the host configuration: `hub.url` and the credential in
-    /// `hub.token_file` (or `HGL_AI_HUB_CREDENTIAL`, see [`Config::token_file`]).
-    pub async fn connect(cfg: &Config) -> Result<Bus> {
-        let cred = read_credential(&cfg.token_file()?)?;
-        Bus::open(&cfg.hub.url, cred, format!("hgl-ai {}", cfg.host)).await
-    }
-
-    /// Connect to `url`, with an optional token.
-    pub async fn connect_url(url: &str, token: Option<String>) -> Result<Bus> {
-        Bus::open(url, token.map(Credential::Token), "hgl-ai".to_string()).await
-    }
-
-    /// Connect to `url` with a credential.
-    pub async fn connect_with(url: &str, cred: Option<Credential>) -> Result<Bus> {
-        Bus::open(url, cred, "hgl-ai".to_string()).await
-    }
-
     async fn open(url: &str, cred: Option<Credential>, name: String) -> Result<Bus> {
         let denied: Arc<Mutex<Vec<String>>> = Arc::default();
         let denied_tick = Arc::new(tokio::sync::Notify::new());
         let seen = denied.clone();
         let tick = denied_tick.clone();
+        let probe = format!("{HUB_API_PREFIX}.INFO");
+        let quoted_probe = format!("\"{probe}\"");
         let mut opts = async_nats::ConnectOptions::new()
             .name(name)
             .connection_timeout(CONNECT_TIMEOUT)
             .event_callback(move |ev| {
                 let seen = seen.clone();
                 let tick = tick.clone();
+                let quoted_probe = quoted_probe.clone();
                 async move {
                     if let async_nats::Event::ServerError(async_nats::ServerError::Other(m)) = &ev
                         && m.to_ascii_lowercase().contains("permissions violation")
                     {
-                        tracing::warn!("hub: {m}");
+                        if !m.contains(&quoted_probe)
+                            && !m.contains(
+                                "JS.HUB.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.rule._ids",
+                            )
+                            && !m.contains(
+                                "JS.HUB.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.decisions.log",
+                            )
+                        {
+                            tracing::warn!("hub: {m}");
+                        }
                         if let Ok(mut d) = seen.lock() {
                             d.push(m.clone());
                             let n = d.len();
@@ -300,30 +348,32 @@ impl Bus {
         let who = cred
             .as_ref()
             .map_or_else(|| "no credential".to_string(), Credential::describe);
+        // A hub user may subscribe to its own inbox prefix only (hgl-ai#111).
+        if let Some(p) = cred.as_ref().and_then(Credential::inbox_prefix) {
+            opts = opts.custom_inbox_prefix(p);
+        }
+        let uses_nkey = matches!(cred, Some(Credential::Nkey { .. }));
         match cred {
             Some(Credential::Token(t)) => opts = opts.token(t),
-            Some(Credential::Nkey { seed, role, .. }) => {
-                // The viewer may subscribe to its own inbox prefix only.
-                if role.as_deref() == Some("viewer") {
-                    opts = opts.custom_inbox_prefix(hgl_ai_proto::VIEWER_INBOX);
-                }
-                opts = opts.nkey(seed);
-            }
+            Some(Credential::Nkey { seed, .. }) => opts = opts.nkey(seed),
             None => {}
         }
         let client = opts.connect(url).await.map_err(|e| BusError::Unreachable {
             url: url.to_string(),
             reason: e.to_string(),
         })?;
-        let js = jetstream::new(client.clone());
-        Ok(Bus {
+        let mut bus = Bus {
+            js: jetstream::new(client.clone()),
             client,
-            js,
+            api_prefix: DEFAULT_API_PREFIX,
+            uses_nkey,
             url: url.to_string(),
             who,
             denied,
             denied_tick,
+            scoped_api: OnceCell::new(),
             state: OnceCell::new(),
+            verdicts: OnceCell::new(),
             hosts: OnceCell::new(),
             trees: OnceCell::new(),
             locks: OnceCell::new(),
@@ -334,12 +384,39 @@ impl Bus {
             slack: OnceCell::new(),
             usage: OnceCell::new(),
             build: OnceCell::new(),
-        })
+        };
+        // A legacy user may be refused the probe, and an admin in HUB has no import.
+        let imported = jetstream::with_prefix(bus.client.clone(), HUB_API_PREFIX);
+        let answered = bus
+            .guarded(&probe, async {
+                tokio::time::timeout(CONNECT_TIMEOUT, imported.query_account())
+                    .await
+                    .map_err(|e| nats("probing the hub API", e))?
+                    .map_err(|e| nats("probing the hub API", e))
+            })
+            .await;
+        if answered.is_ok() {
+            bus.js = imported;
+            bus.api_prefix = HUB_API_PREFIX;
+        }
+        Ok(bus)
     }
 
-    /// Who this connection is: `hub user NAME (ROLE)` or `shared token`.
-    pub fn who(&self) -> &str {
-        &self.who
+    fn api_subject(&self, suffix: &str) -> String {
+        format!("{}.{suffix}", self.api_prefix)
+    }
+
+    fn kv_subject(&self, bucket: &str, key: &str) -> String {
+        let subject = format!("$KV.{bucket}.{key}");
+        if self.api_prefix == HUB_API_PREFIX {
+            self.api_subject(&subject)
+        } else {
+            subject
+        }
+    }
+
+    fn uses_local_nkey_api(&self) -> bool {
+        self.uses_nkey && self.api_prefix == DEFAULT_API_PREFIX
     }
 
     /// Take a recorded violation for `subject`, if the hub reported one.
@@ -396,180 +473,18 @@ impl Bus {
         }
     }
 
-    /// The hub URL this connection was opened with.
-    pub fn url(&self) -> &str {
-        &self.url
-    }
-
-    /// Wait until everything published on this connection reached the hub.
-    pub async fn flush(&self) -> Result<()> {
-        self.client
-            .flush()
-            .await
-            .map_err(|e| nats("flushing the connection", e))
-    }
-
-    /// Create the stream and buckets, or update them to match §3 (idempotent).
-    pub async fn provision(&self) -> Result<()> {
-        self.provision_with(ProvisionOptions::default()).await
-    }
-
-    /// [`Bus::provision`] with explicit settings.
-    pub async fn provision_with(&self, opts: ProvisionOptions) -> Result<()> {
-        self.js
-            .create_or_update_stream(stream::Config {
-                name: STREAM_NOTES.to_string(),
-                description: Some("hgl-ai notes".to_string()),
-                subjects: vec![format!("{SUBJECT_PREFIX}.>")],
-                retention: stream::RetentionPolicy::Limits,
-                discard: stream::DiscardPolicy::Old,
-                storage: stream::StorageType::File,
-                max_age: NOTES_MAX_AGE,
-                duplicate_window: NOTES_DUPLICATE_WINDOW,
-                // Room for the headers on top of the largest payload.
-                max_message_size: (MAX_NOTE_BYTES + (64 << 10)) as i32,
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| nats(&format!("provisioning stream {STREAM_NOTES}"), e))?;
-        self.js
-            .create_or_update_stream(stream::Config {
-                name: STREAM_OWNER.to_string(),
-                description: Some("hgl-ai owner channel".to_string()),
-                subjects: vec![format!("{OWNER_PREFIX}.>"), format!("{CONSOLE_PREFIX}.>")],
-                retention: stream::RetentionPolicy::Limits,
-                discard: stream::DiscardPolicy::Old,
-                storage: stream::StorageType::File,
-                duplicate_window: OWNER_DUPLICATE_WINDOW,
-                max_message_size: (MAX_NOTE_BYTES + (64 << 10)) as i32,
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| nats(&format!("provisioning stream {STREAM_OWNER}"), e))?;
-        self.js
-            .create_or_update_stream(stream::Config {
-                name: STREAM_USAGE.to_string(),
-                description: Some("hgl-ai subscription usage history".to_string()),
-                subjects: vec![format!("{USAGE_PREFIX}.>")],
-                retention: stream::RetentionPolicy::Limits,
-                discard: stream::DiscardPolicy::Old,
-                storage: stream::StorageType::File,
-                max_age: USAGE_MAX_AGE,
-                duplicate_window: NOTES_DUPLICATE_WINDOW,
-                max_message_size: (MAX_VALUE_BYTES + (64 << 10)) as i32,
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| nats(&format!("provisioning stream {STREAM_USAGE}"), e))?;
-        let buckets = [
-            (
-                KV_STATE,
-                "hgl-ai shared state",
-                stream::StorageType::File,
-                STATE_HISTORY,
-                Duration::ZERO,
-            ),
-            (
-                KV_HOSTS,
-                "hgl-ai live hosts",
-                stream::StorageType::Memory,
-                1,
-                HOSTS_TTL,
-            ),
-            (
-                KV_TREES,
-                "hgl-ai task worktrees",
-                stream::StorageType::File,
-                TREES_HISTORY,
-                Duration::ZERO,
-            ),
-            (
-                KV_LOCKS,
-                "hgl-ai leases",
-                stream::StorageType::File,
-                1,
-                opts.locks_max_age,
-            ),
-            (
-                KV_ENDED,
-                "hgl-ai tasks ended per seat",
-                stream::StorageType::File,
-                1,
-                ENDED_MAX_AGE,
-            ),
-            (
-                KV_THREADS,
-                "hgl-ai owner threads",
-                stream::StorageType::File,
-                THREADS_HISTORY,
-                Duration::ZERO,
-            ),
-            (
-                KV_METRICS,
-                "hgl-ai daily metrics",
-                stream::StorageType::File,
-                1,
-                Duration::ZERO,
-            ),
-            (
-                KV_CONSOLE,
-                "hgl-ai console state",
-                stream::StorageType::File,
-                1,
-                Duration::ZERO,
-            ),
-            (
-                KV_SLACK,
-                "hgl-ai Slack delivery state",
-                stream::StorageType::File,
-                1,
-                Duration::ZERO,
-            ),
-            (
-                KV_USAGE,
-                "hgl-ai subscription usage per login",
-                stream::StorageType::File,
-                1,
-                Duration::ZERO,
-            ),
-            build::BUCKET,
-        ];
-        for (bucket, description, storage, history, max_age) in buckets {
-            self.js
-                .create_or_update_key_value(kv::Config {
-                    bucket: bucket.to_string(),
-                    description: description.to_string(),
-                    storage,
-                    history,
-                    max_age,
-                    max_value_size: MAX_VALUE_BYTES as i32,
-                    ..Default::default()
-                })
-                .await
-                .map_err(|e| nats(&format!("provisioning bucket {bucket}"), e))?;
-        }
-        Ok(())
-    }
-
-    /// Validate and publish a note to its subject ([`Note::subject`]: `hgl.notes.<recipient>`,
-    /// or `hgl.notes.owner.<recipient>` for the owner's) with its message id, and wait for
-    /// the hub's acknowledgement.
-    pub async fn send(&self, note: &Note) -> Result<SendReceipt> {
-        self.send_with_id(note, &note.msg_id()).await
-    }
-
-    /// Send a note keyed by its source event when the note contents alone are not unique.
-    pub async fn send_with_id(&self, note: &Note, msg_id: &str) -> Result<SendReceipt> {
-        note.validate()?;
+    async fn publish_note(
+        &self,
+        note: &Note,
+        msg_id: &str,
+        expected: Option<u64>,
+    ) -> Result<SendReceipt> {
+        let payload = encode_note(note)?;
         let subject = note.subject();
-        let payload = serde_json::to_vec(note).map_err(|e| nats("encoding the note", e))?;
-        if payload.len() > MAX_NOTE_BYTES {
-            return Err(BusError::Nats(format!(
-                "the note is {} bytes encoded; the limit is {MAX_NOTE_BYTES}",
-                payload.len()
-            )));
+        let mut publish = Publish::build().payload(payload.into()).message_id(msg_id);
+        if let Some(seq) = expected {
+            publish = publish.expected_last_subject_sequence(seq);
         }
-        let publish = Publish::build().payload(payload.into()).message_id(msg_id);
         let ack = self
             .guarded(&subject, async {
                 self.js
@@ -586,22 +501,49 @@ impl Bus {
         })
     }
 
-    /// The durable inbox of `seat`, created on first use. Only broadcasts published
-    /// from its creation onward are delivered; any retained unicast is eligible.
-    pub async fn inbox(&self, seat: &Seat) -> Result<Inbox> {
-        self.inbox_with(seat, InboxOptions::default()).await
-    }
-
-    /// The durable inbox of `seat` with explicit consumer settings. The consumer
-    /// is created, or updated to these settings if it exists.
-    pub async fn inbox_with(&self, seat: &Seat, opts: InboxOptions) -> Result<Inbox> {
-        check_inbox_seat(seat)?;
+    async fn configure_inbox(
+        &self,
+        seat: &Seat,
+        opts: InboxOptions,
+        controller: Option<&Seat>,
+    ) -> Result<jetstream::consumer::Consumer<pull::Config>> {
+        let mut filters = vec![
+            seat.subject(),
+            seat.owner_subject(),
+            seat.screen_subject(),
+            Seat::broadcast().subject(),
+        ];
+        if let Some(controller) = controller {
+            filters.extend([controller.subject(), controller.owner_subject()]);
+        }
         let stream = self
             .js
             .get_stream(STREAM_NOTES)
             .await
             .map_err(|e| missing(&format!("stream {STREAM_NOTES}"), e))?;
-        let mut consumer = stream
+        let mut metadata = std::collections::HashMap::new();
+        if let Some(controller) = controller {
+            let previous = match stream.consumer_info(seat.consumer()).await {
+                Ok(info)
+                    if info.config.filter_subjects.contains(&controller.subject())
+                        && info
+                            .config
+                            .filter_subjects
+                            .contains(&controller.owner_subject()) =>
+                {
+                    shadow_start(&info.config)
+                }
+                Ok(_) => None,
+                Err(e) if e.kind() == jetstream::context::ConsumerInfoErrorKind::NotFound => None,
+                Err(e) => return Err(nats("reading the shadow intake cursor", e)),
+            };
+            // JetStream keeps the existing delivery policy when a durable is updated.
+            // Store the activation sequence with its filters so re-provisioning and
+            // restarts retain the same floor.
+            let start = previous.unwrap_or(stream.cached_info().state.last_sequence);
+            metadata.insert(SHADOW_START.to_owned(), start.to_string());
+        }
+        stream
             .create_consumer(pull::Config {
                 durable_name: Some(seat.consumer()),
                 description: Some(format!("inbox of seat {seat}")),
@@ -609,55 +551,15 @@ impl Bus {
                 ack_policy: AckPolicy::Explicit,
                 ack_wait: opts.ack_wait,
                 max_deliver: opts.max_deliver,
-                filter_subjects: vec![
-                    seat.subject(),
-                    Seat::broadcast().subject(),
-                    seat.owner_subject(),
-                ],
+                // Shadow intake advances one note at a time. Other inboxes hold
+                // the complete backlog while choosing a turn.
+                max_ack_pending: if controller.is_some() { 1 } else { -1 },
+                filter_subjects: filters,
+                metadata,
                 ..Default::default()
             })
             .await
-            .map_err(|e| nats(&format!("opening the inbox of {seat}"), e))?;
-        // After a hub restart, CREATE can report the reload time as `created`.
-        // INFO refreshes the cached creation time used to skip old broadcasts.
-        consumer
-            .info()
-            .await
-            .map_err(|e| nats(&format!("reading the inbox of {seat}"), e))?;
-        Ok(Inbox {
-            seat: seat.clone(),
-            consumer,
-            client: self.client.clone(),
-        })
-    }
-
-    /// The notes for `seats` from stream sequence `from` on, oldest first, at most `max`;
-    /// waits up to `wait` for the first when none is there. Read through an ephemeral
-    /// consumer without acknowledgements, so no inbox delivery is spent and nothing is
-    /// acknowledged (`note peek`, the merge gate's receipts). A message that is not a valid
-    /// note is skipped.
-    pub async fn read_notes(
-        &self,
-        seats: &[Seat],
-        from: u64,
-        max: usize,
-        wait: Duration,
-    ) -> Result<Vec<StreamNote>> {
-        let subjects = seats.iter().map(Seat::subject).collect();
-        Ok(self.read(subjects, from, max, wait, None).await?.0)
-    }
-
-    /// One page of a whole-history read: at most `max` messages for `seats` from stream
-    /// sequence `from` on, without waiting, and the sequence of the last message read
-    /// (`None`: there was none), so a reader goes on from after it whatever it skipped.
-    pub async fn read_page(
-        &self,
-        seats: &[Seat],
-        from: u64,
-        max: usize,
-    ) -> Result<(Vec<StreamNote>, Option<u64>)> {
-        let subjects = seats.iter().map(Seat::subject).collect();
-        self.read(subjects, from, max, Duration::ZERO, None).await
+            .map_err(|e| nats(&format!("opening the inbox of {seat}"), e))
     }
 
     async fn read(
@@ -667,7 +569,23 @@ impl Bus {
         max: usize,
         wait: Duration,
         broadcast_start: Option<OffsetDateTime>,
+        msg_id: Option<&str>,
     ) -> Result<(Vec<StreamNote>, Option<u64>)> {
+        let (notes, last) = self
+            .read_ids(subjects, from, max, wait, broadcast_start, msg_id)
+            .await?;
+        Ok((notes.into_iter().map(|(n, _)| n).collect(), last))
+    }
+
+    async fn read_ids(
+        &self,
+        subjects: Vec<String>,
+        from: u64,
+        max: usize,
+        wait: Duration,
+        broadcast_start: Option<OffsetDateTime>,
+        msg_id: Option<&str>,
+    ) -> Result<(Vec<(StreamNote, Option<String>)>, Option<u64>)> {
         let mut out = Vec::new();
         if max == 0 || subjects.is_empty() {
             return Ok((out, None));
@@ -686,15 +604,38 @@ impl Bus {
                 ack_policy: AckPolicy::None,
                 filter_subjects: subjects,
                 inactive_threshold: READER_IDLE,
+                memory_storage: true,
                 ..Default::default()
             })
             .await
             .map_err(|e| nats("opening a stream reader", e))?;
-        let name = reader.cached_info().name.clone();
         let mut last = None;
-        let read = Self::read_with(&reader, max, wait, &mut out, &mut last, broadcast_start).await;
-        if let Err(e) = stream.delete_consumer(&name).await {
-            tracing::debug!("deleting the stream reader {name}: {e}");
+        let read = Self::read_with(
+            &reader,
+            max,
+            wait,
+            &mut out,
+            &mut last,
+            broadcast_start,
+            msg_id,
+        )
+        .await;
+        // NKey readers expire after READER_IDLE. Role imports and single-account
+        // seat grants both omit consumer deletion.
+        if !self.uses_nkey && self.api_prefix == DEFAULT_API_PREFIX {
+            let name = &reader.cached_info().name;
+            let subject = self.api_subject(&format!("CONSUMER.DELETE.{STREAM_NOTES}.{name}"));
+            if let Err(e) = self
+                .guarded(&subject, async {
+                    stream
+                        .delete_consumer(name)
+                        .await
+                        .map_err(|e| nats("deleting a stream reader", e))
+                })
+                .await
+            {
+                tracing::debug!("deleting the stream reader {name}: {e}");
+            }
         }
         read.map(|()| (out, last))
     }
@@ -705,9 +646,10 @@ impl Bus {
         reader: &jetstream::consumer::PullConsumer,
         max: usize,
         wait: Duration,
-        out: &mut Vec<StreamNote>,
+        out: &mut Vec<(StreamNote, Option<String>)>,
         last: &mut Option<u64>,
         broadcast_start: Option<OffsetDateTime>,
+        msg_id: Option<&str>,
     ) -> Result<()> {
         let deadline = Instant::now().checked_add(wait);
         let mut seen = 0;
@@ -727,7 +669,7 @@ impl Bus {
                 .messages()
                 .await
                 .map_err(|e| nats("reading the stream", e))?;
-            let (_, n) = take_read(batch, out, last, broadcast_start).await?;
+            let (_, n) = take_read(batch, out, last, broadcast_start, msg_id).await?;
             seen += n;
             if n > 0 {
                 break;
@@ -740,483 +682,13 @@ impl Bus {
                 .messages()
                 .await
                 .map_err(|e| nats("reading the stream", e))?;
-            let (received, n) = take_read(batch, out, last, broadcast_start).await?;
+            let (received, n) = take_read(batch, out, last, broadcast_start, msg_id).await?;
             if !received {
                 break;
             }
             seen += n;
         }
         Ok(())
-    }
-
-    /// What `seat`'s inbox has not acknowledged, oldest first, without a delivery: the notes
-    /// after its acknowledgement floor (one acknowledged out of order may be among them).
-    /// Until the inbox is created, only unicast is eligible.
-    pub async fn peek(&self, seat: &Seat, max: usize, wait: Duration) -> Result<Vec<StreamNote>> {
-        check_inbox_seat(seat)?;
-        let stream = self
-            .js
-            .get_stream(STREAM_NOTES)
-            .await
-            .map_err(|e| missing(&format!("stream {STREAM_NOTES}"), e))?;
-        let mut subjects = vec![seat.subject(), seat.owner_subject()];
-        let (from, broadcast_start) = match stream.consumer_info(seat.consumer()).await {
-            Ok(i) => {
-                subjects.push(Seat::broadcast().subject());
-                (i.ack_floor.stream_sequence + 1, Some(i.created))
-            }
-            Err(e) if e.kind() == jetstream::context::ConsumerInfoErrorKind::NotFound => (1, None),
-            Err(e) => return Err(nats(&format!("reading the inbox of {seat}"), e)),
-        };
-        Ok(self
-            .read(subjects, from, max, wait, broadcast_start)
-            .await?
-            .0)
-    }
-
-    pub async fn state_get(&self, key: &str) -> Result<Option<StateEntry>> {
-        check_state_key(key)?;
-        let store = self.store(&self.state, KV_STATE).await?;
-        match live_entry(store, key).await? {
-            Some(e) => {
-                check_value_size(key, e.value.len())?;
-                let value = String::from_utf8(e.value.to_vec())
-                    .map_err(|_| BusError::Nats(format!("state {key} is not UTF-8")))?;
-                Ok(Some(StateEntry {
-                    value,
-                    revision: e.revision,
-                    created: e.created.unix_timestamp(),
-                }))
-            }
-            None => Ok(None),
-        }
-    }
-
-    /// Put `value` whatever the key holds; an empty value deletes the key (§8).
-    /// Returns the new revision (0 on delete). A blind write: writers of shared
-    /// keys use [`Bus::state_create`], [`Bus::state_update`] or [`Bus::append_line`].
-    pub async fn state_put(&self, key: &str, value: &str) -> Result<u64> {
-        if value.is_empty() {
-            self.state_del(key).await?;
-            return Ok(0);
-        }
-        check_state_key(key)?;
-        check_value_size(key, value.len())?;
-        let store = self.store(&self.state, KV_STATE).await?;
-        self.guarded(&format!("$KV.{KV_STATE}.{key}"), async {
-            store
-                .put(key, value.as_bytes().to_vec().into())
-                .await
-                .map_err(|e| nats(&format!("writing state {key}"), e))
-        })
-        .await
-    }
-
-    /// Create `key` only if it is absent (a deleted key counts as absent).
-    /// Fails with [`BusError::Conflict`] (`expected: 0`) when it exists.
-    pub async fn state_create(&self, key: &str, value: &str) -> Result<u64> {
-        check_state_key(key)?;
-        if value.is_empty() {
-            return Err(BusError::Nats(format!(
-                "state {key}: an empty value deletes; nothing to create"
-            )));
-        }
-        check_value_size(key, value.len())?;
-        let store = self.store(&self.state, KV_STATE).await?;
-        self.guarded(&format!("$KV.{KV_STATE}.{key}"), async {
-            store
-                .create(key, value.as_bytes().to_vec().into())
-                .await
-                .map_err(|e| match e.kind() {
-                    kv::CreateErrorKind::AlreadyExists => BusError::Conflict {
-                        key: key.to_string(),
-                        expected: 0,
-                    },
-                    _ => nats(&format!("creating state {key}"), e),
-                })
-        })
-        .await
-    }
-
-    /// Replace `key` only if it is still at `expected_revision` (compare-and-set);
-    /// `expected_revision == 0` means "only if absent" ([`Bus::state_create`]).
-    /// An empty value deletes, under the same condition, and returns 0.
-    /// Fails with [`BusError::Conflict`] when another writer got there first.
-    pub async fn state_update(
-        &self,
-        key: &str,
-        value: &str,
-        expected_revision: u64,
-    ) -> Result<u64> {
-        if expected_revision == 0 {
-            return self.state_create(key, value).await;
-        }
-        check_state_key(key)?;
-        check_value_size(key, value.len())?;
-        let store = self.store(&self.state, KV_STATE).await?;
-        let conflict = |e: kv::UpdateError| match e.kind() {
-            kv::UpdateErrorKind::WrongLastRevision => BusError::Conflict {
-                key: key.to_string(),
-                expected: expected_revision,
-            },
-            _ => nats(&format!("writing state {key}"), e),
-        };
-        self.guarded(&format!("$KV.{KV_STATE}.{key}"), async {
-            if value.is_empty() {
-                store
-                    .purge_expect_revision(key, Some(expected_revision))
-                    .await
-                    .map_err(conflict)?;
-                return Ok(0);
-            }
-            store
-                .update(key, value.as_bytes().to_vec().into(), expected_revision)
-                .await
-                .map_err(conflict)
-        })
-        .await
-    }
-
-    /// Append `line` and a newline to `key` (creating it if absent), retrying
-    /// the compare-and-set until it wins, as `landed.log` needs. A trailing
-    /// newline of `line` is dropped; the old value gets one if it lacks it.
-    /// Returns the new revision.
-    pub async fn append_line(&self, key: &str, line: &str) -> Result<u64> {
-        let line = line.strip_suffix('\n').unwrap_or(line);
-        for attempt in 0..APPEND_ATTEMPTS {
-            let res = match self.state_get(key).await? {
-                None => self.state_create(key, &format!("{line}\n")).await,
-                Some(e) => {
-                    let mut value = e.value;
-                    if !value.is_empty() && !value.ends_with('\n') {
-                        value.push('\n');
-                    }
-                    value.push_str(line);
-                    value.push('\n');
-                    self.state_update(key, &value, e.revision).await
-                }
-            };
-            match res {
-                Err(BusError::Conflict { .. }) => tokio::time::sleep(backoff(attempt)).await,
-                other => return other,
-            }
-        }
-        Err(BusError::Conflict {
-            key: key.to_string(),
-            expected: 0,
-        })
-    }
-
-    /// Delete a key and its history. Deleting a missing key succeeds.
-    pub async fn state_del(&self, key: &str) -> Result<()> {
-        check_state_key(key)?;
-        let store = self.store(&self.state, KV_STATE).await?;
-        self.guarded(&format!("$KV.{KV_STATE}.{key}"), async {
-            store
-                .purge(key)
-                .await
-                .map_err(|e| nats(&format!("deleting state {key}"), e))
-        })
-        .await
-    }
-
-    /// The live keys of `HGL_STATE` that start with `prefix`, sorted.
-    pub async fn state_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        let store = self.store(&self.state, KV_STATE).await?;
-        let mut keys = store
-            .keys()
-            .await
-            .map_err(|e| nats("listing state keys", e))?;
-        let mut out = Vec::new();
-        while let Some(k) = keys.next().await {
-            let k = k.map_err(|e| nats("listing state keys", e))?;
-            if k.starts_with(prefix) {
-                out.push(k);
-            }
-        }
-        out.sort();
-        out.dedup();
-        Ok(out)
-    }
-
-    /// Write `HGL_HOSTS/<host>`; it expires [`HOSTS_TTL`] after the last write.
-    pub async fn host_put(&self, rec: &HostRecord) -> Result<()> {
-        let store = self.store(&self.hosts, KV_HOSTS).await?;
-        put_json(store, &rec.host, rec).await
-    }
-
-    /// Remove a host record before it expires (a bridge shutting down).
-    pub async fn host_del(&self, host: &str) -> Result<()> {
-        check_kv_key(host)?;
-        let store = self.store(&self.hosts, KV_HOSTS).await?;
-        store
-            .purge(host)
-            .await
-            .map_err(|e| nats(&format!("deleting host {host}"), e))
-    }
-
-    /// Every live host record, ordered by host label (builder records are apart:
-    /// [`Bus::builders`]).
-    pub async fn hosts(&self) -> Result<Vec<HostRecord>> {
-        let store = self.store(&self.hosts, KV_HOSTS).await?;
-        list_json_where(store, |k| !build::is_builder_key(k)).await
-    }
-
-    /// The live host whose bridge serves `seat`, if any. A seat is served by a
-    /// bridge or interactively, never both (PROTO-6).
-    pub async fn bridge_host(&self, seat: &Seat) -> Result<Option<String>> {
-        Ok(self
-            .hosts()
-            .await?
-            .into_iter()
-            .find(|h| h.seats.iter().any(|s| &s.seat == seat))
-            .map(|h| h.host))
-    }
-
-    /// Write `HGL_TREES/<TreeRecord::key()>` (PROTO-13).
-    pub async fn tree_put(&self, rec: &TreeRecord) -> Result<()> {
-        let store = self.store(&self.trees, KV_TREES).await?;
-        put_json(store, &rec.key(), rec).await
-    }
-
-    /// Register `rec` without losing a fresher record a concurrent writer put under its key
-    /// (hgl-ai#51): a compare-and-set of `rec` merged with the record held
-    /// ([`TreeRecord::merge_held`]), retried on a lost race. Returns the record now held.
-    pub async fn tree_merge(&self, rec: &TreeRecord) -> Result<TreeRecord> {
-        let key = rec.key();
-        check_kv_key(&key)?;
-        let store = self.store(&self.trees, KV_TREES).await?;
-        for attempt in 0..APPEND_ATTEMPTS {
-            let entry = live_entry(store, &key).await?;
-            let held = entry
-                .as_ref()
-                .and_then(|e| serde_json::from_slice::<TreeRecord>(&e.value).ok());
-            let mut merged = rec.clone();
-            if let Some(h) = &held {
-                merged.merge_held(h);
-                if &merged == h {
-                    return Ok(merged);
-                }
-            }
-            let value: bytes::Bytes = serde_json::to_vec(&merged)
-                .map_err(|e| nats(&format!("encoding tree {key}"), e))?
-                .into();
-            let done = match &entry {
-                Some(e) => store
-                    .update(&key, value, e.revision)
-                    .await
-                    .map(drop)
-                    .map_err(|e| {
-                        (
-                            e.kind() == kv::UpdateErrorKind::WrongLastRevision,
-                            e.to_string(),
-                        )
-                    }),
-                None => store.create(&key, value).await.map(drop).map_err(|e| {
-                    (
-                        e.kind() == kv::CreateErrorKind::AlreadyExists,
-                        e.to_string(),
-                    )
-                }),
-            };
-            match done {
-                Ok(()) => return Ok(merged),
-                Err((true, _)) => tokio::time::sleep(backoff(attempt)).await,
-                Err((false, e)) => return Err(nats(&format!("writing tree {key}"), e)),
-            }
-        }
-        Err(BusError::Conflict { key, expected: 0 })
-    }
-
-    /// Deregister a tree by its key ([`TreeRecord::key`]). Deleting a missing key succeeds.
-    pub async fn tree_del(&self, key: &str) -> Result<()> {
-        check_kv_key(key)?;
-        let store = self.store(&self.trees, KV_TREES).await?;
-        store
-            .purge(key)
-            .await
-            .map_err(|e| nats(&format!("deleting tree {key}"), e))
-    }
-
-    /// Every registered tree, ordered by key.
-    pub async fn trees(&self) -> Result<Vec<TreeRecord>> {
-        let store = self.store(&self.trees, KV_TREES).await?;
-        list_json(store).await
-    }
-
-    /// Take the lease `name` for `holder` if nobody holds it (create-if-absent: of
-    /// concurrent callers on any host, one wins). Fails with [`BusError::Held`], naming
-    /// the holder, when it is held. The caller refreshes it well within the bucket's
-    /// `max_age` and releases it when done.
-    pub async fn lock_acquire(&self, name: &str, holder: &str) -> Result<Lease> {
-        check_kv_key(name)?;
-        let store = self.store(&self.locks, KV_LOCKS).await?;
-        let record = LockRecord {
-            holder: holder.to_string(),
-            acquired_at: utc_now_stamp(),
-        };
-        let value: bytes::Bytes = serde_json::to_vec(&record)
-            .map_err(|e| nats(&format!("encoding lease {name}"), e))?
-            .into();
-        match store.create(name, value.clone()).await {
-            Ok(revision) => Ok(Lease {
-                store: store.clone(),
-                name: name.to_string(),
-                record,
-                value,
-                revision,
-            }),
-            Err(e) if e.kind() == kv::CreateErrorKind::AlreadyExists => {
-                let held = live_entry(store, name)
-                    .await?
-                    .and_then(|e| serde_json::from_slice::<LockRecord>(&e.value).ok());
-                Err(BusError::Held {
-                    name: name.to_string(),
-                    holder: held
-                        .as_ref()
-                        .map_or_else(|| "another holder".to_string(), |r| r.holder.clone()),
-                    since: held.map_or_else(|| "just now".to_string(), |r| r.acquired_at),
-                })
-            }
-            Err(e) => Err(nats(&format!("taking lease {name}"), e)),
-        }
-    }
-
-    /// Take over the lease `name` from `stale`, a holder the caller knows is dead (a
-    /// compare-and-set at the revision it holds, so of concurrent callers one wins). Fails
-    /// with [`BusError::Held`] when someone other than `stale` holds it; a lease that went
-    /// in the meantime is taken as by [`Bus::lock_acquire`].
-    pub async fn lock_take_over(&self, name: &str, holder: &str, stale: &str) -> Result<Lease> {
-        check_kv_key(name)?;
-        let store = self.store(&self.locks, KV_LOCKS).await?;
-        let Some(entry) = live_entry(store, name).await? else {
-            return self.lock_acquire(name, holder).await;
-        };
-        let held = serde_json::from_slice::<LockRecord>(&entry.value).ok();
-        let held_by = |r: &Option<LockRecord>| BusError::Held {
-            name: name.to_string(),
-            holder: r
-                .as_ref()
-                .map_or_else(|| "another holder".to_string(), |r| r.holder.clone()),
-            since: r
-                .as_ref()
-                .map_or_else(|| "just now".to_string(), |r| r.acquired_at.clone()),
-        };
-        if held.as_ref().map(|r| r.holder.as_str()) != Some(stale) {
-            return Err(held_by(&held));
-        }
-        let record = LockRecord {
-            holder: holder.to_string(),
-            acquired_at: utc_now_stamp(),
-        };
-        let value: bytes::Bytes = serde_json::to_vec(&record)
-            .map_err(|e| nats(&format!("encoding lease {name}"), e))?
-            .into();
-        match store.update(name, value.clone(), entry.revision).await {
-            Ok(revision) => Ok(Lease {
-                store: store.clone(),
-                name: name.to_string(),
-                record,
-                value,
-                revision,
-            }),
-            Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {
-                let now = live_entry(store, name)
-                    .await?
-                    .and_then(|e| serde_json::from_slice::<LockRecord>(&e.value).ok());
-                Err(held_by(&now))
-            }
-            Err(e) => Err(nats(&format!("taking over lease {name}"), e)),
-        }
-    }
-
-    /// How long a lease in `HGL_LOCKS` lives without a refresh: the bucket's `max_age`.
-    pub async fn locks_max_age(&self) -> Result<Duration> {
-        let store = self.store(&self.locks, KV_LOCKS).await?;
-        let status = store
-            .status()
-            .await
-            .map_err(|e| nats(&format!("reading bucket {KV_LOCKS}"), e))?;
-        Ok(status.info.config.max_age)
-    }
-
-    /// Who holds the lease `name` now, if anyone.
-    pub async fn lock_get(&self, name: &str) -> Result<Option<LockRecord>> {
-        check_kv_key(name)?;
-        let store = self.store(&self.locks, KV_LOCKS).await?;
-        Ok(live_entry(store, name).await?.map(|e| {
-            serde_json::from_slice(&e.value).unwrap_or_else(|_| LockRecord {
-                holder: "another holder".into(),
-                acquired_at: "an unknown time".into(),
-            })
-        }))
-    }
-
-    /// The end of `task` for `seat` recorded in `HGL_ENDED`, if any (within the bucket's
-    /// `max_age`).
-    pub async fn ended_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<EndedRecord>> {
-        let key = ended_key(seat, task);
-        check_kv_key(&key)?;
-        let store = self.store(&self.ended, KV_ENDED).await?;
-        match live_entry(store, &key).await? {
-            Some(e) => serde_json::from_slice(&e.value)
-                .map(Some)
-                .map_err(|e| nats(&format!("reading ended task {key}"), e)),
-            None => Ok(None),
-        }
-    }
-
-    /// Record in `HGL_ENDED` that `task` ended for `seat` with the note at stream sequence
-    /// `seq` (compare-and-set: an end at a later sequence already recorded stands). Returns
-    /// the sequence recorded now.
-    pub async fn ended_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<u64> {
-        let key = ended_key(seat, task);
-        check_kv_key(&key)?;
-        let store = self.store(&self.ended, KV_ENDED).await?;
-        let record = EndedRecord {
-            seq,
-            ended_at: utc_now_stamp(),
-        };
-        let value: bytes::Bytes = serde_json::to_vec(&record)
-            .map_err(|e| nats(&format!("encoding ended task {key}"), e))?
-            .into();
-        for attempt in 0..APPEND_ATTEMPTS {
-            let entry = live_entry(store, &key).await?;
-            let held = entry
-                .as_ref()
-                .and_then(|e| serde_json::from_slice::<EndedRecord>(&e.value).ok());
-            if let Some(h) = held.filter(|h| h.seq >= seq) {
-                return Ok(h.seq);
-            }
-            let done = match &entry {
-                Some(e) => store
-                    .update(&key, value.clone(), e.revision)
-                    .await
-                    .map(drop)
-                    .map_err(|e| {
-                        (
-                            e.kind() == kv::UpdateErrorKind::WrongLastRevision,
-                            e.to_string(),
-                        )
-                    }),
-                None => store
-                    .create(&key, value.clone())
-                    .await
-                    .map(drop)
-                    .map_err(|e| {
-                        (
-                            e.kind() == kv::CreateErrorKind::AlreadyExists,
-                            e.to_string(),
-                        )
-                    }),
-            };
-            match done {
-                Ok(()) => return Ok(seq),
-                Err((true, _)) => tokio::time::sleep(backoff(attempt)).await,
-                Err((false, e)) => return Err(nats(&format!("recording ended task {key}"), e)),
-            }
-        }
-        Err(BusError::Conflict { key, expected: 0 })
     }
 
     async fn store<'a>(
@@ -1239,90 +711,29 @@ pub struct Inbox {
     seat: Seat,
     consumer: jetstream::consumer::PullConsumer,
     client: async_nats::Client,
+    startup: startup::Startup,
+}
+
+fn shadow_start(config: &jetstream::consumer::Config) -> Option<u64> {
+    config.metadata.get(SHADOW_START)?.parse().ok()
 }
 
 impl Inbox {
-    pub fn seat(&self) -> &Seat {
-        &self.seat
-    }
-
-    /// Wait up to `wait` for at least one note; return at most `max`.
-    /// A zero `wait` returns what is pending without waiting; `Duration::MAX`
-    /// waits without end. A malformed message is terminated and logged, never
-    /// returned.
-    pub async fn fetch(&mut self, max: usize, wait: Duration) -> Result<Vec<Delivery>> {
-        let mut out = Vec::new();
-        if max == 0 {
-            return Ok(out);
-        }
-        // `None`: no deadline.
-        let deadline = Instant::now().checked_add(wait);
-        loop {
-            let remaining = match deadline {
-                Some(d) => d.saturating_duration_since(Instant::now()),
-                None => MAX_PULL,
-            };
-            if remaining < MIN_PULL {
-                break;
-            }
-            // Hold one pull request open until a note arrives; a larger batch would
-            // keep waiting for more after the first.
-            let batch = self
-                .consumer
-                .batch()
-                .max_messages(1)
-                .expires(remaining.min(MAX_PULL))
-                .messages()
-                .await
-                .map_err(|e| nats(&format!("waiting on the inbox of {}", self.seat), e))?;
-            self.take(batch, &mut out).await?;
-            if !out.is_empty() {
-                break;
-            }
-        }
-        // Then whatever else is pending, without waiting.
-        while out.len() < max {
-            let remaining = max - out.len();
-            let batch = self
-                .consumer
-                .fetch()
-                .max_messages(remaining)
-                .messages()
-                .await
-                .map_err(|e| nats(&format!("reading the inbox of {}", self.seat), e))?;
-            if self.take(batch, &mut out).await? < remaining {
-                break;
-            }
-        }
-        Ok(out)
-    }
-
-    async fn take(&mut self, mut batch: pull::Batch, out: &mut Vec<Delivery>) -> Result<usize> {
-        let mut received = 0;
-        while let Some(m) = batch.next().await {
-            let msg = match m {
-                Ok(msg) => msg,
-                // Keep what already arrived; the caller sees an error only when nothing did.
-                Err(e) if !out.is_empty() => {
-                    tracing::warn!(seat = %self.seat, "inbox read stopped early: {e}");
-                    break;
-                }
-                Err(e) => return Err(nats(&format!("reading the inbox of {}", self.seat), e)),
-            };
-            received += 1;
-            if let Some(d) = self.accept(msg).await? {
-                out.push(d);
-            }
-        }
-        Ok(received)
-    }
-
     /// Turn one message into a delivery, skipping old broadcasts and terminating malformed notes.
     async fn accept(&self, msg: jetstream::Message) -> Result<Option<Delivery>> {
         let info = msg
             .info()
             .map_err(|e| nats("reading message metadata", e))?;
         let seq = info.stream_sequence;
+        if self.seat.is_screen()
+            && shadow_start(&self.consumer.cached_info().config).is_some_and(|start| seq <= start)
+            && self.consumer.cached_info().config.max_ack_pending == 1
+        {
+            msg.double_ack()
+                .await
+                .map_err(|e| nats("skipping pre-activation shadow intake", e))?;
+            return Ok(None);
+        }
         if broadcast_before(&msg, &info, self.consumer.cached_info().created) {
             msg.double_ack()
                 .await
@@ -1335,13 +746,22 @@ impl Inbox {
                 seq,
                 delivered,
                 note,
+                published_at: chrono::DateTime::from_timestamp(
+                    info.published.unix_timestamp(),
+                    info.published.nanosecond(),
+                )
+                .expect("JetStream timestamp is in range"),
                 handle: Some(Handle {
                     msg,
                     client: self.client.clone(),
                 }),
             })),
             Err(reason) => {
-                tracing::warn!(seat = %self.seat, seq, subject = %msg.subject, "terminating a malformed note: {reason}");
+                if self.seat.is_screen() {
+                    tracing::warn!(seq, "terminating malformed screen intake");
+                } else {
+                    tracing::warn!(seat = %self.seat, seq, subject = %msg.subject, "terminating a malformed note: {reason}");
+                }
                 msg.ack_with(AckKind::Term)
                     .await
                     .map_err(|e| nats("terminating a malformed note", e))?;
@@ -1358,9 +778,10 @@ impl Inbox {
 /// Collect a stream reader batch. Return whether it held any messages and how many were eligible.
 async fn take_read(
     mut batch: pull::Batch,
-    out: &mut Vec<StreamNote>,
+    out: &mut Vec<(StreamNote, Option<String>)>,
     last: &mut Option<u64>,
     broadcast_start: Option<OffsetDateTime>,
+    msg_id: Option<&str>,
 ) -> Result<(bool, usize)> {
     let mut received = false;
     let mut n = 0;
@@ -1376,8 +797,16 @@ async fn take_read(
         n += 1;
         let seq = info.stream_sequence;
         *last = Some(last.map_or(seq, |l| l.max(seq)));
+        let id = msg
+            .headers
+            .as_ref()
+            .and_then(|h| h.get(async_nats::header::NATS_MESSAGE_ID))
+            .map(|v| v.as_str().to_string());
+        if msg_id.is_some_and(|want| id.as_deref() != Some(want)) {
+            continue;
+        }
         match parse_note(msg.subject.as_str(), &msg.payload) {
-            Ok(note) => out.push(StreamNote { seq, note }),
+            Ok(note) => out.push((StreamNote { seq, note }, id)),
             Err(why) => tracing::debug!(seq, "skipping a malformed note: {why}"),
         }
     }
@@ -1403,6 +832,23 @@ fn broadcast_before(
         && msg.subject.as_str().rsplit_once('.') == Some((SUBJECT_PREFIX, BROADCAST))
 }
 
+/// Check that the finished envelope fits the note stream.
+pub fn check_note(note: &Note) -> Result<()> {
+    encode_note(note).map(|_| ())
+}
+
+fn encode_note(note: &Note) -> Result<Vec<u8>> {
+    note.validate()?;
+    let payload = serde_json::to_vec(note).map_err(|e| nats("encoding the note", e))?;
+    if payload.len() > MAX_NOTE_BYTES {
+        return Err(BusError::Nats(format!(
+            "the note is {} bytes encoded; the limit is {MAX_NOTE_BYTES}",
+            payload.len()
+        )));
+    }
+    Ok(payload)
+}
+
 /// Parse and check one inbox payload; the error says why it is rejected. The subject is
 /// the one the hub stored it under, which only a publisher allowed on it can choose: a note
 /// with sender `owner` is accepted only from `hgl.notes.owner.<recipient>`, and a note
@@ -1417,6 +863,13 @@ fn parse_note(subject: &str, payload: &[u8]) -> std::result::Result<Note, String
     let note: Note = serde_json::from_slice(payload).map_err(|e| format!("not a note: {e}"))?;
     note.validate().map_err(|e| e.to_string())?;
     if subject != note.subject() {
+        if note.sender.is_screen() || subject == note.recipient.screen_subject() {
+            return Err(format!(
+                "sender {} on {subject}: screen notes require sender screen on {}",
+                note.sender,
+                note.recipient.screen_subject()
+            ));
+        }
         if note.sender.is_owner() || subject == note.recipient.owner_subject() {
             return Err(format!(
                 "sender {} on {subject}: owner notes come only from the console on {}",
@@ -1443,66 +896,8 @@ pub struct Delivery {
     /// How many times JetStream has delivered it, this one included.
     pub delivered: u64,
     pub note: Note,
+    pub published_at: chrono::DateTime<chrono::Utc>,
     handle: Option<Handle>,
-}
-
-impl Delivery {
-    /// A delivery not bound to the hub, for tests of code that consumes deliveries.
-    /// Its `ack`, `nak`, `in_progress` and `term` succeed and do nothing.
-    pub fn detached(seq: u64, delivered: u64, note: Note) -> Delivery {
-        Delivery {
-            seq,
-            delivered,
-            note,
-            handle: None,
-        }
-    }
-
-    /// Acknowledge, and wait for the hub to confirm it.
-    pub async fn ack(&self) -> Result<()> {
-        match &self.handle {
-            Some(h) => h
-                .msg
-                .double_ack()
-                .await
-                .map_err(|e| nats(&format!("acknowledging note {}", self.seq), e)),
-            None => Ok(()),
-        }
-    }
-
-    /// Ask for redelivery after `delay` (zero: at once). Counts toward `max_deliver`.
-    pub async fn nak(&self, delay: Duration) -> Result<()> {
-        let kind = if delay.is_zero() {
-            AckKind::Nak(None)
-        } else {
-            AckKind::Nak(Some(delay))
-        };
-        self.signal(kind, "returning").await
-    }
-
-    /// Restart the `ack_wait` timer while work on the note continues (PROTO-8).
-    pub async fn in_progress(&self) -> Result<()> {
-        self.signal(AckKind::Progress, "extending").await
-    }
-
-    /// Stop redelivery without acknowledging (a note that can never be handled).
-    pub async fn term(&self) -> Result<()> {
-        self.signal(AckKind::Term, "terminating").await
-    }
-
-    async fn signal(&self, kind: AckKind, what: &str) -> Result<()> {
-        let Some(h) = &self.handle else { return Ok(()) };
-        let ctx = || format!("{what} note {}", self.seq);
-        h.msg.ack_with(kind).await.map_err(|e| nats(&ctx(), e))?;
-        // Bounded: a hub that does not answer must not hold the caller.
-        match tokio::time::timeout(SIGNAL_WAIT, h.client.flush()).await {
-            Ok(r) => r.map_err(|e| nats(&ctx(), e)),
-            Err(_) => Err(BusError::Nats(format!(
-                "{}: the hub did not answer within {SIGNAL_WAIT:?}",
-                ctx()
-            ))),
-        }
-    }
 }
 
 /// A lease in `HGL_LOCKS`, from [`Bus::lock_acquire`]. Dropping it releases nothing:
@@ -1516,53 +911,34 @@ pub struct Lease {
 }
 
 impl Lease {
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub fn record(&self) -> &LockRecord {
-        &self.record
-    }
-
-    /// The revision of the lease's last write.
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    /// Write the lease again at its revision (compare-and-set), so it lives another
-    /// `max_age`. Fails with [`BusError::LeaseLost`] when it expired or was taken.
-    pub async fn refresh(&mut self) -> Result<()> {
-        match self
-            .store
-            .update(&self.name, self.value.clone(), self.revision)
-            .await
-        {
-            Ok(revision) => {
-                self.revision = revision;
-                Ok(())
-            }
-            Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {
-                Err(BusError::LeaseLost {
-                    name: self.name.clone(),
-                })
-            }
-            Err(e) => Err(nats(&format!("refreshing lease {}", self.name), e)),
+    fn lost(&self) -> BusError {
+        BusError::LeaseLost {
+            name: self.name.clone(),
         }
     }
+}
 
-    /// Delete the lease if it is still at our revision. `false`: it was no longer ours
-    /// (it expired, and perhaps another holder took it), so nothing was deleted.
-    pub async fn release(self) -> Result<bool> {
-        match self
-            .store
-            .purge_expect_revision(&self.name, Some(self.revision))
-            .await
-        {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => Ok(false),
-            Err(e) => Err(nats(&format!("releasing lease {}", self.name), e)),
-        }
-    }
+/// A fresh lease token: 32 hex digits, unique per acquisition. From the standard
+/// library's randomly keyed hasher (seeded by the OS once per process) over the clock,
+/// the process and a counter, so it needs no random device of its own.
+fn lease_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let half = |salt: u64| {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(salt);
+        h.write_u64(n);
+        h.write_u128(t);
+        h.write_u32(std::process::id());
+        h.finish()
+    };
+    format!("{:016x}{:016x}", half(0), half(1))
 }
 
 /// The latest value of `key`, unless it was deleted.
@@ -1586,25 +962,17 @@ async fn put_json<T: Serialize>(store: &kv::Store, key: &str, rec: &T) -> Result
 
 /// Every live value of a JSON bucket, ordered by key. A value that does not
 /// parse is logged and skipped.
-async fn list_json<T: DeserializeOwned>(store: &kv::Store) -> Result<Vec<T>> {
-    list_json_where(store, |_| true).await
+async fn list_json<T: DeserializeOwned>(bus: &Bus, store: &kv::Store) -> Result<Vec<T>> {
+    list_json_where(bus, store, |_| true).await
 }
 
 /// [`list_json`] of the keys `keep` accepts.
 async fn list_json_where<T: DeserializeOwned>(
+    bus: &Bus,
     store: &kv::Store,
     keep: impl Fn(&str) -> bool,
 ) -> Result<Vec<T>> {
-    let mut keys = store.keys().await.map_err(|e| nats("listing keys", e))?;
-    let mut names = Vec::new();
-    while let Some(k) = keys.next().await {
-        let k = k.map_err(|e| nats("listing keys", e))?;
-        if keep(&k) {
-            names.push(k);
-        }
-    }
-    names.sort();
-    names.dedup();
+    let names = keys(bus, store, keep).await?;
     let mut out = Vec::with_capacity(names.len());
     for key in names {
         let Some(e) = live_entry(store, &key).await? else {
@@ -1656,6 +1024,15 @@ fn check_kv_key(key: &str) -> Result<()> {
 
 fn nats(what: &str, e: impl std::fmt::Display) -> BusError {
     BusError::Nats(format!("{what}: {e}"))
+}
+
+/// A consumer delete refused because the consumer is gone (JetStream 10014).
+fn consumer_gone(e: &async_nats::jetstream::stream::ConsumerError) -> bool {
+    matches!(
+        e.kind(),
+        async_nats::jetstream::stream::ConsumerErrorKind::JetStream(j)
+            if j.error_code() == async_nats::jetstream::ErrorCode::CONSUMER_NOT_FOUND
+    )
 }
 
 /// A lookup error, with a hint when the stream or bucket was never provisioned.

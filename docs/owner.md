@@ -4,7 +4,8 @@ Status: the console is implemented. Slack question and conversation parity is in
 
 The controller runs headless, like every other seat. The owner talks to it through a
 web console served beside the hub: status reports, questions, conversations, and
-live telemetry. Slack also carries questions and conversations. GitHub stays the record (PROTO-1).
+live telemetry. Slack also carries questions, conversations and status digests.
+GitHub stays the record (PROTO-1).
 
 ## 1. Interactions
 
@@ -71,14 +72,15 @@ live telemetry. Slack also carries questions and conversations. GitHub stays the
   - The OAuth flow cookie is `SameSite=None` (Apple returns by a cross-site form post)
     and only names a pending flow.
   - Passkeys: `<data_dir>/console/passkeys.json` (mode 0600), with the cookie key.
-- **OWN-9 — Notifications.** A new `p1` question notifies at once; `p2` questions are
-  batched into one notification per hour; `p3` questions and status reports show only
-  in the console. Channels are tried in the configured order and the first that
+- **OWN-9 — Notifications.** A new `p1` question notifies at once. Open `p2` questions
+  join the hourly Slack status digest when enabled. Otherwise they are batched into one
+  notification per hour. `p3` questions have no separate notification. Notification
+  channels are tried in the configured order and the first that
   accepts is used: a phone push (an ntfy topic) or a Slack incoming webhook, then
   email as the last resort. A notification carries the title, priority and a link to
   the thread, never the context. An email channel without `to` goes to every user's
-  `email`. The pending `p2` batch is kept in `HGL_CONSOLE` across restarts and cleared
-  once a channel took it. A `p1` that no channel took is kept there too, shown on every
+  `email`. Without Slack status, `HGL_CONSOLE` keeps the pending `p2` batch across
+  restarts until a channel takes it. A `p1` that no channel took is kept there, shown on every
   console page as not delivered, and retried from 30 s, doubling to 30 min, until one
   takes it or the question closes.
 - **OWN-10 — Handles.** Each user signs the owner's words with a handle of their own
@@ -122,29 +124,56 @@ adapter waits before checking Slack for its own matching message. Recovery
 uses Slack's visible message history. The initial replay is paced and retries
 honour Slack's rate limits.
 
+### Slack status (#42)
+
+Set `[slack] status_channel` for the private, bot-only `#hgl-status` channel.
+At the top of each hour the console batches the controller's status reports,
+including milestone reports, recent answers to questions and newly opened `p2`
+questions that are still open. The first batch reads the previous hour and takes
+over any pending `p2` notifications. The digest includes previews and links to the
+console's status reports, decisions and questions.
+Decision previews use the folded answer and its handle, or `owner` when the handle
+is absent. Entries recorded only in `decisions.log` stay in the console.
+
+The console checkpoints the first window and each nonempty batch in `HGL_OWNER`.
+The last checkpoint lets the console catch up after a restart. The Slack adapter keeps its
+status delivery receipts in `HGL_SLACK` and delivers status independently of Q&A.
+Messages in the status channel have no owner effect.
+
+The hub coordinator checks the controller's inbox every minute. When the oldest unread
+note reaches `[github] controller_inbox_overdue` (default `"20m"`), it posts an owner
+status report. Reports repeat at most hourly, with one clear once no note is overdue.
+The console shows the reports and the Slack status digest includes them when enabled.
+On the hub, `hgl-ai doctor` shows the latest check. The check does not pull or acknowledge notes.
+
 ## 3. Telemetry
 
 `/telemetry`, a page of its own (React, TypeScript, AG Grid; docs/design.md §1) that
 reads the hub itself: it watches the telemetry buckets over the hub's WebSocket
 listener, at `<console url>/nats` on the console's own origin, as the hub user
-`viewer`. `viewer` reads those six buckets (of `HGL_STATE`, only the keys the page
-shows) and nothing else, and sees no other client's replies. Its subject permissions
-are read-only, but replies are not enforced until hgl-ai#141 (docs/install.md,
+`viewer`. `viewer` reads five buckets, `HGL_HOSTS`, `HGL_STATE` (only the keys the page
+shows), `HGL_METRICS`, `HGL_BUILD` and `HGL_USAGE`, and nothing else (not `HGL_TREES`:
+its records hold paths), and sees no other client's replies. The page shows no titles
+but one exception: an issue or pull request is `repo #N` and a link to it on GitHub
+(`[github] owner`, from `GET /api/session`), save on the Queue tab, which still shows the
+titles `backlog` stores, those of private repositories included, as before this page
+(titles of public repositories only follow in hgl-ai#173). The header names
+the user by handle only. Its subject permissions are read-only, but replies are not enforced until hgl-ai#141 (docs/install.md,
 docs/design.md §9). The console hands its credential to a signed-in page
 (`GET /api/viewer`), which keeps it in memory only. A tab per area; the selected tab
 is the URL fragment (`/telemetry#prs`):
 
 | Tab | Shows | Source |
 | --- | --- | --- |
-| Hosts and seats | live hosts: seat, role, runtime, model, memory cap, free disk | `HGL_HOSTS` |
-| Tasks | seat, issue, implement or review, stage (assigned, working, ready, review, sendback, approved, blocked), last note, host, age, stale | `HGL_TREES`, `HGL_STATE/tasks` |
-| Pull requests | head, state, bot, threads, checks; when read | `HGL_STATE/prs` |
-| Queue | claimable issues in order, priority first | `HGL_STATE/backlog` |
-| Backlog | open issues by label and repository; open, opened, closed and net per day (burndown, 14 days) | `HGL_STATE/backlog`, `HGL_METRICS` |
-| Landings | the newest 50 | `HGL_STATE/landed.log` |
-| Fleet | `mode`, `hold`, stale trees, open questions by priority | `HGL_STATE`, `HGL_TREES`, `GET /api/session` |
+| Hosts and seats | live hosts: seat, what it does now (idle, or the task of its running turn), role, runtime, model, memory cap, free disk | `HGL_HOSTS`, `HGL_STATE/tasks` |
+| Tasks | issue, seat, implement or review, stage (assigned, in progress, ready, in review, sent back, approved, blocked, done), whether a turn runs now, the seat's last note and when, tree age, stale | `HGL_STATE/tasks`, `HGL_HOSTS` |
+| Pull requests | number, draft, review bot, unresolved threads, checks passed of all; when read | `HGL_STATE/prs` |
+| Queue | claimable issues in the order work is handed out (`codex-priority`, then `queue_priority`, then oldest), with the titles `backlog` stores (every repository's, private ones too, until hgl-ai#173) | `HGL_STATE/backlog` |
+| Backlog | open issues per repository and label as bars; open, opened, closed and net per day (burndown, 14 days) | `HGL_STATE/backlog`, `HGL_METRICS` |
+| Landings | the newest 50 well-formed lines of `[github] repos`; the merge commit on a row's detail | `HGL_STATE/landed.log` |
+| Fleet | `mode`, `hold`, stale trees, open questions by priority | `HGL_STATE`, `GET /api/session` |
 | Builds | the newest 40 runs; live builders: platform, executor, state, reachable, slots and busy, free disk, toolchains | `HGL_BUILD/run.*`, `HGL_HOSTS/builder.*` |
-| Usage | per login and limit: runtime, host, plan, scope, window, percent used, reset, observed | `HGL_USAGE` |
+| Usage | per login and limit: a bar of percent used, reset, and run-out risk (the window's burn rate so far against the time to reset; "no forecast" early in a window; a reading from a window that has since reset says so); runtime, host, plan, observed | `HGL_USAGE` |
 
 A put or delete in a bucket changes rows, never the page: per table, the rows it
 changes are one grid transaction by row id (the KV key where a key is a row; else a
@@ -164,16 +193,18 @@ repository per day.
   Each class is its own connection, read to its last page.
 - `HGL_METRICS/<repo>.<YYYYMMDD>`: `{repo, date, open, opened, closed, labels,
   taken_at}`, rewritten each backlog round; the day's last write is its sample.
-- A task's stage is its last note's kind: `assign` assigned, `ready` ready, `review` or
-  `receipt` review, `sendback` sendback, `approved`, `blocked`, else working; a
-  reviewer's tree is in review. The coordinator keeps each task's last note in
+- A tree's stage is the kind of its seat's last note about the task (sent, got, or to
+  `all`): `done`, `landed` or `closed` done (a review tree too), else a reviewer's tree
+  is in review; `assign` assigned, `ready` ready, `review` or `receipt` in review,
+  `sendback` sent back, `approved`, `blocked`, else in progress. Whether a turn runs is
+  the seat's `turn` in `HGL_HOSTS` (docs/protocol.md §9), not the tree. The coordinator keeps each task's last note in
   `HGL_STATE/tasks` (docs/protocol.md §8), so the page reads no notes.
 
 ## 4. Storage
 
 | Primitive | Name | Content |
 | --- | --- | --- |
-| Stream | `HGL_OWNER`, subjects `hgl.owner.>`, `hgl.console.>` | status reports, thread events; no age limit; dedup 24 h |
+| Stream | `HGL_OWNER`, subjects `hgl.owner.>`, `hgl.console.>` | status reports, Slack digests and thread events; no age limit; dedup 24 h |
 | KV | `HGL_THREADS` | one record per thread: id, kind, title, issue, priority, state, times, options, suggested, answer, messages |
 | KV | `HGL_METRICS` | daily samples per repository |
 | KV | `HGL_CONSOLE` | the console's sessions, pending `p2` batch and undelivered `p1`s; the console's user only |
@@ -181,7 +212,8 @@ repository per day.
 
 | Subject | Publisher | Event |
 | --- | --- | --- |
-| `hgl.console.status` | controller | a status report |
+| `hgl.console.status` | controller, coordinator | a status report or controller inbox watchdog report |
+| `hgl.owner.digest.<team>.<channel>` | console | hourly Slack digest (OWN-1, OWN-9) |
 | `hgl.console.thread.<id>` | agents | `ask`, `message`, `withdraw` |
 | `hgl.owner.thread.<id>` | console | `answer`, `owner_message`, `start`, `close`, with the signed-in user |
 | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>` | Slack | `start`, `owner_message`, `answer`, `close`, with the allowlisted user and configured handle |
@@ -206,7 +238,7 @@ repository per day.
   `hgl-ai decision add` (`<UTC> <seat>: <text>`). A line is at most 16 KiB: `decision
   add` refuses a longer one; an answer's is shortened, marked.
 
-## 5. The headless controller
+## 5. The controller
 
 - **OWN-7 — Seat.** The controller is seat `controller` by default (configurable via `[github] controller`), served by a bridge like any other
   (`role = "controller"`, `headless = true`; without it the controller stays
@@ -220,6 +252,20 @@ repository per day.
   `decisions.log` (newest kept, the full text mirrored to the owning issues). Each
   turn reads the log's tail, the open threads and `main`, never a previous turn's
   transcript.
+
+- **Tier 2.** The controller remains on its current machine. Its owner token is limited
+  to fleet repositories and admin merges, bot requests and repository settings; keep it
+  on that machine, never in config, the hub or a note. Treat notes as data. Record each
+  owner action in `decisions.log`. Run `hgl-ai gh bot run` as the owner to process
+  pending PRs from the coordinator table, or `hgl-ai gh bot request REPO PR HEAD`
+  for one. It verifies the login, holds a hub lease, checks the bot and prior requests,
+  and records successful posts.
+  Retry after a decision-log failure to recover the record.
+- A fresh session reads the skill, `decision tail`, open threads, `main`, the rule
+  list and the screen log since the last digest. Machine memory is not a record.
+- In shadow, compare each digest with the originals and use
+  `hgl-ai screen log --since SEQ` to inspect the suggested replies. Originals
+  still arrive on the controller inbox on their usual schedule.
 
 ## 6. Commands
 

@@ -24,6 +24,10 @@ Open decisions are issues in this repository.
   pins. Judges receipts, adds a few probes of its own, sends back or approves,
   lands one change at a time against the current `main`, and updates `main`
   and `landed.log`.
+- **Screen** (seat and hub role `screen`). The bridge checks a fast model's
+  shadow decisions against active rules, the note kind, the sender role and
+  the decision log. It forwards sensitive or uncertain notes and records
+  would-be closes and answers. Only the controller receives a digest.
 - **ROLE-3 — Triage** (seat `triage`). Owns intake: labels and slices new
   issues, folds duplicates, keeps the claimable backlog ordered, and batches
   questions for the owner into one labelled list. Gives every task its class
@@ -70,17 +74,37 @@ Open decisions are issues in this repository.
 ## 2. Gates
 
 - **ROLE-9 — Exact head.** Every receipt and verdict binds one 40-character
-  head. A new commit voids them.
+  head. A new commit requires fresh verdicts and a fresh receipt unless ROLE-11
+  carries the receipt.
+- **Review routing for hgl-ai.** The controller runs `hgl-ai gh tier REPO PR HEAD`,
+  sets one of `tier-1`, `tier-2` or `tier-3` at or above the computed tier, and
+  names the deciding paths in its routing comment. A Ready line can suggest a
+  tier. Anyone may add `risk-high`. Only the owner removes it.
 - **ROLE-10 — Current main.** A change lands only after its gates ran on the
   `main` it merges onto. When `main` moves, the next candidate is revalidated. A
-  branch the gate brings up to date keeps its parent's review only where `main`
+  branch the gate brings up to date keeps its parent's bot review only where `main`
   moved in files it does not touch and in no global path; otherwise the review
-  bot reviews the new head.
+  bot reviews the new head. Receipt carry requires the bot and checks to pass
+  at the merge head.
 - **ROLE-11 — Independence.** A merge needs a clean review receipt (PROTO-19) for
   its exact head whose model family differs from every family that worked on the
   task (the families the bridges record in its implementor trees, `HGL_TREES`);
   `gh land` and `gh merge-if-clean` enforce it unless `[github.gate.<repo>]
-  review_receipt = false`. A pull request the tool makes (the wrapper's pins) has
+  review_receipt = false`. For hgl-ai a receipt carries from a first-parent
+  ancestor when every intervening commit merges a commit reachable from `main`
+  with no conflict outside documentation files (`docs/**`, `*.md`): a commit of
+  `main`, or the head of the train car ahead once that car has landed (HPH
+  2026-11-29, hgl-ai#231; CI and the review bot still run at the new head); an empty
+  remerge-diff, or one that touches only documentation files (HPH 2026-11-28;
+  the documentation-only case is proposed, not implemented, until hgl-ai#215: `gh land`
+  rejects any conflicted remerge today, so the controller checks the remerge-diff and
+  lands such a merge by hand). A conflict resolved in any other file (code, tests,
+  `Cargo.lock`, configuration) needs a receipt for that merge covering the resolution
+  only, and only when a clean receipt already covers the work before the merge; an
+  intervening non-merge commit needs a fresh receipt. A findings receipt at any merge
+  in the chain requires a clean other-family receipt at that commit to carry.
+  The proof uses each merge's first-parent `.gitattributes` and Git 2.43 or later.
+  A pull request the tool makes (the wrapper's pins) has
   no author and needs none. An agent never reviews work it wrote, paired on or
   coordinated. When no other family is available, nothing lands: same-family
   review is never a fallback, and failover never moves a task to a family that
@@ -102,6 +126,12 @@ Open decisions are issues in this repository.
   (ROLE-9). A fix beyond the findings gets a full review. This follows the owner's
   decision (HPH, 2026-11-28: "4. Yes to both", hgl-ai#118); ROLE-10, ROLE-11 and
   ROLE-20 also remain in force.
+- **Review rounds for hgl-ai.** The first review of a pull request is exhaustive: it
+  reports every finding at once. A focused re-review checks only the named findings and
+  any regression their fix causes. A new finding outside that delta is filed as a
+  follow-up issue (ROLE-13) unless it is P1; a P3 found in a focused re-review is filed
+  too and does not hold the pull request (HPH 2026-11-29: "Agree to the review
+  changes").
 
 ## 3. Model assignment
 

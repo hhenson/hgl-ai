@@ -13,7 +13,6 @@ pub mod stale;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use hgl_ai_config::{Config, Github};
 use hgl_ai_proto::{Seat, TaskKey, TreeRecord};
@@ -65,6 +64,9 @@ impl TreeError {
 pub type Result<T> = std::result::Result<T, TreeError>;
 
 pub const TASK_FILE: &str = "task.json";
+/// The record of a tree whose removal began: no longer a tree to reuse (its checkout may be
+/// gone), kept until the removal finishes so a retry knows the branch to delete.
+pub const REMOVING_FILE: &str = "task.removing.json";
 /// Identity of the bridge's own merge commit in a review tree.
 const MERGE_IDENTITY: [&str; 6] = [
     "-c",
@@ -160,8 +162,9 @@ impl TaskFile {
 /// What to create.
 #[derive(Debug, Clone)]
 pub enum Create {
-    /// An implementor tree from `base` (default `main`). A pushed or local
-    /// `<prefix>q<issue>-*` branch is resumed whatever its slug; a new one is
+    /// An implementor tree at the task head fetched from origin, else at `base` (default
+    /// `main`): nothing local chooses the commit (TREE-START, hgl-ai#89). A pushed or local
+    /// `<prefix>q<issue>-*` branch names it whatever its slug; a new one is
     /// `<prefix>q<issue>-<slug>` of the issue's title ([`Trees::create_for`]), else of
     /// `title`, the note's first line ([`slug::note_slug`]).
     Implement { title: String, base: Option<String> },
@@ -191,7 +194,11 @@ pub struct Created {
 pub struct Removed {
     pub key: String,
     pub dir: PathBuf,
+    /// The task's branch (its name on the remote).
     pub branch: Option<String>,
+    /// The local branch deleted with it: the task's branch, or the tree's own
+    /// `<branch>@<seat>` when it had one.
+    pub local_branch: Option<String>,
     pub freed_bytes: u64,
     /// Patch of uncommitted changes and unpushed commits, when there were any.
     pub salvage: Option<PathBuf>,
@@ -239,9 +246,7 @@ pub struct Trees {
     layout: Layout,
     host: String,
     github: Github,
-    git: Git,
-    /// Serialises git work on the shared clones within this process.
-    lock: Mutex<()>,
+    git: git::TreeGit,
 }
 
 impl Trees {
@@ -255,12 +260,12 @@ impl Trees {
     }
 
     pub fn with(layout: Layout, host: &str, github: &Github, git: Git) -> Self {
+        let clones = layout.root().join("clones");
         Trees {
             layout,
             host: host.to_string(),
             github: github.clone(),
-            git,
-            lock: Mutex::new(()),
+            git: git::TreeGit { git, clones },
         }
     }
 
@@ -273,7 +278,7 @@ impl Trees {
     }
 
     pub fn git(&self) -> &Git {
-        &self.git
+        &self.git.git
     }
 
     /// The task directory, if it holds a tree.
@@ -322,6 +327,7 @@ impl Trees {
     ) -> Result<Created> {
         let review = matches!(what, Create::Review { .. });
         let dir = self.layout.task_dir(seat, task, review)?;
+        let _guard = self.lock_clone(&task.repo)?;
         if dir.join(TASK_FILE).is_file() {
             if review {
                 return Err(TreeError::Exists(dir));
@@ -337,8 +343,14 @@ impl Trees {
                 reused: true,
             });
         }
-        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let clone = self.ensure_clone(&task.repo)?;
+        if dir.join(REMOVING_FILE).is_file() {
+            // A removal that stopped part way (hgl-ai#89): the directory is no tree, and its
+            // removal is finished first. Refused again, nothing is made.
+            let dir = self.layout.confine_existing(&dir)?;
+            self.remove_locked(seat, task, review, &dir)
+                .map_err(|e| TreeError::Invalid(format!("finishing an earlier removal: {e}")))?;
+        }
         if std::fs::symlink_metadata(&dir).is_ok() {
             // A partial tree from an interrupted create.
             self.remove_dir(&dir)?;
@@ -421,92 +433,68 @@ impl Trees {
                 None => from_note,
             },
         };
-        let local = locals.contains(&branch);
         let base_ref = self.resolve_base(clone, base)?;
-        let src_os = src.as_os_str();
-        let other = if local {
-            self.checked_out_at(clone, &branch)?
-        } else {
-            None
-        };
-        let mut local_branch = None;
-        if let Some(other) = other {
-            // Another tree of this host has the branch checked out (the task moved to this
-            // seat, ROLE-15): this one takes a local branch of its own, so neither moves the
-            // other's HEAD (hgl-ai#55). It starts from the pushed branch when that has the
-            // other's commits, else from the other's (its unpushed work follows), and pushes
-            // to the task's branch.
-            let own = format!("{branch}@{seat}");
-            tracing::info!(%branch, %own, other = %other.display(), "the branch is checked out in another tree of this host; taking a local branch of its own");
-            if !locals.contains(&own) {
-                let tracking = format!("refs/remotes/origin/{branch}");
-                let pushed = on_remote.is_some()
-                    && self.has_commit(clone, &tracking)?
-                    && self
-                        .git
-                        .check(clone, ["merge-base", "--is-ancestor", &branch, &tracking])?;
-                let from = if pushed {
-                    tracking.as_str()
-                } else {
-                    branch.as_str()
-                };
-                self.git.run(clone, ["branch", "--no-track", &own, from])?;
-                if on_remote.is_some() {
-                    self.git.run(
-                        clone,
-                        [
-                            "branch",
-                            &format!("--set-upstream-to=origin/{branch}"),
-                            &own,
-                        ],
-                    )?;
-                }
-            }
-            self.git.run(
-                clone,
-                ["worktree".as_ref(), "add".as_ref(), src_os, own.as_ref()],
-            )?;
-            local_branch = Some(own);
-        } else if local {
-            self.git.run(
-                clone,
-                ["worktree".as_ref(), "add".as_ref(), src_os, branch.as_ref()],
-            )?;
-        } else if on_remote.is_some() {
-            // A sendback or a resumed task: continue the pushed branch.
-            let tracking = format!("origin/{branch}");
+        // TREE-START (hgl-ai#89): the tree starts at the task head fetched now, else at the
+        // base. Local state names its ref only: `<branch>`, or `<branch>@<seat>` while a live
+        // tree of this host has that (hgl-ai#55), so neither moves the other's HEAD.
+        let tracking = format!("refs/remotes/origin/{branch}");
+        let from = if on_remote.is_some() {
+            // A fetch that fails fails the create: the note is held (hgl-ai#89).
             self.git.run(
                 clone,
                 [
                     "fetch",
                     "--quiet",
                     "origin",
-                    &format!("+refs/heads/{branch}:refs/remotes/{tracking}"),
+                    &format!("+refs/heads/{branch}:{tracking}"),
                 ],
             )?;
-            let args: [&std::ffi::OsStr; 7] = [
-                "worktree".as_ref(),
-                "add".as_ref(),
-                "--track".as_ref(),
-                "-b".as_ref(),
-                branch.as_ref(),
-                src_os,
-                tracking.as_ref(),
-            ];
-            self.git.run(clone, args)?;
+            tracking.as_str()
         } else {
-            // `--no-track`, so a plain `git push` never targets the base branch.
-            let args: [&std::ffi::OsStr; 7] = [
-                "worktree".as_ref(),
-                "add".as_ref(),
-                "--no-track".as_ref(),
-                "-b".as_ref(),
-                branch.as_ref(),
-                src_os,
-                base_ref.as_ref(),
-            ];
-            self.git.run(clone, args)?;
+            base_ref.as_str()
+        };
+        let own = match self.live_tree_of(clone, &task.repo, &branch, None)? {
+            Some(other) => {
+                let own = format!("{branch}@{seat}");
+                tracing::info!(%branch, %own, other = %other.display(), "the branch is another live tree's; taking a local branch of its own");
+                own
+            }
+            None => branch.clone(),
+        };
+        let own_ref = format!("refs/heads/{own}");
+        if self.has_ref(clone, &own_ref)? {
+            // A leftover ref, never adopted: what only it has is salvaged first (keyed by
+            // its tip, so a retry writes nothing new), then `-B` sets it to `from` in the
+            // step that makes the checkout. A held ref fails that step alone.
+            self.save(
+                clone,
+                seat,
+                task,
+                Saved {
+                    what: &format!("leftover branch {own}"),
+                    tips: &[own_ref],
+                    made: None,
+                    diff: None,
+                },
+            )?;
         }
+        let track = if on_remote.is_some() {
+            "--track"
+        } else {
+            // So a plain `git push` never targets the base branch.
+            "--no-track"
+        };
+        let args: [&std::ffi::OsStr; 7] = [
+            "worktree".as_ref(),
+            "add".as_ref(),
+            track.as_ref(),
+            "-B".as_ref(),
+            own.as_ref(),
+            src.as_os_str(),
+            from.as_ref(),
+        ];
+        self.git.run(clone, args)?;
+        let local_branch = (own != branch).then_some(own);
         let start = self.rev(&src, "HEAD")?;
         let main = self.rev(clone, &base_ref).ok();
         Ok(TaskFile {
@@ -625,59 +613,145 @@ impl Trees {
         if std::fs::symlink_metadata(&dir).is_err() {
             return Ok(None);
         }
+        self.layout.confine_existing(&dir)?;
+        let _guard = self.lock_clone(&task.repo)?;
+        if std::fs::symlink_metadata(&dir).is_err() {
+            return Ok(None);
+        }
         let dir = self.layout.confine_existing(&dir)?;
-        let file = read_task(&dir).ok();
+        self.remove_locked(seat, task, review, &dir)
+    }
+
+    /// [`Trees::remove`] under the clone's lock, of the confined `dir`. It may resume one
+    /// interrupted earlier (only [`REMOVING_FILE`] left): the salvage was written then.
+    fn remove_locked(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        review: bool,
+        dir: &Path,
+    ) -> Result<Option<Removed>> {
+        let dir = dir.to_path_buf();
+        let record = dir.join(TASK_FILE);
+        let removing = dir.join(REMOVING_FILE);
+        let resumed = !record.is_file() && removing.is_file();
+        let file = read_task(&dir).or_else(|_| read_task_file(&removing)).ok();
         let freed_bytes = dir_size(&dir);
         let src = dir.join("src");
         let clone = self
             .layout
             .clone_dir(&task.repo)
             .ok()
-            .filter(|c| c.is_dir());
-        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            .filter(|c| c.join("HEAD").is_file());
         let mut salvage = None;
-        if src.join(".git").exists() {
+        let checkout = src.join(".git").exists();
+        // The recorded local branch goes with the tree unless another live tree has it now
+        // (checked out, or named in its `task.json`): it took it over after an interrupted
+        // removal (hgl-ai#89), and keeps it.
+        let local = file.as_ref().and_then(|f| f.local()).map(str::to_string);
+        let taken = match (&clone, &local) {
+            (Some(c), Some(b)) => self.live_tree_of(c, &task.repo, b, Some(&dir))?,
+            _ => None,
+        };
+        let deleted = local.as_ref().filter(|_| taken.is_none());
+        if !resumed {
             // A git killed with the turn may have left its lock; salvage reads through an
-            // index of its own either way.
-            clear_stale_index_lock(&src);
-            salvage = self.salvage(&src, seat, task, file.as_ref(), &dir)?;
-            if let Some(clone) = &clone {
-                let args: [&std::ffi::OsStr; 4] = [
-                    "worktree".as_ref(),
-                    "remove".as_ref(),
-                    "--force".as_ref(),
-                    src.as_os_str(),
-                ];
-                let _ = self.git.output(clone, args)?;
+            // index of its own either way. Its `HEAD` and the branch it deletes, detached
+            // or not: every commit origin lacks.
+            let tips: Vec<String> = deleted.iter().map(|b| format!("refs/heads/{b}")).collect();
+            if checkout && self.git.checkout_git_dir(&src)?.is_some() {
+                clear_stale_index_lock(&src);
+                let made = file.as_ref().map(|f| f.start.as_str());
+                salvage = self.salvage_tree(&src, seat, task, &dir, &tips, made)?;
+            } else if let Some(c) = &clone {
+                if checkout {
+                    tracing::warn!(src = %src.display(), "worktree metadata unavailable; its uncommitted changes are not salvaged");
+                }
+                let made = file.as_ref().map(|f| f.start.as_str());
+                let what = "a tree with no checkout";
+                let s = Saved {
+                    what,
+                    tips: &tips,
+                    made,
+                    diff: None,
+                };
+                salvage = self.save(c, seat, task, s)?;
+            }
+        }
+        // Once salvaged, and before anything removes the checkout, the record leaves
+        // `task.json`: a removal that stops after this leaves no tree to reuse, and the
+        // next create finishes it first (hgl-ai#89). A rename that fails leaves the tree
+        // whole.
+        if record.is_file() {
+            std::fs::rename(&record, &removing).map_err(|e| TreeError::io(&removing, e))?;
+        }
+        if checkout && let Some(clone) = &clone {
+            let args: [&std::ffi::OsStr; 4] = [
+                "worktree".as_ref(),
+                "remove".as_ref(),
+                "--force".as_ref(),
+                src.as_os_str(),
+            ];
+            let _ = self.git.output(clone, args)?;
+        }
+        // The branch goes before the directory: a refused deletion leaves the record, so
+        // the owed removal can try it again.
+        match std::fs::symlink_metadata(&src) {
+            // Never followed: only the link goes.
+            Ok(m) if m.file_type().is_symlink() => {
+                std::fs::remove_file(&src).map_err(|e| TreeError::io(&src, e))?
+            }
+            Ok(_) => self.remove_dir(&src)?,
+            Err(_) => {}
+        }
+        let branch = file.as_ref().and_then(|f| f.branch.clone());
+        let mut local_branch = None;
+        if let (Some(b), Some(t)) = (&local, &taken) {
+            tracing::info!(branch = %b, by = %t.display(), "the local branch is another tree's now; kept");
+        }
+        if let Some(clone) = &clone {
+            let _ = self.git.output(clone, ["worktree", "prune"])?;
+            if let Some(b) = deleted
+                && self.has_ref(clone, &format!("refs/heads/{b}"))?
+            {
+                let out = self.git.output(clone, ["branch", "-D", b])?;
+                if !out.ok {
+                    let kept = salvage
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| format!("; salvage kept: {}", n.to_string_lossy()))
+                        .unwrap_or_default();
+                    return Err(TreeError::Invalid(format!(
+                        "deleting local branch {b}: {}{kept}",
+                        out.stderr.trim()
+                    )));
+                }
+                local_branch = Some(b.to_string());
             }
         }
         self.remove_dir(&dir)?;
-        let branch = file.as_ref().and_then(|f| f.branch.clone());
-        if let Some(clone) = &clone {
-            let _ = self.git.output(clone, ["worktree", "prune"])?;
-            if let Some(b) = file.as_ref().and_then(|f| f.local()) {
-                let _ = self.git.output(clone, ["branch", "-D", b])?;
-            }
-        }
         let key = hgl_ai_proto::tree_key(&self.host, seat, task, review);
         Ok(Some(Removed {
             key,
             dir,
             branch,
+            local_branch,
             freed_bytes,
             salvage,
         }))
     }
 
-    /// Write uncommitted changes (untracked files included) and unpushed commits to
-    /// `<work_root>/salvage/<seat>-<repo>-<issue>-<UTC>.patch`, if there are any.
-    fn salvage(
+    /// Salvage a tree being removed: its uncommitted changes (untracked files included),
+    /// and every commit of its `HEAD` and of `tips` (the branch the removal deletes) that
+    /// origin lacks ([`Trees::save`]). `None` when there is nothing.
+    fn salvage_tree(
         &self,
         src: &Path,
         seat: &Seat,
         task: &TaskKey,
-        file: Option<&TaskFile>,
         dir: &Path,
+        tips: &[String],
+        made: Option<&str>,
     ) -> Result<Option<PathBuf>> {
         // Read-only on the tree's own index: no optional locks, and the untracked files are
         // added to a copy of it, so a held or stale `index.lock` cannot stop the salvage.
@@ -688,43 +762,8 @@ impl Trees {
             tracing::warn!(src = %src.display(), "git status failed; nothing salvaged: {}", status.stderr.trim());
             return Ok(None);
         }
-        let dirty = !status.stdout.trim().is_empty();
-        let mut range: Vec<String> = vec!["HEAD".into(), "--not".into(), "--remotes=origin".into()];
-        if let Some(start) = file.map(|f| f.start.as_str()).filter(|s| !s.is_empty())
-            && self.has_commit(src, start)?
-        {
-            range.push(start.to_string());
-        }
-        let mut rl = vec!["rev-list".to_string()];
-        rl.extend(range.iter().cloned());
-        let unpushed: Vec<String> = self
-            .git
-            .run(src, &rl)?
-            .lines()
-            .map(str::to_string)
-            .collect();
-        if !dirty && unpushed.is_empty() {
-            return Ok(None);
-        }
-        let now = hgl_ai_proto::utc_now_stamp();
-        let head = self.rev(src, "HEAD").unwrap_or_default();
-        let mut patch = format!(
-            "# hgl-ai salvage of {seat} {}#{} at {now}\n# HEAD {head}; unpushed commits: {}; uncommitted changes: {}\n",
-            task.repo,
-            task.issue,
-            unpushed.len(),
-            if dirty { "yes" } else { "no" }
-        ).into_bytes();
-        if !unpushed.is_empty() {
-            let mut fp = vec![
-                "format-patch".to_string(),
-                "--stdout".into(),
-                "--binary".into(),
-            ];
-            fp.extend(range);
-            patch.extend(self.git.run_bytes_env(src, &fp, &[])?);
-        }
-        if dirty {
+        let mut diff = None;
+        if !status.stdout.trim().is_empty() {
             let index = dir.join("salvage.index");
             if let Some(own) = git_dir(src)
                 .map(|g| g.join("index"))
@@ -741,23 +780,181 @@ impl Trees {
                         .run_bytes_env(src, ["diff", "HEAD", "--binary"], &env)
                 });
             let _ = std::fs::remove_file(&index);
-            patch.extend(diffed?);
+            diff = Some(diffed?);
         }
-        let dir = self.layout.salvage_dir();
-        mkdir(&dir)?;
-        let stem = format!("{seat}-{}-{}-{now}", task.repo, task.issue);
-        let mut path = dir.join(format!("{stem}.patch"));
-        let mut n = 2;
-        while path.exists() {
-            path = dir.join(format!("{stem}-{n}.patch"));
-            n += 1;
+        let mut all = vec!["HEAD".to_string()];
+        all.extend(tips.iter().cloned());
+        let what = "a tree being removed";
+        let s = Saved {
+            what,
+            tips: &all,
+            made,
+            diff,
+        };
+        self.save(src, seat, task, s)
+    }
+
+    /// The one salvage (PROTO-14, hgl-ai#89), before anything deletes or resets a ref: every
+    /// commit reachable from `tips` (`HEAD` or full `refs/heads/<name>`, run in `cwd`) that
+    /// origin lacks (and that is not `made`, where the tree started), and `diff`, the
+    /// uncommitted changes ([`Saved`]). The commits are kept whole, merges included, in a git bundle beside the patch (same name, `.bundle`); the patch shows
+    /// them (`format-patch`, which leaves merges out) and the diff. Keyed by content: a try
+    /// that finds the same writes nothing new. `None` when there is nothing.
+    fn save(
+        &self,
+        cwd: &Path,
+        seat: &Seat,
+        task: &TaskKey,
+        saved: Saved<'_>,
+    ) -> Result<Option<PathBuf>> {
+        let Saved {
+            what,
+            tips,
+            made,
+            diff,
+        } = saved;
+        // Commits on origin, and those the tree was made at (a review tree's own merge).
+        let mut not = vec!["--not".to_string(), "--remotes=origin".to_string()];
+        if let Some(m) = made.filter(|m| !m.is_empty())
+            && self.has_commit(cwd, m)?
+        {
+            not.push(m.to_string());
         }
-        std::fs::write(&path, patch).map_err(|e| TreeError::io(&path, e))?;
+        // Fail closed (hgl-ai#89): a tip is absent only on an exact lookup's word, and
+        // any error reading one stops the salvage, and so the reset or deletion after it.
+        let count = |args: Vec<String>| -> Result<usize> {
+            let out = self.git.run(cwd, &args)?;
+            out.trim().parse::<usize>().map_err(|_| {
+                TreeError::Invalid(format!(
+                    "git {}: not a count: {}",
+                    args.join(" "),
+                    out.trim()
+                ))
+            })
+        };
+        let mut kept: Vec<String> = Vec::new();
+        let mut named: Vec<String> = Vec::new();
+        for t in tips {
+            if kept.contains(t) || (t.starts_with("refs/") && !self.has_ref(cwd, t)?) {
+                continue;
+            }
+            let at = self.rev(cwd, t)?;
+            let mut rl = vec!["rev-list".to_string(), "--count".into(), t.clone()];
+            rl.extend(not.iter().cloned());
+            if count(rl)? > 0 {
+                named.push(format!("{t} {at}"));
+                kept.push(t.clone());
+            }
+        }
+        if kept.is_empty() && diff.is_none() {
+            return Ok(None);
+        }
+        // `made` only decides whether there is anything to keep: once there is, the bundle
+        // holds every commit origin lacks, the tree's own start included, so it needs
+        // nothing but origin to be read (hgl-ai#89).
+        let range: Vec<String> = kept
+            .iter()
+            .cloned()
+            .chain(["--not".to_string(), "--remotes=origin".to_string()])
+            .collect();
+        let commits = if kept.is_empty() {
+            0
+        } else {
+            let mut rl = vec!["rev-list".to_string(), "--count".into()];
+            rl.extend(range.iter().cloned());
+            count(rl)?
+        };
+        let now = hgl_ai_proto::utc_now_stamp();
+        let mut patch = format!(
+            "# hgl-ai salvage of {seat} {}#{} at {now}\n# {what}; tips: {}; unpushed commits: {commits}; uncommitted changes: {}\n",
+            task.repo,
+            task.issue,
+            if named.is_empty() { "none".to_string() } else { named.join(", ") },
+            if diff.is_some() { "yes" } else { "no" }
+        )
+        .into_bytes();
+        if commits > 0 {
+            patch.extend(b"# the commits, merges whole: the .bundle of the same name\n");
+            let mut fp = vec![
+                "format-patch".to_string(),
+                "--stdout".into(),
+                "--binary".into(),
+            ];
+            fp.extend(range.iter().cloned());
+            patch.extend(self.git.run_bytes_env(cwd, &fp, &[])?);
+        }
+        if let Some(d) = diff {
+            patch.extend(d);
+        }
+        let bundle = |path: &Path| -> Result<()> {
+            let mut args = vec![
+                std::ffi::OsString::from("bundle"),
+                "create".into(),
+                "--quiet".into(),
+                path.as_os_str().to_owned(),
+            ];
+            args.extend(range.iter().map(std::ffi::OsString::from));
+            self.git.run(cwd, &args).map(|_| ())
+        };
+        let path = self.write_salvage(seat, task, &now, patch, (commits > 0).then_some(&bundle))?;
+        tracing::info!(%what, salvage = %path.display(), "salvaged");
         Ok(Some(path))
     }
 
-    /// Every task directory under `work_root`, with its measured size.
-    pub fn list(&self) -> Result<Vec<LocalTree>> {
+    /// Write `patch` (its first line names the seat, task and `now`) under
+    /// `<work_root>/salvage/`, with the bundle `bundle` writes beside it, unless a patch of
+    /// this seat and task already says the same (its bundle was written with it).
+    fn write_salvage(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        now: &str,
+        patch: Vec<u8>,
+        bundle: Option<BundleTo<'_>>,
+    ) -> Result<PathBuf> {
+        let dir = self.layout.salvage_dir();
+        mkdir(&dir)?;
+        // A removal tried again before it could finish (hgl-ai#89) finds the same changes:
+        // the patch already written stands. All but the first line (its time) compared.
+        let who = format!(
+            "# hgl-ai salvage of {seat} {}#{} at ",
+            task.repo, task.issue
+        );
+        let body = |p: &[u8]| -> Option<Vec<u8>> {
+            let nl = p.iter().position(|b| *b == b'\n')?;
+            p.starts_with(who.as_bytes()).then(|| p[nl..].to_vec())
+        };
+        let ours = body(&patch);
+        let prefix = format!("{seat}-{}-{}-", task.repo, task.issue);
+        for e in read_dir(&dir)? {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with(&prefix) && name.ends_with(".patch")) {
+                continue;
+            }
+            let p = e.path();
+            if std::fs::read(&p).ok().as_deref().and_then(body) == ours
+                && (bundle.is_none() || p.with_extension("bundle").is_file())
+            {
+                return Ok(p);
+            }
+        }
+        let stem = format!("{seat}-{}-{}-{now}", task.repo, task.issue);
+        let mut path = dir.join(format!("{stem}.patch"));
+        let mut n = 2;
+        while path.exists() || path.with_extension("bundle").exists() {
+            path = dir.join(format!("{stem}-{n}.patch"));
+            n += 1;
+        }
+        // The bundle first: a patch is there only with its bundle.
+        if let Some(b) = bundle {
+            b(&path.with_extension("bundle"))?;
+        }
+        std::fs::write(&path, patch).map_err(|e| TreeError::io(&path, e))?;
+        Ok(path)
+    }
+
+    /// Every task directory under `work_root`: its seat, task, kind and path.
+    fn task_dirs(&self) -> Result<Vec<(Seat, TaskKey, bool, PathBuf)>> {
         let mut out = Vec::new();
         for seat_ent in read_dir(self.layout.root())? {
             let Ok(seat) = Seat::new(seat_ent.file_name().to_string_lossy().into_owned()) else {
@@ -772,31 +969,76 @@ impl Trees {
                     continue;
                 };
                 let dir = ent.path();
-                if !dir.is_dir() {
-                    continue;
+                if dir.is_dir() {
+                    out.push((seat.clone(), task, review, dir));
                 }
-                let size = dir_size(&dir);
-                let file = read_task(&dir).ok();
-                let record = match &file {
-                    Some(f) => self.record(&dir, f, size),
-                    None => TreeRecord {
-                        host: self.host.clone(),
-                        seat: seat.clone(),
-                        task,
-                        review,
-                        path: dir.display().to_string(),
-                        branch: None,
-                        created_at: mtime_stamp(&dir),
-                        size_bytes: size,
-                        families: Vec::new(),
-                        class: None,
-                        class_seq: None,
-                        handoff_seq: None,
-                        seq: None,
-                    },
-                };
-                out.push(LocalTree { dir, record, file });
             }
+        }
+        Ok(out)
+    }
+
+    /// A live tree of this host that has local branch `name` of `repo`'s clone: checked
+    /// out, or named in an implementor tree's `task.json` (a detached one included).
+    /// `except` is a task directory left out.
+    fn live_tree_of(
+        &self,
+        clone: &Path,
+        repo: &str,
+        name: &str,
+        except: Option<&Path>,
+    ) -> Result<Option<PathBuf>> {
+        let out = self.git.run(clone, ["worktree", "list", "--porcelain"])?;
+        let want = format!("branch refs/heads/{name}");
+        let mut at: Option<PathBuf> = None;
+        for line in out.lines() {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                at = Some(PathBuf::from(p));
+            } else if line == want
+                && let Some(p) = at.as_ref().filter(|p| p.exists())
+                && !except.is_some_and(|e| p.starts_with(e))
+            {
+                return Ok(Some(p.clone()));
+            }
+        }
+        for (_, _, review, dir) in self.task_dirs()? {
+            if review || except.is_some_and(|e| e == dir) {
+                continue;
+            }
+            if let Ok(f) = read_task(&dir)
+                && f.repo == repo
+                && f.local() == Some(name)
+            {
+                return Ok(Some(dir));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Every task directory under `work_root`, with its measured size.
+    pub fn list(&self) -> Result<Vec<LocalTree>> {
+        let mut out = Vec::new();
+        for (seat, task, review, dir) in self.task_dirs()? {
+            let size = dir_size(&dir);
+            let file = read_task(&dir).ok();
+            let record = match &file {
+                Some(f) => self.record(&dir, f, size),
+                None => TreeRecord {
+                    host: self.host.clone(),
+                    seat: seat.clone(),
+                    task,
+                    review,
+                    path: dir.display().to_string(),
+                    branch: None,
+                    created_at: mtime_stamp(&dir),
+                    size_bytes: size,
+                    families: Vec::new(),
+                    class: None,
+                    class_seq: None,
+                    handoff_seq: None,
+                    seq: None,
+                },
+            };
+            out.push(LocalTree { dir, record, file });
         }
         out.sort_by_key(|t| t.record.key());
         Ok(out)
@@ -821,47 +1063,75 @@ impl Trees {
         }
     }
 
-    /// Bring a kept implementor tree to its pushed branch (hgl-ai#55): a seat the task moved
-    /// to in between may have pushed. Its own local branch is fast-forwarded when behind,
-    /// keeping uncommitted changes. When a change of the tree's own is in a file the pushed
-    /// commits change, or the branch has diverged from the pushed one, it is left as it is
-    /// and `Blocked`: a turn would run on a stale tree.
+    /// The check before every turn of an implementor tree (TREE-START, hgl-ai#89): `HEAD`
+    /// is on the tree's recorded local branch, and the task head fetched now is an ancestor
+    /// of it. A seat the task moved to in between may have pushed (hgl-ai#55): the branch is
+    /// fast-forwarded when behind, keeping uncommitted changes. A detached or other `HEAD`,
+    /// a change of the tree's own in a file the pushed commits change, or a branch diverged
+    /// from the pushed one is left as it is and `Blocked`: a turn would run on a stale tree.
     pub fn refresh_branch(&self, dir: &Path, f: &TaskFile) -> Result<Refresh> {
         let Some(branch) = f.branch.as_deref().filter(|_| !f.review) else {
             return Ok(Refresh::Current);
         };
+        let _guard = self.lock_clone(&f.repo)?;
         let src = dir.join("src");
         // A git killed in an earlier turn may have left its lock behind.
         clear_stale_index_lock(&src);
-        let tracking = format!("refs/remotes/origin/{branch}");
-        let fetched = {
-            let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let clone = self.ensure_clone(&f.repo)?;
-            self.git.output(
-                &clone,
-                [
-                    "fetch",
-                    "--quiet",
-                    "origin",
-                    &format!("+refs/heads/{branch}:{tracking}"),
-                ],
-            )?
-        };
-        if !fetched.ok {
-            // Not pushed (the clone's own fetch has reached origin).
-            return Ok(Refresh::Current);
+        let local = f.local().unwrap_or(branch);
+        let on = self.git.output(&src, ["symbolic-ref", "--quiet", "HEAD"])?;
+        let on = on.stdout.trim();
+        if !on.strip_prefix("refs/heads/").is_some_and(|b| b == local) {
+            return Ok(Refresh::Blocked {
+                why: match on.strip_prefix("refs/heads/") {
+                    Some(b) => format!("HEAD is on branch {b}, not the tree's own {local}"),
+                    None => format!("HEAD is detached, not on the tree's own branch {local}"),
+                },
+                files: Vec::new(),
+            });
         }
+        let tracking = format!("refs/remotes/origin/{branch}");
+        let clone = self.ensure_clone(&f.repo)?;
+        // Not on origin only on origin's word (hgl-ai#89): `ls-remote` exits 2 for a ref it
+        // does not have. Any other failure, of it or of the fetch, is an error, and the
+        // notes are held until the ancestry can be checked.
+        let heads = format!("refs/heads/{branch}");
+        let listed = self
+            .git
+            .output(&clone, ["ls-remote", "--exit-code", "origin", &heads])?;
+        match listed.code {
+            Some(0) => {}
+            Some(2) => return Ok(Refresh::Current),
+            code => {
+                return Err(TreeError::Git {
+                    args: format!("ls-remote --exit-code origin {heads}"),
+                    code,
+                    stderr: listed.stderr.trim().to_string(),
+                });
+            }
+        }
+        self.git.run(
+            &clone,
+            [
+                "fetch",
+                "--quiet",
+                "origin",
+                &format!("+{heads}:{tracking}"),
+            ],
+        )?;
         let (head, pushed) = (self.rev(&src, "HEAD")?, self.rev(&src, &tracking)?);
         let is_ancestor =
             |a: &str, b: &str| self.git.check(&src, ["merge-base", "--is-ancestor", a, b]);
         if head == pushed || is_ancestor(&pushed, &head)? {
             return Ok(Refresh::Current);
         }
-        let changed = |from: &str, to: &str| -> Result<Vec<String>> {
-            let out = self
-                .git
-                .run(&src, ["diff", "--name-only", "--no-renames", from, to])?;
-            Ok(out.lines().map(str::to_string).collect())
+        // NUL-delimited, so a path git would quote compares as the bytes it is (hgl-ai#89).
+        let changed = |from: &str, to: &str| -> Result<Vec<Vec<u8>>> {
+            let out = self.git.run_bytes_env(
+                &src,
+                ["diff", "--name-only", "--no-renames", "-z", from, to],
+                &[],
+            )?;
+            Ok(nul_paths(&out).map(<[u8]>::to_vec).collect())
         };
         let theirs = changed(&head, &pushed)?;
         if !is_ancestor(&head, &pushed)? {
@@ -876,19 +1146,20 @@ impl Trees {
                     "branch {} has diverged from origin/{branch}",
                     f.local().unwrap_or(branch)
                 ),
-                files: ours.into_iter().filter(|p| theirs.contains(p)).collect(),
+                files: colliding(&ours, &theirs),
             });
         }
-        let status = self
-            .git
-            .run(&src, ["status", "--porcelain", "--no-renames", "-z"])?;
-        let dirty: Vec<String> = status
-            .split('\0')
+        let status = self.git.run_bytes_env(
+            &src,
+            ["status", "--porcelain", "--no-renames", "-uall", "-z"],
+            &[],
+        )?;
+        let dirty: Vec<Vec<u8>> = nul_paths(&status)
             .filter_map(|e| e.get(3..))
             .filter(|p| !p.is_empty())
-            .map(str::to_string)
+            .map(<[u8]>::to_vec)
             .collect();
-        let files: Vec<String> = theirs.into_iter().filter(|p| dirty.contains(p)).collect();
+        let files = colliding(&dirty, &theirs);
         if !files.is_empty() {
             return Ok(Refresh::Blocked {
                 why: format!("uncommitted changes in files the pushed origin/{branch} changes"),
@@ -898,6 +1169,31 @@ impl Trees {
         self.git
             .run(&src, ["merge", "--ff-only", "--quiet", &pushed])?;
         Ok(Refresh::Forwarded(pushed))
+    }
+
+    /// Lock a clone before inspecting or changing it, including its initialization.
+    fn lock_clone(&self, repo: &str) -> Result<CloneLock> {
+        let clone = self.layout.clone_dir(repo)?;
+        let locks = self.layout.root().join("clones").join(".locks");
+        mkdir(&locks)?;
+        let path = locks.join(format!(
+            "{}.lock",
+            clone.file_name().unwrap().to_string_lossy()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| TreeError::io(&path, e))?;
+        loop {
+            match file.lock() {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(TreeError::io(&path, e)),
+            }
+        }
+        Ok(CloneLock(file))
     }
 
     /// `<work_root>/clones/<repo>`: a bare repository with `origin`, fetched now.
@@ -922,26 +1218,16 @@ impl Trees {
 
     /// The clone's local branches.
     fn local_heads(&self, clone: &Path) -> Result<Vec<String>> {
+        // Full names: a short one is `heads/<name>` when a tag shares the name (hgl-ai#89).
         let out = self.git.run(
             clone,
-            ["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+            ["for-each-ref", "--format=%(refname)", "refs/heads/"],
         )?;
-        Ok(out.lines().map(str::to_string).collect())
-    }
-
-    /// The worktree of the clone that has `branch` checked out, if any.
-    fn checked_out_at(&self, clone: &Path, branch: &str) -> Result<Option<PathBuf>> {
-        let out = self.git.run(clone, ["worktree", "list", "--porcelain"])?;
-        let want = format!("branch refs/heads/{branch}");
-        let mut at = None;
-        for line in out.lines() {
-            if let Some(p) = line.strip_prefix("worktree ") {
-                at = Some(PathBuf::from(p));
-            } else if line == want {
-                return Ok(at.filter(|p| p.exists()));
-            }
-        }
-        Ok(None)
+        Ok(out
+            .lines()
+            .filter_map(|l| l.strip_prefix("refs/heads/"))
+            .map(str::to_string)
+            .collect())
     }
 
     fn remote_heads(&self, clone: &Path) -> Result<Vec<String>> {
@@ -977,6 +1263,22 @@ impl Trees {
         )))
     }
 
+    /// Whether the full ref name `name` exists, by an exact lookup (`show-ref --exists`:
+    /// 0 present, 2 absent). Anything else, a ref store that cannot be read included, is an
+    /// error, never "absent" (hgl-ai#89): a listing can come back empty and successful.
+    fn has_ref(&self, cwd: &Path, name: &str) -> Result<bool> {
+        let out = self.git.output(cwd, ["show-ref", "--exists", name])?;
+        match out.code {
+            Some(0) => Ok(true),
+            Some(2) => Ok(false),
+            code => Err(TreeError::Git {
+                args: format!("show-ref --exists {name}"),
+                code,
+                stderr: out.stderr.trim().to_string(),
+            }),
+        }
+    }
+
     fn has_commit(&self, cwd: &Path, rev: &str) -> Result<bool> {
         self.git
             .check(cwd, ["cat-file", "-e", &format!("{rev}^{{commit}}")])
@@ -1001,7 +1303,57 @@ impl Trees {
     }
 }
 
+/// Explicit unlock also releases the lock when a child inherited the open file description.
+struct CloneLock(std::fs::File);
+
+impl Drop for CloneLock {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.unlock() {
+            tracing::warn!("unlocking clone: {e}");
+        }
+    }
+}
+
 /// The git directory of a worktree checkout: what its `.git` file names.
+/// What [`Trees::save`] salvages: what it is (for the patch's header), the tips (`HEAD`,
+/// `refs/heads/<name>`), the commit the tree was made at, and the uncommitted changes.
+struct Saved<'a> {
+    what: &'a str,
+    tips: &'a [String],
+    made: Option<&'a str>,
+    diff: Option<Vec<u8>>,
+}
+
+/// Writes a salvage bundle to the path given.
+type BundleTo<'a> = &'a dyn Fn(&Path) -> Result<()>;
+
+/// The paths of NUL-delimited git output (`-z`).
+fn nul_paths(out: &[u8]) -> impl Iterator<Item = &[u8]> {
+    out.split(|b| *b == 0).filter(|p| !p.is_empty())
+}
+
+/// Whether two repository paths are one path, or one is a directory holding the other:
+/// either way a checkout of one runs into the other.
+fn collides(a: &[u8], b: &[u8]) -> bool {
+    let under = |a: &[u8], b: &[u8]| a.len() > b.len() && a.starts_with(b) && a[b.len()] == b'/';
+    a == b || under(a, b) || under(b, a)
+}
+
+/// The paths of `ours` that collide with a path of `theirs`, in order, once each.
+fn colliding(ours: &[Vec<u8>], theirs: &[Vec<u8>]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in ours
+        .iter()
+        .filter(|p| theirs.iter().any(|t| collides(p, t)))
+    {
+        let p = String::from_utf8_lossy(p).into_owned();
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 fn git_dir(src: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(src.join(".git")).ok()?;
     let p = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
@@ -1078,7 +1430,11 @@ fn held_open(path: &Path, meta: &std::fs::Metadata) -> bool {
 }
 
 pub fn read_task(dir: &Path) -> Result<TaskFile> {
-    let p = dir.join(TASK_FILE);
+    read_task_file(&dir.join(TASK_FILE))
+}
+
+fn read_task_file(p: &Path) -> Result<TaskFile> {
+    let p = p.to_path_buf();
     let text = std::fs::read_to_string(&p).map_err(|e| TreeError::io(&p, e))?;
     serde_json::from_str(&text).map_err(|source| TreeError::Json { path: p, source })
 }

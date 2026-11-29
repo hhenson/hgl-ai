@@ -5,14 +5,17 @@
 //! # read <UTC>
 //! # open <repo> <count>
 //! # label <repo> <label> <count>
+//! # priority <repo> <repo> ...
 //! REPO<TAB>NUMBER<TAB>codex-priority|codex<TAB>CREATED<TAB>TITLE
 //! ```
 //!
 //! One `open` line per repository; one `label` line per repository and label with open
 //! issues, sorted (a label may contain spaces: the repository is the first word, the count the
 //! last). The rows are the claimable queue in order (docs/work.md WORK-1, WORK-3): every issue
-//! labelled `codex-priority`, then those labelled `codex`, each oldest first across the
-//! repositories (ties in the configured order of repositories, then by number). An issue also
+//! labelled `codex-priority`, then those labelled `codex`; within each, the repositories of
+//! `github.queue_priority` first, in its order, then the rest; then oldest first (ties in the
+//! configured order of repositories, then by number). The `priority` line, present when that
+//! list is not empty, names it. An issue also
 //! labelled `codex-claimed`, `codex-blocked`, `needs-owner` or `codex-ready` is left out.
 //! Times are UTC in the compact form of a note's `created_at`. A title has tabs, CR and LF as
 //! spaces and at most 200 characters.
@@ -21,7 +24,7 @@
 //! open issues, issues opened and closed that day, open issues per label. Every round rewrites
 //! it, so the day's last round is the day's sample.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -78,6 +81,10 @@ pub struct Backlog {
     pub labels: BTreeMap<(String, String), u64>,
     /// The claimable queue, in the order it is taken.
     pub queue: Vec<QueueRow>,
+    /// `github.queue_priority`: the repositories whose issues come first, in order.
+    pub priority: Vec<String>,
+    /// Open issues with a complete label list and no security label.
+    pub screenable: BTreeSet<(String, u64)>,
 }
 
 /// Tabs, CR and LF as spaces.
@@ -98,6 +105,12 @@ impl Backlog {
         }
         for ((repo, label), n) in self.labels.iter().filter(|(_, n)| **n > 0) {
             s.push_str(&format!("# label {repo} {} {n}\n", one_line(label)));
+        }
+        if !self.priority.is_empty() {
+            s.push_str(&format!("# priority {}\n", self.priority.join(" ")));
+        }
+        for (repo, number) in &self.screenable {
+            s.push_str(&format!("# screen {repo} {number}\n"));
         }
         for r in &self.queue {
             s.push_str(&format!(
@@ -124,6 +137,14 @@ impl Backlog {
                 {
                     b.open.insert(repo.to_string(), n);
                 }
+            } else if let Some(rest) = line.strip_prefix("# priority ") {
+                b.priority = rest.split_whitespace().map(String::from).collect();
+            } else if let Some((repo, number)) = line
+                .strip_prefix("# screen ")
+                .and_then(|s| s.split_once(' '))
+                && let Ok(number) = number.parse()
+            {
+                b.screenable.insert((repo.into(), number));
             } else if let Some(rest) = line.strip_prefix("# label ") {
                 if let Some((repo, rest)) = rest.split_once(' ')
                     && let Some((label, n)) = rest.rsplit_once(' ')
@@ -191,7 +212,7 @@ impl Reading {
 
 /// The backlog query: one request for every repository (aliases `r0`, `r1`, ...), with the
 /// day's issue searches beside each (`opened0`, `closed0`, ...).
-pub fn batch_query(n_repos: usize) -> String {
+pub fn batch_query(n_repos: usize, screen: bool) -> String {
     let vars: String = (0..n_repos)
         .map(|i| format!(", $r{i}: String!, $opened{i}: String!, $closed{i}: String!"))
         .collect();
@@ -205,12 +226,20 @@ pub fn batch_query(n_repos: usize) -> String {
             )
         })
         .collect();
+    let open = if screen {
+        "issues(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    totalCount
+    nodes { number labels(first: 30) { totalCount nodes { name } } }
+  }"
+    } else {
+        "issues(states: OPEN) { totalCount }"
+    };
     format!(
         "query Backlog($owner: String!{vars}) {{
   rateLimit {{ cost remaining resetAt limit }}
 {fields}}}
 fragment B on Repository {{
-  open: issues(states: OPEN) {{ totalCount }}
+  open: {open}
   labels(first: 100) {{ nodes {{ name issues(states: OPEN) {{ totalCount }} }} }}
   priority: issues(states: OPEN, labels: [\"{PRIORITY}\"], first: 100, orderBy: {{field: CREATED_AT, direction: ASC}}) {{ ...Q }}
   claimable: issues(states: OPEN, labels: [\"{CLAIMABLE}\"], first: 100, orderBy: {{field: CREATED_AT, direction: ASC}}) {{ ...Q }}
@@ -331,6 +360,12 @@ pub fn parse_batch(v: &Value, repos: &[String], now: DateTime<Utc>) -> Result<Re
             }
         }
         b.open.insert(repo.clone(), open);
+        b.screenable.extend(
+            nodes(r, &["open"])
+                .iter()
+                .filter_map(non_security_issue)
+                .map(|number| (repo.clone(), number)),
+        );
         for (alias, label) in [("priority", PRIORITY), ("claimable", CLAIMABLE)] {
             queue.extend(
                 nodes(r, &[alias]).iter().filter_map(candidate).map(
@@ -370,6 +405,21 @@ pub fn parse_batch(v: &Value, repos: &[String], now: DateTime<Utc>) -> Result<Re
         missing,
         more,
     })
+}
+
+fn non_security_issue(issue: &Value) -> Option<u64> {
+    let labels = issue.get("labels")?;
+    let names = labels.get("nodes")?.as_array()?;
+    if labels.get("totalCount")?.as_u64()? != names.len() as u64
+        || names.iter().any(|node| {
+            node.get("name")
+                .and_then(Value::as_str)
+                .is_none_or(|name| name.eq_ignore_ascii_case("security"))
+        })
+    {
+        return None;
+    }
+    issue.get("number")?.as_u64()
 }
 
 type Candidate = (usize, u64, bool, DateTime<Utc>, String);
@@ -431,7 +481,7 @@ pub fn add_pages(r: &mut Reading, repos: &[String], pages: &[(String, Vec<Value>
 
 /// Read the backlog of every configured repository from GitHub, as at `now`.
 pub async fn read<G: Gh>(gh: &G, s: &Settings, now: DateTime<Utc>) -> Result<Reading> {
-    let q = batch_query(s.repos.len());
+    let q = batch_query(s.repos.len(), s.screen_intake);
     let vars = variables(s, now);
     let vars: Vec<(&str, String)> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     let pages = exec::graphql(gh, &q, &vars, false).await?;
@@ -448,7 +498,16 @@ pub async fn read<G: Gh>(gh: &G, s: &Settings, now: DateTime<Utc>) -> Result<Rea
         later.push((repo, exec::graphql(gh, &page_query(), &vars, true).await?));
     }
     add_pages(&mut r, &s.repos, &later);
+    prioritise(&mut r.backlog, &s.queue_priority);
     Ok(r)
+}
+
+/// Within each class, the issues of the repositories of `first` first, in its order; the
+/// order is otherwise kept.
+pub fn prioritise(b: &mut Backlog, first: &[String]) {
+    let rank = |repo: &str| first.iter().position(|f| f == repo).unwrap_or(first.len());
+    b.queue.sort_by_key(|q| (!q.priority, rank(&q.repo)));
+    b.priority = first.to_vec();
 }
 
 /// Write a reading to the hub: `backlog`, then each repository's sample of the day.
@@ -474,6 +533,29 @@ mod tests {
         ["alpha", "beta", "gamma"].map(String::from).to_vec()
     }
 
+    #[test]
+    fn screen_uses_only_complete_non_security_label_observations() {
+        for (issue, expected) in [
+            (
+                serde_json::json!({"number": 1, "labels": {"totalCount": 0, "nodes": []}}),
+                Some(1),
+            ),
+            (
+                serde_json::json!({"number": 2, "labels": {"totalCount": 1, "nodes": [{"name": "Security"}]}}),
+                None,
+            ),
+            (
+                serde_json::json!({"number": 3, "labels": {"totalCount": 1, "nodes": []}}),
+                None,
+            ),
+            (serde_json::json!({"number": 4}), None),
+        ] {
+            assert_eq!(non_security_issue(&issue), expected);
+        }
+        assert!(batch_query(1, true).contains("nodes { number labels(first: 30)"));
+        assert!(!batch_query(1, false).contains("nodes { number labels(first: 30)"));
+    }
+
     fn now() -> DateTime<Utc> {
         table::parse_time("2026-01-05T12:00:00Z").unwrap()
     }
@@ -484,7 +566,7 @@ mod tests {
 
     #[test]
     fn query_and_variables() {
-        let q = batch_query(3);
+        let q = batch_query(3, false);
         assert!(q.starts_with("query Backlog($owner: String!, $r0: String!, $opened0: String!"));
         assert!(q.contains("$r2: String!, $opened2: String!, $closed2: String!)"));
         assert!(!q.contains("$r3"));
@@ -640,6 +722,35 @@ mod tests {
             .map(|x| (x.repo.as_str(), x.number))
             .collect();
         assert_eq!(tie, [("beta", 3), ("alpha", 101), ("gamma", 21)]);
+    }
+
+    /// `github.queue_priority` puts its repositories first within each class, and the
+    /// backlog names it.
+    #[test]
+    fn the_queue_by_repository_priority() {
+        let mut b = reading().backlog;
+        prioritise(&mut b, &["gamma".into(), "beta".into()]);
+        let q: Vec<(&str, u64)> = b
+            .queue
+            .iter()
+            .map(|x| (x.repo.as_str(), x.number))
+            .collect();
+        assert_eq!(
+            q,
+            [
+                ("beta", 8),
+                ("alpha", 105),
+                ("gamma", 21),
+                ("beta", 3),
+                ("alpha", 101),
+                ("alpha", 107),
+            ]
+        );
+        let text = b.render();
+        assert!(text.contains("\n# priority gamma beta\n"), "{text}");
+        assert_eq!(Backlog::parse(&text), b);
+        prioritise(&mut b, &[]);
+        assert!(!b.render().contains("# priority"));
     }
 
     #[test]

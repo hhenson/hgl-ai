@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hgl_ai_bus::{BusError, Result};
-use hgl_ai_proto::{HostRecord, Note, Seat, TaskKey, TreeRecord, ended_key};
+use hgl_ai_proto::{
+    HostRecord, Kind, Note, QuotaRefusal, Seat, TaskKey, TreeRecord, UsageRecord, ended_key,
+};
 use hgl_ai_tree::Registry;
 use tokio::sync::Notify;
 
@@ -34,6 +36,8 @@ struct Inner {
     queues: Mutex<HashMap<Seat, VecDeque<Queued>>>,
     notify: Notify,
     sent: Mutex<Vec<Note>>,
+    quota_refusals: Mutex<Vec<QuotaRefusal>>,
+    usage: Mutex<Vec<UsageRecord>>,
     state: Mutex<HashMap<String, String>>,
     hosts: Mutex<Vec<HostRecord>>,
     deleted_hosts: Mutex<Vec<String>>,
@@ -67,6 +71,8 @@ struct Inner {
     refresh_hangs: AtomicBool,
     /// `HGL_LOCKS` max_age in milliseconds; 0 is the protocol's.
     lease_max_age_ms: AtomicU64,
+    /// Sends of these kinds fail, each the given number of times more.
+    send_failures: Mutex<HashMap<Kind, u64>>,
 }
 
 #[derive(Clone, Default)]
@@ -166,6 +172,14 @@ impl FakeBus {
         g(&self.0.sent).clone()
     }
 
+    pub fn quota_refusals(&self) -> Vec<QuotaRefusal> {
+        g(&self.0.quota_refusals).clone()
+    }
+
+    pub fn usage(&self) -> Vec<UsageRecord> {
+        g(&self.0.usage).clone()
+    }
+
     pub fn sent_containing(&self, text: &str) -> Vec<Note> {
         self.sent()
             .into_iter()
@@ -205,6 +219,11 @@ impl FakeBus {
         g(&self.0.hosts).last().cloned()
     }
 
+    /// Every host record written, oldest first.
+    pub fn host_records(&self) -> Vec<HostRecord> {
+        g(&self.0.hosts).clone()
+    }
+
     /// Another host's record, as its bridge would write it.
     pub fn put_host(&self, rec: HostRecord) {
         g(&self.0.hosts).push(rec);
@@ -223,6 +242,11 @@ impl FakeBus {
         g(&self.0.ended)
             .get(&ended_key(&Seat::new(seat).unwrap(), &task))
             .copied()
+    }
+
+    /// The next `n` sends of `kind` fail as if the hub did not answer; nothing is sent.
+    pub fn fail_sends(&self, kind: Kind, n: u64) {
+        g(&self.0.send_failures).insert(kind, n);
     }
 
     /// `HGL_ENDED` reads, and writes, fail (`true`) or work.
@@ -335,6 +359,16 @@ impl BusApi for FakeBus {
     }
     async fn send(&self, note: &Note) -> Result<()> {
         note.validate().map_err(BusError::Proto)?;
+        if let Some(n) = g(&self.0.send_failures)
+            .get_mut(&note.kind)
+            .filter(|n| **n > 0)
+        {
+            *n -= 1;
+            return Err(BusError::Unreachable {
+                url: "fake".into(),
+                reason: "send failed".into(),
+            });
+        }
         g(&self.0.sent).push(note.clone());
         Ok(())
     }
@@ -349,11 +383,19 @@ impl BusApi for FakeBus {
         g(&self.0.deleted_hosts).push(host.to_string());
         Ok(())
     }
+    async fn host_del_if_unchanged(&self, rec: &HostRecord) -> Result<()> {
+        let key = rec.key();
+        let mut hosts = g(&self.0.hosts);
+        if hosts.iter().rev().find(|h| h.key() == key) == Some(rec) {
+            hosts.retain(|h| h.key() != key);
+        }
+        Ok(())
+    }
     async fn bridge_host(&self, seat: &Seat) -> Result<Option<String>> {
         let hosts = g(&self.0.hosts);
-        let mut latest: BTreeMap<&str, &HostRecord> = BTreeMap::new();
+        let mut latest = BTreeMap::new();
         for h in hosts.iter() {
-            latest.insert(&h.host, h);
+            latest.insert(h.key(), h);
         }
         Ok(latest
             .values()
@@ -370,9 +412,17 @@ impl BusApi for FakeBus {
         let hosts = g(&self.0.hosts);
         let mut latest: BTreeMap<String, HostRecord> = BTreeMap::new();
         for h in hosts.iter() {
-            latest.insert(h.host.clone(), h.clone());
+            latest.insert(h.key(), h.clone());
         }
         Ok(latest.into_values().collect())
+    }
+    async fn usage_put(&self, rec: UsageRecord) -> Result<()> {
+        g(&self.0.usage).push(rec);
+        Ok(())
+    }
+    async fn quota_refusal(&self, event: &QuotaRefusal, _: &str) -> Result<()> {
+        g(&self.0.quota_refusals).push(event.clone());
+        Ok(())
     }
     async fn lock_acquire(&self, name: &str, holder: &str) -> Result<FakeLease> {
         self.take_lease(name, holder, None)

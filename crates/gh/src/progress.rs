@@ -9,6 +9,7 @@
 use hgl_ai_bus::Bus;
 use serde::{Deserialize, Serialize};
 
+use crate::gate::LandedMerge;
 use crate::{Result, state, store};
 
 /// The steps after a merge, in order. `pins` only for `gh land` of a repository the
@@ -23,9 +24,10 @@ pub const PINS: &str = "pins";
 pub struct Progress {
     /// The head the merge is (or was) for.
     pub head: String,
-    /// The merge commit, once the pull request is merged.
+    /// The merge commit, once GitHub shows the pull request merged as intended: set only
+    /// from a [`LandedMerge`] ([`Progress::merged`], [`Progress::set_merged`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub merge: Option<String>,
+    merge: Option<String>,
     /// Steps done, from the list above.
     #[serde(default)]
     pub done: Vec<String>,
@@ -37,14 +39,43 @@ pub struct Progress {
 }
 
 impl Progress {
-    pub fn new(head: &str, merge: Option<String>) -> Progress {
+    /// The intent of a landing about to merge at `head`: no merge yet.
+    pub fn intent(head: &str) -> Progress {
         Progress {
             head: head.to_string(),
-            merge,
+            merge: None,
             done: Vec::new(),
             notes_at: None,
             updated_at: hgl_ai_proto::utc_now_stamp(),
         }
+    }
+
+    /// The record of a merge GitHub showed as intended.
+    pub fn merged(m: &LandedMerge) -> Progress {
+        let mut p = Progress::intent(m.head());
+        p.set_merged(m);
+        p
+    }
+
+    /// The merge commit recorded, if any: evidence only with a pull request read that
+    /// confirms it ([`crate::gate::confirm_merge`]).
+    pub fn merge(&self) -> Option<&str> {
+        self.merge.as_deref()
+    }
+
+    /// Record `m` as this landing's merge: its head and merge commit.
+    pub fn set_merged(&mut self, m: &LandedMerge) {
+        self.head = m.head().to_string();
+        self.merge = Some(m.merge().to_string());
+        self.updated_at = hgl_ai_proto::utc_now_stamp();
+    }
+
+    /// A record as a test writes it, its merge given as is.
+    #[cfg(test)]
+    pub(crate) fn recorded(head: &str, merge: Option<&str>) -> Progress {
+        let mut p = Progress::intent(head);
+        p.merge = merge.map(String::from);
+        p
     }
 
     pub fn has(&self, step: &str) -> bool {
@@ -62,6 +93,14 @@ impl Progress {
 /// `landing.<repo>.<pr>`
 pub fn key(repo: &str, pr: u64) -> String {
     format!("landing.{repo}.{pr}")
+}
+
+/// Whether any landing record exists for `repo` #`pr`: an intent, a merged record, or one
+/// that cannot be read, its bytes UTF-8 or not ([`Bus::state_exists`], not decoded). Reads
+/// that key only and changes nothing; only a store failure is `Err`. A train refuses to
+/// remove a car while a landing of it may be in flight.
+pub async fn record_exists(bus: &Bus, repo: &str, pr: u64) -> Result<bool> {
+    Ok(bus.state_exists(&key(repo, pr)).await?)
 }
 
 pub async fn read(bus: &Bus, repo: &str, pr: u64) -> Result<Option<Progress>> {
@@ -95,10 +134,25 @@ pub async fn delete(bus: &Bus, repo: &str, pr: u64) -> Result<()> {
 
 /// Whether `landed.log` holds a line for `repo #pr` (at `merge`, when given).
 pub fn log_has(log: &str, repo: &str, pr: u64, merge: Option<&str>) -> bool {
+    log_merges(log, repo, pr).any(|m| merge.is_none_or(|want| m == want))
+}
+
+/// The merge commit of the newest `landed.log` line for `repo #pr`.
+pub fn log_merge(log: &str, repo: &str, pr: u64) -> Option<String> {
+    log_merges(log, repo, pr).last().map(String::from)
+}
+
+/// The merge commits of the `landed.log` lines for `repo #pr` in `log`, oldest first.
+pub fn log_merges_of(log: &str, repo: &str, pr: u64) -> Vec<String> {
+    log_merges(log, repo, pr).map(String::from).collect()
+}
+
+/// The merge commits of the `landed.log` lines for `repo #pr`, oldest first.
+fn log_merges<'a>(log: &'a str, repo: &'a str, pr: u64) -> impl Iterator<Item = &'a str> {
     let number = format!("#{pr}");
-    log.lines().any(|l| {
+    log.lines().filter_map(move |l| {
         let w: Vec<&str> = l.split_whitespace().collect();
-        w.len() >= 4 && w[1] == repo && w[2] == number && merge.is_none_or(|m| w[3] == m)
+        (w.len() >= 4 && w[1] == repo && w[2] == number).then(|| w[3])
     })
 }
 
@@ -110,13 +164,21 @@ pub async fn landed(bus: &Bus, repo: &str, pr: u64, merge: Option<&str>) -> Resu
         .is_some_and(|e| log_has(&e.value, repo, pr, merge)))
 }
 
+/// [`log_merge`] over the hub's `landed.log`.
+pub async fn landed_merge(bus: &Bus, repo: &str, pr: u64) -> Result<Option<String>> {
+    Ok(bus
+        .state_get(state::KEY_LANDED)
+        .await?
+        .and_then(|e| log_merge(&e.value, repo, pr)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn records_and_the_log() {
-        let mut p = Progress::new("h", None);
+        let mut p = Progress::intent("h");
         assert!(!p.has(MAIN));
         p.mark(MAIN);
         p.mark(MAIN);
@@ -130,5 +192,8 @@ mod tests {
         assert!(!log_has(log, "alpha", 7, Some("m8")));
         assert!(!log_has(log, "alpha", 8, None));
         assert!(!log_has(log, "beta", 7, None));
+        assert_eq!(log_merge(log, "alpha", 7).as_deref(), Some("m7"));
+        assert_eq!(log_merge(log, "alpha", 70).as_deref(), Some("m70"));
+        assert_eq!(log_merge(log, "alpha", 8), None);
     }
 }

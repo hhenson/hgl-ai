@@ -1,10 +1,12 @@
 //! `hgl-ai doctor`: one line per check, with the fix. It changes nothing (but for
-//! a probe directory it removes again) and never spends a model turn.
+//! a probe directory it removes again, and the `HGL_CANARY` keys a hub that does not
+//! enforce role boundaries lets `hub boundary` write) and never spends a model turn.
 
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::time::Duration;
 
+use hgl_ai_bus::{InboxCheck, InboxCheckResult};
 use hgl_ai_config::slack::{APP_TOKEN_FILE, BOT_TOKEN_FILE};
 use hgl_ai_config::{CODEX_PROFILE, Config, ServerUser, codex_profile};
 use hgl_ai_proto::Runtime;
@@ -87,540 +89,15 @@ pub fn any_fail(checks: &[Check]) -> bool {
 
 const PROBE: Duration = Duration::from_secs(20);
 
-/// Signed in, per the CLI's own status command; `None` when it cannot tell.
-pub fn signed_in(sys: &dyn System, rt: Runtime, bin: &Path) -> Option<bool> {
-    let b = bin.display().to_string();
-    let cmd = match rt {
-        Runtime::Claude => Cmd::new(b).args(["auth", "status", "--json"]),
-        Runtime::Codex => Cmd::new(b).args(["login", "status"]),
-        // No status command: listing models needs a session but no model turn.
-        Runtime::Agy => Cmd::new(b).arg("models"),
-    };
-    let o = sys.query(&cmd.timeout(PROBE)).ok()?;
-    if o.timed_out || o.code.is_none() {
-        return None;
-    }
-    match rt {
-        Runtime::Claude => serde_json::from_str::<serde_json::Value>(&o.stdout)
-            .ok()
-            .and_then(|v| v.get("loggedIn").and_then(serde_json::Value::as_bool))
-            .or(if o.ok() { None } else { Some(false) }),
-        Runtime::Codex => Some(o.ok()),
-        Runtime::Agy => Some(
-            o.ok()
-                && o.stdout
-                    .lines()
-                    .any(|l| !l.trim().is_empty() && !l.starts_with("Fetching")),
-        ),
-    }
-}
+mod codex;
+mod console;
+mod host;
+mod separation;
 
-fn sign_in_fix(rt: Runtime) -> &'static str {
-    match rt {
-        Runtime::Claude => "`claude auth login`",
-        Runtime::Codex => "`codex login`",
-        Runtime::Agy => "run `agy` once and sign in",
-    }
-}
-
-/// A session id no rollout has: `exec resume` loads the configuration, then fails
-/// without a model turn.
-const NO_SESSION: &str = "00000000-0000-0000-0000-000000000000";
-
-/// The Codex CLI applies the permission profile a turn runs under (hgl-ai#59).
-/// `codex profile`: `codex sandbox -P hgl_task` with the turn's overrides, a probe
-/// directory under `work_root` writable, writes there; a CLI without profiles ignores the
-/// overrides and runs read-only. `codex config`: the configuration (`config.toml` and the
-/// overrides) loads under `--strict-config`, which every turn passes.
-fn codex_checks(sys: &dyn System, bin: &Path, work_root: &Path, used: bool) -> Vec<Check> {
-    let bad = |name: &str, detail: String, fix: &str| {
-        if used {
-            Check::fail(name, format!("{detail}; a seat uses it"), fix)
-        } else {
-            Check::warn(name, detail, fix)
-        }
-    };
-    let unknown = |name: &str, detail: String| Check::new(name, Level::Warn, detail, None);
-    let b = bin.display().to_string();
-    let dir = work_root.join(format!(".doctor-codex-{}", std::process::id()));
-    let profile = codex_profile(std::slice::from_ref(&dir));
-    let overrides: Vec<String> = profile
-        .iter()
-        .flat_map(|c| ["-c".to_string(), c.clone()])
-        .collect();
-    let mut out = Vec::new();
-
-    let name = "codex profile";
-    let probe = dir.join("probe");
-    out.push(match sys.mkdir(&dir) {
-        Err(e) => unknown(name, format!("no probe directory {}: {e}", dir.display())),
-        Ok(()) => {
-            let cmd = Cmd::new(b.clone())
-                .args(["sandbox", "-P", CODEX_PROFILE, "-C"])
-                .arg(dir.display().to_string())
-                .args(overrides.iter().cloned())
-                .args(["--", "sh", "-c", ": > \"$1\"", "sh"])
-                .arg(probe.display().to_string())
-                .timeout(PROBE);
-            let o = sys.query(&cmd);
-            let wrote = sys.exists(&probe);
-            let _ = sys.remove_dir_all(&dir);
-            match o {
-                Err(e) => unknown(name, format!("`codex sandbox`: {e}")),
-                Ok(o) if o.timed_out => unknown(name, "`codex sandbox` timed out".into()),
-                Ok(o) if o.ok() && wrote => Check::ok(
-                    name,
-                    format!("`codex sandbox -P {CODEX_PROFILE}` writes the task directory"),
-                ),
-                Ok(o) => bad(
-                    name,
-                    format!(
-                        "`codex sandbox -P {CODEX_PROFILE}` did not write ({}: {}); \
-                         turns would run read-only, without network",
-                        o.status_text(),
-                        o.detail()
-                    ),
-                    "upgrade codex to one with permission profiles (0.172.0 has them)",
-                ),
-            }
-        }
-    });
-
-    let name = "codex config";
-    let cmd = Cmd::new(b)
-        .args(["exec", "resume", "--strict-config"])
-        .args(overrides)
-        .args(["--skip-git-repo-check", NO_SESSION, "-"])
-        .timeout(PROBE);
-    out.push(match sys.query(&cmd) {
-        Err(e) => unknown(name, format!("`codex exec resume`: {e}")),
-        Ok(o) if o.timed_out => unknown(name, "`codex exec resume` timed out".into()),
-        Ok(o) => {
-            let text = format!("{}\n{}", o.stderr, o.stdout);
-            if text.contains("unknown configuration field")
-                || text.contains("Error loading config")
-                || text.contains("--strict-config")
-            {
-                let line = text
-                    .lines()
-                    .find(|l| l.contains("unknown configuration field") || l.contains("strict"))
-                    .map_or_else(|| o.detail(), |l| l.trim().to_string());
-                bad(
-                    name,
-                    format!("rejected under `--strict-config`, so every turn fails: {line}"),
-                    "remove the field from codex's `config.toml`, or upgrade codex",
-                )
-            } else if text.contains("No prompt provided") {
-                Check::ok(name, "loads under `--strict-config`")
-            } else {
-                unknown(name, format!("could not tell: {}", o.detail()))
-            }
-        }
-    });
-    out
-}
-
-fn seat_uses(cfg: Option<&Config>, rt: Runtime) -> bool {
-    cfg.is_some_and(|c| {
-        c.seats
-            .iter()
-            .any(|s| s.binding.runtime == rt || s.fallback.iter().any(|b| b.runtime == rt))
-    })
-}
-
-/// Available space at `p` in decimal GB (10^9 bytes, the unit of `min_free_gb` and of the
-/// bridge's own check), from `df -Pk`.
-pub fn free_gb(sys: &dyn System, p: &Path) -> Option<u64> {
-    let o = sys
-        .query(&Cmd::new("df").args(["-Pk"]).arg(p.display().to_string()))
-        .ok()?;
-    if !o.ok() {
-        return None;
-    }
-    parse_df(&o.stdout)
-}
-
-fn parse_df(out: &str) -> Option<u64> {
-    let line = out.lines().nth(1)?;
-    let f: Vec<&str> = line.split_whitespace().collect();
-    let cap = f.iter().position(|w| w.ends_with('%'))?;
-    let kb: u64 = f.get(cap.checked_sub(1)?)?.parse().ok()?;
-    Some(kb.saturating_mul(1024) / 1_000_000_000)
-}
-
-/// Where this user's agent CLIs are: the caller's `PATH`, then the one the bridge's unit
-/// records (what turns run with), then `~/.local/bin`. A plain `sudo -u NAME` resets
-/// `PATH`, so the caller's alone can miss them.
-fn client_path(sys: &dyn System) -> String {
-    let env = sys.env();
-    let mut dirs: Vec<String> = Vec::new();
-    let local = env.home.join(".local/bin").display().to_string();
-    let recorded = service::recorded_path(sys, Service::Bridge).unwrap_or_default();
-    for d in [env.path_var.as_str(), recorded.as_str(), local.as_str()]
-        .iter()
-        .flat_map(|p| p.split(':'))
-    {
-        if !d.is_empty() && !dirs.iter().any(|x| x == d) {
-            dirs.push(d.to_string());
-        }
-    }
-    dirs.join(":")
-}
-
-/// A secret file: present, and readable by its owner only.
-fn secret_check(sys: &dyn System, name: &str, shown: &str) -> Check {
-    let p = sys.env().expand(shown);
-    match sys.mode(&p) {
-        Err(_) => Check::fail(
-            name,
-            format!("no {shown}"),
-            format!("write it, then `chmod 600 {shown}`"),
-        ),
-        Ok(m) if !token::mode_ok(m) => Check::fail(
-            name,
-            format!("{shown} has mode {m:o}"),
-            format!("`chmod 600 {shown}`"),
-        ),
-        Ok(_) => Check::ok(name, shown.to_string()),
-    }
-}
-
-/// This OS user's name, from `id -un`.
-fn user_name(sys: &dyn System) -> Option<String> {
-    sys.query(&Cmd::new("id").arg("-un"))
-        .ok()
-        .filter(|o| o.ok())
-        .map(|o| o.stdout.trim().to_string())
-        .filter(|n| !n.is_empty())
-}
-
-/// The server user of a hub host whose server side runs as its own OS user. The
-/// installer's configuration records it (`[server_user]`); the client user's, from
-/// `client install`, does not, so there it is the user the installed hub unit runs as,
-/// with the `HOME` the unit gives it (`--server-home`, which need not be its account's).
-fn server_user(sys: &dyn System, c: &Config, me: Option<&str>) -> Option<ServerUser> {
-    let mut user = if let Some(user) = &c.server_user {
-        user.clone()
-    } else {
-        if c.server.is_some() {
-            return None;
-        }
-        let (name, home) =
-            service::system_account(sys, Service::Hub).filter(|(n, _)| Some(n.as_str()) != me)?;
-        let home = home.or_else(|| crate::system::home_of(sys, &name))?;
-        ServerUser {
-            name,
-            home: home.display().to_string(),
-            console_url: None,
-            slack: false,
-            client_user: None,
-        }
-    };
-    user.slack = crate::system::slack_enabled(sys, &user);
-    Some(user)
-}
-
-const SLACK_CRED: &str = "hub-users/slack.cred";
-const SLACK_FILES: [&str; 3] = [SLACK_CRED, BOT_TOKEN_FILE, APP_TOKEN_FILE];
-
-fn slack_server_checks(dir: &Path, uid: Option<u32>) -> Vec<Check> {
-    SLACK_FILES
-        .into_iter()
-        .map(|file| {
-            let name = format!("Slack {file}");
-            let path = dir.join(file);
-            match std::fs::symlink_metadata(&path) {
-                Err(e) => Check::fail(
-                    name,
-                    e.to_string(),
-                    "`hgl-ai server install --slack --keep-token`",
-                ),
-                Ok(meta) if !meta.is_file() => Check::fail(
-                    name,
-                    "expected a regular file",
-                    format!(
-                        "replace {} with a regular mode-0600 file owned by the server user",
-                        path.display()
-                    ),
-                ),
-                Ok(meta) if meta.mode() & 0o7777 != 0o600 => {
-                    let mode = meta.mode() & 0o7777;
-                    Check::fail(
-                        name,
-                        format!("mode {mode:o}, expected 600"),
-                        format!("`chmod 600 {}`", path.display()),
-                    )
-                }
-                Ok(meta) if Some(meta.uid()) != uid => Check::fail(
-                    name,
-                    "expected ownership by the server user",
-                    format!("`sudo chown $(id -un) {}`", path.display()),
-                ),
-                Ok(_) => Check::ok(name, "owned by the server user, mode 600"),
-            }
-        })
-        .collect()
-}
-
-/// The server side and the client side apart (docs/install.md): the server user's home
-/// is its own (mode 0700), and owner-channel credentials are out of the client user's
-/// reach (checked where the client runs: `client` false for an installer whose client
-/// is another user); on the server user's side, its credentials are its own, mode 0600.
-fn separation_checks(
-    sys: &dyn System,
-    c: &Config,
-    server_user: Option<&ServerUser>,
-    client: bool,
-) -> Vec<Check> {
-    let env = sys.env();
-    let mut out = Vec::new();
-    let me = sys
-        .query(&Cmd::new("id").arg("-u"))
-        .ok()
-        .and_then(|o| o.stdout.trim().parse::<u32>().ok());
-    if let Some(su) = server_user {
-        let home = env.expand(&su.home);
-        let stat = match env.os {
-            crate::Os::Linux => Cmd::new("stat").args(["-c", "%U %a"]),
-            crate::Os::MacOs => Cmd::new("stat").args(["-f", "%Su %Lp"]),
-        }
-        .arg(home.display().to_string());
-        let got = sys
-            .query(&stat)
-            .ok()
-            .filter(|o| o.ok())
-            .map(|o| o.stdout.trim().to_string());
-        let want = format!("{} 700", su.name);
-        out.push(match got {
-            Some(g) if g == want => Check::ok(
-                "server user",
-                format!("{} owns {} (mode 700)", su.name, su.home),
-            ),
-            Some(g) => Check::fail(
-                "server user",
-                format!("{}: owner and mode are {g}, not {want}", su.home),
-                format!(
-                    "`sudo chown -R {0} {1} && sudo chmod 700 {1}`",
-                    su.name, su.home
-                ),
-            ),
-            None => Check::fail(
-                "server user",
-                format!("no {}", su.home),
-                "`hgl-ai server install`",
-            ),
-        });
-        let cred = home.join(".config/hgl-ai/hub-users/console.cred");
-        if client {
-            out.push(if sys.can_read(&cred) {
-                Check::fail(
-                    "console credential",
-                    format!(
-                        "{} is readable by you, the client user: an agent could speak as the owner",
-                        cred.display()
-                    ),
-                    format!(
-                        "`sudo chmod 700 {}` and `sudo chmod 600 {}`",
-                        su.home,
-                        cred.display()
-                    ),
-                )
-            } else {
-                Check::ok("console credential", "not readable by the client user")
-            });
-            if su.slack {
-                let dir = home.join(".config/hgl-ai");
-                for file in SLACK_FILES {
-                    let name = format!("Slack {file}");
-                    let path = dir.join(file);
-                    out.push(if sys.can_read(&path) {
-                        Check::fail(
-                            name,
-                            format!("{} is readable by the client user", path.display()),
-                            format!("`sudo chmod 700 {}`", su.home),
-                        )
-                    } else {
-                        Check::ok(name, "not readable by the client user")
-                    });
-                }
-            }
-        }
-    } else if let Some(srv) = &c.server {
-        let cred = env.config_dir().join("hub-users/console.cred");
-        if srv.units == hgl_ai_config::Units::User && sys.exists(&cred) {
-            out.push(Check::warn(
-                "console credential",
-                "a same-user install: this user, and every agent it runs, can read the console's credential",
-                "install the server side as its own user (`hgl-ai server install` without --same-user)",
-            ));
-        }
-        if srv.units == hgl_ai_config::Units::System {
-            // As the server user: its secrets are its own, mode 0600.
-            let config_dir = env.config_dir();
-            let slack_cred = config_dir.join(SLACK_CRED);
-            if c.slack.is_some() {
-                out.extend(slack_server_checks(&config_dir, me));
-            }
-            let mut files = vec![env.expand(&c.hub.token_file)];
-            let dir = config_dir.join("hub-users");
-            if let Ok(rd) = std::fs::read_dir(&dir) {
-                files.extend(rd.flatten().map(|e| e.path()));
-            }
-            for f in files.iter().filter(|f| sys.exists(f)) {
-                if c.slack.is_some() && *f == slack_cred {
-                    continue;
-                }
-                let shown = env.contract(f);
-                let mode = sys.mode(f).ok();
-                let uid = sys.owner_uid(f).ok();
-                out.push(match (mode, uid, me) {
-                    (Some(m), _, _) if !crate::token::mode_ok(m) => Check::fail(
-                        format!("secret {shown}"),
-                        format!("mode {m:o}"),
-                        format!("`chmod 600 {shown}`"),
-                    ),
-                    (_, Some(u), Some(me)) if u != me => Check::fail(
-                        format!("secret {shown}"),
-                        "owned by another user".to_string(),
-                        format!("`sudo chown $(id -un) {shown}`"),
-                    ),
-                    _ => Check::ok(format!("secret {shown}"), "mode 600, own"),
-                });
-            }
-        }
-    }
-    out
-}
-
-/// `[console]`: who can sign in, how, and the secrets beside the configuration.
-fn console_checks(sys: &dyn System, c: &hgl_ai_config::Console) -> Vec<Check> {
-    let mut out = Vec::new();
-    let missing = c.missing_handles();
-    let no_email = c.without_email();
-    let members = c.members().unwrap_or_default();
-    out.push(if c.users.is_empty() {
-        Check::warn(
-            "console users",
-            "nobody may sign in",
-            "add `{ email = \"<email>\", handle = \"<name>\" }` to [console] users",
-        )
-    } else if !no_email.is_empty() {
-        let fixes: Vec<String> = members
-            .iter()
-            .filter(|m| m.email.is_none())
-            .map(|m| {
-                let mut f = format!(
-                    "{{ email = \"<email>\", handle = \"{}\"",
-                    m.handle.as_deref().unwrap_or("<name>")
-                );
-                for (k, v) in [
-                    ("github", &m.github),
-                    ("apple", &m.apple),
-                    ("google", &m.google),
-                ] {
-                    if let Some(v) = v {
-                        f.push_str(&format!(", {k} = \"{v}\""));
-                    }
-                }
-                f.push_str(" }");
-                f
-            })
-            .collect();
-        Check::fail(
-            "console users",
-            format!(
-                "no email for {}: a user is keyed by email",
-                no_email.join(", ")
-            ),
-            format!("write {}", fixes.join(", ")),
-        )
-    } else if !missing.is_empty() {
-        Check::warn(
-            "console users",
-            format!(
-                "no handle for {}: their words are signed by email",
-                missing.join(", ")
-            ),
-            "add `handle = \"<the name they sign with>\"` (OWN-10)",
-        )
-    } else {
-        let names: Vec<String> = members
-            .iter()
-            .map(|m| {
-                let h = m.handle.as_deref().unwrap_or("?");
-                let note = if h.chars().count() > 12 {
-                    "; a shorter handle reads better"
-                } else {
-                    ""
-                };
-                format!("{h} ({}){note}", m.key)
-            })
-            .collect();
-        Check::ok("console users", names.join(", "))
-    });
-    if c.github.is_none() && c.apple.is_none() && c.google.is_none() {
-        out.push(Check::warn(
-            "console sign-in",
-            "no GitHub, Apple or Google app: a first sign-in or a new device cannot enrol a passkey",
-            "set [console.github], [console.apple] or [console.google] (docs/install.md)",
-        ));
-    }
-    if let Some(g) = &c.google {
-        out.push(secret_check(sys, "console google", &g.secret_file));
-    }
-    if let Some(g) = &c.github {
-        out.push(secret_check(sys, "console github", &g.secret_file));
-    }
-    if let Some(a) = &c.apple {
-        out.push(secret_check(sys, "console apple", &a.key_file));
-    }
-    match (&c.tls_cert, &c.tls_key) {
-        (Some(cert), Some(key)) => {
-            let p = sys.env().expand(cert);
-            out.push(if sys.exists(&p) {
-                Check::ok("console tls", format!("{cert} for {}", c.url))
-            } else {
-                Check::fail(
-                    "console tls",
-                    format!("no {cert}"),
-                    "write the certificate for the console's name",
-                )
-            });
-            out.push(secret_check(sys, "console tls key", key));
-        }
-        _ => out.push(Check::ok(
-            "console tls",
-            format!(
-                "plain HTTP on {} behind a TLS proxy for {}",
-                c.listen, c.url
-            ),
-        )),
-    }
-    if c.notify.is_empty() {
-        out.push(Check::warn(
-            "console notify",
-            "no channel: p1 questions show only in the console",
-            "add [[console.notify]] (ntfy, slack, email)",
-        ));
-    }
-    for n in &c.notify {
-        match n {
-            hgl_ai_config::Notify::Ntfy {
-                token_file: Some(t),
-                ..
-            } => out.push(secret_check(sys, "console notify ntfy", t)),
-            hgl_ai_config::Notify::Slack { webhook_file } => {
-                out.push(secret_check(sys, "console notify slack", webhook_file))
-            }
-            hgl_ai_config::Notify::Email {
-                password_file: Some(p),
-                ..
-            } => out.push(secret_check(sys, "console notify email", p)),
-            _ => {}
-        }
-    }
-    out
-}
+pub use codex::*;
+use console::*;
+pub use host::*;
+use separation::*;
 
 /// Run every check. Checks that need the configuration are skipped when it
 /// does not load.
@@ -691,9 +168,18 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         ));
     }
 
+    let no_seats = cfg.as_ref().is_some_and(|c| c.seats.is_empty());
+    let builder_only = cfg
+        .as_ref()
+        .is_some_and(|c| c.seats.is_empty() && c.server.is_none() && client_user.is_none());
+    let mut live_hosts = Err("the hub is unreachable".into());
     if let Some(c) = cfg.as_ref().filter(|_| client_user.is_none()) {
-        let tp = env.expand(&c.hub.token_file);
-        let shown = &c.hub.token_file;
+        let shown = if builder_only {
+            c.builder.credential.as_ref().unwrap_or(&c.hub.token_file)
+        } else {
+            &c.hub.token_file
+        };
+        let tp = env.expand(shown);
         let cred = token::read_credential(sys, &tp);
         let what = match &cred {
             Ok(Some(c)) => c.describe(),
@@ -747,7 +233,9 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 },
             )
         });
-        let health = hub.health(c).await;
+        let mut health_cfg = c.clone();
+        health_cfg.hub.token_file = env.expand(shown).display().to_string();
+        let health = hub.health(&health_cfg).await;
         let reached = health.is_ok();
         out.push(match health {
             Err(e) => Check::fail(
@@ -762,11 +250,254 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             ),
             Ok(_) => Check::ok("hub", format!("{} (stream and buckets present)", c.hub.url)),
         });
+        let slack = (c
+            .server
+            .as_ref()
+            .is_some_and(|server| server.units == hgl_ai_config::Units::System)
+            && c.slack.is_some())
+            || su.as_ref().is_some_and(|user| user.slack);
+        if reached && slack {
+            let log = service::system_log_hint(env.os, Service::Slack);
+            out.push(match hub.slack_startup(&health_cfg).await {
+                Ok(Some(error)) if error != "ok" => Check::warn(
+                    "Slack startup", error,
+                    format!("logs: {log}; for missing_scope, use groups:history, chat:write and app_mentions:read; the app token needs connections:write; remove channels:history, im:history and mpim:history, then reinstall the app. If the channel was made private, check its scopes and app membership; for not_in_channel invite the app; for channel_not_found check the channel ID"),
+                ),
+                Ok(Some(_)) => Check::ok("Slack startup", "startup succeeded"),
+                Ok(None) => Check::warn("Slack startup", "no startup status recorded", format!("logs: {log}; check that the adapter is running and refresh hub user permissions with `hgl-ai server install --slack --keep-token`")),
+                Err(_) => Check::warn("Slack startup", "cannot read startup status", "check hub connectivity and refresh hub user permissions with `hgl-ai server install --slack --keep-token`"),
+            });
+        }
+        // A hub whose `nats.conf` predates per-user inboxes lets every user read every
+        // client's JetStream and KV replies (hgl-ai#111). The file when this host has it;
+        // else the live hub, as on a system install, whose `nats.conf` is not readable.
+        if reached && (c.server.is_some() || su.is_some()) {
+            let conf = c
+                .server
+                .as_ref()
+                .is_some_and(|s| s.auth == hgl_ai_config::HubAuth::Users)
+                .then(|| env.expand(&c.paths.data_dir).join("nats.conf"))
+                .and_then(|p| sys.read_to_string(&p).ok())
+                .is_some_and(|text| text.contains("\"_INBOX.>\""));
+            let detail = if conf {
+                Some("nats.conf lets every hub user read every client's replies (`_INBOX.>`)")
+            } else if hub.shared_inbox(&health_cfg).await == Some(true) {
+                Some(
+                    "the hub lets this host's user subscribe to every client's replies (`_INBOX.>`)",
+                )
+            } else {
+                None
+            };
+            if let Some(d) = detail {
+                out.push(Check::warn(
+                    "hub inboxes",
+                    d,
+                    "once every client runs this version, rerun `hgl-ai server install` (docs/install.md, Hub users)",
+                ));
+            }
+        }
+        // On the hub's host: the accounts `nats.conf` gives the users (hgl-ai#141), when this
+        // host can read it.
+        let hub_host = reached && (c.server.is_some() || su.is_some());
+        if hub_host {
+            let name = "controller inbox watchdog";
+            let fix = "check the coordinator service on the hub";
+            out.push(match hub.controller_inbox(&health_cfg).await {
+                Ok(Some(InboxCheck { checked_at, result })) => {
+                    let at = hgl_ai_proto::utc_stamp(checked_at);
+                    match result {
+                        InboxCheckResult::Clear => Check::ok(name, format!("clear at {at}")),
+                        InboxCheckResult::Overdue(note) => Check::warn(
+                            name,
+                            format!(
+                                "overdue at {at}. Oldest unread note #{} queued at {}",
+                                note.seq,
+                                hgl_ai_proto::utc_stamp(note.published_at)
+                            ),
+                            "check the controller inbox watcher",
+                        ),
+                        InboxCheckResult::Unavailable => {
+                            Check::warn(name, format!("inbox unreadable at {at}"), fix)
+                        }
+                    }
+                }
+                Ok(None) => Check::warn(name, "no result recorded", fix),
+                Err(_) => Check::warn(name, "cannot read last result", fix),
+            });
+        }
+        let dir = env.expand(&c.paths.data_dir);
+        let audit = c
+            .server
+            .as_ref()
+            .filter(|s| hub_host && s.auth == hgl_ai_config::HubAuth::Users)
+            .and_then(|_| sys.read_to_string(&dir.join("nats.conf")).ok())
+            .map(|text| {
+                let reg = crate::users::Registry::load(sys, &dir).unwrap_or_default();
+                crate::users::audit(&text, &reg)
+            });
+        // Any host: the live probe detects a write outside this host's role that reaches the
+        // hub; it never shows that none can. That the boundary holds is the audit's
+        // (r6 on #192): `ok` only on the hub, from an audited account layout.
+        // Unreachable: the probe cannot run, which is "cannot test" (seq 2068).
+        let boundary = if reached {
+            hub.boundary(&health_cfg).await
+        } else {
+            Err("the hub is unreachable".to_string())
+        };
+        let canary = hgl_ai_proto::KV_CANARY;
+        match &boundary {
+            Ok(None) => {}
+            Ok(Some(b)) if !b.wrote.is_empty() && b.accounts => out.push(Check::fail(
+                "hub boundary",
+                format!(
+                    "on role accounts, the hub stored a write to {canary} this role may not \
+                     make, {}: role boundaries are not enforced",
+                    b.wrote.join(" and ")
+                ),
+                "check `hub accounts` on the hub; render nats.conf from the registry again",
+            )),
+            // The owner accepted one account's risk until the cutover (hgl-ai#141): a
+            // warning, so that it hides no other failure.
+            Ok(Some(b)) if !b.accounts => out.push(Check::warn(
+                "hub boundary",
+                format!(
+                    "single account: replies not isolated until the hgl-ai#147 cutover, see \
+                     hgl-ai#141{}",
+                    if b.wrote.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (a write to {canary} arrived {})", b.wrote.join(" and "))
+                    }
+                ),
+                "the cutover to one account per role (hgl-ai#147)",
+            )),
+            Ok(Some(_)) => {
+                let unaudited = match &audit {
+                    Some(Ok(a)) if a.layout == crate::users::Layout::Accounts => {
+                        (!a.problems.is_empty())
+                            .then(|| "nats.conf fails the account audit (`hub accounts`)".into())
+                    }
+                    Some(Ok(_)) => {
+                        Some("nats.conf is not the account layout the hub serves".to_string())
+                    }
+                    Some(Err(e)) => Some(format!("cannot read nats.conf: {e}")),
+                    None => Some("no account audit here: nats.conf is the hub's".into()),
+                };
+                out.push(match unaudited {
+                    None => Check::ok(
+                        "hub boundary",
+                        "role accounts, and nats.conf passes the account audit; the live \
+                         probe saw no breach",
+                    ),
+                    Some(why) => Check::warn(
+                        "hub boundary",
+                        format!("cannot test: {why}; the live probe saw no breach"),
+                        "run `hgl-ai doctor` on the hub, as its server user, where \
+                         `hub accounts` audits nats.conf",
+                    ),
+                });
+            }
+            Err(e) => out.push(Check::warn(
+                "hub boundary",
+                format!("cannot test: {e}"),
+                if reached {
+                    "`hgl-ai init` provisions the canary bucket"
+                } else {
+                    "check the link to the hub and the token"
+                },
+            )),
+        }
+        if reached {
+            live_hosts = hub.hosts(&health_cfg).await;
+        }
+        if hub_host {
+            let rerender = "render nats.conf from the registry again (`hgl-ai server \
+                            install`); do not edit its accounts by hand";
+            let one = |n: String| {
+                Check::warn(
+                    "hub accounts",
+                    format!("{n} in one account: role boundaries are not enforced"),
+                    "move the hub to one account per role once `hub clients` lists no host \
+                     (hgl-ai#141)",
+                )
+            };
+            match &audit {
+                Some(Err(e)) => out.push(Check::warn(
+                    "hub accounts",
+                    format!("cannot read nats.conf: {e}"),
+                    rerender,
+                )),
+                Some(Ok(a)) => match a.layout {
+                    crate::users::Layout::Token => {}
+                    crate::users::Layout::OneAccount { users } => {
+                        out.push(one(format!("{users} hub users")));
+                    }
+                    crate::users::Layout::Accounts if a.problems.is_empty() => {
+                        out.push(Check::ok(
+                            "hub accounts",
+                            "one account per role, the admin alone in HUB, service exports \
+                             and imports within the access table",
+                        ));
+                    }
+                    crate::users::Layout::Accounts => {
+                        out.push(Check::fail("hub accounts", a.problems.join("; "), rerender))
+                    }
+                },
+                // What the hub showed this host's user: its layout, not an audit.
+                None => match &boundary {
+                    Ok(Some(b)) if b.accounts => out.push(Check::ok(
+                        "hub accounts",
+                        "this host's user is in a role account (nats.conf is not readable \
+                         here: run doctor as the server user for the full check)",
+                    )),
+                    Ok(Some(_)) => out.push(one("this host's user and the rest".into())),
+                    _ => {}
+                },
+            }
+            // Hosts whose client cannot use role accounts yet: the cutover waits for them.
+            out.push(match &live_hosts {
+                Ok(hosts) => {
+                    let old: std::collections::BTreeSet<&str> = hosts
+                        .iter()
+                        .filter(|h| !h.accounts_capable)
+                        .map(|h| h.host.as_str())
+                        .collect();
+                    if old.is_empty() {
+                        Check::ok(
+                            "hub clients",
+                            format!(
+                                "every live host's client can use role accounts ({} live)",
+                                hosts
+                                    .iter()
+                                    .map(|h| &h.host)
+                                    .collect::<std::collections::BTreeSet<_>>()
+                                    .len()
+                            ),
+                        )
+                    } else {
+                        Check::warn(
+                            "hub clients",
+                            format!(
+                                "live hosts whose client predates role accounts: {}",
+                                old.into_iter().collect::<Vec<_>>().join(", ")
+                            ),
+                            "upgrade hgl-ai on each and rerun `hgl-ai client install` there, \
+                             which restarts its bridge",
+                        )
+                    }
+                }
+                Err(e) => Check::warn(
+                    "hub clients",
+                    format!("cannot read the live hosts: {e}"),
+                    "check the hub",
+                ),
+            });
+        }
         // On the hub's host (this user's own server, or a server user found from the hub
         // unit, as for a `--client-user`): consumers on the telemetry streams that outlive
         // a page. No fleet part makes one; the `viewer` user can (docs/design.md §9).
         if reached && (c.server.is_some() || su.is_some()) {
-            out.push(match hub.durables(c).await {
+            out.push(match hub.durables(&health_cfg).await {
                 Ok(d) if d.is_empty() => {
                     Check::ok("telemetry consumers", "none that outlives its page")
                 }
@@ -777,8 +508,10 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                          console page's `viewer` hub user can create them)",
                         d.join(", ")
                     ),
-                    "delete each as the admin hub user (`nats consumer rm <stream> <name>`); \
-                     if they come back, reissue the viewer's credential",
+                    "rerun `hgl-ai server install`, which retires the viewer's consumers on \
+                     the buckets it no longer reads; delete the rest as the admin hub user \
+                     (`nats consumer rm <stream> <name>`); if they come back, reissue the \
+                     viewer's credential",
                 ),
                 Err(e) => Check::warn(
                     "telemetry consumers",
@@ -796,7 +529,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             .as_ref()
             .is_some_and(|s| s.units == hgl_ai_config::Units::System)
     });
-    let no_client = server_side || client_user.is_some();
+    let no_client = server_side || client_user.is_some() || no_seats;
     let path = client_path(sys);
     let clis: Vec<(Runtime, std::path::PathBuf)> = if no_client {
         Vec::new()
@@ -853,14 +586,13 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             (system_units && c.slack.is_some()) || su.as_ref().is_some_and(|user| user.slack);
         // The server user (a system install) has no client of its own, nor has an
         // installer whose client is another user.
-        let mut svcs = if system_units || client_user.is_some() {
-            Vec::new()
-        } else {
-            vec![
-                (Service::Bridge, reinstall.clone()),
-                (Service::Builder, reinstall.clone()),
-            ]
-        };
+        let mut svcs = Vec::new();
+        if !system_units && client_user.is_none() {
+            if !no_seats {
+                svcs.push((Service::Bridge, reinstall.clone()));
+            }
+            svcs.push((Service::Builder, reinstall.clone()));
+        }
         if c.server.is_some() || su.is_some() {
             svcs.push((Service::Hub, "`hgl-ai server install`".into()));
             svcs.push((Service::Coord, "`hgl-ai server install`".into()));
@@ -877,27 +609,161 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         let system = |s: Service| system_units || (!client(s) && su.is_some());
         for (s, install) in svcs {
             let name = format!("service {}", s.short());
-            let st = if system(s) {
-                service::system_state(sys, s)
+            if s == Service::Builder
+                && let Some(user) = c.builder.user.as_deref()
+            {
+                if env.os == crate::Os::MacOs {
+                    let state = service::system_state(sys, s);
+                    if state != State::NotInstalled {
+                        let account = service::system_account(sys, s);
+                        out.push(
+                            if account.as_ref().is_none_or(|(actual, _)| actual != user) {
+                                Check::fail(
+                                    name,
+                                    format!("system service user does not match {user}"),
+                                    "correct the LaunchDaemon UserName",
+                                )
+                            } else if state == State::Running {
+                                Check::ok(name, format!("running (system, user {user})"))
+                            } else {
+                                Check::fail(
+                                    name,
+                                    format!("not running (system, user {user})"),
+                                    format!("check the builder service as {user}"),
+                                )
+                            },
+                        );
+                        continue;
+                    }
+                }
+                // Query the system manager once, including its configured service user.
+                let result = match env.os {
+                    crate::Os::Linux => sys
+                        .query(
+                            &Cmd::new("systemctl")
+                                .args([
+                                    "--no-ask-password",
+                                    "show",
+                                    "-p",
+                                    "LoadState,ActiveState,User",
+                                    &s.unit(),
+                                ])
+                                .timeout(PROBE),
+                        )
+                        .ok()
+                        .filter(|o| o.ok()),
+                    crate::Os::MacOs => None,
+                };
+                if let Some(o) = &result
+                    && o.stdout.lines().any(|l| l.trim() == "LoadState=loaded")
+                {
+                    let matches_user = o.stdout.lines().any(|l| l.trim() == format!("User={user}"));
+                    let active = o.stdout.lines().any(|l| l.trim() == "ActiveState=active");
+                    out.push(if !matches_user {
+                        Check::fail(
+                            name,
+                            format!("system service user does not match {user}"),
+                            "correct the system service User",
+                        )
+                    } else if active {
+                        Check::ok(name, format!("running (system, user {user})"))
+                    } else {
+                        Check::fail(
+                            name,
+                            format!("not running (system, user {user})"),
+                            format!("check the builder service as {user}"),
+                        )
+                    });
+                    continue;
+                }
+                if Some(user) != me.as_deref() {
+                    let uid = sys
+                        .query(&Cmd::new("id").args(["-u", user]).timeout(PROBE))
+                        .ok()
+                        .filter(|o| o.ok())
+                        .map(|o| o.stdout.trim().to_string());
+                    let result = uid.and_then(|uid| {
+                        let cmd = match env.os {
+                            crate::Os::Linux => Cmd::new("systemctl").args([
+                                "--user",
+                                "--machine",
+                                &format!("{user}@"),
+                                "--no-ask-password",
+                                "show",
+                                "-p",
+                                "LoadState,ActiveState",
+                                &s.unit(),
+                            ]),
+                            crate::Os::MacOs => Cmd::new("launchctl")
+                                .args(["print", &format!("gui/{uid}/{}", s.label())]),
+                        };
+                        sys.query(&cmd.timeout(PROBE)).ok().filter(|o| o.ok())
+                    });
+                    out.push(match result {
+                        Some(o)
+                            if o.stdout.lines().any(|l| {
+                                matches!(l.trim(), "ActiveState=active" | "state = running")
+                            }) =>
+                        {
+                            Check::ok(name, format!("running (user {user})"))
+                        }
+                        Some(_) => Check::fail(
+                            name,
+                            format!("not running (user {user})"),
+                            format!("check the builder service as {user}"),
+                        ),
+                        None => Check::new(
+                            name,
+                            Level::Warn,
+                            format!("cannot check user {user}'s builder service"),
+                            None,
+                        ),
+                    });
+                    continue;
+                }
+            }
+            let local = if system(s) {
+                State::NotInstalled
             } else {
                 service::state(sys, s)
             };
-            let hint = if system(s) {
+            let use_system = system(s)
+                || (s == Service::Builder
+                    && c.builder.user.is_none()
+                    && local == State::NotInstalled
+                    && service::system_state(sys, s) != State::NotInstalled);
+            let st = if use_system {
+                service::system_state(sys, s)
+            } else {
+                local
+            };
+            let hint = if use_system {
                 let start = match env.os {
                     crate::Os::Linux => format!("`sudo systemctl start {}`", s.unit()),
                     crate::Os::MacOs => format!("`sudo launchctl kickstart system/{}`", s.label()),
                 };
                 format!("{start}; logs: {}", service::system_log_hint(env.os, s))
             } else {
-                format!("`{}`", service::start_hint(env, s))
+                format!("`{}`", service::start_hint(sys, s))
             };
             out.push(match st {
                 State::Running => Check::ok(
                     name,
-                    if system(s) {
-                        "running (system)"
+                    if use_system {
+                        match (s, service::system_account(sys, s)) {
+                            (Service::Builder, Some((user, _))) => {
+                                format!("running (system, user {user})")
+                            }
+                            _ => "running (system)".to_string(),
+                        }
+                    } else if s == Service::Bridge {
+                        bridge_running_detail(
+                            sys,
+                            live_hosts.as_deref().unwrap_or_default(),
+                            &c.host,
+                        )
                     } else {
-                        "running"
+                        "running".to_string()
                     },
                 ),
                 State::Stopped => Check::fail(name, "installed, not running", hint),
@@ -917,7 +783,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 ),
                 State::NotInstalled => Check::fail(name, "not installed", install),
             });
-            if system(s)
+            if use_system
                 && st != State::NotInstalled
                 && let Some(why) = service::system_log_unsafe(sys, s)
             {
@@ -939,7 +805,10 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         ));
         // Lingering keeps the client's user services up: none here on the server side,
         // nor for an installer whose client is another user.
-        if !no_client && let Ok(Some(on)) = service::linger(sys, false) {
+        if !server_side
+            && client_user.is_none()
+            && let Ok(Some(on)) = service::linger(sys, false)
+        {
             out.push(if on {
                 Check::ok("lingering", "on")
             } else {
@@ -1006,6 +875,31 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             ),
         });
     }
+    if builder_only
+        && let Some(credential) = cfg.as_ref().and_then(|c| c.builder.credential.as_deref())
+    {
+        let path = env.expand(credential);
+        let uid = sys
+            .query(&Cmd::new("id").arg("-u"))
+            .ok()
+            .filter(|o| o.ok())
+            .and_then(|o| o.stdout.trim().parse::<u32>().ok());
+        out.push(match (std::fs::symlink_metadata(&path), uid) {
+            (Ok(meta), Some(me))
+                if meta.is_file() && meta.mode() & 0o7777 == 0o600 && meta.uid() == me =>
+            {
+                Check::ok(
+                    "builder credential",
+                    format!("{credential} (mode 600, own)"),
+                )
+            }
+            _ => Check::fail(
+                "builder credential",
+                format!("{credential} must be owned by this user with mode 600"),
+                format!("check ownership and `chmod 600 {credential}`"),
+            ),
+        });
+    }
     // `gh` with the token the coordinator uses (`[github] token_file`), when there is one.
     let token_file = cfg.as_ref().and_then(|c| c.github.token_file.clone());
     let mut gh_token = None;
@@ -1040,7 +934,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         None => Check::fail("git", "not on PATH", "install git"),
     });
     // `gh` is the client's (and, with a token, the coordinator's).
-    if client_user.is_some() && token_file.is_none() {
+    if builder_only || (client_user.is_some() && token_file.is_none()) {
         return out;
     }
     out.push(match tool("gh") {
@@ -1067,6 +961,37 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         },
     });
     out
+}
+
+fn bridge_running_detail(
+    sys: &dyn System,
+    hosts: &[hgl_ai_proto::HostRecord],
+    local_host: &str,
+) -> String {
+    let mut detail = "running".to_string();
+    if let Some(unit) = service::bridge_service_detail(sys) {
+        detail.push_str(&format!(" ({unit})"));
+    }
+    for record in hosts.iter().filter(|h| h.host == local_host) {
+        let Some(bridge) = &record.bridge else {
+            continue;
+        };
+        let seats = record
+            .seats
+            .iter()
+            .map(|s| s.seat.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let turns = record.seats.iter().filter(|s| s.turn.is_some()).count();
+        detail.push_str(&format!(". Bridge PID {}", bridge.pid));
+        if bridge.upgrading {
+            detail.push_str(&format!(" upgrading, {turns} turns left"));
+        }
+        if !seats.is_empty() {
+            detail.push_str(&format!(" serves {seats}"));
+        }
+    }
+    detail
 }
 
 #[cfg(test)]
@@ -1187,13 +1112,330 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn builder_only_skips_agent_checks() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = Config::new("build-1");
+        cfg.builder.credential = Some("~/builder.cred".into());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let uid = std::fs::metadata(&f.env.home).unwrap().uid();
+        f.on(
+            move |c| match (c.program.as_str(), c.args.first().map(String::as_str)) {
+                ("id", Some("-u")) => Output::success(format!("{uid}\n")),
+                ("systemctl", _) => Output::success("active\n"),
+                ("df", _) => Output::success(DF),
+                _ => Output::success(""),
+            },
+        );
+        std::fs::write(f.env.home.join("builder.cred"), "credential").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            f.env.home.join("builder.cred"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let hub = FakeHub::up();
+        let cs = run(&f, &hub).await;
+        assert!(!any_fail(&cs), "{cs:?}");
+        assert_eq!(
+            hub.creds.borrow()[0],
+            f.env.home.join("builder.cred").display().to_string()
+        );
+        for name in ["service bridge", "cli codex", "skill codex", "tmux", "gh"] {
+            assert!(!cs.iter().any(|c| c.name == name), "unexpected {name}");
+        }
+        assert!(
+            cs.iter()
+                .any(|c| c.name == "builder credential" && c.level == Level::Ok)
+        );
+        assert!(
+            cs.iter()
+                .any(|c| c.name == "service builder" && c.level == Level::Ok)
+        );
+    }
+
+    #[tokio::test]
+    async fn builder_classification_uses_config_and_checks_regular_credential() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = Config::new("build-1");
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        assert!(
+            !std::fs::read_to_string(&f.env.config_path)
+                .unwrap()
+                .contains("[builder]")
+        );
+        let cs = run(&f, &FakeHub::up()).await;
+        assert!(!cs.iter().any(|c| c.name == "gh"));
+        cfg.server = Some(hgl_ai_config::Server::default());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let cs = run(&f, &FakeHub::up()).await;
+        assert!(cs.iter().any(|c| c.name == "gh"));
+        cfg.server = None;
+        cfg.builder.credential = Some("~/builder.cred".into());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let uid = std::fs::metadata(&f.env.home).unwrap().uid();
+        f.on(move |c| {
+            if c.program == "id" {
+                Output::success(format!("{uid}\n"))
+            } else {
+                Output::success("")
+            }
+        });
+        let target = f.env.home.join("real.cred");
+        let credential = f.env.home.join("builder.cred");
+        std::fs::write(&target, "token").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, &credential).unwrap();
+        let cs = run(&f, &FakeHub::up()).await;
+        assert!(
+            cs.iter()
+                .any(|c| c.name == "builder credential" && c.level == Level::Fail)
+        );
+        std::fs::remove_file(&credential).unwrap();
+        std::fs::rename(&target, &credential).unwrap();
+        std::fs::set_permissions(&credential, std::fs::Permissions::from_mode(0o4600)).unwrap();
+        let cs = run(&f, &FakeHub::up()).await;
+        assert!(
+            cs.iter()
+                .any(|c| c.name == "builder credential" && c.level == Level::Fail)
+        );
+    }
+
+    #[tokio::test]
+    async fn builder_only_on_hub_uses_builder_credential_for_all_probes() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = Config::new("build-1");
+        cfg.builder.credential = Some("~/builder.cred".into());
+        cfg.server_user = Some(ServerUser {
+            name: "server".into(),
+            home: f.env.home.join("server").display().to_string(),
+            console_url: None,
+            slack: true,
+            client_user: None,
+        });
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        crate::sys::write_atomic(&f.env.home.join("builder.cred"), b"token", 0o600).unwrap();
+        std::fs::remove_file(f.env.home.join(".config/hgl-ai/hub.token")).unwrap();
+        let hub = FakeHub {
+            shared_inbox: Some(true),
+            ..FakeHub::up()
+        };
+        let cs = run(&f, &hub).await;
+        assert!(
+            cs.iter()
+                .any(|c| c.name == "hub inboxes" && c.level == Level::Warn)
+        );
+        assert!(
+            cs.iter()
+                .any(|c| c.name == "telemetry consumers" && c.level == Level::Ok)
+        );
+        assert!(
+            cs.iter()
+                .any(|c| c.name == "Slack startup" && c.level == Level::Ok)
+        );
+        assert_eq!(
+            *hub.calls.borrow(),
+            [
+                "health",
+                "slack_startup",
+                "shared_inbox",
+                "controller_inbox",
+                "boundary",
+                "hosts",
+                "durables"
+            ]
+        );
+        assert_eq!(
+            *hub.creds.borrow(),
+            vec![f.env.home.join("builder.cred").display().to_string(); 7]
+        );
+    }
+
+    #[tokio::test]
+    async fn seatless_user_builder_checks_lingering() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        crate::save_config(&f, &f.env, &Config::new("build-1")).unwrap();
+        for (answer, level) in [("yes", Level::Ok), ("no", Level::Warn)] {
+            f.on(move |c| match c.program.as_str() {
+                "id" => Output::success("1000\n"),
+                "loginctl" => Output::success(answer),
+                "systemctl" => Output::success("active\n"),
+                "df" => Output::success(DF),
+                _ => Output::success(""),
+            });
+            let cs = run(&f, &FakeHub::up()).await;
+            assert!(
+                cs.iter().any(|c| c.name == "lingering" && c.level == level),
+                "{cs:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn macos_configured_builder_checks_system_daemon_and_user() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::MacOs);
+        let mut cfg = Config::new("build-1");
+        cfg.builder.user = Some("builder".into());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        for (state, user, expected) in [
+            ("running", "builder", Level::Ok),
+            ("waiting", "builder", Level::Fail),
+            ("running", "other", Level::Fail),
+        ] {
+            f.on(move |c| {
+                let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
+                match (c.program.as_str(), a.as_slice()) {
+                    ("id", ["-un"]) => Output::success("agents\n"),
+                    ("launchctl", ["print", target])
+                        if target.starts_with("system/") && target.contains("builder") =>
+                    {
+                        Output::success(format!("state = {state}\n"))
+                    }
+                    ("launchctl", ["print", target]) if target.starts_with("gui/") => {
+                        panic!("system daemon was shadowed by user agent")
+                    }
+                    ("plutil", ["-extract", "UserName", ..]) => Output::success(user),
+                    _ => Output::failure(1, "not found"),
+                }
+            });
+            let cs = run(&f, &FakeHub::up()).await;
+            assert!(
+                cs.iter()
+                    .any(|c| c.name == "service builder" && c.level == expected),
+                "{cs:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn builder_other_user_service_is_reported() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.builder.user = Some("builder".into());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        f.on(
+            |c| match (c.program.as_str(), c.args.first().map(String::as_str)) {
+                ("id", Some("-un")) => Output::success("agents\n"),
+                ("id", _) => Output::success("1001\n"),
+                ("systemctl", Some("--user")) => {
+                    Output::success("LoadState=loaded\nActiveState=active\n")
+                }
+                ("systemctl", _) => Output::success("LoadState=not-found\nActiveState=inactive\n"),
+                _ => Output::success(""),
+            },
+        );
+        let cs = run(&f, &FakeHub::up()).await;
+        assert!(cs.iter().any(|c| c.name == "service builder"
+            && c.level == Level::Ok
+            && c.detail.contains("user builder")));
+    }
+
+    #[tokio::test]
+    async fn configured_builder_prefers_system_and_checks_user() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.builder.user = Some("builder".into());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        for (state, user, expected) in [
+            ("active", "builder", Level::Ok),
+            ("active", "other", Level::Fail),
+            ("inactive", "builder", Level::Fail),
+        ] {
+            let output = format!("LoadState=loaded\nActiveState={state}\nUser={user}\n");
+            f.on(move |c| {
+                if c.program == "systemctl"
+                    && c.args.iter().any(|a| a == "LoadState,ActiveState,User")
+                {
+                    assert!(c.args.iter().any(|a| a == "--no-ask-password"));
+                    assert_eq!(c.timeout, Some(PROBE));
+                    Output::success(&output)
+                } else {
+                    Output::success("")
+                }
+            });
+            let cs = run(&f, &FakeHub::up()).await;
+            assert!(
+                cs.iter()
+                    .any(|c| c.name == "service builder" && c.level == expected),
+                "{cs:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unreachable_other_user_manager_warns_and_stopped_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.builder.user = Some("builder".into());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        for (reachable, expected) in [(false, Level::Warn), (true, Level::Fail)] {
+            f.on(
+                move |c| match (c.program.as_str(), c.args.first().map(String::as_str)) {
+                    ("id", Some("-un")) => Output::success("agents\n"),
+                    ("id", _) => Output::success("1001\n"),
+                    ("systemctl", Some("--user")) if reachable => {
+                        Output::success("LoadState=loaded\nActiveState=inactive\n")
+                    }
+                    ("systemctl", Some("--user")) => Output::failure(1, "unreachable"),
+                    ("systemctl", _) => Output::success("LoadState=not-found\n"),
+                    _ => Output::success(""),
+                },
+            );
+            let cs = run(&f, &FakeHub::up()).await;
+            assert!(
+                cs.iter()
+                    .any(|c| c.name == "service builder" && c.level == expected),
+                "{cs:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn builder_system_service_is_reported() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        std::fs::remove_file(
+            f.env
+                .home
+                .join(".config/systemd/user/hgl-ai-builder.service"),
+        )
+        .unwrap();
+        f.on(|c| {
+            if c.program == "systemctl" && c.args.iter().any(|a| a == "LoadState,ActiveState") {
+                Output::success("LoadState=loaded\nActiveState=active\n")
+            } else {
+                Output::success("")
+            }
+        });
+        let cs = run(&f, &FakeHub::up()).await;
+        assert!(cs.iter().any(|c| c.name == "service builder"
+            && c.level == Level::Ok
+            && c.detail.contains("system")));
+    }
+
+    #[tokio::test]
     async fn all_good() {
         let d = tempfile::tempdir().unwrap();
         let f = healthy(d.path());
         let cs = run(&f, &FakeHub::up()).await;
+        // A client host cannot audit the hub's nats.conf: `hub boundary` cannot say the
+        // boundary holds there (r6 on #192).
+        let b = check(&cs, "hub boundary").unwrap();
+        assert!(
+            b.level == Level::Warn && b.detail.starts_with("cannot test: no account audit here"),
+            "{b:?}"
+        );
         let bad: Vec<_> = cs
             .iter()
-            .filter(|c| c.level != Level::Ok && c.name != "cli agy")
+            .filter(|c| c.level != Level::Ok && c.name != "cli agy" && c.name != "hub boundary")
             .collect();
         assert!(bad.is_empty(), "{bad:?}");
         assert!(!any_fail(&cs));
@@ -1347,7 +1589,42 @@ mod tests {
         assert_eq!(get(&cs, "server user").level, Level::Ok);
         assert_eq!(get(&cs, "console credential").level, Level::Ok);
         assert_eq!(get(&cs, "service hub").detail, "running (system)");
-        assert_eq!(get(&cs, "service slack").detail, "running (system)");
+        let startup = get(&cs, "Slack startup");
+        assert_eq!(startup.level, Level::Ok);
+        assert!(startup.fix.is_none());
+        let offline_hub = FakeHub::down();
+        let offline_checks = run(&f, &offline_hub).await;
+        assert!(!offline_hub.calls.borrow().contains(&"slack_startup"));
+        assert!(
+            !offline_checks
+                .iter()
+                .any(|check| check.name == "Slack startup")
+        );
+        let mut hub = FakeHub::up();
+        hub.slack_error = None;
+        let unrecorded = get(&run(&f, &hub).await, "Slack startup");
+        assert_eq!(unrecorded.level, Level::Warn);
+        assert!(unrecorded.detail.contains("no startup status"));
+        hub.slack_error = Some("conversations.history: missing_scope".into());
+        let checks = run(&f, &hub).await;
+        let startup = get(&checks, "Slack startup");
+        assert_eq!(startup.level, Level::Warn);
+        assert!(startup.detail.contains("missing_scope"));
+        let hint = startup.fix.unwrap();
+        for expected in [
+            "groups:history",
+            "channels:history",
+            "im:history",
+            "mpim:history",
+            "chat:write",
+            "app_mentions:read",
+            "connections:write",
+            "not_in_channel",
+            "channel_not_found",
+            "private",
+        ] {
+            assert!(hint.contains(expected), "missing {expected}");
+        }
         for file in SLACK_FILES {
             assert_eq!(get(&cs, &format!("Slack {file}")).level, Level::Ok);
         }
@@ -1436,6 +1713,7 @@ mod tests {
         cfg.slack = Some(hgl_ai_config::slack::Slack {
             team: "TTEST".into(),
             channel: "CTEST".into(),
+            status_channel: None,
             user: "UTEST".into(),
             handle: "Owner".into(),
         });
@@ -1466,7 +1744,7 @@ mod tests {
             name: "hgl-ai".into(),
             home: "/var/lib/hgl-ai".into(),
             console_url: None,
-            slack: false,
+            slack: true,
             client_user: Some("agents".into()),
         });
         crate::save_config(&f, &f.env, &cfg).unwrap();
@@ -1498,7 +1776,9 @@ mod tests {
                 _ => Output::success(""),
             }
         });
-        let cs = run(&f, &FakeHub::down()).await;
+        let offline_hub = FakeHub::down();
+        let cs = run(&f, &offline_hub).await;
+        assert!(!offline_hub.calls.borrow().contains(&"slack_startup"));
         let names: Vec<&str> = cs.iter().map(|c| c.name.as_str()).collect();
         let cu = cs.iter().find(|c| c.name == "client user").unwrap();
         assert_eq!(cu.level, Level::Ok);
@@ -1511,6 +1791,7 @@ mod tests {
             "token",
             "hub",
             "hub auth",
+            "Slack startup",
             "cli claude",
             "cli codex",
             "skill claude",
@@ -1603,7 +1884,10 @@ mod tests {
         assert_eq!(su.detail, "hgl-ai owns /var/lib/hgl-ai (mode 700)");
         assert_eq!(get(&cs, "console credential").level, Level::Ok);
         assert_eq!(get(&cs, "service hub").detail, "running (system)");
-        assert_eq!(get(&cs, "service bridge").detail, "running");
+        assert_eq!(
+            get(&cs, "service bridge").detail,
+            "running (hgl-ai-bridge.service)"
+        );
         assert!(!cs.iter().any(|c| c.name == "client user"));
         assert!(!any_fail(&cs), "{cs:?}");
         // The hub is this host's, though this user's configuration has no `[server]`
@@ -1705,7 +1989,10 @@ mod tests {
         });
         let cs = run(&f, &FakeHub::up()).await;
         let get = |n: &str| cs.iter().find(|c| c.name == n).unwrap();
-        assert_eq!(get("service bridge").detail, "running");
+        assert_eq!(
+            get("service bridge").detail,
+            "running (hgl-ai-bridge.service)"
+        );
         let claude = get("cli claude");
         assert_eq!(claude.level, Level::Ok, "{claude:?}");
         assert!(claude.detail.contains(".local/bin/claude"), "{claude:?}");
@@ -1778,6 +2065,421 @@ mod tests {
             !cs.iter()
                 .any(|c| c.name == "console credential" && c.level == Level::Warn)
         );
+    }
+
+    /// A hub whose `nats.conf` still lets every user subscribe to `_INBOX.>` (hgl-ai#111).
+    #[tokio::test]
+    async fn warns_on_a_shared_inbox() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.server = Some(hgl_ai_config::Server::default());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let conf = f.env.expand(&cfg.paths.data_dir).join("nats.conf");
+        std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
+        let mut reg = crate::users::Registry::default();
+        reg.issue("build-1", crate::users::Role::Seat, false)
+            .unwrap();
+        let users = crate::nats::Auth::Users(&reg);
+        let new = crate::nats::render_conf("127.0.0.1", 4222, Path::new("/s"), &users);
+        std::fs::write(&conf, &new).unwrap();
+        let cs = run(&f, &FakeHub::up()).await;
+        assert!(!cs.iter().any(|c| c.name == "hub inboxes"), "{cs:?}");
+        let nkey = &reg.get("build-1").unwrap().nkey;
+        std::fs::write(&conf, new.replace(&format!("_INBOX.{nkey}.>"), "_INBOX.>")).unwrap();
+        let cs = run(&f, &FakeHub::up()).await;
+        let c = cs.iter().find(|c| c.name == "hub inboxes").unwrap();
+        assert_eq!(c.level, Level::Warn);
+        assert!(
+            c.fix.as_deref().unwrap().contains("server install"),
+            "{c:?}"
+        );
+    }
+
+    fn check<'a>(cs: &'a [Check], name: &str) -> Option<&'a Check> {
+        cs.iter().find(|c| c.name == name)
+    }
+
+    /// Any host: `hub boundary` passes when the canary stays empty, fails when a write
+    /// reached it, warns when it cannot tell, and is not tried as the admin (hgl-ai#146).
+    #[tokio::test]
+    async fn hub_boundary() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let with = |b| FakeHub {
+            boundary: b,
+            ..FakeHub::up()
+        };
+        // A client host: no breach seen is no proof, and it cannot audit nats.conf.
+        let cs = run(&f, &FakeHub::up()).await;
+        let c = check(&cs, "hub boundary").unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(c.detail.contains("no account audit here"), "{c:?}");
+        // One account, no write seen: the ruled warning, no breach claimed.
+        let cs = run(
+            &f,
+            &with(Ok(Some(crate::hub::Boundary {
+                accounts: false,
+                wrote: Vec::new(),
+            }))),
+        )
+        .await;
+        let c = check(&cs, "hub boundary").unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(
+            c.detail.starts_with("single account") && !c.detail.contains("arrived"),
+            "{c:?}"
+        );
+        // A plain client host has no hub-side checks.
+        assert!(check(&cs, "hub accounts").is_none() && check(&cs, "hub clients").is_none());
+        let cs = run(
+            &f,
+            &with(Ok(Some(crate::hub::Boundary {
+                accounts: false,
+                wrote: vec!["by the reply route"],
+            }))),
+        )
+        .await;
+        // One account: the accepted risk until the cutover, a warning (hgl-ai#141).
+        let c = check(&cs, "hub boundary").unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(
+            c.detail.starts_with("single account: replies not isolated")
+                && c.detail.contains("by the reply route"),
+            "{c:?}"
+        );
+        assert!(!any_fail(&cs), "{cs:?}");
+        // Role accounts and still a write: a failure.
+        let cs = run(
+            &f,
+            &with(Ok(Some(crate::hub::Boundary {
+                accounts: true,
+                wrote: vec!["directly"],
+            }))),
+        )
+        .await;
+        let c = check(&cs, "hub boundary").unwrap();
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+        assert!(
+            c.detail.contains("HGL_CANARY") && c.detail.contains("directly"),
+            "{c:?}"
+        );
+        assert!(any_fail(&cs));
+        let cs = run(&f, &with(Err("no bucket HGL_CANARY".into()))).await;
+        assert_eq!(check(&cs, "hub boundary").unwrap().level, Level::Warn);
+        let cs = run(&f, &with(Ok(None))).await;
+        assert!(check(&cs, "hub boundary").is_none(), "{cs:?}");
+        // Unreachable: the probe cannot run, "cannot test" (seq 2068, r6 on #192).
+        let cs = run(&f, &FakeHub::down()).await;
+        let c = check(&cs, "hub boundary").unwrap();
+        assert!(
+            c.level == Level::Warn && c.detail == "cannot test: the hub is unreachable",
+            "{c:?}"
+        );
+        // The client warning claims no more than it saw.
+        let cs = run(&f, &FakeHub::up()).await;
+        let c = check(&cs, "hub boundary").unwrap();
+        assert!(c.detail.ends_with("the live probe saw no breach"), "{c:?}");
+    }
+
+    fn host(name: &str, accounts_capable: bool) -> hgl_ai_proto::HostRecord {
+        hgl_ai_proto::HostRecord {
+            host: name.into(),
+            seats: Vec::new(),
+            memcap_gb: 0,
+            work_root_free_gb: 0,
+            updated_at: "20261128T000000Z".into(),
+            bridge: None,
+            accounts_capable,
+        }
+    }
+
+    #[test]
+    fn bridge_doctor_identifies_the_selected_unit_and_outgoing_seats() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), crate::Os::Linux);
+        let unit = service::unit_path(&f.env, Service::Bridge);
+        f.write(&unit.with_file_name("hgl-ai-bridge.slot"), b"b\n", 0o600)
+            .unwrap();
+        f.on(|cmd| {
+            assert!(cmd.line().ends_with("hgl-ai-bridge-next.service"));
+            Output::success("34\n")
+        });
+        let mut old = host("example", true);
+        old.bridge = Some(hgl_ai_proto::BridgeInstance {
+            id: "old".into(),
+            pid: 12,
+            upgrading: true,
+        });
+        old.seats.push(hgl_ai_proto::SeatRecord {
+            seat: hgl_ai_proto::Seat::new("w1").unwrap(),
+            role: hgl_ai_proto::Role::Implementor,
+            runtime: hgl_ai_proto::Runtime::Codex,
+            family: hgl_ai_proto::Family::Gpt,
+            model: String::new(),
+            turn: Some(hgl_ai_proto::SeatTurn {
+                task: None,
+                review: false,
+                started_at: String::new(),
+            }),
+        });
+        let detail = bridge_running_detail(&f, &[old], "example");
+        assert!(
+            detail.contains("hgl-ai-bridge-next.service, PID 34"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("Bridge PID 12 upgrading, 1 turns left serves w1"),
+            "{detail}"
+        );
+    }
+
+    /// On the hub's host: `hub accounts` reads `nats.conf` against the registry, and
+    /// `hub clients` lists the live hosts too old for role accounts (hgl-ai#146).
+    #[tokio::test]
+    async fn hub_accounts_and_clients() {
+        use crate::users::{Registry, Role};
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.server = Some(hgl_ai_config::Server::default());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let dir = f.env.expand(&cfg.paths.data_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut reg = Registry::default();
+        for (n, r) in [
+            ("build-1", Role::Seat),
+            ("hub-admin", Role::Admin),
+            ("console", Role::Console),
+        ] {
+            reg.issue(n, r, false).unwrap();
+        }
+        reg.save(&f, &dir).unwrap();
+        let conf = |auth: &crate::nats::Auth| {
+            std::fs::write(
+                dir.join("nats.conf"),
+                crate::nats::render_conf("127.0.0.1", 4222, Path::new("/s"), auth),
+            )
+            .unwrap();
+        };
+        conf(&crate::nats::Auth::Users(&reg));
+        let cs = run(&f, &FakeHub::up()).await;
+        let c = check(&cs, "hub accounts").unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(
+            c.detail
+                .contains("3 hub users in one account: role boundaries are not enforced"),
+            "{c:?}"
+        );
+        let c = check(&cs, "hub clients").unwrap();
+        assert_eq!(c.level, Level::Ok, "{c:?}");
+        // The hub serves role accounts (the probe's prefix), nats.conf says one account.
+        let c = check(&cs, "hub boundary").unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(c.detail.contains("not the account layout"), "{c:?}");
+
+        // `hub boundary` is `ok` only from the audit: role accounts served, nats.conf
+        // audited clean, no breach seen.
+        conf(&crate::nats::Auth::Accounts(&reg));
+        let cs = run(&f, &FakeHub::up()).await;
+        assert_eq!(check(&cs, "hub accounts").unwrap().level, Level::Ok);
+        let c = check(&cs, "hub boundary").unwrap();
+        assert_eq!(c.level, Level::Ok, "{c:?}");
+        assert!(c.detail.contains("passes the account audit"), "{c:?}");
+        // The same nats.conf, but a write seen: the breach wins.
+        let breached = FakeHub {
+            boundary: Ok(Some(crate::hub::Boundary {
+                accounts: true,
+                wrote: vec!["by the reply route"],
+            })),
+            ..FakeHub::up()
+        };
+        let cs = run(&f, &breached).await;
+        assert_eq!(check(&cs, "hub boundary").unwrap().level, Level::Fail);
+        // A user moved into `HUB`: the admin is not alone there.
+        let text = std::fs::read_to_string(dir.join("nats.conf")).unwrap();
+        let seat = reg.get("build-1").unwrap().nkey.clone();
+        let line = text
+            .lines()
+            .find(|l| l.contains(&seat))
+            .unwrap()
+            .to_string();
+        let moved = text.replacen(&line, "", 1).replacen(
+            "    users: [\n",
+            &format!("    users: [\n{line}\n"),
+            1,
+        );
+        std::fs::write(dir.join("nats.conf"), moved).unwrap();
+        let cs = run(&f, &FakeHub::up()).await;
+        let c = check(&cs, "hub accounts").unwrap();
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+        assert!(c.detail.contains("build-1 (seat) is in HUB"), "{c:?}");
+        let c = check(&cs, "hub boundary").unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(c.detail.contains("fails the account audit"), "{c:?}");
+        std::fs::write(dir.join("nats.conf"), "accounts {").unwrap();
+        let cs = run(&f, &FakeHub::up()).await;
+        assert_eq!(check(&cs, "hub accounts").unwrap().level, Level::Warn);
+        let c = check(&cs, "hub boundary").unwrap();
+        assert!(
+            c.level == Level::Warn && c.detail.contains("cannot read nats.conf"),
+            "{c:?}"
+        );
+
+        let hub = FakeHub {
+            hosts: vec![
+                host("hub", true),
+                host("build-2", false),
+                host("build-2", false),
+                host("lab1", false),
+            ],
+            ..FakeHub::up()
+        };
+        let c = run(&f, &hub)
+            .await
+            .into_iter()
+            .find(|c| c.name == "hub clients")
+            .unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(c.detail.ends_with(": build-2, lab1"), "{c:?}");
+        let hub = FakeHub {
+            hosts: vec![host("hub", true), host("hub", true)],
+            ..FakeHub::up()
+        };
+        let cs = run(&f, &hub).await;
+        assert!(
+            check(&cs, "hub clients")
+                .unwrap()
+                .detail
+                .ends_with("(1 live)")
+        );
+
+        // A shared token: `hub auth` warns; no account verdict.
+        conf(&crate::nats::Auth::Token("t"));
+        let cs = run(&f, &FakeHub::up()).await;
+        assert!(check(&cs, "hub accounts").is_none(), "{cs:?}");
+    }
+
+    /// A system-installed hub, whose `nats.conf` this user cannot read: `hub accounts`
+    /// says what the hub showed this host's user.
+    #[tokio::test]
+    async fn hub_accounts_from_the_hub() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.server_user = Some(hgl_ai_config::ServerUser {
+            name: "hgl-ai".into(),
+            home: "/var/lib/hgl-ai".into(),
+            console_url: None,
+            slack: false,
+            client_user: None,
+        });
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let c = run(&f, &FakeHub::up())
+            .await
+            .into_iter()
+            .find(|c| c.name == "hub accounts")
+            .unwrap();
+        assert_eq!(c.level, Level::Ok, "{c:?}");
+        let one = FakeHub {
+            boundary: Ok(Some(crate::hub::Boundary {
+                accounts: false,
+                wrote: vec!["by the reply route"],
+            })),
+            ..FakeHub::up()
+        };
+        let c = run(&f, &one)
+            .await
+            .into_iter()
+            .find(|c| c.name == "hub accounts")
+            .unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+    }
+
+    /// A system-installed hub (no `server` section; `nats.conf` is the server user's):
+    /// doctor asks the live hub whether `_INBOX.>` is open (r1 on #119, finding 1).
+    #[tokio::test]
+    async fn probes_the_hub_for_a_shared_inbox() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let shared = |v| FakeHub {
+            shared_inbox: v,
+            ..FakeHub::up()
+        };
+        // A plain client host does not ask.
+        let cs = run(&f, &shared(Some(true))).await;
+        assert!(!cs.iter().any(|c| c.name == "hub inboxes"), "{cs:?}");
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        assert!(cfg.server.is_none());
+        cfg.server_user = Some(hgl_ai_config::ServerUser {
+            name: "hgl-ai".into(),
+            home: "/var/lib/hgl-ai".into(),
+            console_url: None,
+            slack: false,
+            client_user: None,
+        });
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let c = run(&f, &shared(Some(true)))
+            .await
+            .into_iter()
+            .find(|c| c.name == "hub inboxes")
+            .unwrap();
+        assert_eq!(c.level, Level::Warn);
+        assert!(c.detail.contains("the hub lets"), "{c:?}");
+        for v in [Some(false), None] {
+            let cs = run(&f, &shared(v)).await;
+            assert!(!cs.iter().any(|c| c.name == "hub inboxes"), "{v:?}: {cs:?}");
+        }
+        // Unreachable: the `hub` check says so; no inbox verdict.
+        let cs = run(
+            &f,
+            &FakeHub {
+                shared_inbox: Some(true),
+                ..FakeHub::down()
+            },
+        )
+        .await;
+        assert!(!cs.iter().any(|c| c.name == "hub inboxes"), "{cs:?}");
+    }
+
+    #[tokio::test]
+    async fn doctor_shows_the_latest_controller_inbox_result() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.server = Some(hgl_ai_config::Server::default());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let mut hub = FakeHub::up();
+        let row = |checks: Vec<Check>| {
+            checks
+                .into_iter()
+                .find(|c| c.name == "controller inbox watchdog")
+                .unwrap()
+        };
+        assert_eq!(row(run(&f, &hub).await).detail, "no result recorded");
+        let published_at = hgl_ai_proto::parse_stamp("20261129T000000Z").unwrap();
+        let checked_at = hgl_ai_proto::parse_stamp("20261129T003000Z").unwrap();
+        hub.controller_inbox = Some(InboxCheck {
+            checked_at,
+            result: InboxCheckResult::Overdue(hgl_ai_bus::InboxNote {
+                seq: 42,
+                published_at,
+            }),
+        });
+        let overdue = row(run(&f, &hub).await);
+        assert_eq!(overdue.level, Level::Warn);
+        assert!(
+            overdue
+                .detail
+                .contains("Oldest unread note #42 queued at 20261129T000000Z")
+        );
+        hub.controller_inbox = Some(InboxCheck {
+            checked_at: hgl_ai_proto::parse_stamp("20261129T003100Z").unwrap(),
+            result: InboxCheckResult::Clear,
+        });
+        let clear = row(run(&f, &hub).await);
+        assert_eq!(clear.level, Level::Ok);
+        assert_eq!(clear.detail, "clear at 20261129T003100Z");
     }
 
     /// On the hub's host only: consumers on the telemetry streams that outlive a page.

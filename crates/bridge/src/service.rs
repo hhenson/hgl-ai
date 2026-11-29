@@ -5,14 +5,14 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
-use hgl_ai_proto::{HostRecord, Kind, Note, Seat, SeatRecord, TaskKey};
+use hgl_ai_proto::{BridgeInstance, HostRecord, Kind, Note, Seat, SeatRecord, TaskKey};
 use hgl_ai_tree::stale::{self, human_age, human_bytes};
 use hgl_ai_tree::{IsClosed, Removed};
 use tokio::sync::watch;
 
 use crate::bus::BusApi;
 use crate::disk::GB;
-use crate::{Bridge, Gate, down, lock};
+use crate::{Bridge, FETCH_STOP_TIMEOUT, Gate, RunState, down, lock};
 
 impl<B: BusApi> Bridge<B> {
     /// Notes about the host come from the host label (a valid seat name, served by no one).
@@ -67,8 +67,9 @@ impl<B: BusApi> Bridge<B> {
         g
     }
 
-    /// Write `HGL_HOSTS/<host>` with the seats served now (§9).
-    pub(crate) async fn beat(&self) {
+    /// Write this bridge's heartbeat with the seats it serves now (§9).
+    pub(crate) async fn beat(&self, control: &watch::Receiver<RunState>) {
+        let _heartbeat = self.heartbeat.lock().await;
         let seats: Vec<SeatRecord> = {
             let served = lock(&self.served);
             served
@@ -81,30 +82,75 @@ impl<B: BusApi> Bridge<B> {
                         runtime: r.runtime,
                         family: r.family,
                         model: r.model,
+                        turn: lock(&s.turn).as_ref().map(|(_, t)| t.clone()),
                     })
                 })
                 .collect()
         };
         let rec = HostRecord {
             host: self.cfg.host.clone(),
+            bridge: Some(BridgeInstance {
+                id: self.instance.clone(),
+                pid: std::process::id(),
+                upgrading: matches!(*control.borrow(), RunState::Handover(_)),
+            }),
             seats,
             memcap_gb: self.cfg.limits.memcap_gb,
             work_root_free_gb: self.free_gb().unwrap_or(0),
             updated_at: hgl_ai_proto::utc_now_stamp(),
+            accounts_capable: true,
         };
-        if let Err(e) = self.bus.host_put(&rec).await {
-            tracing::warn!("heartbeat: {e}");
+        match tokio::time::timeout(FETCH_STOP_TIMEOUT, self.bus.host_put(&rec)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("heartbeat: {e}"),
+            Err(_) => tracing::warn!("heartbeat timed out"),
         }
     }
 
-    pub(crate) async fn heartbeat_loop(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
+    pub(crate) async fn heartbeat_loop(
+        self: Arc<Self>,
+        mut shutdown: watch::Receiver<bool>,
+        mut control: watch::Receiver<RunState>,
+    ) {
+        let mut control_open = true;
         loop {
-            self.beat().await;
-            self.gate_check().await;
+            self.beat(&control).await;
+            if *control.borrow() == RunState::Serving {
+                self.gate_check().await;
+            }
             tokio::select! {
                 _ = tokio::time::sleep(self.opts.heartbeat_every) => {}
+                // A turn started or ended: say so now, not at the next beat.
+                _ = self.beat_now.notified() => {}
+                r = control.changed(), if control_open => control_open = r.is_ok(),
                 _ = down(&mut shutdown) => return,
             }
+        }
+    }
+
+    /// Reap only instances of this machine that have exited. Other machines can
+    /// use the same process IDs, and an outgoing bridge may still hold a busy seat.
+    pub(crate) async fn retire_dead_heartbeats(&self) {
+        let cleanup = async {
+            let hosts = self.bus.hosts().await?;
+            let dead = hosts.iter().filter(|h| {
+                h.host == self.cfg.host
+                    && h.bridge.as_ref().is_some_and(|b| {
+                        b.pid > 0
+                            && b.id
+                                .split_once('.')
+                                .is_some_and(|(machine, _)| machine == self.host_id)
+                            && !crate::holder::process_alive(b.pid)
+                    })
+            });
+            futures::future::try_join_all(dead.map(|record| self.bus.host_del_if_unchanged(record)))
+                .await
+                .map(drop)
+        };
+        match tokio::time::timeout(FETCH_STOP_TIMEOUT, cleanup).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => tracing::warn!("could not retire stale bridge heartbeats"),
+            Err(_) => tracing::warn!("timed out retiring stale bridge heartbeats"),
         }
     }
 
@@ -122,7 +168,12 @@ impl<B: BusApi> Bridge<B> {
 
     pub(crate) async fn report_loop(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         loop {
-            self.report().await;
+            let stopped = shutdown.clone();
+            tokio::select! {
+                biased;
+                _ = down(&mut shutdown) => return,
+                _ = self.report(Some(stopped)) => {}
+            }
             tokio::select! {
                 _ = tokio::time::sleep(self.opts.report_every) => {}
                 _ = down(&mut shutdown) => return,
@@ -142,7 +193,7 @@ impl<B: BusApi> Bridge<B> {
     }
 
     /// Measure the trees, refresh their records, and post the stale ones and disk use.
-    pub(crate) async fn report(&self) {
+    pub(crate) async fn report(&self, stopped: Option<watch::Receiver<bool>>) {
         let hold = self.bus.state_get("hold").await.ok().flatten();
         let trees = self.trees.clone();
         let closed: Arc<dyn IsClosed + Send + Sync> = if hold.is_some() {
@@ -154,7 +205,13 @@ impl<B: BusApi> Bridge<B> {
         let job = tokio::task::spawn_blocking(move || {
             let list = trees.list()?;
             let records: Vec<_> = list.iter().map(|t| t.record.clone()).collect();
-            let stale = stale::stale(&records, chrono::Utc::now(), after, &*closed);
+            let is_closed = |repo: &str, issue, pr| {
+                if stopped.as_ref().is_some_and(|stop| *stop.borrow()) {
+                    return None;
+                }
+                closed.is_closed(repo, issue, pr)
+            };
+            let stale = stale::stale(&records, chrono::Utc::now(), after, &is_closed);
             let used = hgl_ai_tree::dir_size(trees.layout().root());
             Ok::<_, hgl_ai_tree::TreeError>((list, stale, used))
         });
@@ -168,12 +225,25 @@ impl<B: BusApi> Bridge<B> {
         // written under its registry lock: a removal since the listing has deregistered
         // it, or does after this write (hgl-ai#58).
         for t in list.iter().filter(|t| t.file.is_some()) {
-            let _reg = self.registry_lock(&t.record.key()).await;
+            let key = t.record.key();
+            let _reg = self.registry_lock(&key).await;
+            let _file_lock =
+                match crate::lock::FileLock::registry(self.trees.layout().root(), &key).await {
+                    Ok(held) => held,
+                    Err(e) => {
+                        tracing::warn!(%key, "locking registry: {e}");
+                        continue;
+                    }
+                };
             if !still_there(t) {
                 tracing::info!(key = %t.record.key(), "removed since the listing; not registered");
                 continue;
             }
-            if let Err(e) = self.bus.tree_merge(&t.record).await {
+            let Ok(f) = hgl_ai_tree::read_task(&t.dir) else {
+                continue;
+            };
+            let current = self.trees.record(&t.dir, &f, t.record.size_bytes);
+            if let Err(e) = self.bus.tree_merge(&current).await {
                 tracing::warn!(key = %t.record.key(), "registering: {e}");
             }
         }
@@ -257,7 +327,10 @@ pub(crate) fn cleanup_body(
             names.join(", "),
             human_bytes(freed)
         );
-        let branches: Vec<&str> = removed.iter().filter_map(|r| r.branch.as_deref()).collect();
+        let branches: Vec<&str> = removed
+            .iter()
+            .filter_map(|r| r.local_branch.as_deref())
+            .collect();
         if !branches.is_empty() {
             let _ = write!(s, ", deleted local branch {}", branches.join(", "));
         }

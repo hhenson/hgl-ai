@@ -17,7 +17,7 @@ no GitHub or git library.
 | `bus` | NATS connection, provisioning, send, inbox fetch, ack/nak/term/in-progress, KV, leases. | `proto`, `config` |
 | `cap` | Memory and time caps for a command tree (`systemd-run --user --scope` on Linux, `setrlimit` and a resident-memory watchdog elsewhere; macOS does not enforce `RLIMIT_AS`, so there the watchdog alone limits memory). A bridge turn gets a transient slice of its own, `app-hgl_ai_turn_<id>.slice` with the seat's `MemoryMax`, named in `HGL_AI_SLICE`; a cap inside the turn puts its scope there. The command leads a process group, which is signalled too. Tests that go over a cap on purpose run only with `HGL_AI_OOM_TESTS=1` (CI sets it). | — |
 | `tree` | Worktree layout, create, register, salvage, remove, stale listing. | `proto`, `config`, `bus` |
-| `bridge` | Seat loops, runtime adapters, prompt building, heartbeats, failover, cleanup on `landed`. | all above |
+| `bridge` | Seat loops, runtime adapters, prompt building, heartbeats, failover, usage scheduling, cleanup on `landed`. | `proto`, `config`, `bus`, `cap`, `tree`, `usage` |
 | `install` | Hub and client installers, user services, `nats-server` provisioning, skill installation, agent launch. | `config`, `bus` |
 | `gh` | Coordinator service, merge gate, landing, pin sync, release watch, tap release; `backlog` and `HGL_METRICS`. Landing and release watch hold the hub lease `HGL_LOCKS/lock.land.<repo>`, so they exclude each other across hosts. | `proto`, `config`, `bus` |
 | `owner` | Owner channel: thread records, events, the console's fold, status reports, `decisions.log`. | `proto`, `bus` |
@@ -52,7 +52,7 @@ hgl-ai server install [--listen ADDR] [--port 4222] [--store DIR] [--users] [--n
                 [--console-listen ADDR] [--server-user NAME] [--server-home DIR]
                 [--print-root-steps] [--same-user]
 hgl-ai server start|stop|status|uninstall
-hgl-ai server user add NAME --role seat|coord|console|admin [--nkey PUBKEY] [--rotate]
+hgl-ai server user add NAME --role ROLE [--nkey PUBKEY] [--rotate]
 hgl-ai server user list|remove NAME
 hgl-ai client install --hub URL --token-file FILE --host LABEL [--work-root DIR] [--no-builder]
 hgl-ai client uninstall
@@ -72,6 +72,9 @@ hgl-ai note wait SEAT [--timeout DUR]     block, print, ack; holds the seat lock
 hgl-ai note peek SEAT                     print what the inbox has not acked; spends no delivery
 hgl-ai state get|put|del KEY [VALUE|-] [--if-revision N]
 hgl-ai state append KEY LINE|-
+hgl-ai precheck rules get
+hgl-ai precheck rules put FILE --if-revision N --reason TEXT
+hgl-ai precheck judgement REPO PR HEAD [--dry-run]
 hgl-ai hosts
 hgl-ai usage collect [--runtime R ...] [--dry-run]   one record per signed-in login (PROTO-23)
 hgl-ai usage show                         every login's limits, with hours to reset
@@ -83,6 +86,7 @@ hgl-ai tree remove SEAT REPO ISSUE [--review]  what the bridge does on `landed`,
 hgl-ai cap SIZE [--time DUR] [--no-address-limit] -- CMD ...   memory and time cap for a command tree
 
 hgl-ai gh coord run [--once] [--dry-run]  coordinator service loop
+hgl-ai gh tier REPO PR HEAD [--json]      minimum review tier and deciding paths
 hgl-ai gh approve|sendback REPO PR HEAD (--body T | --body-file F)
 hgl-ai gh merge-if-clean REPO PR HEAD     one gate attempt under the landing lock
 hgl-ai gh land REPO PR HEAD               the gate until it decides, then the steps after the merge
@@ -136,12 +140,21 @@ failover_cooldown = "1h"               # back to the primary binding after a fai
 
 [github]
 owner = "hhenson"
-# token_file = "~/.config/hgl-ai/github.token"   # the coordinator's own read-only token
+# token_file = "~/.config/hgl-ai/github.token"   # coordinator token, mode 0600
 repos = ["hgl-compiler", "hgl_spec", "hgl_core", "hgl-project", "homebrew-hgraph"]
 branch_prefix = "codex/"
 wrapper = "hgl-project"
 clone_url = "https://github.com/{owner}/{repo}.git"   # default
 controller = "controller"              # default; the seat that gets the bridge's and coordinator's notes
+queue_priority = ["hgl-compiler"]      # optional: these repositories first in the backlog's queue
+# note_authors = ["<fleet login>"]     # logins whose Ready/Approved/Sent back/Blocked/Landed comments
+                                       # count; `owner` always does, nobody else (default: owner only)
+
+# hgl_spec and hgl_core always go to the controller. List additional spec repos here.
+# spec_repos = ["another-spec"]
+
+[github.review_pools.hgl-compiler]      # set this pool on the coordinator and sending hosts
+seats = ["r1", "r2"]
 
 [github.gate.hgl-compiler]             # per repository; every key optional
 review_receipt = true                  # default: a clean receipt from another family (ROLE-11)
@@ -153,6 +166,10 @@ relax_required = ["lint", "test (ubuntu-latest)", "cpp (plain, runtime and core)
 
 [github.gate.hgl-ai]
 checks = ["lint", "lint (macos-latest)", "test (ubuntu-latest)", "test (macos-latest)"]
+# coordinator_lands = true             # explicit opt-in, default false in every repository;
+                                       # refused for hgl_spec, hgl_core in any case (owner merges)
+# tier3_paths defaults to the built-in hgl-ai prefix list. Set it to replace that list.
+# tier3_new_exceptions = ["crates/gh/tests/example.rs"]  # clear an exact new path
 
 [github.gate.hgl-project]
 checks = ["docs/readthedocs.org:hgl-project"]   # a commit status
@@ -244,6 +261,23 @@ from = "console@example.com"
 # user = "console@example.com"
 # password_file = "~/.config/hgl-ai/console/smtp.password"
 ```
+
+`gh tier` checks the PR's current head and reads its diff by commit ID. It
+refuses a moved head or an incomplete file list. GitHub's comparison API
+returns at most 300 files. `tier3_paths` matches
+repository-relative prefixes on either side of a rename. hgl-ai also treats
+unlisted paths in sensitive crates as tier 3 until an exact path is cleared
+through `tier3_new_exceptions`. A `risk-high` label on the PR, a same-repository
+branch's task issue or a GitHub closing issue raises the minimum to tier 3.
+
+Docs and standalone test files qualify for tier 1. GitHub workflows, recipes,
+`AGENTS.md`, `Cargo.toml` and `Cargo.lock` files at any depth, `skill/`,
+`docs/roles.md` and `docs/protocol.md` require at least tier 2.
+A source fix can qualify for tier 1 on a same-repository PR with at least
+one task or closing issue. Every associated issue must be in the PR's
+repository and labelled `bug`. The fix can touch at most three files and
+have at most 40 added plus deleted lines outside tests. Paths with a tier
+2 or tier 3 minimum keep that minimum. Other changes default to tier 2.
 
 `hub.token_file` holds the host's hub credential: its own hub user's NKey seed, or
 the shared token of an older hub. `HGL_AI_HUB_CREDENTIAL` overrides it for one
@@ -351,7 +385,7 @@ granted what the page's own watches need and no more (`users::permissions`):
 
 - Its inbox prefix is `_INBOX_VIEWER`, the only subjects it may subscribe to: it never
   sees another client's replies on `_INBOX.>` (the console's reads of sessions and
-  threads). Every other role still shares `_INBOX.>` (hgl-ai#111).
+  threads). Every other user's is `_INBOX.<public key>`, likewise its own (hgl-ai#111).
 - Of `HGL_STATE`, only `prs`, `backlog`, `landed.log`, `tasks`, `mode` and `hold`, by
   subject: direct gets `DIRECT.GET.<stream>.<subject>`, never the forms whose body names
   the key (`DIRECT.GET.<stream>`, `STREAM.MSG.GET`). No `verdict.*`, `decisions.log` or
@@ -370,10 +404,35 @@ What subjects cannot stop:
 - A `durable_name` in a filtered create's body makes a durable consumer, and a long
   `inactive_threshold` one that lasts as long; either outlives the page. No part of the
   fleet makes one on the telemetry streams, so `doctor` on the hub's host lists any
-  durable or idle for over an hour (`telemetry consumers`).
+  durable or idle for over an hour (`telemetry consumers`). It also lists every consumer
+  delivering to `_INBOX_VIEWER.` on `HGL_TREES`, which the viewer read until hgl-ai#173;
+  `hgl-ai server install` and `hgl-ai init` (the system installer's upgrade) delete
+  those, and fail if they cannot.
 - `deliver_subject` may be any subject: the consumer delivers only the allowed keys'
   values, and only to a subject with interest.
 - `STREAM.INFO` with `subjects_filter` lists `HGL_STATE`'s key names, not their values.
 - `viewer` may make many consumers at once; each without a durable name ends once
   idle for its threshold (5 s unless the body says otherwise).
 
+
+The pre-check rules live in `HGL_PRECHECK`, not in this repository. The controller
+uses an owner-held `precheck-rules` credential to apply a proposed JSON file; the
+architect proposes changes to the controller. `get` returns the rules, reason and
+revision; `put` validates the file and atomically compares the supplied revision.
+See docs/protocol.md for the schema and account permissions.
+
+`[precheck] models = ["terra", "hydrogen"]` selects local seat names. Each run uses
+the seat's primary binding and the runtime's signed-in account. The list defaults
+to empty. Judgement runs always record in shadow, including with a single model
+and `shadow = false`. The coordinator integration and trial scoring are #207 and
+#208. A dry run reports the selected seats and applicable rule IDs without a model
+request or a write. Use `--json` for compact output.
+
+Judgement runs use the current `main` base and full PR head, a Ready from a
+configured note author, and the active and trial judgement rules at one hub
+revision. The command revalidates the main ref, PR head and Ready before and
+after each model turn. A finding quotes one source line and uses the old line
+number for deletions or the new line number for additions and context.
+A rule's `applies` accepts path globs (`*` for any path, `**` across
+directories, `?` for one non-slash character) and `diff:<literal>` matches.
+The command skips incomplete or oversized input with an error.

@@ -31,14 +31,15 @@ pub fn host_id(data_dir: &Path) -> String {
     }
     let id = random_id();
     let made = std::fs::create_dir_all(data_dir).and_then(|()| {
-        // Two processes making it at once: the first rename wins and both read it back.
-        let tmp = data_dir.join(format!("{HOST_ID_FILE}.{}.tmp", std::process::id()));
+        // Publish the complete file without replacing another process's winner.
+        let tmp = data_dir.join(format!("{HOST_ID_FILE}.{id}.tmp"));
         std::fs::write(&tmp, format!("{id}\n"))?;
-        if p.exists() {
-            let _ = std::fs::remove_file(&tmp);
-            return Ok(());
+        let result = std::fs::hard_link(&tmp, &p);
+        let _ = std::fs::remove_file(&tmp);
+        match result {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            result => result,
         }
-        std::fs::rename(&tmp, &p)
     });
     if let Err(e) = made {
         tracing::warn!(path = %p.display(), "keeping the host id: {e}; using one for this process");
@@ -51,7 +52,7 @@ fn valid_id(s: &str) -> bool {
     (8..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn random_id() -> String {
+pub(super) fn random_id() -> String {
     let mut b = [0u8; 8];
     let got = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
     if got.is_err() {

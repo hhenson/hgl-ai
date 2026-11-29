@@ -3,6 +3,7 @@
 // becomes, per table, one transaction of the rows that changed (by row id).
 
 import { diffRows, isEmpty, type Row, type Transaction } from "./diff";
+import { parseBacklog } from "./parse";
 import { type Bucket, type Context, derive, emptyRaw, notes, type Raw, type Source, TABLES, TABS } from "./tables";
 
 export type Connection = "connecting" | "connected" | "reconnecting" | "disconnected" | "failed";
@@ -35,12 +36,13 @@ export class Store {
   private syncing = new Map<string, { source: Source; seen: Set<string> }>();
   /** When each `HGL_HOSTS` key was written, on the hub's clock. */
   private hostsWritten = new Map<string, number>();
+  private hostsRevisions = new Map<string, number>();
   /** This page's clock minus the hub's, as live writes show it (the smallest gap seen). */
   private skew: number | null = null;
   meta: Meta = { connection: "connecting", detail: "", updated: null, notes: {}, counts: {} };
 
   constructor(
-    private ctx: Omit<Context, "now" | "hostsAt"> = { staleAfterMs: 3 * 86_400_000, hostsTtlMs: 120_000 },
+    private ctx: Omit<Context, "now" | "hostsAt" | "hostsRevisions"> = { staleAfterMs: 3 * 86_400_000, hostsTtlMs: 120_000 },
     private now: () => number = Date.now,
     /** How long changes gather before the tables are derived again. */
     private delayMs = 50,
@@ -48,9 +50,13 @@ export class Store {
 
   /** A value put (`value`) or deleted (`null`); `written` is when the hub stored it, and
    *  `live` whether it arrived as it happened (not while a watch caught up). */
-  put(bucket: Bucket, key: string, value: string | null, written?: number, live = false): void {
+  put(bucket: Bucket, key: string, value: string | null, written?: number, live = false, revision?: number): void {
     if (value === null) this.raw[bucket].delete(key);
     else this.raw[bucket].set(key, value);
+    if (bucket === "HGL_HOSTS") {
+      if (value === null || revision === undefined) this.hostsRevisions.delete(key);
+      else this.hostsRevisions.set(key, revision);
+    }
     if (written !== undefined) {
       if (live) {
         const gap = this.now() - written;
@@ -79,11 +85,18 @@ export class Store {
     this.syncing.delete(id);
     const raw = this.raw[source.bucket];
     const covered = source.key === undefined ? [...raw.keys()] : raw.has(source.key) ? [source.key] : [];
-    for (const k of covered) if (!s.seen.has(k)) raw.delete(k);
+    for (const k of covered) {
+      if (s.seen.has(k)) continue;
+      raw.delete(k);
+      if (source.bucket === "HGL_HOSTS") {
+        this.hostsWritten.delete(k);
+        this.hostsRevisions.delete(k);
+      }
+    }
     this.schedule();
   }
 
-  setContext(ctx: Partial<Omit<Context, "now" | "hostsAt">>): void {
+  setContext(ctx: Partial<Omit<Context, "now" | "hostsAt" | "hostsRevisions">>): void {
     this.ctx = { ...this.ctx, ...ctx };
     this.schedule();
   }
@@ -100,7 +113,7 @@ export class Store {
     const now = this.now();
     const skew = this.skew ?? 0;
     const hostsAt = new Map([...this.hostsWritten].map(([k, t]) => [k, t + skew]));
-    const next = derive(this.raw, { ...this.ctx, now, hostsAt });
+    const next = derive(this.raw, { ...this.ctx, now, hostsAt, hostsRevisions: this.hostsRevisions });
     for (const t of TABLES) {
       const tx = diffRows(this.rows_[t.id], next[t.id]);
       this.rows_[t.id] = next[t.id];
@@ -114,6 +127,16 @@ export class Store {
 
   private schedule(): void {
     if (!this.timer) this.timer = setTimeout(() => this.flush(), this.delayMs);
+  }
+
+  /** Open issues per repository, from `backlog`. */
+  openByRepo(): Map<string, number> {
+    return parseBacklog(this.raw.HGL_STATE.get("backlog") ?? "").open;
+  }
+
+  /** `[github] owner`, once the console has said. */
+  githubOwner(): string | undefined {
+    return this.ctx.githubOwner;
   }
 
   /** A table's rows now. */

@@ -14,8 +14,10 @@ use hgl_ai_config::Pin;
 use serde_json::{Value, json};
 
 use crate::exec::{self, Gh};
-use crate::gate::{self, Outcome};
+use crate::gate::{self, Kind, Outcome};
 use crate::land::{self, LandOpts};
+use crate::landing::{self, Found, Verdict};
+use crate::progress;
 use crate::{Error, Result, Settings, invalid, short};
 
 #[derive(Debug, Clone)]
@@ -182,7 +184,9 @@ pub enum Synced {
     Current(String),
     /// Dry run: what it would do.
     Would(String),
-    Landed(Outcome),
+    /// A pin pull request landed: only from an outcome landed on its confirmed merge
+    /// ([`gate::LandedOutcome`]).
+    Landed(gate::LandedOutcome),
     NotLanded(Outcome),
 }
 
@@ -190,7 +194,8 @@ impl Synced {
     pub fn line(&self) -> String {
         match self {
             Synced::Current(l) | Synced::Would(l) => l.clone(),
-            Synced::Landed(o) | Synced::NotLanded(o) => o.line.clone(),
+            Synced::Landed(o) => o.outcome().line.clone(),
+            Synced::NotLanded(o) => o.line.clone(),
         }
     }
     pub fn ok(&self) -> bool {
@@ -242,15 +247,61 @@ pub async fn sync<G: Gh>(
     o: &PinOpts,
     dry_run: bool,
 ) -> Result<Synced> {
+    // A pin pull request merged by an earlier sync whose landing stopped after the merge:
+    // finish it first, or the pins read current and its landing is never finished.
+    let mut resumed = None;
+    if let Some(b) = bus {
+        let u = unfinished(gh, s, b).await?;
+        // A pin landing whose verdict is neither CONFIRMED nor MERGE (WAIT, BLOCKED, PARTIAL)
+        // is not finished, and the pins are not taken for current over it: the source
+        // landing stays PARTIAL, every record kept.
+        if let Some(o) = u.stopped {
+            return Ok(Synced::NotLanded(o));
+        }
+        for (n, head) in u.landings {
+            if dry_run {
+                return Ok(Synced::Would(format!(
+                    "would finish the landing of the pin pull request {}#{n}",
+                    s.wrapper
+                )));
+            }
+            let l = Box::pin(land::land(
+                gh,
+                s,
+                b,
+                &s.wrapper,
+                n,
+                &head,
+                &land_opts(o, None),
+            ))
+            .await?;
+            let finished_meanwhile = l.outcome.kind() == Kind::AlreadyMerged;
+            match l.outcome.into_landed() {
+                // Finished meanwhile by another sync: done; the plan says what is left.
+                Ok(_) if finished_meanwhile => {}
+                Ok(landed) => resumed = Some(landed),
+                Err(o) => return Ok(Synced::NotLanded(*o)),
+            }
+        }
+    }
     let p = read_plan(gh, s).await?;
     let Some((_, primary, _)) = p.primary().cloned() else {
         return Ok(Synced::Current("no pins configured".into()));
     };
     if p.current() {
-        return Ok(Synced::Current(format!(
-            "pins current at {}",
-            short(&primary)
-        )));
+        // Pins read current: reported so only with no pin landing between the scan above
+        // and that read. Under the wrapper's landing lock (not waited for), the pin
+        // records are assessed again.
+        if let Some(b) = bus
+            && !dry_run
+            && let Some(o) = unsettled(gh, s, b).await?
+        {
+            return Ok(Synced::NotLanded(o));
+        }
+        return Ok(match resumed {
+            Some(o) => Synced::Landed(o),
+            None => Synced::Current(format!("pins current at {}", short(&primary))),
+        });
     }
     let (branch, title, message, body) = texts(s, &p, o)?;
     let w = s.full(&s.wrapper);
@@ -348,7 +399,27 @@ pub async fn sync<G: Gh>(
             (n, sha)
         }
     };
-    let lo = LandOpts {
+    let l = land::land(
+        gh,
+        s,
+        bus,
+        &s.wrapper,
+        number,
+        &head,
+        &land_opts(o, Some(title)),
+    )
+    .await?;
+    // Landed (or landed meanwhile by another sync, which held the lock while this one
+    // waited): only on a confirmed merge.
+    Ok(match l.outcome.into_landed() {
+        Ok(landed) => Synced::Landed(landed),
+        Err(o) => Synced::NotLanded(*o),
+    })
+}
+
+/// How a pin pull request is landed.
+fn land_opts(o: &PinOpts, what: Option<String>) -> LandOpts {
+    LandOpts {
         // Made by the tool, not an agent: no author family for a review receipt to differ
         // from (ROLE-11); the review bot and the checks still gate it.
         gate: gate::Opts {
@@ -360,15 +431,125 @@ pub async fn sync<G: Gh>(
         comment: false,
         notify: false,
         sync_pins: false,
-        what: Some(title),
+        what,
         ..LandOpts::default()
+    }
+}
+
+/// Right before the pins are reported current: under the wrapper's landing lock, taken
+/// without waiting, the pin records' verdicts again. `Some` (WAIT, or the outcome that
+/// stops) when a pin landing holds the lock, or has merged since the scan, or stops: the
+/// source landing then stays PARTIAL. No pin landing is in flight while this holds the lock,
+/// so a pin intent whose pull request is open is none.
+async fn unsettled<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Option<Outcome>> {
+    let wait = |why: String| {
+        Some(Outcome::new(
+            Kind::Wait,
+            format!(
+                "{}: {why}; the pins are not reported current WAIT",
+                s.wrapper
+            ),
+            true,
+            "",
+        ))
     };
-    let l = land::land(gh, s, bus, &s.wrapper, number, &head, &lo).await?;
-    Ok(if l.outcome.kind.landed() {
-        Synced::Landed(l.outcome)
-    } else {
-        Synced::NotLanded(l.outcome)
-    })
+    let who = crate::lock::holder(s, "pins sync: pins current");
+    let lock = match crate::lock::LandLock::acquire(bus, &s.wrapper, &who, Duration::ZERO).await {
+        Ok(l) => l,
+        Err(Error::Locked(m)) => return Ok(wait(format!("a pin landing holds the lock ({m})"))),
+        Err(e) => return Err(e),
+    };
+    let r = async {
+        let u = unfinished(gh, s, bus).await?;
+        if let Some(o) = u.stopped {
+            return Ok(Some(o));
+        }
+        if !u.landings.is_empty() {
+            let ns: Vec<String> = u.landings.iter().map(|(n, _)| format!("#{n}")).collect();
+            return Ok(wait(format!(
+                "pin pull request {} merged since the scan, its landing not finished",
+                ns.join(", ")
+            )));
+        }
+        // The scan counts only while the lease held: lost meanwhile (expired, taken by
+        // another lander), a pin landing may have begun that the scan did not see.
+        match lock.confirm("reporting the pins current").await {
+            Ok(()) => Ok(None),
+            Err(Error::LeaseLost(m)) => Ok(wait(m)),
+            Err(e) => Err(e),
+        }
+    }
+    .await;
+    lock.release().await;
+    r
+}
+
+/// [`unfinished`]: the pin landings to finish, and the outcome of the first pin record whose
+/// verdict stops the sync.
+#[derive(Debug, Default)]
+pub(crate) struct Unfinished {
+    pub landings: Vec<(u64, String)>,
+    pub stopped: Option<Outcome>,
+}
+
+/// Each of the wrapper's landing records on a pin branch, by its verdict
+/// ([`landing::assess`]): CONFIRMED with its record is a pin landing to finish, as (number,
+/// head); MERGE (a sync in flight, nothing merged) lets the sync go on; any other verdict
+/// stops it. A failed read is the error. Any other wrapper pull request's landing is left to
+/// its own command, which knows its notes and comment.
+pub(crate) async fn unfinished<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Unfinished> {
+    let prefix = progress::key(&s.wrapper, 0);
+    let prefix = prefix.trim_end_matches('0');
+    let mut out = Unfinished::default();
+    for key in bus.state_keys(prefix).await? {
+        let Some(n) = key.strip_prefix(prefix).and_then(|n| n.parse::<u64>().ok()) else {
+            continue;
+        };
+        // The head its record names, as the head asked for: the verdict reads the record
+        // itself.
+        let Some(p) = progress::read(bus, &s.wrapper, n).await? else {
+            continue;
+        };
+        let a = landing::assess(gh, s, Some(bus), &s.wrapper, n, &p.head).await;
+        if a.pr
+            .as_ref()
+            .is_some_and(|pr| !is_pin_branch(s, &pr.branch))
+        {
+            continue;
+        }
+        match a.verdict {
+            Verdict::Confirmed(m, Found::Recorded(_)) => {
+                out.landings.push((n, m.head().to_string()))
+            }
+            // Its record gone meanwhile: finished by another sync.
+            Verdict::Confirmed(..) => {}
+            Verdict::Merge(_) => {}
+            Verdict::Unread(e) => return Err(e),
+            v => {
+                if out.stopped.is_none() {
+                    out.stopped = Some(v.outcome(&s.wrapper, n, &p.head)?);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `branch` is a pin pull request's: `<branch_prefix><pin_branch>` with every
+/// `{sha8}` of `pin_branch` the same eight hex digits, as [`texts`] makes it. The prefix is
+/// literal there, so it is here: a `{sha8}` in it is not filled.
+pub(crate) fn is_pin_branch(s: &Settings, branch: &str) -> bool {
+    let Some(rest) = branch.strip_prefix(s.branch_prefix.as_str()) else {
+        return false;
+    };
+    let Some((before, _)) = s.pin_branch.split_once("{sha8}") else {
+        return rest == s.pin_branch;
+    };
+    rest.strip_prefix(before)
+        .and_then(|r| r.get(..8))
+        .is_some_and(|sha| {
+            sha.bytes().all(|c| c.is_ascii_hexdigit()) && rest == fill(&s.pin_branch, sha)
+        })
 }
 
 /// Point `refs/heads/<branch>` of `w` at `sha`: a branch left by an earlier attempt (or one
@@ -468,6 +649,54 @@ mod tests {
             t["tree"][1],
             json!({"path": "hgl_spec", "mode": "160000", "type": "commit", "sha": sha('5')})
         );
+    }
+
+    #[test]
+    fn pin_branches() {
+        let s = settings();
+        assert!(is_pin_branch(&s, "codex/pins-compiler-cccccccc"));
+        assert!(is_pin_branch(&s, "codex/pins-compiler-01e99ea5"));
+        for b in [
+            "codex/980-format-patterns",
+            "codex/pins-compiler-",
+            "codex/pins-compiler-cccccccc0",
+            "codex/pins-compiler-zzzzzzzz",
+            "pins-compiler-cccccccc",
+        ] {
+            assert!(!is_pin_branch(&s, b), "{b}");
+        }
+        // Every `{sha8}` is filled, with the same commit.
+        let mut s = settings();
+        s.pin_branch = "pins-{sha8}-compiler-{sha8}".into();
+        let p = the_plan('b');
+        let (branch, ..) = texts(&s, &p, &PinOpts::default()).unwrap();
+        assert_eq!(branch, "codex/pins-cccccccc-compiler-cccccccc");
+        assert!(is_pin_branch(&s, &branch));
+        for b in [
+            "codex/pins-cccccccc-compiler-dddddddd",
+            "codex/pins-cccccccc-compiler-{sha8}",
+            "codex/pins-cccccccc-compiler-",
+        ] {
+            assert!(!is_pin_branch(&s, b), "{b}");
+        }
+        // No placeholder: the name itself.
+        s.pin_branch = "pins".into();
+        assert!(is_pin_branch(&s, "codex/pins"));
+        assert!(!is_pin_branch(&s, "codex/pins-cccccccc"));
+        // A `{sha8}` in the prefix is literal, as `texts` writes it (r6 on #133).
+        let mut s = settings();
+        s.branch_prefix = "team-{sha8}/".into();
+        let (branch, ..) = texts(&s, &the_plan('b'), &PinOpts::default()).unwrap();
+        assert_eq!(branch, "team-{sha8}/pins-compiler-cccccccc");
+        assert!(is_pin_branch(&s, &branch));
+        for b in [
+            "team-cccccccc/pins-compiler-cccccccc",
+            "team-{sha8}/pins-compiler-zzzzzzzz",
+            "team-{sha8}/pins-compiler-",
+            "codex/pins-compiler-cccccccc",
+        ] {
+            assert!(!is_pin_branch(&s, b), "{b}");
+        }
     }
 
     #[tokio::test]

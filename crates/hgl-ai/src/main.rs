@@ -58,6 +58,8 @@ enum Command {
     Status(cmd::owner::StatusArgs),
     /// The controller's decision log.
     Decision(cmd::owner::DecisionArgs),
+    /// Manage the controller screen's rules and inspect its decisions.
+    Screen(cmd::screen::Args),
     /// The owner's web console.
     Console(cmd::console::Args),
     /// The Slack Socket Mode adapter for owner questions.
@@ -66,12 +68,38 @@ enum Command {
     Usage(cmd::usage::Args),
     /// Build and test by recipe, here or on a builder of another platform.
     Build(cmd::build::Args),
+    /// Manage pre-check rules and record judgement runs.
+    Precheck(cmd::precheck::Args),
     /// The builder service and the fleet's builders.
     Builder(cmd::builder::Args),
 }
 
+fn main() {
+    let cli = Cli::parse();
+    let notify_socket = if matches!(&cli.command, Command::Bridge(_)) {
+        let socket = std::env::var_os("NOTIFY_SOCKET");
+        for name in [
+            "NOTIFY_SOCKET",
+            "WATCHDOG_PID",
+            "WATCHDOG_USEC",
+            "LISTEN_PID",
+            "LISTEN_PIDFDID",
+            "LISTEN_FDS",
+            "LISTEN_FDNAMES",
+        ] {
+            // SAFETY: main has not started Tokio or any other threads. Clear the
+            // service-only environment before any bridge subprocess can inherit it.
+            unsafe { std::env::remove_var(name) };
+        }
+        socket
+    } else {
+        None
+    };
+    run(cli, notify_socket);
+}
+
 #[tokio::main]
-async fn main() {
+async fn run(cli: Cli, notify_socket: Option<std::ffi::OsString>) {
     // Logs go to stderr; `HGL_AI_LOG` sets the filter (default: warnings).
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -80,7 +108,6 @@ async fn main() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
         .init();
-    let cli = Cli::parse();
     let ctx = cmd::Ctx {
         config_path: cli.config,
         json: cli.json,
@@ -92,7 +119,7 @@ async fn main() {
         Command::Doctor => cmd::doctor::run(&ctx).await,
         Command::Seat(a) => cmd::seat::run(&ctx, a).await,
         Command::Agent(a) => cmd::agent::run(&ctx, a).await,
-        Command::Bridge(a) => cmd::bridge::run(&ctx, a).await,
+        Command::Bridge(a) => cmd::bridge::run(&ctx, a, notify_socket).await,
         Command::Note(a) => cmd::note::run(&ctx, a).await,
         Command::State(a) => cmd::state::run(&ctx, a).await,
         Command::Hosts => cmd::state::hosts(&ctx).await,
@@ -103,10 +130,12 @@ async fn main() {
         Command::Thread(a) => cmd::owner::thread(&ctx, a).await,
         Command::Status(a) => cmd::owner::status(&ctx, a).await,
         Command::Decision(a) => cmd::owner::decision(&ctx, a).await,
+        Command::Screen(a) => cmd::screen::run(&ctx, a).await,
         Command::Console(a) => cmd::console::run(&ctx, a).await,
         Command::Slack(a) => cmd::slack::run(&ctx, a).await,
         Command::Usage(a) => cmd::usage::run(&ctx, a).await,
         Command::Build(a) => cmd::build::run(&ctx, a).await,
+        Command::Precheck(a) => cmd::precheck::run(&ctx, a).await,
         Command::Builder(a) => cmd::builder::run(&ctx, a).await,
     };
     let code = match res {

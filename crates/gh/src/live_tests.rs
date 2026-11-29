@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use hgl_ai_bus::{Bus, ProvisionOptions};
-use hgl_ai_proto::{Kind, Seat};
+use hgl_ai_proto::{Kind, Note, Seat};
 
 use crate::backlog::Backlog;
 use crate::coord::{self, CoordOpts};
@@ -82,229 +82,6 @@ async fn bus(h: &Hub) -> Bus {
     b
 }
 
-#[tokio::test]
-async fn compare_and_set_writers() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    let r1 = store::put_latest(&b, "hold", "2100-01-01T00:00:00Z")
-        .await
-        .unwrap();
-    let r2 = store::put_latest(&b, "hold", "2100-01-01T01:00:00Z")
-        .await
-        .unwrap();
-    assert!(r2 > r1);
-    assert!(
-        !store::clear_if(&b, "hold", "2100-01-01T00:00:00Z")
-            .await
-            .unwrap(),
-        "renewed by another writer"
-    );
-    assert!(
-        store::clear_if(&b, "hold", "2100-01-01T01:00:00Z")
-            .await
-            .unwrap()
-    );
-    assert!(b.state_get("hold").await.unwrap().is_none());
-    for i in 0..5 {
-        store::append_bounded(&b, "landed.log", &format!("line {i}"), 3)
-            .await
-            .unwrap();
-    }
-    assert_eq!(
-        b.state_get("landed.log").await.unwrap().unwrap().value,
-        "line 2\nline 3\nline 4\n"
-    );
-}
-
-#[tokio::test]
-async fn a_round_writes_the_table_alerts_and_hold() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    let mut s = settings();
-    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
-    store::put_latest(&b, state::KEY_PRS, &fixture("coord-prev.prs"))
-        .await
-        .unwrap();
-    let controller = Seat::new("controller").unwrap();
-    let mut inbox = b.inbox(&controller).await.unwrap();
-
-    let gh = FakeGh::default()
-        .on("auth status", "")
-        .on("query Backlog", &fixture("backlog-batch.json"))
-        .on("query Intake", &empty_intake(3).to_string())
-        .on("graphql", &fixture("coord-batch.json"));
-    let o = CoordOpts {
-        once: true,
-        dry_run: false,
-        interval: coord::MIN_INTERVAL,
-    };
-    coord::run(&gh, &s, Some(&b), &o, &mut Vec::new())
-        .await
-        .unwrap();
-    let t = Table::parse(&b.state_get(state::KEY_PRS).await.unwrap().unwrap().value);
-    assert_eq!(t.rows.len(), 6);
-    assert_eq!(t.rate.as_ref().map(|r| r.remaining), Some(4945));
-    assert!(b.state_get(state::KEY_HOLD).await.unwrap().is_none());
-    let got = inbox.fetch(10, Duration::from_secs(5)).await.unwrap();
-    let firsts: Vec<String> = got
-        .iter()
-        .map(|d| d.note.body.lines().next().unwrap_or("").to_string())
-        .collect();
-    assert_eq!(got.len(), 2, "{firsts:?}");
-    assert!(
-        got.iter()
-            .all(|d| d.note.kind == Kind::Note && d.note.sender.as_str() == "coord")
-    );
-    assert!(
-        firsts[0].starts_with("[coord] Alert: alpha#11"),
-        "{firsts:?}"
-    );
-    for d in &got {
-        d.ack().await.unwrap();
-    }
-
-    // The allowance runs low: the round writes `hold`; the backlog round and the next round
-    // do not run.
-    let low = fixture("coord-batch.json")
-        .replace("\"remaining\": 4945", "\"remaining\": 40")
-        .replace("2026-01-05T12:55:49Z", "2100-01-01T00:00:00Z");
-    let gh = FakeGh::default()
-        .on("auth status", "")
-        .on("query Backlog", &fixture("backlog-batch.json"))
-        .on("query Intake", &empty_intake(3).to_string())
-        .on("graphql", &low);
-    coord::run(&gh, &s, Some(&b), &o, &mut Vec::new())
-        .await
-        .unwrap();
-    assert_eq!(
-        b.state_get(state::KEY_HOLD).await.unwrap().unwrap().value,
-        "2100-01-01T00:00:00Z"
-    );
-    assert!(!gh.calls().iter().any(|c| c.contains("query Backlog")));
-    assert!(
-        b.state_get(state::KEY_BACKLOG).await.unwrap().is_some(),
-        "from the first run"
-    );
-    let gh = FakeGh::default()
-        .on("auth status", "")
-        .on("query Backlog", &fixture("backlog-batch.json"))
-        .on("query Intake", &empty_intake(3).to_string())
-        .on("graphql", &low);
-    coord::run(&gh, &s, Some(&b), &o, &mut Vec::new())
-        .await
-        .unwrap();
-    assert!(
-        !gh.calls().iter().any(|c| c.contains("graphql")),
-        "no round under a hold"
-    );
-}
-
-/// A backlog round writes `backlog` and one `HGL_METRICS` sample per repository for the day;
-/// the next round rewrites the same keys.
-#[tokio::test]
-async fn a_backlog_round_writes_the_queue_and_the_day() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    let mut s = settings();
-    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
-    let o = CoordOpts {
-        once: true,
-        dry_run: false,
-        interval: coord::MIN_INTERVAL,
-    };
-    let both = || {
-        FakeGh::default()
-            .on("auth status", "")
-            .on("query Backlog", &fixture("backlog-batch.json"))
-            .on("query Intake", &empty_intake(3).to_string())
-            .on("graphql", &fixture("coord-batch.json"))
-    };
-    coord::run(&both(), &s, Some(&b), &o, &mut Vec::new())
-        .await
-        .unwrap();
-    let text = b
-        .state_get(state::KEY_BACKLOG)
-        .await
-        .unwrap()
-        .unwrap()
-        .value;
-    let got = Backlog::parse(&text);
-    let want = Backlog::parse(&fixture("backlog-batch.backlog"));
-    assert_eq!(got.queue, want.queue);
-    assert_eq!((&got.open, &got.labels), (&want.open, &want.labels));
-    let day = chrono::Utc::now().format("%Y%m%d").to_string();
-    let m = b.metrics().await.unwrap();
-    let keys: Vec<String> = m.iter().map(|m| m.key()).collect();
-    assert_eq!(
-        keys,
-        ["alpha", "beta", "gamma"].map(|r| format!("{r}.{day}"))
-    );
-    assert_eq!((m[0].open, m[0].opened, m[0].closed), (9, 2, 1));
-    assert_eq!(m[0].labels.get("good first issue"), Some(&2));
-    assert_eq!(m[0].taken_at, got.read);
-
-    // The next round rewrites the day's samples.
-    let more = fixture("backlog-batch.json").replace("\"totalCount\": 9", "\"totalCount\": 10");
-    let gh = FakeGh::default()
-        .on("auth status", "")
-        .on("query Backlog", &more)
-        .on("query Intake", &empty_intake(3).to_string())
-        .on("graphql", &fixture("coord-batch.json"));
-    coord::run(&gh, &s, Some(&b), &o, &mut Vec::new())
-        .await
-        .unwrap();
-    let m = b.metrics().await.unwrap();
-    assert_eq!(m.len(), 3);
-    assert_eq!(m[0].open, 10);
-    let text = b
-        .state_get(state::KEY_BACKLOG)
-        .await
-        .unwrap()
-        .unwrap()
-        .value;
-    assert!(text.contains("# open alpha 10\n"), "{text}");
-
-    // Under a hold neither round runs.
-    store::put_latest(&b, state::KEY_HOLD, "2100-01-01T00:00:00Z")
-        .await
-        .unwrap();
-    let gh = both();
-    coord::run(&gh, &s, Some(&b), &o, &mut Vec::new())
-        .await
-        .unwrap();
-    assert!(!gh.calls().iter().any(|c| c.contains("graphql")));
-}
-
-#[tokio::test]
-async fn a_landing_is_recorded() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    let mut s = settings();
-    s.repos = vec!["alpha".into()];
-    let sub = "{\"type\":\"submodule\",\"sha\":\"5555555555555555555555555555555555555555\"}";
-    let gh = FakeGh::default()
-        .on(
-            "git/ref/heads/main",
-            "{\"object\":{\"sha\":\"cccccccccccccccccccccccccccccccccccccccc\"}}",
-        )
-        .on("contents/", sub);
-    let merge = "01e99ea5e46457bac035ca8a2699b6b6575b32ed";
-    land::record(&gh, &s, &b, "alpha", 7, merge, None)
-        .await
-        .unwrap();
-    land::record(&gh, &s, &b, "alpha", 8, merge, None)
-        .await
-        .unwrap();
-    let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
-    let lines: Vec<&str> = log.lines().collect();
-    assert_eq!(lines.len(), 2);
-    assert!(lines[1].ends_with(&format!(" alpha #8 {merge}")), "{log}");
-    let main = b.state_get(state::KEY_MAIN).await.unwrap().unwrap().value;
-    assert!(main.starts_with("updated "), "{main}");
-    assert!(main.contains("alpha main cccccccccccccccccccccccccccccccccccccccc\n"));
-    assert!(main.contains("hgl-project pins hgl_spec 5555555555555555555555555555555555555555\n"));
-}
-
 const HEAD: &str = "1f461fa77bba922fe81383df4c475feb58b7c233";
 
 fn locked(r: Result<LandLock, Error>) -> String {
@@ -313,114 +90,6 @@ fn locked(r: Result<LandLock, Error>) -> String {
         Err(e) => panic!("not Locked: {e}"),
         Ok(l) => panic!("acquired {}", l.name()),
     }
-}
-
-/// The landing lock is the hub's, so two connections (two hosts) exclude each other; it is
-/// released after a landing however the landing ends.
-#[tokio::test]
-async fn the_landing_lock_excludes_across_connections() {
-    let Some(h) = hub() else { return };
-    let (a, b) = (bus(&h).await, bus(&h).await);
-    let one = LandLock::acquire(&a, "alpha", "build-1 pid 1 (land alpha#7)", Duration::ZERO)
-        .await
-        .unwrap();
-    assert_eq!(one.name(), "lock.land.alpha");
-    let m = locked(LandLock::acquire(&b, "alpha", "build-2", Duration::ZERO).await);
-    assert!(
-        m.contains("lock.land.alpha is held by build-1 pid 1 (land alpha#7)"),
-        "{m}"
-    );
-    // Another repository's lock is free.
-    LandLock::acquire(&b, "beta", "build-2", Duration::ZERO)
-        .await
-        .unwrap()
-        .release()
-        .await;
-    // A waiter gets it once the holder releases.
-    let waiter = tokio::spawn(async move {
-        let l = LandLock::acquire(&b, "alpha", "build-2", Duration::from_secs(20)).await;
-        (l.map(|l| l.name().to_string()), b)
-    });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    one.release().await;
-    let (got, b) = waiter.await.unwrap();
-    assert_eq!(got.unwrap(), "lock.land.alpha");
-
-    // The waiter's guard was dropped without `release`: the lease still goes.
-    let end = Instant::now() + Duration::from_secs(10);
-    let again = loop {
-        match LandLock::acquire(&a, "alpha", "build-1", Duration::ZERO).await {
-            Ok(l) => break l,
-            Err(Error::Locked(_)) if Instant::now() < end => {
-                tokio::time::sleep(Duration::from_millis(100)).await
-            }
-            Err(e) => panic!("{e}"),
-        }
-    };
-
-    // `merge-if-clean` is refused before any GitHub call while another landing holds it.
-    let s = settings();
-    let gh = FakeGh::default();
-    let o = land::LandOpts::default();
-    let r = land::merge_once(
-        &gh,
-        &s,
-        &b,
-        "alpha",
-        7,
-        HEAD,
-        &land::LandOpts {
-            lock_wait: Duration::ZERO,
-            ..o.clone()
-        },
-    )
-    .await;
-    assert!(matches!(r, Err(Error::Locked(_))), "{:?}", r.err());
-    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
-    again.release().await;
-
-    // A landing that fails part way releases the lock before it returns.
-    let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o).await;
-    assert!(matches!(r, Err(Error::Command { .. })), "{:?}", r.err());
-    assert!(!gh.calls().is_empty());
-    LandLock::acquire(&a, "alpha", "build-1", Duration::ZERO)
-        .await
-        .expect("released after the failed landing")
-        .release()
-        .await;
-}
-
-/// A held lock is refreshed in the background, so it outlives the bucket's `max_age`.
-#[tokio::test]
-async fn a_held_landing_lock_is_refreshed() {
-    let Some(h) = hub() else { return };
-    let a = Bus::connect_url(&h.url, None).await.unwrap();
-    a.provision_with(ProvisionOptions {
-        locks_max_age: Duration::from_secs(1),
-    })
-    .await
-    .unwrap();
-    let b = Bus::connect_url(&h.url, None).await.unwrap();
-    let held = LandLock::acquire_every(
-        &a,
-        "lock.land.alpha",
-        "build-1",
-        Duration::ZERO,
-        Duration::from_millis(200),
-    )
-    .await
-    .unwrap();
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(3) {
-        locked(LandLock::acquire(&b, "alpha", "build-2", Duration::ZERO).await);
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    held.release().await;
-    LandLock::acquire(&b, "alpha", "build-2", Duration::ZERO)
-        .await
-        .unwrap()
-        .release()
-        .await;
 }
 
 /// `merge-async`'s answer for a merge done at once.
@@ -450,130 +119,9 @@ fn mergeable() -> FakeGh {
         )
 }
 
-/// A landing lock that expired and was taken by another holder stops the landing before
-/// the merge, and after a merge before `landed.log` and `main` (exit 3 at the command line).
-#[tokio::test]
-async fn a_lost_landing_lock_stops_the_landing() {
-    let Some(h) = hub() else { return };
-    let a = Bus::connect_url(&h.url, None).await.unwrap();
-    a.provision_with(ProvisionOptions {
-        locks_max_age: Duration::from_secs(1),
-    })
-    .await
-    .unwrap();
-    let b = Bus::connect_url(&h.url, None).await.unwrap();
-    // Never refreshed in the background: it expires after the bucket's max_age.
-    let held = LandLock::acquire_every(
-        &a,
-        "lock.land.alpha",
-        "build-1",
-        Duration::ZERO,
-        Duration::from_secs(3600),
-    )
-    .await
-    .unwrap();
-    held.confirm("the test").await.expect("still ours");
-    let end = Instant::now() + Duration::from_secs(20);
-    let other = loop {
-        match LandLock::acquire(&b, "alpha", "build-2", Duration::ZERO).await {
-            Ok(l) => break l,
-            Err(Error::Locked(_)) if Instant::now() < end => {
-                tokio::time::sleep(Duration::from_millis(100)).await
-            }
-            Err(e) => panic!("{e}"),
-        }
-    };
-    let lost = |r: Result<(), Error>| match r {
-        Err(Error::LeaseLost(m)) => m,
-        Err(e) => panic!("not LeaseLost: {e}"),
-        Ok(()) => panic!("confirmed a lost lease"),
-    };
-    let m = lost(held.confirm("merging alpha #7").await);
-    assert_eq!(
-        m,
-        "the landing lock lock.land.alpha is no longer ours (it expired or another holder took it); stopped before merging alpha #7"
-    );
-
-    // The gate would merge; the lost lock stops it before the merge call.
-    let s = without_receipts(settings(), &["alpha"]);
-    let gh = mergeable();
-    let o = land::LandOpts::default();
-    let r = land::merge_locked(&gh, &s, &a, "alpha", 7, HEAD, &o, &held).await;
-    assert!(
-        matches!(&r, Err(Error::LeaseLost(m)) if m.ends_with("stopped before merging alpha #7")),
-        "{:?}",
-        r.err()
-    );
-    assert!(gh.calls().iter().any(|c| c.contains("pulls/7")));
-    assert!(
-        !gh.calls().iter().any(|c| c.contains("/merge")),
-        "{:?}",
-        gh.calls()
-    );
-
-    // Merged already: nothing is recorded under a lost lock.
-    let gh = mergeable().on("contents/", "{}");
-    let merged = crate::gate::Outcome {
-        kind: crate::gate::Kind::Merged,
-        line: "merged".into(),
-        retry: false,
-        merge_commit: Some("01e99ea5e46457bac035ca8a2699b6b6575b32ed".into()),
-        head: HEAD.into(),
-    };
-    let r = land::after_merge(&gh, &s, &a, "alpha", 7, &merged, &o, &held, None).await;
-    match r {
-        Err(Error::LeaseLost(m)) => assert!(
-            m.ends_with(
-                "stopped before writing landed.log: alpha #7 is merged at 01e99ea5; landed.log, main and the landed notes are not written"
-            ),
-            "{m}"
-        ),
-        other => panic!("{:?}", other.err()),
-    }
-    assert!(a.state_get(state::KEY_LANDED).await.unwrap().is_none());
-    assert!(a.state_get(state::KEY_MAIN).await.unwrap().is_none());
-    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
-    held.release().await;
-    // The release of a lost lock leaves the new holder's lease alone.
-    locked(LandLock::acquire(&a, "alpha", "build-1", Duration::ZERO).await);
-    other.release().await;
-}
-
-/// A hold that outlasts the landing's time stops it without running the gate (exit 3).
-#[tokio::test]
-async fn a_hold_at_the_deadline_stops_the_landing() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    store::put_latest(&b, state::KEY_HOLD, "2100-01-01T00:00:00Z")
-        .await
-        .unwrap();
-    let s = settings();
-    let gh = FakeGh::default();
-    let o = land::LandOpts {
-        timeout: Duration::from_millis(300),
-        interval: Duration::from_millis(100),
-        ..land::LandOpts::default()
-    };
-    let l = land::land(&gh, &s, &b, "alpha", 7, HEAD, &o).await.unwrap();
-    assert_eq!(l.outcome.kind, crate::gate::Kind::Hold);
-    assert!(!l.outcome.kind.satisfied());
-    assert_eq!(
-        l.outcome.line,
-        "alpha #7: hold still active at the deadline (hold until 2100-01-01T00:00:00Z) HOLD"
-    );
-    assert!(l.after.is_empty());
-    assert!(gh.calls().is_empty(), "no gate call: {:?}", gh.calls());
-    // The lock was released.
-    LandLock::acquire(&b, "alpha", "build-1", Duration::ZERO)
-        .await
-        .unwrap()
-        .release()
-        .await;
-}
-
 /// A JetStream API request over the plain NATS protocol (the hub here has no auth), for a
 /// test to change the hub under the code it tests. Returns the reply's payload.
-fn js_api(url: &str, subject: &str) -> String {
+fn js_api(url: &str, subject: &str, payload: &str) -> String {
     use std::io::{BufRead, BufReader, Write};
     let addr = url.trim_start_matches("nats://");
     let stream = std::net::TcpStream::connect(addr).unwrap();
@@ -587,7 +135,8 @@ fn js_api(url: &str, subject: &str) -> String {
     assert!(line.starts_with("INFO"), "{line}");
     write!(
         w,
-        "CONNECT {{\"verbose\":false,\"pedantic\":false}}\r\nSUB _INBOX.t 1\r\nPUB {subject} _INBOX.t 0\r\n\r\nPING\r\n"
+        "CONNECT {{\"verbose\":false,\"pedantic\":false}}\r\nSUB _INBOX.t 1\r\nPUB {subject} _INBOX.t {}\r\n{payload}\r\nPING\r\n",
+        payload.len()
     )
     .unwrap();
     loop {
@@ -602,268 +151,18 @@ fn js_api(url: &str, subject: &str) -> String {
     }
 }
 
-#[tokio::test]
-async fn intake_suppresses_handled_items_and_only_announces_a_later_reopen() {
-    use chrono::{TimeDelta, Utc};
-    use hgl_ai_proto::{TaskKey, TreeRecord};
-    use serde_json::json;
-
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    let mut s = settings();
-    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
-    b.tree_put(&TreeRecord {
-        host: "host".into(),
-        seat: Seat::new("w1").unwrap(),
-        task: TaskKey {
-            repo: "beta".into(),
-            issue: 30,
-        },
-        review: false,
-        path: "work".into(),
-        branch: Some("codex/q30-fleet".into()),
-        created_at: hgl_ai_proto::utc_now_stamp(),
-        size_bytes: 0,
-        families: Vec::new(),
-        class: None,
-        class_seq: None,
-        seq: None,
-        handoff_seq: None,
-    })
-    .await
-    .unwrap();
-    let recent = Utc::now() - TimeDelta::minutes(1);
-    let old = recent - TimeDelta::days(3);
-    let mut handoff = hgl_ai_proto::Note::new(
-        s.controller.clone(),
-        Seat::new("w2").unwrap(),
-        Kind::Assign,
-        "Assigned before the bridge registered its tree",
-    );
-    handoff.repo = Some("alpha".into());
-    handoff.issue = 26;
-    b.send(&handoff).await.unwrap();
-    let mut labelled = intake_node(22, recent, recent);
-    labelled["labels"]["nodes"] = json!([{ "name": "codex-priority" }]);
-    let mut assigned = intake_node(23, recent, recent);
-    assigned["assignees"]["totalCount"] = json!(1);
-    let mut external = intake_node(24, old, recent);
-    external["timelineItems"]["nodes"] = json!([{ "id": "reopen-24", "createdAt": recent }]);
-    external["labels"]["nodes"] = json!([{ "name": "spec-refine" }]);
-    let mut routed = intake_node(25, recent, recent);
-    routed["reviewRequests"] = json!({ "totalCount": 1 });
-    let mut fleet = intake_node(31, recent, recent);
-    fleet["headRefName"] = json!("codex/q30-fleet");
-    let mut fork = intake_node(32, recent, recent);
-    fork["headRefName"] = json!("codex/q30-fleet");
-    fork["isCrossRepository"] = json!(true);
-
-    let mut response = empty_intake(3);
-    response["data"]["r0"]["items"]["nodes"] = json!([
-        intake_node(21, recent, recent),
-        labelled,
-        assigned,
-        intake_node(26, recent, recent)
-    ]);
-    response["data"]["r1"]["items"]["nodes"] = json!([external, routed]);
-    response["data"]["r2"]["items"]["nodes"] = json!([intake_node(30, recent, recent)]);
-    response["data"]["r3"]["items"]["nodes"] = json!([fleet, fork]);
-    let fake = |response: &serde_json::Value| {
-        FakeGh::default()
-            .on("auth status", "")
-            .on("query Backlog", &fixture("backlog-batch.json"))
-            .on("query Intake", &response.to_string())
-            .on("graphql", &fixture("coord-batch.json"))
-    };
-    let opts = CoordOpts {
-        once: true,
-        dry_run: false,
-        interval: coord::MIN_INTERVAL,
-    };
-    let triage = Seat::new("triage").unwrap();
-    let notes = || b.read_notes(std::slice::from_ref(&triage), 1, 20, Duration::ZERO);
-
-    let state = || async {
-        let entry = b.state_get(crate::intake::KEY).await.unwrap().unwrap();
-        serde_json::from_str::<serde_json::Value>(&entry.value).unwrap()
-    };
-    coord::run(&fake(&response), &s, Some(&b), &opts, &mut Vec::new())
-        .await
-        .unwrap();
-    let actual = notes().await.unwrap();
-    assert_eq!(actual.len(), 1);
-    let note = &actual[0].note;
-    let body = note.body.as_str();
-    assert_eq!(note.kind, Kind::Note);
-    assert_eq!(note.sender, s.coord_seat);
-    assert_eq!(body.lines().count(), 5, "{body}");
-    assert!(body.contains("alpha#21 [new issue]"), "{body}");
-    assert!(body.contains("alpha#24 [reopened PR] by contributor [spec-refine] [external, controller routes review to another model family]"), "{body}");
-    assert!(body.contains("beta#31 [new PR] by contributor —"), "{body}");
-    assert!(
-        body.contains("beta#32 [new PR] by contributor [external"),
-        "{body}"
-    );
-    assert!(state().await["pending"].is_null());
-
-    // A restart with the same events is silent. A later reopen of an already
-    // announced item gets its own notification, even within the scan overlap.
-    coord::run(&fake(&response), &s, Some(&b), &opts, &mut Vec::new())
-        .await
-        .unwrap();
-    assert_eq!(notes().await.unwrap().len(), 1);
-    response["data"]["r0"]["items"]["nodes"][0]["timelineItems"]["nodes"] =
-        json!([{ "id": "reopen-21", "createdAt": recent + TimeDelta::seconds(1) }]);
-    coord::run(&fake(&response), &s, Some(&b), &opts, &mut Vec::new())
-        .await
-        .unwrap();
-    let actual = notes().await.unwrap();
-    assert_eq!(actual.len(), 2);
-    assert_eq!(actual[1].note.body.lines().count(), 2);
-    assert!(actual[1].note.body.contains("alpha#21 [reopened issue]"));
-}
-
-#[tokio::test]
-async fn intake_retries_pending_delivery_and_checks_history_after_the_duplicate_window() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    let triage = Seat::new("triage").unwrap();
-    let mut note = hgl_ai_proto::Note::new(
-        Seat::new("coord").unwrap(),
-        triage.clone(),
-        Kind::Note,
-        "[coord] Intake (ROLE-3)\n- alpha#21",
-    );
-    let cursor = |note: &hgl_ai_proto::Note| serde_json::json!({ "through": null, "seen": {}, "pending": note });
-    b.state_create(crate::intake::KEY, &cursor(&note).to_string())
-        .await
-        .unwrap();
-    let reply = js_api(&h.url, "$JS.API.STREAM.DELETE.HGL_NOTES");
-    assert!(reply.contains("\"success\":true"), "{reply}");
-    let round = crate::intake::Round::load(Some(&b), chrono::Utc::now())
-        .await
-        .unwrap();
-    assert!(round.from().is_none(), "retry before starting a new scan");
-    assert!(round.retry(&b).await.is_err(), "the stream was deleted");
-    b.provision().await.unwrap();
-    let round = crate::intake::Round::load(Some(&b), chrono::Utc::now())
-        .await
-        .unwrap();
-    round.retry(&b).await.unwrap();
-
-    let entry = b.state_get(crate::intake::KEY).await.unwrap().unwrap();
-    assert!(serde_json::from_str::<serde_json::Value>(&entry.value).unwrap()["pending"].is_null());
-    note.created_at = "20260101T000000Z".into();
-    b.state_update(
-        crate::intake::KEY,
-        &cursor(&note).to_string(),
-        entry.revision,
-    )
-    .await
-    .unwrap();
-    // Publish with another ID so JetStream's current duplicate cache cannot
-    // mask a duplicate send from recovery.
-    b.send_with_id(&note, "published-before-restart")
-        .await
-        .unwrap();
-    let round = crate::intake::Round::load(Some(&b), chrono::Utc::now())
-        .await
-        .unwrap();
-    round.retry(&b).await.unwrap();
-    let notes = b
-        .read_notes(&[triage], 1, 20, Duration::ZERO)
-        .await
-        .unwrap();
-    assert_eq!(notes.len(), 2);
-    let entry = b.state_get(crate::intake::KEY).await.unwrap().unwrap();
-    assert!(serde_json::from_str::<serde_json::Value>(&entry.value).unwrap()["pending"].is_null());
-}
-
-/// Carbon's check 8b (hgl-ai#8): a round whose alerts cannot be sent (the notes stream is
-/// gone) keeps them on the hub, and the next run sends them, though the table it compares
-/// with no longer shows the change.
-#[tokio::test]
-async fn an_alert_whose_send_failed_is_sent_by_the_next_round() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    let mut s = settings();
-    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
-    store::put_latest(&b, state::KEY_PRS, &fixture("coord-prev.prs"))
-        .await
-        .unwrap();
-    // The run's backlog round too (merged with the owner console's coordinator).
-    let gh = || {
-        FakeGh::default()
-            .on("auth status", "")
-            .on("query Backlog", &fixture("backlog-batch.json"))
-            .on("query Intake", &empty_intake(3).to_string())
-            .on("graphql", &fixture("coord-batch.json"))
-    };
-    let o = CoordOpts {
-        once: true,
-        dry_run: false,
-        interval: coord::MIN_INTERVAL,
-    };
-    let reply = js_api(&h.url, "$JS.API.STREAM.DELETE.HGL_NOTES");
-    assert!(reply.contains("\"success\":true"), "{reply}");
-    let r = coord::run(&gh(), &s, Some(&b), &o, &mut Vec::new()).await;
-    assert!(r.is_err(), "the sends failed");
-    // The table moved on; the alerts wait on the hub.
-    let t = Table::parse(&b.state_get(state::KEY_PRS).await.unwrap().unwrap().value);
-    assert_eq!(t.rows.len(), 6);
-    let kept = b.state_get(coord::KEY_UNSENT).await.unwrap().unwrap().value;
-    let kept: Vec<hgl_ai_proto::Note> = serde_json::from_str(&kept).unwrap();
-    assert_eq!(kept.len(), 2);
-
-    // The stream is back; a new run (a restarted service) sends them.
-    b.provision().await.unwrap();
-    let controller = Seat::new("controller").unwrap();
-    let mut inbox = b.inbox(&controller).await.unwrap();
-    coord::run(&gh(), &s, Some(&b), &o, &mut Vec::new())
-        .await
-        .unwrap();
-    let got = inbox.fetch(10, Duration::from_secs(5)).await.unwrap();
-    let firsts: Vec<String> = got
-        .iter()
-        .map(|d| d.note.body.lines().next().unwrap_or("").to_string())
-        .collect();
-    assert_eq!(got.len(), 2, "{firsts:?}");
-    assert!(
-        firsts[0].starts_with("[coord] Alert: alpha#11"),
-        "{firsts:?}"
-    );
-    assert!(b.state_get(coord::KEY_UNSENT).await.unwrap().is_none());
-    for d in &got {
-        d.ack().await.unwrap();
-    }
-    // Sent once: a third round sends nothing.
-    coord::run(&gh(), &s, Some(&b), &o, &mut Vec::new())
-        .await
-        .unwrap();
-    assert!(
-        inbox
-            .fetch(10, Duration::from_millis(300))
-            .await
-            .unwrap()
-            .is_empty()
-    );
-}
-
 const MERGE: &str = "01e99ea5e46457bac035ca8a2699b6b6575b32ed";
 
-/// The hub as a landing of `alpha#7` (issue 980) finds it: the author's tree with its
-/// family, and a clean review receipt from another family among the controller's notes
-/// (with notes that are not one for it around it).
-async fn authored_and_reviewed(b: &Bus) {
+async fn register_pr_author(b: &Bus, repo: &str) {
     let tree = hgl_ai_proto::TreeRecord {
         host: "build-1".into(),
         seat: Seat::new("w1").unwrap(),
         task: hgl_ai_proto::TaskKey {
-            repo: "alpha".into(),
+            repo: repo.into(),
             issue: 980,
         },
         review: false,
-        path: "/w/w1/alpha-980".into(),
+        path: format!("/w/w1/{repo}-980"),
         branch: Some("codex/980-format-patterns".into()),
         created_at: "20260101T000000Z".into(),
         size_bytes: 0,
@@ -874,6 +173,13 @@ async fn authored_and_reviewed(b: &Bus) {
         handoff_seq: None,
     };
     b.tree_put(&tree).await.unwrap();
+}
+
+/// The hub as a landing of `alpha#7` (issue 980) finds it: the author's tree with its
+/// family, and a clean review receipt from another family among the controller's notes
+/// (with notes that are not one for it around it).
+async fn authored_and_reviewed(b: &Bus) {
+    register_pr_author(b, "alpha").await;
     let controller = Seat::new("controller").unwrap();
     let note = |kind: Kind, from: &str, pr: u64, body: &str| {
         let mut n =
@@ -911,12 +217,11 @@ async fn authored_and_reviewed(b: &Bus) {
     assert_eq!(seen[0].sender, "r1");
 }
 
-/// Everything the gate and the steps after the merge read, for `alpha#7` at `HEAD`; the
-/// pull request reads `open` once (the gate), then `merged`. `after` goes first, so it can
-/// fail a call once.
-fn landing_gh(after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
+/// The pull request read open `open` times, then merged. `land` reads it twice before its
+/// first merge request: the entry read, then the entry read again after the table.
+fn entry_reads_gh(open: usize, after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
     let main = "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}";
-    let gh = FakeGh::default()
+    let mut gh = FakeGh::default()
         .on("pulls/7/merge-async", MERGED_ASYNC)
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on(
@@ -930,12 +235,21 @@ fn landing_gh(after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
         .on(
             "graphql",
             "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"nodes\":[]}}}}}",
-        )
-        .once("pulls/7", &fixture("pr-open.json"));
+        );
+    for _ in 0..open {
+        gh = gh.once("pulls/7", &fixture("pr-open.json"));
+    }
     after(gh)
         .once("git/ref/heads/main", main)
         .on("pulls/7", &fixture("pr-merged.json"))
         .on("git/ref/heads/main", main)
+}
+
+/// Everything the gate and the steps after the merge read, for `alpha#7` at `HEAD`; the
+/// pull request reads `open` once (the gate), then `merged`. `after` goes first, so it can
+/// fail a call once.
+fn landing_gh(after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
+    entry_reads_gh(2, after)
 }
 
 async fn landed_notes(b: &Bus) -> Vec<(String, u64)> {
@@ -959,206 +273,6 @@ fn posts(gh: &FakeGh, what: &str) -> usize {
         .iter()
         .filter(|c| c.contains(what) && (c.contains("-X POST") || c.contains("-X PUT")))
         .count()
-}
-
-/// An accepted `merge-async` still pending at the deadline (#21): not refused, the landing
-/// record is kept and the lock released; a later run that finds the pull request merged
-/// finishes the landing.
-#[tokio::test]
-async fn a_merge_still_pending_keeps_its_record() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    authored_and_reviewed(&b).await;
-    let mut s = settings();
-    s.repos = vec!["alpha".into()];
-    s.pins = vec![];
-    let o = land::LandOpts {
-        timeout: Duration::from_millis(50),
-        ..land::LandOpts::default()
-    };
-    let pending =
-        "{\"status\":\"pending\",\"details\":{\"uuid\":\"u-1\",\"merge_method\":\"merge\"}}";
-    let gh = mergeable()
-        .once("pulls/7/merge-async --input", pending)
-        .on("merge-async/u-1", pending);
-    // The rules above go first: `mergeable` answers the merge as done.
-    gh.rules.lock().unwrap().rotate_right(2);
-    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o)
-        .await
-        .unwrap();
-    assert_eq!(
-        l.outcome.kind,
-        crate::gate::Kind::Wait,
-        "{}",
-        l.outcome.line
-    );
-    assert!(
-        l.outcome.line.contains("merge accepted, not done yet"),
-        "{}",
-        l.outcome.line
-    );
-    assert!(!l.outcome.line.contains("refused"), "{}", l.outcome.line);
-    let rec = crate::progress::read(&b, "alpha", 7)
-        .await
-        .unwrap()
-        .expect("the record is kept");
-    assert_eq!((rec.head.as_str(), rec.merge.as_deref()), (HEAD, None));
-    // The lock is free again.
-    LandLock::acquire(&b, "alpha", "other", Duration::ZERO)
-        .await
-        .unwrap()
-        .release()
-        .await;
-    // GitHub merged it meanwhile: the next run finishes the landing without merging again.
-    let gh = landing_gh(|g| g);
-    gh.rules
-        .lock()
-        .unwrap()
-        .retain(|r| r.0 != "pulls/7" || !r.2);
-    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o)
-        .await
-        .unwrap();
-    assert_eq!(
-        l.outcome.kind,
-        crate::gate::Kind::Resumed,
-        "{}",
-        l.outcome.line
-    );
-    assert_eq!(posts(&gh, "pulls/7/merge-async"), 0);
-    let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
-    assert_eq!(log.lines().count(), 1, "{log}");
-    assert!(
-        crate::progress::read(&b, "alpha", 7)
-            .await
-            .unwrap()
-            .is_none()
-    );
-}
-
-/// Carbon's check 4 (hgl-ai#7): the read right after the merge fails (one HTTP 502). The
-/// retry finds the pull request merged and finishes its landing (`landed.log`, `main`, the
-/// notes, the comment) instead of reporting it merged with nothing recorded; a third run
-/// finds it landed and does nothing.
-#[tokio::test]
-async fn a_landing_cut_off_after_the_merge_is_finished_by_its_retry() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    authored_and_reviewed(&b).await;
-    let mut s = settings();
-    s.repos = vec!["alpha".into()];
-    s.pins = vec![];
-    let o = land::LandOpts::default();
-    let gh = landing_gh(|g| g.push_fail_once("pulls/7", "gh: Server Error (HTTP 502)"));
-    let e = land::land(&gh, &s, &b, "alpha", 7, HEAD, &o)
-        .await
-        .unwrap_err();
-    assert!(e.to_string().contains("HTTP 502"), "{e}");
-    assert_eq!(posts(&gh, "pulls/7/merge-async"), 1, "merged");
-    let rec = crate::progress::read(&b, "alpha", 7)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        (rec.head.as_str(), rec.merge.as_deref()),
-        (HEAD, None),
-        "the intent"
-    );
-    assert!(b.state_get(state::KEY_MAIN).await.unwrap().is_none());
-
-    let l = land::land(&gh, &s, &b, "alpha", 7, HEAD, &o).await.unwrap();
-    assert_eq!(
-        l.outcome.kind,
-        crate::gate::Kind::Resumed,
-        "{}",
-        l.outcome.line
-    );
-    assert!(l.outcome.kind.satisfied());
-    assert_eq!(posts(&gh, "pulls/7/merge-async"), 1, "not merged again");
-    let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
-    assert_eq!(log.lines().count(), 1, "{log}");
-    assert!(
-        log.trim_end().ends_with(&format!("alpha #7 {MERGE}")),
-        "{log}"
-    );
-    let main = b.state_get(state::KEY_MAIN).await.unwrap().unwrap().value;
-    assert!(main.contains("alpha main 0a0a0a0a"), "{main}");
-    assert_eq!(
-        landed_notes(&b).await,
-        [
-            ("w1".to_string(), 980),
-            ("all".into(), 980),
-            ("all".into(), 7)
-        ]
-    );
-    assert_eq!(posts(&gh, "issues/7/comments"), 1, "{:?}", l.after);
-    assert!(
-        crate::progress::read(&b, "alpha", 7)
-            .await
-            .unwrap()
-            .is_none(),
-        "done"
-    );
-
-    let again = land::land(&gh, &s, &b, "alpha", 7, HEAD, &o).await.unwrap();
-    assert_eq!(again.outcome.kind, crate::gate::Kind::AlreadyMerged);
-    assert!(
-        again.after[0].starts_with("landed earlier"),
-        "{:?}",
-        again.after
-    );
-    assert_eq!(posts(&gh, "issues/7/comments"), 1, "no second comment");
-    assert_eq!(landed_notes(&b).await.len(), 3);
-}
-
-/// `main` cannot be read after the merge (HTTP 502, three times): the landing fails rather
-/// than write a `main` without the repository; the retry finishes from where it stopped,
-/// without a second `landed.log` line.
-#[tokio::test]
-async fn a_landing_that_could_not_read_main_resumes_there() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    authored_and_reviewed(&b).await;
-    let mut s = settings();
-    s.repos = vec!["alpha".into()];
-    s.pins = vec![];
-    let o = land::LandOpts::default();
-    let main = "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}";
-    let gh = landing_gh(|g| {
-        // The gate's read of main answers; the three of the steps after the merge do not.
-        g.once("git/ref/heads/main", main)
-            .push_fail_once("git/ref/heads/main", "gh: Server Error (HTTP 502)")
-            .push_fail_once("git/ref/heads/main", "gh: Server Error (HTTP 502)")
-            .push_fail_once("git/ref/heads/main", "gh: Server Error (HTTP 502)")
-    });
-    let e = land::land(&gh, &s, &b, "alpha", 7, HEAD, &o)
-        .await
-        .unwrap_err();
-    assert!(e.to_string().contains("HTTP 502"), "{e}");
-    assert!(
-        b.state_get(state::KEY_MAIN).await.unwrap().is_none(),
-        "no partial main"
-    );
-    let rec = crate::progress::read(&b, "alpha", 7)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(rec.merge.as_deref(), Some(MERGE));
-    assert_eq!(rec.done, [crate::progress::LANDED_LOG]);
-    assert!(landed_notes(&b).await.is_empty());
-
-    let l = land::land(&gh, &s, &b, "alpha", 7, HEAD, &o).await.unwrap();
-    assert_eq!(
-        l.outcome.kind,
-        crate::gate::Kind::Resumed,
-        "{}",
-        l.outcome.line
-    );
-    let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
-    assert_eq!(log.lines().count(), 1, "{log}");
-    assert!(b.state_get(state::KEY_MAIN).await.unwrap().is_some());
-    assert_eq!(landed_notes(&b).await.len(), 3);
-    assert_eq!(posts(&gh, "issues/7/comments"), 1);
-    assert_eq!(posts(&gh, "pulls/7/merge-async"), 1);
 }
 
 fn git(dir: &std::path::Path, args: &[&str]) -> String {
@@ -1337,302 +451,109 @@ fn controller_builds() -> crate::builds::GateBuilds {
     crate::builds::GateBuilds::new(Seat::new("controller").unwrap(), "controller")
 }
 
-/// hgl-ai#6: the gate asks a builder for the local build verdict of the head merged onto
-/// the `main` it saw, and reads the key of exactly that pair; a `main` that has moved is
-/// another key, asked again; a build that fails or does not merge says so.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gate_builds_write_verdicts_and_a_moved_main_is_built_again() {
-    use crate::builds::VerdictState;
-    let Some(r) = GateRig::start(true).await else {
-        return;
-    };
-    let (b, head, m1, name) = (&r.b, r.head.clone(), r.m1.clone(), r.name);
-    // Nothing there and nothing asked (a dry run): missing.
-    assert_eq!(r.state(None, &head, &m1).await, VerdictState::Missing(None));
-    let builds = controller_builds();
-    let first = judged(b, &builds, name, &head, &m1).await;
-    let VerdictState::Pass(v) = &first else {
-        panic!("{first:?}")
-    };
-    assert!(v.starts_with(&format!("{head} {m1} pass ")), "{v}");
-    assert!(v.ends_with(&format!(" lab1 r{}", r.rev().await)), "{v}");
-    let k1 = r.key(&head, &m1).await;
-    assert_eq!(&b.state_get(&k1).await.unwrap().unwrap().value, v);
-    let id = hgl_ai_proto::build::VerdictValue::parse(v)
-        .unwrap()
-        .id
-        .unwrap();
-    let run = hgl_ai_build::store::run_get(b, &id).await.unwrap().unwrap();
-    assert_eq!(
-        run.base_sha.as_deref(),
-        Some(m1.as_str()),
-        "it built onto m1"
-    );
-    // Judged: not asked again.
-    assert_eq!(r.state(Some(&builds), &head, &m1).await, first);
-    // `build gate` by hand: the pull request's head on GitHub's `main`.
-    let mut st = crate::testutil::settings();
-    st.gates.entry("demo".into()).or_default().verdicts = vec![name.to_string()];
-    let pr = fixture("pr-open.json").replace("1f461fa77bba922fe81383df4c475feb58b7c233", &head);
-    let fake = FakeGh::default().on("pulls/7", &pr).on(
-        "git/ref/heads/main",
-        &format!("{{\"object\":{{\"sha\":\"{m1}\"}}}}"),
-    );
-    let (h0, m0, by_hand) = crate::builds::gate(&fake, &st, b, &builds, "demo", 7)
-        .await
-        .unwrap();
-    assert_eq!((h0.as_str(), m0.as_str()), (head.as_str(), m1.as_str()));
-    assert_eq!(by_hand, vec![(name.to_string(), first.clone())]);
-    st.gates.get_mut("demo").unwrap().verdicts.clear();
-    assert!(
-        crate::builds::gate(&fake, &st, b, &builds, "demo", 7)
-            .await
-            .is_err()
-    );
-    // `main` moves: m2's key is empty, so the gate waits and asks; m1's pass stays its own.
-    git(&r.seed, &["checkout", "--quiet", "main"]);
-    std::fs::write(r.seed.join("h.txt"), "h\n").unwrap();
-    git(&r.seed, &["add", "h.txt"]);
-    git(&r.seed, &["commit", "--quiet", "-m", "c1"]);
-    git(&r.seed, &["push", "--quiet", "origin", "main"]);
-    let m2 = git(&r.seed, &["rev-parse", "HEAD"]);
-    assert_eq!(r.state(None, &head, &m2).await, VerdictState::Missing(None));
-    match r.state(Some(&builds), &head, &m2).await {
-        VerdictState::Building(w) => assert!(w.starts_with("asked "), "{w}"),
-        other => panic!("not asked again: {other:?}"),
-    }
-    let second = judged(b, &builds, name, &head, &m2).await;
-    let VerdictState::Pass(v2) = &second else {
-        panic!("{second:?}")
-    };
-    assert!(v2.starts_with(&format!("{head} {m2} pass ")), "{v2}");
-    assert_eq!(&b.state_get(&k1).await.unwrap().unwrap().value, v);
-    // A head whose build fails: fail, naming the step.
-    let bad = commit_on(&r.seed, "feature", &m1, "bad.txt", "x\n");
-    match judged(b, &builds, name, &bad, &m2).await {
-        VerdictState::Fail(v) => {
-            assert!(v.starts_with(&format!("{bad} {m2} fail ")), "{v}");
-            assert!(v.ends_with("step check failed"), "{v}");
-        }
-        other => panic!("{other:?}"),
-    }
-    // A head that does not merge onto main: not run, and the gate is told why.
-    let clash = commit_on(&r.seed, "feature", &m1, "h.txt", "clash\n");
-    match judged(b, &builds, name, &clash, &m2).await {
-        VerdictState::NotRun(why) => assert!(why.contains("does not merge"), "{why}"),
-        other => panic!("{other:?}"),
-    }
-    r.stop().await;
-}
-
-/// The controller on #56: the gate needs the verdict of the current recipe. An update is
-/// another key, asked again; the old revision's pass no longer counts.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_recipe_update_asks_again() {
-    use crate::builds::VerdictState;
-    let Some(r) = GateRig::start(true).await else {
-        return;
-    };
-    let builds = controller_builds();
-    let VerdictState::Pass(old) = judged(&r.b, &builds, r.name, &r.head, &r.m1).await else {
-        panic!("no first pass")
-    };
-    let r1 = r.rev().await;
-    hgl_ai_build::store::recipe_put(&r.b, &format!("{GATE_RECIPE}# stricter\n"), None)
-        .await
-        .unwrap();
-    let r2 = r.rev().await;
-    assert!(r2 > r1);
-    assert_eq!(
-        r.state(None, &r.head, &r.m1).await,
-        VerdictState::Missing(None)
-    );
-    let VerdictState::Pass(new) = judged(&r.b, &builds, r.name, &r.head, &r.m1).await else {
-        panic!("no pass under the new recipe")
-    };
-    assert!(old.ends_with(&format!(" r{r1}")) && new.ends_with(&format!(" r{r2}")));
-    assert_ne!(old, new);
-    r.stop().await;
-}
-
 use hgl_ai_proto::build::BuildJob;
 
-/// r3 and r1 on #56: a `running` value whose builder is gone, or that ran past its bound,
-/// never holds the gate: it is asked again of a live builder, once. While that replacement
-/// is queued the old value is not judged again and nothing more is asked; a live one's
-/// `running` is waited for.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
-    use crate::builds::VerdictState;
-    // No builder serves: the replacement stays queued with `parked`, a record only.
-    let Some(r) = GateRig::start(false).await else {
-        return;
-    };
-    let platform = hgl_ai_proto::build::Platform::current().unwrap();
-    let parked = hgl_ai_proto::build::BuilderRecord {
-        label: "parked".into(),
-        inbox: hgl_ai_proto::build::builder_inbox("parked").unwrap(),
-        platform,
-        arch: String::new(),
-        executor: "local".into(),
-        proxy: None,
-        reachable: true,
-        reason: None,
-        state: "active".into(),
-        slots: 1,
-        busy: 1,
-        free_gb: None,
-        toolchains: Default::default(),
-        updated_at: hgl_ai_proto::utc_now_stamp(),
-    };
-    r.b.builder_put(&parked).await.unwrap();
-    let key = r.key(&r.head, &r.m1).await;
-    for (label, until, why) in [
-        (
-            "ghost",
-            "29991231T000000Z",
-            "builder ghost of 20261127-120000-eeeeee is gone",
-        ),
-        (
-            "parked",
-            "20000101T000000Z",
-            "20261127-120000-eeeeee on parked ran past its bound",
-        ),
-    ] {
-        r.b.state_put(
-            &key,
-            &format!(
-                "{} {} running 20261127-120000-eeeeee {label} r1 until={until}",
-                r.head, r.m1
-            ),
+/// What GitHub shows for the wrapper's pins current at `cccccccc` (the compiler's `main`)
+/// and pin pull request `n` merged at `merge`.
+fn pins_current_gh(n: u64, merge: &str) -> FakeGh {
+    let sha = |c: char| c.to_string().repeat(40);
+    let sub = |c: char| format!("{{\"type\":\"submodule\",\"sha\":\"{}\"}}", sha(c));
+    let pr = fixture("pr-merged.json")
+        .replace("\"number\": 7", &format!("\"number\": {n}"))
+        .replace(MERGE, merge)
+        .replace(HEAD, &sha('d'))
+        .replace("codex/980-format-patterns", "codex/pins-compiler-cccccccc");
+    FakeGh::default()
+        .on(&format!("hgl-project/pulls/{n}"), &pr)
+        .on("hgl-compiler/pulls/7", &fixture("pr-merged.json"))
+        .on(
+            "git/ref/heads/main",
+            &format!("{{\"object\":{{\"sha\":\"{}\"}}}}", sha('c')),
         )
-        .await
-        .unwrap();
-        let builds = controller_builds();
-        let VerdictState::Building(w) = r.state(Some(&builds), &r.head, &r.m1).await else {
-            panic!("a lost build held the gate")
-        };
-        assert!(w.starts_with(why) && w.contains("; asked "), "{w}");
-        let id = w
-            .rsplit("; asked ")
-            .next()
-            .unwrap()
-            .split(' ')
-            .next()
-            .unwrap()
-            .to_string();
-        // Rounds later the old value is still there and the replacement still queued:
-        // waited for, never asked again.
-        for _ in 0..4 {
-            assert_eq!(
-                r.state(Some(&builds), &r.head, &r.m1).await,
-                VerdictState::Building(format!("asked {id} of parked"))
-            );
+        .on("hgl-compiler/contents/spec/hgl_spec", &sub('5'))
+        .on("hgl-compiler/contents/spec/hgl_core", &sub('6'))
+        .on("hgl-project/contents/hgl-compiler", &sub('c'))
+        .on("hgl-project/contents/hgl_spec", &sub('5'))
+        .on("hgl-project/contents/hgl_core", &sub('6'))
+}
+
+/// `gh` for [`a_pin_landing_finished_by_another_sync_is_done`]: at the first call matching
+/// `trigger`, another sync finishes the landing of the pin pull request `n` (its
+/// `landed.log` line, its record gone).
+struct Racing {
+    gh: FakeGh,
+    bus: Bus,
+    merge: String,
+    trigger: &'static str,
+    n: u64,
+    raced: std::sync::atomic::AtomicBool,
+}
+
+impl Racing {
+    fn new(gh: FakeGh, bus: Bus, merge: &str, trigger: &'static str, n: u64) -> Racing {
+        Racing {
+            gh,
+            bus,
+            merge: merge.into(),
+            trigger,
+            n,
+            raced: Default::default(),
         }
-        let queued = hgl_ai_build::store::run_get(&r.b, &id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(queued.status, hgl_ai_proto::build::BuildStatus::Queued);
     }
-    // A live builder's bounded `running`: waited for, nothing asked.
-    r.b.state_put(
-        &key,
-        &format!(
-            "{} {} running 20261127-120000-ffffff parked r1 until=29991231T000000Z",
-            r.head, r.m1
-        ),
-    )
-    .await
-    .unwrap();
-    let builds = controller_builds();
-    assert_eq!(
-        r.state(Some(&builds), &r.head, &r.m1).await,
-        VerdictState::Building("building 20261127-120000-ffffff on parked".into())
-    );
-    // r3's minor: that build, stopped and queued again, with `parked` now draining: lost,
-    // and asked of another builder (here none is live).
-    let job = BuildJob {
-        v: hgl_ai_proto::build::BUILD_VERSION,
-        id: "20261127-120000-ffffff".into(),
-        repo: "demo".into(),
-        head: r.head.clone(),
-        base: Some(r.m1.clone()),
-        issue: 7,
-        steps: None,
-        recipe_rev: None,
-        keep_going: false,
-        verdict: Some(r.name.into()),
-        reply_to: hgl_ai_proto::build::reply_seat("20261127-120000-ffffff").unwrap(),
-        notify: None,
-        requester: "controller".into(),
-    };
-    let mut draining = parked.clone();
-    draining.state = "draining".into();
-    r.b.builder_put(&draining).await.unwrap();
-    hgl_ai_build::store::run_put(&r.b, &hgl_ai_build::request::queued(&job, &draining))
-        .await
-        .unwrap();
-    match r.state(Some(&controller_builds()), &r.head, &r.m1).await {
-        VerdictState::Missing(Some(w)) => assert!(
-            w.starts_with(
-                "20261127-120000-ffffff is queued again with builder parked, which takes no jobs; no live"
-            ),
-            "{w}"
-        ),
-        other => panic!("a build queued with a draining builder held the gate: {other:?}"),
-    }
-    r.stop().await;
 }
 
-/// `tasks` with no task is never written empty (an empty create fails every round), and
-/// a text left from a task that is gone is cleared.
-#[tokio::test]
-async fn tasks_without_a_task_write_nothing() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    let mut idx = crate::tasks::NotesIndex::default();
-    let mut written = None;
-    for _ in 0..2 {
-        crate::tasks::keep(&b, &mut idx, &mut written)
-            .await
-            .unwrap();
-    }
-    assert!(b.state_get(state::KEY_TASKS).await.unwrap().is_none());
-
-    let mut n = hgl_ai_proto::Note::new(
-        Seat::new("controller").unwrap(),
-        Seat::new("w1").unwrap(),
-        Kind::Assign,
-        "x",
+/// A fresh `prs` table whose row for the wrapper's pull request `n` says the review bot is
+/// at its usage limit: the gate's table check would stop a landing there (BOTLIMIT).
+async fn bot_limit_row(b: &Bus, n: u64) {
+    let text = format!(
+        "# read {}\nhgl-project\t{n}\t{}\topen\tlimit\t0\tpass\t{}\n",
+        hgl_ai_proto::utc_now_stamp(),
+        "d".repeat(40),
+        hgl_ai_proto::utc_now_stamp()
     );
-    n.repo = Some("alpha".into());
-    n.issue = 7;
-    b.send(&n).await.unwrap();
-    let tree: hgl_ai_proto::TreeRecord = serde_json::from_value(serde_json::json!({
-        "host": "lab1", "seat": "w1", "task": {"repo": "alpha", "issue": 7},
-        "path": "/w", "created_at": "20261128T000000Z",
-    }))
-    .unwrap();
-    b.tree_put(&tree).await.unwrap();
-    crate::tasks::keep(&b, &mut idx, &mut written)
-        .await
-        .unwrap();
-    let held = b.state_get(state::KEY_TASKS).await.unwrap().unwrap().value;
-    assert!(
-        held.starts_with("alpha\t7\tassign\tcontroller\tw1\t"),
-        "{held}"
-    );
-
-    b.tree_del(&tree.key()).await.unwrap();
-    crate::tasks::keep(&b, &mut idx, &mut written)
-        .await
-        .unwrap();
-    assert!(b.state_get(state::KEY_TASKS).await.unwrap().is_none());
-    // A new run (nothing written yet) finds nothing to clear.
-    let mut written = None;
-    crate::tasks::keep(&b, &mut idx, &mut written)
-        .await
-        .unwrap();
-    assert!(b.state_get(state::KEY_TASKS).await.unwrap().is_none());
+    store::put_latest(b, state::KEY_PRS, &text).await.unwrap();
 }
+
+impl crate::exec::Gh for Racing {
+    async fn exec(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+    ) -> crate::Result<crate::exec::Output> {
+        if args.join(" ").contains(self.trigger)
+            && !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let line = format!("20261128T000000Z hgl-project #{} {}", self.n, self.merge);
+            store::append_bounded(&self.bus, state::KEY_LANDED, &line, 100)
+                .await
+                .unwrap();
+            crate::progress::delete(&self.bus, "hgl-project", self.n)
+                .await
+                .unwrap();
+        }
+        self.gh.exec(args, stdin).await
+    }
+}
+
+#[path = "tests/live/alerts.rs"]
+mod alerts;
+#[path = "tests/live/bot.rs"]
+mod bot;
+#[path = "tests/live/gate.rs"]
+mod gate;
+#[path = "tests/live/intake.rs"]
+mod intake;
+#[path = "tests/live/landing.rs"]
+mod landing;
+#[path = "tests/live/lock.rs"]
+mod lock;
+#[path = "tests/live/pins.rs"]
+mod pins;
+#[path = "tests/live/precheck.rs"]
+mod precheck;
+#[path = "tests/live/retarget.rs"]
+mod retarget;
+#[path = "tests/live/routing.rs"]
+mod routing;
+#[path = "tests/live/table.rs"]
+mod table;
