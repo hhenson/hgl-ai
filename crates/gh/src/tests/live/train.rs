@@ -50,7 +50,7 @@ async fn stale_review_intent_is_cancelled_after_restart() {
     let s = settings();
     let head = "a".repeat(40);
     let moved = "b".repeat(40);
-    let gh = FakeGh::default().on("pulls/7", &serde_json::json!({"number":7,"state":"open","merged":false,"head":{"sha":moved,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string());
+    let gh = FakeGh::default().on("pulls/7", &serde_json::json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":moved,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string());
     let lock = LandLock::acquire(&b, "alpha", "setup", Duration::ZERO)
         .await
         .unwrap();
@@ -216,7 +216,7 @@ async fn rebuild_reset_resumes_after_push() {
     let b = bus(&h).await;
     let s = settings();
     let pr = |sha: &str| {
-        serde_json::json!({"number": 7, "state":"open","merged":false, "head":{"sha":sha,"ref":"car","repo":{"full_name":s.full("alpha")}}, "base":{"ref":"main"}, "draft":false}).to_string()
+        serde_json::json!({"number": 7, "state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean", "head":{"sha":sha,"ref":"car","repo":{"full_name":s.full("alpha")}}, "base":{"ref":"main"}, "draft":false}).to_string()
     };
     let before = FakeGh::default().on("pulls/7", &pr(&head));
     let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
@@ -286,7 +286,7 @@ async fn sendback_ignores_foreign_copy_and_resumes_with_same_note() {
     note.repo = Some("alpha".into());
     note.issue = 7;
     note.head = Some(head.clone());
-    let pr = serde_json::json!({"number":7,"state":"open","merged":false,"head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+    let pr = serde_json::json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
     let main = serde_json::json!({"object":{"sha":ahead}}).to_string();
     let comments = serde_json::json!([{"user":{"login":"stranger"},"body":body}]).to_string();
     let own_comment =
@@ -428,7 +428,7 @@ async fn merge_recovery_proves_tree_parents_and_recorded_response() {
     let b = bus(&h).await;
     let s = settings();
     let pr = |sha: &str| {
-        serde_json::json!({"number":7,"state":"open","merged":false,"head":{"sha":sha,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
+        serde_json::json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":sha,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
     };
     let main = serde_json::json!({"object":{"sha":ahead}}).to_string();
     let before = FakeGh::default()
@@ -548,7 +548,7 @@ async fn unproven_merge_is_never_reset_or_propagated() {
     let b = bus(&h).await;
     let s = settings();
     let pr = |sha: &str| {
-        serde_json::json!({"number":7,"state":"open","merged":false,"head":{"sha":sha,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
+        serde_json::json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":sha,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
     };
     let main = serde_json::json!({"object":{"sha":ahead}}).to_string();
     let before = FakeGh::default()
@@ -658,10 +658,10 @@ async fn admission_appends_and_refuses_intervening_push() {
         url: String::new(),
     };
     let pr = |number, sha: &str| {
-        serde_json::json!({"number":number,"state":"open","merged":false,"head":{"sha":sha,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
+        serde_json::json!({"number":number,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":sha,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
     };
     let main = serde_json::json!({"object":{"sha":"b".repeat(40)}}).to_string();
-    let fork = serde_json::json!({"number":3,"state":"open","merged":false,"head":{"sha":head,"ref":"car","repo":{"full_name":"foreign/alpha"}},"base":{"ref":"main"},"draft":false}).to_string();
+    let fork = serde_json::json!({"number":3,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"car","repo":{"full_name":"foreign/alpha"}},"base":{"ref":"main"},"draft":false}).to_string();
     let gh = FakeGh::default()
         .on("pulls/3", &fork)
         .on("pulls/1", &pr(1, &head))
@@ -721,7 +721,7 @@ async fn merge_review_retry_reuses_persisted_note() {
     let s = settings();
     let own = "a".repeat(40);
     let head = "b".repeat(40);
-    let pr = serde_json::json!({"number":7,"state":"open","merged":false,"head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+    let pr = serde_json::json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
     let gh = FakeGh::default().on("pulls/7", &pr);
     let mut note = Note::new(
         s.controller.clone(),
@@ -814,7 +814,7 @@ async fn driver_reports_built_car_without_writes() {
     let url = dir.path().to_str().unwrap();
     let b = bus(&h).await;
     let s = settings();
-    let pr=serde_json::json!({"number":7,"state":"open","merged":false,"head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+    let pr=serde_json::json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
     let main = serde_json::json!({"object":{"sha":head}}).to_string();
     let gh = FakeGh::default()
         .on("pulls/7", &pr)
@@ -888,7 +888,7 @@ async fn failed_middle_car_comments_once_and_marks_followers_for_rebuild() {
     let s = settings();
     let head = "a".repeat(40);
     let main = "b".repeat(40);
-    let pr=serde_json::json!({"number":2,"state":"open","merged":false,"head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+    let pr=serde_json::json!({"number":2,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
     let first = format!(
         "[{}] Train: alpha#2 at {} gate blocked",
@@ -979,7 +979,7 @@ async fn failed_car_removal_resumes_after_comment() {
             Ok(train::CarGate::Failed(String::new()))
         }
     }
-    let pr=serde_json::json!({"number":2,"state":"open","merged":false,"head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+    let pr=serde_json::json!({"number":2,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
     let gh = FakeGh::default()
         .on("issues/2/comments?", &comments)
@@ -1072,7 +1072,7 @@ async fn dry_run_predicts_three_car_train_without_writes() {
     s.repos.push("alpha".into());
     s.gates.entry("alpha".into()).or_default().train = true;
     let pr = |n: u64, head: &str| {
-        serde_json::json!({"number":n,"state":"open","merged":false,"head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string()
+        serde_json::json!({"number":n,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string()
     };
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
     let mut batch = serde_json::json!({"data":{"rateLimit":{"remaining":4900}}});
@@ -1169,7 +1169,7 @@ async fn failed_car_finishes_removal_if_gate_changes_after_comment() {
     let s = settings();
     let head = "a".repeat(40);
     let main = "b".repeat(40);
-    let pr=serde_json::json!({"number":2,"state":"open","merged":false,"head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+    let pr=serde_json::json!({"number":2,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
     let first = format!(
         "[{}] Train: alpha#2 at {} gate blocked",
@@ -1237,7 +1237,7 @@ async fn inactive_middle_car_leaves_and_followers_rebuild() {
     let head = "a".repeat(40);
     let main = serde_json::json!({"object":{"sha":"b".repeat(40)}}).to_string();
     let moved = "c".repeat(40);
-    let pr=serde_json::json!({"number":2,"state":"closed","merged":false,"head":{"sha":moved,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+    let pr=serde_json::json!({"number":2,"state":"closed","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":moved,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
     let gh = FakeGh::default()
         .on("pulls/2", &pr)
         .on("git/ref/heads/main", &main);
@@ -1352,7 +1352,7 @@ async fn three_car_step_builds_then_detects_conflict_after_restart() {
     let s = settings();
     let url = dir.path().to_str().unwrap();
     let pr = |n: u64, sha: &str| {
-        serde_json::json!({"number":n,"state":"open","merged":false,"head":{"sha":sha,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
+        serde_json::json!({"number":n,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":sha,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
     };
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
     let first = FakeGh::default()
@@ -1498,7 +1498,7 @@ async fn changed_gate_refuses_merge_before_post() {
     let s = settings();
     let url = dir.path().to_str().unwrap();
     let pr = |n: u64, sha: &str| {
-        serde_json::json!({"number":n,"state":"open","merged":false,"head":{"sha":sha,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
+        serde_json::json!({"number":n,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":sha,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
     };
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
     let first = FakeGh::default()
@@ -1552,7 +1552,7 @@ async fn changed_nonfront_car_leaves_without_rewriting_its_branch() {
     let s = settings();
     let old = "a".repeat(40);
     let new = "b".repeat(40);
-    let pr=serde_json::json!({"number":2,"state":"open","merged":false,"head":{"sha":new,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+    let pr=serde_json::json!({"number":2,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":new,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
     let main = serde_json::json!({"object":{"sha":"c".repeat(40)}}).to_string();
     let gh = FakeGh::default()
         .on("pulls/2", &pr)
@@ -1637,7 +1637,7 @@ async fn author_merge_keeps_position_only_after_new_ready() {
     let head = git(&["rev-parse", "HEAD"]);
     let b = bus(&h).await;
     let s = settings();
-    let pr=serde_json::json!({"number":2,"state":"open","merged":false,"head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+    let pr=serde_json::json!({"number":2,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
     let gh = FakeGh::default().on("pulls/2", &pr);
     let mut info = PrInfo {
         row: Row {
@@ -1747,7 +1747,7 @@ async fn inactive_and_moved_removals_resume_after_note_once() {
         let old = "a".repeat(40);
         let current = if moved { "b".repeat(40) } else { old.clone() };
         let main = "c".repeat(40);
-        let pr=serde_json::json!({"number":2,"state":state,"merged":false,"head":{"sha":current,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+        let pr=serde_json::json!({"number":2,"state":state,"merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":current,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
         let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
         let gh = FakeGh::default()
             .on("pulls/2", &pr)
@@ -1873,7 +1873,7 @@ async fn one_pass_builds_successive_clean_cars_after_read_back() {
     let s = settings();
     let url = dir.path().to_str().unwrap();
     let pr = |n: u64, branch: &str, sha: &str| {
-        serde_json::json!({"number":n,"state":"open","merged":false,"head":{"sha":sha,"ref":branch,"repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
+        serde_json::json!({"number":n,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":sha,"ref":branch,"repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
     };
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
     let commit_one =
