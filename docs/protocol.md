@@ -374,6 +374,32 @@ lease.
 `gh merge-if-clean` and `gh release watch` hold it from before the gate until
 the merge, `landed.log`, `main` and the `landed` notes are done.
 
+One landing verdict decides what a landing may do (`landing::verdict`, the rules in
+crates/gh/src/landing.rs). It is made from the pull request, the landing record and
+`landed.log`, read at three points under the landing lock: on entry to each attempt (the
+dry run reads the same, so it says what the run does; the gate decides on this pull
+request read, with no read of its own); right before the intent is written (the record and
+the log again); and after the merge request (the pull request, then the lease confirmed,
+then the record and the log, then the write of the merge, nothing between). A lease lost by
+then writes nothing: the record may be the next holder's. `I` is the head the
+record's intent names, else the head asked for; the claims are the record's merge and
+every `landed.log` line for the pull request. A failed read is `PARTIAL` only with a merge
+evidenced, else the error. A record that cannot be read, or two different merges claimed,
+is `BLOCKED` before anything GitHub shows. Merged at another head or base is `BLOCKED`.
+Merged as intended with no merge commit shown yet is `WAIT`, whatever the merge request
+said. Merged as intended with every claim naming its merge commit is confirmed: its
+record's steps are finished, or it landed earlier, or (no record, no line) it is adopted at
+the head asked for only. Not merged with a merge claimed, or closed, is `BLOCKED`. Open with
+nothing claimed: a merge may be asked for; after the request, refused is `BLOCKED` and its
+intent goes, anything else `WAIT`. Every verdict but a confirmed merge and a refusal keeps
+every record as it is, and no step after a merge runs without a confirmed one. A pin record
+whose verdict is neither confirmed nor "may merge" stops `gh pins sync` (not landed), so
+the source landing stays `PARTIAL`. The pins are reported current only after the pin
+records are assessed again under the wrapper's landing lock, taken without waiting: a
+held lock, or a pin merge recorded since the first scan, is `WAIT`, the source `PARTIAL`. A `landed.log` line written by hand between the second
+read point and the merge request cannot be excluded; the third read point then blocks with
+everything kept.
+
 Each step after the merge (`landed.log`, `main`, the `landed` notes, the comment;
 then, for `gh land`, the pins) is recorded in `landing.<repo>.<pr>` as it is done.
 The same command run again finds the pull request merged and does only the steps
@@ -384,11 +410,11 @@ lock) gives `PARTIAL` (exit 3): the merge commit, the steps not done, the error,
 "run the same command again to finish"; the record is kept. Without `--json` the
 lines of the steps done follow it. An unreachable hub is still exit 10. Before it
 reads the pins, `gh pins sync` (and so `gh land`) finishes the landing of any pin pull
-request (its branch the pin branch) whose record shows it merged, or that GitHub shows
-merged; it is not left behind pins that read current. One another sync finished first
+request (its branch the pin branch) that GitHub shows merged as its record intended;
+it is not left behind pins that read current. One another sync finished first
 is done, and the sync goes on to the pins. Its dry run reads the hub for them too. A pull
-request found merged with neither a record nor a `landed.log` line has every step
-done then. `main` is written only whole: a failed read is tried three times, then the
+request found merged at the head asked for with neither a record nor a `landed.log`
+line has every step done then. `main` is written only whole: a failed read is tried three times, then the
 landing fails; a repository with no `main` (HTTP 404) is left out with a warning.
 
 `HGL_ENDED/<seat>.<repo>-<issue>` holds `{"seq", "ended_at"}`: the stream
