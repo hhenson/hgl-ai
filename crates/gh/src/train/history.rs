@@ -74,6 +74,68 @@ pub async fn predict(url: &str, head: &str, ahead: &str) -> Result<Prediction> {
     }
 }
 
+/// A merge-only author response retains own, contains the requested predecessor,
+/// and introduces no non-merge commits outside that predecessor's history.
+pub async fn author_merge_valid(url: &str, own: &str, head: &str, ahead: &str) -> Result<bool> {
+    for sha in [own, head, ahead] {
+        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    }
+    let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
+    let path = dir.path();
+    success(
+        path,
+        &[
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            "--object-format=sha1",
+        ],
+        None,
+    )
+    .await?;
+    success(
+        path,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-auto-gc",
+            "--",
+            url,
+            own,
+            head,
+            ahead,
+        ],
+        None,
+    )
+    .await?;
+    for parent in [own, ahead] {
+        match run(path, &["merge-base", "--is-ancestor", parent, head], None)
+            .await?
+            .status
+            .code()
+        {
+            Some(0) => (),
+            Some(1) => return Ok(false),
+            _ => return Err(Error::Invalid("git merge-base failed".into())),
+        }
+    }
+    let range = format!("{own}..{head}");
+    let exclude = format!("^{ahead}");
+    let out = run(
+        path,
+        &["rev-list", "--no-merges", &range, &exclude, "--"],
+        None,
+    )
+    .await?;
+    if !out.status.success() {
+        return Err(Error::Invalid("git rev-list failed".into()));
+    }
+    Ok(out.stdout.iter().all(u8::is_ascii_whitespace))
+}
+
 /// Verify that the first-parent chain from own to head consists exactly of recorded
 /// train merges. An author's merge, an unrecorded merge, or an ordinary commit refuses
 /// reset, even if its tree is identical to a train merge.
@@ -389,5 +451,27 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8(current.stdout).unwrap().trim(), foreign);
+    }
+    #[tokio::test]
+    async fn author_merge_requires_both_ancestors_and_no_new_nonmerge_commits() {
+        let repo = Repo(tempfile::tempdir().unwrap());
+        repo.git(&["init", "-q", "--template=", "-b", "main"]);
+        repo.commit("base", "base");
+        repo.git(&["switch", "-qc", "car"]);
+        let own = repo.commit("own", "own");
+        repo.git(&["switch", "-q", "main"]);
+        let ahead = repo.commit("ahead", "ahead");
+        repo.git(&["switch", "-q", "car"]);
+        repo.git(&["merge", "--no-ff", "-qm", "resolve", &ahead]);
+        let merged = repo.git(&["rev-parse", "HEAD"]);
+        let url = repo.0.path().to_str().unwrap();
+        assert!(
+            author_merge_valid(url, &own, &merged, &ahead)
+                .await
+                .unwrap()
+        );
+        assert!(!author_merge_valid(url, &own, &own, &ahead).await.unwrap());
+        let extra = repo.commit("extra", "extra");
+        assert!(!author_merge_valid(url, &own, &extra, &ahead).await.unwrap());
     }
 }

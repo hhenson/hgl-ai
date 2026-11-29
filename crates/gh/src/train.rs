@@ -24,6 +24,8 @@ pub struct Car {
     pub ahead: Option<String>,
     pub merge: Option<MergeKind>,
     pub asked: Option<String>,
+    #[serde(default)]
+    pub asked_at: Option<String>,
     pub review_asked: Option<String>,
     /// A predecessor left; this car must be reset and rebuilt before use.
     #[serde(default)]
@@ -65,6 +67,7 @@ pub enum Operation {
     Merge,
     Reset,
     Sendback,
+    Review,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +116,84 @@ pub async fn write(bus: &Bus, repo: &str, lock: &LandLock, snapshot: &mut Snapsh
         .state_update(&key(repo)?, &value, snapshot.revision)
         .await?;
     Ok(())
+}
+
+/// Adapter for the gate's admission verdict; its implementation must evaluate the
+/// exact candidate head against the current main and reject permanent blocks.
+pub trait Admission: Sync {
+    fn approved(
+        &self,
+        candidate: &crate::candidates::Candidate,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+}
+
+/// Add newly approved Ready candidates in the supplied Ready order. A candidate that
+/// enters late is always appended; existing cars never move.
+#[allow(clippy::too_many_arguments)]
+pub async fn admit<G: crate::exec::Gh, A: Admission>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    candidates: &[crate::candidates::Candidate],
+    gate: &A,
+    dry_run: bool,
+) -> Result<Vec<u64>> {
+    key(repo)?;
+    if lock.name() != hgl_ai_proto::land_lock_key(repo) {
+        return Err(Error::Invalid("wrong landing lock for train".into()));
+    }
+    if snapshot.train.pending.is_some() {
+        return Err(Error::Invalid(
+            "settle the pending train operation before admission".into(),
+        ));
+    }
+    let mut added = Vec::new();
+    for candidate in candidates.iter().filter(|c| c.repo == repo) {
+        if snapshot.train.cars.iter().any(|c| c.pr == candidate.number)
+            || added.contains(&candidate.number)
+        {
+            continue;
+        }
+        hgl_ai_proto::check_head(&candidate.head)
+            .map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+        let pr = crate::gate::fetch_pr(gh, settings, repo, candidate.number).await?;
+        if pr.state != "open" || pr.draft || pr.merged || pr.head != candidate.head {
+            continue;
+        }
+        let main = crate::gate::main_head(gh, settings, repo).await?;
+        if !gate.approved(candidate).await? {
+            continue;
+        }
+        if crate::gate::main_head(gh, settings, repo).await? != main {
+            continue;
+        }
+        let latest = crate::gate::fetch_pr(gh, settings, repo, candidate.number).await?;
+        if latest.state != "open" || latest.draft || latest.merged || latest.head != candidate.head
+        {
+            continue;
+        }
+        added.push(candidate.number);
+        if !dry_run {
+            snapshot.train.cars.push(Car {
+                pr: candidate.number,
+                own: candidate.head.clone(),
+                ready_at: candidate.ready_at.to_rfc3339(),
+                head: candidate.head.clone(),
+                ahead: None,
+                merge: None,
+                asked: None,
+                asked_at: None,
+                review_asked: None,
+                rebuild: false,
+                tool_merges: vec![],
+            });
+            write(bus, repo, lock, snapshot).await?;
+        }
+    }
+    Ok(added)
 }
 
 /// Build one car, saving a pending intent before the merge and recording the API's
@@ -347,6 +428,7 @@ pub async fn rebuild_reset<G: crate::exec::Gh>(
         saved.ahead = None;
         saved.merge = None;
         saved.asked = None;
+        saved.asked_at = None;
         saved.review_asked = None;
         saved.rebuild = false;
         saved.tool_merges.clear();
@@ -546,9 +628,186 @@ pub async fn sendback<G: crate::exec::Gh>(
         bus.send(note).await?;
     }
     snapshot.train.cars[index].asked = Some(ahead.to_string());
+    snapshot.train.cars[index].asked_at = snapshot
+        .train
+        .pending
+        .as_ref()
+        .and_then(|p| p.notes.first())
+        .map(|n| n.created_at.clone());
     snapshot.train.pending = None;
     write(bus, repo, lock, snapshot).await?;
     Ok(())
+}
+
+/// Ask the reviewer of the original clean receipt to review only the merge.
+/// Persist the envelope first so a retry uses the same message ID.
+#[allow(clippy::too_many_arguments)]
+pub async fn request_review<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    index: usize,
+) -> Result<()> {
+    use hgl_ai_proto::{Kind, Note, Verdict};
+    key(repo)?;
+    if lock.name() != hgl_ai_proto::land_lock_key(repo) {
+        return Err(Error::Invalid("wrong landing lock for train".into()));
+    }
+    let car = snapshot
+        .train
+        .cars
+        .get(index)
+        .cloned()
+        .ok_or_else(|| Error::Invalid("train car missing".into()))?;
+    hgl_ai_proto::check_head(&car.head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    hgl_ai_proto::check_head(&car.own).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    let pr = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
+    if pr.state != "open" || pr.draft || pr.merged || pr.head != car.head {
+        return Err(Error::Invalid(
+            "train head changed before review request".into(),
+        ));
+    }
+    if let Some(p) = &snapshot.train.pending {
+        if p.op != Operation::Review
+            || p.pr != car.pr
+            || p.from != car.own
+            || p.to != car.head
+            || p.notes.len() != 1
+        {
+            return Err(Error::Invalid("another train operation is pending".into()));
+        }
+    } else {
+        if car.review_asked.as_deref() == Some(car.head.as_str()) {
+            return Ok(());
+        }
+        let receipts = crate::gate::receipts(bus, settings, repo, car.pr).await?;
+        let receipt = receipts
+            .iter()
+            .rev()
+            .find(|r| r.receipt.head == car.own && r.sender == r.receipt.reviewer.as_str())
+            .filter(|r| r.receipt.verdict == Verdict::Clean)
+            .ok_or_else(|| {
+                Error::Invalid("no authenticated clean receipt at original head".into())
+            })?;
+        let body = format!(
+            "[{}] Review: {}#{} at {}\n\nReview only the merge and its resolution since {}.\n",
+            settings.controller_runtime, repo, car.pr, car.head, car.own
+        );
+        let mut note = Note::new(
+            settings.controller.clone(),
+            receipt.receipt.reviewer.clone(),
+            Kind::Review,
+            body,
+        );
+        note.repo = Some(repo.to_string());
+        note.issue = car.pr;
+        note.head = Some(car.head.clone());
+        snapshot.train.pending = Some(Pending {
+            op: Operation::Review,
+            pr: car.pr,
+            from: car.own.clone(),
+            to: car.head.clone(),
+            notes: vec![note],
+            result: None,
+        });
+        write(bus, repo, lock, snapshot).await?;
+    }
+    let latest = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
+    if latest.head != car.head || latest.state != "open" || latest.draft {
+        return Err(Error::Invalid(
+            "train head changed before review request".into(),
+        ));
+    }
+    lock.confirm("train merge-only review note").await?;
+    bus.send(
+        &snapshot
+            .train
+            .pending
+            .as_ref()
+            .expect("intent recorded")
+            .notes[0],
+    )
+    .await?;
+    snapshot.train.cars[index].review_asked = Some(car.head);
+    snapshot.train.pending = None;
+    write(bus, repo, lock, snapshot).await?;
+    Ok(())
+}
+
+/// Adopt an author's Ready after the train's merge-only sendback, only after
+/// re-reading the exact head and checking its commit ancestry.
+#[allow(clippy::too_many_arguments)]
+pub async fn adopt_author<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    index: usize,
+    info: &crate::table::PrInfo,
+    url: &str,
+) -> Result<bool> {
+    use crate::{bot::NoteState, gate, table::parse_time};
+    key(repo)?;
+    if lock.name() != hgl_ai_proto::land_lock_key(repo) {
+        return Err(Error::Invalid("wrong landing lock for train".into()));
+    }
+    if snapshot.train.pending.is_some() {
+        return Err(Error::Invalid("another train operation is pending".into()));
+    }
+    let car = snapshot
+        .train
+        .cars
+        .get(index)
+        .cloned()
+        .ok_or_else(|| Error::Invalid("train car missing".into()))?;
+    let Some(ahead) = car.asked.as_deref() else {
+        return Ok(false);
+    };
+    if info.row.repo != repo
+        || info.row.number != car.pr
+        || info.row.draft
+        || info.row.head == car.head
+        || !matches!(info.note, Some(NoteState::Ready | NoteState::Approved))
+    {
+        return Ok(false);
+    }
+    // A Ready comment has already been filtered to configured note authors by the
+    // coordinator batch. Refuse old or ambiguous Ready evidence.
+    let ready = info.ready_at.as_deref().and_then(parse_time);
+    let asked_at = car.asked_at.as_deref().and_then(parse_time);
+    if !matches!((ready, asked_at), (Some(ready), Some(asked)) if ready > asked) {
+        return Ok(false);
+    }
+    let pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
+    if pr.state != "open" || pr.draft || pr.merged || pr.head != info.row.head {
+        return Err(Error::Invalid(
+            "train head changed before author adoption".into(),
+        ));
+    }
+    if !history::author_merge_valid(url, &car.own, &pr.head, ahead).await? {
+        return Ok(false);
+    }
+    // Confirm the current head again after fetching Git history, before recording it.
+    let latest = gate::fetch_pr(gh, settings, repo, car.pr).await?;
+    if latest.head != pr.head || latest.state != "open" || latest.draft {
+        return Err(Error::Invalid(
+            "train head changed before author adoption".into(),
+        ));
+    }
+    let saved = &mut snapshot.train.cars[index];
+    saved.head = pr.head;
+    saved.ahead = Some(ahead.to_string());
+    saved.merge = Some(MergeKind::Author);
+    saved.asked = None;
+    saved.asked_at = None;
+    saved.review_asked = None;
+    write(bus, repo, lock, snapshot).await?;
+    Ok(true)
 }
 
 /// Drop a car and mark every following car for rebuilding. The marks are durable so a
@@ -639,6 +898,7 @@ mod tests {
                     ahead: Some("c".repeat(40)),
                     merge: Some(MergeKind::Tool),
                     asked: None,
+                    asked_at: None,
                     review_asked: None,
                     rebuild: false,
                     tool_merges: vec![],

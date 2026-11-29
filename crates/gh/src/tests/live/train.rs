@@ -52,6 +52,7 @@ async fn dropping_a_car_marks_only_following_cars_and_refuses_pending() {
             ahead: None,
             merge: None,
             asked: None,
+            asked_at: None,
             review_asked: None,
             rebuild: false,
             tool_merges: vec![],
@@ -150,6 +151,7 @@ async fn rebuild_reset_resumes_after_push() {
         ahead: Some(ahead.clone()),
         merge: Some(train::MergeKind::Tool),
         asked: None,
+        asked_at: None,
         review_asked: None,
         rebuild: true,
         tool_merges: vec![train::ToolMerge {
@@ -224,6 +226,7 @@ async fn sendback_ignores_foreign_copy_and_resumes_with_same_note() {
         ahead: None,
         merge: None,
         asked: None,
+        asked_at: None,
         review_asked: None,
         rebuild: false,
         tool_merges: vec![],
@@ -338,6 +341,7 @@ async fn merge_recovery_proves_tree_parents_and_recorded_response() {
         ahead: None,
         merge: None,
         asked: None,
+        asked_at: None,
         review_asked: None,
         rebuild: false,
         tool_merges: vec![],
@@ -373,5 +377,151 @@ async fn merge_recovery_proves_tree_parents_and_recorded_response() {
     assert_eq!(snap.train.cars[0].merge, Some(train::MergeKind::Tool));
     assert_eq!(snap.train.cars[0].tool_merges.len(), 1);
     assert!(!after.calls().iter().any(|c| c.contains("-X POST")));
+    lock.release().await;
+}
+
+#[tokio::test]
+async fn admission_appends_and_refuses_intervening_push() {
+    use crate::{bot::NoteState, candidates::Candidate};
+    struct Yes;
+    impl train::Admission for Yes {
+        async fn approved(&self, _: &Candidate) -> crate::Result<bool> {
+            Ok(true)
+        }
+    }
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let head = "a".repeat(40);
+    let candidate = |number| Candidate {
+        repo: "alpha".into(),
+        number,
+        head: head.clone(),
+        note: NoteState::Ready,
+        ready_at: chrono::DateTime::parse_from_rfc3339("2026-11-29T00:00:00Z")
+            .unwrap()
+            .into(),
+        url: String::new(),
+    };
+    let pr = |number, sha: &str| {
+        serde_json::json!({"number":number,"state":"open","head":{"sha":sha,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string()
+    };
+    let main = serde_json::json!({"object":{"sha":"b".repeat(40)}}).to_string();
+    let gh = FakeGh::default()
+        .on("pulls/1", &pr(1, &head))
+        .once("pulls/2", &pr(2, &head))
+        .on("pulls/2", &pr(2, &"c".repeat(40)))
+        .on("git/ref/heads/main", &main);
+    let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    let added = train::admit(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snap,
+        &[candidate(1), candidate(2)],
+        &Yes,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(added, [1]);
+    assert_eq!(
+        snap.train.cars.iter().map(|c| c.pr).collect::<Vec<_>>(),
+        [1]
+    );
+    let gh = FakeGh::default()
+        .on("pulls/2", &pr(2, &head))
+        .on("git/ref/heads/main", &main);
+    let added = train::admit(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snap,
+        &[candidate(2), candidate(1)],
+        &Yes,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(added, [2]);
+    assert_eq!(
+        snap.train.cars.iter().map(|c| c.pr).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    lock.release().await;
+}
+
+#[tokio::test]
+async fn merge_review_retry_reuses_persisted_note() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let own = "a".repeat(40);
+    let head = "b".repeat(40);
+    let pr = serde_json::json!({"number":7,"state":"open","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+    let gh = FakeGh::default().on("pulls/7", &pr);
+    let mut note = Note::new(
+        s.controller.clone(),
+        Seat::new("r1").unwrap(),
+        Kind::Review,
+        "merge-only review",
+    );
+    note.repo = Some("alpha".into());
+    note.issue = 7;
+    note.head = Some(head.clone());
+    let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    snap.train.cars.push(train::Car {
+        pr: 7,
+        own: own.clone(),
+        head: head.clone(),
+        ready_at: "20261129T000000Z".into(),
+        ahead: None,
+        merge: Some(train::MergeKind::Author),
+        asked: None,
+        asked_at: None,
+        review_asked: None,
+        rebuild: false,
+        tool_merges: vec![],
+    });
+    let pending = train::Pending {
+        op: train::Operation::Review,
+        pr: 7,
+        from: own,
+        to: head.clone(),
+        notes: vec![note],
+        result: None,
+    };
+    snap.train.pending = Some(pending.clone());
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    train::request_review(&gh, &s, &b, "alpha", &lock, &mut snap, 0)
+        .await
+        .unwrap();
+    snap.train.pending = Some(pending);
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    train::request_review(&gh, &s, &b, "alpha", &lock, &mut snap, 0)
+        .await
+        .unwrap();
+    let (notes, _) = b
+        .read_page(&[Seat::new("r1").unwrap()], 1, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        notes.iter().filter(|n| n.note.kind == Kind::Review).count(),
+        1
+    );
+    assert_eq!(
+        snap.train.cars[0].review_asked.as_deref(),
+        Some(head.as_str())
+    );
     lock.release().await;
 }
