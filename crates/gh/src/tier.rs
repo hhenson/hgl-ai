@@ -468,8 +468,10 @@ pub(crate) async fn label_ready<G: exec::Gh>(
     let result = async {
         check_ready_hold(bus).await?;
         let main = crate::gate::main_head(gh, s, repo).await?;
+        let trees = bus.trees().await?;
+        let task = state::registered_pr_task(&trees, repo, &ready.branch, number);
         let Some((assessment, assessed, _)) =
-            assess(gh, s, repo, number, head, Some(&main)).await?
+            assess(gh, s, repo, number, head, Some(&main), task).await?
         else {
             return Ok(false);
         };

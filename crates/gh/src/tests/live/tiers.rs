@@ -139,6 +139,38 @@ async fn ready_tiers_recompute_at_a_new_head_and_preserve_a_higher_tier() {
 }
 
 #[tokio::test]
+async fn ready_tiers_use_registered_split_pr_task() {
+    for (issue_label, expected) in [("bug", "tier-1"), ("risk-high", "tier-3")] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        register_pr_author(&b, "hgl-ai").await;
+        let mut tree = b.trees().await.unwrap().pop().unwrap();
+        b.tree_del(&tree.key()).await.unwrap();
+        tree.task.issue = 53;
+        tree.branch = Some(TOPIC.into());
+        b.tree_put(&tree).await.unwrap();
+        let s = settings_for_tiers();
+        let issue = json!({
+            "number": 53, "labels": [{"name": issue_label}],
+            "repository_url": format!("https://api.github.com/repos/{}", s.full("hgl-ai"))
+        });
+        let gh = comparison(batch(HEAD, HEAD, "octo", READY_AT), HEAD, "src/lib.rs")
+            .on("git/ref/heads/main", &main_ref(MAIN))
+            .on("issues/53", &issue.to_string());
+        let gh = (0..3)
+            .fold(gh, |gh, _| gh.once("pulls/7", &pull(&s, HEAD, &[])))
+            .on("pulls/7", &pull(&s, HEAD, &[expected]))
+            .once(&format!("-X POST {LABELS}"), "[]");
+        run(&gh, &s, &b).await.unwrap();
+        assert_eq!(writes(&gh), [format!("api -X POST {LABELS} --input -")]);
+        assert_eq!(
+            gh.inputs.lock().unwrap()[0].1,
+            json!({"labels":[expected]}).to_string()
+        );
+    }
+}
+
+#[tokio::test]
 async fn ready_tiers_refuse_a_moved_head_or_main_and_foreign_ready() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
