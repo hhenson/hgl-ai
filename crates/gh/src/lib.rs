@@ -42,6 +42,7 @@ pub mod table;
 pub mod tap;
 pub mod tasks;
 pub mod tier;
+pub mod train;
 pub mod verdict;
 
 use std::collections::BTreeMap;
@@ -283,6 +284,13 @@ impl Settings {
     pub fn coordinator_lands(&self, repo: &str) -> bool {
         !hgl_ai_config::github::owner_merged(repo)
             && self.gates.get(repo).is_some_and(|g| g.coordinator_lands)
+    }
+
+    /// Whether the train is allowed to operate on this configured repository.
+    pub fn train_allowed(&self, repo: &str) -> bool {
+        self.repos.iter().any(|r| r == repo)
+            && !hgl_ai_config::github::owner_merged(repo)
+            && !self.spec_repos.iter().any(|r| r.eq_ignore_ascii_case(repo))
     }
 
     /// `owner/name`

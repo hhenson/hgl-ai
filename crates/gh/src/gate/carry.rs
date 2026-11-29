@@ -48,7 +48,10 @@ pub(super) async fn from_remote(
     )
     .await?;
 
-    let main_history = success(git, &["rev-list", "--first-parent", main]).await?;
+    // ROLE-11 (HPH 2026-11-29, hgl-ai#231): a merge carries when what it merged is
+    // reachable from `main`: a commit of `main`, or the head of a train car ahead once that
+    // car has landed (the second parent of `main`'s merge of it).
+    let main_history = success(git, &["rev-list", main]).await?;
     let main_history: BTreeSet<_> = main_history.lines().collect();
     let mut commit = head.to_string();
     loop {
@@ -203,6 +206,40 @@ mod tests {
             .await
             .unwrap()
         }
+    }
+
+    /// The owner's ruling for train merges (HPH 2026-11-29, hgl-ai#231): a car's
+    /// conflict-free merge of the car ahead carries its receipt once the car ahead's head is
+    /// reachable from `main`, not before; a car ahead that conflicts does not.
+    #[tokio::test]
+    async fn a_train_merge_carries_once_the_car_ahead_landed() {
+        let repo = History::new();
+        // The car ahead, A, off `main`.
+        repo.git(&["switch", "-c", "ahead", "main"]);
+        let a = repo.commit("ahead", "car ahead");
+        // This car, B, reviewed at its own head, then the train merges A into it.
+        repo.git(&["switch", "pr"]);
+        let reviewed = repo.commit("pr", "reviewed");
+        repo.git(&["merge", "--no-ff", "--no-edit", "ahead"]);
+        assert_eq!(repo.carry(&[&reviewed]).await, None, "A not on main yet");
+        // A lands: `main` merges it, A its second parent.
+        repo.git(&["switch", "main"]);
+        repo.git(&["merge", "--no-ff", "--no-edit", "ahead"]);
+        assert_ne!(repo.git(&["rev-parse", "HEAD^1"]), a);
+        repo.git(&["switch", "pr"]);
+        assert_eq!(
+            repo.carry(&[&reviewed]).await.as_deref(),
+            Some(reviewed.as_str())
+        );
+        // A car ahead that conflicts with this one does not carry, landed or not.
+        repo.git(&["switch", "-c", "clash", "main"]);
+        repo.commit("pr", "the car ahead's version");
+        repo.git(&["switch", "-c", "pr2", &reviewed]);
+        repo.git(&["merge", "--no-ff", "--no-edit", "-Xours", "clash"]);
+        repo.git(&["switch", "main"]);
+        repo.git(&["merge", "--no-ff", "--no-edit", "clash"]);
+        repo.git(&["switch", "pr2"]);
+        assert_eq!(repo.carry(&[&reviewed]).await, None);
     }
 
     #[tokio::test]

@@ -1835,3 +1835,107 @@ async fn a_lease_lost_during_the_final_pin_scan_keeps_the_source_partial() {
         lock.release().await;
     }
 }
+
+/// r5's finding 10 on hgl-ai#241: `main` ahead and a comparison with no file list is a
+/// failed read, not evidence that nothing moved in: no merge request, even with
+/// `--no-update`. The explicit empty list is the control: merged.
+#[tokio::test]
+async fn a_comparison_without_its_file_list_allows_no_merge() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins = vec![];
+    let mut o = land::LandOpts {
+        timeout: Duration::from_millis(50),
+        ..land::LandOpts::default()
+    };
+    o.gate.no_update = true;
+    let gh = entry_reads_gh(1, |g| g);
+    gh.rules.lock().unwrap().insert(
+        0,
+        (
+            "compare/".into(),
+            crate::exec::Output {
+                ok: true,
+                stdout: "{\"ahead_by\":1,\"behind_by\":1}".into(),
+                stderr: String::new(),
+            },
+            false,
+        ),
+    );
+    let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o).await;
+    assert!(
+        r.as_ref().is_err() || r.as_ref().is_ok_and(|l| !l.outcome.is_landed()),
+        "{r:?}"
+    );
+    assert_eq!(posts(&gh, "merge-async"), 0, "{r:?}");
+    let gh = entry_reads_gh(1, |g| g);
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o)
+        .await
+        .unwrap();
+    assert_eq!(
+        l.outcome.kind(),
+        crate::gate::Kind::Merged,
+        "{}",
+        l.outcome.line
+    );
+}
+
+/// `progress::record_exists` (hgl-ai#241, for the #231 train; r5's finding 12): true for
+/// an intent, a merged record, an unreadable one and bytes that are not UTF-8; false with
+/// none, or with only another pull request's; nothing written.
+#[tokio::test]
+async fn record_exists_reports_any_landing_record() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let key = crate::progress::key("alpha", 7);
+    let exists = |n: u64| crate::progress::record_exists(&b, "alpha", n);
+    assert!(!exists(7).await.unwrap());
+    let put = |n: u64, p: crate::progress::Progress| {
+        let b = &b;
+        async move {
+            store::put_latest(
+                b,
+                &crate::progress::key("alpha", n),
+                &serde_json::to_string(&p).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    put(8, crate::progress::Progress::intent(HEAD)).await;
+    assert!(!exists(7).await.unwrap(), "another pull request's");
+    put(7, crate::progress::Progress::intent(HEAD)).await;
+    let rev = b.state_get(&key).await.unwrap().unwrap().revision;
+    assert!(exists(7).await.unwrap(), "an intent");
+    assert_eq!(
+        b.state_get(&key).await.unwrap().unwrap().revision,
+        rev,
+        "read only"
+    );
+    put(
+        7,
+        crate::progress::Progress::merged(&crate::landing::LandedMerge::for_test(HEAD, MERGE)),
+    )
+    .await;
+    assert!(exists(7).await.unwrap(), "a merged record");
+    store::put_latest(&b, &key, "not json").await.unwrap();
+    assert!(exists(7).await.unwrap(), "an unreadable record");
+    let raw = async_nats::connect(&h.url).await.unwrap();
+    async_nats::jetstream::new(raw)
+        .get_key_value(hgl_ai_proto::KV_STATE)
+        .await
+        .unwrap()
+        .put(&key, vec![0xff, 0xfe, 0x00].into())
+        .await
+        .unwrap();
+    assert!(b.state_get(&key).await.is_err(), "not UTF-8: undecodable");
+    assert!(
+        exists(7).await.unwrap(),
+        "bytes that are not UTF-8: Ok(true)"
+    );
+    b.state_del(&key).await.unwrap();
+    assert!(!exists(7).await.unwrap(), "deleted");
+}

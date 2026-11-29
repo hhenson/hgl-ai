@@ -483,10 +483,36 @@ async fn coordination_reads_use_granted_subjects(layout: Layout) {
     assert!(violations.is_empty(), "{}", violations.join("\n"));
 }
 
+/// `state_exists` (r5 on hgl-ai#241, finding 12): true for any value there, one that is
+/// not UTF-8 included, which `state_get` cannot decode; false when absent or deleted.
+async fn state_exists_does_not_decode(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let key = "landing.alpha.7";
+    assert!(!bus.state_exists(key).await.unwrap());
+    hub.raw()
+        .await
+        .get_key_value(hgl_ai_proto::KV_STATE)
+        .await
+        .unwrap()
+        .put(key, vec![0xff, 0xfe, 0x00].into())
+        .await
+        .unwrap();
+    assert!(bus.state_get(key).await.is_err(), "not UTF-8: undecodable");
+    assert!(bus.state_exists(key).await.unwrap(), "but there");
+    bus.state_del(key).await.unwrap();
+    assert!(!bus.state_exists(key).await.unwrap(), "deleted");
+    bus.state_put(key, "{}").await.unwrap();
+    assert!(bus.state_exists(key).await.unwrap());
+}
+
 live_cases! { deployed_single_account: OldUsers; { coordination_reads_use_granted_subjects } }
 
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     state_put_get_delete_with_revisions,
+    state_exists_does_not_decode,
     hosts_and_trees_round_trip,
     compare_and_set,
     concurrent_tree_merges_lose_nothing,

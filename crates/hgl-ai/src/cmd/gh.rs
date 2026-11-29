@@ -44,6 +44,15 @@ enum Cmd {
     /// Land a pull request: the gate until it decides, then `main`, `landed.log`, notes and pins.
     /// A pull request an earlier attempt merged has the steps it left finished.
     Land(LandArgs),
+    /// Build the landing train, or inspect or drop a car.
+    Train {
+        /// Repository to advance.
+        repo: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[command(subcommand)]
+        cmd: Option<TrainCmd>,
+    },
     /// The wrapper's submodule pins.
     Pins {
         #[command(subcommand)]
@@ -63,6 +72,19 @@ enum Cmd {
     Approve(VerdictArgs),
     /// Send findings back on an exact head: one GitHub comment, then a `sendback` note.
     Sendback(VerdictArgs),
+}
+
+#[derive(clap::Subcommand)]
+enum TrainCmd {
+    /// Show each car and its gate result.
+    Status { repo: String },
+    /// Remove a car and mark following cars for rebuild.
+    Drop {
+        repo: String,
+        pr: u64,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -382,6 +404,17 @@ fn bot_error(e: hgl_ai_gh::Error) -> anyhow::Error {
     }
 }
 
+// Train errors may contain untrusted GitHub bodies, branch names, or logs.
+fn train_error(e: hgl_ai_gh::Error) -> anyhow::Error {
+    match e {
+        hgl_ai_gh::Error::Bus(b) => b.into(),
+        hgl_ai_gh::Error::Locked(_) | hgl_ai_gh::Error::LeaseLost(_) => {
+            NotReady("train deferred; check its status".into()).into()
+        }
+        _ => anyhow::anyhow!("train operation failed; check the gate and repository state"),
+    }
+}
+
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     use hgl_ai_gh::tasks::inbox_watch;
 
@@ -631,6 +664,52 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             };
             report(ctx, l.map_err(lift)?)
         }
+        Cmd::Train { repo, dry_run, cmd } => {
+            let bus = Bus::connect(&cfg).await?;
+            match cmd {
+                None => {
+                    let repo = repo
+                        .ok_or_else(|| anyhow::anyhow!("give a repository or train subcommand"))?;
+                    let url = cfg.github.clone_url_for(&repo);
+                    let lines = if dry_run {
+                        hgl_ai_gh::train::step(&ReadOnly(gh), &s, &bus, &repo, &url, true).await
+                    } else {
+                        hgl_ai_gh::train::step(&gh, &s, &bus, &repo, &url, false).await
+                    }
+                    .map_err(train_error)?;
+                    if lines.is_empty() {
+                        println!("{repo}: train is empty");
+                    }
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Some(TrainCmd::Status { repo }) => {
+                    let lines = hgl_ai_gh::train::status(&ReadOnly(gh), &s, &bus, &repo)
+                        .await
+                        .map_err(train_error)?;
+                    if lines.is_empty() {
+                        println!("{repo}: train is empty");
+                    }
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Some(TrainCmd::Drop { repo, pr, dry_run }) => {
+                    if !hgl_ai_gh::train::drop_car(&bus, &repo, pr, dry_run)
+                        .await
+                        .map_err(train_error)?
+                    {
+                        return Err(NotReady(format!("{repo}#{pr} is not in the train")).into());
+                    }
+                    println!(
+                        "{} {repo}#{pr}; following cars require rebuild",
+                        if dry_run { "would drop" } else { "dropped" }
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
         Cmd::Pins {
             cmd:
                 PinsCmd::Sync {
@@ -833,6 +912,17 @@ fn formula(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn train_error_does_not_echo_untrusted_command_or_log() {
+        let error = hgl_ai_gh::Error::Command {
+            args: "branch-secret".into(),
+            msg: "log-secret\nother-secret".into(),
+        };
+        let shown = train_error(error).to_string();
+        assert!(!shown.contains("secret"));
+        assert!(shown.len() < 200);
+    }
 
     /// hgl-ai#133: a `PARTIAL` at the command line keeps the lines of the steps done.
     #[test]
