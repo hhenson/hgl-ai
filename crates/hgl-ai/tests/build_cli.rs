@@ -181,6 +181,67 @@ fn text(o: &Output) -> String {
     )
 }
 
+#[test]
+fn build_log_finds_retained_run_from_another_task() {
+    let Some(hub) = Hub::start("task-log") else {
+        return;
+    };
+    let o = hub.run(&["init"]);
+    assert!(o.status.success(), "{}", text(&o));
+
+    let work = hub.dir.0.join("work");
+    let owner = work.join("w1/demo-1");
+    let requester = work.join("w2/_inbox");
+    std::fs::create_dir_all(owner.join("src")).unwrap();
+    std::fs::create_dir_all(&requester).unwrap();
+    let recipe = hub.dir.0.join("demo.toml");
+    std::fs::write(
+        &recipe,
+        "repo = 'demo'\n[[step]]\nname = 'test'\nrun = 'printf abcdef'\n",
+    )
+    .unwrap();
+    let o = hub
+        .cmd(&["--json", "build", "run", "demo", "--recipe"])
+        .arg(&recipe)
+        .env("HGL_AI_TASK_DIR", &owner)
+        .env("HGL_AI_SEAT", "w1")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let s: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let id = s["id"].as_str().unwrap();
+    let read = || {
+        let mut cmd = hub.cmd(&["build", "log", id, "test", "--bytes", "1-4"]);
+        cmd.current_dir(&requester)
+            .env("HGL_AI_TASK_DIR", &requester)
+            .env("HGL_AI_SEAT", "w2");
+        cmd
+    };
+    let explicit = read()
+        .arg("--log-dir")
+        .arg(owner.join("build-logs"))
+        .output()
+        .unwrap();
+    assert!(explicit.status.success(), "{}", text(&explicit));
+    let o = read().output().unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(o.stdout, b"bcd\n");
+    assert_eq!(o.stdout, explicit.stdout);
+
+    // A symlink to a moved task outside the work root is not auto-discovered.
+    let moved = hub.dir.0.join("moved");
+    std::fs::rename(&owner, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &owner).unwrap();
+    let started = Instant::now();
+    let o = read().output().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(25));
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(o.stdout.is_empty(), "{}", text(&o));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains(&format!("reading build {id} log")), "{err}");
+    assert!(err.contains("--log-dir"), "{err}");
+}
+
 const RECIPE: &str = r#"
 repo = "demo"
 
