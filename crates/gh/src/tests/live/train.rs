@@ -1097,3 +1097,59 @@ async fn failed_car_is_not_removed_if_gate_changes_after_comment() {
     assert!(!notes.iter().any(|n| n.note.kind == Kind::Note));
     lock.release().await;
 }
+
+#[tokio::test]
+async fn inactive_middle_car_leaves_and_followers_rebuild() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let head = "a".repeat(40);
+    let main = serde_json::json!({"object":{"sha":"b".repeat(40)}}).to_string();
+    let pr=serde_json::json!({"number":2,"state":"closed","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
+    let gh = FakeGh::default()
+        .on("pulls/2", &pr)
+        .on("git/ref/heads/main", &main);
+    let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    for pr in 1..=3 {
+        snap.train.cars.push(train::Car {
+            pr,
+            own: head.clone(),
+            head: head.clone(),
+            ready_at: "20261129T000000Z".into(),
+            ahead: None,
+            merge: None,
+            asked: None,
+            asked_at: None,
+            review_asked: None,
+            rebuild: false,
+            unproven: false,
+            tool_merges: vec![],
+        });
+    }
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    train::retire_inactive(&gh, &s, &b, "alpha", &lock, &mut snap, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        snap.train
+            .cars
+            .iter()
+            .map(|c| (c.pr, c.rebuild))
+            .collect::<Vec<_>>(),
+        [(1, false), (3, true)]
+    );
+    assert_eq!(snap.train.left[0].why, "closed");
+    assert!(snap.train.pending.is_none());
+    let (notes, _) = b
+        .read_page(std::slice::from_ref(&s.controller), 1, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        notes.iter().filter(|n| n.note.kind == Kind::Note).count(),
+        1
+    );
+    lock.release().await;
+}

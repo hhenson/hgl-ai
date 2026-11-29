@@ -74,6 +74,7 @@ pub enum Operation {
     Sendback,
     Review,
     Leave,
+    Retire,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -942,6 +943,22 @@ pub async fn adopt_author<G: crate::exec::Gh>(
     Ok(true)
 }
 
+fn following_summary(cars: &[Car]) -> String {
+    if cars.is_empty() {
+        return "none".into();
+    }
+    let mut text = cars
+        .iter()
+        .take(40)
+        .map(|c| format!("#{}", c.pr))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if cars.len() > 40 {
+        text.push_str(&format!(", and {} more", cars.len() - 40));
+    }
+    text
+}
+
 /// Record a failed non-front car leaving. The generic reason avoids echoing untrusted
 /// check names, titles or log text into a comment or a bus note.
 #[allow(clippy::too_many_arguments)]
@@ -977,15 +994,10 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
         "[{}] Train: {}#{} at {} left after gate failure",
         settings.controller_runtime, repo, car.pr, car.head
     );
-    let behind = snapshot.train.cars[index + 1..]
-        .iter()
-        .take(40)
-        .map(|c| format!("#{}", c.pr))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let behind = following_summary(&snapshot.train.cars[index + 1..]);
     let body = format!(
         "{first}\n\nThe gate returned a non-retryable BLOCKED result. Inspect the gate for its details. Cars to rebuild: {}.\n",
-        if behind.is_empty() { "none" } else { &behind }
+        behind
     );
     if let Some(p) = &snapshot.train.pending {
         if p.op != Operation::Leave
@@ -1114,6 +1126,127 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
     Ok(())
 }
 
+/// Remove a non-front car that became draft, closed or merged. The front is left
+/// alone until the landing-record interface can prove that removal is safe.
+#[allow(clippy::too_many_arguments)]
+pub async fn retire_inactive<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    index: usize,
+) -> Result<()> {
+    use crate::gate;
+    use hgl_ai_proto::{Kind, Note};
+    key(repo)?;
+    if lock.name() != hgl_ai_proto::land_lock_key(repo) {
+        return Err(Error::Invalid("wrong landing lock for train".into()));
+    }
+    if index == 0 {
+        return Err(Error::Invalid(
+            "front car cannot leave until its landing state is checked".into(),
+        ));
+    }
+    let car = snapshot
+        .train
+        .cars
+        .get(index)
+        .cloned()
+        .ok_or_else(|| Error::Invalid("train car missing".into()))?;
+    hgl_ai_proto::check_head(&car.head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    let state_of = |pr: &gate::Pr| {
+        if pr.merged {
+            Some("merged")
+        } else if pr.state == "closed" {
+            Some("closed")
+        } else if pr.draft {
+            Some("draft")
+        } else {
+            None
+        }
+    };
+    let pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
+    if pr.head != car.head {
+        return Err(Error::Invalid(
+            "train car head changed before removal".into(),
+        ));
+    }
+    let state = state_of(&pr).ok_or_else(|| Error::Invalid("train car is still open".into()))?;
+    if let Some(p) = &snapshot.train.pending {
+        if p.op != Operation::Retire
+            || p.pr != car.pr
+            || p.from != car.head
+            || p.result.as_deref() != Some(state)
+            || p.notes.len() != 1
+        {
+            return Err(Error::Invalid("another train operation is pending".into()));
+        }
+    } else {
+        let main = gate::main_head(gh, settings, repo).await?;
+        let behind = following_summary(&snapshot.train.cars[index + 1..]);
+        let body = format!(
+            "[{}] Train: {}#{} at {} left ({state}).\n\nCars to rebuild: {}.\n",
+            settings.controller_runtime, repo, car.pr, car.head, behind
+        );
+        let mut note = Note::new(
+            settings.controller.clone(),
+            settings.controller.clone(),
+            Kind::Note,
+            body,
+        );
+        note.repo = Some(repo.to_string());
+        note.issue = car.pr;
+        note.head = Some(car.head.clone());
+        snapshot.train.pending = Some(Pending {
+            op: Operation::Retire,
+            pr: car.pr,
+            from: car.head.clone(),
+            to: main,
+            notes: vec![note],
+            result: Some(state.to_string()),
+            tree: None,
+        });
+        write(bus, repo, lock, snapshot).await?;
+    }
+    let pending = snapshot.train.pending.as_ref().expect("intent recorded");
+    let current = gate::fetch_pr(gh, settings, repo, car.pr).await?;
+    if current.head != car.head
+        || state_of(&current) != Some(state)
+        || gate::main_head(gh, settings, repo).await? != pending.to
+    {
+        return Err(Error::Invalid("train state changed before removal".into()));
+    }
+    if crate::intent::hold_now(bus).await?.is_some() {
+        return Err(Error::Locked(
+            "train deferred while GitHub is on hold".into(),
+        ));
+    }
+    lock.confirm("train inactive car note").await?;
+    bus.send(
+        &snapshot
+            .train
+            .pending
+            .as_ref()
+            .expect("intent recorded")
+            .notes[0],
+    )
+    .await?;
+    snapshot.train.cars.remove(index);
+    for following in &mut snapshot.train.cars[index..] {
+        following.rebuild = true;
+    }
+    snapshot.train.left.push(Left {
+        pr: car.pr,
+        why: state.to_string(),
+        at: hgl_ai_proto::utc_now_stamp(),
+    });
+    snapshot.train.pending = None;
+    write(bus, repo, lock, snapshot).await?;
+    Ok(())
+}
+
 /// Settle a previously recorded operation before the train makes another decision.
 /// Returns false when there is no pending operation.
 pub async fn resume<G: crate::exec::Gh>(
@@ -1157,6 +1290,9 @@ pub async fn resume<G: crate::exec::Gh>(
             sendback(gh, settings, bus, repo, lock, snapshot, index, &pending.to).await?
         }
         Operation::Review => request_review(gh, settings, bus, repo, lock, snapshot, index).await?,
+        Operation::Retire => {
+            retire_inactive(gh, settings, bus, repo, lock, snapshot, index).await?
+        }
         Operation::Leave => {
             let inspector = GateAdapter {
                 gh,
@@ -1223,7 +1359,14 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
         let car = snapshot.train.cars[index].clone();
         let pr = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
         if pr.state != "open" || pr.draft || pr.merged {
-            lines.push(format!("#{}: no longer an open car", car.pr));
+            if index == 0 {
+                lines.push(format!("#{}: front landing state must be checked", car.pr));
+            } else if dry_run {
+                lines.push(format!("#{}: would leave (inactive)", car.pr));
+            } else {
+                retire_inactive(gh, settings, bus, repo, lock, snapshot, index).await?;
+                lines.push(format!("#{}: left (inactive)", car.pr));
+            }
             break;
         }
         if pr.head != car.head {
