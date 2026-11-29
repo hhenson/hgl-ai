@@ -36,7 +36,8 @@ Roles and gates are in `docs/roles.md`; notes and worktrees in `docs/protocol.md
 5. Run every check `AGENTS.md` names, under `hgl-ai cap`. A change reaching the C++
    target also runs that target's checks, plain and sanitized (under
    `hgl-ai cap --no-address-limit`), against the pinned hgraph SDK. The list of
-   unsupported cases does not grow.
+   unsupported cases does not grow. Run local builds in the foreground, never background
+   them in the shell; wait for and report their summaries before ending the turn.
 6. Open the pull request: what changed, the rule ids, the checks with counts, and
    `Closes #N` (in another repository `Part of hhenson/hgl-compiler#N`). Where Core and
    the compiler both change, Core's pull request comes first and the compiler pins it.
@@ -62,8 +63,11 @@ findings, and a `done` note.
   each after its gates on the `main` it merges onto (ROLE-10); ones that merge cleanly
   together may land as one batch. When `main` moves, merge it into each open branch it
   now conflicts with and rerun the checks; a pull request that conflicts is not Ready.
-  On hgl-ai a clean reviewer receipt carries through conflict-free merges of `main`
-  once the checks and review bot pass at the new head (ROLE-10, ROLE-11).
+  On hgl-ai a clean reviewer receipt carries through merges of `main` with no
+  conflict outside documentation files, once the checks and review bot pass at the
+  new head (ROLE-10, ROLE-11). Nobody re-reviews such a merge. A conflict resolved in
+  any file outside `docs/**` and `*.md` gets a review of the resolution only, when a
+  clean receipt covers the work before the merge; otherwise the whole change is reviewed.
 - **WORK-7 — One conflict once.** Two tasks that turn out to touch the same code: finish
   one, then merge it into the other.
 
