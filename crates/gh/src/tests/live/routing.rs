@@ -464,7 +464,18 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         if disabled {
             s.review_pools.get_mut("alpha").unwrap().manual = true;
         }
-        let seq = b.send(&ready).await.unwrap().seq;
+        let seq = b
+            .send_with_id(
+                &ready,
+                if disabled {
+                    "ready-disabled"
+                } else {
+                    "ready-active"
+                },
+            )
+            .await
+            .unwrap()
+            .seq;
         b.state_put("coord.routing", &json!({
             "after": seq - 1, "digest": [], "outbox": {
                 "seq": seq, "action": {"Review": {"pr": 7, "to": removed, "earlier": null, "url": ""}},
@@ -486,7 +497,8 @@ async fn routing_replans_unsent_reviews_on_recovery() {
             assert!(
                 notes
                     .iter()
-                    .any(|n| n.note.kind == Kind::Ready && n.note.recipient == s.controller)
+                    .any(|n| n.note.kind == Kind::Ready && n.note.recipient == s.controller),
+                "{notes:?}"
             );
         } else {
             assert!(
