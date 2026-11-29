@@ -1,5 +1,5 @@
 //! Gate builds (docs/build.md BUILD-15): where a repository names local build verdicts,
-//! `gh land`, `gh merge-if-clean` and `build gate` ask a builder of each verdict's platform
+//! `gh land`, `gh merge-if-clean`, `gh train` and `build gate` ask a builder of each verdict's platform
 //! to build the head merged onto the `main` the gate saw, under the current recipe, and
 //! read the verdict the builder writes in the key of exactly that (head, `main`, recipe
 //! revision): `HGL_VERDICTS/verdict.<repo>.<pr>.<name>.<pair>` (docs/protocol.md §8). A build
@@ -17,8 +17,9 @@ use hgl_ai_proto::build::{
     reply_seat, verdict_key, verdict_platform, verdict_prefix,
 };
 use hgl_ai_proto::{Seat, utc_now_stamp};
+use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result};
+use crate::{Error, Result, lock::LandLock};
 
 /// One local build verdict as the gate reads it, for this head on this `main` under the
 /// current recipe.
@@ -40,8 +41,8 @@ pub enum VerdictState {
 /// and again for a build that was lost).
 pub const MAX_ASKS: u32 = 3;
 
-/// The gate build this command asked for last, for one verdict.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The last request for one verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Asked {
     head: String,
     main: String,
@@ -50,6 +51,31 @@ struct Asked {
     builder: String,
     /// Asks for this head, `main` and recipe so far.
     asks: u32,
+}
+
+/// The last request for a train's PR and verdict, including an unsent job on restart.
+#[derive(Serialize, Deserialize)]
+struct TrainRequest {
+    asked: Asked,
+    sent: bool,
+    #[serde(default)]
+    exhausted: bool,
+}
+
+impl TrainRequest {
+    async fn save(&self, bus: &Bus, w: &Want<'_>, lock: &LandLock, revision: u64) -> Result<u64> {
+        confirm_dispatch(bus, lock).await?;
+        let value = serde_json::to_string(self).expect("train build request encodes");
+        Ok(bus.state_update(&w.train_slot(), &value, revision).await?)
+    }
+}
+
+/// Ordinary gate requests track jobs for one command. A train tracks them in JetStream
+/// across commands and requires its repository landing lock to dispatch work.
+#[derive(Clone, Copy)]
+pub(crate) enum Requests<'a> {
+    Landing(Option<&'a GateBuilds>),
+    Train(Option<(&'a GateBuilds, &'a LandLock)>),
 }
 
 /// The gate builds one `gh land`, `gh merge-if-clean` or `build gate` has asked for. While
@@ -80,6 +106,12 @@ impl Want<'_> {
     fn slot(&self) -> String {
         format!("{}{}", verdict_prefix(self.repo, self.pr), self.name)
     }
+    fn train_slot(&self) -> String {
+        format!("train.build.{}.{}.{}", self.repo, self.pr, self.name)
+    }
+    fn matches(&self, a: &Asked) -> bool {
+        a.head == self.head && a.main == self.main && a.recipe == self.recipe
+    }
     fn key(&self) -> String {
         verdict_key(
             self.repo,
@@ -107,8 +139,26 @@ impl GateBuilds {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&w.slot())
-            .filter(|a| a.head == w.head && a.main == w.main && a.recipe == w.recipe)
+            .filter(|a| w.matches(a))
             .cloned()
+    }
+
+    fn job(&self, w: &Want<'_>, id: &str) -> Result<BuildJob> {
+        Ok(BuildJob {
+            v: BUILD_VERSION,
+            id: id.to_string(),
+            repo: w.repo.to_string(),
+            head: w.head.to_string(),
+            base: Some(w.main.to_string()),
+            issue: w.pr,
+            steps: None,
+            recipe_rev: None,
+            keep_going: false,
+            verdict: Some(w.name.to_string()),
+            reply_to: reply_seat(id)?,
+            notify: None,
+            requester: self.requester.clone(),
+        })
     }
 
     /// Send a gate build of `w` to a live builder of its platform, other than `not` (one
@@ -119,6 +169,8 @@ impl GateBuilds {
         builders: &[BuilderRecord],
         w: &Want<'_>,
         not: Option<&str>,
+        attempts: u32,
+        train: Option<(&LandLock, u64)>,
     ) -> Result<std::result::Result<Asked, String>> {
         let Some(platform) = verdict_platform(w.name) else {
             return Ok(Err(format!(
@@ -126,7 +178,6 @@ impl GateBuilds {
                 w.name
             )));
         };
-        let asks = self.asked(w).map_or(0, |a| a.asks);
         let live: Vec<BuilderRecord> = builders
             .iter()
             .filter(|b| Some(b.label.as_str()) != not)
@@ -135,41 +186,87 @@ impl GateBuilds {
         let Some(b) = request::choose(&live, platform, None) else {
             return Ok(Err(format!("no live {platform} builder is registered")));
         };
-        let id = new_build_id();
-        let job = BuildJob {
-            v: BUILD_VERSION,
-            id: id.clone(),
-            repo: w.repo.to_string(),
-            head: w.head.to_string(),
-            // The commit the gate compares with, not the branch: the verdict binds what
-            // the gate will check, and a `main` that moves since is asked again.
-            base: Some(w.main.to_string()),
-            issue: w.pr,
-            steps: None,
-            recipe_rev: None,
-            keep_going: false,
-            verdict: Some(w.name.to_string()),
-            reply_to: reply_seat(&id)?,
-            notify: None,
-            requester: self.requester.clone(),
-        };
-        request::send(bus, self.sender.clone(), &b, &job)
-            .await
-            .map_err(store_err)?;
         let a = Asked {
             head: w.head.to_string(),
             main: w.main.to_string(),
             recipe: w.recipe,
-            id,
+            id: new_build_id(),
             builder: b.label.clone(),
-            asks: asks + 1,
+            asks: attempts + 1,
         };
-        self.asked
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(w.slot(), a.clone());
+        if let Some((lock, revision)) = train {
+            let mut pending = TrainRequest {
+                asked: a.clone(),
+                sent: false,
+                exhausted: false,
+            };
+            let revision = pending.save(bus, w, lock, revision).await?;
+            self.dispatch_train(bus, w, lock, &b, &pending.asked.id, false)
+                .await?;
+            pending.sent = true;
+            pending.save(bus, w, lock, revision).await?;
+        } else {
+            let job = self.job(w, &a.id)?;
+            request::send(bus, self.sender.clone(), &b, &job)
+                .await
+                .map_err(store_err)?;
+            self.asked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(w.slot(), a.clone());
+        }
         Ok(Ok(a))
     }
+
+    async fn dispatch_train(
+        &self,
+        bus: &Bus,
+        w: &Want<'_>,
+        lock: &LandLock,
+        builder: &BuilderRecord,
+        id: &str,
+        recovering: bool,
+    ) -> Result<()> {
+        hgl_ai_proto::build::check_build_id(id)?;
+        let msg_id = format!("train-build-{id}");
+        if recovering
+            && bus
+                .retained_note(Some(&builder.inbox), 1, &msg_id)
+                .await?
+                .is_some()
+        {
+            return Ok(());
+        }
+        let job = self.job(w, id)?;
+        let note = request::note(self.sender.clone(), builder, &job).map_err(store_err)?;
+        let run = hgl_ai_build::store::run_get(bus, id)
+            .await
+            .map_err(store_err)?;
+        if run
+            .as_ref()
+            .is_some_and(|s| s.status != BuildStatus::Queued)
+        {
+            return Ok(());
+        }
+        if run.is_none() {
+            confirm_dispatch(bus, lock).await?;
+            hgl_ai_build::store::run_put(bus, &request::queued(&job, builder))
+                .await
+                .map_err(store_err)?;
+        }
+        confirm_dispatch(bus, lock).await?;
+        bus.send_with_id(&note, &msg_id).await?;
+        Ok(())
+    }
+}
+
+async fn confirm_dispatch(bus: &Bus, lock: &LandLock) -> Result<()> {
+    if crate::train::hold_now(bus).await?.is_some() {
+        return Err(Error::Locked(
+            "train deferred while GitHub is on hold".into(),
+        ));
+    }
+    lock.confirm("train build request").await
 }
 
 fn store_err(e: hgl_ai_build::store::StoreError) -> Error {
@@ -248,9 +345,28 @@ pub async fn verdict_state(
     head: &str,
     main: &str,
 ) -> Result<VerdictState> {
+    verdict_state_with(bus, Requests::Landing(builds), repo, pr, name, head, main).await
+}
+
+pub(crate) async fn verdict_state_with(
+    bus: Option<&Bus>,
+    requests: Requests<'_>,
+    repo: &str,
+    pr: u64,
+    name: &str,
+    head: &str,
+    main: &str,
+) -> Result<VerdictState> {
     let Some(bus) = bus else {
         return Ok(VerdictState::Missing(None));
     };
+    if let Requests::Train(Some((_, lock))) = requests
+        && lock.name() != hgl_ai_proto::land_lock_key(repo)
+    {
+        return Err(Error::Invalid(
+            "wrong landing lock for train build request".into(),
+        ));
+    }
     // The gate needs the current recipe's verdict: an update asks again (BUILD-15).
     let Some(recipe) = hgl_ai_build::store::recipe_get(bus, repo, None)
         .await
@@ -276,6 +392,68 @@ pub async fn verdict_state(
     let running = value
         .as_ref()
         .filter(|v| v.is_for(head, main) && v.word == VerdictWord::Running);
+    let train_mode = matches!(requests, Requests::Train(_));
+    let mut revision = 0;
+    let mut durable = None;
+    if train_mode {
+        if let Some(v) = value.as_ref().filter(|v| {
+            v.is_for(head, main) && v.word == VerdictWord::NotRun && v.recipe == Some(w.recipe)
+        }) {
+            return Ok(VerdictState::NotRun(
+                v.reason.clone().unwrap_or_else(|| "no reason given".into()),
+            ));
+        }
+        if let Some(e) = bus.state_get(&w.train_slot()).await? {
+            revision = e.revision;
+            let request: TrainRequest = serde_json::from_str(&e.value)
+                .map_err(|_| Error::Invalid("unreadable train build request".into()))?;
+            let cutoff =
+                chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
+            if w.matches(&request.asked) && (request.exhausted || e.created > cutoff) {
+                durable = Some(request);
+            }
+        }
+    }
+    let (builds, train_lock) = match requests {
+        Requests::Landing(builds) => (builds, None),
+        Requests::Train(Some((builds, lock))) => (Some(builds), Some(lock)),
+        Requests::Train(None) => (None, None),
+    };
+    let asked = if train_mode {
+        durable.as_ref().map(|request| request.asked.clone())
+    } else {
+        builds.and_then(|builds| builds.asked(&w))
+    };
+    let run = match &asked {
+        Some(a) => hgl_ai_build::store::run_get(bus, &a.id)
+            .await
+            .map_err(store_err)?
+            .filter(|s| {
+                !train_mode
+                    || (s.id == a.id
+                        && s.repo == w.repo
+                        && s.head.as_deref() == Some(w.head)
+                        && s.base.as_deref() == Some(w.main)
+                        && s.host == a.builder)
+            }),
+        None => None,
+    };
+    if train_mode {
+        if durable.as_ref().is_some_and(|request| request.exhausted) {
+            return Ok(VerdictState::NotRun(format!("asked {MAX_ASKS} times")));
+        }
+        if let Some(s) = run.as_ref().filter(|s| {
+            matches!(s.status, BuildStatus::NotRun | BuildStatus::Stopped)
+                && s.recipe_rev.is_none_or(|revision| revision == w.recipe)
+        }) {
+            // A builder that stopped before it could write a verdict still reports why.
+            // Re-read the key first: a judged verdict always takes precedence.
+            let (raw, again) = read(bus, &key, &w).await?;
+            return Ok(judged(&raw, &again, &w).unwrap_or_else(|| {
+                VerdictState::NotRun(s.reason.clone().unwrap_or_else(|| "no reason given".into()))
+            }));
+        }
+    }
     let Some(builds) = builds else {
         return Ok(match (running, &value) {
             (Some(v), _) => VerdictState::Building(format!(
@@ -293,8 +471,23 @@ pub async fn verdict_state(
         });
     };
     let builders = bus.builders().await?;
+    if let (Some(lock), Some(request)) = (train_lock, durable.as_mut())
+        && !request.sent
+        && let Some(builder) = builders
+            .iter()
+            .find(|b| b.label == request.asked.builder && b.state == "active" && b.reachable)
+    {
+        builds
+            .dispatch_train(bus, &w, lock, builder, &request.asked.id, true)
+            .await?;
+        request.sent = true;
+        request.save(bus, &w, lock, revision).await?;
+        return Ok(VerdictState::Building(format!(
+            "asked {} of {}",
+            request.asked.id, builder.label
+        )));
+    }
     let now = utc_now_stamp();
-    let asked = builds.asked(&w);
     // Why the build to wait for is lost, and the builder that lost it; `None` with nothing
     // to wait for.
     let lost: Option<(String, Option<String>)> = if let Some(a) = &asked {
@@ -313,9 +506,6 @@ pub async fn verdict_state(
                 v.reason.as_deref().unwrap_or("no reason given")
             )));
         }
-        let run = hgl_ai_build::store::run_get(bus, &a.id)
-            .await
-            .map_err(store_err)?;
         match run {
             Some(s) if s.status.is_final() => {
                 // The builder writes the verdict before the final run, so read it again.
@@ -324,7 +514,10 @@ pub async fn verdict_state(
                     return Ok(j);
                 }
                 match s.status {
-                    BuildStatus::NotRun | BuildStatus::Stopped => {
+                    BuildStatus::NotRun | BuildStatus::Stopped
+                        if !train_mode
+                            || s.recipe_rev.is_none_or(|revision| revision == w.recipe) =>
+                    {
                         return Ok(VerdictState::NotRun(format!(
                             "{} on {}: {}",
                             a.id,
@@ -409,6 +602,10 @@ pub async fn verdict_state(
     if let Some(a) = &asked
         && a.asks >= MAX_ASKS
     {
+        if let (Some(lock), Some(request)) = (train_lock, durable.as_mut()) {
+            request.exhausted = true;
+            request.save(bus, &w, lock, revision).await?;
+        }
         return Ok(VerdictState::NotRun(format!(
             "asked {} times; {}",
             a.asks,
@@ -416,7 +613,17 @@ pub async fn verdict_state(
         )));
     }
     Ok(
-        match builds.ask(bus, &builders, &w, not.as_deref()).await? {
+        match builds
+            .ask(
+                bus,
+                &builders,
+                &w,
+                not.as_deref(),
+                asked.as_ref().map_or(0, |a| a.asks),
+                train_lock.map(|lock| (lock, revision)),
+            )
+            .await?
+        {
             Ok(a) => VerdictState::Building(match why {
                 Some(why) => format!("{why}; asked {} of {}", a.id, a.builder),
                 None => format!("asked {} of {}", a.id, a.builder),
