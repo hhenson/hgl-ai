@@ -354,22 +354,27 @@ lease.
 `gh merge-if-clean` and `gh release watch` hold it from before the gate until
 the merge, `landed.log`, `main` and the `landed` notes are done.
 
-A merge counts only when a pull request read in the same command shows it merged as
-the landing intended (`gate::confirm_merge`): into `main`, at the head the record's
-intent named (with no record, the head asked for), with a merge commit equal to every
-one the hub claims for the pull request: the record's and each `landed.log` line's. The
-dry run reads the same claims, so it says what the run does. Anything else, another
-head, another base or another merge commit, is `BLOCKED` naming what GitHub shows and
-the hub has, never `MERGED`, with the record and `landed.log` left as they are; a head
-other than the one asked for is not adopted, and asking with the merged head finds it.
-No merge is requested while a claim disagrees: a pull request GitHub shows open with a
-merge recorded or logged is `BLOCKED` before any merge request, in the dry run as in the
-run. After a merge request the claims are read again before the merge is written: one
-that appeared meanwhile keeps the intent and blocks. No step after a merge runs without
-that confirmation (the claims are read again right before the first step), and a
-record's `merge` is written only from it. A pin landing whose claims disagree is not
-finished and the pins are not reported current over it: the source landing stays
-`PARTIAL`.
+One landing verdict decides what a landing may do (`landing::verdict`, the rules in
+crates/gh/src/landing.rs). It is made from the pull request, the landing record and
+`landed.log`, read at three points under the landing lock: on entry to each attempt (the
+dry run reads the same, so it says what the run does); right before the intent is written
+(the record and the log again); and after the merge request (the pull request, then the
+record and the log, then the write of the merge, nothing between). `I` is the head the
+record's intent names, else the head asked for; the claims are the record's merge and
+every `landed.log` line for the pull request. A failed read is `PARTIAL` only with a merge
+evidenced, else the error. A record that cannot be read, or two different merges claimed,
+is `BLOCKED` before anything GitHub shows. Merged at another head or base is `BLOCKED`.
+Merged as intended with no merge commit shown yet is `WAIT`, whatever the merge request
+said. Merged as intended with every claim naming its merge commit is confirmed: its
+record's steps are finished, or it landed earlier, or (no record, no line) it is adopted at
+the head asked for only. Not merged with a merge claimed, or closed, is `BLOCKED`. Open with
+nothing claimed: a merge may be asked for; after the request, refused is `BLOCKED` and its
+intent goes, anything else `WAIT`. Every verdict but a confirmed merge and a refusal keeps
+every record as it is, and no step after a merge runs without a confirmed one. A pin record
+whose verdict is neither confirmed nor "may merge" stops `gh pins sync` (not landed), so
+the source landing stays `PARTIAL`. A `landed.log` line written by hand between the second
+read point and the merge request cannot be excluded; the third read point then blocks with
+everything kept.
 
 Each step after the merge (`landed.log`, `main`, the `landed` notes, the comment;
 then, for `gh land`, the pins) is recorded in `landing.<repo>.<pr>` as it is done.

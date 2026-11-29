@@ -134,6 +134,11 @@ pub fn log_merge(log: &str, repo: &str, pr: u64) -> Option<String> {
     log_merges(log, repo, pr).last().map(String::from)
 }
 
+/// The merge commits of the `landed.log` lines for `repo #pr` in `log`, oldest first.
+pub fn log_merges_of(log: &str, repo: &str, pr: u64) -> Vec<String> {
+    log_merges(log, repo, pr).map(String::from).collect()
+}
+
 /// The merge commits of the `landed.log` lines for `repo #pr`, oldest first.
 fn log_merges<'a>(log: &'a str, repo: &'a str, pr: u64) -> impl Iterator<Item = &'a str> {
     let number = format!("#{pr}");
@@ -149,47 +154,6 @@ pub async fn landed(bus: &Bus, repo: &str, pr: u64, merge: Option<&str>) -> Resu
         .state_get(state::KEY_LANDED)
         .await?
         .is_some_and(|e| log_has(&e.value, repo, pr, merge)))
-}
-
-/// What the hub claims of one pull request's merge: its landing record, and the merge
-/// commit of every `landed.log` line for it. Read-only; one read serves the dry run and the
-/// run alike, so both hold GitHub to the same claims ([`crate::gate::confirm_merge`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Claims {
-    pub record: Option<Progress>,
-    pub logged: Vec<String>,
-}
-
-impl Claims {
-    /// Every merge commit claimed: the record's, then the log's.
-    pub fn merges(&self) -> Vec<String> {
-        self.record
-            .as_ref()
-            .and_then(|p| p.merge().map(String::from))
-            .into_iter()
-            .chain(self.logged.iter().cloned())
-            .collect()
-    }
-
-    /// The head a merge is held to: the record's intent when it names one, else `asked`.
-    pub fn intended<'a>(&'a self, asked: &'a str) -> &'a str {
-        self.record
-            .as_ref()
-            .map(|p| p.head.as_str())
-            .filter(|h| hgl_ai_proto::check_head(h).is_ok())
-            .unwrap_or(asked)
-    }
-}
-
-/// [`Claims`] for `repo #pr` from the hub.
-pub async fn claims(bus: &Bus, repo: &str, pr: u64) -> Result<Claims> {
-    let record = read(bus, repo, pr).await?;
-    let logged = bus
-        .state_get(state::KEY_LANDED)
-        .await?
-        .map(|e| log_merges(&e.value, repo, pr).map(String::from).collect())
-        .unwrap_or_default();
-    Ok(Claims { record, logged })
 }
 
 /// [`log_merge`] over the hub's `landed.log`.

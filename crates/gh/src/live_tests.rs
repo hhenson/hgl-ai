@@ -1242,6 +1242,8 @@ fn landing_gh(after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
             "graphql",
             "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"nodes\":[]}}}}}",
         )
+        // Open twice: the landing's entry read, then the gate's.
+        .once("pulls/7", &fixture("pr-open.json"))
         .once("pulls/7", &fixture("pr-open.json"));
     after(gh)
         .once("git/ref/heads/main", main)
@@ -3321,10 +3323,7 @@ async fn a_recorded_merge_github_does_not_show_is_not_finished() {
                 "{what}: {}",
                 l.outcome.line
             );
-            assert!(
-                l.outcome.line.contains("its landing record says merged"),
-                "{what}"
-            );
+            assert!(l.outcome.line.ends_with(" BLOCKED"), "{what}");
         }
         assert_eq!(
             crate::progress::read(&b, "alpha", 7).await.unwrap(),
@@ -3360,11 +3359,7 @@ async fn a_landed_log_line_github_does_not_show_is_not_landed() {
             "{what}: {}",
             l.outcome.line
         );
-        assert!(
-            l.outcome.line.contains("has it landed as 01e99ea5"),
-            "{}",
-            l.outcome.line
-        );
+        assert!(l.outcome.line.ends_with(" BLOCKED"), "{}", l.outcome.line);
         assert!(!l.outcome.satisfied());
     }
     // As recorded: found landed, as before.
@@ -3468,7 +3463,7 @@ async fn a_pin_record_merged_otherwise_is_not_unfinished() {
         }
         let u = crate::pins::unfinished(&gh, &s, &b).await.unwrap();
         assert!(u.landings.is_empty(), "{what}");
-        assert_eq!(u.conflicts.len(), 1, "{what}: {u:?}");
+        assert!(u.stopped.is_some(), "{what}: {u:?}");
     }
 }
 
@@ -3694,6 +3689,8 @@ struct LogRace {
     bus: Bus,
     merge: String,
     raced: std::sync::atomic::AtomicBool,
+    /// The call it writes the line at; the merge request by default.
+    trigger: &'static str,
 }
 
 impl crate::exec::Gh for LogRace {
@@ -3702,7 +3699,7 @@ impl crate::exec::Gh for LogRace {
         args: Vec<String>,
         stdin: Option<Vec<u8>>,
     ) -> crate::Result<crate::exec::Output> {
-        if args.join(" ").contains("merge-async --input")
+        if args.join(" ").contains(self.trigger)
             && !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             log_line(&self.bus, &self.merge).await;
@@ -3727,6 +3724,7 @@ async fn a_claim_written_during_the_merge_request_keeps_the_intent() {
         bus: bus(&h).await,
         merge: "c".repeat(40),
         raced: Default::default(),
+        trigger: "merge-async --input",
     };
     let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default())
         .await
@@ -3793,7 +3791,7 @@ async fn a_pin_landing_the_log_disagrees_with_keeps_the_source_partial() {
         .await
         .unwrap();
     assert!(
-        matches!(&sync, crate::pins::Synced::NotLanded(o) if o.line.contains("hgl-project#50")),
+        matches!(&sync, crate::pins::Synced::NotLanded(o) if o.line.contains("hgl-project #50")),
         "{sync:?}"
     );
     let l = land::land(
@@ -3823,4 +3821,219 @@ async fn a_pin_landing_the_log_disagrees_with_keeps_the_source_partial() {
     let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
     assert_eq!(log.lines().count(), 1, "{log}");
     assert_eq!(posts(&gh, "merge-async"), 0, "nothing merged");
+}
+
+/// hgl-ai#123, part 1, one verdict (r6 at c209b33d, probe 1; read point 2): a `landed.log`
+/// line for the pull request at another merge is written while the gate reads GitHub's
+/// comparison. Right before the intent, the record and the log are read again: BLOCKED (rule
+/// 6), no intent written, no merge request.
+#[tokio::test]
+async fn a_claim_logged_during_the_gate_stops_it_before_the_intent() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins = vec![];
+    let gh = LogRace {
+        gh: landing_gh(|g| g),
+        bus: bus(&h).await,
+        merge: "c".repeat(40),
+        raced: Default::default(),
+        trigger: "compare/",
+    };
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default())
+        .await
+        .unwrap();
+    assert!(
+        gh.raced.load(std::sync::atomic::Ordering::SeqCst),
+        "the race ran"
+    );
+    assert_eq!(
+        l.outcome.kind(),
+        crate::gate::Kind::Blocked,
+        "{}",
+        l.outcome.line
+    );
+    assert!(l.outcome.line.contains("cccccccc"), "{}", l.outcome.line);
+    assert_eq!(posts(&gh.gh, "merge-async"), 0, "no merge request");
+    assert!(
+        crate::progress::read(&b, "alpha", 7)
+            .await
+            .unwrap()
+            .is_none(),
+        "no intent"
+    );
+}
+
+/// The merged fixture with GitHub not showing its merge commit yet.
+fn merged_no_commit(f: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(f).unwrap();
+    let mut v = v;
+    v["merge_commit_sha"] = serde_json::Value::Null;
+    v.to_string()
+}
+
+/// hgl-ai#123, part 1, one verdict (r6 at c209b33d, probe 2; rule 3 through `pins sync`):
+/// the pin pull request merged at its record's head with no merge commit shown yet, the
+/// pins reading current. The sync is not Current: the source landing stays PARTIAL, both
+/// records kept.
+#[tokio::test]
+async fn a_pin_merge_with_no_commit_shown_keeps_the_source_partial() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["hgl-compiler".into()];
+    let pin_merge = "02e99ea5e46457bac035ca8a2699b6b6575b32ed";
+    let pin_head = "d".repeat(40);
+    let mut src = crate::progress::Progress::recorded(HEAD, Some(MERGE));
+    for step in [
+        crate::progress::LANDED_LOG,
+        crate::progress::MAIN,
+        crate::progress::NOTES,
+        crate::progress::COMMENT,
+    ] {
+        src.mark(step);
+    }
+    crate::progress::write(&b, "hgl-compiler", 7, &src)
+        .await
+        .unwrap();
+    crate::progress::write(
+        &b,
+        "hgl-project",
+        50,
+        &crate::progress::Progress::intent(&pin_head),
+    )
+    .await
+    .unwrap();
+    let gh = pins_current_gh(50, pin_merge);
+    for r in gh
+        .rules
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .filter(|r| r.0 == "hgl-project/pulls/50")
+    {
+        r.1.stdout = merged_no_commit(&r.1.stdout);
+    }
+    let sync = crate::pins::sync(&gh, &s, Some(&b), &crate::pins::PinOpts::default(), false)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&sync, crate::pins::Synced::NotLanded(o) if o.kind() == crate::gate::Kind::Wait),
+        "{sync:?}"
+    );
+    let l = land::land(
+        &gh,
+        &s,
+        &b,
+        "hgl-compiler",
+        7,
+        HEAD,
+        &land::LandOpts::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        l.outcome.kind(),
+        crate::gate::Kind::Partial,
+        "{}",
+        l.outcome.line
+    );
+    for (repo, n) in [("hgl-compiler", 7), ("hgl-project", 50)] {
+        assert!(
+            crate::progress::read(&b, repo, n).await.unwrap().is_some(),
+            "{repo} #{n} kept"
+        );
+    }
+}
+
+/// hgl-ai#123, part 1, one verdict (r6 at c209b33d, probe 3; rule 3 before rule 9): the
+/// merge request is refused, then the pull request reads merged at the head asked for with
+/// no merge commit shown. WAIT, the intent kept.
+#[tokio::test]
+async fn a_refused_request_then_a_merge_with_no_commit_waits() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins = vec![];
+    let gh = landing_gh(|g| g);
+    put_first(
+        &gh,
+        FakeGh::default().fail(
+            "pulls/7/merge-async",
+            "gh: Pull Request is not mergeable (HTTP 405)",
+        ),
+    );
+    for r in gh
+        .rules
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .filter(|r| r.0 == "pulls/7" && !r.2)
+    {
+        r.1.stdout = merged_no_commit(&r.1.stdout);
+    }
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        l.outcome.kind(),
+        crate::gate::Kind::Wait,
+        "{}",
+        l.outcome.line
+    );
+    assert!(l.outcome.retry);
+    let rec = crate::progress::read(&b, "alpha", 7)
+        .await
+        .unwrap()
+        .expect("the intent kept");
+    assert_eq!((rec.head.as_str(), rec.merge()), (HEAD, None));
+}
+
+/// hgl-ai#123, part 1, one verdict (r6 at c209b33d, probe 4; rules 1 and 3): with no merge
+/// commit shown, a recorded or logged commit is WAIT in the dry run and the run alike; a
+/// record and log that disagree are BLOCKED in both, whatever GitHub shows.
+#[tokio::test]
+async fn the_dry_run_and_the_run_agree_with_no_commit_shown() {
+    let other = "c".repeat(40);
+    for (what, want) in [
+        ("recorded", crate::gate::Kind::Wait),
+        ("logged", crate::gate::Kind::Wait),
+        ("record and log disagree", crate::gate::Kind::Blocked),
+    ] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        s.pins = vec![];
+        match what {
+            "recorded" => {
+                put_alpha_record(&b, &crate::progress::Progress::recorded(HEAD, Some(MERGE))).await
+            }
+            "logged" => log_line(&b, MERGE).await,
+            _ => {
+                put_alpha_record(&b, &crate::progress::Progress::recorded(HEAD, Some(MERGE))).await;
+                log_line(&b, &other).await;
+            }
+        }
+        let gh = FakeGh::default().on("pulls/7", &merged_no_commit(&fixture("pr-merged.json")));
+        let o = land::LandOpts::default();
+        let plan = land::plan(&gh, &s, Some(&b), "alpha", 7, HEAD, &o)
+            .await
+            .unwrap();
+        let run = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.outcome.kind(),
+            want,
+            "{what}: plan {}",
+            plan.outcome.line
+        );
+        assert_eq!(run.outcome.kind(), want, "{what}: run {}", run.outcome.line);
+        assert_eq!(posts(&gh, "merge-async"), 0, "{what}");
+    }
 }

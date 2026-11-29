@@ -18,6 +18,7 @@ use hgl_ai_proto::{Kind as NoteKind, Note, Seat, utc_now_stamp};
 use crate::bot::{Comment, by_note_authors, ready_signers};
 use crate::exec::{self, Gh};
 use crate::gate::{self, Kind, LandedMerge, Opts, Outcome};
+use crate::landing::{self, Found, Verdict};
 use crate::lock::{LandLock, holder};
 use crate::progress::{self, Progress};
 use crate::table::{self, TableWord, hold_active};
@@ -241,18 +242,60 @@ async fn land_locked<G: Gh>(
     o: &LandOpts,
     lock: &LandLock,
 ) -> Result<(Landing, String)> {
-    if let Some(done) = resume_recorded(gh, s, bus, repo, number, head, o, lock).await? {
-        return Ok(done);
-    }
     let deadline = Instant::now() + o.timeout;
     let gate_opts = with_deadline(s, repo, o, deadline);
-    if let Some(outcome) = wait_for_table(bus, repo, number, head, o.gate.triaged, deadline).await?
-    {
-        let after = Vec::new();
-        return Ok((Landing { outcome, after }, String::new()));
-    }
+    let mut table_read = false;
     let mut shown = String::new();
     let outcome = loop {
+        // No GitHub call while `hold` holds (ROLE-19), the entry read included.
+        if let Some(until) = wait_for_hold(bus, deadline).await? {
+            let outcome = Outcome::new(
+                Kind::Hold,
+                format!(
+                    "{repo} #{number}: hold still active at the deadline (hold until {until}) HOLD"
+                ),
+                false,
+                head,
+            );
+            let after = Vec::new();
+            return Ok((Landing { outcome, after }, String::new()));
+        }
+        // Read point 1, each attempt: what GitHub and the hub say together.
+        match landing::assess(gh, s, Some(bus), repo, number, head)
+            .await
+            .verdict
+        {
+            Verdict::Confirmed(m, found) => {
+                return confirmed(gh, s, bus, repo, number, m, found, o, lock).await;
+            }
+            Verdict::Merge => {}
+            Verdict::Unread(Error::RateLimited(m)) if Instant::now() + o.interval < deadline => {
+                eprintln!("{repo} #{number}: GitHub rate limit ({m}); trying again");
+                tokio::time::sleep(o.interval).await;
+                continue;
+            }
+            v => {
+                let out = v.outcome(repo, number, head)?;
+                if !out.retry || Instant::now() + o.interval >= deadline {
+                    break out;
+                }
+                if out.line != shown {
+                    eprintln!("{}", out.line);
+                    shown = out.line.clone();
+                }
+                tokio::time::sleep(o.interval).await;
+                continue;
+            }
+        }
+        if !table_read {
+            table_read = true;
+            if let Some(outcome) =
+                wait_for_table(bus, repo, number, head, o.gate.triaged, deadline).await?
+            {
+                let after = Vec::new();
+                return Ok((Landing { outcome, after }, String::new()));
+            }
+        }
         if let Some(until) = wait_for_hold(bus, deadline).await? {
             // The time is up under the hold: stop, and do not spend the call it defers.
             let outcome = Outcome::new(
@@ -305,114 +348,64 @@ async fn land_locked<G: Gh>(
     settle(gh, s, bus, repo, number, outcome, o, lock).await
 }
 
-/// A landing whose record holds the merge commit: an earlier attempt merged and stopped
-/// before every step after the merge was done. Finish them, without the gate. With no
-/// record and a `landed.log` line, the landing is finished (another attempt finished it
-/// while this one waited for the lock): `AlreadyMerged`, without the gate, whose table and
-/// bot limit no longer apply to it.
+/// The landing of a merge the verdict confirmed ([`landing::Found`]): its record's steps
+/// left are finished (Resumed); with no record and its `landed.log` line, it landed earlier
+/// (AlreadyMerged); with neither, merged at the head asked for, its landing is adopted.
 #[allow(clippy::too_many_arguments)]
-async fn resume_recorded<G: Gh>(
+async fn confirmed<G: Gh>(
     gh: &G,
     s: &Settings,
     bus: &Bus,
     repo: &str,
     number: u64,
-    asked: &str,
+    m: LandedMerge,
+    found: Found,
     o: &LandOpts,
     lock: &LandLock,
-) -> Result<Option<(Landing, String)>> {
-    let claims = progress::claims(bus, repo, number).await?;
-    let Some(p) = claims.record.clone() else {
-        return landed_earlier(gh, s, repo, number, asked, &claims).await;
-    };
-    // Only the intent: whether the merge happened is GitHub's to say (the gate asks).
-    let Some(recorded) = p.merge().map(String::from) else {
-        return Ok(None);
-    };
-    // The record alone is not evidence: GitHub, read now, must show that merge, and every
-    // `landed.log` line for it must agree.
-    let pr = gate::fetch_pr(gh, s, repo, number).await?;
-    let m = match gate::confirm_merge(&pr, &p.head, &claims.merges()) {
-        gate::Confirm::AsIntended(m) => m,
-        c => {
-            let line = format!(
-                "{repo} #{number}: its landing record says merged at {} as {}: {}; left BLOCKED",
-                short(&p.head),
-                short(&recorded),
-                c.why()
+) -> Result<(Landing, String)> {
+    let (line, prog) = match found {
+        Found::Recorded(p) if p.merge().is_some() => (
+            format!(
+                "{repo} #{number} was merged at {} by an earlier attempt; finishing its landing MERGED",
+                short(m.merge())
+            ),
+            Some(p),
+        ),
+        // Only the intent recorded, or nothing: merged, its landing not finished.
+        Found::Recorded(p) => (
+            format!(
+                "{repo} #{number} is merged at {} and its landing was not finished; finishing it MERGED",
+                short(m.merge())
+            ),
+            Some(p),
+        ),
+        Found::Unrecorded => (
+            format!(
+                "{repo} #{number} is merged at {} and its landing was not finished; finishing it MERGED",
+                short(m.merge())
+            ),
+            None,
+        ),
+        Found::Logged => {
+            let outcome = Outcome::landed(
+                Kind::AlreadyMerged,
+                format!(
+                    "{repo} #{number} at {} landed earlier at {} already MERGED",
+                    short(m.head()),
+                    short(m.merge())
+                ),
+                &m,
             );
-            let outcome = Outcome::new(Kind::Blocked, line, false, &p.head);
-            return Ok(Some((
-                Landing {
-                    outcome,
-                    after: Vec::new(),
-                },
-                String::new(),
-            )));
+            let after = vec![format!(
+                "landed earlier: {repo} #{number} is in {}",
+                state::KEY_LANDED
+            )];
+            return Ok((Landing { outcome, after }, String::new()));
         }
     };
-    let outcome = Outcome::landed(
-        Kind::Resumed,
-        format!(
-            "{repo} #{number} was merged at {} by an earlier attempt; finishing its landing MERGED",
-            short(m.merge())
-        ),
-        &m,
-    );
+    let outcome = Outcome::landed(Kind::Resumed, line, &m);
     eprintln!("{}", outcome.line);
-    Ok(Some(
-        finish(gh, s, bus, repo, number, outcome, o, lock, Some(p)).await?,
-    ))
-}
-
-/// A landing with no record whose `landed.log` line is there: finished, when GitHub shows
-/// that merge, at the head asked for, into `main`. Another head merged is BLOCKED, naming
-/// it: asked again with that head, it is found landed.
-async fn landed_earlier<G: Gh>(
-    gh: &G,
-    s: &Settings,
-    repo: &str,
-    number: u64,
-    asked: &str,
-    claims: &progress::Claims,
-) -> Result<Option<(Landing, String)>> {
-    let Some(logged) = claims.logged.last().cloned() else {
-        return Ok(None);
-    };
-    let pr = gate::fetch_pr(gh, s, repo, number).await?;
-    let m = match gate::confirm_merge(&pr, asked, &claims.merges()) {
-        gate::Confirm::AsIntended(m) => m,
-        c => {
-            let line = format!(
-                "{repo} #{number}: {} has it landed as {}: {} BLOCKED",
-                state::KEY_LANDED,
-                short(&logged),
-                c.why()
-            );
-            let outcome = Outcome::new(Kind::Blocked, line, false, &pr.head);
-            return Ok(Some((
-                Landing {
-                    outcome,
-                    after: Vec::new(),
-                },
-                String::new(),
-            )));
-        }
-    };
-    let outcome = Outcome::landed(
-        Kind::AlreadyMerged,
-        format!(
-            "{repo} #{number} at {} landed earlier at {} already MERGED",
-            short(m.head()),
-            short(m.merge())
-        ),
-        &m,
-    );
-    let after = vec![format!(
-        "landed earlier: {repo} #{number} is in {}",
-        state::KEY_LANDED
-    )];
-    Ok(Some((Landing { outcome, after }, String::new())))
+    finish(gh, s, bus, repo, number, outcome, o, lock, prog).await
 }
 
 /// The gate's options with the landing's `deadline`, which bounds the poll of an accepted
@@ -439,8 +432,8 @@ fn left_of(s: &Settings, repo: &str, p: Option<&Progress>, o: &LandOpts) -> Stri
     gate::left_of(p, steps(s, repo, o), &s.wrapper)
 }
 
-/// After the gate decided, under the lock: a merge's steps; a pull request found merged
-/// has its landing finished, unless `landed.log` shows it landed (and no record is left).
+/// After the gate decided, under the lock: a merge's steps (the record the gate just wrote
+/// holds the merge); anything else as it is.
 #[allow(clippy::too_many_arguments)]
 async fn settle<G: Gh>(
     gh: &G,
@@ -453,23 +446,7 @@ async fn settle<G: Gh>(
     lock: &LandLock,
 ) -> Result<(Landing, String)> {
     match outcome.kind() {
-        Kind::Merged => {
-            let p = match progress::read(bus, repo, number).await {
-                Ok(p) => p,
-                Err(e) => {
-                    let left = left_of(s, repo, None, o);
-                    return stopped(repo, number, &outcome, &left, e);
-                }
-            };
-            finish(gh, s, bus, repo, number, outcome, o, lock, p).await
-        }
-        Kind::AlreadyMerged => {
-            match settle_merged(gh, s, bus, repo, number, &outcome, o, lock).await {
-                Ok(done) => Ok(done),
-                // Merged, and what its landing has done not read.
-                Err(e) => stopped(repo, number, &outcome, "its landing is", e),
-            }
-        }
+        Kind::Merged => finish(gh, s, bus, repo, number, outcome, o, lock, None).await,
         _ => Ok((
             Landing {
                 outcome,
@@ -478,73 +455,6 @@ async fn settle<G: Gh>(
             String::new(),
         )),
     }
-}
-
-/// [`Outcome::partial`] for an `outcome` that stopped with `e` before its steps after the
-/// merge began.
-fn stopped(
-    repo: &str,
-    number: u64,
-    outcome: &Outcome,
-    left: &str,
-    e: Error,
-) -> Result<(Landing, String)> {
-    let outcome = Outcome::partial(
-        repo,
-        number,
-        outcome.head(),
-        outcome.merge_commit(),
-        left,
-        e,
-    )?;
-    Ok((
-        Landing {
-            outcome,
-            after: Vec::new(),
-        },
-        String::new(),
-    ))
-}
-
-/// [`settle`] of a pull request the gate found merged.
-#[allow(clippy::too_many_arguments)]
-async fn settle_merged<G: Gh>(
-    gh: &G,
-    s: &Settings,
-    bus: &Bus,
-    repo: &str,
-    number: u64,
-    outcome: &Outcome,
-    o: &LandOpts,
-    lock: &LandLock,
-) -> Result<(Landing, String)> {
-    // The gate confirmed it first ([`gate::confirm_merge`]: the record's intent, or else
-    // the head asked for, into `main`); only then the `landed.log` shortcut, for that merge.
-    let m = outcome.landed_merge().cloned().ok_or_else(|| {
-        Error::Invalid(format!("{repo} #{number}: merged with no confirmed merge"))
-    })?;
-    let p = progress::read(bus, repo, number).await?;
-    if p.is_none() && progress::landed(bus, repo, number, Some(m.merge())).await? {
-        let after = vec![format!(
-            "landed earlier: {repo} #{number} is in {}",
-            state::KEY_LANDED
-        )];
-        let outcome = outcome.clone();
-        return Ok((Landing { outcome, after }, String::new()));
-    }
-    // Merged as intended, and its landing not finished (an earlier attempt stopped right
-    // after the merge, or it was merged at the asked head without one): finish it now.
-    let resumed = Outcome::landed(
-        Kind::Resumed,
-        format!(
-            "{repo} #{number} is merged at {} and its landing was not finished; finishing it MERGED",
-            short(m.merge())
-        ),
-        &m,
-    );
-    eprintln!("{}", resumed.line);
-    let p = p.unwrap_or_else(|| Progress::merged(&m));
-    finish(gh, s, bus, repo, number, resumed, o, lock, Some(p)).await
 }
 
 /// One gate attempt under the landing lock (`gh merge-if-clean`), and after a merge the same
@@ -584,9 +494,14 @@ pub(crate) async fn merge_locked<G: Gh>(
         ..o.clone()
     };
     let (Landing { outcome, mut after }, _) =
-        match resume_recorded(gh, s, bus, repo, number, head, o, lock).await? {
-            Some(done) => done,
-            None => {
+        match landing::assess(gh, s, Some(bus), repo, number, head)
+            .await
+            .verdict
+        {
+            Verdict::Confirmed(m, found) => {
+                confirmed(gh, s, bus, repo, number, m, found, o, lock).await?
+            }
+            Verdict::Merge => {
                 let gate_opts = with_deadline(s, repo, o, Instant::now() + o.timeout);
                 let outcome = gate::evaluate(
                     gh,
@@ -603,6 +518,13 @@ pub(crate) async fn merge_locked<G: Gh>(
                 .await?;
                 settle(gh, s, bus, repo, number, outcome, o, lock).await?
             }
+            v => (
+                Landing {
+                    outcome: v.outcome(repo, number, head)?,
+                    after: Vec::new(),
+                },
+                String::new(),
+            ),
         };
     if outcome.is_landed() {
         if s.pin_sources().contains(&repo) {
@@ -639,40 +561,6 @@ async fn finish<G: Gh>(
         )));
     };
     let merge = m.merge().to_string();
-    // The hub's claims must agree with the merge before any step: another merge logged or
-    // recorded for this pull request is BLOCKED, the record and the log kept as they are.
-    let claims = match progress::claims(bus, repo, number).await {
-        Ok(c) => c,
-        Err(e) => {
-            let left = left_of(s, repo, prog.as_ref(), o);
-            return stopped(repo, number, &outcome, &left, e);
-        }
-    };
-    let other: Vec<String> = claims
-        .merges()
-        .into_iter()
-        .filter(|c| !c.eq_ignore_ascii_case(&merge))
-        .collect();
-    if !other.is_empty() {
-        let line = format!(
-            "{repo} #{number} is merged at {} as {}, but the hub has it as {}; left BLOCKED",
-            short(m.head()),
-            short(&merge),
-            other
-                .iter()
-                .map(|o| short(o))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        let outcome = Outcome::new(Kind::Blocked, line, false, m.head());
-        return Ok((
-            Landing {
-                outcome,
-                after: Vec::new(),
-            },
-            String::new(),
-        ));
-    }
     let mut p = prog.unwrap_or_else(|| Progress::merged(&m));
     let mut after = Vec::new();
     match after_merge(
@@ -871,39 +759,49 @@ pub async fn plan<G: Gh>(
     head: &str,
     o: &LandOpts,
 ) -> Result<Landing> {
-    let outcome =
-        gate::evaluate(gh, s, bus, repo, number, head, &o.gate, false, None, None).await?;
+    // The verdict the run would have on entry, then (on MERGE) the gate's dry run.
     let mut after = Vec::new();
-    if outcome.kind() == Kind::AlreadyMerged
-        && let Some(b) = bus
+    let outcome = match landing::assess(gh, s, bus, repo, number, head)
+        .await
+        .verdict
     {
-        let p = progress::read(b, repo, number).await?;
-        if p.is_none() && progress::landed(b, repo, number, None).await? {
-            after.push(format!(
-                "landed earlier: {repo} #{number} is in {}",
-                state::KEY_LANDED
-            ));
-        } else {
-            let done = p.map(|p| p.done).unwrap_or_default();
-            let left: Vec<&str> = [
-                progress::LANDED_LOG,
-                progress::MAIN,
-                progress::NOTES,
-                progress::COMMENT,
-            ]
-            .into_iter()
-            .filter(|s| !done.iter().any(|d| d == s))
-            .collect();
-            after.push(format!(
-                "would finish its landing: {}",
-                if left.is_empty() {
-                    "nothing left but the record".to_string()
-                } else {
-                    left.join(", ")
-                }
-            ));
+        Verdict::Merge => {
+            gate::evaluate(gh, s, bus, repo, number, head, &o.gate, false, None, None).await?
         }
-    }
+        Verdict::Confirmed(m, found) => {
+            match &found {
+                Found::Logged => after.push(format!(
+                    "landed earlier: {repo} #{number} is in {}",
+                    state::KEY_LANDED
+                )),
+                Found::Recorded(_) | Found::Unrecorded => {
+                    let done = match &found {
+                        Found::Recorded(p) => p.done.clone(),
+                        _ => Vec::new(),
+                    };
+                    let left: Vec<&str> = [
+                        progress::LANDED_LOG,
+                        progress::MAIN,
+                        progress::NOTES,
+                        progress::COMMENT,
+                    ]
+                    .into_iter()
+                    .filter(|s| !done.iter().any(|d| d == s))
+                    .collect();
+                    after.push(format!(
+                        "would finish its landing: {}",
+                        if left.is_empty() {
+                            "nothing left but the record".to_string()
+                        } else {
+                            left.join(", ")
+                        }
+                    ));
+                }
+            }
+            Verdict::Confirmed(m, found).outcome(repo, number, head)?
+        }
+        v => v.outcome(repo, number, head)?,
+    };
     if outcome.kind() == Kind::WouldMerge {
         let pr = gate::fetch_pr(gh, s, repo, number).await?;
         let issue = o

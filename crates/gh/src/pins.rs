@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use crate::exec::{self, Gh};
 use crate::gate::{self, Kind, Outcome};
 use crate::land::{self, LandOpts};
+use crate::landing::{self, Found, Verdict};
 use crate::progress;
 use crate::{Error, Result, Settings, invalid, short};
 
@@ -251,19 +252,11 @@ pub async fn sync<G: Gh>(
     let mut resumed = None;
     if let Some(b) = bus {
         let u = unfinished(gh, s, b).await?;
-        // A pin landing whose claims and GitHub disagree is not finished, and the pins are
-        // not taken for current over it: the source landing stays PARTIAL, all kept.
-        if !u.conflicts.is_empty() {
-            let line = format!(
-                "pin landing not reconciled: {} BLOCKED",
-                u.conflicts.join("; ")
-            );
-            return Ok(Synced::NotLanded(Outcome::new(
-                Kind::Blocked,
-                line,
-                false,
-                "",
-            )));
+        // A pin landing whose verdict is neither CONFIRMED nor MERGE (WAIT, BLOCKED, PARTIAL)
+        // is not finished, and the pins are not taken for current over it: the source
+        // landing stays PARTIAL, every record kept.
+        if let Some(o) = u.stopped {
+            return Ok(Synced::NotLanded(o));
         }
         for (n, head) in u.landings {
             if dry_run {
@@ -434,18 +427,19 @@ fn land_opts(o: &PinOpts, what: Option<String>) -> LandOpts {
     }
 }
 
-/// [`unfinished`]: the pin landings to finish, and those whose claims and GitHub disagree.
-#[derive(Debug, Default, PartialEq, Eq)]
+/// [`unfinished`]: the pin landings to finish, and the outcome of the first pin record whose
+/// verdict stops the sync.
+#[derive(Debug, Default)]
 pub(crate) struct Unfinished {
     pub landings: Vec<(u64, String)>,
-    pub conflicts: Vec<String>,
+    pub stopped: Option<Outcome>,
 }
 
-/// The wrapper's pin pull requests with a landing record that are merged and not finished,
-/// as (number, head): a record with the merge commit, or only the intent of a pull request
-/// GitHub shows merged. An intent whose pull request is not merged is left to the sync
-/// itself; any other wrapper pull request's landing to its own command, which knows its
-/// notes and comment.
+/// Each of the wrapper's landing records on a pin branch, by its verdict
+/// ([`landing::assess`]): CONFIRMED with its record is a pin landing to finish, as (number,
+/// head); MERGE (a sync in flight, nothing merged) lets the sync go on; any other verdict
+/// stops it. A failed read is the error. Any other wrapper pull request's landing is left to
+/// its own command, which knows its notes and comment.
 pub(crate) async fn unfinished<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Unfinished> {
     let prefix = progress::key(&s.wrapper, 0);
     let prefix = prefix.trim_end_matches('0');
@@ -454,24 +448,31 @@ pub(crate) async fn unfinished<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result
         let Some(n) = key.strip_prefix(prefix).and_then(|n| n.parse::<u64>().ok()) else {
             continue;
         };
+        // The head its record names, as the head asked for: the verdict reads the record
+        // itself.
         let Some(p) = progress::read(bus, &s.wrapper, n).await? else {
             continue;
         };
-        let pr = gate::fetch_pr(gh, s, &s.wrapper, n).await?;
-        if !is_pin_branch(s, &pr.branch) {
+        let a = landing::assess(gh, s, Some(bus), &s.wrapper, n, &p.head).await;
+        if a.pr
+            .as_ref()
+            .is_some_and(|pr| !is_pin_branch(s, &pr.branch))
+        {
             continue;
         }
-        // Merged as its record intended (its head into `main`, the merge recorded if any):
-        // anything else is no pin landing to finish.
-        let claims = progress::claims(bus, &s.wrapper, n).await?;
-        match gate::confirm_merge(&pr, &p.head, &claims.merges()) {
-            gate::Confirm::AsIntended(m) => out.landings.push((n, m.head().to_string())),
-            gate::Confirm::Disagrees(why) => {
-                out.conflicts.push(format!("{}#{n}: {why}", s.wrapper))
+        match a.verdict {
+            Verdict::Confirmed(m, Found::Recorded(_)) => {
+                out.landings.push((n, m.head().to_string()))
             }
-            // Not merged yet (the intent of a sync in flight), or its merge commit not shown:
-            // the sync itself, or a later one.
-            gate::Confirm::NotMerged | gate::Confirm::Pending => {}
+            // Its record gone meanwhile: finished by another sync.
+            Verdict::Confirmed(..) => {}
+            Verdict::Merge => {}
+            Verdict::Unread(e) => return Err(e),
+            v => {
+                if out.stopped.is_none() {
+                    out.stopped = Some(v.outcome(&s.wrapper, n, &p.head)?);
+                }
+            }
         }
     }
     Ok(out)
