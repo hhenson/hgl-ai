@@ -2217,6 +2217,7 @@ mod tests {
             runtime: hgl_ai_proto::Runtime::Codex,
             family: hgl_ai_proto::Family::Gpt,
             model: String::new(),
+            effort: None,
             turn: Some(hgl_ai_proto::SeatTurn {
                 task: None,
                 review: false,

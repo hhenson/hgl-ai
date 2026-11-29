@@ -46,6 +46,9 @@ pub struct SeatRecord {
     pub runtime: Runtime,
     pub family: Family,
     pub model: String,
+    /// Reasoning effort of the active binding, absent when unset or from older bridges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// The turn the seat runs now; absent when it runs none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<SeatTurn>,
