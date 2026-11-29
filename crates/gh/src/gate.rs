@@ -1526,6 +1526,28 @@ async fn fill<G: Gh>(
     Ok(())
 }
 
+/// The landing record written (`None`: deleted), fenced by the landing lock
+/// ([`LandLock::record_write`]). Without the hub nothing is recorded (a dry run); with it,
+/// never without the lock.
+async fn record(
+    bus: Option<&Bus>,
+    lock: Option<&LandLock>,
+    repo: &str,
+    number: u64,
+    p: Option<&Progress>,
+) -> Result<()> {
+    match (bus, lock) {
+        (None, _) => Ok(()),
+        (Some(b), Some(l)) => match p {
+            Some(p) => progress::write(b, l, repo, number, p).await,
+            None => progress::delete(b, l, repo, number).await,
+        },
+        (Some(_), None) => Err(Error::Invalid(format!(
+            "{repo} #{number}: a landing record is written only under the landing lock"
+        ))),
+    }
+}
+
 /// Run the gate on `repo#number` for the head `asked`, deciding on `pr`: the pull request
 /// read the landing's verdict was MERGE on ([`landing::assess`]), not a read of its own, so
 /// a merge between two reads never reaches the gate. With `act`, bring the branch up to
@@ -1617,9 +1639,7 @@ pub async fn evaluate<G: Gh>(
                         v => return v.outcome(repo, number, &f.pr.head),
                     }
                     // The intent first: a failure from here on leaves a record a retry resumes.
-                    if let Some(b) = bus {
-                        progress::write(b, repo, number, &Progress::intent(&f.pr.head)).await?;
-                    }
+                    record(bus, lock, repo, number, Some(&Progress::intent(&f.pr.head))).await?;
                     // The lease as it is now, just confirmed: not as it was when the landing
                     // began.
                     let lease = match (lock, bus) {
@@ -1654,9 +1674,8 @@ pub async fn evaluate<G: Gh>(
                     }
                     match landing::assess_read(bus, repo, number, &f.pr.head, after, put).await {
                         Landing::Confirmed(m, _) => {
-                            if let Some(b) = bus
-                                && let Err(e) =
-                                    progress::write(b, repo, number, &Progress::merged(&m)).await
+                            if let Err(e) =
+                                record(bus, lock, repo, number, Some(&Progress::merged(&m))).await
                             {
                                 let left = left_of(None, opts.after, &s.wrapper);
                                 // The head GitHub shows merged, not the one asked for: a
@@ -1677,13 +1696,11 @@ pub async fn evaluate<G: Gh>(
                             ))
                         }
                         // Refused, still open, nothing claimed: nothing can merge from it, so
-                        // its intent goes; the outcome is the verdict's.
+                        // its intent goes; the outcome is the verdict's. A delete that fails
+                        // (a lost fence, the hub) is the error: the intent stays, and the
+                        // caller is told (r6's finding 7 on #254).
                         v @ Landing::Refused(_) => {
-                            if let Some(b) = bus
-                                && let Err(e) = progress::delete(b, repo, number).await
-                            {
-                                eprintln!("{repo} #{number}: removing the landing record: {e}");
-                            }
+                            record(bus, lock, repo, number, None).await?;
                             v.outcome(repo, number, &f.pr.head)
                         }
                         // Every other verdict keeps the intent: WAIT, BLOCKED, PARTIAL, the

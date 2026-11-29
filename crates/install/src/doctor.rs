@@ -250,6 +250,9 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             ),
             Ok(_) => Check::ok("hub", format!("{} (stream and buckets present)", c.hub.url)),
         });
+        if reached && let Ok(v) = hub.server_version(&health_cfg).await {
+            out.push(hub_version_check(&v));
+        }
         let slack = (c
             .server
             .as_ref()
@@ -992,6 +995,25 @@ fn bridge_running_detail(
         }
     }
     detail
+}
+
+/// `hub version`: landings fence their records only on nats-server 2.11.7 or later
+/// ([`hgl_ai_bus::FENCE_MIN_SERVER`]); below it a landing does not start, and the hub must
+/// never be taken below it while landings run (docs/protocol.md §8).
+fn hub_version_check(version: &str) -> Check {
+    let shown: String = version.chars().take(40).collect();
+    let (a, b, c) = hgl_ai_bus::FENCE_MIN_SERVER;
+    if hgl_ai_bus::fence_supported(version) {
+        Check::ok("hub version", format!("nats-server {shown}"))
+    } else {
+        Check::fail(
+            "hub version",
+            format!(
+                "nats-server {shown} is below {a}.{b}.{c}: landings cannot fence their records"
+            ),
+            format!("upgrade nats-server to {a}.{b}.{c} or later, with no landing running"),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -2673,5 +2695,32 @@ mod tests {
         let h = cs.iter().find(|c| c.name == "hub").unwrap();
         assert_eq!(h.level, Level::Fail);
         assert!(h.detail.contains("unreachable"));
+        assert!(cs.iter().all(|c| c.name != "hub version"));
+    }
+
+    /// The controller's ruling on #254 (r6 at a29ab713): doctor reports a hub below the
+    /// fence's floor, nats-server 2.11.7.
+    #[tokio::test]
+    async fn a_hub_below_the_fence_floor_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        for (version, level) in [
+            ("2.15.3", Level::Ok),
+            ("2.11.8-RC.1", Level::Ok),
+            ("2.11.7+build-1", Level::Ok),
+            ("2.11.7", Level::Ok),
+            ("2.11.7-RC.1", Level::Fail),
+            ("2.11.6", Level::Fail),
+            ("2.10.29", Level::Fail),
+        ] {
+            let hub = FakeHub {
+                version: version.into(),
+                ..FakeHub::up()
+            };
+            let cs = run(&f, &hub).await;
+            let v = cs.iter().find(|c| c.name == "hub version").unwrap();
+            assert_eq!(v.level, level, "{version}: {v:?}");
+            assert!(v.detail.contains(version), "{v:?}");
+        }
     }
 }

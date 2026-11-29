@@ -79,6 +79,74 @@ pub async fn append_bounded(bus: &Bus, key: &str, line: &str, keep: usize) -> Re
     Ok(())
 }
 
+/// Append `line` to `key` and trim it to its newest `keep` lines in one compare-and-set,
+/// unless `present` says the value already holds it (then nothing is written). A conflict
+/// goes back to the read and recomputes from it; no value is kept across one (the fencing
+/// design's retry rule 3). Returns whether this call wrote the line.
+pub async fn append_once(
+    bus: &Bus,
+    key: &str,
+    line: &str,
+    keep: usize,
+    present: impl Fn(&str) -> bool,
+) -> Result<bool> {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    let mut last = None;
+    for attempt in 0..ATTEMPTS {
+        let (value, rev) = match bus.state_get(key).await? {
+            Some(e) => (e.value, e.revision),
+            None => (String::new(), 0),
+        };
+        if present(&value) {
+            return Ok(false);
+        }
+        let mut next = value;
+        if !next.is_empty() && !next.ends_with('\n') {
+            next.push('\n');
+        }
+        next.push_str(line);
+        next.push('\n');
+        let next = newest_lines(&next, keep).unwrap_or(next);
+        match bus.state_update(key, &next, rev).await {
+            Ok(_) => return Ok(true),
+            Err(e @ BusError::Conflict { .. }) => {
+                last = Some(e);
+                tokio::time::sleep(backoff(attempt)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(last.expect("at least one attempt").into())
+}
+
+/// Set `key` to a value read after the revision it replaces: the revision read first (the
+/// key's newest message, a delete marker included: [`Bus::state_last`]), then `read`
+/// (GitHub), then a strict compare-and-set at that revision ([`Bus::state_replace`]; an
+/// absent key is not read again at the write, r6's finding 9 on #254). Every value written
+/// comes from a reading that began after the value it replaces was written, so an older
+/// reading never overwrites a newer one (the design's rule for `main`). A conflict reads
+/// both again.
+pub async fn put_fresh<F, Fut>(bus: &Bus, key: &str, read: F) -> Result<u64>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let mut last = None;
+    for attempt in 0..ATTEMPTS {
+        let (_, rev) = bus.state_last(key).await?;
+        let value = read().await?;
+        match bus.state_replace(key, &value, rev).await {
+            Ok(r) => return Ok(r),
+            Err(e @ BusError::Conflict { .. }) => {
+                last = Some(e);
+                tokio::time::sleep(backoff(attempt)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(last.expect("at least one attempt").into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

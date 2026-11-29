@@ -13,19 +13,57 @@ impl Bus {
         check_state_key(key)?;
         let store = self.store(&self.state, KV_STATE).await?;
         match live_entry(store, key).await? {
-            Some(e) => {
-                check_value_size(key, e.value.len())?;
-                let value = String::from_utf8(e.value.to_vec())
-                    .map_err(|_| BusError::Nats(format!("state {key} is not UTF-8")))?;
-                Ok(Some(StateEntry {
-                    value,
-                    revision: e.revision,
-                    created: e.created.unix_timestamp(),
-                    created_nanos: e.created.unix_timestamp_nanos(),
-                }))
-            }
+            Some(e) => Ok(Some(state_entry(key, e)?)),
             None => Ok(None),
         }
+    }
+
+    /// `key`'s live value, if any, and the sequence of its newest message, a delete or
+    /// purge marker included (0: no message at all): the revision [`Bus::state_replace`]
+    /// asserts. Unlike [`Bus::state_get`], a deleted key keeps its revision.
+    pub async fn state_last(&self, key: &str) -> Result<(Option<StateEntry>, u64)> {
+        check_state_key(key)?;
+        let store = self.store(&self.state, KV_STATE).await?;
+        let entry = store
+            .entry(key)
+            .await
+            .map_err(|e| nats(&format!("reading {key}"), e))?;
+        match entry {
+            None => Ok((None, 0)),
+            Some(e) if e.operation == kv::Operation::Put => {
+                let rev = e.revision;
+                Ok((Some(state_entry(key, e)?), rev))
+            }
+            Some(e) => Ok((None, e.revision)),
+        }
+    }
+
+    /// Write `value` to `key` only if the newest message of the key is still `revision`
+    /// ([`Bus::state_last`]): a delete marker is a message, and `0` means none at all. A
+    /// strict compare-and-set: unlike [`Bus::state_update`] at 0, nothing is read again,
+    /// so a write made after `revision` was read always conflicts. Returns the new revision.
+    pub async fn state_replace(&self, key: &str, value: &str, revision: u64) -> Result<u64> {
+        check_state_key(key)?;
+        if value.is_empty() {
+            return Err(BusError::Nats(format!(
+                "state {key}: an empty value deletes; nothing to replace it with"
+            )));
+        }
+        check_value_size(key, value.len())?;
+        let store = self.store(&self.state, KV_STATE).await?;
+        self.guarded(&self.kv_subject(KV_STATE, key), async {
+            store
+                .update(key, value.as_bytes().to_vec().into(), revision)
+                .await
+                .map_err(|e| match e.kind() {
+                    kv::UpdateErrorKind::WrongLastRevision => BusError::Conflict {
+                        key: key.to_string(),
+                        expected: revision,
+                    },
+                    _ => nats(&format!("writing state {key}"), e),
+                })
+        })
+        .await
     }
 
     /// Put `value` whatever the key holds; an empty value deletes the key (§8).
@@ -161,4 +199,17 @@ impl Bus {
         let store = self.store(&self.state, KV_STATE).await?;
         keys(self, store, |key| key.starts_with(prefix)).await
     }
+}
+
+/// A live `HGL_STATE` entry, decoded.
+fn state_entry(key: &str, e: kv::Entry) -> Result<StateEntry> {
+    check_value_size(key, e.value.len())?;
+    let value = String::from_utf8(e.value.to_vec())
+        .map_err(|_| BusError::Nats(format!("state {key} is not UTF-8")))?;
+    Ok(StateEntry {
+        value,
+        revision: e.revision,
+        created: e.created.unix_timestamp(),
+        created_nanos: e.created.unix_timestamp_nanos(),
+    })
 }
