@@ -100,18 +100,18 @@ fn comment_metrics(
             continue;
         };
         if bot::is_note_author(&comment.author, &s.note_authors)
-            && let Some((kind, Some(_))) = comment
+            && let Some(header) = comment
                 .body
                 .lines()
                 .next()
                 .map(str::trim)
                 .and_then(bot::note_header)
         {
-            match kind {
-                NoteState::Ready => {
+            match header {
+                (NoteState::Ready, Some(_)) => {
                     ready_at = Some(ready_at.map_or(at, |first: DateTime<Utc>| first.min(at)))
                 }
-                NoteState::Sendback => record.rounds += 1,
+                (NoteState::Sendback, _) => record.rounds += 1,
                 _ => {}
             }
         }
@@ -221,7 +221,12 @@ mod tests {
             comment(
                 "foreign",
                 "2026-01-01T03:10:00Z",
-                "[claude] Sent back at 12345678",
+                "[claude] Sent back: foreign findings",
+            ),
+            comment(
+                "octo",
+                "2026-01-01T03:30:00Z",
+                "[codex] Ready: awaiting review",
             ),
             comment(
                 "octo",
@@ -235,8 +240,13 @@ mod tests {
             ),
             comment(
                 "octo",
+                "2026-01-01T04:45:00Z",
+                "[claude] Sent back: two findings",
+            ),
+            comment(
+                "octo",
                 "2026-01-01T05:10:00Z",
-                "[claude] Sent back at 12345678",
+                "[claude] Sent back: after merge",
             ),
             comment(
                 "foreign",
@@ -263,7 +273,7 @@ mod tests {
             record,
             ReviewRecord {
                 tier: Some(3),
-                rounds: 1,
+                rounds: 2,
                 ready_to_landed: Some(3600),
                 bot_rounds: 2,
                 ..ReviewRecord::default()

@@ -68,7 +68,7 @@ async fn review_record_survives_a_landing_retry() {
     }));
     comments.push(serde_json::json!({
         "user":{"login":"octo"}, "created_at": (at - chrono::Duration::minutes(1)).to_rfc3339(),
-        "body": format!("[claude] Sent back: alpha#7 at {}", &receipt.head[..8])
+        "body": "[claude] Sent back: two findings"
     }));
     let gh = FakeGh::default()
         .on("pulls/7/reviews", "[]")
