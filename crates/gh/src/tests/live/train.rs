@@ -1,5 +1,275 @@
 use super::*;
 use crate::train;
+use hgl_ai_proto::build::{BuilderRecord, Platform, builder_inbox};
+
+async fn parked_builder(r: &GateRig) -> BuilderRecord {
+    let builder = BuilderRecord {
+        label: "parked".into(),
+        inbox: builder_inbox("parked").unwrap(),
+        platform: Platform::current().unwrap(),
+        arch: String::new(),
+        executor: "local".into(),
+        proxy: None,
+        reachable: true,
+        reason: None,
+        state: "active".into(),
+        slots: 1,
+        busy: 1,
+        free_gb: None,
+        toolchains: Default::default(),
+        updated_at: hgl_ai_proto::utc_now_stamp(),
+    };
+    r.b.builder_put(&builder).await.unwrap();
+    builder
+}
+
+#[tokio::test]
+async fn train_build_request_recovers_each_interrupted_dispatch() {
+    use crate::builds::{Requests, VerdictState, verdict_state_with};
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{BUILD_VERSION, reply_seat, run_key};
+    use serde_json::json;
+
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let b = &r.b;
+    let other = bus(&r.h).await;
+    let builder = parked_builder(&r).await;
+    let slot = format!("train.build.demo.7.{}", r.name);
+    let check = async |bus: &Bus| {
+        let lock = LandLock::acquire(bus, "demo", "resume", Duration::ZERO)
+            .await
+            .unwrap();
+        let outcome = verdict_state_with(
+            Some(bus),
+            Requests::Train(Some((&controller_builds(), &lock))),
+            "demo",
+            7,
+            r.name,
+            &r.head,
+            &r.m1,
+        )
+        .await
+        .unwrap();
+        lock.release().await;
+        outcome
+    };
+
+    // Each recipe gives a fresh pair. Stop after the intent, after the queued
+    // summary, and after publishing the note but before marking it sent.
+    for written in 0..=2 {
+        let (_, recipe) = store::recipe_put(b, &format!("{GATE_RECIPE}# {written}\n"), None)
+            .await
+            .unwrap();
+        let id = format!("20261129-120000-{written:06x}");
+        let lock = LandLock::acquire(b, "demo", "interrupted", Duration::ZERO)
+            .await
+            .unwrap();
+        let intent = json!({
+            "asked": {"head": r.head, "main": r.m1, "recipe": recipe,
+                      "id": id, "builder": builder.label, "asks": 1},
+            "sent": false
+        });
+        b.state_put(&slot, &intent.to_string()).await.unwrap();
+        let job = BuildJob {
+            v: BUILD_VERSION,
+            id: id.clone(),
+            repo: "demo".into(),
+            head: r.head.clone(),
+            base: Some(r.m1.clone()),
+            issue: 7,
+            steps: None,
+            recipe_rev: None,
+            keep_going: false,
+            verdict: Some(r.name.into()),
+            reply_to: reply_seat(&id).unwrap(),
+            notify: None,
+            requester: "controller".into(),
+        };
+        if written >= 1 {
+            store::run_put(b, &request::queued(&job, &builder))
+                .await
+                .unwrap();
+        }
+        let summary = b.build_get(&run_key(&id)).await.unwrap();
+        if written == 2 {
+            let note = request::note(Seat::new("controller").unwrap(), &builder, &job).unwrap();
+            b.send_with_id(&note, &format!("train-build-{id}"))
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            LandLock::acquire(&other, "demo", "racing pass", Duration::ZERO).await,
+            Err(Error::Locked(_))
+        ));
+        lock.release().await;
+
+        for bus in [&other, b, &other, b] {
+            assert_eq!(
+                check(bus).await,
+                VerdictState::Building(format!("asked {id} of parked"))
+            );
+        }
+        let saved = b.build_get(&run_key(&id)).await.unwrap().unwrap();
+        if let Some(before) = summary {
+            assert_eq!(
+                saved.revision, before.revision,
+                "queued summary was rewritten"
+            );
+        }
+        let jobs = b
+            .read_notes(std::slice::from_ref(&builder.inbox), 1, 10, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), written + 1);
+        assert_eq!(
+            store::runs(b, None, false, 10).await.unwrap().len(),
+            written + 1
+        );
+    }
+
+    // An early refusal can leave a final summary without a verdict.
+    let mut run = store::run_get(b, "20261129-120000-000002")
+        .await
+        .unwrap()
+        .unwrap();
+    run.status = hgl_ai_proto::build::BuildStatus::NotRun;
+    run.reason = Some("builder cannot write verdicts".into());
+    store::run_put(b, &run).await.unwrap();
+    assert_eq!(
+        verdict_state_with(
+            Some(&other),
+            Requests::Train(None),
+            "demo",
+            7,
+            r.name,
+            &r.head,
+            &r.m1
+        )
+        .await
+        .unwrap(),
+        VerdictState::NotRun("builder cannot write verdicts".into())
+    );
+}
+
+#[tokio::test]
+async fn train_removes_car_with_stored_not_run_after_restart() {
+    use serde_json::{Value, json};
+
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    parked_builder(&r).await;
+    let mut s = without_receipts(settings(), &["demo"]);
+    s.repos = vec!["demo".into()];
+    let rules = s.gates.get_mut("demo").unwrap();
+    rules.train = true;
+    rules.verdicts = vec![r.name.into()];
+    let lock = LandLock::acquire(&r.b, "demo", "first pass", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&r.b, "demo").await.unwrap();
+    for pr in [7, 8] {
+        snap.train.cars.push(train::Car {
+            pr,
+            own: r.head.clone(),
+            head: r.head.clone(),
+            ready_at: "20261129T000000Z".into(),
+            ahead: None,
+            merge: None,
+            asked: None,
+            asked_at: None,
+            review_asked: None,
+            rebuild: false,
+            unproven: false,
+            tool_merges: vec![],
+        });
+    }
+    train::write(&r.b, "demo", &lock, &mut snap).await.unwrap();
+    r.b.verdict_put(
+        &r.key(&r.head, &r.m1).await,
+        &format!(
+            "{} {} not-run 20261129-120000-aaaaaa parked r{} untrusted build error",
+            r.head,
+            r.m1,
+            r.rev().await
+        ),
+    )
+    .await
+    .unwrap();
+    lock.release().await;
+
+    let pr = |number| {
+        json!({
+            "number": number, "state": "open", "merged": false, "merge_commit_sha": null,
+            "mergeable": true, "mergeable_state": "clean",
+            "head": {"sha": r.head, "ref": "feature", "repo": {"full_name": s.full("demo")}},
+            "base": {"ref": "main"}, "draft": false
+        })
+        .to_string()
+    };
+    let reviewed = fixture("comments-clean.json").replace(HEAD, &r.head);
+    let mut posted: Vec<Value> = serde_json::from_str(&reviewed).unwrap();
+    posted.push(json!({
+        "user":{"login":"octo"},
+        "body":format!("[{}] Train: demo#7 at {} gate blocked\n", s.controller_runtime, r.head)
+    }));
+    let mut gh = FakeGh::default()
+        .on(
+            "pullRequest(number:",
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+        )
+        .on(
+            "api graphql",
+            r#"{"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"nodes":[]}}}}"#,
+        )
+        .on("pulls/7", &pr(7))
+        .on("pulls/8", &pr(8))
+        .on(
+            "git/ref/heads/main",
+            &json!({"object":{"sha":r.m1}}).to_string(),
+        )
+        .on("compare/", r#"{"ahead_by":0}"#)
+        .on("/check-runs?", r#"{"check_runs":[]}"#)
+        .on("/status?", r#"{"statuses":[]}"#);
+    for _ in 0..4 {
+        gh = gh.once("issues/7/comments?", &reviewed);
+    }
+    let gh = gh
+        .on("issues/7/comments?", &json!(posted).to_string())
+        .on("issues/8/comments?", &reviewed)
+        .on("-X POST", "{}");
+    let origin = r.seed.parent().unwrap().join("origin.git");
+    let other = bus(&r.h).await;
+    let lines = train::step(
+        &gh,
+        &s,
+        &other,
+        "demo",
+        origin.to_str().unwrap(),
+        false,
+        Some(&controller_builds()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(lines, ["#7: left after gate failure"]);
+    let resumed = train::read(&other, "demo").await.unwrap().train;
+    assert!(resumed.pending.is_none());
+    assert_eq!(resumed.left[0].pr, 7);
+    assert_eq!(resumed.cars.len(), 1);
+    assert_eq!(resumed.cars[0].pr, 8);
+    assert!(resumed.cars[0].rebuild);
+    assert!(
+        hgl_ai_build::store::runs(&other, None, false, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let calls = gh.calls();
+    assert_eq!(calls.iter().filter(|c| c.contains("-X POST")).count(), 1);
+    assert!(!calls.iter().any(|c| c.contains("untrusted build error")));
+}
 
 /// Build each Ready head onto its own proposed main, then rebuild admitted cars
 /// when the recipe changes. The second branch needs a file from the first.

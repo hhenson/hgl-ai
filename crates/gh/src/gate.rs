@@ -37,6 +37,7 @@ use hgl_ai_proto::{Family, Kind as NoteKind, ReviewReceipt, Verdict};
 use serde_json::Value;
 
 use crate::bot::{BotView, Comment, Review};
+use crate::builds::Requests;
 pub use crate::builds::{GateBuilds, VerdictState};
 use crate::exec::{self, Gh};
 use crate::landing::{self, Put, Verdict as Landing};
@@ -804,13 +805,18 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             );
         }
         if !rules.verdicts.is_empty()
-            && need!(f.verdicts, Need::Verdicts)
-                .iter()
-                .any(|(_, v)| matches!(v, VerdictState::Fail(_)))
+            && let Some(reason) =
+                need!(f.verdicts, Need::Verdicts)
+                    .iter()
+                    .find_map(|(_, v)| match v {
+                        VerdictState::Fail(_) => Some("failed"),
+                        VerdictState::NotRun(_) => Some("did not run"),
+                        _ => None,
+                    })
         {
             return done(
                 Kind::Blocked,
-                format!("{prefix} local build failed BLOCKED"),
+                format!("{prefix} local build {reason} BLOCKED"),
                 false,
             );
         }
@@ -1400,7 +1406,7 @@ async fn fill<G: Gh>(
     f: &mut Facts,
     need: Need,
     issue: u64,
-    builds: Option<&GateBuilds>,
+    requests: Requests<'_>,
 ) -> Result<()> {
     let r = s.full(repo);
     let n = f.pr.number;
@@ -1460,7 +1466,8 @@ async fn fill<G: Gh>(
             let mut out = Vec::new();
             for name in &s.gate_rules(repo).verdicts {
                 let st =
-                    crate::builds::verdict_state(bus, builds, repo, n, name, &head, main).await?;
+                    crate::builds::verdict_state_with(bus, requests, repo, n, name, &head, main)
+                        .await?;
                 out.push((name.clone(), st));
             }
             f.verdicts = Some(out);
@@ -1644,8 +1651,12 @@ async fn evaluate_with<G: Gh>(
     verdict_base: Option<&str>,
 ) -> Result<Outcome> {
     hgl_ai_proto::check_head(asked)?;
-    let mut train_builds = verdict_base.and(builds);
-    let builds = builds.filter(|_| act);
+    let mut train_builds = verdict_base.and(builds.zip(lock));
+    let requests = if opts.train {
+        Requests::Train(None)
+    } else {
+        Requests::Landing(builds.filter(|_| act))
+    };
     let rules = s.gate_rules(repo);
     let mut f = Facts {
         pr,
@@ -1658,7 +1669,7 @@ async fn evaluate_with<G: Gh>(
         .unwrap_or(number);
     loop {
         match decide(&f, repo, asked, &rules, opts) {
-            Step::Need(n) => fill(gh, s, bus, repo, &mut f, n, issue, builds).await?,
+            Step::Need(n) => fill(gh, s, bus, repo, &mut f, n, issue, requests).await?,
             Step::Done(ref o) if o.waiting_for_verdict && train_builds.is_some() => {
                 // A train requests builds only after review approval. Its initial
                 // read still catches failed builds even while review is pending.
@@ -1694,7 +1705,7 @@ async fn evaluate_with<G: Gh>(
                     &mut f,
                     Need::Verdicts,
                     issue,
-                    train_builds.take(),
+                    Requests::Train(train_builds.take()),
                 )
                 .await?;
             }

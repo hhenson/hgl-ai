@@ -128,7 +128,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   [--failed]`.
 
 - **BUILD-15 — Gate builds.** Where `[github.gate.<repo>] verdicts` names local build
-  verdicts, `gh land` and `gh merge-if-clean` ask for each one that has no `pass` or
+  verdicts, `gh land`, `gh merge-if-clean` and `gh train` ask for each one that has no `pass` or
   `fail` for the pull request's head on the current `main` under the current recipe: a
   `build` job with `verdict = "<name>"`, `issue` the pull request and `base` the `main`
   commit the gate read, to a ready builder of the platform the name stands for (`linux`,
@@ -140,7 +140,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   - The builder refuses a verdict for another platform, a job without a pull request, a
     `base` that is not a commit, one limited to some steps, or one pinned to a recipe
     revision. It merges the head onto `base`, runs every step of the current recipe, and
-    records the commit it merged onto (`base_sha` in the summary).
+    records the commit it merged onto (`base_sha` in the summary). A job with a final
+    verdict for the exact pair and recipe skips checkout and all steps.
   - It writes `HGL_VERDICTS/verdict.<repo>.<pr>.<name>.<pair>` and, until cutover, the same key in
     `HGL_STATE` (`docs/protocol.md` §8): the key of exactly what it judges, the head, the `main` commit and the recipe revision.
     It writes `running` once checked out, bounded by `until` (its steps' time limits and
@@ -162,6 +163,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     from `HGL_HOSTS` or retired, a queued job's builder not taking jobs, past `until`, or
     an end without its verdict. A `running` it did not ask for is waited on unless it is
     lost the same way. One command asks a pair at most 3 times, then reports it not run.
+  - The train uses proposed main as its build base. Under the landing lock it keeps the
+    latest request per PR and verdict on the hub, resumes dispatch with the same job ID,
+    and waits for queued jobs across invocations. A stored `not-run` for the exact pair
+    blocks admission or removes the car.
   - Verdict keys go on facts, never on a note's word (notes are not authenticated,
     hgl-ai#16). On a `landed` or `closed` note, a builder asks GitHub for the pull
     request's state. It purges that pull request's keys only if GitHub reports it merged
