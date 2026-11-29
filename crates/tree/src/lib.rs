@@ -851,9 +851,14 @@ impl Trees {
         }
         hgl_ai_proto::check_head(head).map_err(|_| TreeError::Invalid("invalid PR head".into()))?;
         let clone = self.ensure_clone(&file.repo)?;
-        let tracking = self.fetch_pr_branch(&clone, branch, head)?;
+        let (tracking, pushed) = self.fetch_pr_tip(&clone, branch)?;
+        if !pushed.eq_ignore_ascii_case(head) {
+            return Err(TreeError::BranchBlocked(
+                "the pushed PR head has moved since the verdict".into(),
+            ));
+        }
         let src = dir.join("src");
-        match self.refresh_to(&src, branch, branch, head)? {
+        match self.refresh_to(&src, branch, branch, &pushed)? {
             Refresh::Blocked { .. } => return Ok(false),
             Refresh::Current | Refresh::Forwarded(_) => {}
         }
