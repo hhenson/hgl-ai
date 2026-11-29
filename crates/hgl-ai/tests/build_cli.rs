@@ -987,8 +987,8 @@ fn turn_term_build(
         serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{}", text(&output)));
     if earlier_failure {
         assert_eq!(output.status.code(), Some(1), "{}", text(&output));
-        assert_eq!(summary["status"], "fail");
-        assert_eq!(summary["steps"][0]["status"], "fail");
+        assert_eq!(summary["status"], "fail", "{}", text(&output));
+        assert_eq!(summary["steps"][0]["status"], "fail", "{}", text(&output));
         assert_eq!(
             summary["steps"][1]["status"],
             "stopped",
