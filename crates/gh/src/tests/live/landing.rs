@@ -176,7 +176,7 @@ async fn review_status_reports_each_window_once_across_writers() {
         .unwrap();
 
     let github = || {
-        Ok(FakeGh::default().on("issues?state=all&labels=escaped", &serde_json::json!([
+        Some(FakeGh::default().on("issues?state=all&labels=escaped", &serde_json::json!([
         {"number":100, "title":"An escape from #1", "body":"Records alpha#1 twice. Other: foreign/alpha#2."},
         {"number":101, "title":"Revert", "body":format!("Reverts https://github.com/{}/alpha/pull/1", s.owner)},
     ]).to_string()))

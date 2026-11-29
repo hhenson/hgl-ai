@@ -212,11 +212,7 @@ pub async fn status(ctx: &Ctx, a: StatusArgs) -> anyhow::Result<i32> {
             let seq = if from == cfg.controller()? && !cfg.github.repos.is_empty() {
                 let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
                 hgl_ai_gh::review_record::post_status(&bus, &settings, &from, &body, || {
-                    super::gh::configured_gh(&cfg).map_err(|_| {
-                        hgl_ai_gh::Error::Invalid(
-                            "could not configure GitHub for the review record".into(),
-                        )
-                    })
+                    super::gh::configured_gh(&cfg).ok()
                 })
                 .await?
             } else {

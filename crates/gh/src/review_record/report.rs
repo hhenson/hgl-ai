@@ -195,7 +195,7 @@ pub async fn post_status<G: Gh>(
     s: &Settings,
     sender: &Seat,
     body: &str,
-    github: impl Fn() -> Result<G>,
+    github: impl Fn() -> Option<G>,
 ) -> Result<u64> {
     if sender != &s.controller || body.trim().is_empty() {
         return owner::status_post(bus, sender, body)
@@ -241,7 +241,9 @@ pub async fn post_status<G: Gh>(
                     .await?
                     .is_some_and(|hold| hold_active(&hold.value, Utc::now()))
             {
-                let found = escapes(&github()?, s, &landings).await?;
+                let gh = github()
+                    .ok_or_else(|| invalid("could not configure GitHub for the review record"))?;
+                let found = escapes(&gh, s, &landings).await?;
                 for window in ready.as_chunks::<WINDOW>().0 {
                     report.push_str("\n\n");
                     report.push_str(&render(window, &found, &landings));
