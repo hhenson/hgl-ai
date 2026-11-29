@@ -3,13 +3,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use hgl_ai_bridge::{Bridge, Deps, IssueTitle, Options, Statvfs};
+use hgl_ai_bridge::{Bridge, Deps, IssueTitle, Options, RunState, Statvfs};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::Config;
 use hgl_ai_gh::exec::{self, Gh, GhCli};
 use hgl_ai_proto::Seat;
 use hgl_ai_tree::{Git, Trees};
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use super::{Ctx, EXIT_OK};
 
@@ -21,9 +22,10 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
-    /// Serve this host's seats until SIGTERM or SIGINT: create task trees, run one
-    /// headless agent turn per batch of notes, remove trees on `landed` and `closed`.
+    /// Serve this host's seats. SIGHUP drains them for a replacement bridge.
     Run(RunArgs),
+    /// Show the fleet's bridges, their seats and any handover in progress.
+    Status,
 }
 
 #[derive(clap::Args)]
@@ -32,16 +34,32 @@ struct RunArgs {
     /// controllers, which are interactive.
     #[arg(long = "seat", value_name = "NAME")]
     seats: Vec<Seat>,
+    /// Time to let running turns finish after SIGHUP (defaults to the turn timeout).
+    #[arg(long, value_name = "DURATION", value_parser = handover_timeout)]
+    handover_timeout: Option<Duration>,
+}
+
+fn handover_timeout(s: &str) -> Result<Duration, String> {
+    hgl_ai_config::parse_duration(s)
+        .filter(|d| !d.is_zero() && Instant::now().checked_add(*d).is_some())
+        .ok_or_else(|| "expected a positive duration such as 30s or 2h".into())
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     match args.cmd {
         Cmd::Run(a) => serve(ctx, a).await,
+        Cmd::Status => super::state::hosts(ctx).await,
     }
 }
 
 async fn serve(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
+    let timeout = a.handover_timeout.unwrap_or_else(|| cfg.turn_timeout());
+    let control = if a.seats.iter().any(Seat::is_screen) {
+        None
+    } else {
+        Some(bridge_signals(timeout)?)
+    };
     let screen = if a.seats.iter().any(Seat::is_screen) {
         anyhow::ensure!(
             a.seats == [Seat::screen()],
@@ -73,18 +91,45 @@ async fn serve(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     };
     let opts = Options::from_config(&cfg);
     let bridge = Bridge::new(cfg, bus, trees, deps, opts);
-    let (tx, rx) = watch::channel(false);
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        tracing::info!("stopping: finishing running turns within the grace");
-        let _ = tx.send(true);
-    });
     if let Some((screen, controller)) = screen {
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            let _ = tx.send(true);
+        });
         bridge.run_screen(screen, controller, rx).await?;
     } else {
-        bridge.run(&a.seats, rx).await?;
+        bridge
+            .run(&a.seats, control.expect("seat bridge signals"))
+            .await?;
     }
     Ok(EXIT_OK)
+}
+
+fn bridge_signals(timeout: Duration) -> std::io::Result<watch::Receiver<RunState>> {
+    #[cfg(unix)]
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let (tx, rx) = watch::channel(RunState::Serving);
+    tokio::spawn(async move {
+        let shutdown = shutdown_signal();
+        tokio::pin!(shutdown);
+        #[cfg(unix)]
+        tokio::select! {
+            _ = &mut shutdown => {}
+            _ = hup.recv() => {
+                let now = Instant::now();
+                let deadline = now.checked_add(timeout).unwrap_or(now);
+                tx.send_replace(RunState::Handover(deadline));
+                tracing::info!(?timeout, "handover requested; draining seats");
+                shutdown.await;
+            }
+        }
+        #[cfg(not(unix))]
+        shutdown.await;
+        tracing::info!("stopping: finishing running turns within the grace");
+        tx.send_replace(RunState::Shutdown);
+    });
+    Ok(rx)
 }
 
 pub(super) async fn shutdown_signal() {

@@ -368,9 +368,9 @@ impl BusApi for FakeBus {
     }
     async fn bridge_host(&self, seat: &Seat) -> Result<Option<String>> {
         let hosts = g(&self.0.hosts);
-        let mut latest: BTreeMap<&str, &HostRecord> = BTreeMap::new();
+        let mut latest = BTreeMap::new();
         for h in hosts.iter() {
-            latest.insert(&h.host, h);
+            latest.insert(h.key(), h);
         }
         Ok(latest
             .values()
@@ -387,7 +387,7 @@ impl BusApi for FakeBus {
         let hosts = g(&self.0.hosts);
         let mut latest: BTreeMap<String, HostRecord> = BTreeMap::new();
         for h in hosts.iter() {
-            latest.insert(h.host.clone(), h.clone());
+            latest.insert(h.key(), h.clone());
         }
         Ok(latest.into_values().collect())
     }

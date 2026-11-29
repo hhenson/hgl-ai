@@ -11,6 +11,7 @@ impl<B: BusApi> Bridge<B> {
         self: &Arc<Self>,
         seat: &Arc<SeatRt>,
         st: &mut SeatState<B::Delivery>,
+        control: &watch::Receiver<RunState>,
     ) -> Option<Running<B::Delivery>> {
         if st.pending.is_empty() {
             return None;
@@ -140,6 +141,15 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         let idx = best?.0;
+        let hold = self.bus.state_get("hold").await.ok().flatten();
+        let mode = self.bus.state_get("mode").await.ok().flatten();
+        // The signal writer and this dispatch commit share the watch lock. A
+        // handover during the lookups above leaves the entire group queued.
+        let state = control.borrow();
+        let lost = seat.lost.borrow();
+        if *state != RunState::Serving || *lost {
+            return None;
+        }
         let target = plans[idx].target.clone();
         let mut group = Vec::new();
         let mut creates = Vec::new();
@@ -173,8 +183,6 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
         };
-        let hold = self.bus.state_get("hold").await.ok().flatten();
-        let mode = self.bus.state_get("mode").await.ok().flatten();
         let (binding_idx, _) = seat.current();
         let notes = group
             .iter()
@@ -194,6 +202,8 @@ impl<B: BusApi> Bridge<B> {
             slot: slot.clone(),
         };
         let handle = tokio::spawn(self.clone().turn(job));
+        drop(lost);
+        drop(state);
         Some(Running {
             target,
             start,

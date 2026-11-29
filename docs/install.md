@@ -173,9 +173,8 @@ subscribe to: no user reads another's JetStream or KV replies (the console's ses
 threads, notes); the `viewer`'s is `_INBOX_VIEWER`. A client before this used the shared
 `_INBOX.>`, which the hub then refuses. Upgrade the clients first (their inbox works on an
 older hub too), then rerun `hgl-ai server install`; until then `doctor` on the hub warns
-`hub inboxes`. Upgrading a client includes restarting its running bridge and builder
-services (rerun `hgl-ai client install`, which restarts them): a running process keeps
-the shared inbox until it restarts.
+`hub inboxes`. Rerun `hgl-ai client install` to replace the running bridge and
+builder processes, which keep using the shared inbox until replaced.
 
 `doctor` checks the role boundaries (hgl-ai#141):
 
@@ -275,6 +274,22 @@ hgl-ai doctor
    the builder service (`hgl-ai builder run`; `--no-builder` skips it), which builds
    this host's platform for the fleet (`docs/build.md`). SDK prefixes for recipes go in
    `[builder.sdk]`.
+
+On Linux, the first install over a bridge without handover support restarts it
+normally. Later installs alternate between `hgl-ai-bridge.service` and
+`hgl-ai-bridge-next.service`. The replacement starts in its own service cgroup and
+waits for the seat leases. SIGHUP tells the old bridge to stop taking work. It
+hands back unacknowledged notes and releases each seat as soon as that seat's
+turn finishes. Once all seats are released, the old service exits cleanly.
+`hgl-ai bridge status`, `hgl-ai hosts`, and the telemetry page show the bridge PID
+for each seat, and how many turns the outgoing bridge is waiting for.
+
+For bridges managed outside these systemd units, start the replacement with the
+same configuration and seats under a separate supervisor job and send SIGHUP to
+the old bridge PID. Use separate jobs on macOS too. `bridge run` waits up to
+`limits.turn_timeout` after SIGHUP by default. Set `--handover-timeout` when
+starting a bridge to override that wait. At the deadline the old bridge stops
+remaining turns and makes their unacknowledged notes available for redelivery.
 
 After starting the upgraded bridge, retire the interim usage schedule on Linux with
 `systemctl --user disable --now hgl-usage.timer` wherever that timer was installed.

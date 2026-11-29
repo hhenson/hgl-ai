@@ -375,6 +375,9 @@ pub fn unit_path(env: &Env, s: Service) -> PathBuf {
     }
 }
 
+const BRIDGE_NEXT: &str = "hgl-ai-bridge-next.service";
+const BRIDGE_RELOAD: &str = "ExecReload=/bin/kill -HUP $MAINPID\n";
+
 /// Quote one `ExecStart` word for systemd.
 fn systemd_word(s: &str) -> String {
     let s = s.replace('%', "%%");
@@ -398,11 +401,19 @@ pub fn render_systemd(spec: &Spec) -> String {
          Description={}\n\
          \n\
          [Service]\n\
-         Type=simple\n\
+         Type={}\n\
          ExecStart={}\n",
         spec.service.description(),
+        if spec.service == Service::Bridge {
+            "exec"
+        } else {
+            "simple"
+        },
         exec.join(" ")
     );
+    if spec.service == Service::Bridge {
+        s.push_str(BRIDGE_RELOAD);
+    }
     for (k, v) in &spec.env {
         let v = v
             .replace('%', "%%")
@@ -527,6 +538,7 @@ pub fn install(sys: &dyn System, spec: &Spec) -> Result<()> {
         sys.mkdir(logs).map_err(io_at(logs))?;
     }
     match env.os {
+        Os::Linux if spec.service == Service::Bridge => install_bridge(sys, spec, &path)?,
         Os::Linux => {
             sys.write(&path, render_systemd(spec).as_bytes(), 0o644)
                 .map_err(io_at(&path))?;
@@ -553,6 +565,109 @@ pub fn install(sys: &dyn System, spec: &Spec) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn bridge_unit_active(sys: &dyn System, unit: &str) -> bool {
+    sys.query(&user_systemctl(sys, &["is-active", unit]))
+        .is_ok_and(|o| o.stdout.trim() == "active")
+}
+
+fn bridge_unit_enabled(sys: &dyn System, unit: &str) -> bool {
+    sys.query(&user_systemctl(sys, &["is-enabled", unit]))
+        .is_ok_and(|o| o.stdout.trim() == "enabled")
+}
+
+fn bridge_start_time(sys: &dyn System, unit: &str) -> Option<u64> {
+    let output = sys
+        .query(&user_systemctl(
+            sys,
+            &[
+                "show",
+                "--property=ActiveEnterTimestampMonotonic",
+                "--value",
+                unit,
+            ],
+        ))
+        .ok()?;
+    output.stdout.trim().parse().ok().filter(|time| *time != 0)
+}
+
+/// Recover an install interrupted after starting the replacement. Once the old unit
+/// is disabled, the enabled unit is the replacement. Before that, it is the newer one.
+fn bridge_replacement_is_next(sys: &dyn System, first: &str) -> Result<bool> {
+    match (
+        bridge_unit_enabled(sys, first),
+        bridge_unit_enabled(sys, BRIDGE_NEXT),
+    ) {
+        (false, true) => Ok(true),
+        (true, false) => Ok(false),
+        (true, true) => match (
+            bridge_start_time(sys, first),
+            bridge_start_time(sys, BRIDGE_NEXT),
+        ) {
+            (Some(a), Some(b)) if a != b => Ok(b > a),
+            _ => Err(other(
+                "could not identify the replacement bridge; check `hgl-ai bridge status`",
+            )),
+        },
+        (false, false) => Err(other(
+            "both bridge instances are active and disabled; check `hgl-ai bridge status`",
+        )),
+    }
+}
+
+/// Keep a second service cgroup available so a reload never stops the old turn children.
+fn install_bridge(sys: &dyn System, spec: &Spec, path: &Path) -> Result<()> {
+    let current = spec.service.unit();
+    let path_next = path.with_file_name(BRIDGE_NEXT);
+    let active = bridge_unit_active(sys, &current);
+    let next_active = bridge_unit_active(sys, BRIDGE_NEXT);
+    if active && next_active {
+        let replacement_is_next = bridge_replacement_is_next(sys, &current)?;
+        let old = if replacement_is_next {
+            &current
+        } else {
+            BRIDGE_NEXT
+        };
+        return drain_bridge_unit(sys, old);
+    }
+    let rolling = next_active
+        || (active
+            && sys
+                .read_to_string(path)
+                .is_ok_and(|s| s.contains(BRIDGE_RELOAD)));
+    let unit = render_systemd(spec);
+    for dest in [path, &path_next] {
+        sys.write(dest, unit.as_bytes(), 0o644)
+            .map_err(io_at(dest))?;
+    }
+    run_ok(sys, &systemctl(&["daemon-reload"]))?;
+    if !rolling {
+        run_ok(sys, &systemctl(&["enable", &current]))?;
+        return run_ok(sys, &systemctl(&["restart", &current])).map(drop);
+    }
+
+    let (old, new) = if next_active {
+        (BRIDGE_NEXT, current.as_str())
+    } else {
+        (current.as_str(), BRIDGE_NEXT)
+    };
+    // The replacement can connect and wait before we ask the old bridge to give up seats.
+    run_ok(sys, &systemctl(&["enable", new]))?;
+    run_ok(sys, &systemctl(&["start", new]))?;
+    drain_bridge_unit(sys, old)
+}
+
+fn drain_bridge_unit(sys: &dyn System, old: &str) -> Result<()> {
+    run_ok(sys, &systemctl(&["disable", old]))?;
+    let sent = run_ok(
+        sys,
+        &systemctl(&["kill", "--kill-whom=main", "--signal=HUP", old]),
+    );
+    match sent {
+        Err(_) if !bridge_unit_active(sys, old) => Ok(()),
+        sent => sent.map(drop),
+    }
 }
 
 pub fn start(sys: &dyn System, s: Service) -> Result<()> {
@@ -602,6 +717,9 @@ pub fn reload_hub(sys: &dyn System, store_dir: &Path) -> Result<bool> {
 /// Restart an installed service (it rereads its configuration and credential).
 pub fn restart(sys: &dyn System, s: Service) -> Result<()> {
     match sys.env().os {
+        Os::Linux if s == Service::Bridge && bridge_unit_active(sys, BRIDGE_NEXT) => {
+            run_ok(sys, &systemctl(&["restart", BRIDGE_NEXT])).map(drop)
+        }
         Os::Linux => run_ok(sys, &systemctl(&["restart", &s.unit()])).map(drop),
         Os::MacOs => {
             let (_, target) = launchd_target(sys, s)?;
@@ -616,6 +734,12 @@ pub fn restart(sys: &dyn System, s: Service) -> Result<()> {
 
 pub fn stop(sys: &dyn System, s: Service) -> Result<()> {
     match sys.env().os {
+        Os::Linux
+            if s == Service::Bridge
+                && sys.exists(&unit_path(sys.env(), s).with_file_name(BRIDGE_NEXT)) =>
+        {
+            run_ok(sys, &systemctl(&["stop", &s.unit(), BRIDGE_NEXT])).map(drop)
+        }
         Os::Linux => run_ok(sys, &systemctl(&["stop", &s.unit()])).map(drop),
         Os::MacOs => {
             let (_, target) = launchd_target(sys, s)?;
@@ -632,6 +756,13 @@ pub fn uninstall(sys: &dyn System, s: Service) -> Result<()> {
     let path = unit_path(sys.env(), s);
     match sys.env().os {
         Os::Linux => {
+            if s == Service::Bridge {
+                let next = path.with_file_name(BRIDGE_NEXT);
+                if sys.exists(&next) {
+                    let _ = sys.run(&systemctl(&["disable", "--now", BRIDGE_NEXT]));
+                    sys.remove_file(&next).map_err(io_at(&next))?;
+                }
+            }
             if sys.exists(&path) {
                 // Tolerate a unit systemd no longer knows.
                 let _ = sys.run(&systemctl(&["disable", "--now", &s.unit()]));
@@ -667,9 +798,10 @@ pub fn state(sys: &dyn System, s: Service) -> State {
         return State::NotInstalled;
     }
     let running = match sys.env().os {
-        Os::Linux => sys
-            .query(&user_systemctl(sys, &["is-active", &s.unit()]))
-            .is_ok_and(|o| o.stdout.trim() == "active"),
+        Os::Linux => {
+            bridge_unit_active(sys, &s.unit())
+                || (s == Service::Bridge && bridge_unit_active(sys, BRIDGE_NEXT))
+        }
         Os::MacOs => match launchd_target(sys, s) {
             Ok((_, target)) => sys
                 .query(&Cmd::new("launchctl").args(["print", &target]))
@@ -764,8 +896,9 @@ mod tests {
 Description=hgl-ai bridge
 
 [Service]
-Type=simple
+Type=exec
 ExecStart=/opt/homebrew/opt/hgl-ai/bin/hgl-ai bridge run
+ExecReload=/bin/kill -HUP $MAINPID
 Environment="PATH=/opt/homebrew/opt/hgl-ai/bin:/usr/bin:/bin"
 Environment="HGL_AI_CONFIG=/home/u/.config/hgl-ai/config.toml"
 Restart=on-failure
@@ -788,6 +921,90 @@ WantedBy=default.target
             "{text}"
         );
         assert!(!text.contains("Environment="));
+    }
+
+    #[test]
+    fn systemd_bridge_install_restarts_legacy_then_rotates_both_ways() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = Fake::new(dir.path(), Os::Linux);
+        let spec = Spec {
+            log: None,
+            ..bridge_spec()
+        };
+        let path = unit_path(&sys.env, Service::Bridge);
+        sys.write(&path, b"[Service]\n", 0o644).unwrap();
+        let active = |name: &'static str| {
+            sys.on(move |cmd| {
+                Output::success(
+                    if cmd.line() == format!("systemctl --user is-active {name}") {
+                        "active"
+                    } else {
+                        ""
+                    },
+                )
+            });
+        };
+        let first = "hgl-ai-bridge.service";
+        active(first);
+        install(&sys, &spec).unwrap();
+        assert_eq!(
+            sys.runs(),
+            [
+                "systemctl --user daemon-reload",
+                "systemctl --user enable hgl-ai-bridge.service",
+                "systemctl --user restart hgl-ai-bridge.service",
+            ]
+        );
+
+        for (old, new) in [(first, BRIDGE_NEXT), (BRIDGE_NEXT, first)] {
+            active(old);
+            sys.cmds.borrow_mut().clear();
+            install(&sys, &spec).unwrap();
+            assert_eq!(
+                sys.runs(),
+                [
+                    "systemctl --user daemon-reload".to_string(),
+                    format!("systemctl --user enable {new}"),
+                    format!("systemctl --user start {new}"),
+                    format!("systemctl --user disable {old}"),
+                    format!("systemctl --user kill --kill-whom=main --signal=HUP {old}"),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn systemd_bridge_install_resumes_after_starting_the_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = Fake::new(dir.path(), Os::Linux);
+        let spec = Spec {
+            log: None,
+            ..bridge_spec()
+        };
+        for old_disabled in [false, true] {
+            sys.on(move |cmd| {
+                let line = cmd.line();
+                let args = line.strip_prefix("systemctl --user ").unwrap_or_default();
+                let answer = match args {
+                    a if a.starts_with("is-active ") => "active",
+                    "is-enabled hgl-ai-bridge-next.service" => "enabled",
+                    "is-enabled hgl-ai-bridge.service" if !old_disabled => "enabled",
+                    a if a.starts_with("show ") && a.ends_with(BRIDGE_NEXT) => "20",
+                    a if a.starts_with("show ") => "10",
+                    _ => "",
+                };
+                Output::success(answer)
+            });
+            sys.cmds.borrow_mut().clear();
+            install(&sys, &spec).unwrap();
+            assert_eq!(
+                sys.runs(),
+                [
+                    "systemctl --user disable hgl-ai-bridge.service",
+                    "systemctl --user kill --kill-whom=main --signal=HUP hgl-ai-bridge.service",
+                ]
+            );
+        }
     }
 
     #[test]

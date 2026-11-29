@@ -51,7 +51,7 @@ fn valid_id(s: &str) -> bool {
     (8..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn random_id() -> String {
+pub(super) fn random_id() -> String {
     let mut b = [0u8; 8];
     let got = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
     if got.is_err() {

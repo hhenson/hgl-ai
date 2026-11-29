@@ -44,7 +44,12 @@ impl<B: BusApi> Bridge<B> {
         seat: &Arc<SeatRt>,
         d: Arc<B::Delivery>,
         st: &mut SeatState<B::Delivery>,
+        control: &watch::Receiver<RunState>,
     ) {
+        if *control.borrow() != RunState::Serving || *seat.lost.borrow() {
+            st.pending.push(d);
+            return;
+        }
         let seq = d.seq();
         // A redelivery of a note already held: keep the newest handle, run it once.
         if let Some(p) = st.pending.iter_mut().find(|p| p.seq() == seq) {
@@ -96,6 +101,12 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         if d.note().kind.ends_task() {
+            // An end note that was waiting for the hub must not interrupt a
+            // turn once a handover has started.
+            if *control.borrow() != RunState::Serving || *seat.lost.borrow() {
+                st.pending.push(d);
+                return;
+            }
             self.end_task(seat, d, st).await;
         } else {
             st.pending.push(d);

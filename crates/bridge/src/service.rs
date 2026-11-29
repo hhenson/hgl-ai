@@ -5,14 +5,14 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
-use hgl_ai_proto::{HostRecord, Kind, Note, Seat, SeatRecord, TaskKey};
+use hgl_ai_proto::{BridgeInstance, HostRecord, Kind, Note, Seat, SeatRecord, TaskKey};
 use hgl_ai_tree::stale::{self, human_age, human_bytes};
 use hgl_ai_tree::{IsClosed, Removed};
 use tokio::sync::watch;
 
 use crate::bus::BusApi;
 use crate::disk::GB;
-use crate::{Bridge, Gate, down, lock};
+use crate::{Bridge, FETCH_STOP_TIMEOUT, Gate, RunState, down, lock};
 
 impl<B: BusApi> Bridge<B> {
     /// Notes about the host come from the host label (a valid seat name, served by no one).
@@ -67,8 +67,9 @@ impl<B: BusApi> Bridge<B> {
         g
     }
 
-    /// Write `HGL_HOSTS/<host>` with the seats served now (§9).
-    pub(crate) async fn beat(&self) {
+    /// Write this bridge's heartbeat with the seats it serves now (§9).
+    pub(crate) async fn beat(&self, control: &watch::Receiver<RunState>) {
+        let _heartbeat = self.heartbeat.lock().await;
         let seats: Vec<SeatRecord> = {
             let served = lock(&self.served);
             served
@@ -88,25 +89,40 @@ impl<B: BusApi> Bridge<B> {
         };
         let rec = HostRecord {
             host: self.cfg.host.clone(),
+            bridge: Some(BridgeInstance {
+                id: self.instance.clone(),
+                pid: std::process::id(),
+                upgrading: matches!(*control.borrow(), RunState::Handover(_)),
+            }),
             seats,
             memcap_gb: self.cfg.limits.memcap_gb,
             work_root_free_gb: self.free_gb().unwrap_or(0),
             updated_at: hgl_ai_proto::utc_now_stamp(),
             accounts_capable: true,
         };
-        if let Err(e) = self.bus.host_put(&rec).await {
-            tracing::warn!("heartbeat: {e}");
+        match tokio::time::timeout(FETCH_STOP_TIMEOUT, self.bus.host_put(&rec)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("heartbeat: {e}"),
+            Err(_) => tracing::warn!("heartbeat timed out"),
         }
     }
 
-    pub(crate) async fn heartbeat_loop(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
+    pub(crate) async fn heartbeat_loop(
+        self: Arc<Self>,
+        mut shutdown: watch::Receiver<bool>,
+        mut control: watch::Receiver<RunState>,
+    ) {
+        let mut control_open = true;
         loop {
-            self.beat().await;
-            self.gate_check().await;
+            self.beat(&control).await;
+            if *control.borrow() == RunState::Serving {
+                self.gate_check().await;
+            }
             tokio::select! {
                 _ = tokio::time::sleep(self.opts.heartbeat_every) => {}
                 // A turn started or ended: say so now, not at the next beat.
                 _ = self.beat_now.notified() => {}
+                r = control.changed(), if control_open => control_open = r.is_ok(),
                 _ = down(&mut shutdown) => return,
             }
         }
@@ -126,7 +142,10 @@ impl<B: BusApi> Bridge<B> {
 
     pub(crate) async fn report_loop(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         loop {
-            self.report().await;
+            tokio::select! {
+                _ = down(&mut shutdown) => return,
+                _ = self.report() => {}
+            }
             tokio::select! {
                 _ = tokio::time::sleep(self.opts.report_every) => {}
                 _ = down(&mut shutdown) => return,

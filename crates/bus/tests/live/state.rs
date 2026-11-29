@@ -58,11 +58,13 @@ async fn hosts_and_trees_round_trip(layout: Layout) {
         memcap_gb: 64,
         work_root_free_gb: 812,
         updated_at: "20261127T083000Z".into(),
+        bridge: None,
         accounts_capable: true,
     };
     let other = HostRecord {
         host: "build-0".into(),
         seats: vec![],
+        bridge: None,
         accounts_capable: false,
         ..host.clone()
     };
@@ -293,6 +295,7 @@ async fn bridge_host_names_the_serving_host(layout: Layout) {
         memcap_gb: 64,
         work_root_free_gb: 812,
         updated_at: "20261127T083000Z".into(),
+        bridge: None,
         accounts_capable: false,
     };
     bus.host_put(&host).await.unwrap();
@@ -419,6 +422,7 @@ async fn coordination_reads_use_granted_subjects(layout: Layout) {
         memcap_gb: 32,
         work_root_free_gb: 100,
         updated_at: "20261129T040000Z".into(),
+        bridge: None,
         accounts_capable: true,
     };
     let tree = TreeRecord {

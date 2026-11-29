@@ -2138,6 +2138,7 @@ mod tests {
             memcap_gb: 0,
             work_root_free_gb: 0,
             updated_at: "20261128T000000Z".into(),
+            bridge: None,
             accounts_capable,
         }
     }
