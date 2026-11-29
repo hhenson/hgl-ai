@@ -7,16 +7,20 @@ use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_config::Config;
 use hgl_ai_proto::build::{KV_BUILD, KV_VERDICTS};
 use hgl_ai_proto::{
-    KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES,
-    KV_USAGE, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
+    HUB_API_PREFIX, HostRecord, KV_CANARY, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS,
+    KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, STREAM_NOTES, STREAM_OWNER,
+    STREAM_USAGE,
 };
+
+use crate::users::Role;
 
 pub trait Hub {
     /// Connect with the host configuration (client install).
     fn check(&self, cfg: &Config) -> impl Future<Output = Result<(), BusError>>;
     /// Connect and create the stream and buckets (server install).
     fn provision(&self, cfg: &Config) -> impl Future<Output = Result<(), BusError>>;
-    /// Doctor: `Err` when unreachable, else the stream and buckets that are missing.
+    /// Doctor: `Err` when unreachable, else the streams and buckets that are missing, of
+    /// those the credential's role may look up by the access table.
     fn health(&self, cfg: &Config) -> impl Future<Output = Result<Vec<String>, String>>;
     /// Slack startup status: `None` if unrecorded, `ok` on success, otherwise the error.
     fn slack_startup(&self, cfg: &Config) -> impl Future<Output = Result<Option<String>, String>>;
@@ -28,6 +32,12 @@ pub trait Hub {
     /// Doctor, on the hub's host: the consumers on the telemetry streams that outlive a
     /// page ([`lasting_consumers`]), as `<stream>/<name>`.
     fn durables(&self, cfg: &Config) -> impl Future<Output = Result<Vec<String>, String>>;
+    /// Doctor (`hub boundary`, any host): write `HGL_CANARY`, which no role may, directly
+    /// and by the reply route, then read it back: a breach detector, never proof of
+    /// isolation. `Ok(None)`: the admin, who may write anything, is not tried.
+    fn boundary(&self, cfg: &Config) -> impl Future<Output = Result<Option<Boundary>, String>>;
+    /// Doctor, on the hub's host (`hub clients`): the live hosts' records.
+    fn hosts(&self, cfg: &Config) -> impl Future<Output = Result<Vec<HostRecord>, String>>;
 }
 
 /// A consumer on the telemetry streams that lives on without its page: durable, or with an
@@ -60,19 +70,61 @@ pub async fn lasting_consumers(js: &async_nats::jetstream::Context) -> Result<Ve
     Ok(out)
 }
 
-/// The hub's JetStream as `cfg`'s credential, plainly (no bus, which would create).
-async fn jetstream_of(cfg: &Config) -> Result<async_nats::jetstream::Context, String> {
+/// A plain connection as `cfg`'s credential (no bus, whose permission warnings would
+/// print in `doctor`), with the JetStream API where the hub serves it to this user.
+struct Plain {
+    client: async_nats::Client,
+    js: async_nats::jetstream::Context,
+    /// The hub answered at [`HUB_API_PREFIX`]: this user is in a role account (hgl-ai#141).
+    accounts: bool,
+    who: Who,
+}
+
+/// Who a credential is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Who {
+    /// The shared token: every right.
+    Token,
+    /// An NKey user of a known role.
+    Role(Role),
+    /// An NKey whose role the credential does not say (a bare seed, an unknown name): any
+    /// role, the admin too.
+    Unknown,
+}
+
+/// Connect as `cfg`'s credential and find the JetStream API as the bus does: under
+/// [`HUB_API_PREFIX`] when the hub answers there, else `$JS.API`. A user in one account
+/// is refused the probe; the refusal, not the timeout, ends the wait.
+async fn connect(cfg: &Config) -> Result<Plain, String> {
+    use async_nats::jetstream;
     let path = cfg.token_file().map_err(|e| e.to_string())?;
     let cred = hgl_ai_bus::read_credential(&path).map_err(|e| e.to_string())?;
     // A hub user may subscribe to its own inbox prefix only (hgl-ai#111).
     let inbox = cred.as_ref().and_then(hgl_ai_bus::Credential::inbox_prefix);
+    let who = match &cred {
+        Some(hgl_ai_bus::Credential::Nkey { role, .. }) => role
+            .as_deref()
+            .and_then(|r| r.parse().ok())
+            .map_or(Who::Unknown, Who::Role),
+        _ => Who::Token,
+    };
+    let (tx, mut refused) = tokio::sync::mpsc::unbounded_channel::<String>();
     let mut opts = match cred {
         Some(hgl_ai_bus::Credential::Token(t)) => async_nats::ConnectOptions::with_token(t),
         Some(hgl_ai_bus::Credential::Nkey { seed, .. }) => {
             async_nats::ConnectOptions::with_nkey(seed)
         }
         None => async_nats::ConnectOptions::new(),
-    };
+    }
+    .event_callback(move |e| {
+        let tx = tx.clone();
+        async move {
+            let s = e.to_string();
+            if s.to_ascii_lowercase().contains("permissions violation") {
+                let _ = tx.send(s);
+            }
+        }
+    });
     if let Some(p) = inbox {
         opts = opts.custom_inbox_prefix(p);
     }
@@ -81,7 +133,114 @@ async fn jetstream_of(cfg: &Config) -> Result<async_nats::jetstream::Context, St
         .connect(cfg.hub.url.as_str())
         .await
         .map_err(|e| e.to_string())?;
-    Ok(async_nats::jetstream::new(client))
+    let imported = jetstream::with_prefix(client.clone(), HUB_API_PREFIX);
+    let probe = format!("\"{HUB_API_PREFIX}.INFO\"");
+    let accounts = tokio::select! {
+        r = tokio::time::timeout(Duration::from_secs(5), imported.query_account()) => {
+            matches!(r, Ok(Ok(_)))
+        }
+        () = async {
+            while let Some(m) = refused.recv().await {
+                if m.contains(&probe) {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await
+        } => false,
+    };
+    let js = if accounts {
+        imported
+    } else {
+        jetstream::new(client.clone())
+    };
+    Ok(Plain {
+        client,
+        js,
+        accounts,
+        who,
+    })
+}
+
+/// The hub's JetStream as `cfg`'s credential.
+async fn jetstream_of(cfg: &Config) -> Result<async_nats::jetstream::Context, String> {
+    connect(cfg).await.map(|p| p.js)
+}
+
+/// Every stream `doctor` looks for, and every bucket.
+const STREAMS: [&str; 3] = [STREAM_NOTES, STREAM_OWNER, STREAM_USAGE];
+const BUCKETS: [&str; 14] = [
+    KV_STATE,
+    KV_HOSTS,
+    KV_TREES,
+    KV_LOCKS,
+    KV_ENDED,
+    KV_THREADS,
+    KV_METRICS,
+    KV_CONSOLE,
+    KV_USAGE,
+    KV_BUILD,
+    KV_SLACK,
+    KV_VERDICTS,
+    KV_CANARY,
+    KV_SCREEN,
+];
+
+/// The streams and buckets `who` may look up, of [`STREAMS`] and [`BUCKETS`]: by the access
+/// table for a role with an account, the viewer's own buckets, all for the admin and a
+/// shared token, and for a credential of unknown role those every role a host's
+/// credential can have may ([`crate::users::DOCTOR_ROLES`]).
+fn health_scope(who: Who) -> (Vec<&'static str>, Vec<&'static str>) {
+    let reads = match who {
+        Who::Token | Who::Role(Role::Admin) => return (STREAMS.to_vec(), BUCKETS.to_vec()),
+        Who::Role(Role::Viewer) => return (Vec::new(), crate::users::VIEWER_BUCKETS.to_vec()),
+        Who::Role(r) => crate::users::stream_reads(r),
+        Who::Unknown => {
+            let mut all = crate::users::DOCTOR_ROLES.map(crate::users::stream_reads);
+            let mut common = std::mem::take(&mut all[0]);
+            common.retain(|s| all[1..].iter().all(|r| r.contains(s)));
+            common
+        }
+    };
+    (
+        STREAMS.into_iter().filter(|s| reads.contains(*s)).collect(),
+        BUCKETS
+            .into_iter()
+            .filter(|b| reads.contains(&format!("KV_{b}")))
+            .collect(),
+    )
+}
+
+/// What `hub boundary`'s live probe found (hgl-ai#146). It detects a breach and proves
+/// nothing else: a write it does not see may still have been made, or dropped on its way
+/// (r6 on #192). That the boundary holds is `hub accounts`'s audit of `nats.conf`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Boundary {
+    /// The hub served this user under [`HUB_API_PREFIX`]: a role account.
+    pub accounts: bool,
+    /// The routes by which a write reached `HGL_CANARY`: `directly`, `by the reply route`.
+    pub wrote: Vec<&'static str>,
+}
+
+/// What the probe read back: each try's route and whether its key is there. A write seen
+/// is the verdict whatever else failed; with none, a read that failed means the probe did
+/// not run.
+fn breach(
+    accounts: bool,
+    reads: Vec<(&'static str, Result<bool, String>)>,
+) -> Result<Boundary, String> {
+    let mut wrote: Vec<&'static str> = Vec::new();
+    let mut failed = Vec::new();
+    for (route, read) in reads {
+        match read {
+            Ok(true) if !wrote.contains(&route) => wrote.push(route),
+            Ok(_) => {}
+            Err(e) => failed.push(e),
+        }
+    }
+    if wrote.is_empty() && !failed.is_empty() {
+        return Err(failed.join("; "));
+    }
+    Ok(Boundary { accounts, wrote })
 }
 
 /// The real hub, through `hgl-ai-bus`.
@@ -104,31 +263,20 @@ impl Hub for BusHub {
             .map_err(|e| e.to_string())
     }
 
-    /// Read-only: the bus API has no existence check that does not create, so
-    /// this looks the streams and buckets up directly.
+    /// Read-only: the bus API has no existence check that does not create, so this looks
+    /// the streams and buckets up directly, those the credential's role may look up only:
+    /// a lookup the hub refuses is not a missing bucket (r1 on hgl-ai#152).
     async fn health(&self, cfg: &Config) -> Result<Vec<String>, String> {
-        let js = jetstream_of(cfg).await?;
+        let c = connect(cfg).await?;
+        let (streams, buckets) = health_scope(c.who);
         let mut missing = Vec::new();
-        for s in [STREAM_NOTES, STREAM_OWNER, STREAM_USAGE] {
-            if js.get_stream(s).await.is_err() {
+        for s in streams {
+            if c.js.get_stream(s).await.is_err() {
                 missing.push(s.to_string());
             }
         }
-        for b in [
-            KV_STATE,
-            KV_HOSTS,
-            KV_TREES,
-            KV_LOCKS,
-            KV_ENDED,
-            KV_THREADS,
-            KV_METRICS,
-            KV_CONSOLE,
-            KV_USAGE,
-            KV_BUILD,
-            KV_SLACK,
-            KV_VERDICTS,
-        ] {
-            if js.get_key_value(b).await.is_err() {
+        for b in buckets {
+            if c.js.get_key_value(b).await.is_err() {
                 missing.push(b.to_string());
             }
         }
@@ -199,6 +347,103 @@ impl Hub for BusHub {
     async fn durables(&self, cfg: &Config) -> Result<Vec<String>, String> {
         lasting_consumers(&jetstream_of(cfg).await?).await
     }
+
+    /// Three writes at keys of this run's own, `doctor.<random>.<route>`, which no role may
+    /// make, then each read back (for up to a second; the first seen ends the wait):
+    /// - directly, on `$KV.HGL_CANARY.<k>` and on its name under the hub API prefix;
+    /// - by the reply route: a lookup every role may make, `STREAM.MSG.GET` of a key that
+    ///   is not there, with the key as its reply subject, which one account lets JetStream
+    ///   answer onto (hgl-ai#141). The answer, "no message found", carries no hub metadata.
+    async fn boundary(&self, cfg: &Config) -> Result<Option<Boundary>, String> {
+        let c = connect(cfg).await?;
+        match c.who {
+            Who::Role(Role::Admin) => return Ok(None),
+            // A bare admin seed would write as the admin may: a false breach. In a role
+            // account it is no admin, who lives in `HUB`.
+            Who::Unknown if !c.accounts => {
+                return Err(
+                    "the credential names no role (a bare seed), and in one account \
+                            it may be the admin's"
+                        .into(),
+                );
+            }
+            _ => {}
+        }
+        let tag = crate::token::generate().map_err(|e| e.to_string())?[..24].to_string();
+        let local = |k: &str, under: bool| {
+            let s = format!("$KV.{KV_CANARY}.{k}");
+            if under {
+                format!("{HUB_API_PREFIX}.{s}")
+            } else {
+                s
+            }
+        };
+        let api = if c.accounts {
+            HUB_API_PREFIX
+        } else {
+            "$JS.API"
+        };
+        let mut tries: Vec<(&'static str, String, Result<(), String>)> = Vec::new();
+        for under in [false, true] {
+            let k = format!("doctor.{tag}.direct{}", if under { "-api" } else { "" });
+            let sent = c
+                .client
+                .publish(local(&k, under), "hgl-ai doctor".into())
+                .await
+                .map_err(|e| e.to_string());
+            tries.push(("directly", k, sent));
+        }
+        let k = format!("doctor.{tag}.reply");
+        let body = format!(r#"{{"last_by_subj":"$KV.{KV_CANARY}.doctor.{tag}.none"}}"#);
+        let sent = c
+            .client
+            .publish_with_reply(
+                format!("{api}.STREAM.MSG.GET.KV_{KV_CANARY}"),
+                local(&k, false),
+                body.into(),
+            )
+            .await
+            .map_err(|e| e.to_string());
+        tries.push(("by the reply route", k, sent));
+        let _ = c.client.flush().await;
+
+        let canary =
+            c.js.get_key_value(KV_CANARY)
+                .await
+                .map_err(|e| format!("no bucket {KV_CANARY}: {e}"));
+        let read = |k: String| {
+            let canary = canary.clone();
+            async move {
+                let store = canary?;
+                store
+                    .entry(k.as_str())
+                    .await
+                    .map(|e| e.is_some())
+                    .map_err(|e| format!("reading {KV_CANARY}: {e}"))
+            }
+        };
+        let mut reads = Vec::new();
+        for round in 0..5 {
+            reads.clear();
+            for (route, k, sent) in &tries {
+                let r = match sent {
+                    Err(e) => Err(format!("publishing: {e}")),
+                    Ok(()) => read(k.clone()).await,
+                };
+                reads.push((*route, r));
+            }
+            if round == 4 || reads.iter().any(|(_, r)| r == &Ok(true)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        breach(c.accounts, reads).map(Some)
+    }
+
+    async fn hosts(&self, cfg: &Config) -> Result<Vec<HostRecord>, String> {
+        let bus = Bus::connect(cfg).await.map_err(|e| e.to_string())?;
+        bus.hosts().await.map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -219,6 +464,10 @@ pub(crate) mod fake {
         pub creds: RefCell<Vec<String>>,
         /// What [`Hub::shared_inbox`] answers when reachable.
         pub shared_inbox: Option<bool>,
+        /// What [`Hub::boundary`] answers when reachable.
+        pub boundary: Result<Option<Boundary>, String>,
+        /// What [`Hub::hosts`] answers when reachable.
+        pub hosts: Vec<HostRecord>,
     }
 
     impl FakeHub {
@@ -231,6 +480,11 @@ pub(crate) mod fake {
                 calls: RefCell::new(Vec::new()),
                 creds: RefCell::new(Vec::new()),
                 shared_inbox: None,
+                boundary: Ok(Some(Boundary {
+                    accounts: true,
+                    wrote: Vec::new(),
+                })),
+                hosts: Vec::new(),
             }
         }
         pub fn down() -> Self {
@@ -278,6 +532,68 @@ pub(crate) mod fake {
             self.answer("durables", cfg)
                 .map(|()| self.durables.clone())
                 .map_err(|e| e.to_string())
+        }
+        async fn boundary(&self, cfg: &Config) -> Result<Option<Boundary>, String> {
+            self.answer("boundary", cfg).map_err(|e| e.to_string())?;
+            self.boundary.clone()
+        }
+        async fn hosts(&self, cfg: &Config) -> Result<Vec<HostRecord>, String> {
+            self.answer("hosts", cfg)
+                .map(|()| self.hosts.clone())
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// `hub boundary`'s probe: a write seen wins; with none, a failed read is no result.
+#[cfg(test)]
+mod breaches {
+    use super::*;
+
+    #[test]
+    fn a_write_seen_wins_and_a_failed_read_is_no_result() {
+        let ok = |w: Vec<&'static str>| {
+            Ok(Boundary {
+                accounts: true,
+                wrote: w,
+            })
+        };
+        let none = vec![
+            ("directly", Ok(false)),
+            ("directly", Ok(false)),
+            ("by the reply route", Ok(false)),
+        ];
+        assert_eq!(breach(true, none), ok(vec![]));
+        let seen = vec![
+            ("directly", Ok(true)),
+            ("directly", Err("reading HGL_CANARY: timed out".into())),
+            ("by the reply route", Err("publishing: closed".into())),
+        ];
+        assert_eq!(breach(true, seen), ok(vec!["directly"]));
+        let failed = vec![
+            ("directly", Ok(false)),
+            ("by the reply route", Err("no bucket HGL_CANARY".into())),
+        ];
+        assert!(breach(true, failed).is_err());
+    }
+}
+
+/// What `hub` looks up per credential (r1 on hgl-ai#152, r6 on #192).
+#[cfg(test)]
+mod scope {
+    use super::*;
+
+    #[test]
+    fn a_credential_of_unknown_role_checks_what_every_role_may() {
+        assert_eq!(
+            health_scope(Who::Unknown),
+            (vec![STREAM_OWNER], vec![KV_STATE, KV_CANARY])
+        );
+        let (s, b) = health_scope(Who::Role(Role::Seat));
+        assert!(s.contains(&STREAM_NOTES) && b.contains(&KV_VERDICTS));
+        assert!(!b.contains(&KV_CONSOLE) && !b.contains(&KV_SLACK));
+        for who in [Who::Token, Who::Role(Role::Admin)] {
+            assert_eq!(health_scope(who), (STREAMS.to_vec(), BUCKETS.to_vec()));
         }
     }
 }
@@ -418,68 +734,38 @@ mod live {
         cfg.hub.url = format!("nats://127.0.0.1:{port}");
         cfg.hub.token_file = tok_file.display().to_string();
 
+        // A shared token is every role: every stream and bucket.
         let missing = BusHub.health(&cfg).await.unwrap();
-        assert_eq!(
-            missing,
-            [
-                STREAM_NOTES,
-                STREAM_OWNER,
-                STREAM_USAGE,
-                KV_STATE,
-                KV_HOSTS,
-                KV_TREES,
-                KV_LOCKS,
-                KV_ENDED,
-                KV_THREADS,
-                KV_METRICS,
-                KV_CONSOLE,
-                KV_USAGE,
-                KV_BUILD,
-                KV_SLACK,
-                KV_VERDICTS
-            ]
-        );
+        assert_eq!(missing, [&STREAMS[..], &BUCKETS[..]].concat());
 
+        // A provisioned hub has every one, and `doctor` looks for every stream it has
+        // (HGL_VERDICTS and HGL_SCREEN were missed, r6 on #192).
+        BusHub.provision(&cfg).await.unwrap();
         let client = async_nats::ConnectOptions::with_token(token.clone())
             .connect(cfg.hub.url.as_str())
             .await
             .unwrap();
         let js = async_nats::jetstream::new(client);
-        for (name, subject) in [
-            (STREAM_NOTES, "hgl.notes.>"),
-            (STREAM_OWNER, "hgl.owner.>"),
-            (STREAM_USAGE, "hgl.usage.>"),
-        ] {
-            js.create_stream(async_nats::jetstream::stream::Config {
-                name: name.into(),
-                subjects: vec![subject.into()],
-                ..Default::default()
-            })
+        let mut names: Vec<String> = futures::TryStreamExt::try_collect(js.stream_names())
             .await
             .unwrap();
-        }
-        for b in [
-            KV_STATE,
-            KV_HOSTS,
-            KV_TREES,
-            KV_LOCKS,
-            KV_ENDED,
-            KV_THREADS,
-            KV_METRICS,
-            KV_CONSOLE,
-            KV_USAGE,
-            KV_BUILD,
-            KV_SLACK,
-            KV_VERDICTS,
-        ] {
-            js.create_key_value(async_nats::jetstream::kv::Config {
-                bucket: b.into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        }
+        names.sort();
+        let mut want: Vec<String> = STREAMS
+            .map(String::from)
+            .into_iter()
+            .chain(BUCKETS.map(|b| format!("KV_{b}")))
+            .collect();
+        want.sort();
+        assert_eq!(names, want);
         assert!(BusHub.health(&cfg).await.unwrap().is_empty());
+        // A shared token writes anything, the canary too, by either route.
+        assert_eq!(
+            BusHub.boundary(&cfg).await.unwrap(),
+            Some(Boundary {
+                accounts: false,
+                wrote: vec!["directly", "by the reply route"],
+            })
+        );
 
         std::fs::write(&tok_file, "wrong\n").unwrap();
         assert!(

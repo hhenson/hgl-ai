@@ -155,7 +155,7 @@ hgl-ai server user ...`).
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log` |
 | `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
 | `screen` | publishes `hgl.notes.screen.<seat>` and `HGL_SCREEN/log.>`; pulls and acknowledges `inbox-screen`; reads `HGL_STATE`, `HGL_TREES` and `HGL_SCREEN/rule.>` |
-| `screen-rules` | writes `HGL_SCREEN/rule.>` and reads `HGL_SCREEN/log.>` by key |
+| `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` |
 | `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_TREES`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold` (the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
 | `admin` | everything (`hgl-ai init`, `server install`, `build recipe import`) |
 
@@ -175,6 +175,22 @@ older hub too), then rerun `hgl-ai server install`; until then `doctor` on the h
 `hub inboxes`. Upgrading a client includes restarting its running bridge and builder
 services (rerun `hgl-ai client install`, which restarts them): a running process keeps
 the shared inbox until it restarts.
+
+`doctor` checks the role boundaries (hgl-ai#141):
+
+- `hub boundary` (every host): tries writes to `HGL_CANARY`, which no role may make,
+  directly and as a JetStream reply subject, and reports one that arrives. That is a
+  breach detector, never proof of isolation:
+  - a write seen fails on role accounts;
+  - one account warns until the cutover (hgl-ai#147);
+  - `ok` only on the hub, when it serves role accounts and `nats.conf` passes the account
+    audit;
+  - elsewhere it warns "cannot test".
+- `hub accounts` (the hub): `nats.conf` against the registry: each role's users in its
+  own account, the admin alone in `HUB`, no stream exports, no export wider than the
+  access table, imports within it. Users in one account warn.
+- `hub clients` (the hub): live hosts whose client cannot use role accounts yet.
+- `hub` looks up only the streams and buckets the host's role may read.
 
 ```sh
 hgl-ai server user add build-1 --role seat         # writes hub-users/build-1.cred
@@ -200,6 +216,15 @@ nk -inkey ~/.config/hgl-ai/hub-users/controller-rules.seed -pubout
 
 Register the printed public key as the hub's server user with
 `hgl-ai server user add controller-rules --role screen-rules --nkey U...`.
+Rerun `hgl-ai server install` on an existing hub to load the updated grants.
+
+Use that key as `HGL_AI_HUB_CREDENTIAL` with `hgl-ai screen rule add FILE`,
+`rule retire ID`, `rule list`, `rule show ID` and `screen log [--since SEQ]`.
+Load one JSON rule with `id`, `kinds`, `roles`, a one-sentence `when`,
+`action` (`close` or `answer`), `reply` for an answer, `cites`
+(`repo#number` or an exact decision line), and `expires` (UTC
+`YYYYMMDDTHHMMSSZ`). New rules start in `shadow`. If a rule command reports
+a pending decision-log write, repeat the same command to finish it.
 
 `user add` and `remove` rewrite `nats.conf` and reload the hub (SIGHUP through
 its pid file; connections that stay valid are kept). On the client: `hgl-ai client install --token-file <the .cred>`. A
