@@ -80,7 +80,7 @@ impl Hub {
             }
         }
         std::fs::write(dir.path().join("nats.conf"), conf).unwrap();
-        let child = Self::spawn(&bin, dir.path());
+        let child = Self::spawn(&bin, dir.path(), "-1");
         let mut hub = Hub {
             child,
             dir,
@@ -91,11 +91,11 @@ impl Hub {
         Some(hub)
     }
 
-    fn spawn(bin: &Path, dir: &Path) -> Child {
+    fn spawn(bin: &Path, dir: &Path, port: &str) -> Child {
         Command::new(bin)
             .arg("-c")
             .arg(dir.join("nats.conf"))
-            .args(["-p", "-1"])
+            .args(["-p", port])
             .arg("-l")
             .arg(dir.join("nats.log"))
             .arg("--ports_file_dir")
@@ -111,7 +111,18 @@ impl Hub {
         self.child.kill().expect("stop nats-server");
         self.child.wait().expect("reap nats-server");
         let bin = find_on_path("nats-server").expect("find nats-server for restart");
-        self.child = Self::spawn(&bin, self.dir.path());
+        self.child = Self::spawn(&bin, self.dir.path(), "-1");
+        self.wait_for_port();
+    }
+
+    /// Stop the server and start another (a new server id) on the same port and store, so
+    /// a client reconnects to it.
+    fn restart_same_port(&mut self) {
+        let port = self.url.rsplit(':').next().unwrap().to_string();
+        self.child.kill().expect("stop nats-server");
+        self.child.wait().expect("reap nats-server");
+        let bin = find_on_path("nats-server").expect("find nats-server for restart");
+        self.child = Self::spawn(&bin, self.dir.path(), &port);
         self.wait_for_port();
     }
 

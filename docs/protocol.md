@@ -369,7 +369,8 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
 | `tasks` | coordinator service | The last note about each task with a worktree: rows `REPO ISSUE KIND SENDER RECIPIENT AT`, tab-separated, sorted; then `# tree HOST SEAT REPO ISSUE implement\|review CREATED KIND SENDER RECIPIENT AT` per worktree (no path; the newest note about the task that the seat sent or got, or that went to `all`; `-` with none). Read from the notes stream every 10 s; written when it changes. |
 | `decisions.log` | controller, console | The controller's decision log (OWN-8): newest 2000 lines. |
 | `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","by","sent","uuid","notes_at","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, every write fenced (below), by the intent's state table only (crates/gh/src/intent.rs); deleted when every step is done. |
-| `landing.<repo>.epoch` | the landing lock | JSON `{"holder","at"}`, written when the lock is taken: its sequence is the holder's fence token. Never a record; scans skip it. |
+| `landing.<repo>.e` | the landing lock | The epoch: JSON `{"holder","at","generation"}`, written when the lock is taken; its sequence is the holder's fence token. Never a record; scans skip it. |
+| `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
 | `botreq.<digest>` | controller | A bot request intent (repository, PR and head), saved before posting and removed after the decision log is recorded. The bot loop retries intents independently of the PR table. |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
@@ -405,21 +406,29 @@ lease.
 the merge, `landed.log`, `main` and the `landed` notes are done.
 
 The landing lock fences the landing record (hgl-ai#123, the fencing design). Taking it
-writes `landing.<repo>.epoch`; that write's sequence is the holder's token. Every write and
-delete of a `landing.<repo>.<pr>` record publishes with
+writes the epoch `landing.<repo>.e`; that write's sequence is the holder's token. The epoch
+names the lease's generation (the `HGL_LOCKS` revision that created it) and is written by a
+compare-and-set at the revision read, only over an older generation, so a delayed former
+holder cannot install its epoch after a later holder's. A newer generation stops the
+landing (`LeaseLost`), unless the lease is still confirmed ours (`HGL_LOCKS` was made
+again). Every write and delete of a `landing.<repo>.<pr>` record publishes with
 `Nats-Expected-Last-Subject-Sequence: <token>` and
-`Nats-Expected-Last-Subject-Sequence-Subject: $KV.HGL_STATE.landing.<repo>.>`, and its
-sequence is the next token. The store refuses it (error 10071) once any other write under
-`landing.<repo>.` came first: a later holder's epoch, or a manual `state put` or
-`state del`. A refused write stops the landing (`LeaseLost`) and is never retried. A write
-that gets no answer leaves the token unknown, so nothing more is written. The header is
-nats-server 2.11.0's (nats-io/nats-server#5281): before its first fenced write, each
-connection checks the server is 2.11.0 or later and that a deliberately stale fenced write
-to a scratch key under the filter is refused, and taking the lock fails when either check
-does. `landed.log` and `main` are global keys, not fenced. `landed.log` gains a line (from a
-confirmed merge) and is trimmed in one compare-and-set, with nothing written when the line
-is there. `main` is written at the revision read before GitHub was read. A conflict on
-either reads again and recomputes, so a late writer leaves a true value.
+`Nats-Expected-Last-Subject-Sequence-Subject: $KV.HGL_STATE.landing.<repo>.*`, and its
+sequence is the next token. The filter is one token, so a repository `alpha.docs` is not
+under `alpha`'s. The store refuses the write (error 10071) once any other write under it
+came first: a later holder's epoch, or a manual `state put` or `state del`. A refused write
+stops the landing (`LeaseLost`) and is never retried. A write that gets no answer is the
+hub unreachable (exit 10) and leaves the token unknown, so nothing more is written. The
+header is nats-server 2.11.0's (nats-io/nats-server#5281), and 2.11.0 to 2.11.6 can skip
+it by header order (fixed in 2.11.7). On each server a connection is on, before a fenced
+write there, it checks the server is 2.11.7 or later and that a deliberately stale fenced
+write to `landing.<repo>.p` is refused; taking the lock, or the write, fails when either
+check does. The epoch and probe keys fit wherever a record key does. `landed.log` and
+`main` are global keys, not fenced. `landed.log` gains a line (from a confirmed merge) and
+is trimmed in one compare-and-set, with nothing written when the line is there. `main` is
+written at the revision read before GitHub was read (a deleted key's included). The hold
+and the lease are checked before each GitHub request for it. A conflict on either reads
+again and recomputes, so a late writer leaves a true value.
 
 One landing verdict decides what a landing may do (`landing::verdict`, the rules in
 crates/gh/src/landing.rs). It is made from the pull request, the landing record and

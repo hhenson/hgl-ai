@@ -1001,6 +1001,9 @@ pub async fn record<G: Gh>(
         .await?;
     }
     append_landed(bus, repo, number, merge).await?;
+    // Every GitHub request for `main`, a retry's included, after the hold and (under a
+    // landing lock) the lease check (r6's finding 8 on #254).
+    let gh = &Checked::new(gh, Guard::new(Some(bus), lock));
     store::put_fresh(bus, state::KEY_MAIN, || main_text(gh, s)).await?;
     Ok(format!(
         "recorded {repo} #{number} at {} in {} and {}",

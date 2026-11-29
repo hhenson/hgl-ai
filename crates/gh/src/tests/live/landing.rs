@@ -148,6 +148,18 @@ async fn a_landing_cut_off_after_the_merge_is_finished_by_its_retry() {
         l.outcome.line
     );
     assert!(l.outcome.satisfied());
+    // r6's finding 10 on #254: no pins, so the record went under the landing's own lock,
+    // not under a second one taken for it.
+    let epoch = b
+        .state_get(&crate::lock::epoch_key("alpha"))
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert!(
+        epoch.contains("(land alpha#7)") && !epoch.contains("finishing"),
+        "{epoch}"
+    );
     assert_eq!(posts(&gh, "pulls/7/merge-async"), 1, "not merged again");
     let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
     assert_eq!(log.lines().count(), 1, "{log}");
@@ -1337,6 +1349,53 @@ async fn a_refused_request_then_a_merge_with_no_commit_waits() {
         .await
         .unwrap()
         .expect("the intent kept");
+    assert_eq!((rec.head.as_str(), rec.merge()), (HEAD, None));
+}
+
+/// r6's finding 7 on #254: a merge refused (HTTP 405) with the pull request still open
+/// deletes the intent, fenced; when another write under the fence came during the merge
+/// request, the delete is refused, and that is the error (the intent stays), not the 405's
+/// BLOCKED.
+#[tokio::test]
+async fn a_refused_merge_reports_a_failed_fenced_delete() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins = vec![];
+    let gh = merge_once_gh(|g| g);
+    put_first(
+        &gh,
+        FakeGh::default().fail(
+            "pulls/7/merge-async",
+            "gh: Pull Request is not mergeable (HTTP 405)",
+        ),
+    );
+    // Still open after the refusal: nothing claimed.
+    for r in gh
+        .rules
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .filter(|r| r.0 == "pulls/7" && !r.2)
+    {
+        r.1.stdout = fixture("pr-open.json");
+    }
+    let other = bus(&h).await;
+    let gh = Before::new(gh, "pulls/7/merge-async", async move {
+        other.state_put("landing.alpha.9", "{}").await.unwrap();
+    });
+    let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default()).await;
+    assert!(
+        matches!(r, Err(Error::LeaseLost(_))),
+        "{:?}",
+        r.map(|l| l.outcome.line)
+    );
+    let rec = crate::progress::read(&b, "alpha", 7)
+        .await
+        .unwrap()
+        .expect("the intent stays");
     assert_eq!((rec.head.as_str(), rec.merge()), (HEAD, None));
 }
 
