@@ -2805,44 +2805,6 @@ pub async fn drop_car<G: crate::exec::Gh>(
                 "pending merge reconciled or waiting; retry drop afterwards".into(),
             ));
         }
-        Ok(())
-    }
-    .await;
-    lock.release().await;
-    result?;
-    drop_car_after_settlement(bus, repo, pr, dry_run).await
-}
-
-/// Drop a car and mark every following car for rebuilding. The marks are durable so a
-/// restart cannot accidentally treat a branch containing the dropped car as current.
-async fn drop_car_after_settlement(bus: &Bus, repo: &str, pr: u64, dry_run: bool) -> Result<bool> {
-    use std::time::Duration;
-    key(repo)?;
-    if dry_run {
-        let snapshot = read(bus, repo).await?;
-        if snapshot.train.pending.is_some() {
-            return Err(Error::Invalid(
-                "settle the pending train operation before dropping a car".into(),
-            ));
-        }
-        if !snapshot.train.cars.iter().any(|car| car.pr == pr) {
-            return Ok(false);
-        }
-        if crate::progress::record_exists(bus, repo, pr).await? {
-            return Err(Error::Invalid(
-                "train car has a landing record or its state is unavailable".into(),
-            ));
-        }
-        return Ok(true);
-    }
-    let lock = LandLock::acquire(bus, repo, "train drop", Duration::ZERO).await?;
-    let result = async {
-        let mut snapshot = read(bus, repo).await?;
-        if snapshot.train.pending.is_some() {
-            return Err(Error::Invalid(
-                "settle the pending train operation before dropping a car".into(),
-            ));
-        }
         let Some(index) = snapshot.train.cars.iter().position(|car| car.pr == pr) else {
             return Ok(false);
         };
