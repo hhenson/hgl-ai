@@ -267,9 +267,11 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   `format-patch` shows them, and the uncommitted changes) and, when there are commits, a
   git bundle of the same name holding every commit origin lacks, merges whole, so origin
   alone can read it (a review tree's own merge counts only as an ancestor of later
-  commits). A ref is absent only on an exact lookup's word (`show-ref --exists` exit 2); any git error reading
-  one fails the step, so nothing is reset or deleted unsalvaged. A salvage
-  unchanged since the last try is not written again.
+  commits). The patch records the full checkout commit for uncommitted changes.
+  A ref is absent only on an exact lookup's word (`show-ref --exists` exit 2).
+  A clean checkout with an absent symbolic `HEAD` target still salvages the recorded
+  branch. Any Git error reading a ref fails the step. A salvage unchanged since the
+  last try is kept.
 - **PROTO-15 — Leftovers are visible.** `hgl-ai tree list --stale` lists
   trees whose issue is closed or that are older than `stale_after` (default
   3 days). The bridge posts that list and the disk use of `work_root` to the
@@ -298,8 +300,9 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   the pushed task head like any new tree (PROTO-14); the other tree's unpushed work stays
   there until that tree pushes or its removal salvages it. Before every turn of an
   implementor tree, new or kept, `HEAD` must be on the tree's own branch and the pushed
-  task head an ancestor of it. The branch counts as not pushed only when origin says it
-  has no such branch; any other failure to read or fetch it holds the notes. A kept tree fast-forwards to the pushed branch, keeping its
+  task head an ancestor of it. A successful listing without the exact `refs/heads/<name>`
+  means the branch is unpublished. A listing or fetch error holds the notes.
+  A kept tree fast-forwards to the pushed branch, keeping its
   uncommitted changes; when `HEAD` is detached or on another branch, its branch has
   diverged, or such a change is in a file the pushed commits change, no turn runs: the
   notes are held and retried, and the bridge sends the controller one `blocked` note

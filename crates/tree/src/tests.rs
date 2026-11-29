@@ -1662,43 +1662,31 @@ fn salvage_patches(e: &Env, who: &str, n: u64) -> Vec<PathBuf> {
         .collect()
 }
 
-/// r6's finding 1 at 91021b61: the clone's fetch works, the task branch's own fetch fails.
-/// The check before the turn fails, so the notes are held; it never says `Current` for a
-/// tree behind the pushed branch.
 #[test]
-fn a_failed_branch_fetch_fails_the_check_before_a_turn() {
+fn a_failed_branch_listing_or_fetch_fails_the_check_before_a_turn() {
     let e = env();
-    let (w1, _src1, src2, branch) = two_trees(&e, 89);
+    let (w1, src1, src2, branch) = two_trees(&e, 89);
+    let before = head(&e, &src1);
     let theirs = commit(&e.git, &src2, "w2.txt", "w2\n", "w2 pushes");
     push(&e, &src2, &branch);
-    let marker = e.root.join("fail-branch-fetch");
-    let wrapper = e.root.join("git-wrapper");
-    std::fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nif [ -e '{}' ]; then for a in \"$@\"; do case \"$a\" in +refs/heads/*) echo 'fatal: the connection was lost' >&2; exit 128;; esac; done; fi\nexec git \"$@\"\n",
-            marker.display()
-        ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let github = Github {
-        clone_url: format!("{}/{{repo}}.git", e.root.display()),
-        ..Github::default()
-    };
-    let trees = Trees::with(
-        Layout::new(e.root.join("work")).unwrap(),
-        "build-1",
-        &github,
-        Git {
-            program: wrapper,
-            env: e.git.env.clone(),
-        },
-    );
-    std::fs::write(&marker, "").unwrap();
-    let err = trees.refresh_branch(&w1.dir, &w1.file).unwrap_err();
-    assert!(err.to_string().contains("connection was lost"), "{err}");
+    let (trees, marker) = faulty_trees(&e);
+    // The clone's general fetch works; the listing or the task branch's own fetch fails.
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    for arg in ["ls-remote", &refspec] {
+        std::fs::write(&marker, arg).unwrap();
+        let err = trees.refresh_branch(&w1.dir, &w1.file).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TreeError::Git {
+                    code: Some(128),
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert_eq!(head(&e, &src1), before);
+    }
     std::fs::remove_file(&marker).unwrap();
     assert_eq!(
         trees.refresh_branch(&w1.dir, &w1.file).unwrap(),
@@ -1712,6 +1700,41 @@ fn a_failed_branch_fetch_fails_the_check_before_a_turn() {
     assert_eq!(
         trees.refresh_branch(&w3.dir, &w3.file).unwrap(),
         Refresh::Current
+    );
+}
+
+#[test]
+fn refresh_matches_the_exact_published_branch() {
+    let e = env();
+    let c = e
+        .trees
+        .create(&seat("w1"), &task(263), &implement("Exact branch"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let branch = c.file.branch.as_deref().unwrap();
+    let tag = format!("archive/refs/heads/{branch}");
+    let tag_ref = format!("refs/tags/{tag}");
+    e.git.run(&e.seed, ["tag", &tag]).unwrap();
+    e.git
+        .run(&e.seed, ["push", "--quiet", "origin", &tag_ref])
+        .unwrap();
+    assert_eq!(
+        e.trees.refresh_branch(&c.dir, &c.file).unwrap(),
+        Refresh::Current
+    );
+    assert_eq!(head(&e, &src), c.file.start);
+    assert!(status(&e, &src).is_empty());
+
+    let pushed = commit(&e.git, &e.seed, "pushed.txt", "new\n", "advance task");
+    push(&e, &e.seed, branch);
+    assert_eq!(
+        e.trees.refresh_branch(&c.dir, &c.file).unwrap(),
+        Refresh::Forwarded(pushed.clone())
+    );
+    assert_eq!(head(&e, &src), pushed);
+    assert_eq!(
+        std::fs::read_to_string(src.join("pushed.txt")).unwrap(),
+        "new\n"
     );
 }
 
@@ -1748,6 +1771,210 @@ fn removing_a_detached_tree_salvages_its_branch() {
     let text = std::fs::read_to_string(&patch).unwrap();
     assert!(text.contains("w1 private"), "{text}");
     assert!(bundle_heads(&e, &patch).contains(&private));
+}
+
+fn fresh_clone(e: &Env) -> PathBuf {
+    let fresh = e.root.join("fresh");
+    let origin = e.root.join("demo.git");
+    e.git
+        .run(
+            &e.root,
+            [
+                "clone",
+                "--quiet",
+                "--no-local",
+                origin.to_str().unwrap(),
+                fresh.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+    fresh
+}
+
+#[test]
+fn an_uncommitted_patch_records_its_published_checkout_base() {
+    let e = env();
+    let c = e
+        .trees
+        .create(&seat("w1"), &task(262), &implement("Published patch base"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let branch = c.file.branch.as_deref().unwrap();
+    let parent = commit(&e.git, &src, "edit.txt", "parent\n", "published parent");
+    commit(&e.git, &src, "edit.txt", "tip\n", "published tip");
+    push(&e, &src, branch);
+    e.trees.refresh_branch(&c.dir, &c.file).unwrap();
+    e.git
+        .run(&src, ["switch", "--quiet", "--detach", &parent])
+        .unwrap();
+    std::fs::write(src.join("edit.txt"), "recovered\n").unwrap();
+
+    let patch = e
+        .trees
+        .remove(&seat("w1"), &task(262), false)
+        .unwrap()
+        .unwrap()
+        .salvage
+        .unwrap();
+    let text = std::fs::read_to_string(&patch).unwrap();
+    assert!(text.contains("unpushed commits: 0"), "{text}");
+    assert!(!patch.with_extension("bundle").exists());
+    let checkout = text
+        .lines()
+        .find_map(|line| line.strip_prefix("# checkout: "))
+        .expect("full checkout base in patch header");
+    assert_eq!(checkout, parent);
+    let fresh = fresh_clone(&e);
+    e.git
+        .run(&fresh, ["switch", "--quiet", "--detach", checkout])
+        .unwrap();
+    e.git
+        .run(&fresh, ["apply", patch.to_str().unwrap()])
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(fresh.join("edit.txt")).unwrap(),
+        "recovered\n"
+    );
+}
+
+#[test]
+fn removing_a_clean_unborn_checkout_salvages_the_recorded_branch() {
+    let e = env();
+    let c = e
+        .trees
+        .create(&seat("w1"), &task(265), &implement("Unborn checkout"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let branch = c.file.local().unwrap();
+    let private = commit(&e.git, &src, "private.txt", "private\n", "private commit");
+    e.git
+        .run(&src, ["switch", "--quiet", "--orphan", "new-history"])
+        .unwrap();
+    assert!(status(&e, &src).is_empty());
+
+    let removed = e
+        .trees
+        .remove(&seat("w1"), &task(265), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed.local_branch.as_deref(), Some(branch));
+    assert!(!c.dir.exists());
+    let bundle = removed.salvage.unwrap().with_extension("bundle");
+    let fresh = fresh_clone(&e);
+    e.git
+        .run(
+            &fresh,
+            [
+                "fetch",
+                "--quiet",
+                bundle.to_str().unwrap(),
+                &format!("refs/heads/{branch}:refs/restored"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        e.git
+            .run(&fresh, ["rev-parse", "refs/restored"])
+            .unwrap()
+            .trim(),
+        private
+    );
+    assert!(
+        e.trees
+            .remove(&seat("w1"), &task(265), false)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(salvage_patches(&e, "w1", 265).len(), 1);
+}
+
+#[test]
+fn failing_to_resolve_an_existing_checkout_tip_holds_cleanup() {
+    let e = env();
+    let c = e
+        .trees
+        .create(&seat("w1"), &task(265), &implement("Existing checkout tip"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let branch = c.file.local().unwrap();
+    let private = commit(&e.git, &src, "private.txt", "private\n", "private commit");
+    e.git
+        .run(&src, ["switch", "--quiet", "-c", "checkout-tip"])
+        .unwrap();
+    let (trees, marker) = faulty_trees(&e);
+    for arg in [
+        "symbolic-ref",
+        "refs/heads/checkout-tip",
+        "refs/heads/checkout-tip^{commit}",
+        "status",
+    ] {
+        std::fs::write(&marker, arg).unwrap();
+        let err = trees.remove(&seat("w1"), &task(265), false).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TreeError::Git {
+                    code: Some(128),
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert!(c.dir.join(TASK_FILE).is_file());
+        assert_eq!(head(&e, &src), private);
+        assert_eq!(
+            e.git
+                .run(&src, ["rev-parse", &format!("refs/heads/{branch}")])
+                .unwrap()
+                .trim(),
+            private
+        );
+        assert!(salvage_patches(&e, "w1", 265).is_empty());
+    }
+    std::fs::remove_file(marker).unwrap();
+    let patch = trees
+        .remove(&seat("w1"), &task(265), false)
+        .unwrap()
+        .unwrap()
+        .salvage
+        .unwrap();
+    assert!(bundle_heads(&e, &patch).contains(&private));
+}
+
+#[cfg(unix)]
+#[test]
+fn removing_a_checkout_on_a_non_utf8_branch_salvages_its_tip() {
+    let e = env();
+    let c = e
+        .trees
+        .create(&seat("w1"), &task(265), &implement("Checkout ref bytes"))
+        .unwrap();
+    let src = c.dir.join("src");
+    e.git
+        .run(
+            &src,
+            [
+                OsStr::new("switch"),
+                OsStr::new("-c"),
+                OsStr::from_bytes(b"checkout-\xff"),
+            ],
+        )
+        .unwrap();
+    let private = commit(
+        &e.git,
+        &src,
+        "private.txt",
+        "private\n",
+        "checkout-only commit",
+    );
+    let patch = e
+        .trees
+        .remove(&seat("w1"), &task(265), false)
+        .unwrap()
+        .unwrap()
+        .salvage
+        .unwrap();
+    assert!(bundle_heads(&e, &patch).contains(&format!("{private} HEAD")));
 }
 
 /// r6's finding 3 at 91021b61: a tag shares the name of a leftover branch one commit ahead
