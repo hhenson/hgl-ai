@@ -88,6 +88,95 @@ async fn gate_builds_write_verdicts_and_a_moved_main_is_built_again() {
     r.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate_path_skips_pass_but_missing_requirements_block() {
+    use crate::builds::VerdictState;
+    use hgl_ai_build::{store, summary};
+    use hgl_ai_proto::build::{BuildStatus, StepSelection, StepStatus, VerdictValue};
+    let Some(r) = GateRig::start(true).await else {
+        return;
+    };
+    let recipe = format!(
+        "{GATE_RECIPE}\n{}",
+        r#"[[step]]
+name = "integration"
+paths = ["integration-*.txt"]
+run = "exit 1"
+needs = ["tool:hgl-ai-q310-test-missing-tool"]
+"#
+    );
+    store::recipe_put(&r.b, &recipe, None).await.unwrap();
+    // Only main changes a matching path. The PR's prepared merge adds g.txt.
+    let main = commit_on(&r.seed, "main", &r.m1, "integration-base.txt", "base");
+    let builds = controller_builds();
+    let run_for = async |head: &str| {
+        let key = r.key(head, &main).await;
+        let verdict = r.b.verdict_get(&key).await.unwrap().unwrap();
+        let id = VerdictValue::parse(&verdict.value).unwrap().id.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(run) = store::run_get(&r.b, &id).await.unwrap()
+                && run.status.is_final()
+            {
+                break run;
+            }
+            assert!(Instant::now() < deadline, "missing final summary");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let verdict = judged(&r.b, &builds, r.name, &r.head, &main).await;
+    let VerdictState::Pass(value) = verdict else {
+        panic!("{verdict:?}");
+    };
+    assert_eq!(
+        VerdictValue::parse(&value).unwrap().reason.as_deref(),
+        Some("skipped: integration")
+    );
+    let run = run_for(&r.head).await;
+    assert_eq!(run.status, BuildStatus::Pass);
+    assert_eq!(run.base_sha.as_deref(), Some(main.as_str()));
+    assert_eq!(run.steps[1].status, StepStatus::Skipped);
+    assert!(summary::render(&run).contains("(no changed paths matched)"));
+
+    // An intervening push cannot reuse the earlier skip and passing verdict.
+    let moved = commit_on(&r.seed, "feature", &r.head, "integration-pr.txt", "pr");
+    assert_eq!(
+        r.state(None, &moved, &main).await,
+        VerdictState::Missing(None)
+    );
+    let missing = "needs tool:hgl-ai-q310-test-missing-tool: not on PATH";
+    let verdict = judged(&r.b, &builds, r.name, &moved, &main).await;
+    assert!(
+        matches!(&verdict, VerdictState::NotRun(why) if why.ends_with(missing)),
+        "{verdict:?}"
+    );
+    let key = r.key(&moved, &main).await;
+    let stored = r.b.verdict_get(&key).await.unwrap().unwrap();
+    assert_eq!(
+        VerdictValue::parse(&stored.value)
+            .unwrap()
+            .reason
+            .as_deref(),
+        Some(missing)
+    );
+    let run = run_for(&moved).await;
+    assert_eq!(run.status, BuildStatus::NotRun);
+    let step = &run.steps[1];
+    assert_eq!(step.status, StepStatus::NotRun);
+    assert_eq!(step.selection, Some(StepSelection::Matched));
+    assert_eq!(step.reason.as_deref(), Some(missing));
+
+    // The final summary is also enough when neither verdict copy is available.
+    r.b.verdict_del(&key).await.unwrap();
+    r.b.state_del(&key).await.unwrap();
+    let verdict = r.state(Some(&builds), &moved, &main).await;
+    assert!(
+        matches!(&verdict, VerdictState::NotRun(why) if why.ends_with(missing)),
+        "{verdict:?}"
+    );
+    r.stop().await;
+}
+
 /// The controller on #56: the gate needs the verdict of the current recipe. An update is
 /// another key, asked again; the old revision's pass no longer counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

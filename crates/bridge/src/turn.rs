@@ -59,11 +59,17 @@ pub struct Plan {
 
 /// Of a group's creates, by the stream sequence of the note asking, whatever order they
 /// arrived in (a naked note comes back after later ones): the review sent last (the latest
-/// head), else the implement sent first.
+/// head), else the latest PR verdict, else the implement sent first. A new implementor
+/// tree still starts at the earliest creating note's sequence.
 pub fn choose_create(creates: Vec<(u64, Option<Create>)>) -> Option<(u64, Create)> {
     let mut review: Option<(u64, Create)> = None;
     let mut implement: Option<(u64, Create)> = None;
+    let mut pr: Option<(u64, Create)> = None;
+    let mut first = u64::MAX;
     for (seq, c) in creates {
+        if c.is_some() {
+            first = first.min(seq);
+        }
         match c {
             Some(c @ Create::Review { .. }) if review.as_ref().is_none_or(|(s, _)| seq > *s) => {
                 review = Some((seq, c))
@@ -73,10 +79,13 @@ pub fn choose_create(creates: Vec<(u64, Option<Create>)>) -> Option<(u64, Create
             {
                 implement = Some((seq, c))
             }
+            Some(c @ Create::PullRequest { .. }) if pr.as_ref().is_none_or(|(s, _)| seq > *s) => {
+                pr = Some((seq, c))
+            }
             _ => {}
         }
     }
-    review.or(implement)
+    review.or(pr.map(|(_, c)| (first, c))).or(implement)
 }
 
 /// A task's class and the stream sequence of the note that set it (PROTO-21).
@@ -479,6 +488,19 @@ impl<B: BusApi> Bridge<B> {
                 },
                 None => inbox,
             },
+            Kind::Sendback | Kind::Approved
+                if seat.cfg.role == Role::Implementor
+                    && let (Some(branch), Some(head)) = (&n.branch, &n.head) =>
+            {
+                Plan {
+                    target: tree(false),
+                    create: Some(Create::PullRequest {
+                        branch: branch.clone(),
+                        head: head.clone(),
+                        base: n.base.clone(),
+                    }),
+                }
+            }
             _ if self.trees.existing(seat.name(), &task, true).is_some() => Plan {
                 target: tree(true),
                 create: None,
@@ -521,6 +543,7 @@ impl<B: BusApi> Bridge<B> {
     async fn turn_inner(&self, job: &Job) -> Outcome {
         let seat = &job.seat;
         let name = seat.name().clone();
+        let pr_verdict = matches!(job.create, Some((_, Create::PullRequest { .. })));
         // The directory, its tree, and its turn lock.
         let (dir, held, file, start) = match &job.target {
             Target::Inbox => {
@@ -598,6 +621,9 @@ impl<B: BusApi> Bridge<B> {
                                 }
                                 created.file
                             }
+                            Ok(Err(hgl_ai_tree::TreeError::BranchBlocked(why))) => {
+                                return Outcome::Blocked(why);
+                            }
                             Ok(Err(e)) => return Outcome::PrepFailed(e.to_string()),
                             Err(e) => return Outcome::PrepFailed(e.to_string()),
                         }
@@ -643,7 +669,7 @@ impl<B: BusApi> Bridge<B> {
                 // never one on a stale tree. One whose HEAD is off its own branch, or that
                 // cannot be brought to the pushed branch, holds its notes and tells the
                 // controller.
-                if !*review {
+                if !*review && !pr_verdict {
                     let (trees, d, f) = (self.trees.clone(), dir.clone(), file.clone());
                     match tokio::task::spawn_blocking(move || trees.refresh_branch(&d, &f)).await {
                         Ok(Ok(Refresh::Current)) => {}
@@ -722,6 +748,20 @@ impl<B: BusApi> Bridge<B> {
                 .await
                 .unwrap_or(0);
             let rec = self.trees.record(&dir, f, size);
+            // A report may have read the legacy branch just before this reconciliation.
+            // Publish behind that report, so it cannot restore the old branch.
+            let _registry = if pr_verdict {
+                let key = rec.key();
+                let local = self.registry_lock(&key).await;
+                match FileLock::registry(self.trees.layout().root(), &key).await {
+                    Ok(shared) => Some((local, shared)),
+                    Err(e) => {
+                        return Outcome::PrepFailed(format!("locking the PR tree record: {e}"));
+                    }
+                }
+            } else {
+                None
+            };
             if let Err(e) = self.bus.tree_put(&rec).await {
                 return Outcome::PrepFailed(format!(
                     "registering the task's families and class: {e}"

@@ -10,6 +10,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{Error, Result};
 
+mod controller_merge;
+pub use controller_merge::{LandingWrite, MergeRequest};
+
 /// What one `gh` run returned.
 #[derive(Debug, Clone, Default)]
 pub struct Output {
@@ -20,11 +23,29 @@ pub struct Output {
 
 /// Runs `gh` with arguments and optional standard input.
 pub trait Gh: Sync {
+    fn git_read_token(&self) -> Option<&str> {
+        None
+    }
+    /// Whether this runner permits a Git branch write. Read-only wrappers and
+    /// unrecognised runners fail closed.
+    fn git_write_token(&self) -> Result<Option<&str>> {
+        Err(crate::invalid("git branch write is not permitted"))
+    }
+
     fn exec(
         &self,
         args: Vec<String>,
         stdin: Option<Vec<u8>>,
     ) -> impl Future<Output = Result<Output>> + Send;
+
+    /// Only a runner with an explicit controller transport may approve or merge.
+    fn landing_write(
+        &self,
+        _request: &MergeRequest,
+        _write: LandingWrite,
+    ) -> impl Future<Output = Result<Output>> + Send {
+        async { Err(crate::invalid("landing writes are not permitted")) }
+    }
 
     /// Read a GitHub API endpoint, limiting the bytes captured and omitting diagnostics.
     fn read_bounded(
@@ -34,15 +55,39 @@ pub trait Gh: Sync {
         max: usize,
     ) -> impl Future<Output = Result<String>> + Send {
         async move {
-            let out = self.exec(read_args(path, paginate), None).await?;
-            if out.stdout.len() > max {
-                return Err(crate::invalid("GitHub response exceeds the size limit"));
-            }
+            let out = self.exec(read_args(path, paginate), None).await.map_err(
+                crate::redacted_gh_error("could not read bounded GitHub response"),
+            )?;
             if !out.ok {
-                return Err(crate::invalid("could not read bounded GitHub response"));
+                return Err(bounded_read_error(
+                    out.stderr.as_bytes(),
+                    out.stdout.as_bytes(),
+                ));
+            }
+            if out.stdout.len() > max {
+                return Err(Error::ResponseTooLarge);
             }
             Ok(out.stdout)
         }
+    }
+}
+
+fn bounded_read_error(stderr: &[u8], stdout: &[u8]) -> Error {
+    const MESSAGE: &str = "could not read bounded GitHub response";
+    #[derive(serde::Deserialize)]
+    struct Diagnostic<'a> {
+        message: &'a str,
+    }
+    let stderr = String::from_utf8_lossy(&stderr[..stderr.len().min(4096)]);
+    let from_body = || {
+        stdout.len() <= 4096
+            && serde_json::from_slice::<Diagnostic>(stdout)
+                .is_ok_and(|d| is_rate_limit_text(d.message))
+    };
+    if is_rate_limit_text(&stderr) || from_body() {
+        Error::RateLimited(MESSAGE.into())
+    } else {
+        crate::invalid(MESSAGE)
     }
 }
 
@@ -62,6 +107,8 @@ pub struct GhCli {
     pub timeout: Duration,
     /// `GH_TOKEN` for every run (`[github] token_file`), else `gh`'s own sign-in.
     pub token: Option<String>,
+    /// Path only. The controller credential is never cached on the runner.
+    pub merge_token_file: Option<String>,
 }
 
 impl Default for GhCli {
@@ -70,6 +117,7 @@ impl Default for GhCli {
             program: "gh".into(),
             timeout: Duration::from_secs(90),
             token: None,
+            merge_token_file: None,
         }
     }
 }
@@ -104,13 +152,24 @@ impl GhCli {
 }
 
 impl Gh for GhCli {
+    async fn landing_write(&self, request: &MergeRequest, write: LandingWrite) -> Result<Output> {
+        controller_merge::submit(self, request, write).await
+    }
+
+    fn git_read_token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+    fn git_write_token(&self) -> Result<Option<&str>> {
+        Ok(self.token.as_deref())
+    }
+
     async fn read_bounded(&self, path: &str, paginate: bool, max: usize) -> Result<String> {
         let failed = || crate::invalid("could not read bounded GitHub response");
         let mut cmd = tokio::process::Command::new(&self.program);
         cmd.args(read_args(path, paginate))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .env("GH_PROMPT_DISABLED", "1")
             .env_remove("GH_DEBUG")
             .kill_on_drop(true);
@@ -118,15 +177,21 @@ impl Gh for GhCli {
             cmd.env("GH_TOKEN", token);
         }
         let mut child = cmd.spawn().map_err(|_| failed())?;
-        let mut pipe = child.stdout.take().expect("piped").take(max as u64 + 1);
+        let stdout = child.stdout.take().expect("piped");
+        let diagnostics = child.stderr.take().expect("piped");
         tokio::time::timeout(self.timeout, async {
             let mut bytes = Vec::new();
-            pipe.read_to_end(&mut bytes).await.map_err(|_| failed())?;
+            let mut stderr = Vec::new();
+            tokio::try_join!(
+                async { stdout.take(max as u64 + 1).read_to_end(&mut bytes).await },
+                async { diagnostics.take(4096).read_to_end(&mut stderr).await }
+            )
+            .map_err(|_| failed())?;
             if bytes.len() > max {
-                return Err(crate::invalid("GitHub response exceeds the size limit"));
+                return Err(Error::ResponseTooLarge);
             }
             if !child.wait().await.map_err(|_| failed())?.success() {
-                return Err(failed());
+                return Err(bounded_read_error(&stderr, &bytes));
             }
             String::from_utf8(bytes).map_err(|_| failed())
         })
@@ -229,6 +294,9 @@ pub fn is_read_only(args: &[String]) -> bool {
 }
 
 impl<G: Gh> Gh for ReadOnly<G> {
+    fn git_read_token(&self) -> Option<&str> {
+        self.0.git_read_token()
+    }
     async fn read_bounded(&self, path: &str, paginate: bool, max: usize) -> Result<String> {
         self.0.read_bounded(path, paginate, max).await
     }
@@ -675,6 +743,21 @@ pub(crate) mod fake {
 
     use super::*;
 
+    // Feed typed landing writes through the scripted runner and its race hooks.
+    macro_rules! scripted_landing {
+        () => {
+            async fn landing_write(
+                &self,
+                request: &$crate::exec::MergeRequest,
+                write: $crate::exec::LandingWrite,
+            ) -> $crate::Result<$crate::exec::Output> {
+                self.exec(request.args(write), Some(request.body(write)))
+                    .await
+            }
+        };
+    }
+    pub(crate) use scripted_landing;
+
     #[derive(Default)]
     pub struct FakeGh {
         /// (pattern, output, used once)
@@ -685,6 +768,24 @@ pub(crate) mod fake {
     }
 
     impl FakeGh {
+        /// The bot's last read before the privileged write, and a previously posted
+        /// exact-head approval for tests concerned only with the merge and its aftermath.
+        pub(crate) fn approved_landing(self, full: &str, head: &str, main: &str, pr: &str) -> Self {
+            let pull = format!("repos/{full}/pulls/7");
+            let owner = full.split('/').next().unwrap();
+            let reviews =
+                serde_json::json!([{"user":{"login":owner},"state":"APPROVED","commit_id":head}]);
+            self.on(
+                &format!("--paginate -- {pull}/reviews"),
+                &reviews.to_string(),
+            )
+            .on(&format!("--hostname github.com -- {pull}"), pr)
+            .on(
+                &format!("--hostname github.com -- repos/{full}/git/ref/heads/main"),
+                &serde_json::json!({"object":{"sha":main}}).to_string(),
+            )
+        }
+
         fn push(self, pattern: &str, out: Output, once: bool) -> Self {
             self.rules.lock().unwrap().push((pattern.into(), out, once));
             self
@@ -741,6 +842,11 @@ pub(crate) mod fake {
     }
 
     impl Gh for FakeGh {
+        scripted_landing!();
+        fn git_write_token(&self) -> Result<Option<&str>> {
+            Ok(None)
+        }
+
         async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
             let joined = args.join(" ");
             self.calls.lock().unwrap().push(joined.clone());

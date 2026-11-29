@@ -548,6 +548,9 @@ fn header(d: &Delivery, seat: &Seat) -> String {
     if let Some(x) = n.class {
         h.push_str(&format!(" class={x}"));
     }
+    if let Some(source) = n.sendback_class {
+        h.push_str(&format!(" sendback_class={source}"));
+    }
     if n.priority != NotePriority::Normal {
         h.push_str(&format!(" priority={}", n.priority));
     }

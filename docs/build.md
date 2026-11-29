@@ -43,11 +43,27 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 ```
 
 - A step's `run` may be a table per platform: `run.default = "..."`, `run.windows = "..."`.
+- A step may set `paths = ["crates/bridge/**", "Cargo.lock"]`. Any match selects it.
+  Patterns are relative to the repository root. Git matches case by default.
+  `GIT_ICASE_PATHSPECS=1` allows case-insensitive matches. `*` and `?` match within one
+  path component, and a `**` component matches across directories. Deleted paths and
+  both sides of moves count. A selected step also selects its prerequisites in the plan.
+- BUILD-15 compares the exact base commit to the prepared pull request merge.
+  For a local or CI pull request build, check out that merge with its base available
+  and pass `hgl-ai build run --pr-base SHA`. An absent or unusable comparison, including
+  a dirty local checkout, runs all applicable steps. Other builds run fully, including
+  GitHub `v*` tags, `workflow_dispatch`, and nightly (`schedule`), even when given
+  `--pr-base`.
+- The summary records why a path-filtered step was selected or omitted. For example,
+  the summary can show `integration skipped - (no changed paths matched)` and its
+  passing gate verdict can include `skipped: integration`. A missing tool or SDK for a
+  selected step reports `not-run` with the prerequisite and blocks the gate.
 - `needs`: `sdk:NAME` is met by `[builder.sdk] NAME = PREFIX` on the builder's host (steps
   see `HGL_SDK_NAME`); `tool:NAME` by a command on `PATH`; `step:NAME` by that earlier step
   passing. A missing SDK or tool is *not run*, not a failure.
-- Steps see `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR` (CMake trees go there) and `CARGO_TARGET_DIR` and `TMPDIR` inside the build workspace. `env`
-  values expand `$VAR` from these.
+- Steps see `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR` (CMake trees go there),
+  `CARGO_TARGET_DIR` and `TMPDIR` inside the build workspace. Cached jobs also set
+  `CARGO_BUILD_BUILD_DIR`. Values in `env` expand `$VAR` from these variables.
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the
   `.xml` ones (else the log). `lines` takes `patterns = { error = [...], warning = [...] }`
   with named groups `file`, `line`, `col`, `code`, `message`.
@@ -81,6 +97,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   does not pass skips the rest unless `--keep-going`. Logs go to
   `$HGL_AI_TASK_DIR/build-logs/<id>/<step>.log` (stdout and stderr together), with
   `status.json` and `summary.json`; `hgl-ai build log ID STEP --bytes A-B` prints a range.
+  On the build host it also finds retained logs in other task directories under the
+  configured work root. Use `--log-dir` for logs saved elsewhere.
   Shared summaries omit host-local log paths; local status files retain them.
   Exit status 0 pass, 1 fail, 3 not run. Build ids are `YYYYMMDD-HHMMSS-xxxxxx` (UTC).
 - **BUILD-5 — Detached.** `--detach` returns a build id at once; `hgl-ai build status ID`
@@ -94,7 +112,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     draining or retired, busy of slots, free disk, tool versions). The sender picks a ready
     one (`--builder LABEL` to choose); an unreachable one holds the job until it is back.
   - The job is a `build` note to `builder-<label>` at the exact head (optionally `--base`
-    to merge onto). The builder checks it out in `<work_root>/builder/jobs/<id>/` from its
+    to merge onto). The builder checks it out under `<work_root>/builder/jobs/` from its
     clone in `clones/<repo>` (submodules too), runs the recipe, and removes the checkout
     (cleanup is part of done). One build at a time unless `[builder] concurrency = N`.
     One process serves a builder: it holds a `flock` on this host and the lease
@@ -111,6 +129,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   - `hgl-ai builder drain|retire|resume LABEL` sets `HGL_STATE/builder.<label>`;
     `mode = drain` drains every builder. A shutdown cancels running builds and returns
     their jobs to the inbox.
+  - Cargo 1.91+ reuses intermediates in `cargo-cache/<platform>/` under the executor's
+    work directory. A cache slot belongs to one repository and one job at a time.
+    It uses a stable checkout path under `jobs/`, with a fresh checkout and fresh final
+    outputs for every job. Only passing jobs that finish cleanup leave reusable slots.
+    Set `cargo_cache_gib` in `[builder]` or `[[builder.remote]]` (default 32, zero to
+    disable). The builder evicts the least recently used idle slots to that limit.
+    Active jobs can temporarily exceed it.
 - **BUILD-7 — Metrics.** Every run's summary is kept on the hub (`HGL_BUILD/run.<id>`, with
   a retention limit) so the console can chart build time, failure rate and peak memory per
   repository, step and platform. The hub keeps the first 20 errors and failures of each
@@ -118,17 +143,20 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   [--failed]`.
 
 - **BUILD-15 — Gate builds.** Where `[github.gate.<repo>] verdicts` names local build
-  verdicts, `gh land` and `gh merge-if-clean` ask for each one that has no `pass` or
+  verdicts, `gh land`, `gh merge-if-clean` and `gh train` ask for each one that has no `pass` or
   `fail` for the pull request's head on the current `main` under the current recipe: a
   `build` job with `verdict = "<name>"`, `issue` the pull request and `base` the `main`
   commit the gate read, to a ready builder of the platform the name stands for (`linux`,
   `macos` or `mac`, `windows`). The gate waits while it builds, is blocked by a `fail` or
   a `not-run`, and asks again when `main` moves or the recipe changes. Dry runs only
-  read.
+  read. hgl-ai runs Linux CI on pull requests and main; release tags (`v*`) and manual
+  CI runs also run macOS lint and tests. Its default gate requires a macOS fleet verdict;
+  its recipe does not run on Windows.
   - The builder refuses a verdict for another platform, a job without a pull request, a
     `base` that is not a commit, one limited to some steps, or one pinned to a recipe
-    revision. It merges the head onto `base`, runs every step of the current recipe, and
-    records the commit it merged onto (`base_sha` in the summary).
+    revision. It merges the head onto `base`, runs the current recipe with its path
+    filters, and records the commit it merged onto (`base_sha` in the summary). A job
+    with a final verdict for the exact pair and recipe skips checkout and all steps.
   - It writes `HGL_VERDICTS/verdict.<repo>.<pr>.<name>.<pair>` and, until cutover, the same key in
     `HGL_STATE` (`docs/protocol.md` §8): the key of exactly what it judges, the head, the `main` commit and the recipe revision.
     It writes `running` once checked out, bounded by `until` (its steps' time limits and
@@ -150,6 +178,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     from `HGL_HOSTS` or retired, a queued job's builder not taking jobs, past `until`, or
     an end without its verdict. A `running` it did not ask for is waited on unless it is
     lost the same way. One command asks a pair at most 3 times, then reports it not run.
+  - The train uses proposed main as its build base. Under the landing lock it keeps the
+    latest request per PR and verdict on the hub, resumes dispatch with the same job ID,
+    and waits for queued jobs across invocations. The train checks for merge conflicts
+    before dispatching. A stored `not-run` blocks admission or removes the car unless
+    Git confirms a conflict, which follows the merge-only sendback.
   - Verdict keys go on facts, never on a note's word (notes are not authenticated,
     hgl-ai#16). On a `landed` or `closed` note, a builder asks GitHub for the pull
     request's state. It purges that pull request's keys only if GitHub reports it merged
@@ -192,7 +225,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `<data_dir>/builder/ssh/`, mode 0700), checks it on its heartbeat and reconnects with
   backoff. A job in flight when it drops is *remote unreachable*, not a failure, and is
   retried once on reconnect; jobs wait while it is down.
-- **BUILD-13 — How it runs.** Git checks out the head in `<work_dir>/jobs/<id>/` on the
+- **BUILD-13 — How it runs.** Git checks out the head under `<work_dir>/jobs/` on the
   remote; each step runs as `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass
   -EncodedCommand <step>` (no machine-wide policy change), its output streamed back into
   the proxy's log and parsed there. The proxy enforces the time limit: on expiry or cancel

@@ -90,8 +90,10 @@ pub struct Config {
 pub struct Precheck {
     /// Local seats whose primary model bindings run the judgement rules.
     pub models: Vec<Seat>,
-    /// Reserved for coordinator enforcement. The judgement command always records only.
+    /// Record judgement evidence without enforcing it. Multiple models always run in shadow.
     pub shadow: bool,
+    /// Longest wait for a bot round, measured from the Ready note.
+    pub bot_wait: String,
 }
 
 impl Default for Precheck {
@@ -99,6 +101,7 @@ impl Default for Precheck {
         Self {
             models: Vec::new(),
             shadow: true,
+            bot_wait: "30m".into(),
         }
     }
 }
@@ -317,6 +320,12 @@ pub struct Github {
     /// comment on pull requests. Without this file, use `gh`'s own sign-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<String>,
+    /// Private controller or coordinator file, opened only to approve and merge a gated head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_token_file: Option<String>,
+    /// Delegate agent-initiated landings to the fixed, separately installed sudo helper.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub landing_via_sudo: bool,
 }
 
 pub fn default_clone_url() -> String {
@@ -424,6 +433,8 @@ impl Default for Github {
             tap: github::tap(),
             clone_url: default_clone_url(),
             token_file: None,
+            merge_token_file: None,
+            landing_via_sudo: false,
         }
     }
 }
@@ -853,6 +864,7 @@ impl Config {
             &self.limits.stale_after,
             &self.limits.turn_timeout,
             &self.limits.failover_cooldown,
+            &self.precheck.bot_wait,
             &self.github.coord_interval,
             &self.github.release.timeout,
         ] {
@@ -1241,6 +1253,15 @@ model = "claude-opus-5-5-high"
                     .contains("lower case")
             );
         }
+    }
+
+    #[test]
+    fn precheck_bot_wait_is_validated() {
+        let mut cfg = Config::new("test");
+        cfg.precheck.bot_wait = "0s".into();
+        cfg.validate().unwrap();
+        cfg.precheck.bot_wait = "bad".into();
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

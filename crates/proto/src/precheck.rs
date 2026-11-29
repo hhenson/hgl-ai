@@ -38,6 +38,17 @@ pub enum Kind {
     Judgement,
 }
 
+impl Rule {
+    /// An omitted scope covers every repo. Names can be short or owner-qualified.
+    pub fn applies_to_repo(&self, repo: &str, full_repo: &str) -> bool {
+        self.repos.as_ref().is_none_or(|repos| {
+            repos
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(repo) || name.eq_ignore_ascii_case(full_repo))
+        })
+    }
+}
+
 impl RuleList {
     pub fn validate(&self) -> Result<(), String> {
         if self.rules.len() > 30 {

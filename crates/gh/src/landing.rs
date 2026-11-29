@@ -43,6 +43,8 @@ use crate::{Error, Result, Settings, short, state};
 pub struct LandedMerge {
     head: String,
     merge: String,
+    pub(crate) review_tier: Option<u8>,
+    pub(crate) merged_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl LandedMerge {
@@ -58,6 +60,8 @@ impl LandedMerge {
         LandedMerge {
             head: head.into(),
             merge: merge.into(),
+            review_tier: None,
+            merged_at: None,
         }
     }
 }
@@ -353,6 +357,8 @@ pub fn verdict(
             LandedMerge {
                 head: pr.head.clone(),
                 merge: m,
+                review_tier: pr.review_tier,
+                merged_at: pr.merged_at,
             },
             found,
         );

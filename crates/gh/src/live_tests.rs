@@ -16,7 +16,7 @@ use crate::table::Table;
 use crate::testutil::{empty_intake, fixture, intake_node, settings, without_receipts};
 use crate::{Error, land, state, store};
 
-struct Hub {
+pub(super) struct Hub {
     child: Child,
     _dir: tempfile::TempDir,
     url: String,
@@ -35,7 +35,7 @@ fn on_path(name: &str) -> Option<std::path::PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn hub() -> Option<Hub> {
+pub(super) fn hub() -> Option<Hub> {
     let Some(bin) = on_path("nats-server") else {
         eprintln!("skipped: nats-server is not on PATH");
         return None;
@@ -102,7 +102,7 @@ impl Hub {
     }
 }
 
-async fn bus(h: &Hub) -> Bus {
+pub(super) async fn bus(h: &Hub) -> Bus {
     let b = Bus::connect_url(&h.url, None).await.unwrap();
     b.provision().await.unwrap();
     b
@@ -124,6 +124,12 @@ const MERGED_ASYNC: &str = "{\"status\":\"merged\",\"details\":{\"message\":\"me
 /// A scripted GitHub under which the gate merges `alpha#7` at `HEAD`.
 fn mergeable() -> FakeGh {
     FakeGh::default()
+        .approved_landing(
+            "hhenson/alpha",
+            HEAD,
+            "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            &fixture("pr-open.json"),
+        )
         .on("pulls/7/merge-async", MERGED_ASYNC)
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on(
@@ -200,6 +206,7 @@ impl Before {
 }
 
 impl crate::exec::Gh for Before {
+    crate::exec::fake::scripted_landing!();
     async fn exec(
         &self,
         args: Vec<String>,
@@ -286,6 +293,12 @@ async fn authored_and_reviewed(b: &Bus) {
 fn entry_reads_gh(open: usize, after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
     let main = "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}";
     let mut gh = FakeGh::default()
+        .approved_landing(
+            "hhenson/alpha",
+            HEAD,
+            "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            &fixture("pr-open.json"),
+        )
         .on("pulls/7/merge-async", MERGED_ASYNC)
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on(
@@ -581,6 +594,7 @@ async fn bot_limit_row(b: &Bus, n: u64) {
 }
 
 impl crate::exec::Gh for Racing {
+    crate::exec::fake::scripted_landing!();
     async fn exec(
         &self,
         args: Vec<String>,
@@ -619,9 +633,15 @@ mod lock;
 mod pins;
 #[path = "tests/live/precheck.rs"]
 mod precheck;
+#[path = "tests/live/ready_checks.rs"]
+mod ready_checks;
 #[path = "tests/live/retarget.rs"]
 mod retarget;
 #[path = "tests/live/routing.rs"]
 mod routing;
 #[path = "tests/live/table.rs"]
 mod table;
+#[path = "tests/live/tiers.rs"]
+mod tiers;
+#[path = "tests/live/train.rs"]
+mod train;

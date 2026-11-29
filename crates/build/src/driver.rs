@@ -6,13 +6,18 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use hgl_ai_proto::build::{BUILD_VERSION, BuildStatus, StepStatus, StepSummary, Summary, Tests};
+use hgl_ai_proto::build::{
+    BUILD_VERSION, BuildStatus, StepSelection, StepStatus, StepSummary, Summary, Tests,
+};
 use hgl_ai_proto::utc_now_stamp;
 
 use crate::exec::{Cancel, Executor, StepSpec, Workspace, expand_vars};
 use crate::parse::{self, Reports};
 use crate::recipe::{Need, Recipe, sdk_var};
+use crate::selection;
 use crate::summary::{Collect, overall};
+
+pub use crate::selection::Trigger;
 
 /// Largest part of a step log that is parsed.
 pub const PARSE_LIMIT: u64 = 256 << 20;
@@ -39,6 +44,7 @@ pub struct Options {
     /// Only these steps.
     pub only: Option<Vec<String>>,
     pub keep_going: bool,
+    pub trigger: Trigger,
     /// Environment of every step, before the recipe's (the caller's build variables).
     pub env: Vec<(String, String)>,
     /// Where the step logs and artifacts go (a local directory).
@@ -152,11 +158,17 @@ pub fn drive(
     }
     let mut collect = Collect::default();
     let mut stop_rest: Option<String> = None;
-    for step in plan {
+    for (step, selection) in selection::plan(exec, ws, plan, &opts.trigger) {
         let mut st = StepSummary::new(&step.name, StepStatus::Running);
         if cancel.is_cancelled() {
             st.status = StepStatus::Stopped;
             st.reason = Some("stopped before it started".into());
+            s.steps.push(st);
+            continue;
+        }
+        st.selection = selection;
+        if selection == Some(StepSelection::Unrelated) {
+            st.status = StepStatus::Skipped;
             s.steps.push(st);
             continue;
         }

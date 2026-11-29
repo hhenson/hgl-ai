@@ -64,6 +64,9 @@ pub struct Progress {
     /// first line stay (r5's finding 14 on #257).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_body: Option<String>,
+    /// Task resolved before notifying its trees, which may disappear before a retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<u64>,
     pub updated_at: String,
 }
 
@@ -82,6 +85,7 @@ impl Progress {
             pins: false,
             notes_at: None,
             landed_body: None,
+            task: None,
             updated_at: hgl_ai_proto::utc_now_stamp(),
         }
     }

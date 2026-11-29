@@ -1,0 +1,283 @@
+//! Review activity recorded with a confirmed landing. These facts are for reporting.
+
+use std::collections::HashSet;
+
+use chrono::{DateTime, Utc};
+use hgl_ai_bus::Bus;
+use hgl_ai_proto::{check_head, utc_stamp};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::bot::{self, Comment, NoteState};
+use crate::exec::{self, Gh};
+use crate::landing::LandedMerge;
+use crate::table::parse_time;
+use crate::{Result, Settings, invalid, routing, state};
+
+mod report;
+pub use report::post_status;
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReviewRecord {
+    pub tier: Option<u8>,
+    pub batch: Option<u64>,
+    pub rounds: usize,
+    pub reviewer_turns: usize,
+    pub bot_rounds: usize,
+    /// Seconds from the first Ready to the confirmed merge, when a Ready is available.
+    pub ready_to_landed: Option<u64>,
+    pub dropped: bool,
+}
+
+impl ReviewRecord {
+    pub(crate) fn line(&self, stamp: &str, repo: &str, pr: u64, merge: &str) -> String {
+        let line = state::landed_line(stamp, repo, pr, merge);
+        let record = serde_json::to_string(self).expect("review counts encode");
+        format!("{line}\t{record}")
+    }
+}
+
+pub(crate) fn label_tier(pr: &Value) -> Option<u8> {
+    pr.get("labels")?
+        .as_array()?
+        .iter()
+        .filter_map(|label| {
+            let name = label.get("name")?.as_str()?;
+            (1..=3).find(|tier| name.eq_ignore_ascii_case(&format!("tier-{tier}")))
+        })
+        .max()
+}
+
+// Pagination captures only bounded stdout. Discard external diagnostics and JSON errors
+// here so no title, branch, body, or API response is copied into a landing or status error.
+async fn list<G: Gh>(gh: &G, path: &str, what: &str) -> Result<Vec<Value>> {
+    const MAX_BYTES: usize = 16 << 20;
+    let fail = || invalid(format!("could not read {what} for the review record"));
+    let raw = gh
+        .read_bounded(path, true, MAX_BYTES)
+        .await
+        .map_err(|_| fail())?;
+    let pages = exec::parse_stream(what, &raw).map_err(|_| fail())?;
+    if pages.is_empty() || pages.iter().any(|page| !page.is_array()) {
+        return Err(fail());
+    }
+    Ok(exec::flatten(pages))
+}
+
+fn before(value: &str, cutoff: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    parse_time(value).filter(|at| *at <= cutoff)
+}
+
+fn comment_metrics(
+    s: &Settings,
+    comments: &[Value],
+    reviews: &[Value],
+    merged_at: DateTime<Utc>,
+    record: &mut ReviewRecord,
+) {
+    let mut ready_at = None;
+    let mut reviewed = HashSet::new();
+    for review in reviews {
+        let review_at = review.get("submitted_at").and_then(Value::as_str);
+        let who = review
+            .pointer("/user/login")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if bot::is_bot(who, &s.review_bot)
+            && review_at.and_then(|at| before(at, merged_at)).is_some()
+            && let Some(head) = review.get("commit_id").and_then(Value::as_str)
+            && check_head(head).is_ok()
+        {
+            reviewed.insert(head.to_owned());
+            record.bot_rounds += 1;
+        }
+    }
+
+    let mut summaries = HashSet::new();
+    for value in comments {
+        let comment = Comment::from_rest(value);
+        let Some(at) = before(&comment.created_at, merged_at) else {
+            continue;
+        };
+        if bot::is_note_author(&comment.author, &s.note_authors)
+            && let Some(header) = comment
+                .body
+                .lines()
+                .next()
+                .map(str::trim)
+                .and_then(bot::note_header)
+        {
+            match header {
+                (NoteState::Ready, Some(_)) => {
+                    ready_at = Some(ready_at.map_or(at, |first: DateTime<Utc>| first.min(at)))
+                }
+                (NoteState::Sendback, _) => record.rounds += 1,
+                _ => {}
+            }
+        }
+        if !bot::is_bot(&comment.author, &s.review_bot) {
+            continue;
+        }
+        if let Some(head) = comment.clean_receipt_head() {
+            reviewed.insert(head.to_owned());
+            record.bot_rounds += 1;
+        }
+        if before(&comment.updated_at, merged_at).is_some() {
+            summaries.extend(
+                bot::state_records(&comment.body)
+                    .into_iter()
+                    .filter_map(|round| {
+                        let head = round.commit_sha?;
+                        (round.status.as_deref() == Some("completed") && check_head(&head).is_ok())
+                            .then_some(head)
+                    }),
+            );
+        }
+    }
+    // The bot edits its summary. Count a completed head visible only in that summary once.
+    record.bot_rounds += summaries
+        .iter()
+        .filter(|head| !reviewed.iter().any(|observed| head.starts_with(observed)))
+        .count();
+    record.ready_to_landed = ready_at.map(|ready| (merged_at - ready).num_seconds() as u64);
+}
+
+async fn reviewer_turns(
+    bus: &Bus,
+    s: &Settings,
+    repo: &str,
+    pr: u64,
+    merged_at: DateTime<Utc>,
+) -> Result<usize> {
+    let hosts = bus.hosts().await?;
+    let mut seats = vec![s.controller.clone()];
+    if s.coord_seat != s.controller && !s.coord_seat.is_reserved() {
+        seats.push(s.coord_seat.clone());
+    }
+    let mut turns = HashSet::new();
+    let mut from = 1;
+    while let (notes, Some(last)) = bus.read_page(&seats, from, 1000).await? {
+        for item in notes {
+            let note = &item.note;
+            if note.issue == pr
+                && note.repo.as_deref() == Some(repo)
+                && before(&note.created_at, merged_at).is_some()
+                && let Some(receipt) = state::routed_receipt(note)
+                && state::reviewer_family_matches(&hosts, &receipt) != Some(false)
+            {
+                // A forwarded receipt has the same identity apart from its recipient.
+                turns.insert(routing::original(note));
+            }
+        }
+        from = last + 1;
+    }
+    Ok(turns.len())
+}
+
+pub(crate) async fn landed_line<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    merge: &LandedMerge,
+) -> Result<String> {
+    let mut record = ReviewRecord {
+        tier: merge.review_tier,
+        ..ReviewRecord::default()
+    };
+    let Some(at) = merge.merged_at else {
+        return Ok(record.line(&hgl_ai_proto::utc_now_stamp(), repo, pr, merge.merge()));
+    };
+    let full = s.full(repo);
+    let comments = format!("repos/{full}/issues/{pr}/comments?per_page=100");
+    let reviews = format!("repos/{full}/pulls/{pr}/reviews?per_page=100");
+    let (comments, reviews, turns) = tokio::try_join!(
+        list(gh, &comments, "PR comments"),
+        list(gh, &reviews, "PR reviews"),
+        reviewer_turns(bus, s, repo, pr, at),
+    )?;
+    comment_metrics(s, &comments, &reviews, at, &mut record);
+    record.reviewer_turns = turns;
+    Ok(record.line(&utc_stamp(at), repo, pr, merge.merge()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn review_metrics_ignore_foreign_and_post_merge_text() {
+        let s = crate::testutil::settings();
+        let comment =
+            |login, at, body| json!({"user":{"login": login}, "created_at": at, "body": body});
+        let comments = [
+            comment(
+                "foreign",
+                "2026-01-01T03:00:00Z",
+                "[codex] Ready at 12345678",
+            ),
+            comment(
+                "foreign",
+                "2026-01-01T03:10:00Z",
+                "[claude] Sent back: foreign findings",
+            ),
+            comment(
+                "octo",
+                "2026-01-01T03:30:00Z",
+                "[codex] Ready: awaiting review",
+            ),
+            comment(
+                "octo",
+                "2026-01-01T04:00:00Z",
+                "  [codex] Ready at 12345678  ",
+            ),
+            comment(
+                "octo",
+                "2026-01-01T04:30:00Z",
+                "\t[claude] Sent back at 12345678 ",
+            ),
+            comment(
+                "octo",
+                "2026-01-01T04:45:00Z",
+                "[claude] Sent back: two findings",
+            ),
+            comment(
+                "octo",
+                "2026-01-01T05:10:00Z",
+                "[claude] Sent back: after merge",
+            ),
+            comment(
+                "foreign",
+                "2026-01-01T04:30:00Z",
+                "Didn't find any major issues.\n**Reviewed commit:** `12345678`",
+            ),
+        ];
+        let labels =
+            json!({"labels": [{"name": "tier-1"}, {"name": "TIER-3"}, {"name": "tier-99"}]});
+        let mut record = ReviewRecord {
+            tier: label_tier(&labels),
+            ..ReviewRecord::default()
+        };
+        let reviews: Vec<Value> =
+            serde_json::from_str(&crate::testutil::fixture("reviews-findings.json")).unwrap();
+        comment_metrics(
+            &s,
+            &comments,
+            &reviews,
+            parse_time("2026-01-01T05:00:00Z").unwrap(),
+            &mut record,
+        );
+        assert_eq!(
+            record,
+            ReviewRecord {
+                tier: Some(3),
+                rounds: 2,
+                ready_to_landed: Some(3600),
+                bot_rounds: 2,
+                ..ReviewRecord::default()
+            }
+        );
+    }
+}

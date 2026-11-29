@@ -82,6 +82,7 @@ impl<B: BusApi> Bridge<B> {
                         runtime: r.runtime,
                         family: r.family,
                         model: r.model,
+                        effort: r.effort,
                         turn: lock(&s.turn).as_ref().map(|(_, t)| t.clone()),
                     })
                 })

@@ -156,6 +156,8 @@ queue_priority = ["hgl-compiler"]      # optional: these repositories first in t
 [github.review_pools.hgl-compiler]      # set this pool on the coordinator and sending hosts
 seats = ["r1", "r2"]
 
+# Defining [github.gate] (including any [github.gate.<repo>] table) replaces the
+# entire default gate map; include every repository whose defaults you need.
 [github.gate.hgl-compiler]             # per repository; every key optional
 review_receipt = true                  # default: a clean receipt from another family (ROLE-11)
 verdicts = ["linux", "mac", "windows"] # local build verdicts the merge needs (a platform; `mac` is macOS)
@@ -165,7 +167,9 @@ relax_required = ["lint", "test (ubuntu-latest)", "cpp (plain, runtime and core)
                   "cpp (sanitize, runtime and core)", "cpp (sanitize, sdk)"]
 
 [github.gate.hgl-ai]
-checks = ["lint", "lint (macos-latest)", "test (ubuntu-latest)", "test (macos-latest)"]
+checks = ["lint", "test (ubuntu-latest)"]
+verdicts = ["macos"]
+train = true
 # coordinator_lands = true             # explicit opt-in, default false in every repository;
                                        # refused for hgl_spec, hgl_core and spec_repos (owner merges)
 # tier3_paths defaults to the built-in hgl-ai prefix list. Set it to replace that list.
@@ -423,10 +427,17 @@ See docs/protocol.md for the schema and account permissions.
 
 `[precheck] models = ["terra", "hydrogen"]` selects local seat names. Each run uses
 the seat's primary binding and the runtime's signed-in account. The list defaults
-to empty. Judgement runs always record in shadow, including with a single model
-and `shadow = false`. The coordinator integration and trial scoring are #207 and
-#208. A dry run reports the selected seats and applicable rule IDs without a model
-request or a write. Use `--json` for compact output.
+to empty. With a hub rule list installed, the coordinator screens Readys that
+would route to a reviewer. Active mechanical findings go straight to the
+author. One model with `shadow = false` can send active judgement findings.
+Multiple models or `shadow = true` record results asynchronously. The standalone
+judgement command only records results. A dry run lists seats and applicable rules.
+
+`[precheck] bot_wait` defaults to `30m` from the Ready note's timestamp. At the
+deadline or a quota limit, routing proceeds and the review note identifies the
+missing round. The two-sendback cap still allows time for both checks. If a
+posted sendback names an obsolete main when delivery resumes, the coordinator
+forwards the current Ready to the controller. A pre-check is independent of review tier and landing receipts.
 
 Judgement runs use the current `main` base and full PR head, a Ready from a
 configured note author, and the active and trial judgement rules at one hub

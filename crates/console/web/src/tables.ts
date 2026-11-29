@@ -80,7 +80,7 @@ export const HOSTS: TableDef = {
     c("doing", "Doing now", "long", { href: "doing_url", tip: "Idle, or the task of the turn the seat runs now" }),
     c("since", "Turn started", "stamp"),
     c("role", "Role"), c("host", "Host"), c("bridge", "Bridge PID", "num"), c("handover", "Handover"),
-    c("runtime", "Runtime"), c("model", "Model"),
+    c("runtime", "Runtime"), c("model", "Model"), c("effort", "Effort"),
     c("memcap_gb", "Memory cap (GB)", "num"), c("free_gb", "Free disk (GB)", "num"),
   ],
 };
@@ -378,7 +378,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       host: v.host, bridge: bridge?.pid ?? null, memcap_gb: v.memcap_gb, free_gb: v.work_root_free_gb,
       handover: bridge?.upgrading ? `Upgrading: ${seats.filter((s) => s.turn).length} turns left` : null,
     };
-    const none = { seat: null, doing: null, doing_url: null, since: null, role: null, runtime: null, model: null };
+    const none = { seat: null, doing: null, doing_url: null, since: null, role: null, runtime: null, model: null, effort: null };
     if (!seats.length) out.hosts.push({ id: key, ...host, ...none });
     for (const s of seats) {
       const id = `${v.host}/${s.seat}`;
@@ -407,6 +407,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
         role: s.role,
         runtime: s.runtime,
         model: s.model,
+        effort: opt(s.effort),
       } });
     }
   }

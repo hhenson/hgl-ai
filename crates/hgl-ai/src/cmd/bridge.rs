@@ -317,6 +317,7 @@ mod tests {
             program: p.display().to_string(),
             timeout: Duration::from_secs(10),
             token: Some("t0k".into()),
+            ..GhCli::default()
         }
     }
 

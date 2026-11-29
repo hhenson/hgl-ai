@@ -2,7 +2,8 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quota_refusal_naks_fails_over_and_tells_the_controller() {
-    let h = harness();
+    let mut h = harness();
+    h.cfg.seats[0].fallback[0].effort = Some("low".into());
     let home = h.opts.usage_sources.codex_home.as_ref().unwrap();
     std::fs::create_dir(home).unwrap();
     std::fs::write(
@@ -24,6 +25,7 @@ async fn quota_refusal_naks_fails_over_and_tells_the_controller() {
             runtime: Runtime::Codex,
             family: Family::Gpt,
             model: "gpt-6.2-astra".into(),
+            effort: None,
             turn: None,
         }],
         memcap_gb: 64,
@@ -71,7 +73,7 @@ async fn quota_refusal_naks_fails_over_and_tells_the_controller() {
     let agy = h.calls("agy");
     assert_eq!(agy.len(), 1);
     let i = agy[0].args.iter().position(|a| a == "--model").unwrap();
-    assert_eq!(agy[0].args[i + 1], "claude-opus-5-5");
+    assert_eq!(agy[0].args[i + 1], "claude-opus-5-5-low");
     assert!(
         !agy[0].args.contains(&"--conversation".to_string()),
         "no agy session yet"
@@ -79,7 +81,10 @@ async fn quota_refusal_naks_fails_over_and_tells_the_controller() {
     eventually("host record shows the new binding", || {
         h.bus.last_host().is_some_and(|r| {
             r.seats.iter().any(|s| {
-                s.seat.as_str() == "w1" && s.runtime == Runtime::Agy && s.family == Family::Claude
+                s.seat.as_str() == "w1"
+                    && s.runtime == Runtime::Agy
+                    && s.family == Family::Claude
+                    && s.effort.as_deref() == Some("low")
             })
         })
     })
@@ -379,6 +384,7 @@ async fn a_failover_that_breaks_role_9_is_not_taken() {
             runtime: Runtime::Claude,
             family: Family::Claude,
             model: "claude-opus-5-5".into(),
+            effort: None,
             turn: None,
         }],
         memcap_gb: 64,
@@ -516,6 +522,7 @@ async fn same_family_fallback_after_refusal_still_checks_reviewers() {
             runtime: Runtime::Codex,
             family: Family::Gpt,
             model: "test".into(),
+            effort: None,
             turn: None,
         }],
         memcap_gb: 64,
@@ -565,6 +572,7 @@ async fn recorded_authors_are_checked_for_failover() {
                 runtime: Runtime::Codex,
                 family: Family::Gpt,
                 model: "test".into(),
+                effort: None,
                 turn: None,
             },
             hgl_ai_proto::SeatRecord {
@@ -573,6 +581,7 @@ async fn recorded_authors_are_checked_for_failover() {
                 runtime: Runtime::Claude,
                 family: Family::Claude,
                 model: "test".into(),
+                effort: None,
                 turn: None,
             },
         ],

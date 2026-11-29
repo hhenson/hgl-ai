@@ -11,7 +11,10 @@ pub mod slug;
 pub mod stale;
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::future::Future;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use hgl_ai_config::{Config, Github};
@@ -48,6 +51,8 @@ pub enum TreeError {
     Exists(PathBuf),
     #[error("commit {0} is not in the clone after fetching")]
     MissingCommit(String),
+    #[error("{0}")]
+    BranchBlocked(String),
     #[error(transparent)]
     Config(#[from] hgl_ai_config::ConfigError),
 }
@@ -125,9 +130,7 @@ pub struct TaskFile {
     /// (PROTO-21): verdicts go to the task's tree with the newest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_seq: Option<u64>,
-    /// Implementor trees: the tree's own local branch when it is not `branch`, the remote
-    /// branch it pushes to (`<branch>@<seat>`, hgl-ai#55). Two trees of a host never share a
-    /// local branch, so only a tree's own actions move its HEAD.
+    /// Implementor trees: the local branch when it differs from the remote branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_branch: Option<String>,
 }
@@ -168,6 +171,12 @@ pub enum Create {
     /// `<prefix>q<issue>-<slug>` of the issue's title ([`Trees::create_for`]), else of
     /// `title`, the note's first line ([`slug::note_slug`]).
     Implement { title: String, base: Option<String> },
+    /// An implementor tree bound to a verdict's exact PR head on origin.
+    PullRequest {
+        branch: String,
+        head: String,
+        base: Option<String>,
+    },
     /// A reviewer tree: `head` merged onto `base` (default `main`), detached.
     Review { head: String, base: Option<String> },
 }
@@ -177,6 +186,15 @@ pub enum Create {
 struct Naming<'a> {
     note_line: &'a str,
     issue_title: &'a dyn Fn() -> Option<String>,
+}
+
+enum ImplementBranch<'a> {
+    Discover(Naming<'a>),
+    PullRequest {
+        branch: &'a str,
+        head: &'a str,
+        tracking: &'a str,
+    },
 }
 
 /// A tree that exists after [`Trees::create`].
@@ -328,13 +346,29 @@ impl Trees {
         let review = matches!(what, Create::Review { .. });
         let dir = self.layout.task_dir(seat, task, review)?;
         let _guard = self.lock_clone(&task.repo)?;
+        let pr = match what {
+            Create::PullRequest { branch, head, .. } => {
+                hgl_ai_proto::check_branch(branch)
+                    .and_then(|()| hgl_ai_proto::check_head(head))
+                    .map_err(|_| TreeError::Invalid("invalid PR head".into()))?;
+                let clone = self.ensure_clone(&task.repo).map_err(|_| {
+                    TreeError::Invalid("could not prepare the clone for the PR branch".into())
+                })?;
+                let tracking = self.fetch_pr_branch(&clone, branch, head)?;
+                Some((clone, branch, head, tracking))
+            }
+            _ => None,
+        };
         if dir.join(TASK_FILE).is_file() {
             if review {
                 return Err(TreeError::Exists(dir));
             }
-            let file = read_task(&dir)?;
+            let mut file = read_task(&dir)?;
             // A git killed in an earlier turn may have left its lock behind.
             clear_stale_index_lock(&dir.join("src"));
+            if let Some((clone, branch, head, tracking)) = &pr {
+                self.bind_pr_branch(clone, &dir, &mut file, branch, tracking, head)?;
+            }
             let record = self.record(&dir, &file, dir_size(&dir));
             return Ok(Created {
                 dir,
@@ -343,7 +377,10 @@ impl Trees {
                 reused: true,
             });
         }
-        let clone = self.ensure_clone(&task.repo)?;
+        let clone = match &pr {
+            Some((clone, ..)) => clone.clone(),
+            None => self.ensure_clone(&task.repo)?,
+        };
         if dir.join(REMOVING_FILE).is_file() {
             // A removal that stopped part way (hgl-ai#89): the directory is no tree, and its
             // removal is finished first. Refused again, nothing is made.
@@ -365,12 +402,28 @@ impl Trees {
                 &dir,
                 seat,
                 task,
-                Naming {
+                ImplementBranch::Discover(Naming {
                     note_line: title,
                     issue_title,
-                },
+                }),
                 base.as_deref(),
             ),
+            Create::PullRequest { base, .. } => {
+                let (_, branch, head, tracking) = pr.as_ref().expect("prepared PR branch");
+                self.add_implementor(
+                    &clone,
+                    &dir,
+                    seat,
+                    task,
+                    ImplementBranch::PullRequest {
+                        branch,
+                        head,
+                        tracking,
+                    },
+                    base.as_deref(),
+                )
+                .map_err(|_| TreeError::Invalid("could not create the PR branch checkout".into()))
+            }
             Create::Review { head, base } => {
                 self.add_review(&clone, &dir, seat, task, head, base.as_deref())
             }
@@ -400,45 +453,24 @@ impl Trees {
         dir: &Path,
         seat: &Seat,
         task: &TaskKey,
-        naming: Naming<'_>,
+        source: ImplementBranch<'_>,
         base: Option<&str>,
     ) -> Result<TaskFile> {
-        let Naming {
-            note_line,
-            issue_title,
-        } = naming;
+        let (branch, on_remote) = match &source {
+            ImplementBranch::Discover(naming) => self.discover_branch(clone, task, naming)?,
+            ImplementBranch::PullRequest { branch, .. } => (branch.to_string(), true),
+        };
         let src = dir.join("src");
-        let prefix = &self.github.branch_prefix;
-        let from_note = slug::branch_name(prefix, task.issue, &slug::note_slug(note_line));
-        let starts = slug::branch_starts(prefix, task.issue);
-        // A tree's own local branch (`<branch>@<seat>`) is never the task's branch.
-        let ours =
-            |h: &&String| !h.contains('@') && starts.iter().any(|p| h.starts_with(p.as_str()));
-        // The task's branch: on the remote (a sendback, a resumed or moved task), else one
-        // made on this host and not pushed yet, else a new one. Of several, the note's name.
-        let pick = |names: &[String]| {
-            if names.contains(&from_note) {
-                Some(from_note.clone())
-            } else {
-                names.iter().filter(ours).min().cloned()
-            }
-        };
-        let on_remote = pick(&self.remote_heads(clone)?);
-        let locals = self.local_heads(clone)?;
-        // Only a new branch asks for the issue's title.
-        let branch = match on_remote.clone().or_else(|| pick(&locals)) {
-            Some(b) => b,
-            None => match issue_title() {
-                Some(t) => slug::branch_name(prefix, task.issue, &slug::slug(&t)),
-                None => from_note,
-            },
-        };
         let base_ref = self.resolve_base(clone, base)?;
         // TREE-START (hgl-ai#89): the tree starts at the task head fetched now, else at the
         // base. Local state names its ref only: `<branch>`, or `<branch>@<seat>` while a live
         // tree of this host has that (hgl-ai#55), so neither moves the other's HEAD.
         let tracking = format!("refs/remotes/origin/{branch}");
-        let from = if on_remote.is_some() {
+        let from = if let ImplementBranch::PullRequest { head, .. } = source {
+            // Another worktree can fetch while we hold the bridge's clone lock.
+            // Start from the verified commit even if its tracking ref moves.
+            head
+        } else if on_remote {
             // A fetch that fails fails the create: the note is held (hgl-ai#89).
             self.git.run(
                 clone,
@@ -472,13 +504,14 @@ impl Trees {
                 task,
                 Saved {
                     what: &format!("leftover branch {own}"),
+                    checkout: None,
                     tips: &[own_ref],
                     made: None,
                     diff: None,
                 },
             )?;
         }
-        let track = if on_remote.is_some() {
+        let track = if on_remote && matches!(source, ImplementBranch::Discover(_)) {
             "--track"
         } else {
             // So a plain `git push` never targets the base branch.
@@ -494,6 +527,10 @@ impl Trees {
             from.as_ref(),
         ];
         self.git.run(clone, args)?;
+        if let ImplementBranch::PullRequest { tracking, .. } = source {
+            self.git
+                .run(&src, ["branch", &format!("--set-upstream-to={tracking}")])?;
+        }
         let local_branch = (own != branch).then_some(own);
         let start = self.rev(&src, "HEAD")?;
         let main = self.rev(clone, &base_ref).ok();
@@ -517,6 +554,118 @@ impl Trees {
             class_seq: None,
             handoff_seq: None,
         })
+    }
+
+    fn discover_branch(
+        &self,
+        clone: &Path,
+        task: &TaskKey,
+        naming: &Naming<'_>,
+    ) -> Result<(String, bool)> {
+        let prefix = &self.github.branch_prefix;
+        let from_note = slug::branch_name(prefix, task.issue, &slug::note_slug(naming.note_line));
+        let starts = slug::branch_starts(prefix, task.issue);
+        let pick = |names: &[String]| {
+            if names.contains(&from_note) {
+                Some(from_note.clone())
+            } else {
+                names
+                    .iter()
+                    .filter(|h| !h.contains('@') && starts.iter().any(|p| h.starts_with(p)))
+                    .min()
+                    .cloned()
+            }
+        };
+        if let Some(branch) = pick(&self.remote_heads(clone)?) {
+            return Ok((branch, true));
+        }
+        let branch =
+            pick(&self.local_heads(clone)?).unwrap_or_else(|| match (naming.issue_title)() {
+                Some(title) => slug::branch_name(prefix, task.issue, &slug::slug(&title)),
+                None => from_note,
+            });
+        Ok((branch, false))
+    }
+
+    fn fetch_pr_branch(&self, clone: &Path, branch: &str, head: &str) -> Result<String> {
+        let tracking = format!("refs/remotes/origin/{branch}");
+        self.git
+            .run(
+                clone,
+                [
+                    "fetch",
+                    "--quiet",
+                    "origin",
+                    &format!("+refs/heads/{branch}:{tracking}"),
+                ],
+            )
+            .map_err(|_| {
+                TreeError::Invalid("could not fetch the PR head branch from origin".into())
+            })?;
+        let pushed = self.rev(clone, &tracking).map_err(|_| {
+            TreeError::Invalid("could not resolve the fetched PR head branch".into())
+        })?;
+        if !pushed.eq_ignore_ascii_case(head) {
+            return Err(TreeError::BranchBlocked(
+                "the pushed PR head has moved since the verdict".into(),
+            ));
+        }
+        Ok(tracking)
+    }
+
+    fn bind_pr_branch(
+        &self,
+        clone: &Path,
+        dir: &Path,
+        file: &mut TaskFile,
+        branch: &str,
+        tracking: &str,
+        head: &str,
+    ) -> Result<()> {
+        let src = dir.join("src");
+        let failed = |_| TreeError::Invalid("could not reconcile the PR branch checkout".into());
+        let on = self
+            .git
+            .output(&src, ["symbolic-ref", "--quiet", "HEAD"])
+            .map_err(failed)?;
+        let Some(local) = on.stdout.trim().strip_prefix("refs/heads/") else {
+            return Err(TreeError::BranchBlocked(
+                "HEAD is detached from the task branch".into(),
+            ));
+        };
+        // An earlier manual recovery may already have checked out the PR branch here.
+        // Keep that checkout only if it is the task's own.
+        if file.local() != Some(local)
+            && (local != branch
+                || self
+                    .live_tree_of(clone, &file.repo, local, Some(dir))
+                    .map_err(failed)?
+                    .is_some())
+        {
+            return Err(TreeError::BranchBlocked(
+                "HEAD is on a different task branch".into(),
+            ));
+        }
+        let unchanged = file.branch.as_deref() == Some(branch) && file.local() == Some(local);
+        if matches!(
+            self.refresh_to(&src, local, branch, head).map_err(failed)?,
+            Refresh::Blocked { .. }
+        ) {
+            return Err(TreeError::BranchBlocked(
+                "local work prevents a safe fast-forward to the PR head".into(),
+            ));
+        }
+        if !unchanged {
+            // Keep HEAD and the local branch. If interrupted before task.json is written,
+            // the same checkout can repeat the upstream change without losing any work.
+            self.git
+                .run(&src, ["branch", &format!("--set-upstream-to={tracking}")])
+                .map_err(failed)?;
+            file.branch = Some(branch.to_string());
+            file.local_branch = (local != branch).then(|| local.to_string());
+            write_task(dir, file)?;
+        }
+        Ok(())
     }
 
     fn add_review(
@@ -671,6 +820,7 @@ impl Trees {
                 let what = "a tree with no checkout";
                 let s = Saved {
                     what,
+                    checkout: None,
                     tips: &tips,
                     made,
                     diff: None,
@@ -712,7 +862,7 @@ impl Trees {
         if let Some(clone) = &clone {
             let _ = self.git.output(clone, ["worktree", "prune"])?;
             if let Some(b) = deleted
-                && self.has_ref(clone, &format!("refs/heads/{b}"))?
+                && self.has_ref(clone, format!("refs/heads/{b}"))?
             {
                 let out = self.git.output(clone, ["branch", "-D", b])?;
                 if !out.ok {
@@ -753,17 +903,18 @@ impl Trees {
         tips: &[String],
         made: Option<&str>,
     ) -> Result<Option<PathBuf>> {
+        let checkout = self.checkout_head(src)?;
         // Read-only on the tree's own index: no optional locks, and the untracked files are
         // added to a copy of it, so a held or stale `index.lock` cannot stop the salvage.
         let status = self
             .git
-            .output(src, ["--no-optional-locks", "status", "--porcelain"])?;
-        if !status.ok {
-            tracing::warn!(src = %src.display(), "git status failed; nothing salvaged: {}", status.stderr.trim());
-            return Ok(None);
-        }
-        let mut diff = None;
-        if !status.stdout.trim().is_empty() {
+            .run(src, ["--no-optional-locks", "status", "--porcelain"])?;
+        let diff = if status.trim().is_empty() {
+            None
+        } else {
+            let base = checkout.as_deref().ok_or_else(|| {
+                TreeError::Invalid("cannot salvage uncommitted changes on an unborn branch".into())
+            })?;
             let index = dir.join("salvage.index");
             if let Some(own) = git_dir(src)
                 .map(|g| g.join("index"))
@@ -777,17 +928,16 @@ impl Trees {
                 .run_env(src, ["add", "--all", "--intent-to-add"], &env)
                 .and_then(|_| {
                     self.git
-                        .run_bytes_env(src, ["diff", "HEAD", "--binary"], &env)
+                        .run_bytes_env(src, ["diff", "--binary", base, "--"], &env)
                 });
             let _ = std::fs::remove_file(&index);
-            diff = Some(diffed?);
-        }
-        let mut all = vec!["HEAD".to_string()];
-        all.extend(tips.iter().cloned());
+            Some(diffed?)
+        };
         let what = "a tree being removed";
         let s = Saved {
             what,
-            tips: &all,
+            checkout: checkout.as_deref(),
+            tips,
             made,
             diff,
         };
@@ -795,8 +945,8 @@ impl Trees {
     }
 
     /// The one salvage (PROTO-14, hgl-ai#89), before anything deletes or resets a ref: every
-    /// commit reachable from `tips` (`HEAD` or full `refs/heads/<name>`, run in `cwd`) that
-    /// origin lacks (and that is not `made`, where the tree started), and `diff`, the
+    /// commit reachable from `HEAD` (when the checkout has a commit) or `tips` (full
+    /// `refs/heads/<name>`) that origin lacks (and that is not `made`), and `diff`, the
     /// uncommitted changes ([`Saved`]). The commits are kept whole, merges included, in a git bundle beside the patch (same name, `.bundle`); the patch shows
     /// them (`format-patch`, which leaves merges out) and the diff. Keyed by content: a try
     /// that finds the same writes nothing new. `None` when there is nothing.
@@ -809,6 +959,7 @@ impl Trees {
     ) -> Result<Option<PathBuf>> {
         let Saved {
             what,
+            checkout,
             tips,
             made,
             diff,
@@ -832,18 +983,26 @@ impl Trees {
                 ))
             })
         };
-        let mut kept: Vec<String> = Vec::new();
-        let mut named: Vec<String> = Vec::new();
-        for t in tips {
-            if kept.contains(t) || (t.starts_with("refs/") && !self.has_ref(cwd, t)?) {
+        let candidates = checkout
+            .map(|oid| ("HEAD", Some(oid)))
+            .into_iter()
+            .chain(tips.iter().map(|tip| (tip.as_str(), None)));
+        let mut kept = Vec::new();
+        let mut named = Vec::new();
+        for (t, oid) in candidates {
+            if kept.contains(&t) {
                 continue;
             }
-            let at = self.rev(cwd, t)?;
-            let mut rl = vec!["rev-list".to_string(), "--count".into(), t.clone()];
+            let at = match oid {
+                Some(oid) => oid.to_owned(),
+                None if self.has_ref(cwd, t)? => self.rev(cwd, t)?,
+                None => continue,
+            };
+            let mut rl = vec!["rev-list".to_string(), "--count".into(), t.to_owned()];
             rl.extend(not.iter().cloned());
             if count(rl)? > 0 {
                 named.push(format!("{t} {at}"));
-                kept.push(t.clone());
+                kept.push(t);
             }
         }
         if kept.is_empty() && diff.is_none() {
@@ -854,7 +1013,7 @@ impl Trees {
         // nothing but origin to be read (hgl-ai#89).
         let range: Vec<String> = kept
             .iter()
-            .cloned()
+            .map(|&t| t.to_owned())
             .chain(["--not".to_string(), "--remotes=origin".to_string()])
             .collect();
         let commits = if kept.is_empty() {
@@ -873,6 +1032,11 @@ impl Trees {
             if diff.is_some() { "yes" } else { "no" }
         )
         .into_bytes();
+        if diff.is_some()
+            && let Some(oid) = checkout
+        {
+            patch.extend(format!("# checkout: {oid}\n").as_bytes());
+        }
         if commits > 0 {
             patch.extend(b"# the commits, merges whole: the .bundle of the same name\n");
             let mut fp = vec![
@@ -1091,23 +1255,18 @@ impl Trees {
         }
         let tracking = format!("refs/remotes/origin/{branch}");
         let clone = self.ensure_clone(&f.repo)?;
-        // Not on origin only on origin's word (hgl-ai#89): `ls-remote` exits 2 for a ref it
-        // does not have. Any other failure, of it or of the fetch, is an error, and the
-        // notes are held until the ancestry can be checked.
+        // ls-remote's pattern can also match a suffix of another ref. Only the full
+        // branch name counts. A listing or fetch error holds the notes.
         let heads = format!("refs/heads/{branch}");
         let listed = self
             .git
-            .output(&clone, ["ls-remote", "--exit-code", "origin", &heads])?;
-        match listed.code {
-            Some(0) => {}
-            Some(2) => return Ok(Refresh::Current),
-            code => {
-                return Err(TreeError::Git {
-                    args: format!("ls-remote --exit-code origin {heads}"),
-                    code,
-                    stderr: listed.stderr.trim().to_string(),
-                });
-            }
+            .run_bytes_env(&clone, ["ls-remote", "origin", &heads], &[])?;
+        if !listed
+            .split(|&b| b == b'\n')
+            .filter_map(|line| line.splitn(2, |&b| b == b'\t').nth(1))
+            .any(|name| name == heads.as_bytes())
+        {
+            return Ok(Refresh::Current);
         }
         self.git.run(
             &clone,
@@ -1118,39 +1277,40 @@ impl Trees {
                 &format!("+{heads}:{tracking}"),
             ],
         )?;
-        let (head, pushed) = (self.rev(&src, "HEAD")?, self.rev(&src, &tracking)?);
+        self.refresh_to(&src, local, branch, &self.rev(&src, &tracking)?)
+    }
+
+    fn refresh_to(&self, src: &Path, local: &str, branch: &str, pushed: &str) -> Result<Refresh> {
+        let head = self.rev(src, "HEAD")?;
         let is_ancestor =
-            |a: &str, b: &str| self.git.check(&src, ["merge-base", "--is-ancestor", a, b]);
-        if head == pushed || is_ancestor(&pushed, &head)? {
+            |a: &str, b: &str| self.git.check(src, ["merge-base", "--is-ancestor", a, b]);
+        if head == pushed || is_ancestor(pushed, &head)? {
             return Ok(Refresh::Current);
         }
         // NUL-delimited, so a path git would quote compares as the bytes it is (hgl-ai#89).
         let changed = |from: &str, to: &str| -> Result<Vec<Vec<u8>>> {
             let out = self.git.run_bytes_env(
-                &src,
+                src,
                 ["diff", "--name-only", "--no-renames", "-z", from, to],
                 &[],
             )?;
             Ok(nul_paths(&out).map(<[u8]>::to_vec).collect())
         };
-        let theirs = changed(&head, &pushed)?;
-        if !is_ancestor(&head, &pushed)? {
+        let theirs = changed(&head, pushed)?;
+        if !is_ancestor(&head, pushed)? {
             let base = self
                 .git
-                .run(&src, ["merge-base", &head, &pushed])?
+                .run(src, ["merge-base", &head, pushed])?
                 .trim()
                 .to_string();
-            let (ours, theirs) = (changed(&base, &head)?, changed(&base, &pushed)?);
+            let (ours, theirs) = (changed(&base, &head)?, changed(&base, pushed)?);
             return Ok(Refresh::Blocked {
-                why: format!(
-                    "branch {} has diverged from origin/{branch}",
-                    f.local().unwrap_or(branch)
-                ),
+                why: format!("branch {local} has diverged from origin/{branch}"),
                 files: colliding(&ours, &theirs),
             });
         }
         let status = self.git.run_bytes_env(
-            &src,
+            src,
             ["status", "--porcelain", "--no-renames", "-uall", "-z"],
             &[],
         )?;
@@ -1167,8 +1327,8 @@ impl Trees {
             });
         }
         self.git
-            .run(&src, ["merge", "--ff-only", "--quiet", &pushed])?;
-        Ok(Refresh::Forwarded(pushed))
+            .run(src, ["merge", "--ff-only", "--quiet", pushed])?;
+        Ok(Refresh::Forwarded(pushed.to_string()))
     }
 
     /// Lock a clone before inspecting or changing it, including its initialization.
@@ -1266,17 +1426,42 @@ impl Trees {
     /// Whether the full ref name `name` exists, by an exact lookup (`show-ref --exists`:
     /// 0 present, 2 absent). Anything else, a ref store that cannot be read included, is an
     /// error, never "absent" (hgl-ai#89): a listing can come back empty and successful.
-    fn has_ref(&self, cwd: &Path, name: &str) -> Result<bool> {
-        let out = self.git.output(cwd, ["show-ref", "--exists", name])?;
+    fn has_ref(&self, cwd: &Path, name: impl AsRef<OsStr>) -> Result<bool> {
+        let name = name.as_ref();
+        let out = self
+            .git
+            .output(cwd, [OsStr::new("show-ref"), OsStr::new("--exists"), name])?;
         match out.code {
             Some(0) => Ok(true),
             Some(2) => Ok(false),
             code => Err(TreeError::Git {
-                args: format!("show-ref --exists {name}"),
+                args: format!("show-ref --exists {}", name.to_string_lossy()),
                 code,
                 stderr: out.stderr.trim().to_string(),
             }),
         }
+    }
+
+    /// A checkout has no tip only if its symbolic HEAD's target is confirmed absent.
+    fn checkout_head(&self, cwd: &Path) -> Result<Option<String>> {
+        let args = ["symbolic-ref", "--quiet", "--no-recurse", "HEAD"];
+        let target = match self.git.run_bytes_env(cwd, args, &[]) {
+            Ok(target) => target,
+            Err(TreeError::Git { code: Some(1), .. }) => return self.rev(cwd, "HEAD").map(Some),
+            Err(err) => return Err(err),
+        };
+        let target = target.trim_ascii_end();
+        #[cfg(unix)]
+        let target = OsStr::from_bytes(target);
+        #[cfg(not(unix))]
+        let target = OsStr::new(
+            std::str::from_utf8(target)
+                .map_err(|_| TreeError::Invalid("invalid symbolic HEAD target encoding".into()))?,
+        );
+        if !self.has_ref(cwd, target)? {
+            return Ok(None);
+        }
+        self.rev(cwd, target).map(Some)
     }
 
     fn has_commit(&self, cwd: &Path, rev: &str) -> Result<bool> {
@@ -1284,10 +1469,15 @@ impl Trees {
             .check(cwd, ["cat-file", "-e", &format!("{rev}^{{commit}}")])
     }
 
-    fn rev(&self, cwd: &Path, rev: &str) -> Result<String> {
+    fn rev(&self, cwd: &Path, rev: impl AsRef<OsStr>) -> Result<String> {
+        let mut commit = rev.as_ref().to_os_string();
+        commit.push("^{commit}");
         Ok(self
             .git
-            .run(cwd, ["rev-parse", "--verify", &format!("{rev}^{{commit}}")])?
+            .run(
+                cwd,
+                [OsStr::new("rev-parse"), OsStr::new("--verify"), &commit],
+            )?
             .trim()
             .to_string())
     }
@@ -1314,11 +1504,11 @@ impl Drop for CloneLock {
     }
 }
 
-/// The git directory of a worktree checkout: what its `.git` file names.
-/// What [`Trees::save`] salvages: what it is (for the patch's header), the tips (`HEAD`,
-/// `refs/heads/<name>`), the commit the tree was made at, and the uncommitted changes.
+/// What [`Trees::save`] salvages: the checkout commit, full refs, the commit the tree was
+/// made at, and the uncommitted changes.
 struct Saved<'a> {
     what: &'a str,
+    checkout: Option<&'a str>,
     tips: &'a [String],
     made: Option<&'a str>,
     diff: Option<Vec<u8>>,

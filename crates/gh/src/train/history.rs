@@ -1,0 +1,871 @@
+//! Isolated Git history checks for train branch building.
+use std::path::Path;
+use std::process::{Output, Stdio};
+use std::time::Duration;
+
+use crate::{Error, Result};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Prediction {
+    Contained,
+    Clean(String),
+    Conflict,
+}
+
+/// Fetch the two exact commits into a disposable bare repository and predict their merge.
+/// Git's stderr and the remote URL are deliberately omitted from errors.
+pub async fn predict(url: &str, head: &str, ahead: &str) -> Result<Prediction> {
+    predict_with_token(url, head, ahead, None).await
+}
+
+pub(crate) async fn predict_with_token(
+    url: &str,
+    head: &str,
+    ahead: &str,
+    token: Option<&str>,
+) -> Result<Prediction> {
+    for sha in [head, ahead] {
+        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    }
+    let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
+    let path = dir.path();
+    success(
+        path,
+        &[
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            "--object-format=sha1",
+        ],
+        None,
+    )
+    .await?;
+    success_authenticated(
+        path,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-auto-gc",
+            "--",
+            url,
+            head,
+            ahead,
+        ],
+        None,
+        token,
+    )
+    .await?;
+    let ancestor = run(path, &["merge-base", "--is-ancestor", ahead, head], None).await?;
+    match ancestor.status.code() {
+        Some(0) => return Ok(Prediction::Contained),
+        Some(1) => (),
+        _ => return Err(Error::Invalid("git merge-base failed".into())),
+    }
+    let merged = run(
+        path,
+        &["merge-tree", "--write-tree", head, ahead],
+        Some(head),
+    )
+    .await?;
+    match merged.status.code() {
+        Some(0) => {
+            let output = String::from_utf8(merged.stdout)
+                .map_err(|_| Error::Invalid("git merge-tree gave invalid output".into()))?;
+            let tree = output.lines().next().unwrap_or_default();
+            hgl_ai_proto::check_head(tree)
+                .map_err(|_| Error::Invalid("invalid merge tree ID".into()))?;
+            Ok(Prediction::Clean(tree.to_string()))
+        }
+        Some(1) => Ok(Prediction::Conflict),
+        _ => Err(Error::Invalid("git merge-tree failed".into())),
+    }
+}
+
+/// Read the exact remote branch head without relying on the PR cache.
+pub(super) async fn branch_head(
+    url: &str,
+    branch: &str,
+    token: Option<&str>,
+) -> Result<Option<String>> {
+    hgl_ai_proto::build::check_base(branch)
+        .map_err(|_| Error::Invalid("invalid branch name".into()))?;
+    let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
+    let path = dir.path();
+    success(
+        path,
+        &[
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            "--object-format=sha1",
+        ],
+        None,
+    )
+    .await?;
+    let target = format!("refs/heads/{branch}");
+    let output = run_authenticated(
+        path,
+        &["ls-remote", "--heads", "--", url, &target],
+        None,
+        token,
+    )
+    .await?;
+    if !output.status.success() {
+        return Err(Error::Invalid("git ls-remote failed".into()));
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|_| Error::Invalid("invalid remote branch response".into()))?;
+    let mut lines = text.lines();
+    let Some(line) = lines.next() else {
+        return Ok(None);
+    };
+    let Some((sha, name)) = line.split_once('\t') else {
+        return Err(Error::Invalid("invalid remote branch response".into()));
+    };
+    if name != target || lines.next().is_some() || hgl_ai_proto::check_head(sha).is_err() {
+        return Err(Error::Invalid("invalid remote branch response".into()));
+    }
+    Ok(Some(sha.to_string()))
+}
+
+/// Predict a whole ordered train in one scratch repository. Clean merges become
+/// synthetic commits so the next car is merged against the complete predicted history.
+pub async fn predict_chain(
+    url: &str,
+    main: &str,
+    cars: &[(u64, String)],
+) -> Result<Vec<(u64, Prediction)>> {
+    predict_chain_with_token(url, main, cars, None).await
+}
+
+pub(super) async fn predict_chain_with_token(
+    url: &str,
+    main: &str,
+    cars: &[(u64, String)],
+    token: Option<&str>,
+) -> Result<Vec<(u64, Prediction)>> {
+    hgl_ai_proto::check_head(main).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    for (_, head) in cars {
+        hgl_ai_proto::check_head(head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    }
+    let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
+    let path = dir.path();
+    success(
+        path,
+        &[
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            "--object-format=sha1",
+        ],
+        None,
+    )
+    .await?;
+    let mut args = vec![
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-auto-gc",
+        "--",
+        url,
+        main,
+    ];
+    args.extend(cars.iter().map(|(_, head)| head.as_str()));
+    success_authenticated(path, &args, None, token).await?;
+    let mut ahead = main.to_string();
+    let mut output = Vec::new();
+    for (pr, head) in cars {
+        match run(path, &["merge-base", "--is-ancestor", &ahead, head], None)
+            .await?
+            .status
+            .code()
+        {
+            Some(0) => {
+                output.push((*pr, Prediction::Contained));
+                ahead = head.clone();
+                continue;
+            }
+            Some(1) => (),
+            _ => return Err(Error::Invalid("git merge-base failed".into())),
+        }
+        let merged = run(
+            path,
+            &["merge-tree", "--write-tree", head, &ahead],
+            Some(head),
+        )
+        .await?;
+        match merged.status.code() {
+            Some(1) => {
+                output.push((*pr, Prediction::Conflict));
+                break;
+            }
+            Some(0) => (),
+            _ => return Err(Error::Invalid("git merge-tree failed".into())),
+        }
+        let stdout = String::from_utf8(merged.stdout)
+            .map_err(|_| Error::Invalid("git merge-tree gave invalid output".into()))?;
+        let tree = stdout.lines().next().unwrap_or_default();
+        hgl_ai_proto::check_head(tree)
+            .map_err(|_| Error::Invalid("invalid merge tree ID".into()))?;
+        let commit = run(
+            path,
+            &[
+                "commit-tree",
+                tree,
+                "-p",
+                head,
+                "-p",
+                &ahead,
+                "-m",
+                "train dry-run",
+            ],
+            None,
+        )
+        .await?;
+        if !commit.status.success() {
+            return Err(Error::Invalid("git commit-tree failed".into()));
+        }
+        let text = String::from_utf8(commit.stdout)
+            .map_err(|_| Error::Invalid("git commit-tree gave invalid output".into()))?;
+        let synthetic = text.trim();
+        hgl_ai_proto::check_head(synthetic)
+            .map_err(|_| Error::Invalid("invalid synthetic commit ID".into()))?;
+        output.push((*pr, Prediction::Clean(tree.to_string())));
+        ahead = synthetic.to_string();
+    }
+    Ok(output)
+}
+
+/// A merge-only author response retains own, contains the requested predecessor,
+/// and introduces no non-merge commits outside that predecessor's history.
+pub async fn author_merge_valid(
+    url: &str,
+    own: &str,
+    from: &str,
+    head: &str,
+    ahead: &str,
+) -> Result<bool> {
+    author_merge_valid_with_token(url, own, from, head, ahead, None).await
+}
+
+pub(super) async fn author_merge_valid_with_token(
+    url: &str,
+    own: &str,
+    from: &str,
+    head: &str,
+    ahead: &str,
+    token: Option<&str>,
+) -> Result<bool> {
+    for sha in [own, from, head, ahead] {
+        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    }
+    let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
+    let path = dir.path();
+    success(
+        path,
+        &[
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            "--object-format=sha1",
+        ],
+        None,
+    )
+    .await?;
+    success_authenticated(
+        path,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-auto-gc",
+            "--",
+            url,
+            own,
+            from,
+            head,
+            ahead,
+        ],
+        None,
+        token,
+    )
+    .await?;
+    for parent in [own, from, ahead] {
+        match run(path, &["merge-base", "--is-ancestor", parent, head], None)
+            .await?
+            .status
+            .code()
+        {
+            Some(0) => (),
+            Some(1) => return Ok(false),
+            _ => return Err(Error::Invalid("git merge-base failed".into())),
+        }
+    }
+    // Follow the branch's first-parent lineage; every new commit must be a
+    // merge of a commit already reachable from the requested predecessor.
+    let lineage = run(
+        path,
+        &["rev-list", "--first-parent", "--parents", head, "--"],
+        None,
+    )
+    .await?;
+    if !lineage.status.success() {
+        return Err(Error::Invalid("git rev-list failed".into()));
+    }
+    let lineage = String::from_utf8(lineage.stdout)
+        .map_err(|_| Error::Invalid("git rev-list gave invalid output".into()))?;
+    let mut found_from = false;
+    let mut found_own = false;
+    for line in lineage.lines() {
+        let parts: Vec<_> = line.split_whitespace().collect();
+        if parts.first() == Some(&from) {
+            found_from = true;
+        }
+        if parts.first() == Some(&own) {
+            found_own = true;
+        }
+        if !found_from {
+            if parts.len() != 3 || parts[1] == parts[2] {
+                return Ok(false);
+            }
+            match run(
+                path,
+                &["merge-base", "--is-ancestor", parts[2], ahead],
+                None,
+            )
+            .await?
+            .status
+            .code()
+            {
+                Some(0) => (),
+                Some(1) => return Ok(false),
+                _ => return Err(Error::Invalid("git merge-base failed".into())),
+            }
+        }
+    }
+    if !found_from || !found_own {
+        return Ok(false);
+    }
+    let range = format!("{own}..{head}");
+    let exclude = format!("^{ahead}");
+    let out = run(
+        path,
+        &["rev-list", "--no-merges", &range, &exclude, "--"],
+        None,
+    )
+    .await?;
+    if !out.status.success() {
+        return Err(Error::Invalid("git rev-list failed".into()));
+    }
+    Ok(out.stdout.iter().all(u8::is_ascii_whitespace))
+}
+
+/// Verify that the first-parent chain from own to head consists exactly of recorded
+/// train merges. An author's merge, an unrecorded merge, or an ordinary commit refuses
+/// reset, even if its tree is identical to a train merge.
+pub async fn reset_proven(
+    url: &str,
+    own: &str,
+    head: &str,
+    merges: &[super::ToolMerge],
+) -> Result<bool> {
+    reset_proven_with_token(url, own, head, merges, None).await
+}
+
+pub(super) async fn reset_proven_with_token(
+    url: &str,
+    own: &str,
+    head: &str,
+    merges: &[super::ToolMerge],
+    token: Option<&str>,
+) -> Result<bool> {
+    for sha in [own, head] {
+        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    }
+    for m in merges {
+        for sha in [&m.from, &m.ahead, &m.head] {
+            hgl_ai_proto::check_head(sha)
+                .map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+        }
+    }
+    let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
+    let path = dir.path();
+    success(
+        path,
+        &[
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            "--object-format=sha1",
+        ],
+        None,
+    )
+    .await?;
+    success_authenticated(
+        path,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-auto-gc",
+            "--",
+            url,
+            head,
+        ],
+        None,
+        token,
+    )
+    .await?;
+    let mut current = own;
+    for m in merges {
+        if m.from != current {
+            return Ok(false);
+        }
+        let output = run(
+            path,
+            &["show", "-s", "--no-notes", "--format=%P", &m.head, "--"],
+            None,
+        )
+        .await?;
+        if !output.status.success() {
+            return Ok(false);
+        }
+        let parents = String::from_utf8(output.stdout)
+            .map_err(|_| Error::Invalid("git show gave invalid output".into()))?;
+        if parents.split_whitespace().collect::<Vec<_>>() != [m.from.as_str(), m.ahead.as_str()] {
+            return Ok(false);
+        }
+        current = &m.head;
+    }
+    Ok(current == head)
+}
+
+/// Reset with an exact remote-head lease. The caller must have proved the train's
+/// ownership of the commits and durably recorded its intent first.
+pub(super) async fn push_reset(
+    url: &str,
+    branch: &str,
+    from: &str,
+    own: &str,
+    merges: &[super::ToolMerge],
+    guard: Option<(&hgl_ai_bus::Bus, &crate::lock::LandLock)>,
+    token: Option<&str>,
+) -> Result<()> {
+    hgl_ai_proto::build::check_base(branch)
+        .map_err(|_| Error::Invalid("invalid branch name".into()))?;
+    hgl_ai_proto::check_head(from).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    hgl_ai_proto::check_head(own).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    if !reset_proven_with_token(url, own, from, merges, token).await? {
+        return Err(Error::Invalid("train reset provenance not proven".into()));
+    }
+    let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
+    let path = dir.path();
+    success(
+        path,
+        &[
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            "--object-format=sha1",
+        ],
+        None,
+    )
+    .await?;
+    success_authenticated(
+        path,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-auto-gc",
+            "--",
+            url,
+            own,
+        ],
+        None,
+        token,
+    )
+    .await?;
+    if let Some((bus, lock)) = guard {
+        if super::hold_now(bus).await?.is_some() {
+            return Err(Error::Locked(
+                "train deferred while GitHub is on hold".into(),
+            ));
+        }
+        lock.confirm("train branch reset").await?;
+    }
+    let target = format!("refs/heads/{branch}");
+    let lease = format!("--force-with-lease={target}:{from}");
+    let refspec = format!("{own}:{target}");
+    // Fetch and push use host authentication; errors deliberately omit Git's output and URL.
+    let mut cmd = tokio::process::Command::new("git");
+    if let Some(token) = token {
+        cmd.env("GH_TOKEN", token).args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.helper=!gh auth git-credential",
+        ]);
+    }
+    let result = tokio::time::timeout(
+        Duration::from_secs(60),
+        cmd.current_dir(path)
+            .arg("--git-dir=.")
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(["push", "--quiet", &lease, "--", url, &refspec])
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_GRAFT_FILE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_SHALLOW_FILE")
+            .env_remove("GIT_WORK_TREE")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| Error::Invalid("git push timed out".into()))?
+    .map_err(|_| Error::Invalid("could not run git push".into()))?;
+    if result.status.success() {
+        Ok(())
+    } else {
+        Err(Error::Invalid(
+            "train reset refused by remote or branch moved".into(),
+        ))
+    }
+}
+
+async fn success(path: &Path, args: &[&str], source: Option<&str>) -> Result<()> {
+    if run(path, args, source).await?.status.success() {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!("git {} failed", args[0])))
+    }
+}
+
+async fn success_authenticated(
+    path: &Path,
+    args: &[&str],
+    source: Option<&str>,
+    token: Option<&str>,
+) -> Result<()> {
+    if run_authenticated(path, args, source, token)
+        .await?
+        .status
+        .success()
+    {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!("git {} failed", args[0])))
+    }
+}
+
+async fn run(path: &Path, args: &[&str], source: Option<&str>) -> Result<Output> {
+    run_authenticated(path, args, source, None).await
+}
+
+async fn run_authenticated(
+    path: &Path,
+    args: &[&str],
+    source: Option<&str>,
+    token: Option<&str>,
+) -> Result<Output> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.current_dir(path)
+        .arg("--git-dir=.")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_GRAFT_FILE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_SHALLOW_FILE")
+        .env_remove("GIT_WORK_TREE")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(token) = token {
+        cmd.env("GH_TOKEN", token).args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.helper=!gh auth git-credential",
+        ]);
+    }
+    if args[0] != "fetch" && args[0] != "ls-remote" {
+        cmd.args(["-c", "core.attributesFile=/dev/null"])
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_ATTR_SOURCE")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", path.join("unused-global-config"))
+            .env("GIT_ATTR_NOSYSTEM", "1");
+    }
+    if let Some(source) = source {
+        cmd.arg(format!("--attr-source={source}"));
+    }
+    if args[0] == "commit-tree" {
+        cmd.env("GIT_AUTHOR_NAME", "Train dry-run")
+            .env("GIT_AUTHOR_EMAIL", "train@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Train dry-run")
+            .env("GIT_COMMITTER_EMAIL", "train@example.invalid")
+            .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z");
+    }
+    tokio::time::timeout(Duration::from_secs(60), cmd.args(args).output())
+        .await
+        .map_err(|_| Error::Invalid(format!("git {} timed out", args[0])))?
+        .map_err(|_| Error::Invalid(format!("could not run git {}", args[0])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    struct Repo(tempfile::TempDir);
+    impl Repo {
+        fn git(&self, args: &[&str]) -> String {
+            let out = Command::new("git")
+                .current_dir(self.0.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", self.0.path().join("no-config"))
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().into()
+        }
+        fn commit(&self, file: &str, text: &str) -> String {
+            std::fs::write(self.0.path().join(file), text).unwrap();
+            self.git(&["add", file]);
+            self.git(&["commit", "-qm", "test"]);
+            self.git(&["rev-parse", "HEAD"])
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticated_git_reads_configure_credential_helper() {
+        let repo = Repo(tempfile::tempdir().unwrap());
+        repo.git(&["init", "--bare", "-q"]);
+        let output = run_authenticated(
+            repo.0.path(),
+            &["config", "--get", "credential.helper"],
+            None,
+            Some("not-a-real-token"),
+        )
+        .await
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            "!gh auth git-credential"
+        );
+    }
+
+    #[tokio::test]
+    async fn predicts_contained_clean_and_conflict() {
+        let repo = Repo(tempfile::tempdir().unwrap());
+        repo.git(&["init", "-q", "--template=", "-b", "main"]);
+        let base = repo.commit("shared", "base\n");
+        repo.git(&["switch", "-qc", "car"]);
+        let car = repo.commit("shared", "car\n");
+        repo.git(&["switch", "-q", "main"]);
+        let clean = repo.commit("other", "other\n");
+        let url = repo.0.path().to_str().unwrap();
+        assert_eq!(
+            predict(url, &car, &base).await.unwrap(),
+            Prediction::Contained
+        );
+        assert!(matches!(
+            predict(url, &car, &clean).await.unwrap(),
+            Prediction::Clean(_)
+        ));
+        let conflict = repo.commit("shared", "main\n");
+        assert_eq!(
+            predict(url, &car, &conflict).await.unwrap(),
+            Prediction::Conflict
+        );
+    }
+    #[tokio::test]
+    async fn reset_requires_every_first_parent_merge_to_be_recorded() {
+        let repo = Repo(tempfile::tempdir().unwrap());
+        repo.git(&["init", "-q", "--template=", "-b", "main"]);
+        repo.commit("base", "base");
+        repo.git(&["switch", "-qc", "car"]);
+        let own = repo.commit("own", "own");
+        repo.git(&["switch", "-q", "main"]);
+        let ahead = repo.commit("ahead", "ahead");
+        repo.git(&["switch", "-q", "car"]);
+        repo.git(&["merge", "--no-ff", "-qm", "train", &ahead]);
+        let merged = repo.git(&["rev-parse", "HEAD"]);
+        let recorded = super::super::ToolMerge {
+            from: own.clone(),
+            ahead: ahead.clone(),
+            head: merged.clone(),
+        };
+        let url = repo.0.path().to_str().unwrap();
+        assert!(
+            reset_proven(url, &own, &merged, std::slice::from_ref(&recorded))
+                .await
+                .unwrap()
+        );
+        assert!(!reset_proven(url, &own, &merged, &[]).await.unwrap());
+        let foreign = repo.commit("foreign", "foreign");
+        assert!(
+            !reset_proven(url, &own, &foreign, std::slice::from_ref(&recorded))
+                .await
+                .unwrap()
+        );
+        let mut wrong = recorded;
+        wrong.ahead = own.clone();
+        assert!(!reset_proven(url, &own, &merged, &[wrong]).await.unwrap());
+    }
+    #[tokio::test]
+    async fn reset_lease_rejects_intervening_push() {
+        let repo = Repo(tempfile::tempdir().unwrap());
+        repo.git(&["init", "-q", "--template=", "-b", "main"]);
+        repo.commit("base", "base");
+        repo.git(&["switch", "-qc", "car"]);
+        let own = repo.commit("own", "own");
+        repo.git(&["switch", "-q", "main"]);
+        let ahead = repo.commit("ahead", "ahead");
+        repo.git(&["switch", "-q", "car"]);
+        repo.git(&["merge", "--no-ff", "-qm", "train", &ahead]);
+        let merged = repo.git(&["rev-parse", "HEAD"]);
+        let ledger = [super::super::ToolMerge {
+            from: own.clone(),
+            ahead,
+            head: merged.clone(),
+        }];
+        let remote = tempfile::tempdir().unwrap();
+        let remote_url = remote.path().to_str().unwrap();
+        repo.git(&["clone", "-q", "--bare", ".", remote_url]);
+        let foreign = repo.commit("foreign", "foreign");
+        repo.git(&["push", "-q", remote_url, "car"]);
+        assert!(
+            push_reset(remote_url, "car", &merged, &own, &ledger, None, None)
+                .await
+                .is_err()
+        );
+        let current = Command::new("git")
+            .args(["--git-dir", remote_url, "rev-parse", "refs/heads/car"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(current.stdout).unwrap().trim(), foreign);
+    }
+    #[tokio::test]
+    async fn author_merge_requires_both_ancestors_and_no_new_nonmerge_commits() {
+        let repo = Repo(tempfile::tempdir().unwrap());
+        repo.git(&["init", "-q", "--template=", "-b", "main"]);
+        repo.commit("base", "base");
+        repo.git(&["switch", "-qc", "car"]);
+        let own = repo.commit("own", "own");
+        repo.git(&["switch", "-q", "main"]);
+        let ahead = repo.commit("ahead", "ahead");
+        repo.git(&["switch", "-q", "car"]);
+        repo.git(&["merge", "--no-ff", "-qm", "resolve", &ahead]);
+        let merged = repo.git(&["rev-parse", "HEAD"]);
+        let url = repo.0.path().to_str().unwrap();
+        assert!(
+            author_merge_valid(url, &own, &own, &merged, &ahead)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !author_merge_valid(url, &own, &own, &own, &ahead)
+                .await
+                .unwrap()
+        );
+        // A foxtrot has both commits as ancestors but reverses the branch lineage.
+        repo.git(&["switch", "-qc", "foxtrot", &ahead]);
+        repo.git(&["merge", "--no-ff", "-qm", "foxtrot", &own]);
+        let foxtrot = repo.git(&["rev-parse", "HEAD"]);
+        assert!(
+            !author_merge_valid(url, &own, &own, &foxtrot, &ahead)
+                .await
+                .unwrap()
+        );
+        repo.git(&["switch", "-q", "car"]);
+        let extra = repo.commit("extra", "extra");
+        assert!(
+            !author_merge_valid(url, &own, &own, &extra, &ahead)
+                .await
+                .unwrap()
+        );
+        // Both own and ahead are ancestors of merged, but it has discarded the
+        // expected previous head: an unauthorized force-push must not be adopted.
+        assert!(
+            !author_merge_valid(url, &own, &extra, &merged, &ahead)
+                .await
+                .unwrap()
+        );
+    }
+    #[tokio::test]
+    async fn dry_run_predicts_conflict_against_synthetic_car_ahead() {
+        let repo = Repo(tempfile::tempdir().unwrap());
+        repo.git(&["init", "-q", "--template=", "-b", "main"]);
+        let base = repo.commit("shared", "base\n");
+        repo.git(&["switch", "-qc", "one"]);
+        let one = repo.commit("shared", "one\n");
+        repo.git(&["switch", "-q", "main"]);
+        repo.git(&["switch", "-qc", "two", &base]);
+        let two = repo.commit("shared", "two\n");
+        repo.git(&["switch", "-q", "main"]);
+        let main = repo.commit("main", "main\n");
+        let planned = predict_chain(
+            repo.0.path().to_str().unwrap(),
+            &main,
+            &[(1, one), (2, two)],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(&planned[0], (1, Prediction::Clean(_))));
+        assert_eq!(planned[1], (2, Prediction::Conflict));
+    }
+    #[tokio::test]
+    async fn untrusted_branch_and_remote_errors_are_not_echoed() {
+        let sha = "a".repeat(40);
+        let error = push_reset(
+            "unused",
+            "branch\nprivate-value",
+            &sha,
+            &sha,
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(!error.contains("private-value"));
+        let missing = tempfile::tempdir().unwrap().path().join("private-value");
+        let error = predict(missing.to_str().unwrap(), &sha, &sha)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("private-value"));
+        assert!(error.len() < 200);
+    }
+}
