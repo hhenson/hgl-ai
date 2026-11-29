@@ -215,13 +215,56 @@ async fn ready_tiers_resume_after_add_and_preserve_risk_and_other_labels() {
     let err = run(&first, &s, &b).await.unwrap_err();
     assert_eq!(
         err.to_string(),
-        "hgl-ai#7: could not verify or apply the Ready review tier"
+        "hgl-ai#7: could not write the Ready review tier label"
     );
     assert_eq!(writes(&first), [format!("api -X POST {LABELS} --input -")]);
     assert_eq!(
         first.inputs.lock().unwrap()[0].1,
         r#"{"labels":["tier-3"]}"#
     );
+    let saved = b.state_get("coord.tiers").await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&saved.value).unwrap(),
+        json!({
+            "7": {"head": HEAD, "at": READY_AT, "failure": {"reason": "label_write", "notified": true}},
+        })
+    );
+
+    let denied = comparison(batch(HEAD, HEAD, "octo", READY_AT), HEAD, "README.md")
+        .on("git/ref/heads/main", &main_ref(MAIN))
+        .on("pulls/7", &initial)
+        .push_fail_once(
+            &format!("-X POST {LABELS}"),
+            "Resource not accessible by personal access token (HTTP 403)",
+        );
+    assert!(run(&denied, &s, &b).await.is_err());
+    let ignored = comparison(batch(HEAD, HEAD, "octo", READY_AT), HEAD, "README.md")
+        .on("git/ref/heads/main", &main_ref(MAIN))
+        .on("pulls/7", &initial)
+        .on(&format!("-X POST {LABELS}"), "[]");
+    assert!(matches!(
+        run(&ignored, &s, &b).await,
+        Err(Error::ReadyTierWrite { .. })
+    ));
+    assert_eq!(writes(&ignored).len(), 3);
+    assert_eq!(
+        b.state_get("coord.tiers").await.unwrap().unwrap().revision,
+        saved.revision
+    );
+    let notes = b
+        .read_notes(std::slice::from_ref(&s.controller), 1, 10, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 1);
+    let note = &notes[0].note;
+    assert_eq!(note.sender, s.coord_seat);
+    assert_eq!(note.head.as_deref(), Some(HEAD));
+    assert_eq!(note.issue, 7);
+    assert!(
+        note.body
+            .contains("could not write the Ready review tier label")
+    );
+    assert!(!note.body.contains("secret=never-print"));
 
     let retry = comparison(batch(HEAD, HEAD, "octo", READY_AT), HEAD, "README.md")
         .on("git/ref/heads/main", &main_ref(MAIN));
@@ -231,7 +274,67 @@ async fn ready_tiers_resume_after_add_and_preserve_risk_and_other_labels() {
         .once(&format!("-X DELETE {LABELS}/tier-1"), "[]");
     run(&retry, &s, &b).await.unwrap();
     assert_eq!(writes(&retry), [format!("api -X DELETE {LABELS}/tier-1")]);
-    assert!(b.state_get("coord.tiers").await.unwrap().is_some());
+    let applied = b.state_get("coord.tiers").await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&applied.value).unwrap(),
+        json!({
+            "7": {"head": HEAD, "at": READY_AT},
+        })
+    );
+}
+
+#[tokio::test]
+async fn ready_tier_alerts_recover_before_and_after_publish() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings_for_tiers();
+    let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+    let stream = js.get_stream(hgl_ai_proto::STREAM_NOTES).await.unwrap();
+    let mut config = stream.cached_info().config.clone();
+    config.duplicate_window = Duration::from_millis(100);
+    js.update_stream(&config).await.unwrap();
+    let pending = json!({"head": HEAD, "at": READY_AT, "failure": {"reason": "label_write", "notified": false}});
+    let record = json!({"7": pending, "8": pending, "9": {"head": HEAD, "at": READY_AT}});
+    let revision = b
+        .state_update("coord.tiers", &record.to_string(), 0)
+        .await
+        .unwrap();
+    // Stop after saving both failures and publishing #8's alert, before marking it sent.
+    let mut note = Note::new(
+        s.coord_seat.clone(),
+        s.controller.clone(),
+        Kind::Note,
+        "prior alert",
+    );
+    note.repo = Some("hgl-ai".into());
+    note.issue = 8;
+    note.head = Some(HEAD.into());
+    b.send_with_id(&note, &format!("coord-tier/{revision}/8"))
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let restarted = Bus::connect_url(&h.url, None).await.unwrap();
+    let no_ready = batch(NEXT, HEAD, "octo", READY_AT);
+    run(&no_ready, &s, &restarted).await.unwrap();
+    let notes = restarted
+        .read_notes(std::slice::from_ref(&s.controller), 1, 10, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        notes.iter().map(|n| n.note.issue).collect::<Vec<_>>(),
+        [8, 7]
+    );
+    assert_eq!(
+        restarted
+            .state_get("coord.tiers")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        "{}"
+    );
+    assert!(writes(&no_ready).is_empty());
 }
 
 #[tokio::test]

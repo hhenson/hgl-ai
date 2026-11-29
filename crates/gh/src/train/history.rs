@@ -85,7 +85,7 @@ pub(crate) async fn predict_with_token(
 }
 
 /// Read the exact remote branch head without relying on the PR cache.
-pub(super) async fn branch_head(
+pub(crate) async fn branch_head(
     url: &str,
     branch: &str,
     token: Option<&str>,
@@ -506,9 +506,20 @@ pub(super) async fn push_reset(
         }
         lock.confirm("train branch reset").await?;
     }
+    push_with_lease(path, url, branch, from, own, token).await
+}
+
+pub(crate) async fn push_with_lease(
+    path: &Path,
+    url: &str,
+    branch: &str,
+    from: &str,
+    to: &str,
+    token: Option<&str>,
+) -> Result<()> {
     let target = format!("refs/heads/{branch}");
     let lease = format!("--force-with-lease={target}:{from}");
-    let refspec = format!("{own}:{target}");
+    let refspec = format!("{to}:{target}");
     // Fetch and push use host authentication; errors deliberately omit Git's output and URL.
     let mut cmd = tokio::process::Command::new("git");
     if let Some(token) = token {
@@ -545,12 +556,12 @@ pub(super) async fn push_reset(
         Ok(())
     } else {
         Err(Error::Invalid(
-            "train reset refused by remote or branch moved".into(),
+            "git push refused by remote or branch moved".into(),
         ))
     }
 }
 
-async fn success(path: &Path, args: &[&str], source: Option<&str>) -> Result<()> {
+pub(crate) async fn success(path: &Path, args: &[&str], source: Option<&str>) -> Result<()> {
     if run(path, args, source).await?.status.success() {
         Ok(())
     } else {
@@ -558,7 +569,7 @@ async fn success(path: &Path, args: &[&str], source: Option<&str>) -> Result<()>
     }
 }
 
-async fn success_authenticated(
+pub(crate) async fn success_authenticated(
     path: &Path,
     args: &[&str],
     source: Option<&str>,
@@ -575,7 +586,7 @@ async fn success_authenticated(
     }
 }
 
-async fn run(path: &Path, args: &[&str], source: Option<&str>) -> Result<Output> {
+pub(crate) async fn run(path: &Path, args: &[&str], source: Option<&str>) -> Result<Output> {
     run_authenticated(path, args, source, None).await
 }
 
@@ -620,9 +631,14 @@ async fn run_authenticated(
         cmd.arg(format!("--attr-source={source}"));
     }
     if args[0] == "commit-tree" {
-        cmd.env("GIT_AUTHOR_NAME", "Train dry-run")
+        let name = if args.last() == Some(&"train dry-run") {
+            "Train dry-run"
+        } else {
+            "hgl-ai"
+        };
+        cmd.env("GIT_AUTHOR_NAME", name)
             .env("GIT_AUTHOR_EMAIL", "train@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Train dry-run")
+            .env("GIT_COMMITTER_NAME", name)
             .env("GIT_COMMITTER_EMAIL", "train@example.invalid")
             .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
             .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z");

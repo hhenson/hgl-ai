@@ -46,6 +46,31 @@ pub enum DisputeOutcome {
     FalsePositive,
 }
 
+/// Batch form of PROTO-19. The enclosing note names the draft PR and `tip`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchReviewReceipt {
+    pub repo: String,
+    pub batch: u64,
+    pub tip: String,
+    pub main: String,
+    pub members: Vec<BatchMemberVerdict>,
+    pub reviewer: Seat,
+    pub family: Family,
+    pub model: String,
+    #[serde(default)]
+    pub limitations: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchMemberVerdict {
+    pub pr: u64,
+    pub head: String,
+    pub verdict: Verdict,
+    pub evidence: String,
+}
+
 /// Desk exit codes (PROTO-18).
 pub mod desk_exit {
     pub const OK: i32 = 0;

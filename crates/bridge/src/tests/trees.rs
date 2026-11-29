@@ -124,18 +124,57 @@ async fn split_sendbacks_bind_each_tree_to_its_pr_and_preserve_local_work() {
     );
 
     let stale = h.bus.push("w1", sendback(257, intent, &intent_head));
+    eventually("the superseded sendback is acked", || {
+        h.bus.events(stale) == [Ev::Ack]
+    })
+    .await;
+    let calls = h.calls("codex");
+    let prompt = &calls.last().unwrap().stdin;
+    assert!(prompt.contains(&format!("head {intent_head}")));
+    assert!(prompt.contains(&format!("Verdict superseded by pushed PR head {newer}")));
+    assert!(prompt.contains("Findings"));
+    let sibling_dir = h.work().join("w1/demo-257");
+    let src = sibling_dir.join("src");
+    assert_eq!(
+        h.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(),
+        newer
+    );
+
+    let q = h
+        .bus
+        .push("w1", note(Kind::Question, "w1", 257, "Follow-up"));
+    eventually("later notes of the same task are acked", || {
+        h.bus.events(q) == [Ev::Ack]
+    })
+    .await;
+
+    // A push that replaces the PR's history still blocks before the agent sees the verdict.
+    h.git
+        .run(
+            &h.seed,
+            [
+                "push",
+                "--force",
+                "origin",
+                &format!("{fence_head}:refs/heads/{intent}"),
+            ],
+        )
+        .unwrap();
+    let bound = hgl_ai_tree::read_task(&sibling_dir).unwrap();
+    let replaced = h.bus.push("w1", sendback(257, intent, &newer));
     let before = h.calls("codex").len();
-    eventually("stale verdict blocks before a turn", || {
+    eventually("a non-ancestor verdict blocks before a turn", || {
         !h.bus
             .sent_containing("the pushed PR head has moved")
             .is_empty()
     })
     .await;
     assert_eq!(h.calls("codex").len(), before);
-    assert!(!h.bus.events(stale).contains(&Ev::Ack));
+    assert!(!h.bus.events(replaced).contains(&Ev::Ack));
+    assert_eq!(hgl_ai_tree::read_task(&sibling_dir).unwrap(), bound);
     assert_eq!(
-        hgl_ai_tree::read_task(&h.work().join("w1/demo-257")).unwrap(),
-        sibling
+        h.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(),
+        newer
     );
     stop(tx, j).await;
 }

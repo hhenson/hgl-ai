@@ -59,12 +59,14 @@ pub struct Plan {
 
 /// Of a group's creates, by the stream sequence of the note asking, whatever order they
 /// arrived in (a naked note comes back after later ones): the review sent last (the latest
-/// head), else the latest PR verdict, else the implement sent first. A new implementor
-/// tree still starts at the earliest creating note's sequence.
+/// head), else the latest PR verdict's branch with every verdict head to check, else
+/// the implement sent first. A new implementor tree still starts at the earliest
+/// creating note's sequence.
 pub fn choose_create(creates: Vec<(u64, Option<Create>)>) -> Option<(u64, Create)> {
     let mut review: Option<(u64, Create)> = None;
     let mut implement: Option<(u64, Create)> = None;
-    let mut pr: Option<(u64, Create)> = None;
+    let mut pr = None;
+    let mut verdict_heads = Vec::new();
     let mut first = u64::MAX;
     for (seq, c) in creates {
         if c.is_some() {
@@ -79,13 +81,33 @@ pub fn choose_create(creates: Vec<(u64, Option<Create>)>) -> Option<(u64, Create
             {
                 implement = Some((seq, c))
             }
-            Some(c @ Create::PullRequest { .. }) if pr.as_ref().is_none_or(|(s, _)| seq > *s) => {
-                pr = Some((seq, c))
+            Some(Create::PullRequest {
+                branch,
+                base,
+                verdict_heads: heads,
+            }) => {
+                verdict_heads.extend(heads);
+                if pr.as_ref().is_none_or(|(s, _, _)| seq > *s) {
+                    pr = Some((seq, branch, base));
+                }
             }
             _ => {}
         }
     }
-    review.or(pr.map(|(_, c)| (first, c))).or(implement)
+    review
+        .or_else(|| {
+            pr.map(|(_, branch, base)| {
+                (
+                    first,
+                    Create::PullRequest {
+                        branch,
+                        verdict_heads,
+                        base,
+                    },
+                )
+            })
+        })
+        .or(implement)
 }
 
 /// A task's class and the stream sequence of the note that set it (PROTO-21).
@@ -391,6 +413,35 @@ mod tests {
         }
         assert!(choose_create(vec![(1, None)]).is_none());
     }
+
+    #[test]
+    fn the_latest_pr_branch_is_prepared_with_all_verdict_heads() {
+        let pr = |branch: &str, head: &str| {
+            Some(Create::PullRequest {
+                branch: branch.into(),
+                verdict_heads: vec![head.repeat(40)],
+                base: None,
+            })
+        };
+        let Some((
+            seq,
+            Create::PullRequest {
+                branch,
+                verdict_heads,
+                ..
+            },
+        )) = choose_create(vec![
+            (20, pr("current", "b")),
+            (10, pr("earlier", "a")),
+            (5, implement("first")),
+        ])
+        else {
+            panic!("expected PR verdict preparation");
+        };
+        assert_eq!(seq, 5);
+        assert_eq!(branch, "current");
+        assert_eq!(verdict_heads, ["b".repeat(40), "a".repeat(40)]);
+    }
 }
 
 pub struct Job {
@@ -496,7 +547,7 @@ impl<B: BusApi> Bridge<B> {
                     target: tree(false),
                     create: Some(Create::PullRequest {
                         branch: branch.clone(),
-                        head: head.clone(),
+                        verdict_heads: vec![head.clone()],
                         base: n.base.clone(),
                     }),
                 }
@@ -544,6 +595,7 @@ impl<B: BusApi> Bridge<B> {
         let seat = &job.seat;
         let name = seat.name().clone();
         let pr_verdict = matches!(job.create, Some((_, Create::PullRequest { .. })));
+        let mut pushed_pr_head = None;
         // The directory, its tree, and its turn lock.
         let (dir, held, file, start) = match &job.target {
             Target::Inbox => {
@@ -613,6 +665,7 @@ impl<B: BusApi> Bridge<B> {
                         .await
                         {
                             Ok(Ok(created)) => {
+                                pushed_pr_head = created.pushed_pr_head;
                                 made = !created.reused;
                                 // Read before this tree's own record replaces the old one.
                                 if made && !*review && created.file.class.is_none() {
@@ -861,6 +914,7 @@ impl<B: BusApi> Bridge<B> {
                 model: &r.model,
                 class,
                 task: file.as_ref(),
+                pushed_pr_head: pushed_pr_head.as_deref(),
                 hold: job.hold.as_deref(),
                 mode: job.mode.as_deref(),
             },

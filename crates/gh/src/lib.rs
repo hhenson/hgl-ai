@@ -22,6 +22,7 @@
 //! | [`verdict`] | `gh approve`, `gh sendback`: the controller's verdict on an exact head |
 
 pub mod backlog;
+pub mod batch;
 pub mod bot;
 pub mod bot_request;
 pub mod builds;
@@ -86,6 +87,8 @@ pub enum Error {
     Invalid(String),
     #[error("cannot verify the landing tier: comparison reached GitHub's 300-file limit")]
     TierComparisonLimit,
+    #[error("hgl-ai#{number}: could not write the Ready review tier label")]
+    ReadyTierWrite { number: u64, rate_limited: bool },
     #[error(transparent)]
     Bus(#[from] hgl_ai_bus::BusError),
     #[error(transparent)]
