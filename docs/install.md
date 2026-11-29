@@ -77,20 +77,52 @@ The coordinator reads GitHub with its own token, not yours: make a fine-grained,
 read-only token (Metadata, Contents, Issues, Pull requests, Checks, Actions, Commit
 statuses: read) for the repositories. The token step above stores it as the server
 user (`[github] token_file`); run that step again to replace it.
-Automatic sendback comments require [Issues or Pull requests write access](https://docs.github.com/en/rest/issues/comments#create-an-issue-comment) on the routed repositories.
-With read-only access, the coordinator forwards findings to the controller for sendback.
+For automatic sendback comments, grant the coordinator **Issues: write** on
+the routed repositories. Keep **Pull requests: read** on every non-bot
+coordinator token. With read-only Issues access the coordinator forwards
+findings to the controller for sendback.
 
-For automated landings, run `gh land` and `gh merge-if-clean` under a
-dedicated controller or coordinator OS user. Run agents and builds under
-separate OS users. Configure `[github] token_file` for the fleet bot and
-`[github] merge_token_file` for the owner's fine-grained personal access token.
-In GitHub's developer settings, select **Only select repositories**, select
-**hgl-ai**, and grant **Contents** and **Pull requests** read and write.
-Keep the merge token in a regular mode-0600 file owned by the landing user,
-inside its private mode-0700 home. Set the path in that user's configuration
-and keep its executable, configuration and PATH under trusted ownership.
-Provision and rotate the file as that user through your secret manager.
-Agent and builder accounts receive only their ordinary credentials.
+### Owner setup for automated landing
+
+1. Create a dedicated service account `hgl-lander` with a private mode-0700
+   home (`/var/lib/hgl-lander` on Linux). Run agent seats and builders under
+   other accounts. Install the reviewed `hgl-ai` binary at
+   `/usr/local/bin/hgl-ai` and `packaging/hgl-approve-and-merge` at
+   `/usr/local/libexec/hgl-approve-and-merge`, root-owned, mode 0755.
+   Keep both installation paths and the helper's PATH writable only by root.
+2. Give the lander its own hub access for the controller landing lock,
+   receipts, build requests and landing records. Install its trusted fleet
+   configuration at `/etc/hgl-ai/landing.toml`, root-owned and readable by
+   the lander. Use the same repository, gate, tier and review settings as the
+   controller. Set `[github] token_file` to a **fleet bot** token for ordinary
+   GitHub calls. Create an empty root-owned `/etc/hgl-ai/gh-empty` for the
+   privileged GitHub CLI's configuration.
+3. In the owner's GitHub developer settings, create a fine-grained PAT with
+   **Only select repositories → hgl-ai**, **Contents: read and write** and
+   **Pull requests: read and write**. Provision it with the secret manager
+   directly into the lander's private home, owned by the lander, mode 0600.
+   Set `[github] merge_token_file` in the lander's config to the canonical
+   absolute path. Every directory from the filesystem root must be owned by
+   root or the lander, with group and other write disabled. The reader opens
+   each component without following symlinks.
+4. In the controller agent's configuration, set `[github] landing_via_sudo = true`
+   and keep its ordinary bot credential. Use `visudo` to grant its OS login
+   only the installed helper, running as the lander. Replace `controller-login`
+   with that login.
+
+```sudoers
+Cmnd_Alias HGL_LAND = /usr/local/libexec/hgl-approve-and-merge
+Defaults!HGL_LAND env_reset, !setenv
+controller-login ALL=(hgl-lander) NOPASSWD: NOSETENV: HGL_LAND
+```
+
+`gh land` and `gh merge-if-clean` invoke the helper with the repository, PR
+number, head and current main SHA. It accepts only `hgl-ai`, resets the
+environment and working directory, acquires the normal landing lock and runs
+the gate with its own config. Delegated requests use the registered task and
+require automatic gate checks. Dry runs use the agent's bot account locally.
+During setup, verify from the agent login that the token file is unreadable
+and that `sudo -l` grants only the intended landing command as this user.
 
 After deploying the landing binary, the owner applies the following JSON with
 `POST /repos/{owner}/hgl-ai/rulesets`. Verify that all three GitHub Actions
@@ -107,7 +139,7 @@ checks are required on `main` before retiring `merge_by_admin`. Keep
   "rules": [
     {"type": "pull_request", "parameters": {
       "required_approving_review_count": 1, "dismiss_stale_reviews_on_push": true,
-      "require_code_owner_review": false, "require_last_push_approval": false,
+      "require_code_owner_review": false, "require_last_push_approval": true,
       "required_review_thread_resolution": false, "allowed_merge_methods": ["merge"]
     }},
     {"type": "required_status_checks", "parameters": {
@@ -122,9 +154,10 @@ checks are required on `main` before retiring `merge_by_admin`. Keep
 }
 ```
 
-The bot authors fleet PRs. GitHub requires another authorized account to approve
-each new head. The owner can verify the first landing on the merged PR by checking
-the approval's `commit_id`, the PR's `merged_by.login` and the merge commit.
+GitHub requires approval from someone other than the last pusher. At cutover,
+use a test PR to verify that a new bot push requires fresh approval, including
+when the old head received its approval after the push. On the first merged PR,
+verify the approval's `commit_id`, the PR's `merged_by.login` and the merge commit.
 
 During the intake cutover, deploy and verify the coordinator's triage delivery
 before disabling the interim `hgl-intakewatch` timer.

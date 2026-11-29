@@ -124,7 +124,12 @@ const MERGED_ASYNC: &str = "{\"status\":\"merged\",\"details\":{\"message\":\"me
 /// A scripted GitHub under which the gate merges `alpha#7` at `HEAD`.
 fn mergeable() -> FakeGh {
     FakeGh::default()
-        .approved_landing("hhenson/alpha", HEAD, &fixture("pr-open.json"))
+        .approved_landing(
+            "hhenson/alpha",
+            HEAD,
+            "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            &fixture("pr-open.json"),
+        )
         .on("pulls/7/merge-async", MERGED_ASYNC)
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on(
@@ -288,7 +293,12 @@ async fn authored_and_reviewed(b: &Bus) {
 fn entry_reads_gh(open: usize, after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
     let main = "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}";
     let mut gh = FakeGh::default()
-        .approved_landing("hhenson/alpha", HEAD, &fixture("pr-open.json"))
+        .approved_landing(
+            "hhenson/alpha",
+            HEAD,
+            "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            &fixture("pr-open.json"),
+        )
         .on("pulls/7/merge-async", MERGED_ASYNC)
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on(

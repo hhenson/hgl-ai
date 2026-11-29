@@ -23,6 +23,7 @@ async fn both_landing_commands_merge_tier_one_without_a_receipt() {
         let Some(h) = hub() else { return };
         let b = bus(&h).await;
         let gh = FakeGh::default()
+            .approved_landing(&s.full(repo), HEAD, main, &pr)
             .on("pulls/7/merge-async", MERGED_ASYNC)
             .on("pulls/7/files", &fixture("pr-files.json"))
             .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
@@ -2619,8 +2620,7 @@ async fn land_reuses_approval_after_interruption_before_put() {
     let opts = land::LandOpts::default();
     let gh = landing_gh(|g| g);
     let pull = "--hostname github.com -- repos/hhenson/alpha/pulls/7";
-    let review =
-        serde_json::json!({"user":{"login":"hhenson"}, "state":"APPROVED", "commit_id":HEAD});
+    let review = serde_json::json!({"id":12,"user":{"login":"hhenson"}, "state":"APPROVED", "commit_id":HEAD});
     let foreign = serde_json::json!([{"user":{"login":"outside"}, "state":"APPROVED", "commit_id":HEAD, "body":"hhenson APPROVED"}]);
     put_first(
         &gh,

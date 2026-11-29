@@ -92,9 +92,18 @@ fn by_owner(review: &Value, request: &MergeRequest) -> bool {
         .is_some_and(|login| login.eq_ignore_ascii_case(&request.owner))
 }
 
+pub(crate) const APPROVAL_BODY: &str = "Approved by the hgl-ai landing gate.";
+
+#[derive(Debug, PartialEq)]
+enum OwnerReview {
+    Needed,
+    ChangesRequested,
+    Approved(Option<u64>),
+}
+
 /// The bot reads every review page on retry. Only the owner's latest decisive review
 /// can satisfy the approval step. GitHub supplies the login and commit ID.
-async fn already_approved<G: Gh>(gh: &G, request: &MergeRequest) -> Result<bool> {
+async fn owner_review<G: Gh>(gh: &G, request: &MergeRequest) -> Result<OwnerReview> {
     let text = gh
         .read_bounded(
             &format!("{}/reviews?per_page=100", request.pull),
@@ -107,17 +116,60 @@ async fn already_approved<G: Gh>(gh: &G, request: &MergeRequest) -> Result<bool>
         return Err(crate::invalid("unreadable approval reviews"));
     }
     let reviews = exec::flatten(pages);
-    Ok(reviews
-        .iter()
-        .rev()
-        .find(|r| {
-            by_owner(r, request)
-                && matches!(
-                    r["state"].as_str(),
-                    Some("APPROVED" | "DISMISSED" | "CHANGES_REQUESTED")
-                )
-        })
-        .is_some_and(|r| approved(r, request)))
+    let latest = reviews.iter().rev().find(|r| {
+        by_owner(r, request)
+            && r["commit_id"] == request.head
+            && matches!(
+                r["state"].as_str(),
+                Some("APPROVED" | "DISMISSED" | "CHANGES_REQUESTED")
+            )
+    });
+    Ok(match latest {
+        Some(r) if r["state"] == "CHANGES_REQUESTED" => OwnerReview::ChangesRequested,
+        Some(r) if approved(r, request) => {
+            OwnerReview::Approved(r["id"].as_u64().filter(|_| r["body"] == APPROVAL_BODY))
+        }
+        _ => OwnerReview::Needed,
+    })
+}
+
+async fn read_target<G: Gh>(
+    gh: &G,
+    target: &MergeRequest,
+    lock: Option<&crate::lock::LandLock>,
+    approval_id: Option<u64>,
+) -> Result<Value> {
+    let current = gh.read_bounded(&target.pull, false, 512 * 1024).await?;
+    let pr: Value =
+        serde_json::from_str(&current).map_err(|_| crate::invalid("unreadable landing target"))?;
+    if pr["number"] == target.number
+        && pr["head"]["sha"]
+            .as_str()
+            .is_some_and(|sha| hgl_ai_proto::check_head(sha).is_ok() && sha != target.head)
+        && let Some(id) = approval_id
+    {
+        dismiss(gh, target, lock, id).await?;
+    }
+    Ok(pr)
+}
+
+/// Read the repository's live main ref for landing dispatch and the last check before writes.
+pub async fn current_main<G: Gh>(gh: &G, full: &str) -> Result<String> {
+    let reference = gh
+        .read_bounded(
+            &format!("repos/{full}/git/ref/heads/main"),
+            false,
+            64 * 1024,
+        )
+        .await?;
+    let reference: Value = serde_json::from_str(&reference)
+        .map_err(|_| crate::invalid("unreadable main reference"))?;
+    reference
+        .pointer("/object/sha")
+        .and_then(Value::as_str)
+        .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
+        .map(str::to_owned)
+        .ok_or_else(|| crate::invalid("unreadable main reference"))
 }
 
 async fn confirm_target<G: Gh>(
@@ -126,6 +178,7 @@ async fn confirm_target<G: Gh>(
     main: &str,
     bus: Option<&hgl_ai_bus::Bus>,
     lock: Option<&crate::lock::LandLock>,
+    approval_id: Option<u64>,
 ) -> Result<()> {
     if let Some(b) = bus
         && let Some(h) = b.state_get(crate::state::KEY_HOLD).await?
@@ -135,16 +188,19 @@ async fn confirm_target<G: Gh>(
             "landing deferred while GitHub is on hold".into(),
         ));
     }
-    let current = gh.read_bounded(&target.pull, false, 512 * 1024).await?;
-    let pr: Value =
-        serde_json::from_str(&current).map_err(|_| crate::invalid("unreadable landing target"))?;
+    let pr = read_target(gh, target, lock, approval_id).await?;
     if pr["number"] != target.number
         || pr["state"] != "open"
         || pr["draft"] != false
         || pr["base"]["ref"] != "main"
-        || pr["base"]["sha"] != main
         || pr["head"]["sha"] != target.head
     {
+        return Err(crate::invalid(
+            "pull request or main changed after the gate",
+        ));
+    }
+    // The PR's cached base.sha can lag main in both directions.
+    if current_main(gh, &target.full).await? != main {
         return Err(crate::invalid(
             "pull request or main changed after the gate",
         ));
@@ -165,22 +221,91 @@ pub(crate) async fn approve_and_merge<G: Gh>(
     deadline: Instant,
     every: Duration,
 ) -> Result<Merge> {
-    if !already_approved(gh, request).await? {
-        confirm_target(gh, request, main, bus, lock).await?;
-        let out = gh.landing_write(request, LandingWrite::Approve).await?;
-        if !out.ok {
-            return refusal(&out, "GitHub refused the landing approval");
-        }
-        let review = serde_json::from_str(&out.stdout)
-            .map_err(|_| crate::invalid("unreadable landing approval"))?;
-        if !approved(&review, request) {
-            return Err(crate::invalid(
-                "GitHub did not confirm the owner's approval at the requested head",
+    let approval_id = match owner_review(gh, request).await? {
+        OwnerReview::ChangesRequested => {
+            return Ok(Merge::Refused(
+                "owner requested changes at the gated head".into(),
             ));
         }
+        OwnerReview::Approved(id) => id,
+        OwnerReview::Needed => {
+            confirm_target(gh, request, main, bus, lock, None).await?;
+            let out = gh.landing_write(request, LandingWrite::Approve).await?;
+            if !out.ok {
+                return refusal(&out, "GitHub refused the landing approval");
+            }
+            let review = serde_json::from_str(&out.stdout)
+                .map_err(|_| crate::invalid("unreadable landing approval"))?;
+            if !approved(&review, request) {
+                return Err(crate::invalid(
+                    "GitHub did not confirm the owner's approval at the requested head",
+                ));
+            }
+            Some(
+                review["id"]
+                    .as_u64()
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| crate::invalid("missing landing approval ID"))?,
+            )
+        }
+    };
+    confirm_target(gh, request, main, bus, lock, approval_id).await?;
+    let result = submit_and_poll(gh, request, deadline, every).await;
+    // The last head read and the PUT are separate requests. GitHub's sha condition
+    // refuses a racing push. Retire only the gate's own review if it became stale.
+    if !matches!(result, Ok(Merge::Merged))
+        && let Some(id) = approval_id
+    {
+        read_target(gh, request, lock, Some(id)).await?;
     }
-    confirm_target(gh, request, main, bus, lock).await?;
-    submit_and_poll(gh, request, deadline, every).await
+    result
+}
+
+async fn dismiss<G: Gh>(
+    gh: &G,
+    target: &MergeRequest,
+    lock: Option<&crate::lock::LandLock>,
+    id: u64,
+) -> Result<()> {
+    // Stale-review dismissal may already have happened on GitHub.
+    let path = format!("{}/reviews/{id}", target.pull);
+    let review = gh.read_bounded(&path, false, 256 * 1024).await?;
+    let r: Value =
+        serde_json::from_str(&review).map_err(|_| crate::invalid("unreadable stale approval"))?;
+    if r["id"] != id
+        || !by_owner(&r, target)
+        || r["commit_id"] != target.head
+        || r["body"] != APPROVAL_BODY
+    {
+        return Err(crate::invalid("could not confirm stale landing approval"));
+    }
+    if r["state"] == "DISMISSED" {
+        return Ok(());
+    }
+    if !approved(&r, target) {
+        return Err(crate::invalid("unexpected stale landing approval state"));
+    }
+    if let Some(lock) = lock {
+        lock.confirm("dismissing stale landing approval").await?;
+    }
+    let out = gh.landing_write(target, LandingWrite::Dismiss(id)).await?;
+    let dismissed = |r: &Value| {
+        r["id"] == id
+            && by_owner(r, target)
+            && r["commit_id"] == target.head
+            && r["state"] == "DISMISSED"
+    };
+    if out.ok && serde_json::from_str(&out.stdout).is_ok_and(|r| dismissed(&r)) {
+        return Ok(());
+    }
+    // A concurrent GitHub dismissal or a lost reply is resolved by read-back.
+    let readback = gh.read_bounded(&path, false, 256 * 1024).await?;
+    if !serde_json::from_str(&readback).is_ok_and(|r| dismissed(&r)) {
+        return Err(crate::invalid(
+            "could not confirm dismissal of stale landing approval",
+        ));
+    }
+    Ok(())
 }
 
 fn refusal(out: &exec::Output, message: &str) -> Result<Merge> {
@@ -364,21 +489,81 @@ mod tests {
         let target = MergeRequest::new("o/r", 7, HEAD).unwrap();
         let pr = json!({"number":7, "state":"open","draft":false,
             "base":{"ref":"main","sha":OTHER},"head":{"sha":HEAD}});
-        let approval = json!({"state":"APPROVED","user":{"login":"o"},"commit_id":HEAD});
-        for moved in ["/head/sha", "/base/sha"] {
-            let mut changed = pr.clone();
-            *changed.pointer_mut(moved).unwrap() = json!("b".repeat(40));
-            let gh = FakeGh::default()
+        let approval = json!({"id":9,"body":APPROVAL_BODY,"state":"APPROVED","user":{"login":"o"},"commit_id":HEAD});
+        let mut dismissed = approval.clone();
+        dismissed["state"] = json!("DISMISSED");
+        let main_ref = "repos/o/r/git/ref/heads/main";
+        for (head_moved, before_approval, expected_posts) in
+            [(true, false, 1), (false, false, 1), (false, true, 0)]
+        {
+            let mut changed = pr.clone(); // base.sha stays cached in every response.
+            if head_moved {
+                changed["head"]["sha"] = json!("b".repeat(40));
+            }
+            let reference = |s| json!({"object":{"sha":s}}).to_string();
+            let moved = "b".repeat(40);
+            let mut gh = FakeGh::default()
                 .on("/reviews?per_page", "[]")
                 .on("-X POST", &approval.to_string())
+                .on("reviews/9/dismissals", &dismissed.to_string())
+                .on("reviews/9", &approval.to_string())
                 .once("-- repos/o/r/pulls/7", &pr.to_string())
                 .on("-- repos/o/r/pulls/7", &changed.to_string());
+            if !before_approval {
+                gh = gh.once(main_ref, &reference(OTHER));
+            }
+            let gh = gh.on(main_ref, &reference(&moved));
             let error = approve_and_merge(&gh, &target, OTHER, None, None, soon(MS), MS)
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("changed after the gate"));
-            assert_eq!(calls(&gh, "-X POST"), 1);
-            assert_eq!(calls(&gh, "-X PUT"), 0);
+            assert_eq!(calls(&gh, "-X POST"), expected_posts);
+            assert_eq!(calls(&gh, "-X PUT repos/o/r/pulls/7/merge-async"), 0);
+            assert_eq!(calls(&gh, "/dismissals"), usize::from(head_moved));
+            assert_eq!(
+                calls(&gh, main_ref),
+                if head_moved || before_approval { 1 } else { 2 }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn push_during_merge_put_retires_only_the_gates_approval() {
+        let target = MergeRequest::new("o/r", 7, HEAD).unwrap();
+        let pr = json!({"number":7, "state":"open", "draft":false,
+            "head":{"sha":HEAD}, "base":{"ref":"main"}});
+        let mut changed = pr.clone();
+        changed["head"]["sha"] = json!(OTHER);
+        for (body, state, expected) in [
+            (APPROVAL_BODY, "APPROVED", 1),
+            (APPROVAL_BODY, "DISMISSED", 0),
+            ("Human owner review", "APPROVED", 0),
+        ] {
+            let review = json!({"id":9, "user":{"login":"o"}, "commit_id":HEAD, "state":"APPROVED", "body":body});
+            let mut current = review.clone();
+            current["state"] = json!(state);
+            let mut dismissed = current.clone();
+            dismissed["state"] = json!("DISMISSED");
+            let gh = FakeGh::default()
+                .on("/reviews?per_page", &json!([review]).to_string())
+                .on("reviews/9/dismissals", &dismissed.to_string())
+                .on("reviews/9", &current.to_string())
+                .once("-- repos/o/r/pulls/7", &pr.to_string())
+                .on("-- repos/o/r/pulls/7", &changed.to_string())
+                .on(
+                    "git/ref/heads/main",
+                    &json!({"object":{"sha":OTHER}}).to_string(),
+                )
+                .fail(PUT, "head changed");
+            assert!(matches!(
+                approve_and_merge(&gh, &target, OTHER, None, None, soon(MS), MS)
+                    .await
+                    .unwrap(),
+                Merge::Refused(_)
+            ));
+            assert_eq!(calls(&gh, "-X POST"), 0);
+            assert_eq!(calls(&gh, PUT), 1);
+            assert_eq!(calls(&gh, "/dismissals"), expected);
         }
     }
 
@@ -395,6 +580,10 @@ mod tests {
             *invalid.pointer_mut(field).unwrap() = json!(value);
             invalid["body"] = json!("private log: o APPROVED");
             let gh = FakeGh::default()
+                .on(
+                    "git/ref/heads/main",
+                    &json!({"object":{"sha":OTHER}}).to_string(),
+                )
                 .on("/reviews?per_page", &json!([invalid]).to_string())
                 .on("-X POST", &invalid.to_string())
                 .on(
@@ -418,11 +607,24 @@ mod tests {
             json!([approval]),
             json!([{"state":"DISMISSED","user":{"login":"o"},"commit_id":HEAD}])
         );
-        assert!(
-            !already_approved(&FakeGh::default().on("/reviews?", &pages), &target)
+        assert_eq!(
+            owner_review(&FakeGh::default().on("/reviews?", &pages), &target)
                 .await
-                .unwrap()
+                .unwrap(),
+            OwnerReview::Needed
         );
+        let gh = FakeGh::default().on(
+            "/reviews?",
+            &json!([approval,{"state":"CHANGES_REQUESTED","user":{"login":"o"},"commit_id":HEAD}])
+                .to_string(),
+        );
+        assert_eq!(
+            approve_and_merge(&gh, &target, OTHER, None, None, soon(MS), MS)
+                .await
+                .unwrap(),
+            Merge::Refused("owner requested changes at the gated head".into())
+        );
+        assert_eq!(calls(&gh, "-X"), 0);
     }
 
     #[tokio::test]

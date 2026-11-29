@@ -320,6 +320,9 @@ pub struct Github {
     /// Private controller or coordinator file, opened only to approve and merge a gated head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_token_file: Option<String>,
+    /// Delegate agent-initiated landings to the fixed, separately installed sudo helper.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub landing_via_sudo: bool,
 }
 
 pub fn default_clone_url() -> String {
@@ -390,6 +393,7 @@ impl Default for Github {
             clone_url: default_clone_url(),
             token_file: None,
             merge_token_file: None,
+            landing_via_sudo: false,
         }
     }
 }

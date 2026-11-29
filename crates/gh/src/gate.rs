@@ -407,6 +407,8 @@ pub(crate) const RECEIPT_CARRY_REPO: &str = "hgl-ai";
 /// bound to the head asked for.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Opts {
+    /// Main pinned by the fixed-command landing helper. Its PR head is `asked`.
+    pub pinned_main: Option<[u8; 40]>,
     /// Evaluate explicit failures even while review or receipt carry is pending.
     pub train: bool,
     pub triaged: bool,
@@ -1684,6 +1686,16 @@ pub async fn evaluate<G: Gh>(
     };
     let repo = tier::landing_repo(repo)?;
     loop {
+        if let Some(main) = opts.pinned_main
+            && (f.pr.head != asked || f.main.as_ref().is_some_and(|m| m.as_bytes() != main))
+        {
+            return Ok(Outcome::new(
+                Kind::Blocked,
+                "helper target changed after dispatch BLOCKED".into(),
+                false,
+                asked,
+            ));
+        }
         match decide(&f, repo, asked, &rules, opts) {
             Step::Need(n) => fill(gh, s, bus, repo, &mut f, n, opts.closes, builds).await?,
             Step::Done(o) => return Ok(o),
@@ -3233,7 +3245,7 @@ mod tests {
 
     fn fake() -> FakeGh {
         FakeGh::default()
-            .approved_landing("hhenson/alpha", HEAD, &fixture("pr-open.json"))
+            .approved_landing("hhenson/alpha", HEAD, "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", &fixture("pr-open.json"))
             .on("pulls/7/merge-async", MERGED_ASYNC)
             .on("pulls/7/files", &fixture("pr-files.json"))
             .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
@@ -3243,6 +3255,43 @@ mod tests {
             .on("check-runs", "{\"check_runs\":[]}")
             .on("/status?per_page", "{\"statuses\":[]}")
             .on("graphql", "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"nodes\":[{\"isResolved\":true}]}}}}}")
+    }
+
+    #[tokio::test]
+    async fn delegated_gate_refuses_moved_head_or_main_before_writes() {
+        let s = settings();
+        let other = "b".repeat(40);
+        for (asked, pinned) in [(other.as_str(), MAIN), (HEAD, other.as_str())] {
+            let gh = tier_gh(FakeGh::default(), "docs/help.md", false).on(
+                "pulls/7",
+                &tiered_pr(&s, HEAD, MAIN, &["tier-1"]).to_string(),
+            );
+            let opts = Opts {
+                pinned_main: Some(pinned.as_bytes().try_into().unwrap()),
+                ..Opts::default()
+            };
+            let outcome = read_then_evaluate(
+                &gh,
+                &s,
+                None,
+                tier::LANDING_REPO,
+                7,
+                asked,
+                &opts,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.kind(), Kind::Blocked, "{}", outcome.line);
+            assert!(
+                outcome.line.contains("helper target changed"),
+                "{}",
+                outcome.line
+            );
+            assert!(gh.inputs.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]

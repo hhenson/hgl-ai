@@ -1,7 +1,6 @@
 //! The only requests that carry the controller's GitHub credential.
-use std::fs::OpenOptions;
 use std::io::Read as _;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::process::Stdio;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -13,6 +12,7 @@ use crate::{Error, Result};
 /// command-line options or an arbitrary request body.
 pub struct MergeRequest {
     pub(crate) pull: String,
+    pub(crate) full: String,
     pub(crate) number: u64,
     pub(crate) owner: String,
     pub(crate) head: String,
@@ -22,6 +22,7 @@ pub struct MergeRequest {
 pub enum LandingWrite {
     Approve,
     Merge,
+    Dismiss(u64),
 }
 
 impl MergeRequest {
@@ -37,6 +38,7 @@ impl MergeRequest {
         }
         Ok(Self {
             number,
+            full: full.to_owned(),
             pull: format!("repos/{full}/pulls/{number}"),
             owner: owner.to_owned(),
             head: head.to_owned(),
@@ -46,13 +48,17 @@ impl MergeRequest {
     pub(crate) fn args(&self, write: LandingWrite) -> Vec<String> {
         match write {
             LandingWrite::Approve => super::json_args("POST", &format!("{}/reviews", self.pull)),
+            LandingWrite::Dismiss(id) => {
+                super::json_args("PUT", &format!("{}/reviews/{id}/dismissals", self.pull))
+            }
             LandingWrite::Merge => super::json_args("PUT", &format!("{}/merge-async", self.pull)),
         }
     }
 
     pub(crate) fn body(&self, write: LandingWrite) -> Vec<u8> {
         match write {
-            LandingWrite::Approve => serde_json::json!({"event":"APPROVE", "commit_id": self.head}),
+            LandingWrite::Approve => serde_json::json!({"event":"APPROVE", "commit_id": self.head, "body": crate::merge::APPROVAL_BODY}),
+            LandingWrite::Dismiss(_) => serde_json::json!({"message":"Gated head changed before landing."}),
             LandingWrite::Merge => crate::merge::body(&self.head),
         }
         .to_string()
@@ -70,14 +76,49 @@ fn read_token(configured: Option<&str>) -> Result<String> {
     if !path.is_absolute() {
         return Err(credential_error());
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| credential_error())?;
-    let metadata = file.metadata().map_err(|_| credential_error())?;
+    let root = std::fs::File::open("/").map_err(|_| credential_error())?;
+    read_beneath(
+        root,
+        path.strip_prefix("/").map_err(|_| credential_error())?,
+    )
+}
+
+/// Walk from a trusted directory descriptor, checking each component before using it.
+fn read_beneath(mut dir: std::fs::File, relative: &std::path::Path) -> Result<String> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
     // SAFETY: geteuid only reads the process's effective user ID.
     let uid = unsafe { libc::geteuid() };
+    let mut components = relative.components().peekable();
+    let file = loop {
+        let meta = dir.metadata().map_err(|_| credential_error())?;
+        if !meta.is_dir() || (meta.uid() != uid && meta.uid() != 0) || meta.mode() & 0o022 != 0 {
+            return Err(credential_error());
+        }
+        let Some(std::path::Component::Normal(name)) = components.next() else {
+            return Err(credential_error());
+        };
+        let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| credential_error())?;
+        let last = components.peek().is_none();
+        let flags = libc::O_RDONLY
+            | libc::O_CLOEXEC
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | if last { 0 } else { libc::O_DIRECTORY };
+        // SAFETY: dir and the nul-terminated component live throughout openat.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(credential_error());
+        }
+        // SAFETY: openat returned a new owned file descriptor.
+        let next = unsafe { std::fs::File::from_raw_fd(fd) };
+        if last {
+            break next;
+        }
+        dir = next;
+    };
+    let metadata = file.metadata().map_err(|_| credential_error())?;
     if !metadata.is_file() || metadata.mode() & 0o7777 != 0o600 || metadata.uid() != uid {
         return Err(credential_error());
     }
@@ -98,14 +139,25 @@ pub(super) async fn submit(
     write: LandingWrite,
 ) -> Result<Output> {
     let token = read_token(gh.merge_token_file.as_deref())?;
+    send(gh, request, write, &token).await
+}
+
+async fn send(
+    gh: &GhCli,
+    request: &MergeRequest,
+    write: LandingWrite,
+    token: &str,
+) -> Result<Output> {
     let failed = || crate::invalid("could not complete the controller merge request");
     let mut child = tokio::process::Command::new(&gh.program)
         .args(request.args(write))
         .args(["--hostname", "github.com"])
-        .env("GH_TOKEN", &token)
+        .env_clear()
+        .current_dir("/")
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("GH_CONFIG_DIR", "/etc/hgl-ai/gh-empty")
+        .env("GH_TOKEN", token)
         .env("GH_PROMPT_DISABLED", "1")
-        .env_remove("GH_DEBUG")
-        .env_remove("GH_FORCE_TTY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -139,7 +191,7 @@ pub(super) async fn submit(
     .await
     .map_err(|_| failed())?
     .map_err(|_| failed())?;
-    if stdout.contains(&token) || stderr.contains(&token) {
+    if stdout.contains(token) || stderr.contains(token) {
         return Err(failed());
     }
     Ok(Output {
@@ -158,6 +210,7 @@ mod tests {
     const HEAD: &str = "1111111111111111111111111111111111111111";
 
     fn fixture(dir: &std::path::Path, script: &str) -> GhCli {
+        fs::set_permissions(dir, Permissions::from_mode(0o700)).unwrap();
         let credential = dir.join("credential");
         fs::write(&credential, "controller-example").unwrap();
         fs::set_permissions(&credential, Permissions::from_mode(0o600)).unwrap();
@@ -181,6 +234,25 @@ mod tests {
         }
     }
 
+    // Test directories may be below a shared tmp directory. Anchor the fixture
+    // at its private directory; the production reader always anchors at /.
+    struct Fixture<'a>(&'a GhCli, &'a std::path::Path);
+
+    impl super::super::Gh for Fixture<'_> {
+        async fn exec(&self, args: Vec<String>, input: Option<Vec<u8>>) -> Result<Output> {
+            self.0.exec(args, input).await
+        }
+        async fn landing_write(&self, req: &MergeRequest, write: LandingWrite) -> Result<Output> {
+            let path = self
+                .0
+                .merge_token_file
+                .as_ref()
+                .ok_or_else(credential_error)?;
+            let rel = std::path::Path::new(path).strip_prefix(self.1).unwrap();
+            let token = read_beneath(std::fs::File::open(self.1).unwrap(), rel)?;
+            send(self.0, req, write, &token).await
+        }
+    }
     #[tokio::test]
     async fn only_exact_head_approval_and_merge_receive_the_controller_credential() {
         use crate::exec::{self, Gh};
@@ -197,13 +269,18 @@ case "$*" in
   "api --method GET --hostname github.com -- repos/o/r/pulls/7")
     test "$GH_TOKEN" = bot-example
     echo '{"number":7,"state":"open","draft":false,"base":{"ref":"main","sha":"2222222222222222222222222222222222222222"},"head":{"sha":"1111111111111111111111111111111111111111"}}' ;;
+  "api --method GET --hostname github.com -- repos/o/r/git/ref/heads/main")
+    test "$GH_TOKEN" = bot-example
+    echo '{"object":{"sha":"2222222222222222222222222222222222222222"}}' ;;
   "api -X POST repos/o/r/pulls/7/reviews --input - --hostname github.com")
     test "$GH_TOKEN" = controller-example
+    test "$PWD" = / && test "$GH_CONFIG_DIR" = /etc/hgl-ai/gh-empty && test -z "${HTTPS_PROXY-}${SSL_CERT_FILE-}"
     body=$(cat)
     case "$body" in *'"commit_id":"1111111111111111111111111111111111111111"'*'"event":"APPROVE"'*) ;; *) exit 1 ;; esac
-    echo '{"user":{"login":"o"},"state":"APPROVED","commit_id":"1111111111111111111111111111111111111111"}' ;;
+    echo '{"id":12,"user":{"login":"o"},"state":"APPROVED","commit_id":"1111111111111111111111111111111111111111"}' ;;
   "api -X PUT repos/o/r/pulls/7/merge-async --input - --hostname github.com")
     test "$GH_TOKEN" = controller-example
+    test "$PWD" = / && test "$GH_CONFIG_DIR" = /etc/hgl-ai/gh-empty && test -z "${HTTPS_PROXY-}${SSL_CERT_FILE-}"
     body=$(cat)
     case "$body" in *'"sha":"1111111111111111111111111111111111111111"'*) ;; *) exit 1 ;; esac
     echo '{"status":"pending","details":{"uuid":"u-1"}}' ;;
@@ -218,7 +295,7 @@ esac
         );
         let run = async |gh: &GhCli| {
             merge::approve_and_merge(
-                gh,
+                &Fixture(gh, dir.path()),
                 &MergeRequest::new("o/r", 7, HEAD).unwrap(),
                 "2222222222222222222222222222222222222222",
                 None,
@@ -258,7 +335,7 @@ esac
         ] {
             let dir = tempfile::tempdir().unwrap();
             let gh = fixture(dir.path(), script);
-            let error = gh
+            let error = Fixture(&gh, dir.path())
                 .landing_write(&request, LandingWrite::Merge)
                 .await
                 .unwrap_err()
@@ -270,34 +347,43 @@ esac
     #[test]
     fn only_a_private_regular_file_is_a_merge_credential() {
         let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
         let file = dir.path().join("credential");
         let link = dir.path().join("link");
-        let configured = file.to_str();
-        let refused = |path| {
-            let error = read_token(path).unwrap_err().to_string();
-            assert!(error.contains("merge needs the"));
-            assert!(!error.contains("sample-credential"));
-            assert!(!error.contains(dir.path().to_str().unwrap()));
+        let read = |name: &str| {
+            read_beneath(
+                fs::File::open(dir.path()).unwrap(),
+                std::path::Path::new(name),
+            )
         };
-        refused(None);
-        refused(configured);
-        refused(Some("relative-file"));
-        refused(dir.path().to_str());
+        assert!(read_token(None).is_err());
+        assert!(read_token(Some("relative")).is_err());
+        assert!(read("credential").is_err());
         fs::write(&file, "sample-credential\n").unwrap();
         fs::set_permissions(&file, Permissions::from_mode(0o644)).unwrap();
-        refused(configured);
+        assert!(read("credential").is_err());
         fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
         symlink(&file, &link).unwrap();
-        refused(link.to_str());
-        assert_eq!(read_token(configured).unwrap(), "sample-credential");
+        assert!(read("link").is_err());
+        assert_eq!(read("credential").unwrap(), "sample-credential");
         for value in [
             "".into(),
             "sample-credential\nextra".into(),
             "x".repeat(4097),
         ] {
             fs::write(&file, value).unwrap();
-            refused(configured);
+            assert!(read("credential").is_err());
         }
+        let parent = dir.path().join("parent");
+        fs::create_dir(&parent).unwrap();
+        fs::write(&file, "sample-credential").unwrap();
+        fs::rename(&file, parent.join("credential")).unwrap();
+        symlink(&parent, dir.path().join("alias")).unwrap();
+        assert!(read("alias/credential").is_err());
+        fs::set_permissions(&parent, Permissions::from_mode(0o770)).unwrap();
+        assert!(read("parent/credential").is_err());
+        fs::set_permissions(&parent, Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(read("parent/credential").unwrap(), "sample-credential");
     }
 
     #[test]

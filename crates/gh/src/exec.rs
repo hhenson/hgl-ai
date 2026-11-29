@@ -550,7 +550,7 @@ pub(crate) mod fake {
     impl FakeGh {
         /// The bot's last read before the privileged write, and a previously posted
         /// exact-head approval for tests concerned only with the merge and its aftermath.
-        pub(crate) fn approved_landing(self, full: &str, head: &str, pr: &str) -> Self {
+        pub(crate) fn approved_landing(self, full: &str, head: &str, main: &str, pr: &str) -> Self {
             let pull = format!("repos/{full}/pulls/7");
             let owner = full.split('/').next().unwrap();
             let reviews =
@@ -560,6 +560,10 @@ pub(crate) mod fake {
                 &reviews.to_string(),
             )
             .on(&format!("--hostname github.com -- {pull}"), pr)
+            .on(
+                &format!("--hostname github.com -- repos/{full}/git/ref/heads/main"),
+                &serde_json::json!({"object":{"sha":main}}).to_string(),
+            )
         }
 
         fn push(self, pattern: &str, out: Output, once: bool) -> Self {
