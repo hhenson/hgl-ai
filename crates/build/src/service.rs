@@ -24,8 +24,7 @@ use crate::store;
 
 /// Added to a gate build's step time limits to bound its `running` verdict.
 const RUNNING_MARGIN: Duration = Duration::from_secs(15 * 60);
-/// Heartbeats between sweeps of the verdict keys of pull requests that closed without a
-/// `landed` note (about an hour).
+/// Heartbeats between sweeps of verdicts and train requests (about an hour).
 const VERDICT_SWEEP_EVERY: u32 = 120;
 /// Verdict keys the hub wrote longer ago than this are swept (the notes' history and a
 /// day).
@@ -441,9 +440,9 @@ async fn lane_loop(
                     let age = VERDICT_KEEP_DAYS * 86_400;
                     match store::verdicts_sweep(&bus, now, age, settings.pr_ended.as_ref()).await {
                         Ok(0) => {}
-                        Ok(n) => tracing::info!(builder = %lane.label, "{n} verdict keys swept"),
+                        Ok(n) => tracing::info!(builder = %lane.label, "{n} gate build keys swept"),
                         Err(e) => {
-                            tracing::warn!(builder = %lane.label, "sweeping verdict keys: {e}")
+                            tracing::warn!(builder = %lane.label, "sweeping gate build keys: {e}")
                         }
                     }
                 }
@@ -527,7 +526,7 @@ async fn lane_loop(
         for d in deliveries {
             if d.note.kind != Kind::Build {
                 // `landed` or `closed`: a hint, never proof (notes are not authenticated,
-                // hgl-ai#16). Its verdicts go only if GitHub says the pull request ended.
+                // hgl-ai#16). Cleanup requires GitHub to confirm the pull request ended.
                 if d.note.kind.ends_task()
                     && settings.verdicts
                     && let (Some(ended), Some(repo)) = (&settings.pr_ended, d.note.repo.as_deref())
@@ -536,10 +535,10 @@ async fn lane_loop(
                     match store::verdicts_purge(&bus, ended, repo, d.note.issue).await {
                         Ok(None | Some(0)) => {}
                         Ok(Some(n)) => {
-                            tracing::info!(builder = %lane.label, "{repo} #{}: ended on GitHub; {n} verdict keys purged", d.note.issue)
+                            tracing::info!(builder = %lane.label, "{repo} #{}: ended on GitHub; {n} gate build keys purged", d.note.issue)
                         }
                         Err(e) => {
-                            tracing::warn!(builder = %lane.label, "purging the verdicts of {repo} #{}: {e}", d.note.issue)
+                            tracing::warn!(builder = %lane.label, "purging gate build keys of {repo} #{}: {e}", d.note.issue)
                         }
                     }
                 }
