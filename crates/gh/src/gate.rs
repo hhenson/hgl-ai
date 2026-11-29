@@ -1795,7 +1795,9 @@ async fn merge_step<G: Gh>(
             let c = intent::merged(record.as_ref(), &m, opts.by);
             if let Err(e) = change(&c).await {
                 let left = left_of(None, opts.after, &s.wrapper);
-                return Outcome::partial(repo, number, head, Some(m.merge()), &left, e);
+                // The head GitHub shows merged, not the one asked for: a replaced intent's
+                // merge is not this head's (r5 at 7c22d907 on #252).
+                return Outcome::partial(repo, number, m.head(), Some(m.merge()), &left, e);
             }
             Ok(Outcome::landed(
                 Kind::Merged,
