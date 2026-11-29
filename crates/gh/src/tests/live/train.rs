@@ -1686,7 +1686,7 @@ async fn unreadable_landing_state_refuses_removal() {
         .await
         .unwrap();
     assert!(
-        crate::intent::record_exists(&bad, "alpha", 7)
+        crate::progress::record_exists(&bad, "alpha", 7)
             .await
             .is_err()
     );

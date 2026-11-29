@@ -287,7 +287,8 @@ impl Settings {
     /// Whether the train is allowed to operate on this configured repository.
     pub fn train_allowed(&self, repo: &str) -> bool {
         self.repos.iter().any(|r| r == repo)
-            && !hgl_ai_config::github::owner_merged(repo, &self.spec_repos)
+            && !hgl_ai_config::github::owner_merged(repo)
+            && !self.spec_repos.iter().any(|r| r.eq_ignore_ascii_case(repo))
     }
 
     /// `owner/name`

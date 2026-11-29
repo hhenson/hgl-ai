@@ -8,6 +8,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result, lock::LandLock};
 
+async fn hold_now(bus: &Bus) -> Result<Option<String>> {
+    Ok(bus
+        .state_get(crate::state::KEY_HOLD)
+        .await?
+        .filter(|entry| crate::table::hold_active(&entry.value, chrono::Utc::now()))
+        .map(|entry| entry.value))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Train {
     pub cars: Vec<Car>,
@@ -146,10 +154,7 @@ pub struct GateAdapter<'a, G> {
 impl<G: crate::exec::Gh> GateAdapter<'_, G> {
     async fn evaluate(&self, number: u64, head: &str) -> Result<crate::gate::Outcome> {
         let pr = crate::gate::fetch_pr(self.gh, self.settings, self.repo, number).await?;
-        let opts = crate::gate::Opts {
-            by: crate::intent::Lander::Coordinator,
-            ..Default::default()
-        };
+        let opts = crate::gate::Opts::default();
         crate::gate::evaluate(
             self.gh,
             self.settings,
@@ -473,7 +478,7 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
     {
         return Err(Error::Invalid("train heads changed after gate".into()));
     }
-    if crate::intent::hold_now(bus).await?.is_some() {
+    if hold_now(bus).await?.is_some() {
         return Err(Error::Locked(
             "train deferred while GitHub is on hold".into(),
         ));
@@ -592,7 +597,7 @@ pub async fn rebuild_reset<G: crate::exec::Gh>(
         });
         write(bus, repo, lock, snapshot).await?;
     }
-    if crate::intent::hold_now(bus).await?.is_some() {
+    if hold_now(bus).await?.is_some() {
         return Err(Error::Locked(
             "train deferred while GitHub is on hold".into(),
         ));
@@ -764,7 +769,7 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
         {
             return Err(Error::Invalid("train heads changed after gate".into()));
         }
-        if crate::intent::hold_now(bus).await?.is_some() {
+        if hold_now(bus).await?.is_some() {
             return Err(Error::Locked(
                 "train deferred while GitHub is on hold".into(),
             ));
@@ -825,7 +830,7 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
         .expect("intent was recorded")
         .notes
     {
-        if crate::intent::hold_now(bus).await?.is_some() {
+        if hold_now(bus).await?.is_some() {
             return Err(Error::Locked(
                 "train deferred while GitHub is on hold".into(),
             ));
@@ -928,7 +933,7 @@ pub async fn request_review<G: crate::exec::Gh>(
             "train head changed before review request".into(),
         ));
     }
-    if crate::intent::hold_now(bus).await?.is_some() {
+    if hold_now(bus).await?.is_some() {
         return Err(Error::Locked(
             "train deferred while GitHub is on hold".into(),
         ));
@@ -1027,7 +1032,7 @@ pub async fn adopt_author<G: crate::exec::Gh>(
 /// same repository lock used by landing while this check and removal run.
 pub(crate) async fn check_removal(bus: &Bus, repo: &str, pr: u64, lock: &LandLock) -> Result<()> {
     lock.confirm("train landing-record check").await?;
-    if crate::intent::record_exists(bus, repo, pr)
+    if crate::progress::record_exists(bus, repo, pr)
         .await
         .unwrap_or(true)
     {
@@ -1174,7 +1179,7 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
                 "gate or train head changed before removal comment".into(),
             ));
         }
-        if crate::intent::hold_now(bus).await?.is_some() {
+        if hold_now(bus).await?.is_some() {
             return Err(Error::Locked(
                 "train deferred while GitHub is on hold".into(),
             ));
@@ -1205,7 +1210,7 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
             "gate or train head changed before removal note".into(),
         ));
     }
-    if crate::intent::hold_now(bus).await?.is_some() {
+    if hold_now(bus).await?.is_some() {
         return Err(Error::Locked(
             "train deferred while GitHub is on hold".into(),
         ));
@@ -1322,7 +1327,7 @@ pub async fn retire_inactive<G: crate::exec::Gh>(
     {
         return Err(Error::Invalid("train state changed before removal".into()));
     }
-    if crate::intent::hold_now(bus).await?.is_some() {
+    if hold_now(bus).await?.is_some() {
         return Err(Error::Locked(
             "train deferred while GitHub is on hold".into(),
         ));
@@ -1429,7 +1434,7 @@ pub async fn retire_moved<G: crate::exec::Gh>(
     {
         return Err(Error::Invalid("train branch changed before removal".into()));
     }
-    if crate::intent::hold_now(bus).await?.is_some() {
+    if hold_now(bus).await?.is_some() {
         return Err(Error::Locked(
             "train deferred while GitHub is on hold".into(),
         ));
@@ -1943,7 +1948,7 @@ pub async fn step<G: crate::exec::Gh>(
     }
     let lock = LandLock::acquire(bus, repo, &holder(settings, "train"), Duration::ZERO).await?;
     let result = async {
-        if crate::intent::hold_now(bus).await?.is_some() {
+        if hold_now(bus).await?.is_some() {
             return Err(Error::Locked(
                 "train deferred while GitHub is on hold".into(),
             ));
@@ -2018,7 +2023,7 @@ pub async fn drop_car(bus: &Bus, repo: &str, pr: u64, dry_run: bool) -> Result<b
         if !snapshot.train.cars.iter().any(|car| car.pr == pr) {
             return Ok(false);
         }
-        if crate::intent::record_exists(bus, repo, pr)
+        if crate::progress::record_exists(bus, repo, pr)
             .await
             .unwrap_or(true)
         {
@@ -2071,8 +2076,7 @@ pub async fn status<G: crate::exec::Gh>(
     if let Some(pending) = snapshot.train.pending {
         lines.push(format!("pending {:?} for #{}", pending.op, pending.pr));
     }
-    let mut opts = crate::land::LandOpts::default();
-    opts.gate.by = crate::intent::Lander::Coordinator;
+    let opts = crate::land::LandOpts::default();
     for car in snapshot.train.cars {
         let result =
             crate::land::plan(gh, settings, Some(bus), repo, car.pr, &car.head, &opts).await?;

@@ -350,7 +350,9 @@ fn default_pins() -> Vec<Pin> {
 /// Refuse train and coordinator landing for repositories the owner merges.
 pub fn validate_gates(gates: &BTreeMap<String, RepoGate>) -> Result<(), String> {
     if let Some((repo, _)) = gates.iter().find(|(r, g)| g.train && owner_merged(r)) {
-        return Err(format!("github.gate.{repo}: train is refused; the owner merges {repo}"));
+        return Err(format!(
+            "github.gate.{repo}: train is refused; the owner merges {repo}"
+        ));
     }
     match gates
         .iter()
