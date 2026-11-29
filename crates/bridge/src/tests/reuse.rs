@@ -269,3 +269,275 @@ async fn a_conflicting_unpushed_change_blocks_the_handoff() {
     );
     stop(tx, j).await;
 }
+
+/// hgl-ai#89: a transient preparation failure just before does not suppress the `blocked`
+/// note; each is told once on its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prep_failure_before_does_not_suppress_blocked() {
+    let Moved { h, dir1, .. } = moved_to_w2().await;
+    let src1 = dir1.join("src");
+    commit(&h.git, &src1, "w2.txt", "w1's own\n", "w1 unpushed");
+    let (origin, away) = (h.root.join("demo.git"), h.root.join("demo.git.away"));
+    assert!(origin.is_dir(), "{}", origin.display());
+    std::fs::rename(&origin, &away).unwrap();
+    let (tx, j) = start_w1(&h).await;
+    let b = back(&h);
+    let told = |what: &str| h.bus.sent_containing(what);
+    eventually("prep failure told", || {
+        !told("could not prepare").is_empty()
+    })
+    .await;
+    std::fs::rename(&away, &origin).unwrap();
+    let blocked = || {
+        h.bus
+            .sent()
+            .into_iter()
+            .filter(|n| n.kind == Kind::Blocked)
+            .count()
+    };
+    eventually("blocked told", || blocked() == 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(blocked(), 1, "told once");
+    assert_eq!(told("could not prepare").len(), 1, "told once");
+    assert!(h.bus.events(b).is_empty(), "held: {:?}", h.bus.events(b));
+    stop(tx, j).await;
+}
+
+/// hgl-ai#89: the cleanup receipt names the local branch it deleted, the tree's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cleanup_names_the_trees_own_branch() {
+    let Moved { h, branch, .. } = moved_to_w2().await;
+    let (tx, j) = h.start(&["w2"]);
+    let l = h.bus.push(
+        "w2",
+        note(Kind::Landed, "w2", 55, "[claude] Landed: demo#55"),
+    );
+    eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    let done = h.bus.sent_containing("Cleanup: demo#55 on build-1/w2");
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert!(
+        done[0]
+            .body
+            .contains(&format!("deleted local branch {branch}@w2;")),
+        "{}",
+        done[0].body
+    );
+    stop(tx, j).await;
+}
+
+/// The `blocked` notes sent to the controller.
+fn blocked_told(h: &H) -> usize {
+    h.bus
+        .sent()
+        .into_iter()
+        .filter(|n| n.kind == Kind::Blocked)
+        .count()
+}
+
+/// r6's finding 2 on PR 94: a `blocked` notice the hub did not take is sent again on the
+/// next preparation, and then only once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_blocked_send_is_sent_again() {
+    let Moved { h, dir1, .. } = moved_to_w2().await;
+    commit(
+        &h.git,
+        &dir1.join("src"),
+        "w2.txt",
+        "w1's own\n",
+        "w1 unpushed",
+    );
+    h.bus.fail_sends(Kind::Blocked, 1);
+    let (tx, j) = start_w1(&h).await;
+    let b = back(&h);
+    eventually("blocked told", || blocked_told(&h) == 1).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(blocked_told(&h), 1, "told once");
+    assert!(h.bus.events(b).is_empty(), "held: {:?}", h.bus.events(b));
+    stop(tx, j).await;
+}
+
+/// r6's finding 5 on PR 94: a retry that finds the turn lock held (`Busy`, before any
+/// refresh) does not repeat the `blocked` notice for the same unresolved conflict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_retry_does_not_repeat_the_blocked_notice() {
+    let Moved { mut h, dir1, .. } = moved_to_w2().await;
+    h.opts.busy_retry = Duration::from_millis(100);
+    commit(
+        &h.git,
+        &dir1.join("src"),
+        "w2.txt",
+        "w1's own\n",
+        "w1 unpushed",
+    );
+    let (tx, j) = start_w1(&h).await;
+    let b = back(&h);
+    eventually("blocked told", || blocked_told(&h) == 1).await;
+    let held = crate::lock::FileLock::turn_patiently(&dir1.join(crate::lock::TURN_LOCK))
+        .await
+        .unwrap()
+        .expect("the turn lock, between retries");
+    eventually("busy", || {
+        !h.bus
+            .sent_containing("still holds the turn lock of demo#55")
+            .is_empty()
+    })
+    .await;
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert_eq!(blocked_told(&h), 1, "told once");
+    assert!(h.bus.events(b).is_empty(), "held: {:?}", h.bus.events(b));
+    stop(tx, j).await;
+}
+
+/// r5 on PR 94: `closed` with w2's own branch ref locked; the owed removal is tried again
+/// and refused again; the ref is freed and the task is assigned to w2 again before the next
+/// try. The assignment runs in a tree made anew, not in the partial one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assignment_after_a_refused_branch_deletion_runs() {
+    let Moved {
+        mut h,
+        branch,
+        dir1,
+        ..
+    } = moved_to_w2().await;
+    h.opts.cleanup_retry = Duration::from_millis(300);
+    let ref_lock = h
+        .root
+        .join(format!("work/clones/demo/refs/heads/{branch}@w2.lock"));
+    std::fs::create_dir_all(ref_lock.parent().unwrap()).unwrap();
+    std::fs::write(&ref_lock, "").unwrap();
+    let owed = h.root.join("data/bridge/cleanup/w2.json");
+    let tries = || {
+        std::fs::read_to_string(&owed)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| {
+                v.as_array()?
+                    .iter()
+                    .find(|o| o["issue"] == 55)?
+                    .get("tries")?
+                    .as_u64()
+            })
+    };
+    let calls = h.calls("codex").len();
+    let (tx, j) = h.start(&["w2"]);
+    let c = h.bus.push(
+        "w2",
+        note(Kind::Closed, "w2", 55, "[claude] Closed: demo#55"),
+    );
+    eventually("closed acked", || h.bus.events(c) == [Ev::Ack]).await;
+    let done = h.bus.sent_containing("Cleanup: demo#55 on build-1/w2");
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert!(
+        done[0].body.contains("deleting local branch"),
+        "{}",
+        done[0].body
+    );
+    eventually("the owed removal tried again", || {
+        tries().is_some_and(|n| n >= 2)
+    })
+    .await;
+    // r6 on PR 94: w1 pushes another commit before the reassignment; w2 runs on it.
+    let src1 = dir1.join("src");
+    h.git.run(&src1, ["fetch", "--quiet", "origin"]).unwrap();
+    h.git
+        .run(
+            &src1,
+            ["merge", "--ff-only", "--quiet", &format!("origin/{branch}")],
+        )
+        .unwrap();
+    let later = commit(&h.git, &src1, "later.txt", "later\n", "w1 later");
+    push(&h, &src1, &branch);
+    std::fs::remove_file(&ref_lock).unwrap();
+    let mut a = note(Kind::Assign, "w2", 55, "[claude] Assign: demo#55 Keep it");
+    a.class = Some(TaskClass::Simple);
+    let a = h.bus.push("w2", a);
+    eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    assert_eq!(h.calls("codex").len(), calls + 1, "the turn ran");
+    let src = h.work().join("w2/demo-55/src");
+    assert_eq!(status(&h, &src), "");
+    assert_eq!(
+        h.git
+            .run(&src, ["branch", "--show-current"])
+            .unwrap()
+            .trim(),
+        format!("{branch}@w2")
+    );
+    assert_eq!(head(&h, &src), later, "the pushed head");
+    stop(tx, j).await;
+}
+
+/// r6 on PR 94: `closed` while the record cannot be set aside (a directory in its way):
+/// the removal stops with the tree whole, and a reassignment once it is cleared runs there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assignment_after_a_blocked_record_rename_runs() {
+    let Moved { mut h, .. } = moved_to_w2().await;
+    h.opts.cleanup_retry = Duration::from_millis(300);
+    let dir2 = h.work().join("w2/demo-55");
+    let obstruction = dir2.join(hgl_ai_tree::REMOVING_FILE);
+    std::fs::create_dir_all(obstruction.join("x")).unwrap();
+    let calls = h.calls("codex").len();
+    let (tx, j) = h.start(&["w2"]);
+    let c = h.bus.push(
+        "w2",
+        note(Kind::Closed, "w2", 55, "[claude] Closed: demo#55"),
+    );
+    eventually("closed acked", || h.bus.events(c) == [Ev::Ack]).await;
+    assert_eq!(
+        h.bus
+            .sent_containing("Cleanup: demo#55 on build-1/w2")
+            .len(),
+        1
+    );
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(dir2.join("src/.git").exists(), "the checkout stays");
+    std::fs::remove_dir_all(&obstruction).unwrap();
+    let mut a = note(Kind::Assign, "w2", 55, "[claude] Assign: demo#55 Keep it");
+    a.class = Some(TaskClass::Simple);
+    let a = h.bus.push("w2", a);
+    eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    assert_eq!(h.calls("codex").len(), calls + 1, "the turn ran");
+    assert_eq!(status(&h, &dir2.join("src")), "");
+    stop(tx, j).await;
+}
+
+/// TREE-START item 4 (hgl-ai#89): the check runs before every turn, not only a handoff's.
+/// A question to w1's kept tree, whose HEAD is detached, runs no turn: it is held and the
+/// controller gets one `blocked` note. Back on its branch, the held note runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_detached_tree_blocks_any_turn() {
+    let Moved {
+        h,
+        branch,
+        dir1,
+        theirs,
+        ..
+    } = moved_to_w2().await;
+    let src1 = dir1.join("src");
+    h.git
+        .run(&src1, ["checkout", "--quiet", "--detach"])
+        .unwrap();
+    let calls = h.calls("codex").len();
+    let (tx, j) = start_w1(&h).await;
+    let q = h.bus.push(
+        "w1",
+        note(Kind::Question, "w1", 55, "[claude] Question: still there?"),
+    );
+    eventually("blocked told", || blocked_told(&h) == 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(blocked_told(&h), 1, "told once");
+    assert!(h.bus.events(q).is_empty(), "held: {:?}", h.bus.events(q));
+    assert_eq!(h.calls("codex").len(), calls, "no turn");
+    let body = h
+        .bus
+        .sent()
+        .into_iter()
+        .find(|n| n.kind == Kind::Blocked)
+        .unwrap()
+        .body;
+    assert!(body.contains("detached"), "{body}");
+    h.git.run(&src1, ["checkout", "--quiet", &branch]).unwrap();
+    eventually("acked once it heals", || h.bus.events(q) == [Ev::Ack]).await;
+    assert_eq!(head(&h, &src1), theirs, "fast-forwarded to the task head");
+    stop(tx, j).await;
+}

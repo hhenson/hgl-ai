@@ -232,6 +232,9 @@ struct SeatRt {
     busy_told: Mutex<HashSet<Target>>,
     /// Targets whose failed preparation the controller was told of (once until it works).
     prep_told: Mutex<HashSet<Target>>,
+    /// Targets whose stale tree the controller was told of with a `blocked` note, apart
+    /// from `prep_told` so a transient failure just before does not suppress it.
+    blocked_told: Mutex<HashSet<Target>>,
     /// Raised when a refresh finds the seat lease no longer ours, or could not refresh it
     /// within the deadline; why, in `lost_why`.
     lost: watch::Sender<bool>,
@@ -316,6 +319,7 @@ impl SeatRt {
             exhausted_told: AtomicBool::new(false),
             busy_told: Mutex::default(),
             prep_told: Mutex::default(),
+            blocked_told: Mutex::default(),
             lost: watch::Sender::new(false),
             ended: Mutex::new(ended),
             failures: Mutex::new(failures),
