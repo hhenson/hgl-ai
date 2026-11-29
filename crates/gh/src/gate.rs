@@ -267,7 +267,10 @@ pub fn latest_checks(pages: &[Value]) -> Vec<CheckRun> {
     by.into_values().collect()
 }
 
-/// Files of a comparison; the API lists at most 300, so a list that long is not whole.
+/// GitHub's first comparison page lists at most this many files.
+pub(crate) const COMPARE_FILE_LIMIT: usize = 300;
+
+/// Files of a comparison; a list at the API limit may have been truncated.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FileList {
     pub files: Vec<String>,
@@ -292,7 +295,7 @@ pub fn compare_files(v: &Value) -> Result<FileList> {
             .ok_or_else(|| bad("a file with no filename"))?;
         files.push(name.to_string());
     }
-    let whole = files.len() < 300;
+    let whole = files.len() < COMPARE_FILE_LIMIT;
     files.sort();
     files.dedup();
     Ok(FileList { files, whole })
@@ -345,7 +348,6 @@ pub struct SeenReceipt {
 pub struct Facts {
     pub pr: Pr,
     pub main: Option<String>,
-    pub tier: Option<LandingTier>,
     pub unresolved: Option<u64>,
     /// How many commits `main` has that the head does not.
     pub behind: Option<u64>,
@@ -370,6 +372,7 @@ pub struct Facts {
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
     /// The first reviewed ancestor a receipt can carry from, or why Git could not check.
     pub receipt_carry: Option<std::result::Result<Option<String>, String>>,
+    pub tier: Option<LandingTier>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -934,11 +937,20 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                 false,
             );
         }
-        if carry_verdicts(f).get(head) == Some(&Verdict::Findings) {
+        let verdicts = carry_verdicts(f);
+        if let Some(blocked) = [head, asked]
+            .into_iter()
+            .find(|sha| verdicts.get(sha) == Some(&Verdict::Findings))
+        {
             let _ = need!(f.authors, Need::Authors);
+            let at = if blocked == head {
+                "the head"
+            } else {
+                "the requested head"
+            };
             return done(
                 Kind::Blocked,
-                format!("{line} ROLE-11: the receipts at the head have findings BLOCKED"),
+                format!("{line} ROLE-11: the receipts at {at} have findings BLOCKED"),
                 false,
             );
         }
@@ -1622,8 +1634,8 @@ pub async fn evaluate<G: Gh>(
     builds: Option<&GateBuilds>,
 ) -> Result<Outcome> {
     hgl_ai_proto::check_head(asked)?;
-    let repo = tier::landing_repo(repo)?;
     let builds = builds.filter(|_| act);
+    let repo = tier::landing_repo(repo)?;
     let rules = s.gate_rules(repo);
     let mut f = Facts {
         pr,
@@ -1835,7 +1847,6 @@ mod tests {
         Facts {
             pr: Pr::from_rest(&json("pr-open.json")).unwrap(),
             main: Some(MAIN.into()),
-            tier: Some(LandingTier::Labeled(3)),
             unresolved: Some(0),
             behind: Some(0),
             bot: Some(bot_clean()),
@@ -1851,6 +1862,7 @@ mod tests {
             receipts: Some(Ok(vec![seen("r1", receipt())])),
             authors: Some(Ok(vec![Family::Gpt])),
             receipt_carry: None,
+            tier: Some(LandingTier::Labeled(3)),
         }
     }
 
@@ -3364,15 +3376,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lagging_pr_base_waits_for_a_fresh_tier_read() {
-        let s = settings();
+    async fn a_lagging_pr_base_uses_current_main_for_tier_and_can_update() {
+        let Some(hub) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&hub).await;
+        let mut s = settings();
         let repo = tier::LANDING_REPO;
-        let pr = tiered_pr(&s, HEAD, &"b".repeat(40), &["tier-1"]);
-        let gh = fake().on("pulls/7", &pr.to_string());
+        s.gates.get_mut(repo).unwrap().verdicts.clear();
+        let mut pr = tiered_pr(&s, HEAD, &"b".repeat(40), &["tier-1"]);
+        pr["changed_files"] = 2.into();
+        let gh = tier_gh(
+            FakeGh::default()
+                .on(&format!("compare/{MAIN}...{HEAD}"), r#"{"files":[{"filename":"docs/help.md","status":"modified","additions":1,"deletions":0}]}"#)
+                .on(&format!("compare/{HEAD}...{MAIN}"), r#"{"ahead_by":1,"files":[{"filename":"docs/help.md"}]}"#)
+                .on("update-branch", "{}"),
+            "docs/help.md",
+            false,
+        ).on("pulls/7", &pr.to_string());
         let out = read_then_evaluate(
             &gh,
             &s,
-            None,
+            Some(&bus),
             repo,
             7,
             HEAD,
@@ -3383,13 +3408,20 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out.kind(), Kind::Wait, "{}", out.line);
-        assert!(
-            out.retry && out.line.contains("moved while checking the tier"),
-            "{}",
-            out.line
+        assert_eq!(out.kind(), Kind::Updated, "{}", out.line);
+        let calls = gh.calls();
+        let tier_compare = format!("compare/{MAIN}...{HEAD}?per_page=1");
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.contains(&tier_compare))
+                .count(),
+            2
         );
-        assert!(gh.inputs.lock().unwrap().is_empty());
+        let expected_head = format!("expected_head_sha={HEAD}");
+        assert!(calls.iter().any(|call| call.contains("-X PUT")
+            && call.contains("update-branch")
+            && call.contains(&expected_head)));
     }
 
     #[test]
@@ -3440,6 +3472,25 @@ mod tests {
                 decide(&f, repo, HEAD, &rules, &opts),
                 Step::Merge(_)
             ));
+
+            let merged = "a".repeat(40);
+            f.pr.head.clone_from(&merged);
+            f.parents = Some(vec![HEAD.into(), MAIN.into()]);
+            for comment in &mut f.bot.as_mut().unwrap().comments {
+                comment.body = comment
+                    .body
+                    .replace(HEAD, &merged)
+                    .replace(&HEAD[..10], &merged[..10]);
+            }
+            f.receipts = Some(Ok(vec![]));
+            assert!(matches!(
+                decide(&f, repo, HEAD, &rules, &opts),
+                Step::Merge(_)
+            ));
+            f.receipts = Some(Ok(vec![seen("r1", findings.clone())]));
+            assert!(
+                matches!(decide(&f, repo, HEAD, &rules, &opts), Step::Done(out) if out.kind() == Kind::Blocked && out.line.contains("receipts at the requested head have findings"))
+            );
         }
     }
 

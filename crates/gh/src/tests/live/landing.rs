@@ -11,7 +11,8 @@ async fn both_landing_commands_merge_tier_one_without_a_receipt() {
     let gate = s.gates.get_mut(repo).unwrap();
     gate.checks = vec!["lint".into()];
     gate.verdicts.clear();
-    let pr = tiered_pr(&s, HEAD, main, &["tier-1"]).to_string();
+    // GitHub may still report the previous base SHA after another PR lands.
+    let pr = tiered_pr(&s, HEAD, &"b".repeat(40), &["tier-1"]).to_string();
     let o = land::LandOpts {
         timeout: Duration::ZERO,
         comment: false,

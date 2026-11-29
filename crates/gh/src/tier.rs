@@ -47,6 +47,8 @@ struct Head {
 #[derive(Deserialize, PartialEq, Eq)]
 struct Base {
     sha: String,
+    #[serde(rename = "ref")]
+    branch: String,
     repo: Repository,
 }
 
@@ -366,19 +368,27 @@ async fn assess<G: exec::Gh>(
     let full = s.full(repo);
     let path = format!("repos/{full}/pulls/{number}");
     let pr: Pull = decode(&path, &exec::get(gh, &path).await?)?;
-    if pr.head.sha != head || main.is_some_and(|main| pr.base.sha != main) {
+    if pr.head.sha != head {
         return Ok(None);
     }
-    hgl_ai_proto::check_head(&pr.base.sha)?;
+    let base = main.unwrap_or(&pr.base.sha);
+    hgl_ai_proto::check_head(base)?;
     // Immutable SHAs keep the files bound to the requested head even if the branch is
     // force-pushed away and back. The first page holds the entire file list, up to 300.
-    let compare = format!("repos/{full}/compare/{}...{head}?per_page=1", pr.base.sha);
+    let compare = format!("repos/{full}/compare/{base}...{head}?per_page=1");
     let Comparison { files } = decode("comparison", &exec::get(gh, &compare).await?)?;
-    if files.len() != pr.changed_files {
+    if base == pr.base.sha && files.len() != pr.changed_files {
         return Err(invalid(format!(
             "{repo} #{number} has an incomplete comparison at {head} ({} of {} files)",
             files.len(),
             pr.changed_files
+        )));
+    }
+    // GitHub can keep PR base metadata from before main advanced. Its file count
+    // describes that older comparison. At the API limit we cannot prove completeness.
+    if base != pr.base.sha && files.len() >= crate::gate::COMPARE_FILE_LIMIT {
+        return Err(invalid(format!(
+            "{repo} #{number} reached the comparison file limit at {head}"
         )));
     }
     if files.iter().any(|file| {
@@ -394,8 +404,10 @@ async fn assess<G: exec::Gh>(
     let raw = exec::get(gh, &path).await?;
     let current: Pull = decode(&path, &raw)?;
     if current.head != pr.head
-        || current.base != pr.base
-        || current.changed_files != pr.changed_files
+        || current.base.repo != pr.base.repo
+        || current.base.branch != pr.base.branch
+        || (main.is_none()
+            && (current.base != pr.base || current.changed_files != pr.changed_files))
     {
         return Ok(None);
     }
@@ -410,8 +422,8 @@ async fn assess<G: exec::Gh>(
     Ok(Some((assessment, current, raw)))
 }
 
-/// The effective tier comes from GitHub's labels on the same PR read that confirms
-/// the head and base of the comparison. The highest label is the stricter choice.
+/// Compare against the gate's main SHA and read the labels at that PR head.
+/// The highest label is the stricter choice.
 pub(crate) async fn for_landing<G: exec::Gh>(
     gh: &G,
     s: &Settings,
@@ -576,7 +588,7 @@ mod tests {
         let full = settings().full("hgl-ai");
         json!({
             "head": {"sha": head, "ref": "codex/q41-fix", "repo": {"full_name": full}},
-            "base": {"sha": BASE, "repo": {"full_name": full}},
+            "base": {"sha": BASE, "ref": "main", "repo": {"full_name": full}},
             "changed_files": count,
             "labels": labels,
         })
@@ -751,6 +763,28 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("moved")
+        );
+    }
+
+    #[tokio::test]
+    async fn landing_tier_refuses_a_lagging_pr_comparison_at_the_file_limit() {
+        let s = settings();
+        let main = "b".repeat(40);
+        let files: Vec<_> = (0..crate::gate::COMPARE_FILE_LIMIT)
+            .map(|i| json!({"filename": format!("docs/{i}.md"), "status": "modified", "additions": 1, "deletions": 0}))
+            .collect();
+        let gh = fake(&[]).on(PR_PATH, &pr(HEAD, 1, &[]).to_string()).on(
+            &format!("compare/{main}...{HEAD}?per_page=1"),
+            &json!({"files": files}).to_string(),
+        );
+        let error = assess(&gh, &s, "hgl-ai", 7, HEAD, Some(&main))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("reached the comparison file limit")
         );
     }
 }

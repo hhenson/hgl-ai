@@ -92,7 +92,8 @@ Open decisions are issues in this repository.
   at the merge head.
 - **ROLE-11 — Independence.** On hgl-ai, tier 1 requires a clean bot review at
   the landing head and passing ROLE-20 checks. A clean receipt is optional.
-  Unresolved receipt findings at the landing head block the merge. A merge
+  Unresolved receipt findings at the landing head or the requested head block
+  the merge. A merge
   at tier 2 or 3, or in another repository, needs a clean review receipt
   (PROTO-19) at its exact head from a model family that did not work on the
   task. The bridges record the authors' families in `HGL_TREES`.
