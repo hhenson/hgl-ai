@@ -1047,7 +1047,7 @@ async fn startup_error_chain_keeps_only_safe_slack_error_codes() {
         fake.state.posts.lock().unwrap().history_error = Some(response.into());
         let error = web.verify_channel("CQA").await.unwrap_err();
         let logged = format!("{error:#}");
-        assert!(logged.contains("checking the private Slack Q&A channel"));
+        assert!(logged.contains("checking access to the private Slack channel"));
         assert!(logged.contains(&format!("conversations.history: {expected}")));
         assert!(!logged.contains("xoxb-"));
         assert!(!logged.contains("xapp-"));
@@ -1144,7 +1144,7 @@ async fn startup_retry_logs_and_persists_error_then_clears_it() {
     let _guard = tracing::subscriber::set_default(subscriber);
     startup_failure(&slack, &mut Backoff::default(), &error).await;
     let logged = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
-    assert!(logged.contains("Slack adapter startup: checking the private Slack Q&A channel: conversations.history: missing_scope"), "{logged}");
+    assert!(logged.contains("Slack adapter startup: checking access to the private Slack channel: conversations.history: missing_scope"), "{logged}");
     assert!(!logged.contains("xoxb-") && !logged.contains("xapp-"));
     let key = hgl_ai_proto::SLACK_STARTUP_KEY;
     let status = seat.state_get(key).await.unwrap().unwrap().value;
