@@ -791,7 +791,7 @@ async fn failed_middle_car_comments_once_and_marks_followers_for_rebuild() {
     let pr=serde_json::json!({"number":2,"state":"open","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
     let first = format!(
-        "[{}] Train: alpha#2 at {} left after gate failure",
+        "[{}] Train: alpha#2 at {} gate blocked",
         s.controller_runtime, head
     );
     let comment =
@@ -850,11 +850,11 @@ async fn failed_car_removal_resumes_after_comment() {
     let head = "a".repeat(40);
     let main = "b".repeat(40);
     let first = format!(
-        "[{}] Train: alpha#2 at {} left after gate failure",
+        "[{}] Train: alpha#2 at {} gate blocked",
         s.controller_runtime, head
     );
     let body = format!(
-        "{first}\n\nThe gate returned a non-retryable BLOCKED result. Inspect the gate for its details. Cars to rebuild: #3.\n"
+        "{first}\n\nThe gate returned a non-retryable BLOCKED result. The train will remove this car if the gate remains blocked; inspect the gate for details. Cars to rebuild: #3.\n"
     );
     let mut note = Note::new(
         s.controller.clone(),
@@ -1041,7 +1041,7 @@ async fn failed_car_is_not_removed_if_gate_changes_after_comment() {
     let pr=serde_json::json!({"number":2,"state":"open","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
     let first = format!(
-        "[{}] Train: alpha#2 at {} left after gate failure",
+        "[{}] Train: alpha#2 at {} gate blocked",
         s.controller_runtime, head
     );
     let comment =

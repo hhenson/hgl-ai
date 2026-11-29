@@ -991,12 +991,12 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
         .ok_or_else(|| Error::Invalid("train car missing".into()))?;
     hgl_ai_proto::check_head(&car.head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     let first = format!(
-        "[{}] Train: {}#{} at {} left after gate failure",
+        "[{}] Train: {}#{} at {} gate blocked",
         settings.controller_runtime, repo, car.pr, car.head
     );
     let behind = following_summary(&snapshot.train.cars[index + 1..]);
     let body = format!(
-        "{first}\n\nThe gate returned a non-retryable BLOCKED result. Inspect the gate for its details. Cars to rebuild: {}.\n",
+        "{first}\n\nThe gate returned a non-retryable BLOCKED result. The train will remove this car if the gate remains blocked; inspect the gate for details. Cars to rebuild: {}.\n",
         behind
     );
     if let Some(p) = &snapshot.train.pending {
