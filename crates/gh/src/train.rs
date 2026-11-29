@@ -182,13 +182,8 @@ impl<G: crate::exec::Gh> Inspect for GateAdapter<'_, G> {
         Ok(match outcome.kind() {
             Kind::Conflict | Kind::Behind | Kind::WouldUpdate => CarGate::Position,
             Kind::Blocked if !outcome.retry => CarGate::Failed(outcome.line),
-            Kind::Blocked
-            | Kind::Wait
-            | Kind::BotLimit
-            | Kind::Hold
-            | Kind::Partial
-            | Kind::Updated => CarGate::Wait,
-            _ => CarGate::Ready,
+            Kind::WouldMerge => CarGate::Ready,
+            _ => CarGate::Wait,
         })
     }
 }
