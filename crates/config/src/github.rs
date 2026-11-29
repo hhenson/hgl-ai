@@ -217,6 +217,7 @@ pub fn default_tier3_paths(repo: &str) -> Vec<String> {
         "crates/owner/",
         "crates/install/src/token.rs",
         "crates/install/src/users.rs",
+        "crates/install/src/users/",
         "crates/install/src/nats.rs",
         "crates/install/src/hub.rs",
         "crates/bus/src/cred.rs",
