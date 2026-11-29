@@ -297,6 +297,8 @@ async fn issue_labels<G: exec::Gh>(
     repo: &str,
     number: u64,
     pr: &Pull,
+    landing_task: Option<u64>,
+    use_branch_task: bool,
 ) -> Result<(bool, bool)> {
     let args = [("owner", s.owner.clone()), ("name", repo.to_string())];
     let query = CLOSING_ISSUES.replace("PR_NUMBER", &number.to_string());
@@ -321,7 +323,13 @@ async fn issue_labels<G: exec::Gh>(
         .as_ref()
         .is_some_and(|source| source.full_name.eq_ignore_ascii_case(&full));
     let task = if same_repo {
-        state::issue_from_branch(&pr.head.branch, &s.branch_prefix).map(|n| (full.clone(), n))
+        landing_task
+            .or_else(|| {
+                use_branch_task
+                    .then(|| state::issue_from_branch(&pr.head.branch, &s.branch_prefix))
+                    .flatten()
+            })
+            .map(|n| (full.clone(), n))
     } else {
         None
     };
@@ -366,7 +374,7 @@ pub async fn evaluate<G: exec::Gh>(
     head: &str,
 ) -> Result<Assessment> {
     hgl_ai_proto::check_head(head)?;
-    assess(gh, s, repo, number, head, None)
+    assess(gh, s, repo, number, head, None, None)
         .await?
         .map(|(assessment, _, _)| assessment)
         .ok_or_else(|| {
@@ -383,6 +391,7 @@ async fn assess<G: exec::Gh>(
     number: u64,
     head: &str,
     main: Option<&str>,
+    landing_task: Option<u64>,
 ) -> Result<Option<(Assessment, Pull, Value)>> {
     let full = s.full(repo);
     let path = format!("repos/{full}/pulls/{number}");
@@ -396,18 +405,17 @@ async fn assess<G: exec::Gh>(
     // force-pushed away and back. The first page holds the entire file list, up to 300.
     let compare = format!("repos/{full}/compare/{base}...{head}?per_page=1");
     let Comparison { files } = decode("comparison", &exec::get(gh, &compare).await?)?;
+    // When main advanced, the PR's older file count cannot prove completeness.
+    if files.len() >= crate::gate::COMPARE_FILE_LIMIT
+        && (base != pr.base.sha || files.len() != pr.changed_files)
+    {
+        return Err(Error::TierComparisonLimit);
+    }
     if base == pr.base.sha && files.len() != pr.changed_files {
         return Err(invalid(format!(
             "{repo} #{number} has an incomplete comparison at {head} ({} of {} files)",
             files.len(),
             pr.changed_files
-        )));
-    }
-    // GitHub can keep PR base metadata from before main advanced. Its file count
-    // describes that older comparison. At the API limit we cannot prove completeness.
-    if base != pr.base.sha && files.len() >= crate::gate::COMPARE_FILE_LIMIT {
-        return Err(invalid(format!(
-            "{repo} #{number} reached the comparison file limit at {head}"
         )));
     }
     if files.iter().any(|file| {
@@ -419,7 +427,8 @@ async fn assess<G: exec::Gh>(
             "{repo} #{number} has a comparison file without a path"
         )));
     }
-    let (issue_risk, bug) = issue_labels(gh, s, repo, number, &pr).await?;
+    let (issue_risk, bug) =
+        issue_labels(gh, s, repo, number, &pr, landing_task, main.is_none()).await?;
     let raw = exec::get(gh, &path).await?;
     let current: Pull = decode(&path, &raw)?;
     if current.head != pr.head
@@ -459,8 +468,10 @@ pub(crate) async fn label_ready<G: exec::Gh>(
     let result = async {
         check_ready_hold(bus).await?;
         let main = crate::gate::main_head(gh, s, repo).await?;
+        let trees = bus.trees().await?;
+        let task = state::registered_pr_task(&trees, repo, &ready.branch, number);
         let Some((assessment, assessed, _)) =
-            assess(gh, s, repo, number, head, Some(&main)).await?
+            assess(gh, s, repo, number, head, Some(&main), task).await?
         else {
             return Ok(false);
         };
@@ -546,10 +557,18 @@ pub(crate) async fn for_landing<G: exec::Gh>(
     repo: &str,
     pr: &crate::gate::Pr,
     main: &str,
+    bus: Option<&hgl_ai_bus::Bus>,
+    closes: Option<u64>,
 ) -> Result<LandingTier> {
-    let Some((assessment, current, raw)) = assess(gh, s, repo, pr.number, &pr.head, Some(main))
-        .await
-        .map_err(landing_read_error)?
+    let trees = match bus {
+        Some(bus) => bus.trees().await?,
+        None => Vec::new(),
+    };
+    let task = closes.or_else(|| state::registered_pr_task(&trees, repo, &pr.branch, pr.number));
+    let Some((assessment, current, raw)) =
+        assess(gh, s, repo, pr.number, &pr.head, Some(main), task)
+            .await
+            .map_err(landing_read_error)?
     else {
         return Ok(LandingTier::Moved);
     };
@@ -576,7 +595,7 @@ pub(crate) fn landing_read_error(error: Error) -> Error {
     // needs to distinguish a rate limit or the landing guard from a failed tier read.
     match error {
         Error::RateLimited(_) => Error::RateLimited("reading the landing tier".into()),
-        Error::Hold(_) | Error::LeaseLost(_) | Error::Bus(_) => error,
+        Error::Hold(_) | Error::LeaseLost(_) | Error::Bus(_) | Error::TierComparisonLimit => error,
         _ => invalid("could not verify the landing tier at the current head and main"),
     }
 }
@@ -890,14 +909,99 @@ mod tests {
             &format!("compare/{main}...{HEAD}?per_page=1"),
             &json!({"files": files}).to_string(),
         );
-        let error = assess(&gh, &s, "hgl-ai", 7, HEAD, Some(&main))
+        let error = assess(&gh, &s, "hgl-ai", 7, HEAD, Some(&main), None)
             .await
             .err()
             .unwrap();
-        assert!(
-            error
-                .to_string()
-                .contains("reached the comparison file limit")
+        assert!(error.to_string().contains("300-file limit"));
+        assert!(matches!(
+            landing_read_error(error),
+            Error::TierComparisonLimit
+        ));
+    }
+
+    #[tokio::test]
+    async fn landing_task_overrides_the_issue_encoded_in_the_branch() {
+        let s = settings();
+        let repo = s.full("hgl-ai");
+        let gh = fake(&[])
+            .on(
+                PR_PATH,
+                &pr(HEAD, 1, &[json!({"name":"tier-1"})]).to_string(),
+            )
+            .on("issues/41", &issue(&repo, 41, Some("bug")))
+            .on("issues/53", &issue(&repo, 53, Some("risk-high")));
+        let (assessment, _, _) = assess(&gh, &s, "hgl-ai", 7, HEAD, Some(BASE), Some(53))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(assessment.tier, 3);
+        assert!(gh.calls().iter().all(|call| !call.contains("issues/41")));
+    }
+
+    #[tokio::test]
+    async fn landing_uses_explicit_and_linked_issues_without_pr_fallback() {
+        let s = settings();
+        let repo = s.full("hgl-ai");
+        let mut raw = pr(HEAD, 1, &[json!({"name":"tier-1"})]);
+        for (key, value) in [
+            ("number", json!(7)),
+            ("state", json!("open")),
+            ("merged", json!(false)),
+            ("merge_commit_sha", Value::Null),
+            ("draft", json!(false)),
+            ("mergeable", json!(true)),
+            ("mergeable_state", json!("clean")),
+        ] {
+            raw[key] = value;
+        }
+        let pr = crate::gate::Pr::from_rest(&raw).unwrap();
+        let gh = fake(&[(&repo, 54)])
+            .on(PR_PATH, &raw.to_string())
+            .on("issues/41", &issue(&repo, 41, Some("bug")))
+            .on("issues/53", &issue(&repo, 53, Some("risk-high")))
+            .on("issues/54", &issue(&repo, 54, Some("bug")))
+            .on("issues/7", &json!({"number":7,"labels":[], "repository_url":format!("https://api.github.com/repos/{repo}"), "pull_request": {}}).to_string());
+        assert_eq!(
+            for_landing(&gh, &s, "hgl-ai", &pr, BASE, None, Some(53))
+                .await
+                .unwrap(),
+            LandingTier::TooLow {
+                label: 1,
+                minimum: 3
+            }
+        );
+        assert_eq!(
+            for_landing(&gh, &s, "hgl-ai", &pr, BASE, None, None)
+                .await
+                .unwrap(),
+            LandingTier::Labeled(1)
+        );
+        assert!(gh.calls().iter().all(|call| !call.contains("issues/41")));
+        assert!(gh.calls().iter().all(|call| !call.ends_with("/issues/7")));
+
+        let gh = fake(&[(&repo, 54)])
+            .on(PR_PATH, &raw.to_string())
+            .on("issues/54", &issue(&repo, 54, None));
+        assert_eq!(
+            for_landing(&gh, &s, "hgl-ai", &pr, BASE, None, None)
+                .await
+                .unwrap(),
+            LandingTier::TooLow {
+                label: 1,
+                minimum: 2
+            }
+        );
+
+        let gh = fake(&[]).on(PR_PATH, &raw.to_string());
+        assert_eq!(
+            for_landing(&gh, &s, "hgl-ai", &pr, BASE, None, None)
+                .await
+                .unwrap(),
+            LandingTier::TooLow {
+                label: 1,
+                minimum: 2
+            }
         );
     }
 }

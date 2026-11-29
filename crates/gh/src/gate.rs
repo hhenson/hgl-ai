@@ -1484,7 +1484,9 @@ async fn fill<G: Gh>(
     let main = f.main.as_deref().unwrap_or_default();
     match need {
         Need::Main => f.main = Some(main_head(gh, s, repo).await?),
-        Need::Tier => f.tier = Some(tier::for_landing(gh, s, repo, &f.pr, main).await?),
+        Need::Tier => {
+            f.tier = Some(tier::for_landing(gh, s, repo, &f.pr, main, bus, closes).await?)
+        }
         Need::Unresolved => {
             let vars = [
                 ("owner", s.owner.clone()),
@@ -1651,11 +1653,13 @@ async fn recheck_tier<G: Gh>(
     s: &Settings,
     repo: &str,
     f: &Facts,
+    bus: Option<&Bus>,
+    closes: Option<u64>,
 ) -> Result<Option<Outcome>> {
     let (Some(tier), Some(main)) = (f.tier, f.main.as_deref()) else {
         return Ok(None);
     };
-    let current = tier::for_landing(gh, s, repo, &f.pr, main).await?;
+    let current = tier::for_landing(gh, s, repo, &f.pr, main, bus, closes).await?;
     if current == tier
         && main_head(gh, s, repo)
             .await
@@ -1919,7 +1923,7 @@ async fn evaluate_with<G: Gh>(
                 .approve());
             }
             Step::Update(line) => {
-                if let Some(outcome) = recheck_tier(gh, s, repo, &f).await? {
+                if let Some(outcome) = recheck_tier(gh, s, repo, &f, bus, opts.closes).await? {
                     return Ok(outcome);
                 }
                 let path = format!("repos/{}/pulls/{number}/update-branch", s.full(repo));
@@ -1938,7 +1942,7 @@ async fn evaluate_with<G: Gh>(
                 .approve());
             }
             Step::Merge(line) => {
-                if let Some(outcome) = recheck_tier(gh, s, repo, &f).await? {
+                if let Some(outcome) = recheck_tier(gh, s, repo, &f, bus, opts.closes).await? {
                     return Ok(outcome);
                 }
                 // Every outcome of the merge step is the approved gate's.
@@ -3572,8 +3576,10 @@ mod tests {
             vec![]
         };
         let gh = first
-            .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
+            .on("closingIssuesReferences", &serde_json::json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[{"number":980,"repository":{"nameWithOwner":settings().full("hgl-ai")}}]}}}}}).to_string())
             .on("/events?per_page=100", "[]")
+            .on("issues/7/comments", &fixture("comments-clean.json"))
+            .on("issues/7", &serde_json::json!({"number": 7, "labels": [], "pull_request": {}, "repository_url": format!("https://api.github.com/repos/{}", settings().full("hgl-ai"))}).to_string())
             .on("issues/980", &serde_json::json!({"number": 980, "labels": labels, "repository_url": format!("https://api.github.com/repos/{}", settings().full("hgl-ai"))}).to_string())
             .on(&format!("compare/{MAIN}...{HEAD}?per_page=1"), &serde_json::json!({"files": [{"filename": file, "status": "modified", "additions": 1, "deletions": 0}]}).to_string());
         gh.rules
