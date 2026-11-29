@@ -2601,6 +2601,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         memcap_gb: 64,
         work_root_free_gb: 200,
         updated_at: utc_now_stamp(),
+        accounts_capable: false,
     };
     b.host_put(&h).await.unwrap();
 
