@@ -231,6 +231,9 @@ hgl-ai doctor
    this host's platform for the fleet (`docs/build.md`). SDK prefixes for recipes go in
    `[builder.sdk]`.
 
+After starting the upgraded bridge, retire the interim usage schedule on Linux with
+`systemctl --user disable --now hgl-usage.timer` wherever that timer was installed.
+
 For a builder running as a separate OS user, pass `--builder-user NAME` to
 `client install`. It records the user and leaves installation of that user's
 builder service to the administrator. Configure that user's own `config.toml`
