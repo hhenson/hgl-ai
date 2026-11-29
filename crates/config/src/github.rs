@@ -348,10 +348,15 @@ fn default_pins() -> Vec<Pin> {
 }
 
 /// Refuse train and coordinator landing for repositories the owner merges.
-pub fn validate_gates(gates: &BTreeMap<String, RepoGate>) -> Result<(), String> {
-    if let Some((repo, _)) = gates.iter().find(|(r, g)| g.train && owner_merged(r)) {
+pub fn validate_gates(
+    gates: &BTreeMap<String, RepoGate>,
+    spec_repos: &[String],
+) -> Result<(), String> {
+    if let Some((repo, _)) = gates.iter().find(|(r, g)| {
+        g.train && (owner_merged(r) || spec_repos.iter().any(|spec| spec.eq_ignore_ascii_case(r)))
+    }) {
         return Err(format!(
-            "github.gate.{repo}: train is refused; the owner merges {repo}"
+            "github.gate.{repo}: train is refused for owner-merged or spec repository {repo}"
         ));
     }
     match gates
@@ -469,7 +474,7 @@ mod tests {
         // No built-in entry opts in: only explicit configuration does.
         let all = gates();
         assert!(all.values().all(|g| !g.coordinator_lands), "{all:?}");
-        validate_gates(&all).unwrap();
+        validate_gates(&all, &[]).unwrap();
         for r in OWNER_MERGED
             .iter()
             .map(|r| r.to_string())
@@ -480,10 +485,10 @@ mod tests {
                 r.to_string(),
                 toml::from_str("coordinator_lands = true").unwrap(),
             );
-            let e = validate_gates(&g).unwrap_err();
+            let e = validate_gates(&g, &[]).unwrap_err();
             assert!(e.contains(&format!("github.gate.{r}")), "{e}");
             g.insert(r.to_string(), RepoGate::default());
-            validate_gates(&g).unwrap();
+            validate_gates(&g, &[]).unwrap();
         }
     }
     #[test]
@@ -496,10 +501,11 @@ mod tests {
         for repo in ["hgl_spec", "HGL_CORE"] {
             let mut entries = gates();
             entries.insert(repo.into(), g.clone());
-            assert!(validate_gates(&entries).is_err());
+            assert!(validate_gates(&entries, &[]).is_err());
         }
         let mut entries = gates();
         entries.insert("hgl-ai".into(), g);
-        assert!(validate_gates(&entries).is_ok());
+        assert!(validate_gates(&entries, &[]).is_ok());
+        assert!(validate_gates(&entries, &["HGL-AI".into()]).is_err());
     }
 }

@@ -738,7 +738,12 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let mut behind = *need!(f.behind, Need::Behind);
     let bot = need!(f.bot, Need::BotComments);
     if opts.train {
-        if unresolved != 0 || bot.findings_on(head) {
+        let bot_findings = !bot.clean_on(head)
+            && (bot.findings_on(head)
+                || need!(f.bot_reviews, Need::BotReviews)
+                    .iter()
+                    .any(|r| r.commit.as_deref() == Some(head)));
+        if unresolved != 0 || bot_findings {
             return done(
                 Kind::Blocked,
                 format!("{prefix} review findings BLOCKED"),
@@ -1717,6 +1722,7 @@ mod tests {
     fn train_detects_failed_checks_before_review_completes() {
         let mut f = allowed();
         f.bot = Some(BotView::default());
+        f.bot_reviews = Some(vec![]);
         f.checks = Some(vec![CheckRun {
             id: 1,
             name: "ci".into(),
