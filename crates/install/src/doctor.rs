@@ -940,30 +940,104 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     if builder_only || (client_user.is_some() && token_file.is_none()) {
         return out;
     }
-    out.push(match tool("gh") {
-        None => Check::fail("gh", "not on PATH", "install gh"),
-        Some(p) => match sys.query(&{
-            let c = Cmd::new(p.display().to_string())
-                .args(["auth", "status"])
-                .timeout(PROBE);
-            match &gh_token {
-                Some(t) => c.env("GH_TOKEN", t.clone()),
-                None => c,
-            }
-        }) {
-            Ok(o) if o.ok() => Check::ok("gh", format!("{} (authenticated)", p.display())),
-            Ok(o) if o.timed_out => {
-                Check::new("gh", Level::Warn, "`gh auth status` timed out", None)
-            }
-            _ if token_file.is_some() => Check::fail(
-                "gh",
-                "`gh auth status` failed with the token in [github] token_file",
-                "renew the token",
-            ),
-            _ => Check::fail("gh", "`gh auth status` failed", "`gh auth login`"),
-        },
-    });
+    let Some(gh) = tool("gh") else {
+        out.push(Check::fail("gh", "not on PATH", "install gh"));
+        return out;
+    };
+    let auth = Cmd::new(gh.display().to_string())
+        .args(["auth", "status"])
+        .timeout(PROBE);
+    let auth = match &gh_token {
+        Some(t) => auth.env("GH_TOKEN", t.clone()),
+        None => auth,
+    };
+    let check = match sys.query(&auth) {
+        Ok(o) if o.ok() => Check::ok("gh", format!("{} (authenticated)", gh.display())),
+        Ok(o) if o.timed_out => Check::new("gh", Level::Warn, "`gh auth status` timed out", None),
+        _ if token_file.is_some() => Check::fail(
+            "gh",
+            "`gh auth status` failed with the token in [github] token_file",
+            "renew the token",
+        ),
+        _ => Check::fail("gh", "`gh auth status` failed", "`gh auth login`"),
+    };
+    let authenticated = check.level == Level::Ok;
+    out.push(check);
+    if authenticated
+        && let (Some(cfg), Some(token)) = (&cfg, gh_token)
+        && cfg
+            .github
+            .repos
+            .iter()
+            .any(|repo| repo.eq_ignore_ascii_case("hgl-ai"))
+    {
+        out.push(github_tier_labels(sys, &gh, &cfg.github.owner, token));
+    }
     out
+}
+
+fn github_tier_labels(sys: &dyn System, gh: &Path, owner: &str, token: String) -> Check {
+    const NAME: &str = "github tier labels";
+    if owner.is_empty()
+        || !owner
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    {
+        return Check::fail(NAME, "invalid GitHub owner", "correct [github] owner");
+    }
+    let repo = format!("repos/{owner}/hgl-ai");
+    let api = Cmd::new(gh.display().to_string())
+        .args(["api", "--hostname", "github.com"])
+        .env("GH_TOKEN", token)
+        .env("GH_DEBUG", "")
+        .env("GH_PROMPT_DISABLED", "1")
+        .timeout(PROBE);
+    let list = api.clone().args([
+        format!("{repo}/pulls?state=all&per_page=1"),
+        "--jq".into(),
+        ".[0].number // empty".into(),
+    ]);
+    let number = match sys.query(&list) {
+        Ok(out) if out.ok() => match out.stdout.trim().parse::<u64>() {
+            Ok(number) if number > 0 => number,
+            _ => {
+                return Check::warn(
+                    NAME,
+                    "no pull request available for the probe",
+                    "rerun doctor when a pull request exists",
+                );
+            }
+        },
+        _ => {
+            return Check::warn(
+                NAME,
+                "could not read a pull request for the probe",
+                "check GitHub reachability and the coordinator's Pull requests: read access",
+            );
+        }
+    };
+    // The label write route checks access before looking up the label. A blank label
+    // cannot exist, so the specific missing-label response exercises it without a change.
+    let probe = api
+        .args(["-X", "DELETE"])
+        .arg(format!("{repo}/issues/{number}/labels/%20"));
+    match sys.query(&probe) {
+        Ok(out)
+            if out.stderr.contains("(HTTP 404)")
+                && serde_json::from_str::<serde_json::Value>(&out.stdout)
+                    .is_ok_and(|body| body["message"].as_str() == Some("Label does not exist")) =>
+        {
+            Check::ok(NAME, "coordinator can write hgl-ai PR labels")
+        }
+        Ok(out) if out.timed_out => {
+            Check::warn(NAME, "label write probe timed out", "retry doctor")
+        }
+        _ => Check::fail(
+            NAME,
+            "label write probe failed with the coordinator token",
+            "ensure the token in [github] token_file has Issues: write on hgl-ai, then rerun doctor",
+        ),
+    }
 }
 
 fn bridge_running_detail(
@@ -2087,6 +2161,66 @@ mod tests {
             !cs.iter()
                 .any(|c| c.name == "console credential" && c.level == Level::Warn)
         );
+    }
+
+    #[tokio::test]
+    async fn doctor_probes_tier_label_access_with_the_coordinator_token() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.github.owner = "example".into();
+        cfg.github.repos = vec!["hgl-ai".into()];
+        cfg.github.token_file = Some("~/.config/hgl-ai/github.token".into());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let token = f.env.home.join(".config/hgl-ai/github.token");
+        crate::sys::write_atomic(&token, b"github_pat_example\n", 0o600).unwrap();
+
+        for allowed in [false, true] {
+            f.on(move |cmd| {
+                if cmd
+                    .args
+                    .iter()
+                    .any(|s| s == "repos/example/hgl-ai/pulls?state=all&per_page=1")
+                {
+                    assert!(
+                        cmd.env
+                            .iter()
+                            .any(|(k, v)| k == "GH_TOKEN" && v == "github_pat_example")
+                    );
+                    Output::success("7\n")
+                } else if cmd
+                    .args
+                    .iter()
+                    .any(|s| s == "repos/example/hgl-ai/issues/7/labels/%20")
+                {
+                    assert!(
+                        cmd.env
+                            .iter()
+                            .any(|(k, v)| k == "GH_TOKEN" && v == "github_pat_example")
+                    );
+                    assert!(cmd.args.windows(2).any(|args| args == ["-X", "DELETE"]));
+                    if allowed {
+                        Output {
+                            stdout: r#"{"message":"Label does not exist"}"#.into(),
+                            ..Output::failure(1, "gh: Label does not exist (HTTP 404)")
+                        }
+                    } else {
+                        Output::failure(1, "HTTP 403\ngithub_pat_example")
+                    }
+                } else {
+                    Output::success("")
+                }
+            });
+            let checks = run(&f, &FakeHub::up()).await;
+            let result = check(&checks, "github tier labels").unwrap();
+            if allowed {
+                assert_eq!(result.level, Level::Ok);
+            } else {
+                assert_eq!(result.level, Level::Fail);
+                assert!(result.line().contains("Issues: write"));
+                assert!(!result.line().contains("github_pat_example"));
+            }
+        }
     }
 
     /// A hub whose `nats.conf` still lets every user subscribe to `_INBOX.>` (hgl-ai#111).

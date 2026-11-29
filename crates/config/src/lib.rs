@@ -316,8 +316,8 @@ pub struct Github {
     /// Clone URL template; `{owner}` and `{repo}` are replaced.
     #[serde(default = "default_clone_url")]
     pub clone_url: String,
-    /// The coordinator's GitHub token, mode 0600. Automatic sendbacks require permission to
-    /// comment on pull requests. Without this file, use `gh`'s own sign-in.
+    /// The coordinator's GitHub token, mode 0600. Use Issues: write for automatic Ready tier
+    /// labels and sendbacks. Without this file, use `gh`'s own sign-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<String>,
     /// Private controller or coordinator file, opened only to approve and merge a gated head.
