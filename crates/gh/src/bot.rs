@@ -49,6 +49,13 @@ fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
 }
 
 impl Comment {
+    pub(crate) fn clean_receipt_head(&self) -> Option<&str> {
+        if !self.body.contains(CLEAN_PHRASE) {
+            return None;
+        }
+        REVIEWED.captures(&self.body)?.get(1).map(|m| m.as_str())
+    }
+
     /// From a REST issue comment (`user.login`, `created_at`).
     pub fn from_rest(v: &Value) -> Comment {
         Comment {

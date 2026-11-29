@@ -86,20 +86,24 @@ async fn fetch_returns_at_the_first_note_and_respects_max(layout: Layout) {
     let bus = hub.ready().await;
     let mut inbox = bus.inbox(&seat("w3")).await.unwrap();
     let sender = hub.bus().await;
-    let t = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+    let stream = hub
+        .raw()
+        .await
+        .get_stream(hgl_ai_proto::STREAM_NOTES)
+        .await
+        .unwrap();
+    let publish = async {
+        within(20, "w3 has a pending pull", async || {
+            stream.consumer_info("inbox-w3").await.unwrap().num_waiting > 0
+        })
+        .await;
         sender.send(&note("claude", "w3", "late")).await.unwrap();
-    });
-    let start = Instant::now();
-    let got = inbox.fetch(10, Duration::from_secs(20)).await.unwrap();
+    };
+    let fetch = tokio::time::timeout(Duration::from_secs(20), inbox.fetch(10, Duration::MAX));
+    let (got, ()) = tokio::join!(fetch, publish);
+    let got = got.expect("the first note must complete the pull").unwrap();
     assert_eq!(got.len(), 1);
-    assert!(
-        start.elapsed() < Duration::from_secs(5),
-        "waited {:?}",
-        start.elapsed()
-    );
     got[0].ack().await.unwrap();
-    t.await.unwrap();
 
     for i in 0..3 {
         bus.send(&note("claude", "w3", &format!("n{i}")))
@@ -347,12 +351,11 @@ async fn in_progress_holds_a_note_past_ack_wait(layout: Layout) {
     );
     held[0].ack().await.unwrap();
 
-    // Without in_progress, the same wait lets it go to another fetch.
+    // Without in_progress, the waiting fetch receives the redelivery when ack_wait expires.
     bus.send(&note("claude", "w5", "abandoned turn"))
         .await
         .unwrap();
     let dropped = a.fetch(1, LONG).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(1600)).await;
     let again = b.fetch(1, LONG).await.unwrap();
     assert_eq!((again[0].seq, again[0].delivered), (dropped[0].seq, 2));
     again[0].ack().await.unwrap();
