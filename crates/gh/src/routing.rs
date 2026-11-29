@@ -103,11 +103,28 @@ struct History {
 
 #[derive(Default)]
 struct PullHistory {
-    reviews: BTreeSet<(String, Seat)>,
+    /// Review requests by head and reviewer, with the request's sequence.
+    reviews: BTreeMap<(String, Seat), u64>,
+    /// The latest receipt by head and reviewer, with the original note's sequence.
     receipts: BTreeMap<(String, Seat), (u64, Verdict)>,
+    /// The first sequence of each receipt note, by [`original`].
+    originals: BTreeMap<u64, u64>,
     sendbacks: BTreeSet<String>,
     earlier: BTreeMap<Seat, EarlierReview>,
+    /// The latest review request still without a receipt at the previously reviewed
+    /// head, which the pull request has left: a `ready` at the new head retargets it.
+    outstanding: Option<(Seat, String)>,
     sent_back: bool,
+}
+
+impl PullHistory {
+    /// A request is answered only by its reviewer's receipt at its head sent after it:
+    /// a renewed request at a head the seat reviewed before is still out.
+    fn answered(&self, review: &(String, Seat), request: u64) -> bool {
+        self.receipts
+            .get(review)
+            .is_some_and(|(receipt, _)| *receipt > request)
+    }
 }
 
 struct EarlierReview {
@@ -116,9 +133,11 @@ struct EarlierReview {
 }
 
 impl History {
+    /// `id` is the note's `Nats-Msg-Id`.
     fn record(
         &mut self,
         item: StreamNote,
+        id: Option<&str>,
         pulls: &[Pull<'_>],
         settings: &Settings,
         hosts: &[HostRecord],
@@ -169,17 +188,25 @@ impl History {
                     .entry(key)
                     .or_default()
                     .reviews
-                    .insert((head, n.recipient.clone()));
+                    .insert((head, n.recipient.clone()), item.seq);
             }
             Kind::Receipt => {
                 if let Some(receipt) = state::routed_receipt(n)
                     && state::reviewer_family_matches(hosts, &receipt) == Some(true)
                 {
-                    self.pulls
-                        .entry(key)
-                        .or_default()
+                    let past = self.pulls.entry(key).or_default();
+                    // A forwarded copy is the original with another recipient: it answers
+                    // only what the original answered, so it keeps the original's sequence,
+                    // whether or not the original is still retained.
+                    let seq = forwarded_from(id).map_or(item.seq, |source| source.min(item.seq));
+                    let seq = *past.originals.entry(original(n)).or_insert(seq);
+                    let latest = past
                         .receipts
-                        .insert((head, n.sender.clone()), (item.seq, receipt.verdict));
+                        .entry((head, n.sender.clone()))
+                        .or_insert((0, receipt.verdict));
+                    if seq >= latest.0 {
+                        *latest = (seq, receipt.verdict);
+                    }
                 }
             }
             _ => {}
@@ -196,11 +223,25 @@ impl History {
                 continue;
             };
             let head = &pull.pr.row.head;
+            // A second opinion answered later must not hide the review still out.
+            let previous = past
+                .reviews
+                .iter()
+                .filter(|(review, _)| &review.0 != head)
+                .max_by_key(|(_, seq)| **seq)
+                .map(|(review, _)| review.0.clone());
+            past.outstanding = previous.and_then(|previous| {
+                past.reviews
+                    .iter()
+                    .filter(|(review, seq)| review.0 == previous && !past.answered(review, **seq))
+                    .max_by_key(|(_, seq)| **seq)
+                    .map(|((sha, seat), _)| (seat.clone(), sha.clone()))
+            });
             past.receipts.retain(|(sha, seat), (seq, verdict)| {
                 if sha == head {
                     return true;
                 }
-                if past.reviews.contains(&(sha.clone(), seat.clone()))
+                if past.reviews.contains_key(&(sha.clone(), seat.clone()))
                     && past
                         .earlier
                         .get(seat)
@@ -222,7 +263,7 @@ impl History {
             });
             past.sendbacks.clear();
             past.reviews
-                .retain(|(sha, _)| sha == head && pull.current_head(&key.repo, head));
+                .retain(|(sha, _), _| sha == head && pull.current_head(&key.repo, head));
         }
     }
 
@@ -232,11 +273,31 @@ impl History {
             .map(|p| {
                 p.reviews
                     .iter()
-                    .filter(|review| &review.1 == seat && !p.receipts.contains_key(*review))
+                    .filter(|(review, seq)| &review.1 == seat && !p.answered(review, **seq))
                     .count()
             })
             .sum()
     }
+}
+
+/// The `Nats-Msg-Id` of what the coordinator sends for the input at `seq`.
+fn routed_id(seq: u64) -> String {
+    format!("coord-routing-{seq}")
+}
+
+/// The input sequence a coordinator output names in its `Nats-Msg-Id`. Any publisher can
+/// set the header, so the caller caps it at the note's own sequence: a forged one can
+/// only make a receipt older, which leaves a request out.
+fn forwarded_from(id: Option<&str>) -> Option<u64> {
+    id?.strip_prefix("coord-routing-")?.parse().ok()
+}
+
+/// A receipt's identity apart from its recipient, which a forward changes.
+fn original(n: &Note) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&n.sender, &n.created_at, &n.repo, n.issue, &n.head, &n.body).hash(&mut h);
+    h.finish()
 }
 
 fn sendback_pr(note: &Note, repo: &str, head: &str) -> Option<u64> {
@@ -258,6 +319,18 @@ enum Action {
         to: Seat,
         earlier: Option<String>,
         url: String,
+        /// The review still out at an older head that this one replaces.
+        #[serde(default)]
+        retargets: Option<(Seat, String)>,
+    },
+    /// A `ready` or `receipt` at a head the pull request has left: dropped once GitHub
+    /// confirms it, with a digest line.
+    Superseded {
+        pr: u64,
+        /// The branch a `ready` was matched through; GitHub must still have the pull
+        /// request open on it.
+        #[serde(default)]
+        branch: Option<String>,
     },
     Sendback {
         pr: u64,
@@ -308,7 +381,7 @@ impl Facts<'_> {
                 }
         });
         let Some(pull) = matching.next() else {
-            return self.forward();
+            return self.superseded(n, &key, head);
         };
         if matching.next().is_some() {
             return self.forward();
@@ -325,7 +398,7 @@ impl Facts<'_> {
 
         match n.kind {
             Kind::Ready if current.as_slice() == std::slice::from_ref(&n.sender) => {
-                if past.reviews.iter().any(|(sha, _)| sha == head) {
+                if past.reviews.keys().any(|(sha, _)| sha == head) {
                     return Action::AlreadyRouted;
                 }
                 self.pick_reviewer(pull, &pool.seats, &authors, past)
@@ -335,7 +408,7 @@ impl Facts<'_> {
                     return self.forward();
                 };
                 if state::reviewer_family_matches(&self.hosts, &receipt) != Some(true)
-                    || !past.reviews.contains(&(receipt.head, n.sender.clone()))
+                    || !past.reviews.contains_key(&(receipt.head, n.sender.clone()))
                     || authors.contains(&receipt.family)
                     || self
                         .trees
@@ -365,6 +438,45 @@ impl Facts<'_> {
         }
     }
 
+    /// A note naming exactly one routed pull request whose head has moved on. A receipt
+    /// names its pull request. A `ready` must come from the sender's implementor tree on
+    /// the pull request's branch, and the pull request or that tree must be the task the
+    /// note names, so a new pull request missing from the batch is not mistaken for an
+    /// old one.
+    fn superseded(&self, n: &Note, key: &TaskKey, head: &str) -> Action {
+        let receipt = match n.kind {
+            Kind::Ready => None,
+            Kind::Receipt => match state::routed_receipt(n) {
+                Some(r) => Some(r),
+                None => return self.forward(),
+            },
+            _ => return self.forward(),
+        };
+        let mut same = self.pulls.iter().filter(|p| {
+            p.pr.row.repo == key.repo
+                && p.pr.base == "main"
+                && if let Some(r) = &receipt {
+                    p.number() == r.pr && r.head == head
+                } else {
+                    let named = p.number() == key.issue || p.issue == key.issue;
+                    self.trees.iter().any(|t| {
+                        !t.review
+                            && t.seat == n.sender
+                            && t.task.repo == key.repo
+                            && t.branch.as_deref() == Some(&p.pr.branch)
+                            && (named || t.task.issue == key.issue)
+                    })
+                }
+        });
+        match (same.next(), same.next()) {
+            (Some(p), None) if p.pr.row.head != head => Action::Superseded {
+                pr: p.number(),
+                branch: receipt.is_none().then(|| p.pr.branch.clone()),
+            },
+            _ => self.forward(),
+        }
+    }
+
     fn eligible(&self, pull: &Pull<'_>, seat: &Seat, authors: &[Family]) -> bool {
         let mut records = self
             .hosts
@@ -387,6 +499,20 @@ impl Facts<'_> {
         authors: &[Family],
         past: &PullHistory,
     ) -> Action {
+        let focus = |seat: &Seat| past.earlier.get(seat).and_then(|e| e.focused_head.clone());
+        let retargets = past.outstanding.clone();
+        if let Some((seat, _)) = &retargets
+            && pool.contains(seat)
+            && self.eligible(pull, seat, authors)
+        {
+            return Action::Review {
+                pr: pull.number(),
+                to: seat.clone(),
+                earlier: focus(seat),
+                url: pull.pr.url.clone(),
+                retargets,
+            };
+        }
         let earlier = past
             .earlier
             .iter()
@@ -398,6 +524,7 @@ impl Facts<'_> {
                 to: seat.clone(),
                 earlier: earlier.focused_head.clone(),
                 url: pull.pr.url.clone(),
+                retargets,
             };
         }
         pool.iter()
@@ -408,6 +535,7 @@ impl Facts<'_> {
                 to: to.clone(),
                 earlier: None,
                 url: pull.pr.url.clone(),
+                retargets: retargets.clone(),
             })
     }
 
@@ -423,9 +551,12 @@ impl Facts<'_> {
             .collect();
         let mut history = History::default();
         let mut from = 1;
-        while let (notes, Some(last)) = bus.read_note_history_page(from, HISTORY_PAGE).await? {
-            for item in notes {
-                history.record(item, &pulls, settings, &hosts);
+        while let (notes, Some(last)) = bus
+            .read_note_history_page_with_ids(from, HISTORY_PAGE)
+            .await?
+        {
+            for (item, id) in notes {
+                history.record(item, id.as_deref(), &pulls, settings, &hosts);
             }
             from = last + 1;
         }
@@ -460,13 +591,26 @@ impl Pending {
             )
         };
         let line = match &action {
+            Action::Review {
+                pr,
+                to,
+                retargets: Some((seat, old)),
+                ..
+            } => Some(format!(
+                "{} → review by {to}, retargeted from {seat} at {}",
+                label(*pr),
+                short(old)
+            )),
             Action::Review { pr, to, .. } => Some(format!("{} → review by {to}", label(*pr))),
             Action::Candidate { pr } => Some(format!(
                 "{} → landing candidate (clean receipt by {})",
                 label(*pr),
                 item.note.sender
             )),
-            Action::Forward { .. } | Action::Sendback { .. } | Action::AlreadyRouted => None,
+            Action::Forward { .. }
+            | Action::Sendback { .. }
+            | Action::Superseded { .. }
+            | Action::AlreadyRouted => None,
         };
         Self {
             seq: item.seq,
@@ -479,7 +623,11 @@ impl Pending {
         match &self.action {
             Action::Forward { to } | Action::Review { to, .. } => Some(to),
             // Either the implementor got the sendback or the controller got the receipt.
-            Action::Sendback { .. } | Action::Candidate { .. } | Action::AlreadyRouted => None,
+            // A superseded note is dropped or, if GitHub says it is current, forwarded.
+            Action::Sendback { .. }
+            | Action::Candidate { .. }
+            | Action::Superseded { .. }
+            | Action::AlreadyRouted => None,
         }
     }
 }
@@ -590,7 +738,7 @@ async fn run<G: Gh>(
     c.flush(bus, settings, lease, &mut revision, true).await?;
     let inbox = std::slice::from_ref(&settings.coord_seat);
     if let Some((seq, action)) = c.legacy.take() {
-        let id = format!("coord-routing-{seq}");
+        let id = routed_id(seq);
         if let Some(sent) = bus.retained_note(None, seq + 1, &id).await? {
             let note = sent.note;
             let line = match note.kind {
@@ -619,7 +767,7 @@ async fn run<G: Gh>(
     }
     if let Some(pending) = &c.outbox {
         let seq = pending.seq;
-        let id = format!("coord-routing-{seq}");
+        let id = routed_id(seq);
         let sent = bus.retained_note(pending.recipient(), seq + 1, &id).await?;
         let line = if let Some(sent) = sent {
             match (&pending.action, sent.note.kind) {
@@ -674,9 +822,10 @@ async fn run<G: Gh>(
         )
         .await?;
         if let (Some(facts), Some(sent)) = (&mut facts, sent) {
+            let id = routed_id(item.seq);
             facts
                 .history
-                .record(sent, &facts.pulls, settings, &facts.hosts);
+                .record(sent, Some(&id), &facts.pulls, settings, &facts.hosts);
         }
         c.finish(item.seq, line);
         c.save(bus, lease, &mut revision).await?;
@@ -708,12 +857,19 @@ async fn execute<G: Gh>(
             to,
             earlier,
             url,
+            retargets,
         } => {
             let prior = earlier.as_ref().map_or_else(String::new, |sha| {
                 format!("\nEarlier reviewed head: {sha}. Check the fixes and their diff if the changes are limited to the findings (hgl-ai#118).")
             });
+            let moved = retargets.as_ref().map_or_else(String::new, |(seat, old)| {
+                format!(
+                    "\nReplaces the review by {seat} at {}; a receipt there is dropped as superseded.",
+                    short(old)
+                )
+            });
             let body = format!(
-                "[coord] Review: {repo}#{pr} at {}\n\nReady from {}.\n{url}\n{prior}",
+                "[coord] Review: {repo}#{pr} at {}\n\nReady from {}.\n{url}\n{moved}{prior}",
                 short(head),
                 n.sender,
             );
@@ -735,7 +891,9 @@ async fn execute<G: Gh>(
             } else {
                 branch
             };
-            if branch.is_empty() {
+            // A replayed outbox after the pool was removed: the controller handles the
+            // receipt, with no GitHub read that could fail and hold the cursor.
+            if branch.is_empty() || !automatic(s, repo) {
                 return deliver(bus, lease, item.seq, None, forward(fallback, item)).await;
             }
             let trees = bus.trees().await?;
@@ -760,19 +918,47 @@ async fn execute<G: Gh>(
                 head,
             );
             let mut sendback = routed_note(&owner.seat, n, Kind::Sendback, owner.task.issue, body);
-            if check_note(&sendback).is_ok()
-                && comment(gh, s, lease, item, *pr, &sendback.body).await?
-                && let Some(owner) =
-                    state::current_implementor(&bus.trees().await?, repo, branch, *issue)
-            {
-                sendback.recipient.clone_from(&owner.seat);
-                sendback.issue = owner.task.issue;
-                line = Some(sendback_line(&sendback, *pr));
-                sendback
+            let posting = if check_note(&sendback).is_ok() {
+                comment(gh, s, lease, item, *pr, branch, &sendback.body).await?
             } else {
-                line = None;
-                forward(fallback, item)
+                Posting::Refused
+            };
+            match posting {
+                // The push answers the findings: the receipt is superseded, as above.
+                Posting::Moved(to) => {
+                    return Ok((Some(superseded_line(n, *pr, &to)), None));
+                }
+                Posting::Posted => {
+                    if let Some(owner) =
+                        state::current_implementor(&bus.trees().await?, repo, branch, *issue)
+                    {
+                        sendback.recipient.clone_from(&owner.seat);
+                        sendback.issue = owner.task.issue;
+                        line = Some(sendback_line(&sendback, *pr));
+                        sendback
+                    } else {
+                        line = None;
+                        forward(fallback, item)
+                    }
+                }
+                Posting::Refused => {
+                    line = None;
+                    forward(fallback, item)
+                }
             }
+        }
+        Action::Superseded { pr, branch } => {
+            // The batch may predate the note, the pull request may have closed for a
+            // replacement on its branch, or the pool may have gone since the plan (a
+            // replayed outbox): drop the note only if GitHub has the same open pull
+            // request at another head and the repository still routes automatically.
+            if automatic(s, repo) {
+                let current = crate::gate::fetch_pr(gh, s, repo, *pr).await?;
+                if moved_on(&current, head, branch.as_deref()) {
+                    return Ok((Some(superseded_line(n, *pr, &current.head)), None));
+                }
+            }
+            return deliver(bus, lease, item.seq, None, forward(&s.controller, item)).await;
         }
         Action::Candidate { .. } | Action::AlreadyRouted => return Ok((line, None)),
     };
@@ -787,9 +973,7 @@ async fn deliver(
     note: Note,
 ) -> Result<(Option<String>, Option<StreamNote>)> {
     lease.refresh().await?;
-    let sent = bus
-        .send_with_id(&note, &format!("coord-routing-{seq}"))
-        .await?;
+    let sent = bus.send_with_id(&note, &routed_id(seq)).await?;
     Ok((
         line,
         Some(StreamNote {
@@ -806,6 +990,43 @@ fn sendback_line(note: &Note, pr: u64) -> String {
         note.head.as_deref().unwrap_or(""),
         note.recipient
     )
+}
+
+fn superseded_line(n: &Note, pr: u64, current: &str) -> String {
+    format!(
+        "{}#{pr} at {} → dropped {} from {}: superseded by {}",
+        n.repo.as_deref().unwrap_or(""),
+        n.head.as_deref().unwrap_or(""),
+        n.kind,
+        n.sender,
+        short(current)
+    )
+}
+
+/// Whether the repository's pool still routes notes automatically, as `plan` requires.
+fn automatic(s: &Settings, repo: &str) -> bool {
+    s.review_pools
+        .get(repo)
+        .is_some_and(|p| p.automatic(repo, &s.spec_repos))
+}
+
+/// The same open pull request into `main`, on `branch` when one is given, at a head
+/// other than `head`.
+fn moved_on(current: &crate::gate::Pr, head: &str, branch: Option<&str>) -> bool {
+    current.head != head
+        && current.state == "open"
+        && !current.merged
+        && current.base == "main"
+        && branch.is_none_or(|b| current.branch == b)
+}
+
+/// What became of a coordinator sendback comment.
+enum Posting {
+    Posted,
+    /// GitHub has the same open pull request at this other head and no comment was
+    /// posted.
+    Moved(String),
+    Refused,
 }
 
 fn forward(to: &Seat, item: &StreamNote) -> Note {
@@ -842,8 +1063,9 @@ async fn comment<G: Gh>(
     lease: &mut Lease,
     item: &StreamNote,
     pr: u64,
+    branch: &str,
     body: &str,
-) -> Result<bool> {
+) -> Result<Posting> {
     let repo = item
         .note
         .repo
@@ -854,7 +1076,7 @@ async fn comment<G: Gh>(
     let marker = format!("<!-- hgl-ai coordinator sendback {head} {} -->", item.seq);
     let posted = format!("{body}\n{marker}\n");
     if posted.len() > 65_536 {
-        return Ok(false);
+        return Ok(Posting::Refused);
     }
     let comments = exec::get_list(gh, &format!("{path}?per_page=100")).await?;
     let already_posted = comments.iter().any(|c| {
@@ -868,28 +1090,32 @@ async fn comment<G: Gh>(
             .map(Comment::from_rest)
             .any(|c| bot::note_state(&[c]) == Some(NoteState::Sendback))
     {
-        return Ok(false);
+        return Ok(Posting::Refused);
     }
     let current = crate::gate::fetch_pr(gh, s, repo, pr).await?;
+    // A comment already posted at this head stays with the controller.
+    if !already_posted && moved_on(&current, head, Some(branch)) {
+        return Ok(Posting::Moved(current.head));
+    }
     if current.head != head
         || current.state != "open"
         || current.merged
         || current.draft
         || current.base != "main"
     {
-        return Ok(false);
+        return Ok(Posting::Refused);
     }
     if already_posted {
-        return Ok(true);
+        return Ok(Posting::Posted);
     }
     lease.refresh().await?;
     match exec::write_json(gh, "POST", &path, &serde_json::json!({"body": posted})).await {
-        Ok(_) => Ok(true),
+        Ok(_) => Ok(Posting::Posted),
         Err(Error::Command { msg, .. }) if msg.contains("HTTP 403") || msg.contains("HTTP 404") => {
             tracing::warn!(
                 "{repo}#{pr}: coordinator cannot comment ({msg}); forwarding the findings"
             );
-            Ok(false)
+            Ok(Posting::Refused)
         }
         Err(e) => Err(e),
     }
@@ -992,6 +1218,189 @@ mod tests {
         assert_eq!(ready.recipient.as_str(), "controller");
     }
 
+    /// Facts for repository `alpha` with pool r1 (claude), r2 (gemini) and one batch of
+    /// pull requests `(number, head, branch)`; w1 (gpt) holds a tree per `(task, branch)`.
+    fn facts<'a>(
+        settings: &'a mut Settings,
+        infos: &'a mut Vec<PrInfo>,
+        pulls: &[(u64, &str, &str)],
+        trees: &[(u64, &str)],
+    ) -> Facts<'a> {
+        use hgl_ai_config::ReviewPool;
+        use hgl_ai_proto::{Runtime, SeatRecord, utc_now_stamp};
+        let seat = |s| Seat::new(s).unwrap();
+        settings.repos = vec!["alpha".into()];
+        settings.review_pools.insert(
+            "alpha".into(),
+            ReviewPool {
+                seats: vec![seat("r1"), seat("r2")],
+                manual: false,
+            },
+        );
+        let nodes: Vec<_> = pulls
+            .iter()
+            .map(|(number, head, branch)| {
+                serde_json::json!({"number": number, "headRefOid": head,
+                    "headRefName": branch, "baseRefName": "main"})
+            })
+            .collect();
+        *infos = crate::table::parse_batch(
+            &serde_json::json!({"data": {
+                "rateLimit": {"remaining": 1000},
+                "r0": {"pullRequests": {"nodes": nodes}}
+            }}),
+            &settings.repos,
+            "bot",
+            &[],
+            "owner",
+            "",
+        )
+        .unwrap()
+        .0;
+        let settings: &'a Settings = settings;
+        let pulls = infos
+            .iter()
+            .map(|pr| Pull {
+                pr,
+                issue: state::issue_from_branch(&pr.branch, &settings.branch_prefix)
+                    .unwrap_or(pr.row.number),
+            })
+            .collect();
+        let hosts = vec![HostRecord {
+            host: "test".into(),
+            seats: [("r1", Family::Claude), ("r2", Family::Gemini)]
+                .into_iter()
+                .map(|(name, family)| SeatRecord {
+                    seat: seat(name),
+                    role: Role::Reviewer,
+                    runtime: Runtime::Agy,
+                    family,
+                    model: family.to_string(),
+                })
+                .collect(),
+            memcap_gb: 64,
+            work_root_free_gb: 200,
+            accounts_capable: false,
+            updated_at: utc_now_stamp(),
+        }];
+        let trees = trees
+            .iter()
+            .map(|(issue, branch)| TreeRecord {
+                host: "test".into(),
+                seat: seat("w1"),
+                task: TaskKey {
+                    repo: "alpha".into(),
+                    issue: *issue,
+                },
+                review: false,
+                path: "tree".into(),
+                branch: Some((*branch).into()),
+                created_at: utc_now_stamp(),
+                size_bytes: 0,
+                families: vec![Family::Gpt],
+                class: None,
+                class_seq: None,
+                seq: Some(1),
+                handoff_seq: Some(1),
+            })
+            .collect();
+        Facts {
+            settings,
+            pulls,
+            hosts,
+            trees,
+            history: History::default(),
+        }
+    }
+
+    fn ready(issue: u64, head: &str) -> Note {
+        let mut n = Note::new(
+            Seat::new("w1").unwrap(),
+            Seat::new("coord").unwrap(),
+            Kind::Ready,
+            "Ready",
+        );
+        n.repo = Some("alpha".into());
+        n.issue = issue;
+        n.head = Some(head.into());
+        n
+    }
+
+    /// hgl-ai#219 r6: a seat holding the tree of an old pull request sends a `ready` for
+    /// another task whose pull request the batch does not have yet.
+    #[test]
+    fn superseded_ready_must_name_the_pull_requests_task() {
+        let (old, new) = ("a".repeat(40), "b".repeat(40));
+        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+        let f = facts(
+            &mut s,
+            &mut infos,
+            &[(7, &new, "codex/q980-fix")],
+            &[(980, "codex/q980-fix"), (999, "codex/q999-next")],
+        );
+        assert!(matches!(
+            f.plan(&ready(999, &"c".repeat(40))),
+            Action::Forward { to } if to.as_str() == "controller"
+        ));
+        // The task, or the pull request's number, named: superseded on its branch.
+        for issue in [980, 7] {
+            assert!(matches!(
+                f.plan(&ready(issue, &old)),
+                Action::Superseded { pr: 7, branch: Some(b) } if b == "codex/q980-fix"
+            ));
+        }
+    }
+
+    /// hgl-ai#219 r6: r2's second opinion, answered after r1's review was requested,
+    /// must not hide r1's review still out at the previous head.
+    #[test]
+    fn forwarded_from_reads_only_a_routed_input_sequence() {
+        assert_eq!(forwarded_from(Some("coord-routing-39")), Some(39));
+        for id in ["coord-routing-digest-41", "coord-routing-", "39", "note-39"] {
+            assert_eq!(forwarded_from(Some(id)), None, "{id}");
+        }
+        assert_eq!(forwarded_from(None), None);
+    }
+
+    #[test]
+    fn retarget_picks_the_review_still_out_at_the_previous_head() {
+        let (old, new) = ("a".repeat(40), "b".repeat(40));
+        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+        let mut f = facts(
+            &mut s,
+            &mut infos,
+            &[(7, &new, "codex/q980-fix")],
+            &[(980, "codex/q980-fix")],
+        );
+        let (r1, r2) = (Seat::new("r1").unwrap(), Seat::new("r2").unwrap());
+        let key = TaskKey {
+            repo: "alpha".into(),
+            issue: 7,
+        };
+        let past = f.history.pulls.entry(key.clone()).or_default();
+        past.reviews.insert((old.clone(), r1.clone()), 10);
+        past.reviews.insert((old.clone(), r2.clone()), 11);
+        past.receipts
+            .insert((old.clone(), r2.clone()), (12, Verdict::Clean));
+        f.history.keep_current(&f.pulls);
+        assert_eq!(
+            f.history.pulls[&key].outstanding,
+            Some((r1.clone(), old.clone()))
+        );
+        match f.plan(&ready(980, &new)) {
+            Action::Review {
+                pr: 7,
+                to,
+                retargets,
+                ..
+            } => {
+                assert_eq!(to, r1);
+                assert_eq!(retargets, Some((r1, old)));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn earlier_review_retains_focus_only_for_hgl_ai_findings_with_a_sendback() {
         let head = "a".repeat(40);
@@ -1023,8 +1432,8 @@ mod tests {
             .unwrap();
             let mut history = History::default();
             let past = history.pulls.entry(key.clone()).or_default();
-            past.reviews.insert((old.clone(), seat.clone()));
-            past.reviews.insert(("c".repeat(40), seat.clone()));
+            past.reviews.insert((old.clone(), seat.clone()), 0);
+            past.reviews.insert(("c".repeat(40), seat.clone()), 0);
             past.receipts
                 .insert((old.clone(), seat.clone()), (1, verdict));
             if sendback {

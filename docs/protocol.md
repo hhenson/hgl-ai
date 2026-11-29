@@ -164,6 +164,16 @@ the coordinator, `note send --to controller` routes `ready` and structured revie
 receipts through the coordinator. The coordinator validates against the current PR
 round and forwards exceptions with the original sender, kind, head and body. It sends
 the controller a digest of routine routes and clean landing candidates after each round.
+A `ready` or receipt at a head the pull request has left is dropped with one digest
+line, once GitHub has the same pull request open into `main` (on the branch the `ready`
+was matched through) at another head and the repository still routes automatically. A
+findings receipt whose sendback check finds such a push is dropped the same way. A
+`ready` at a new head while a review is out at the previously reviewed head retargets
+that review, to the same reviewer when ROLE-11 and the pool allow. A request is out
+until its reviewer sends a receipt at its head after it; a forwarded receipt counts at the
+original's place, which its `Nats-Msg-Id` `coord-routing-<seq>` names even after the original
+has expired. A pending drop or sendback for a repository that no longer routes
+automatically forwards the note to the controller without reading GitHub.
 The controller handles findings following any earlier sendback so it can apply ROLE-15.
 The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.spec_repos`.
 
