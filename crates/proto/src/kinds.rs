@@ -67,6 +67,10 @@ string_enum!(
     /// Task classes (docs/roles.md §3), in order: ROLE-15 moves a task up one.
     TaskClass, "task class", { Simple => "simple", Standard => "standard", Complex => "complex" });
 
+string_enum!(
+    /// A sendback classification independent of the task difficulty.
+    SendbackClass, "sendback class", { Precheck => "precheck" });
+
 impl TaskClass {
     /// The next class up (ROLE-15); `complex` stays.
     pub fn up(self) -> Self {
