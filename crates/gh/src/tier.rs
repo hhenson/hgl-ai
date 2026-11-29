@@ -12,11 +12,15 @@ pub(crate) const LANDING_REPO: &str = "hgl-ai";
 
 pub(crate) fn landing_repo(repo: &str) -> Result<&str> {
     hgl_ai_proto::build::check_repo(repo).map_err(|_| invalid("invalid repository name"))?;
-    Ok(if repo.eq_ignore_ascii_case(LANDING_REPO) {
+    Ok(canonical_repo(repo))
+}
+
+pub(crate) fn canonical_repo(repo: &str) -> &str {
+    if repo.eq_ignore_ascii_case(LANDING_REPO) {
         LANDING_REPO
     } else {
         repo
-    })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]

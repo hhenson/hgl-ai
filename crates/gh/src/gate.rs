@@ -1612,6 +1612,45 @@ async fn record(
     }
 }
 
+/// Confirm the tier and its comparison base before a GitHub write.
+async fn recheck_tier<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    repo: &str,
+    f: &Facts,
+) -> Result<Option<Outcome>> {
+    let (Some(tier), Some(main)) = (f.tier, f.main.as_deref()) else {
+        return Ok(None);
+    };
+    let current = tier::for_landing(gh, s, repo, &f.pr, main).await?;
+    if current == tier
+        && main_head(gh, s, repo)
+            .await
+            .map_err(tier::landing_read_error)?
+            == main
+    {
+        return Ok(None);
+    }
+    let moved = current == LandingTier::Moved || current == tier;
+    let (kind, why) = if moved {
+        (
+            Kind::Wait,
+            "pull request or main moved after the gate read WAIT",
+        )
+    } else {
+        (
+            Kind::Blocked,
+            "tier label or minimum changed after the gate read BLOCKED",
+        )
+    };
+    Ok(Some(Outcome::new(
+        kind,
+        format!("{repo} #{}: {why}", f.pr.number),
+        moved,
+        &f.pr.head,
+    )))
+}
+
 /// Run the gate on `repo#number` for the head `asked`, deciding on `pr`: the pull request
 /// read the landing's verdict was MERGE on ([`landing::assess`]), not a read of its own, so
 /// a merge between two reads never reaches the gate. With `act`, bring the branch up to
@@ -1634,46 +1673,14 @@ pub async fn evaluate<G: Gh>(
 ) -> Result<Outcome> {
     hgl_ai_proto::check_head(asked)?;
     let builds = builds.filter(|_| act);
-    let repo = tier::landing_repo(repo)?;
     let rules = s.gate_rules(repo);
     let mut f = Facts {
         pr,
         ..Facts::default()
     };
+    let repo = tier::landing_repo(repo)?;
     loop {
-        let step = decide(&f, repo, asked, &rules, opts);
-        if act
-            && matches!(step, Step::Merge(_) | Step::Update(_))
-            && let (Some(tier), Some(main)) = (f.tier, f.main.as_deref())
-        {
-            let current = tier::for_landing(gh, s, repo, &f.pr, main).await?;
-            let moved = current == LandingTier::Moved
-                || (current == tier
-                    && main_head(gh, s, repo)
-                        .await
-                        .map_err(tier::landing_read_error)?
-                        != main);
-            if moved || current != tier {
-                let (kind, why) = if moved {
-                    (
-                        Kind::Wait,
-                        "pull request or main moved after the gate read WAIT",
-                    )
-                } else {
-                    (
-                        Kind::Blocked,
-                        "tier label or minimum changed after the gate read BLOCKED",
-                    )
-                };
-                return Ok(Outcome::new(
-                    kind,
-                    format!("{repo} #{number}: {why}"),
-                    moved,
-                    &f.pr.head,
-                ));
-            }
-        }
-        match step {
+        match decide(&f, repo, asked, &rules, opts) {
             Step::Need(n) => fill(gh, s, bus, repo, &mut f, n, opts.closes, builds).await?,
             Step::Done(o) => return Ok(o),
             Step::Update(line) if !act => {
@@ -1695,6 +1702,9 @@ pub async fn evaluate<G: Gh>(
                 .approve());
             }
             Step::Update(line) => {
+                if let Some(outcome) = recheck_tier(gh, s, repo, &f).await? {
+                    return Ok(outcome);
+                }
                 let path = format!("repos/{}/pulls/{number}/update-branch", s.full(repo));
                 let res = exec::write(gh, "PUT", &path, &[("expected_head_sha", &f.pr.head)]).await;
                 return Ok(match res {
@@ -1711,6 +1721,9 @@ pub async fn evaluate<G: Gh>(
                 .approve());
             }
             Step::Merge(line) => {
+                if let Some(outcome) = recheck_tier(gh, s, repo, &f).await? {
+                    return Ok(outcome);
+                }
                 // Every outcome of the merge step is the approved gate's.
                 let r: Result<Outcome> = async {
                     if let Some(l) = lock {

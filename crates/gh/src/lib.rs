@@ -264,6 +264,7 @@ impl Settings {
 
     /// The compiled gate rules of `repo`.
     pub fn gate_rules(&self, repo: &str) -> GateRules {
+        let repo = tier::canonical_repo(repo);
         let r = self.gates.get(repo).cloned().unwrap_or_default();
         let mut global_paths = self.global_paths.clone();
         global_paths.extend(r.global_paths.iter().cloned());
