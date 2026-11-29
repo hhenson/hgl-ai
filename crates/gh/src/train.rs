@@ -189,6 +189,13 @@ impl<G: crate::exec::Gh> Inspect for GateAdapter<'_, G> {
     }
 }
 
+/// A departed car may enter again only after a newer Ready.
+fn ready_after_departure(left: &[Left], candidate: &crate::candidates::Candidate) -> bool {
+    left.iter()
+        .filter(|left| left.pr == candidate.number)
+        .all(|left| crate::table::parse_time(&left.at).is_some_and(|at| candidate.ready_at > at))
+}
+
 /// Add newly approved Ready candidates in the supplied Ready order. A candidate that
 /// enters late is always appended; existing cars never move.
 #[allow(clippy::too_many_arguments)]
@@ -214,7 +221,8 @@ pub async fn admit<G: crate::exec::Gh, A: Admission>(
     }
     let mut added = Vec::new();
     for candidate in candidates.iter().filter(|c| c.repo == repo) {
-        if snapshot.train.cars.iter().any(|c| c.pr == candidate.number)
+        if !ready_after_departure(&snapshot.train.left, candidate)
+            || snapshot.train.cars.iter().any(|c| c.pr == candidate.number)
             || added.contains(&candidate.number)
         {
             continue;
@@ -1435,6 +1443,7 @@ pub async fn step<G: crate::exec::Gh>(
             return Ok(lines);
         }
         let main = gate::main_head(gh, settings, repo).await?;
+        let departures = snapshot.train.left.clone();
         let existing = snapshot
             .train
             .cars
@@ -1469,7 +1478,9 @@ pub async fn step<G: crate::exec::Gh>(
         }
         let (_, ready) = ready_candidates(gh, settings, repo).await?;
         for candidate in ready {
-            if existing.contains(&candidate.number) {
+            if existing.contains(&candidate.number)
+                || !ready_after_departure(&departures, &candidate)
+            {
                 continue;
             }
             let pr = gate::fetch_pr(gh, settings, repo, candidate.number).await?;
@@ -1704,6 +1715,27 @@ mod tests {
         assert!(!admits(
             &Outcome::new(Kind::Blocked, "blocked".into(), false, &head).approve()
         ));
+    }
+
+    #[test]
+    fn departed_car_requires_a_new_ready_time() {
+        use crate::{bot::NoteState, candidates::Candidate};
+        let mut candidate = Candidate {
+            repo: "alpha".into(),
+            number: 7,
+            head: "a".repeat(40),
+            note: NoteState::Ready,
+            ready_at: crate::table::parse_time("20261129T010000Z").unwrap(),
+            url: String::new(),
+        };
+        let left = vec![Left {
+            pr: 7,
+            why: "gate blocked".into(),
+            at: "20261129T010000Z".into(),
+        }];
+        assert!(!ready_after_departure(&left, &candidate));
+        candidate.ready_at = crate::table::parse_time("20261129T010001Z").unwrap();
+        assert!(ready_after_departure(&left, &candidate));
     }
 
     #[test]
