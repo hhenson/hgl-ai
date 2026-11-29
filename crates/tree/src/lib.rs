@@ -820,7 +820,7 @@ impl Trees {
         {
             not.push(m.to_string());
         }
-        // Fail closed (hgl-ai#89): a tip is absent only on a successful exact listing, and
+        // Fail closed (hgl-ai#89): a tip is absent only on an exact lookup's word, and
         // any error reading one stops the salvage, and so the reset or deletion after it.
         let count = |args: Vec<String>| -> Result<usize> {
             let out = self.git.run(cwd, &args)?;
@@ -1263,13 +1263,20 @@ impl Trees {
         )))
     }
 
-    /// Whether the full ref name `name` exists, on a successful exact listing: an error is
-    /// an error, never "absent" (hgl-ai#89).
+    /// Whether the full ref name `name` exists, by an exact lookup (`show-ref --exists`:
+    /// 0 present, 2 absent). Anything else, a ref store that cannot be read included, is an
+    /// error, never "absent" (hgl-ai#89): a listing can come back empty and successful.
     fn has_ref(&self, cwd: &Path, name: &str) -> Result<bool> {
-        let out = self
-            .git
-            .run(cwd, ["for-each-ref", "--format=%(refname)", name])?;
-        Ok(out.lines().any(|l| l == name))
+        let out = self.git.output(cwd, ["show-ref", "--exists", name])?;
+        match out.code {
+            Some(0) => Ok(true),
+            Some(2) => Ok(false),
+            code => Err(TreeError::Git {
+                args: format!("show-ref --exists {name}"),
+                code,
+                stderr: out.stderr.trim().to_string(),
+            }),
+        }
     }
 
     fn has_commit(&self, cwd: &Path, rev: &str) -> Result<bool> {

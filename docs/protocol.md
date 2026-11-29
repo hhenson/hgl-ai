@@ -267,7 +267,7 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   `format-patch` shows them, and the uncommitted changes) and, when there are commits, a
   git bundle of the same name holding every commit origin lacks, merges whole, so origin
   alone can read it (a review tree's own merge counts only as an ancestor of later
-  commits). A ref is absent only on a successful exact listing; any git error reading
+  commits). A ref is absent only on an exact lookup's word (`show-ref --exists` exit 2); any git error reading
   one fails the step, so nothing is reset or deleted unsalvaged. A salvage
   unchanged since the last try is not written again.
 - **PROTO-15 — Leftovers are visible.** `hgl-ai tree list --stale` lists

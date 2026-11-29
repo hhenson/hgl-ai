@@ -2015,3 +2015,55 @@ fn a_review_trees_bundle_needs_only_origin() {
         mine
     );
 }
+
+/// r6 at 227824c5: the loose-ref directory of a leftover branch with a private commit can
+/// be searched but not listed (0300: a listing comes back empty and successful), or not even
+/// searched (0200: a lookup is denied). Never read as absent: the create salvages before it
+/// resets, or fails with the branch as it was; readable again, the commit is salvaged.
+#[test]
+fn an_unreadable_ref_directory_never_reads_as_absent() {
+    use std::os::unix::fs::PermissionsExt;
+    for m in [0o300, 0o200] {
+        let e = env();
+        let w1 = e
+            .trees
+            .create(&seat("w1"), &task(82), &implement("Unlistable"))
+            .unwrap();
+        let src1 = w1.dir.join("src");
+        let branch = w1.file.branch.clone().unwrap();
+        let published = commit(&e.git, &src1, "a.txt", "a\n", "published");
+        push(&e, &src1, &branch);
+        let private = commit(&e.git, &src1, "p.txt", "p\n", "leftover private");
+        leave_branch(&e, &w1.dir);
+        let clone = e.root.join("work/clones/demo");
+        let loose = clone.join(format!("refs/heads/{branch}"));
+        assert!(loose.is_file(), "a loose ref");
+        let dir = loose.parent().unwrap().to_path_buf();
+        let mode = |m: u32| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m));
+        mode(m).unwrap();
+        let made = e
+            .trees
+            .create(&seat("w2"), &task(82), &implement("Unlistable"));
+        mode(0o755).unwrap();
+        let c = match made {
+            Ok(c) => c,
+            Err(_) => {
+                assert_eq!(
+                    e.git
+                        .run(&clone, ["rev-parse", &format!("refs/heads/{branch}")])
+                        .unwrap()
+                        .trim(),
+                    private,
+                    "{m:o}: left as it was"
+                );
+                e.trees
+                    .create(&seat("w2"), &task(82), &implement("Unlistable"))
+                    .unwrap()
+            }
+        };
+        assert_eq!(head(&e, &c.dir.join("src")), published, "{m:o}");
+        let patches = salvage_patches(&e, "w2", 82);
+        assert_eq!(patches.len(), 1, "{m:o}: {patches:?}");
+        assert!(bundle_heads(&e, &patches[0]).contains(&private), "{m:o}");
+    }
+}
