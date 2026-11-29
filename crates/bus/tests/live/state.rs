@@ -393,6 +393,15 @@ async fn deployed_single_account_kv_grants_still_work() {
     kv_snapshots(Layout::OldUsers).await;
 }
 
+/// Wait until the server has logged every refused publish made so far on each
+/// connection. The server answers `-ERR` before it logs the violation, but logs
+/// it before it reads the connection's next request (hgl-ai#244).
+async fn logged(readers: &[&Bus]) {
+    for reader in readers {
+        reader.hosts().await.unwrap();
+    }
+}
+
 async fn coordination_reads_use_granted_subjects(layout: Layout) {
     let Some(hub) = Hub::start(layout) else {
         return;
@@ -401,6 +410,7 @@ async fn coordination_reads_use_granted_subjects(layout: Layout) {
     let coord = hub.as_role(HubRole::Coord).await;
     let log = hub.dir.path().join("nats.log");
     // Start after the connection-time account layout probes.
+    logged(&[&bus, &coord]).await;
     let start = std::fs::read(&log).unwrap().len();
 
     let host = HostRecord {
@@ -459,6 +469,7 @@ async fn coordination_reads_use_granted_subjects(layout: Layout) {
         assert_eq!(notes[0].note, message);
     }
 
+    logged(&[&bus, &coord]).await;
     let log = std::fs::read(&log).unwrap();
     let log = String::from_utf8_lossy(&log[start..]);
     let violations: Vec<_> = log

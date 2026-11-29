@@ -1,0 +1,246 @@
+use super::*;
+
+/// UTC timestamp in the protocol's compact form, `YYYYMMDDTHHMMSSZ`.
+pub fn utc_stamp(t: chrono::DateTime<chrono::Utc>) -> String {
+    t.format("%Y%m%dT%H%M%SZ").to_string()
+}
+
+pub fn utc_now_stamp() -> String {
+    utc_stamp(chrono::Utc::now())
+}
+
+/// A compact stamp read back: exactly `YYYYMMDDTHHMMSSZ`, ASCII digits, a real time.
+pub fn parse_stamp(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let b = s.as_bytes();
+    let shape = b.len() == 16
+        && b[8] == b'T'
+        && b[15] == b'Z'
+        && b[..8].iter().chain(&b[9..15]).all(u8::is_ascii_digit);
+    if !shape {
+        return None;
+    }
+    chrono::NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%SZ")
+        .ok()
+        .map(|n| n.and_utc())
+}
+
+/// Validate a compact stamp (`created_at`, an event's `at`).
+pub fn check_stamp(s: &str) -> Result<(), ProtoError> {
+    parse_stamp(s)
+        .map(drop)
+        .ok_or_else(|| ProtoError::Note(format!("time {s:?}: expected YYYYMMDDTHHMMSSZ")))
+}
+
+/// The note envelope (§4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    pub v: u32,
+    pub created_at: String,
+    pub sender: Seat,
+    pub recipient: Seat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Issue or pull request number; 0 where there is none.
+    #[serde(default)]
+    pub issue: u64,
+    pub kind: Kind,
+    /// Missing on older notes means normal priority.
+    #[serde(default, skip_serializing_if = "NotePriority::is_normal")]
+    pub priority: NotePriority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// Base branch or commit for `assign`; merge commit for `landed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// For a note from `owner`: the handle of the signed-in owner who wrote it (OWN-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// The task's class (docs/roles.md §3): set on `assign`, and on a `sendback` that moves
+    /// the task up a class (ROLE-15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<TaskClass>,
+    pub body: String,
+}
+
+/// An owner's handle (OWN-10): the name they choose to sign with, 1 to 31 characters of
+/// letters, digits, spaces and `-_.'`, without leading or trailing space.
+pub fn check_handle(h: &str) -> Result<(), ProtoError> {
+    let n = h.chars().count();
+    let ok = (1..=31).contains(&n)
+        && h.trim() == h
+        && h.chars()
+            .all(|c| c.is_alphanumeric() || " -_.'".contains(c));
+    if ok {
+        Ok(())
+    } else {
+        Err(ProtoError::Note(format!(
+            "handle {h:?}: 1 to 31 letters, digits, spaces or -_.' with no space at either end"
+        )))
+    }
+}
+
+/// Handles are the same when they match ignoring case and runs of spaces.
+pub fn handle_key(h: &str) -> String {
+    h.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+impl Note {
+    pub fn new(sender: Seat, recipient: Seat, kind: Kind, body: impl Into<String>) -> Self {
+        let mut body = body.into();
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        Note {
+            v: NOTE_VERSION,
+            created_at: utc_now_stamp(),
+            sender,
+            recipient,
+            repo: None,
+            issue: 0,
+            kind,
+            priority: NotePriority::Normal,
+            head: None,
+            base: None,
+            by: None,
+            class: None,
+            body,
+        }
+    }
+
+    /// Check the envelope against the protocol's rules before sending.
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.v != NOTE_VERSION {
+            return Err(ProtoError::Note(format!("unsupported version {}", self.v)));
+        }
+        if self.sender.is_broadcast() {
+            return Err(ProtoError::Note("sender cannot be `all`".into()));
+        }
+        check_stamp(&self.created_at)?;
+        if self.recipient.is_owner() || self.recipient.as_str() == CONSOLE {
+            return Err(ProtoError::Note(format!(
+                "`{}` has no inbox; ask the owner with `hgl-ai ask`",
+                self.recipient
+            )));
+        }
+        if self.sender.is_owner() && self.recipient.is_broadcast() {
+            return Err(ProtoError::Note(
+                "owner notes go to one seat, not `all`".into(),
+            ));
+        }
+        if self.sender.is_screen()
+            && (self.recipient.is_broadcast() || !matches!(self.kind, Kind::Answer | Kind::Note))
+        {
+            return Err(ProtoError::Note(
+                "screen notes must be an answer or note to one seat".into(),
+            ));
+        }
+        if let Some(h) = &self.head {
+            check_head(h)?;
+        } else if self.kind.needs_head() {
+            return Err(ProtoError::Note(format!(
+                "a `{}` note needs a full head",
+                self.kind
+            )));
+        }
+        if (self.kind.starts_task() || self.kind.ends_task())
+            && (self.repo.is_none() || self.issue == 0)
+        {
+            return Err(ProtoError::Note(format!(
+                "a `{}` note needs repo and issue",
+                self.kind
+            )));
+        }
+        if let Some(h) = &self.by {
+            if !self.sender.is_owner() {
+                return Err(ProtoError::Note(
+                    "only an owner note names its writer (`by`)".into(),
+                ));
+            }
+            check_handle(h)?;
+        }
+        if self.class.is_some() && !matches!(self.kind, Kind::Assign | Kind::Sendback) {
+            return Err(ProtoError::Note(format!(
+                "a `{}` note carries no class; only `assign` and `sendback` do",
+                self.kind
+            )));
+        }
+        if self.body.trim().is_empty() {
+            return Err(ProtoError::Note("empty body".into()));
+        }
+        Ok(())
+    }
+
+    /// High priority is reserved for the controller and triage assignments, never self-sent.
+    pub fn may_prioritize(&self, controller: &Seat, is_triage: bool, seat: &Seat) -> bool {
+        self.sender != *seat
+            && (self.sender == *controller || (is_triage && self.kind == Kind::Assign))
+    }
+
+    /// The ordinary recipient subject or a dedicated owner or screen subject (PROTO-20).
+    pub fn subject(&self) -> String {
+        if self.sender.is_owner() {
+            self.recipient.owner_subject()
+        } else if self.sender.is_screen() {
+            self.recipient.screen_subject()
+        } else {
+            self.recipient.subject()
+        }
+    }
+
+    /// `Nats-Msg-Id` for deduplication (PROTO-9): `<sender>-<created_at>-<digest>`, the
+    /// digest over the rest of the envelope, so a retry of this note gets the same id and
+    /// a note to another recipient or task does not.
+    pub fn msg_id(&self) -> String {
+        let mut h = Sha256::new();
+        let issue = self.issue.to_string();
+        // `class=` cannot be a handle (no `=` in one), so it never reads as `by`.
+        let class = self.class.map(|c| format!("class={c}"));
+        let priority =
+            (self.priority != NotePriority::Normal).then(|| format!("priority={}", self.priority));
+        for field in [
+            Some(self.recipient.as_str()),
+            Some(self.kind.as_str()),
+            self.repo.as_deref(),
+            Some(issue.as_str()),
+            self.head.as_deref(),
+            self.base.as_deref(),
+            Some(self.body.as_str()),
+        ]
+        .into_iter()
+        // `by` only when set, so notes without it keep the ids they always had.
+        .chain(self.by.as_deref().map(Some))
+        .chain(class.as_deref().map(Some))
+        .chain(priority.as_deref().map(Some))
+        {
+            // Tagged and length-prefixed: no two envelopes encode alike.
+            match field {
+                None => h.update([0u8]),
+                Some(s) => {
+                    h.update([1u8]);
+                    h.update((s.len() as u64).to_be_bytes());
+                    h.update(s.as_bytes());
+                }
+            }
+        }
+        format!(
+            "{}-{}-{}",
+            self.sender,
+            self.created_at,
+            &hex::encode(h.finalize())[..12]
+        )
+    }
+
+    /// The task this note belongs to, if it names one.
+    pub fn task(&self) -> Option<TaskKey> {
+        match (&self.repo, self.issue) {
+            (Some(r), n) if n > 0 => Some(TaskKey {
+                repo: r.clone(),
+                issue: n,
+            }),
+            _ => None,
+        }
+    }
+}
