@@ -171,10 +171,11 @@ pub enum Create {
     /// `<prefix>q<issue>-<slug>` of the issue's title ([`Trees::create_for`]), else of
     /// `title`, the note's first line ([`slug::note_slug`]).
     Implement { title: String, base: Option<String> },
-    /// An implementor tree bound to a verdict's exact PR head on origin.
+    /// An implementor tree bound to the PR branch on origin. Each verdict must name
+    /// the pushed head or one of its ancestors.
     PullRequest {
         branch: String,
-        head: String,
+        verdict_heads: Vec<String>,
         base: Option<String>,
     },
     /// A reviewer tree: `head` merged onto `base` (default `main`), detached.
@@ -192,7 +193,7 @@ enum ImplementBranch<'a> {
     Discover(Naming<'a>),
     PullRequest {
         branch: &'a str,
-        head: &'a str,
+        pushed: &'a str,
         tracking: &'a str,
     },
 }
@@ -205,6 +206,8 @@ pub struct Created {
     pub record: TreeRecord,
     /// `true` when the tree already existed and was kept.
     pub reused: bool,
+    /// The fetched PR head, when preparing a verdict turn.
+    pub pushed_pr_head: Option<String>,
 }
 
 /// What [`Trees::remove`] did, for the cleanup receipt.
@@ -347,15 +350,38 @@ impl Trees {
         let dir = self.layout.task_dir(seat, task, review)?;
         let _guard = self.lock_clone(&task.repo)?;
         let pr = match what {
-            Create::PullRequest { branch, head, .. } => {
-                hgl_ai_proto::check_branch(branch)
-                    .and_then(|()| hgl_ai_proto::check_head(head))
-                    .map_err(|_| TreeError::Invalid("invalid PR head".into()))?;
+            Create::PullRequest {
+                branch,
+                verdict_heads,
+                ..
+            } => {
+                if hgl_ai_proto::check_branch(branch).is_err()
+                    || verdict_heads.is_empty()
+                    || verdict_heads
+                        .iter()
+                        .any(|h| hgl_ai_proto::check_head(h).is_err())
+                {
+                    return Err(TreeError::Invalid("invalid PR head".into()));
+                }
                 let clone = self.ensure_clone(&task.repo).map_err(|_| {
                     TreeError::Invalid("could not prepare the clone for the PR branch".into())
                 })?;
-                let tracking = self.fetch_pr_branch(&clone, branch, head)?;
-                Some((clone, branch, head, tracking))
+                let (tracking, pushed) = self.fetch_pr_tip(&clone, branch)?;
+                for head in verdict_heads {
+                    if !pushed.eq_ignore_ascii_case(head)
+                        && !self
+                            .git
+                            .check(&clone, ["merge-base", "--is-ancestor", head, &pushed])
+                            .map_err(|_| {
+                                TreeError::Invalid("could not check PR head ancestry".into())
+                            })?
+                    {
+                        return Err(TreeError::BranchBlocked(
+                            "the pushed PR head has moved since the verdict".into(),
+                        ));
+                    }
+                }
+                Some((clone, branch, tracking, pushed))
             }
             _ => None,
         };
@@ -366,8 +392,8 @@ impl Trees {
             let mut file = read_task(&dir)?;
             // A git killed in an earlier turn may have left its lock behind.
             clear_stale_index_lock(&dir.join("src"));
-            if let Some((clone, branch, head, tracking)) = &pr {
-                self.bind_pr_branch(clone, &dir, &mut file, branch, tracking, head)?;
+            if let Some((clone, branch, tracking, pushed)) = &pr {
+                self.bind_pr_branch(clone, &dir, &mut file, branch, tracking, pushed)?;
             }
             let record = self.record(&dir, &file, dir_size(&dir));
             return Ok(Created {
@@ -375,6 +401,7 @@ impl Trees {
                 file,
                 record,
                 reused: true,
+                pushed_pr_head: pr.map(|(_, _, _, pushed)| pushed),
             });
         }
         let clone = match &pr {
@@ -409,7 +436,7 @@ impl Trees {
                 base.as_deref(),
             ),
             Create::PullRequest { base, .. } => {
-                let (_, branch, head, tracking) = pr.as_ref().expect("prepared PR branch");
+                let (_, branch, tracking, pushed) = pr.as_ref().expect("prepared PR branch");
                 self.add_implementor(
                     &clone,
                     &dir,
@@ -417,7 +444,7 @@ impl Trees {
                     task,
                     ImplementBranch::PullRequest {
                         branch,
-                        head,
+                        pushed,
                         tracking,
                     },
                     base.as_deref(),
@@ -444,6 +471,7 @@ impl Trees {
             file,
             record,
             reused: false,
+            pushed_pr_head: pr.map(|(_, _, _, pushed)| pushed),
         })
     }
 
@@ -466,10 +494,10 @@ impl Trees {
         // base. Local state names its ref only: `<branch>`, or `<branch>@<seat>` while a live
         // tree of this host has that (hgl-ai#55), so neither moves the other's HEAD.
         let tracking = format!("refs/remotes/origin/{branch}");
-        let from = if let ImplementBranch::PullRequest { head, .. } = source {
+        let from = if let ImplementBranch::PullRequest { pushed, .. } = source {
             // Another worktree can fetch while we hold the bridge's clone lock.
             // Start from the verified commit even if its tracking ref moves.
-            head
+            pushed
         } else if on_remote {
             // A fetch that fails fails the create: the note is held (hgl-ai#89).
             self.git.run(
@@ -587,7 +615,7 @@ impl Trees {
         Ok((branch, false))
     }
 
-    fn fetch_pr_branch(&self, clone: &Path, branch: &str, head: &str) -> Result<String> {
+    fn fetch_pr_tip(&self, clone: &Path, branch: &str) -> Result<(String, String)> {
         let tracking = format!("refs/remotes/origin/{branch}");
         self.git
             .run(
@@ -605,12 +633,7 @@ impl Trees {
         let pushed = self.rev(clone, &tracking).map_err(|_| {
             TreeError::Invalid("could not resolve the fetched PR head branch".into())
         })?;
-        if !pushed.eq_ignore_ascii_case(head) {
-            return Err(TreeError::BranchBlocked(
-                "the pushed PR head has moved since the verdict".into(),
-            ));
-        }
-        Ok(tracking)
+        Ok((tracking, pushed))
     }
 
     fn bind_pr_branch(
@@ -620,7 +643,7 @@ impl Trees {
         file: &mut TaskFile,
         branch: &str,
         tracking: &str,
-        head: &str,
+        pushed: &str,
     ) -> Result<()> {
         let src = dir.join("src");
         let failed = |_| TreeError::Invalid("could not reconcile the PR branch checkout".into());
@@ -648,7 +671,8 @@ impl Trees {
         }
         let unchanged = file.branch.as_deref() == Some(branch) && file.local() == Some(local);
         if matches!(
-            self.refresh_to(&src, local, branch, head).map_err(failed)?,
+            self.refresh_to(&src, local, branch, pushed)
+                .map_err(failed)?,
             Refresh::Blocked { .. }
         ) {
             return Err(TreeError::BranchBlocked(

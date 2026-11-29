@@ -22,6 +22,8 @@ pub struct Context<'a> {
     pub class: Option<TaskClass>,
     /// The task's `task.json`; `None` for a turn in the seat's inbox directory.
     pub task: Option<&'a TaskFile>,
+    /// The pushed head used to prepare a PR verdict turn.
+    pub pushed_pr_head: Option<&'a str>,
     /// `HGL_STATE/hold`, when present.
     pub hold: Option<&'a str>,
     /// `HGL_STATE/mode`, when present.
@@ -145,7 +147,9 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
         };
         let _ = writeln!(s, "State mode: {m}{what}.");
     }
-    let budget = MAX_PROMPT.saturating_sub(s.len() + 200 * notes.len()) / notes.len().max(1);
+    let header_budget = if c.pushed_pr_head.is_some() { 360 } else { 200 };
+    let budget =
+        MAX_PROMPT.saturating_sub(s.len() + header_budget * notes.len()) / notes.len().max(1);
     for (i, (seq, delivered, n)) in notes.iter().enumerate() {
         let _ = write!(
             s,
@@ -182,6 +186,15 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
             ", created {} (seq {seq}, delivery {delivered}) ---",
             n.created_at
         );
+        if n.branch.is_some()
+            && let (Some(pushed), Some(head)) = (c.pushed_pr_head, n.head.as_deref())
+            && !pushed.eq_ignore_ascii_case(head)
+        {
+            let _ = writeln!(
+                s,
+                "Verdict superseded by pushed PR head {pushed}. This verdict applies only to its original head."
+            );
+        }
         if n.sender.is_owner() {
             let who = match &n.by {
                 Some(h) => format!("{h} (owner) says"),
@@ -267,6 +280,7 @@ mod tests {
             model: "gpt-6.1-sol",
             class: None,
             task: t,
+            pushed_pr_head: None,
             hold: None,
             mode: None,
         }
