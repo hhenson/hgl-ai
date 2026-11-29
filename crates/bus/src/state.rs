@@ -204,8 +204,9 @@ impl Bus {
 /// A live `HGL_STATE` entry, decoded.
 fn state_entry(key: &str, e: kv::Entry) -> Result<StateEntry> {
     check_value_size(key, e.value.len())?;
-    let value = String::from_utf8(e.value.to_vec())
-        .map_err(|_| BusError::Nats(format!("state {key} is not UTF-8")))?;
+    let value = String::from_utf8(e.value.to_vec()).map_err(|_| BusError::Undecodable {
+        key: key.to_string(),
+    })?;
     Ok(StateEntry {
         value,
         revision: e.revision,

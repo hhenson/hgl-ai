@@ -68,7 +68,7 @@ enum Command {
     Usage(cmd::usage::Args),
     /// Build and test by recipe, here or on a builder of another platform.
     Build(cmd::build::Args),
-    /// Manage pre-check rules and record judgement runs.
+    /// Manage pre-check rules, record judgement runs and report results.
     Precheck(cmd::precheck::Args),
     /// The builder service and the fleet's builders.
     Builder(cmd::builder::Args),

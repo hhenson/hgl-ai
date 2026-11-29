@@ -55,9 +55,50 @@ pub trait Gh: Sync {
         max: usize,
     ) -> impl Future<Output = Result<String>> + Send {
         async move {
-            let out = self.exec(read_args(path, paginate), None).await.map_err(
-                crate::redacted_gh_error("could not read bounded GitHub response"),
-            )?;
+            if !paginate {
+                return self.read_bounded_page(path, false, max).await;
+            }
+            let mut text = String::new();
+            let mut remaining = max;
+            let mut next = path.to_owned();
+            for _ in 0..MAX_PAGES {
+                let page = self.read_bounded_page(&next, true, remaining).await?;
+                remaining = remaining
+                    .checked_sub(page.len())
+                    .ok_or(Error::ResponseTooLarge)?;
+                let (headers, body) = split_included(&page);
+                if body.trim().is_empty() {
+                    return Err(crate::invalid("empty bounded GitHub page"));
+                }
+                text.push_str(body);
+                let Some(url) = headers.and_then(next_link) else {
+                    return Ok(text);
+                };
+                if origin_of(&url) != Some(API_ORIGIN) {
+                    return Err(crate::invalid(
+                        "invalid next page for bounded GitHub response",
+                    ));
+                }
+                next = url;
+            }
+            Err(Error::ResponseTooLarge)
+        }
+    }
+
+    /// One bounded GET. A landing guard checks its hold and lease before each page.
+    fn read_bounded_page(
+        &self,
+        path: &str,
+        include_headers: bool,
+        max: usize,
+    ) -> impl Future<Output = Result<String>> + Send {
+        async move {
+            let out = self
+                .exec(read_args(path, include_headers), None)
+                .await
+                .map_err(crate::redacted_gh_error(
+                    "could not read bounded GitHub response",
+                ))?;
             if !out.ok {
                 return Err(bounded_read_error(
                     out.stderr.as_bytes(),
@@ -91,10 +132,10 @@ fn bounded_read_error(stderr: &[u8], stdout: &[u8]) -> Error {
     }
 }
 
-fn read_args(path: &str, paginate: bool) -> Vec<String> {
+fn read_args(path: &str, include_headers: bool) -> Vec<String> {
     let mut args = s(&["api", "--method", "GET", "--hostname", "github.com"]);
-    if paginate {
-        args.push("--paginate".into());
+    if include_headers {
+        args.push("--include".into());
     }
     args.extend(s(&["--", path]));
     args
@@ -163,10 +204,15 @@ impl Gh for GhCli {
         Ok(self.token.as_deref())
     }
 
-    async fn read_bounded(&self, path: &str, paginate: bool, max: usize) -> Result<String> {
+    async fn read_bounded_page(
+        &self,
+        path: &str,
+        include_headers: bool,
+        max: usize,
+    ) -> Result<String> {
         let failed = || crate::invalid("could not read bounded GitHub response");
         let mut cmd = tokio::process::Command::new(&self.program);
-        cmd.args(read_args(path, paginate))
+        cmd.args(read_args(path, include_headers))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -297,8 +343,13 @@ impl<G: Gh> Gh for ReadOnly<G> {
     fn git_read_token(&self) -> Option<&str> {
         self.0.git_read_token()
     }
-    async fn read_bounded(&self, path: &str, paginate: bool, max: usize) -> Result<String> {
-        self.0.read_bounded(path, paginate, max).await
+    async fn read_bounded_page(
+        &self,
+        path: &str,
+        include_headers: bool,
+        max: usize,
+    ) -> Result<String> {
+        self.0.read_bounded_page(path, include_headers, max).await
     }
 
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
@@ -382,10 +433,46 @@ async fn text_in<G: Gh>(gh: &G, args: Vec<String>, stdin: Option<Vec<u8>>) -> Re
     Err(failure(shown, &out))
 }
 
+/// The HTTP status of GitHub's answer as `gh api` reports a failed run: its own wording,
+/// `HTTP 409: ...` at the start of a line or `... (HTTP 409)` at its end, never a status
+/// quoted inside a message. `None` when no line says one, or when the lines disagree
+/// (`HTTP 503: upstream returned HTTP 404`: 503), as for EOF, a timeout or a run that did
+/// not reach GitHub: no answer read.
+pub fn http_status(stderr: &str) -> Option<u16> {
+    let code = |t: &str| -> Option<u16> {
+        let d = t.get(..3)?;
+        (d.bytes().all(|c| c.is_ascii_digit())).then(|| d.parse().ok())?
+    };
+    let mut found: Option<u16> = None;
+    for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let lead = line
+            .strip_prefix("HTTP ")
+            .filter(|r| r.as_bytes().get(3).is_none_or(|c| matches!(c, b':' | b' ')))
+            .and_then(code);
+        let tail = line
+            .strip_suffix(')')
+            .and_then(|l| l.len().checked_sub(9).map(|i| (l, i)))
+            .and_then(|(l, i)| l.get(i..))
+            .and_then(|t| t.strip_prefix("(HTTP "))
+            .and_then(code);
+        let here = match (lead, tail) {
+            (Some(a), Some(b)) if a != b => return None,
+            (a, b) => a.or(b),
+        };
+        match (found, here) {
+            (Some(f), Some(h)) if f != h => return None,
+            (None, h) => found = h,
+            _ => {}
+        }
+    }
+    found
+}
+
 /// The error for a failed run: a rate limit, refused credentials, or the command's message.
 pub(crate) fn failure(shown: String, out: &Output) -> Error {
     let msg = first_lines(&format!("{}\n{}", out.stderr, out.stdout));
-    if is_rate_limit_text(&msg) {
+    // HTTP 429 is a rate limit whatever its message says (r5 on #241, round 2, finding 9).
+    if is_rate_limit_text(&msg) || http_status(&out.stderr) == Some(429) {
         return Error::RateLimited(msg);
     }
     if is_auth_text(&msg) {
@@ -432,15 +519,118 @@ pub async fn get_raw<G: Gh>(gh: &G, path: &str, accept: &str) -> Result<String> 
     text(gh, s(&["api", path, "-H", &format!("Accept: {accept}")])).await
 }
 
-/// `gh api --paginate PATH` (GET): every element of every page.
+/// Every page of a paginated read (GET): every element of every page.
 pub async fn get_list<G: Gh>(gh: &G, path: &str) -> Result<Vec<Value>> {
     Ok(flatten(get_pages(gh, path).await?))
 }
 
-/// `gh api --paginate PATH` (GET): each page as returned.
+/// The most pages one paginated read follows.
+const MAX_PAGES: usize = 1000;
+
+/// Every page of a paginated read (GET), each as returned: one `gh api --include` per page,
+/// the next named by the answer's `Link` header, so a runner that checks before each call
+/// ([`crate::guard::Checked`]) checks before each page (r5's finding 11 on #257). A next page
+/// elsewhere than GitHub's API (or the first page's origin) is not followed.
 pub async fn get_pages<G: Gh>(gh: &G, path: &str) -> Result<Vec<Value>> {
-    let t = text(gh, s(&["api", "--paginate", path])).await?;
-    parse_stream(path, &t)
+    let origin = origin_of(path).unwrap_or(API_ORIGIN).to_string();
+    let mut pages = Vec::new();
+    let mut next = Some(path.to_string());
+    let mut asked = 0;
+    while let Some(p) = next.take() {
+        asked += 1;
+        if asked > MAX_PAGES {
+            return Err(Error::Response {
+                what: path.into(),
+                msg: format!("more than {MAX_PAGES} pages"),
+            });
+        }
+        let t = text(gh, s(&["api", "--include", &p])).await?;
+        let (headers, body) = split_included(&t);
+        pages.extend(parse_stream(path, body)?);
+        next = headers.and_then(next_link);
+        // A next page that is not followed leaves the read incomplete: a failed read, never
+        // the pages so far as the whole (r5's F11 at b8b0ef2b on #257).
+        if let Some(n) = &next
+            && origin_of(n) != Some(origin.as_str())
+        {
+            return Err(Error::Response {
+                what: path.into(),
+                msg: format!(
+                    "the next page is elsewhere ({}); not followed",
+                    n.chars().take(80).collect::<String>()
+                ),
+            });
+        }
+    }
+    Ok(pages)
+}
+
+/// GitHub's REST API, where a relative path goes.
+const API_ORIGIN: &str = "https://api.github.com";
+
+/// `scheme://host[:port]` of an absolute URL.
+fn origin_of(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let end = rest.find('/').unwrap_or(rest.len());
+    Some(&url[..url.len() - rest.len() + end])
+}
+
+/// The status line and headers `gh api --include` prints, and the body after them. Output
+/// without them (a runner that does not print them) is all body.
+fn split_included(t: &str) -> (Option<&str>, &str) {
+    if !t.starts_with("HTTP/") {
+        return (None, t);
+    }
+    let end = [("\r\n\r\n", 4), ("\n\n", 2)]
+        .iter()
+        .filter_map(|(sep, n)| t.find(sep).map(|i| (i, *n)))
+        .min();
+    match end {
+        Some((i, n)) => (Some(&t[..i]), &t[i + n..]),
+        None => (Some(t), ""),
+    }
+}
+
+/// The `rel="next"` target of a `Link` header among `headers`.
+fn next_link(headers: &str) -> Option<String> {
+    headers
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("link"))
+        .flat_map(|(_, v)| v.split(','))
+        .find_map(|part| {
+            let (url, params) = part.split_once(';')?;
+            params
+                .split(';')
+                .any(|p| p.trim().eq_ignore_ascii_case("rel=\"next\""))
+                .then(|| {
+                    url.trim()
+                        .trim_start_matches('<')
+                        .trim_end_matches('>')
+                        .to_string()
+                })
+        })
+}
+
+/// The first `pageInfo` of a GraphQL page: whether there is a next page, and its cursor.
+fn page_info(v: &Value) -> Option<(bool, Option<String>)> {
+    match v {
+        Value::Object(m) => {
+            if let Some(Value::Object(pi)) = m.get("pageInfo") {
+                return Some((
+                    pi.get("hasNextPage").and_then(Value::as_bool) == Some(true),
+                    pi.get("endCursor")
+                        .and_then(Value::as_str)
+                        .map(String::from),
+                ));
+            }
+            m.values().find_map(page_info)
+        }
+        Value::Array(a) => a.iter().find_map(page_info),
+        _ => None,
+    }
 }
 
 /// A request that changes something, with string fields (`-f`).
@@ -503,10 +693,61 @@ pub async fn graphql<G: Gh>(
     vars: &[(&str, String)],
     paginate: bool,
 ) -> Result<Vec<Value>> {
-    let mut args = s(&["api", "graphql"]);
-    if paginate {
-        args.push("--paginate".into());
+    // Page by page, one `gh` run each, so a checked runner checks before each (r5's finding
+    // 11 on #257): `$endCursor` from the page before.
+    let mut all = Vec::new();
+    let mut cursor: Option<String> = None;
+    // The cursors asked for, the caller's first one included.
+    let mut seen: Vec<String> = vars
+        .iter()
+        .filter(|(k, _)| *k == "endCursor")
+        .map(|(_, c)| c.clone())
+        .collect();
+    loop {
+        if all.len() >= MAX_PAGES {
+            return Err(Error::Response {
+                what: "graphql".into(),
+                msg: format!("more than {MAX_PAGES} pages"),
+            });
+        }
+        let mut vars: Vec<(&str, String)> = vars.to_vec();
+        if let Some(c) = &cursor {
+            vars.retain(|(k, _)| *k != "endCursor");
+            vars.push(("endCursor", c.clone()));
+        }
+        let pages = graphql_page(gh, query, &vars).await?;
+        let next = pages.last().and_then(page_info);
+        all.extend(pages);
+        // A next page that cannot be asked for (no cursor, or one already asked) leaves the
+        // read incomplete: a failed read (r5's F11 at b8b0ef2b on #257).
+        match next {
+            Some((true, c)) if paginate => match c {
+                Some(c) if !seen.contains(&c) => {
+                    seen.push(c.clone());
+                    cursor = Some(c);
+                }
+                c => {
+                    return Err(Error::Response {
+                        what: "graphql".into(),
+                        msg: format!(
+                            "hasNextPage with {}; the read is incomplete",
+                            if c.is_some() {
+                                "a cursor already read"
+                            } else {
+                                "no cursor"
+                            }
+                        ),
+                    });
+                }
+            },
+            _ => return Ok(all),
+        }
     }
+}
+
+/// One GraphQL request ([`graphql`]).
+async fn graphql_page<G: Gh>(gh: &G, query: &str, vars: &[(&str, String)]) -> Result<Vec<Value>> {
+    let mut args = s(&["api", "graphql"]);
     args.push("-f".into());
     args.push(format!("query={query}"));
     for (k, v) in vars {
@@ -586,7 +827,7 @@ pub(crate) mod fake {
             let reviews =
                 serde_json::json!([{"user":{"login":owner},"state":"APPROVED","commit_id":head}]);
             self.on(
-                &format!("--paginate -- {pull}/reviews"),
+                &format!("--include -- {pull}/reviews"),
                 &reviews.to_string(),
             )
             .on(&format!("--hostname github.com -- {pull}"), pr)
@@ -691,6 +932,91 @@ mod tests {
 
     fn a(v: &str) -> Vec<String> {
         v.split(' ').map(String::from).collect()
+    }
+
+    /// r5's finding 11 on #257: one request per page, the next from the `Link` header (only
+    /// on the same origin), GraphQL from `pageInfo`; output without headers is one page.
+    #[tokio::test]
+    async fn pages_one_request_each() {
+        let included = |body: &str, next: Option<&str>| {
+            let link = next
+                .map(|n| format!("Link: <{n}>; rel=\"next\", <https://api.github.com/x?page=9>; rel=\"last\"\r\n"))
+                .unwrap_or_default();
+            format!("HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n{link}\r\n{body}")
+        };
+        let gh = fake::FakeGh::default()
+            .once(
+                "--include repos/o/r/issues",
+                &included(
+                    "[1]",
+                    Some("https://api.github.com/repositories/5/issues?page=2"),
+                ),
+            )
+            .once(
+                "--include https://api.github.com/repositories/5/issues?page=2",
+                &included("[2]", Some("https://elsewhere.example/issues?page=3")),
+            );
+        // r5's F11 at b8b0ef2b: a next page off GitHub is not followed, and the read is
+        // incomplete: an error, not the pages so far.
+        let e = get_pages(&gh, "repos/o/r/issues").await.unwrap_err();
+        assert!(e.to_string().contains("not followed"), "{e}");
+        assert_eq!(
+            gh.calls().len(),
+            2,
+            "not followed off GitHub: {:?}",
+            gh.calls()
+        );
+        let gh = fake::FakeGh::default()
+            .once(
+                "--include repos/o/r/issues",
+                &included(
+                    "[1]",
+                    Some("https://api.github.com/repositories/5/issues?page=2"),
+                ),
+            )
+            .once(
+                "--include https://api.github.com/repositories/5/issues?page=2",
+                &included("[2]", None),
+            );
+        let pages = get_pages(&gh, "repos/o/r/issues").await.unwrap();
+        assert_eq!(pages, vec![serde_json::json!([1]), serde_json::json!([2])]);
+        // A runner that prints no headers: one page.
+        let gh = fake::FakeGh::default().on("--include", "[1][2]");
+        assert_eq!(get_list(&gh, "p").await.unwrap().len(), 2);
+        // GraphQL: `endCursor` from the page before, once per page, the caller's replaced.
+        let page = |next: bool, c: &str| {
+            format!(
+                "{{\"data\":{{\"r\":{{\"pageInfo\":{{\"hasNextPage\":{next},\"endCursor\":\"{c}\"}}}}}}}}"
+            )
+        };
+        let gh = fake::FakeGh::default()
+            .once("endCursor=c1", &page(true, "c2"))
+            .once("endCursor=c2", &page(false, "c3"))
+            .once("graphql", &page(true, "c1"));
+        let pages = graphql(&gh, "query Q{x}", &[("endCursor", "c0".into())], true)
+            .await
+            .unwrap();
+        assert_eq!(pages.len(), 3);
+        let calls = gh.calls();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls[0].contains("endCursor=c0") && !calls[1].contains("endCursor=c0"));
+        // A next page with no cursor, or one already asked for: incomplete, an error.
+        let gh = fake::FakeGh::default().on(
+            "graphql",
+            "{\"data\":{\"r\":{\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":null}}}}",
+        );
+        assert!(graphql(&gh, "query Q{x}", &[], true).await.is_err());
+        let gh = fake::FakeGh::default().on("graphql", &page(true, "c1"));
+        let e = graphql(&gh, "query Q{x}", &[], true).await.unwrap_err();
+        assert!(e.to_string().contains("already read"), "{e}");
+        assert_eq!(gh.calls().len(), 2, "no page twice: {:?}", gh.calls());
+        // Not paginated: one request.
+        let gh = fake::FakeGh::default().on("graphql", &page(true, "c1"));
+        assert_eq!(
+            graphql(&gh, "query Q{x}", &[], false).await.unwrap().len(),
+            1
+        );
+        assert_eq!(gh.calls().len(), 1);
     }
 
     #[test]

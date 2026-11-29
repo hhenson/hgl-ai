@@ -407,7 +407,7 @@ pub async fn run_with_judgement<G: Gh>(
                                 return Err(Error::RateLimited(m));
                             }
                         }
-                        Err(Error::Hold(m)) => tracing::info!("{m}"),
+                        Err(m @ Error::Held { .. }) => tracing::info!("{m}"),
                         Err(e) if o.once => return Err(e),
                         Err(e) => tracing::warn!("applying Ready review tiers: {e}"),
                         Ok(()) => {}

@@ -133,7 +133,10 @@ async fn apply<G: Gh>(
             }
             Ok(false) => continue,
             Err(
-                e @ (Error::RateLimited(_) | Error::Hold(_) | Error::LeaseLost(_) | Error::Bus(_)),
+                e @ (Error::RateLimited(_)
+                | Error::Held { .. }
+                | Error::LeaseLost(_)
+                | Error::Bus(_)),
             ) => {
                 error = Some(e);
                 break;

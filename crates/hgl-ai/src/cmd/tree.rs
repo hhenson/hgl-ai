@@ -44,6 +44,7 @@ struct ListArgs {
 #[derive(clap::Args)]
 struct RemoveArgs {
     seat: Seat,
+    #[arg(value_parser = crate::cmd::repo_arg)]
     repo: String,
     issue: u64,
     /// The reviewer's tree `<repo>-<pr>-review`.

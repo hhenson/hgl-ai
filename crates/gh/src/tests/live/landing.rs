@@ -1288,7 +1288,8 @@ async fn a_merge_without_a_record_is_adopted_only_as_asked() {
 }
 
 /// hgl-ai#123, part 1, `pins::unfinished`: a pin landing record is finished only when the
-/// pin pull request is merged as the record intended: its head, into `main`.
+/// pin pull request is merged as the record intended: its head, into `main`. Part 2, row 8:
+/// merged otherwise, the intent is obsolete and goes; the sync stops this time.
 #[tokio::test]
 async fn a_pin_record_merged_otherwise_is_not_unfinished() {
     let Some(h) = hub() else { return };
@@ -1307,7 +1308,10 @@ async fn a_pin_record_merged_otherwise_is_not_unfinished() {
     .unwrap();
     let gh = pins_current_gh(60, pin_merge);
     assert_eq!(
-        crate::pins::unfinished(&gh, &s, &b).await.unwrap().landings,
+        crate::pins::unfinished(&gh, &s, &b, None)
+            .await
+            .unwrap()
+            .landings,
         [(60, head.clone())],
         "merged as intended"
     );
@@ -1330,9 +1334,41 @@ async fn a_pin_record_merged_otherwise_is_not_unfinished() {
             assert!(r.1.stdout.contains(&from), "{what}: the fixture's form");
             r.1.stdout = r.1.stdout.replace(&from, &to);
         }
-        let u = crate::pins::unfinished(&gh, &s, &b).await.unwrap();
+        store::put_latest(
+            &b,
+            &crate::progress::key("hgl-project", 60),
+            &serde_json::to_string(&rec).unwrap(),
+        )
+        .await
+        .unwrap();
+        // Without the wrapper's lock the scan reads only (r5 on #241, finding 2).
+        let u = crate::pins::unfinished(&gh, &s, &b, None).await.unwrap();
         assert!(u.landings.is_empty(), "{what}");
         assert!(u.stopped.is_some(), "{what}: {u:?}");
+        assert_eq!(u.obsolete, [60], "{what}");
+        assert!(
+            crate::progress::read(&b, "hgl-project", 60)
+                .await
+                .unwrap()
+                .is_some(),
+            "{what}: kept without the lock"
+        );
+        let lock = crate::lock::LandLock::acquire(&b, "hgl-project", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        let u = crate::pins::unfinished(&gh, &s, &b, Some(&lock))
+            .await
+            .unwrap();
+        lock.release().await;
+        assert!(u.landings.is_empty(), "{what}");
+        assert!(u.stopped.is_some(), "{what}: {u:?}");
+        assert!(
+            crate::progress::read(&b, "hgl-project", 60)
+                .await
+                .unwrap()
+                .is_none(),
+            "{what}: obsolete, deleted"
+        );
     }
 }
 
@@ -2160,7 +2196,8 @@ impl crate::exec::Gh for LeaseRace {
 /// the merge request and the next holder acts on the record. The former holder confirms
 /// the lease after the read and, having lost it, writes nothing: refused, it does not
 /// delete the next holder's intent; merged, it does not recreate a record the next holder
-/// finished and removed.
+/// finished and removed. GitHub reported the merge (not refused): the merge is evidenced,
+/// so it is PARTIAL naming the lost lock, not a bare error (r5's finding 13 on #257).
 #[tokio::test]
 async fn a_lease_lost_during_the_read_back_writes_nothing() {
     for refused in [true, false] {
@@ -2220,12 +2257,30 @@ async fn a_lease_lost_during_the_read_back_writes_nothing() {
             gh.raced.load(std::sync::atomic::Ordering::SeqCst),
             "refused {refused}: the race ran"
         );
-        assert!(
-            matches!(&r, Err(Error::LeaseLost(m))
-                if m.ends_with("stopped before recording the merge request's result for alpha #7")),
-            "refused {refused}: {:?}",
-            r.as_ref().map(|l| l.outcome.line.clone())
-        );
+        if refused {
+            assert!(
+                matches!(&r, Err(Error::LeaseLost(m))
+                    if m.ends_with("stopped before recording the merge request's result for alpha #7")),
+                "refused {refused}: {:?}",
+                r.as_ref().map(|l| l.outcome.line.clone())
+            );
+        } else {
+            let l = r.as_ref().expect("evidenced: an outcome");
+            assert_eq!(
+                l.outcome.kind(),
+                crate::gate::Kind::Partial,
+                "{}",
+                l.outcome.line
+            );
+            assert!(
+                l.outcome
+                    .line
+                    .contains("stopped before recording the merge request's result")
+                    && l.outcome.line.contains("the landing lock was lost"),
+                "{}",
+                l.outcome.line
+            );
+        }
         assert_eq!(posts(&gh.gh, "pulls/7/merge-async"), 1, "refused {refused}");
         let rec = crate::progress::read(&a, "alpha", 7).await.unwrap();
         if refused {
@@ -2534,7 +2589,10 @@ async fn record_exists_reports_any_landing_record() {
     );
     put(
         7,
-        crate::progress::Progress::merged(&crate::landing::LandedMerge::for_test(HEAD, MERGE)),
+        crate::progress::Progress::merged(
+            &crate::landing::LandedMerge::for_test(HEAD, MERGE),
+            crate::intent::Lander::Controller,
+        ),
     )
     .await;
     assert!(exists(7).await.unwrap(), "a merged record");
@@ -2583,8 +2641,9 @@ impl crate::exec::Gh for RecordRace {
 }
 
 /// r5's finding 2 on #252: the record replaced by one for head B during the merge request
-/// for A, then the read back failing. The verdict names B, which never passed the gate:
-/// PARTIAL about B, not approved.
+/// for A, then the read back failing. Under the fence (part c) the foreign write stops the
+/// landing, B's record left as written. GitHub reported A merged, so the outcome is
+/// PARTIAL about A, naming the lost lock (r5's finding 13 on #257), never about B.
 #[tokio::test]
 async fn a_record_replaced_during_the_merge_is_not_approved() {
     let Some(h) = hub() else { return };
@@ -2600,20 +2659,30 @@ async fn a_record_replaced_during_the_merge_is_not_approved() {
         other: other.clone(),
         raced: Default::default(),
     };
-    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default())
-        .await
-        .unwrap();
+    let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default()).await;
     assert!(
         gh.raced.load(std::sync::atomic::Ordering::SeqCst),
         "the race ran"
     );
+    let l = r.expect("evidenced: an outcome");
     assert_eq!(
-        (l.outcome.kind(), l.outcome.head()),
-        (crate::gate::Kind::Partial, other.as_str()),
+        l.outcome.kind(),
+        crate::gate::Kind::Partial,
         "{}",
         l.outcome.line
     );
-    assert!(!l.outcome.approved(), "{}", l.outcome.line);
+    assert_eq!(l.outcome.head(), HEAD, "about A, the head that passed");
+    assert!(
+        l.outcome.line.contains("is fenced")
+            && l.outcome.line.contains("the landing lock was lost"),
+        "{}",
+        l.outcome.line
+    );
+    let rec = crate::progress::read(&b, "alpha", 7)
+        .await
+        .unwrap()
+        .expect("B's record kept");
+    assert_eq!((rec.head.as_str(), rec.merge()), (other.as_str(), None));
 }
 
 /// r5's finding 5 on #252: a merged read for #8 at the asked head, answering the read of
@@ -2694,13 +2763,17 @@ impl crate::exec::Gh for WriteRefused {
 }
 
 /// r5 at 7c22d907 on #252 (finding 2, the last path): A passes the gate, the intent is
-/// replaced by B's during the merge request, GitHub shows B merged, and the merged
-/// record's write is refused. PARTIAL names B, not approved. The control, no replacement:
-/// PARTIAL at A, approved.
+/// replaced by B's during the merge request, GitHub shows B merged as MERGE, and writes
+/// are refused from the read back on. B's merge is never named with A's approval. A's
+/// request reported merged: under the fence (part c) the foreign write stops the landing
+/// at the read back, before GitHub's answer is used: PARTIAL at A, no merge commit,
+/// approved (A's own merge). A's request refused (HTTP 405), the read back showing B merged
+/// and the merged write refused (r5's case): PARTIAL naming B, not approved. The control, no
+/// replacement: PARTIAL at A with MERGE, approved.
 #[tokio::test]
 async fn a_refused_merged_write_after_a_replaced_intent_is_not_approved() {
     let other = "b".repeat(40);
-    for replaced in [true, false] {
+    for (replaced, refused) in [(true, false), (true, true), (false, false)] {
         let Some(h) = hub() else { return };
         let b = bus(&h).await;
         authored_and_reviewed(&b).await;
@@ -2712,29 +2785,71 @@ async fn a_refused_merged_write_after_a_replaced_intent_is_not_approved() {
         } else {
             fixture("pr-merged.json")
         };
+        let gh = merge_once_gh(|g| g.once("pulls/7", &shown));
+        if refused {
+            put_first(
+                &gh,
+                FakeGh::default().fail(
+                    "pulls/7/merge-async",
+                    "gh: Pull Request is not mergeable (HTTP 405)",
+                ),
+            );
+        }
         let gh = WriteRefused {
-            gh: merge_once_gh(|g| g.once("pulls/7", &shown)),
+            gh,
             bus: bus(&h).await,
             url: h.url.clone(),
             other: replaced.then(|| other.clone()),
             step: Default::default(),
         };
-        let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default())
-            .await
-            .unwrap();
-        assert_eq!(
-            gh.step.load(std::sync::atomic::Ordering::SeqCst),
-            2,
-            "the race ran"
+        let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default()).await;
+        let case = format!("replaced {replaced}, refused {refused}: {r:?}");
+        assert!(
+            gh.step.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "{case}"
         );
-        let want = if replaced { other.as_str() } else { HEAD };
-        assert_eq!(
-            (l.outcome.kind(), l.outcome.head(), l.outcome.merge_commit()),
-            (crate::gate::Kind::Partial, want, Some(MERGE)),
-            "replaced {replaced}: {}",
-            l.outcome.line
-        );
-        assert_eq!(l.outcome.approved(), !replaced, "{}", l.outcome.line);
+        match (replaced, refused) {
+            (true, true) => {
+                let o = &r.as_ref().unwrap().outcome;
+                assert_eq!(
+                    (o.kind(), o.head(), o.merge_commit(), o.approved()),
+                    (
+                        crate::gate::Kind::Partial,
+                        other.as_str(),
+                        Some(MERGE),
+                        false
+                    ),
+                    "{case}"
+                );
+            }
+            (true, false) => {
+                let o = &r.as_ref().unwrap().outcome;
+                assert_eq!(
+                    (o.kind(), o.head(), o.merge_commit(), o.approved()),
+                    (crate::gate::Kind::Partial, HEAD, None, true),
+                    "{case}"
+                );
+            }
+            (false, _) => {
+                let o = &r.as_ref().unwrap().outcome;
+                assert_eq!(
+                    (o.kind(), o.head(), o.merge_commit(), o.approved()),
+                    (crate::gate::Kind::Partial, HEAD, Some(MERGE), true),
+                    "{case}"
+                );
+            }
+        }
+        if replaced {
+            let rec = crate::progress::read(&b, "alpha", 7)
+                .await
+                .unwrap()
+                .expect("B's record kept");
+            assert_eq!(
+                (rec.head.as_str(), rec.merge()),
+                (other.as_str(), None),
+                "{case}"
+            );
+        }
     }
 }
 
@@ -2763,7 +2878,7 @@ async fn land_reuses_approval_after_interruption_before_put() {
     put_first(
         &gh,
         FakeGh::default().once(
-            "--paginate -- repos/hhenson/alpha/pulls/7/reviews",
+            "--include -- repos/hhenson/alpha/pulls/7/reviews",
             &foreign.to_string(),
         ),
     );

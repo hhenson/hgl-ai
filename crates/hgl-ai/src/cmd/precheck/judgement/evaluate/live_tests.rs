@@ -504,6 +504,52 @@ fn check_request(version: u64) -> CheckRequest {
 }
 
 #[tokio::test]
+async fn judgement_proves_scope_exit_only_for_a_complete_current_ready() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let req = check_request(seed(&b).await);
+    let s = settings();
+    let coordinator = Coordinator::for_test(models(&["terra"]), false, FakeRunner::new());
+    let unmatched = json!({"files": [{
+        "filename": "README.md", "additions": 1, "deletions": 0,
+        "patch": "@@ -0,0 +1 @@\n+document behavior"
+    }]})
+    .to_string();
+
+    let gh = ReadOnly(ScriptedGh {
+        comparison: Some(unmatched.clone()),
+        ..Default::default()
+    });
+    assert!(
+        matches!(coordinator.check(&gh, &b, &s, req.clone()).await.unwrap(),
+        JudgementResult::Finished(result)
+            if result.checked_rules.contains("PC-10") && result.findings.is_empty())
+    );
+    let mut edited = req.clone();
+    edited.ready_digest = "0".repeat(64);
+    assert!(
+        matches!(coordinator.check(&gh, &b, &s, edited).await.unwrap(),
+        JudgementResult::Finished(result) if result.checked_rules.is_empty())
+    );
+
+    let incomplete = ReadOnly(ScriptedGh {
+        comparison: Some(unmatched),
+        pr_base: Some((MAIN_SHA, 2)),
+        ..Default::default()
+    });
+    assert!(
+        matches!(coordinator.check(&incomplete, &b, &s, req).await.unwrap(),
+        JudgementResult::Finished(result) if result.checked_rules.is_empty())
+    );
+    assert!(
+        b.state_keys("precheck.judgement.")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn judgement_uses_current_main_when_pr_base_and_count_lag() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
@@ -516,7 +562,7 @@ async fn judgement_uses_current_main_when_pr_base_and_count_lag() {
     let enforcing = Coordinator::for_test(models(&["terra"]), false, FakeRunner::new());
     assert!(
         matches!(enforcing.check(&gh, &b, &s, req.clone()).await.unwrap(),
-        JudgementResult::Finished(f) if f.contains_key("PC-10"))
+        JudgementResult::Finished(f) if f.findings.contains_key("PC-10") && f.checked_rules.contains("PC-10"))
     );
 
     let shadow = Coordinator::for_test(models(&["hydrogen"]), true, FakeRunner::new());
@@ -610,7 +656,7 @@ async fn shadow_request_survives_restart_and_only_enforcing_runs_return_findings
     let req = check_request(version);
     let producer = Coordinator::for_test(models(&["terra", "hydrogen"]), true, FakeRunner::new());
     assert!(
-        matches!(producer.check(&gh,&b,&s,req.clone()).await.unwrap(),JudgementResult::Finished(f) if f.is_empty())
+        matches!(producer.check(&gh,&b,&s,req.clone()).await.unwrap(),JudgementResult::Finished(f) if f.findings.is_empty() && f.checked_rules.is_empty())
     );
     assert_eq!(gh.0.reads.load(SeqCst), 0);
     let queue = b.state_get("precheck.shadow.17").await.unwrap().unwrap();
@@ -653,6 +699,6 @@ async fn shadow_request_survives_restart_and_only_enforcing_runs_return_findings
     assert!(b.state_get("precheck.shadow.17").await.unwrap().is_none());
     let enforcing = Coordinator::for_test(models(&["terra"]), false, FakeRunner::new());
     assert!(
-        matches!(enforcing.check(&gh,&b,&s,req).await.unwrap(),JudgementResult::Finished(f) if f.contains_key("PC-10"))
+        matches!(enforcing.check(&gh,&b,&s,req).await.unwrap(),JudgementResult::Finished(f) if f.findings.contains_key("PC-10") && f.checked_rules.contains("PC-10"))
     );
 }

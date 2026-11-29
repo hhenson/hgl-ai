@@ -356,9 +356,17 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
   "model": "claude-opus-5-5",
   "verdict": "clean",
   "evidence": "Merged onto main. 34 programs: 21 accept, 13 reject ...",
-  "limitations": "Linux C++ target only."
+  "limitations": "Linux C++ target only.",
+  "findings": [{"rule": "PC-12"}],
+  "disputes": {"PC-10": "false-positive"}
 }
 ```
+
+  `findings` and `disputes` are optional. In each finding, `rule` is an
+  existing pre-check ID that should have caught it. Omit `rule` for an
+  uncovered finding. Mark every disputed ID `upheld` or `false-positive`.
+  On tier 1, the controller sends the same receipt to the controller inbox
+  with the screened head and main and the dispute decisions.
 
   `verdict` is `clean` or `findings`. `family` is the model's vendor family
   (`claude`, `gpt`, `gemini`); the controller checks it against the author's.
@@ -399,7 +407,7 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
 | `backlog` | coordinator service | Open issues by label and the claimable queue (docs/owner.md §3). Every 15 min. |
 | `tasks` | coordinator service | The last note about each task with a worktree: rows `REPO ISSUE KIND SENDER RECIPIENT AT`, tab-separated, sorted; then `# tree HOST SEAT REPO ISSUE implement\|review CREATED KIND SENDER RECIPIENT AT` per worktree (no path; the newest note about the task that the seat sent or got, or that went to `all`; `-` with none). Read from the notes stream every 10 s; written when it changes. |
 | `decisions.log` | controller, console | The controller's decision log (OWN-8): newest 2000 lines. |
-| `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","notes_at","task","updated_at"}`. The optional `task` saves the resolved task for landed notes and retries. The landing lock fences every write from before the merge call until the record is deleted after the last step. |
+| `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","by","sent","uuid","branch","pins","notes_at","landed_body","task","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, every write fenced (below), by the intent's state table only (crates/gh/src/intent.rs); deleted when every step is done. |
 | `landing.<repo>.e` | the landing lock | The epoch: JSON `{"holder","at","generation","locks"}`, written when the lock is taken; its sequence is the holder's fence token. Never a record; scans skip it. |
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
 | `botreq.<digest>` | controller | A bot request intent (repository, PR and head), saved before posting and removed after the decision log is recorded. The bot loop retries intents independently of the PR table. |
@@ -512,11 +520,72 @@ held lock, or a pin merge recorded since the first scan, is `WAIT`, the source `
 read point and the merge request cannot be excluded; the third read point then blocks with
 everything kept.
 
+The record's states (crates/gh/src/intent.rs, the table on hgl-ai#123): none; an
+intent, new (written by this attempt, no request of it may be in); an intent, sent (a
+request got no answer or was accepted; never cleared), with `uuid` only when its first
+request was accepted, recorded before it is polled; merged. `by` is its owner,
+`controller` or `coordinator` (a record without it is the controller's); only the owner
+sends the merge request, writes the merge and runs the steps after it. The controller
+takes over the coordinator's intent at the head it lands (`by` only) on entry, before its
+gate; a takeover not written stops it. Never the reverse. Another lander's merged landing
+is `BLOCKED` before any GitHub call; a merge with no record and no `landed.log` line is
+adopted by the controller's commands only. Only a 4xx answer read to the merge request is
+a refusal, its status as `gh` reports GitHub's; a success that says `failed` with an id is
+accepted as that id and polled; only HTTP 409 naming this head adopts a
+pending request, and only as pending (its poll gives its result). EOF, a timeout, 5xx or
+an unclear status makes the intent sent; a queued request is not a failure. A refusal
+deletes the intent only when it is this attempt's and not sent, or when GitHub failed the
+very request it records; an intent from an earlier attempt, or one whose earlier request
+got no answer, is kept. Refused credentials and a rate limit (HTTP 429 included), on the
+request or its poll, go to the caller with the intent kept. An intent at a pull request
+merged otherwise or closed, with nothing claimed, or open at another head, is obsolete:
+any lander deletes it, on entry or after the request. A pull request read without
+`state`, `merged`, `base.ref` or `head.sha`, or merged and not closed, is a failed read,
+never evidence; so is a comparison without its `files` list.
+
+Every record write is fenced by the landing lock (above): a record changed by another
+holder stops the attempt, the record as it is. A record the hub's claims disagree with, or
+one that cannot be read, is never deleted or rewritten by a tool. Every GitHub call a
+landing makes under its lock, reads included, comes after the lease is confirmed and the
+hold read (crates/gh/src/guard.rs); a hold raised or a lease lost after that check does not
+stop the one call that follows. A paginated read is one call per page, each checked; a next page that cannot be followed
+(another origin, no cursor, a cursor already read) fails the read. The
+pin sync's and a dry run's reads are hold-checked the same way. The hold is read again
+right before the intent is written. A call the check stops is a failed read, so the result is
+`PARTIAL` when a merge is evidenced and `HOLD` otherwise; an approved gate's HOLD stays
+approved. A merge GitHub reported or showed as intended stays evidence through a failed
+read, a lost lease or a hold to the deadline: `PARTIAL`, naming a lost lock as such. A
+record change that fails (fenced, refused, unanswered) is the error at once; GitHub is not
+asked again over it. Hub writes are not held, since they
+record what GitHub answered (`sent`, `uuid`, the merge, a step). An intent read from the
+store is treated as sent. Row 2 (delete after a refusal) applies only to the intent this
+invocation wrote, after its own first request got a 4xx. Row 6 applies only when a poll of
+the recorded id said failed and the read after it shows the pull request open; a later
+request's answer naming that id is not a poll. A pin source's intent owes the pins (`pins`,
+from configuration, whatever the command). `PINS` is marked only on evidence read from
+GitHub: the wrapper's `main` pins the repository at the record's merge or a descendant.
+A record is retired only when it says it may go: a valid Merged record (a head and a merge
+of 40 hex digits), every step done, and `PINS` when it owes the pins. Configuration
+requires lower-case repository names. Commands use the lower-case name for records,
+locks and pins. `gh land --no-pins` and `gh merge-if-clean` on a pin source
+keep the record and report "pins owed", which is not a failure. `gh pins sync`, once the pins are
+current or landed, takes each such repository's lock in turn (each once), marks `PINS` on
+the evidence and retires the record; `gh land` does the same through it. It marks or
+retires only the controller's valid Merged records with every step done whose merge
+`landed.log` does not contradict; one marked before a crash is retired. The evidence is
+read at one commit of the wrapper's `main`, and every commit must be a full id. A failure
+stops the sync at once. The pin branch moves only by fast-forward; one that does not is
+refused, not overwritten. A retry reuses the branch only if its tip has the exact `main` commit
+as its sole parent and its root tree matches the tree built from `main` and the desired
+gitlinks. The scan takes no
+intent over and skips another lander's merged landing whose recorded `branch` is not a pin
+branch.
+
 Each step after the merge (`landed.log`, `main`, the `landed` notes, the comment;
 then, for `gh land`, the pins) is recorded in `landing.<repo>.<pr>` as it is done.
 The same command run again finds the pull request merged and does only the steps
-not done: no second `landed.log` line, the notes with their first `created_at`, no
-second comment. It reports success only when all are done. A step after the merge
+not done: no second `landed.log` line, the notes with their first `created_at` and body
+(recorded before the first is sent), no second comment. It reports success only when all are done. A step after the merge
 that fails (pins that did not land, a GitHub error, a failed hub write, a lost landing
 lock) gives `PARTIAL` (exit 3): the merge commit, the steps not done, the error, and
 "run the same command again to finish"; the record is kept. Without `--json` the

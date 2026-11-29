@@ -552,6 +552,8 @@ fn pins_current_gh(n: u64, merge: &str) -> FakeGh {
         .on("hgl-project/contents/hgl-compiler", &sub('c'))
         .on("hgl-project/contents/hgl_spec", &sub('5'))
         .on("hgl-project/contents/hgl_core", &sub('6'))
+        // The compiler's pin is a descendant of any merge a test lands (`PINS` evidence).
+        .on("hgl-compiler/compare/", "{\"status\":\"ahead\"}")
 }
 
 /// `gh` for [`a_pin_landing_finished_by_another_sync_is_done`]: at the first call matching
@@ -623,6 +625,8 @@ mod buildwatch;
 mod gate;
 #[path = "tests/live/intake.rs"]
 mod intake;
+#[path = "tests/live/intent.rs"]
+mod intent;
 #[path = "tests/live/landing.rs"]
 mod landing;
 #[path = "tests/live/lock.rs"]
