@@ -341,11 +341,10 @@ async fn a_note_that_fails_five_times_is_dead_lettered() {
     })
     .await;
     let events = h.bus.events(a);
-    assert_eq!(
-        events.iter().filter(|e| **e == nak).count(),
-        4,
-        "{events:?}"
-    );
+    // Shutdown can catch the next redelivery in an in-flight fetch. Handing it
+    // back adds one NAK without adding a failed turn or changing the threshold.
+    let naks = events.iter().filter(|e| **e == nak).count();
+    assert!((4..=5).contains(&naks), "{events:?}");
     assert_eq!(h.calls("codex").len(), 5);
     // The note is terminated first, then the dead letter is sent: wait for it.
     eventually("the dead letter", || {

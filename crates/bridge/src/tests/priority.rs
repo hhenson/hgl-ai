@@ -231,3 +231,297 @@ fn high_priority_is_visible_in_bridge_headers() {
     n.priority = hgl_ai_proto::NotePriority::High;
     assert!(crate::describe_note(4, &n).contains(" priority=high "));
 }
+
+/// Hold a real JetStream delivery inside a fetch until the test releases it.
+struct GatedInbox {
+    inner: hgl_ai_bus::Inbox,
+    calls: usize,
+    acquired: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl crate::InboxApi for GatedInbox {
+    type Delivery = hgl_ai_bus::Delivery;
+
+    fn startup_pending(&self) -> usize {
+        self.inner.startup_pending()
+    }
+    fn startup_time_left(&self) -> Duration {
+        self.inner.startup_time_left()
+    }
+
+    async fn fetch(
+        &mut self,
+        max: usize,
+        wait: Duration,
+    ) -> hgl_ai_bus::Result<Vec<Self::Delivery>> {
+        // One note per pull makes the first handoff and the blocked second pull deterministic.
+        let ds = self.inner.fetch(max.min(1), wait).await?;
+        if !ds.is_empty() {
+            self.calls += 1;
+        }
+        if self.calls == 2 && !ds.is_empty() {
+            self.acquired.notify_one();
+            self.release.notified().await;
+        }
+        Ok(ds)
+    }
+}
+
+struct LiveHub {
+    child: std::process::Child,
+    _dir: tempfile::TempDir,
+    url: String,
+    token: String,
+}
+
+impl LiveHub {
+    fn start() -> Option<Self> {
+        let Some(bin) = std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|p| p.join("nats-server"))
+            .find(|p| p.is_file())
+        else {
+            eprintln!("skipped: nats-server is not on PATH");
+            return None;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let token = format!("wake{}", std::process::id());
+        let child = std::process::Command::new(bin)
+            .args(["-js", "-a", "127.0.0.1", "-p", "-1", "--auth", &token])
+            .arg("-sd")
+            .arg(dir.path().join("store"))
+            .arg("--ports_file_dir")
+            .arg(dir.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let ports = dir.path().join(format!("nats-server_{}.ports", child.id()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let url = loop {
+            let found = std::fs::read_to_string(&ports)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v["nats"][0].as_str().map(str::to_owned));
+            if let Some(url) = found {
+                break url;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "nats-server did not report its port"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        Some(Self {
+            child,
+            _dir: dir,
+            url,
+            token,
+        })
+    }
+}
+
+impl Drop for LiveHub {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_wakeup_does_not_cancel_a_fetch_holding_a_closed_note() {
+    let Some(hub) = LiveHub::start() else { return };
+    let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
+        .await
+        .unwrap();
+    bus.provision().await.unwrap();
+    let seat = seat("r1");
+    let inbox = bus.inbox(&seat).await.unwrap();
+    let acquired = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let inbox = GatedInbox {
+        inner: inbox,
+        calls: 0,
+        acquired: acquired.clone(),
+        release: release.clone(),
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (sync_tx, sync_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stop, stopped) = watch::channel(false);
+    let mut review = note(Kind::Review, "r1", 7, "review");
+    review.head = Some("a".repeat(40));
+    bus.send(&review).await.unwrap();
+    let task = tokio::spawn(crate::fetch_inbox(
+        seat.clone(),
+        tx,
+        sync_rx,
+        stopped,
+        inbox,
+        8,
+        Duration::from_secs(30),
+    ));
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.note.kind, Kind::Review);
+    bus.send(&note(Kind::Closed, "r1", 7, "closed"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), acquired.notified())
+        .await
+        .expect("closed note acquired by the second fetch");
+    sync_tx.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err(),
+        "no catch-up marker while a fetch holds the ending"
+    );
+    release.notify_one();
+    let closed = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(closed.note.kind, Kind::Closed);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    first.ack().await.unwrap();
+    closed.ack().await.unwrap();
+    stop.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_fetch_returns_held_delivery_when_receiver_disappears() {
+    let Some(hub) = LiveHub::start() else { return };
+    let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
+        .await
+        .unwrap();
+    bus.provision().await.unwrap();
+    let seat = seat("r1");
+    let inbox = bus.inbox(&seat).await.unwrap();
+    let acquired = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let inbox = GatedInbox {
+        inner: inbox,
+        calls: 0,
+        acquired: acquired.clone(),
+        release: release.clone(),
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (_sync_tx, sync_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_stop, stopped) = watch::channel(false);
+    bus.send(&note(Kind::Note, "r1", 7, "first")).await.unwrap();
+    let task = tokio::spawn(crate::fetch_inbox(
+        seat.clone(),
+        tx,
+        sync_rx,
+        stopped,
+        inbox,
+        8,
+        Duration::from_secs(30),
+    ));
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    first.ack().await.unwrap();
+    bus.send(&note(Kind::Closed, "r1", 7, "closed"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), acquired.notified())
+        .await
+        .expect("ending acquired");
+    drop(rx);
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut inbox = bus.inbox(&seat).await.unwrap();
+    let again = inbox.fetch(1, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].note.kind, Kind::Closed);
+    assert!(again[0].delivered > 1, "the held delivery was NAKed");
+    again[0].ack().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_shutdown_waits_for_inflight_fetch_and_hands_back_its_delivery() {
+    let Some(hub) = LiveHub::start() else { return };
+    let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
+        .await
+        .unwrap();
+    bus.provision().await.unwrap();
+    let seat = seat("r1");
+    let inbox = bus.inbox(&seat).await.unwrap();
+    let acquired = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let inbox = GatedInbox {
+        inner: inbox,
+        calls: 0,
+        acquired: acquired.clone(),
+        release: release.clone(),
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (_sync_tx, sync_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stop, stopped) = watch::channel(false);
+    bus.send(&note(Kind::Note, "r1", 7, "first")).await.unwrap();
+    let task = tokio::spawn(crate::fetch_inbox(
+        seat.clone(),
+        tx,
+        sync_rx,
+        stopped,
+        inbox,
+        8,
+        Duration::from_secs(30),
+    ));
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    first.ack().await.unwrap();
+    bus.send(&note(Kind::Closed, "r1", 7, "closed"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), acquired.notified())
+        .await
+        .expect("ending acquired");
+    stop.send_replace(true);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !task.is_finished(),
+        "shutdown must not cancel the in-flight fetch"
+    );
+    release.notify_one();
+    let closed = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(closed.note.kind, Kind::Closed);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    closed.nak(Duration::ZERO).await.unwrap();
+    let mut inbox = bus.inbox(&seat).await.unwrap();
+    let again = inbox.fetch(1, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].note.kind, Kind::Closed);
+    again[0].ack().await.unwrap();
+}
