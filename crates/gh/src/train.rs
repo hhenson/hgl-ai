@@ -1655,7 +1655,7 @@ pub async fn status<G: crate::exec::Gh>(
             } else {
                 ""
             },
-            result.outcome.line
+            result.outcome.kind().word()
         ));
     }
     Ok(lines)

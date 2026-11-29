@@ -404,6 +404,17 @@ fn bot_error(e: hgl_ai_gh::Error) -> anyhow::Error {
     }
 }
 
+// Train errors may contain untrusted GitHub bodies, branch names, or logs.
+fn train_error(e: hgl_ai_gh::Error) -> anyhow::Error {
+    match e {
+        hgl_ai_gh::Error::Bus(b) => b.into(),
+        hgl_ai_gh::Error::Locked(_) | hgl_ai_gh::Error::LeaseLost(_) => {
+            NotReady("train deferred; check its status".into()).into()
+        }
+        _ => anyhow::anyhow!("train operation failed; check the gate and repository state"),
+    }
+}
+
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     use hgl_ai_gh::tasks::inbox_watch;
 
@@ -665,7 +676,7 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     } else {
                         hgl_ai_gh::train::step(&gh, &s, &bus, &repo, &url, false).await
                     }
-                    .map_err(lift)?;
+                    .map_err(train_error)?;
                     if lines.is_empty() {
                         println!("{repo}: train is empty");
                     }
@@ -676,7 +687,7 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 Some(TrainCmd::Status { repo }) => {
                     let lines = hgl_ai_gh::train::status(&ReadOnly(gh), &s, &bus, &repo)
                         .await
-                        .map_err(lift)?;
+                        .map_err(train_error)?;
                     if lines.is_empty() {
                         println!("{repo}: train is empty");
                     }
@@ -687,7 +698,7 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 Some(TrainCmd::Drop { repo, pr, dry_run }) => {
                     if !hgl_ai_gh::train::drop_car(&bus, &repo, pr, dry_run)
                         .await
-                        .map_err(lift)?
+                        .map_err(train_error)?
                     {
                         return Err(NotReady(format!("{repo}#{pr} is not in the train")).into());
                     }
@@ -901,6 +912,17 @@ fn formula(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn train_error_does_not_echo_untrusted_command_or_log() {
+        let error = hgl_ai_gh::Error::Command {
+            args: "branch-secret".into(),
+            msg: "log-secret\nother-secret".into(),
+        };
+        let shown = train_error(error).to_string();
+        assert!(!shown.contains("secret"));
+        assert!(shown.len() < 200);
+    }
 
     /// hgl-ai#133: a `PARTIAL` at the command line keeps the lines of the steps done.
     #[test]
