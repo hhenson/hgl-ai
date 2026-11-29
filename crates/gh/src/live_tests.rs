@@ -516,9 +516,15 @@ impl crate::exec::Gh for Racing {
             && !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             let line = format!("20261128T000000Z hgl-project #{} {}", self.n, self.merge);
-            store::append_bounded(&self.bus, state::KEY_LANDED, &line, 100)
-                .await
-                .unwrap();
+            store::append_bounded(
+                &self.bus,
+                state::KEY_LANDED,
+                &line,
+                100,
+                state::LANDED_MAX_BYTES,
+            )
+            .await
+            .unwrap();
             crate::progress::delete(&self.bus, "hgl-project", self.n)
                 .await
                 .unwrap();
@@ -539,6 +545,8 @@ mod intake;
 mod landing;
 #[path = "tests/live/lock.rs"]
 mod lock;
+#[path = "tests/live/migrate.rs"]
+mod migrate;
 #[path = "tests/live/pins.rs"]
 mod pins;
 #[path = "tests/live/retarget.rs"]

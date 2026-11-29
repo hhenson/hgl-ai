@@ -248,6 +248,7 @@ async fn a_seat_another_hosts_bridge_serves_is_not_served() {
             runtime: Runtime::Codex,
             family: Family::Gpt,
             model: "gpt-6.1-sol".into(),
+            turn: None,
         }],
         memcap_gb: 64,
         work_root_free_gb: 500,

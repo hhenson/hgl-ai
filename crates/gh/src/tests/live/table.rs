@@ -24,13 +24,21 @@ async fn compare_and_set_writers() {
     );
     assert!(b.state_get("hold").await.unwrap().is_none());
     for i in 0..5 {
-        store::append_bounded(&b, "landed.log", &format!("line {i}"), 3)
+        store::append_bounded(&b, "landed.log", &format!("line {i}"), 3, 1000)
             .await
             .unwrap();
     }
     assert_eq!(
         b.state_get("landed.log").await.unwrap().unwrap().value,
         "line 2\nline 3\nline 4\n"
+    );
+    // The byte bound holds in the one write: never a value over it, even for a moment.
+    store::append_bounded(&b, "landed.log", "line 5", 3, 14)
+        .await
+        .unwrap();
+    assert_eq!(
+        b.state_get("landed.log").await.unwrap().unwrap().value,
+        "line 4\nline 5\n"
     );
 }
 

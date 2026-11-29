@@ -195,7 +195,8 @@ async fn a_lost_landing_lock_stops_the_landing() {
     }
     assert!(a.state_get(state::KEY_LANDED).await.unwrap().is_none());
     assert!(a.state_get(state::KEY_MAIN).await.unwrap().is_none());
-    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+    // Only the merged pull request read (its title): no write to GitHub.
+    assert_eq!(gh.calls(), ["api repos/hhenson/alpha/pulls/7"]);
     held.release().await;
     // The release of a lost lock leaves the new holder's lease alone.
     locked(LandLock::acquire(&a, "alpha", "build-1", Duration::ZERO).await);

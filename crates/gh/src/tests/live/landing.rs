@@ -155,8 +155,10 @@ async fn a_landing_cut_off_after_the_merge_is_finished_by_its_retry() {
     assert_eq!(posts(&gh, "pulls/7/merge-async"), 1, "not merged again");
     let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
     assert_eq!(log.lines().count(), 1, "{log}");
+    // With the merged pull request's own title.
     assert!(
-        log.trim_end().ends_with(&format!("alpha #7 {MERGE}")),
+        log.trim_end()
+            .ends_with(&format!("alpha #7 {MERGE} Format patterns through helpers")),
         "{log}"
     );
     let main = b.state_get(state::KEY_MAIN).await.unwrap().unwrap().value;
