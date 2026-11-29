@@ -1,11 +1,12 @@
 //! Recipes and run summaries on the hub (`HGL_BUILD`), the files a run leaves in its log
 //! directory, and build receipts.
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{
-    BuildJob, Summary, VerdictValue, VerdictWord, recipe_key, run_key, verdict_key, verdict_prefix,
+    BuildJob, Summary, TRAIN_BUILD_PREFIX, VerdictValue, VerdictWord, recipe_key, run_key,
+    train_build_prefix, verdict_key, verdict_prefix,
 };
 use hgl_ai_proto::{Kind, Note, Seat};
 
@@ -232,7 +233,7 @@ pub async fn verdict_put(
 
 /// Whether pull request `repo#pr` is merged or closed, as GitHub says (BUILD-15): `Err`
 /// when that could not be told (GitHub unreachable, a `hold`, no such pull request).
-/// Verdict keys are purged on this fact only, never on a note's word.
+/// Cleanup on closure requires this fact, even when prompted by a note.
 pub type PrEnded = std::sync::Arc<
     dyn Fn(
             String,
@@ -246,13 +247,34 @@ pub type PrEnded = std::sync::Arc<
 /// The pull request a verdict key belongs to: `verdict.<repo>.<pr>.<name>.<pair>` read from
 /// the right, since a repository's name may hold dots.
 pub fn verdict_pr(key: &str) -> Option<(String, u64)> {
-    let rest = key.strip_prefix("verdict.")?;
-    let mut w = rest.rsplitn(4, '.');
-    let (_pair, _name, pr, repo) = (w.next()?, w.next()?, w.next()?, w.next()?);
+    let (slot, _pair) = key.strip_prefix("verdict.")?.rsplit_once('.')?;
+    slot_pr(slot)
+}
+
+/// Both key formats use `<repo>.<pr>.<name>`; only the repo may contain dots.
+fn slot_pr(slot: &str) -> Option<(String, u64)> {
+    let (owner, _name) = slot.rsplit_once('.')?;
+    let (repo, pr) = owner.rsplit_once('.')?;
     Some((repo.to_string(), pr.parse().ok()?))
 }
 
-/// Delete every verdict key of `repo#pr`, if GitHub says it is merged or closed. Returns
+type TrainRequests = BTreeMap<(String, u64), Vec<(String, u64)>>;
+
+/// Snapshot the current slot revisions before asking GitHub. A reopened PR can replace a
+/// request while the builder is checking its state.
+async fn train_requests(bus: &Bus, prefix: &str) -> Result<TrainRequests, StoreError> {
+    let mut requests = TrainRequests::new();
+    for key in bus.state_keys(prefix).await? {
+        if let Some(pr) = key.strip_prefix(TRAIN_BUILD_PREFIX).and_then(slot_pr)
+            && let Some(entry) = bus.state_get(&key).await?
+        {
+            requests.entry(pr).or_default().push((key, entry.revision));
+        }
+    }
+    Ok(requests)
+}
+
+/// Delete every verdict and train request of `repo#pr` if GitHub says it ended. Returns
 /// how many went; `Ok(None)` when it is open or that could not be told (nothing went).
 pub async fn verdicts_purge(
     bus: &Bus,
@@ -260,28 +282,57 @@ pub async fn verdicts_purge(
     repo: &str,
     pr: u64,
 ) -> Result<Option<usize>, StoreError> {
+    let slots = train_requests(bus, &train_build_prefix(repo, pr))
+        .await?
+        .remove(&(repo.to_owned(), pr))
+        .unwrap_or_default();
+    purge_if_ended(bus, ended, repo, pr, slots).await
+}
+
+async fn purge_if_ended(
+    bus: &Bus,
+    ended: &PrEnded,
+    repo: &str,
+    pr: u64,
+    slots: Vec<(String, u64)>,
+) -> Result<Option<usize>, StoreError> {
     match ended(repo.to_string(), pr).await {
         Ok(true) => {}
         Ok(false) => return Ok(None),
-        Err(e) => {
-            tracing::info!("{repo} #{pr}: its state not read ({e}); its verdicts kept");
+        Err(_) => {
+            tracing::info!("{repo} #{pr}: GitHub state unavailable; keeping build keys");
             return Ok(None);
         }
     }
-    let keys = bus.state_keys(&verdict_prefix(repo, pr)).await?;
-    let new_keys = bus.verdict_keys(&verdict_prefix(repo, pr)).await?;
+    let prefix = verdict_prefix(repo, pr);
+    // A dotted repository can start with this PR's entire prefix. Each verdict has
+    // at most two remaining components (name and pair, or just the legacy name).
+    let belongs = |k: &String| k[prefix.len()..].split('.').count() <= 2;
+    let mut keys = bus.state_keys(&prefix).await?;
+    keys.retain(belongs);
+    let mut new_keys = bus.verdict_keys(&prefix).await?;
+    new_keys.retain(belongs);
     for k in &keys {
         bus.state_del(k).await?;
     }
     for k in &new_keys {
         bus.verdict_del(k).await?;
     }
-    Ok(Some(keys.len() + new_keys.len()))
+    let mut removed = keys.len() + new_keys.len();
+    for (key, revision) in slots {
+        match bus.state_update(&key, "", revision).await {
+            Ok(_) => removed += 1,
+            Err(BusError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(Some(removed))
 }
 
 /// Sweep the verdict keys: those the hub wrote more than `max_age` seconds before `now`
 /// (Unix seconds, the hub's clock; never a requester's build id), and, with `ended`, those
-/// of pull requests GitHub reports merged or closed. Returns how many went.
+/// of pull requests GitHub reports merged or closed, including train requests for PRs
+/// with no verdict yet. Only verdicts age out. Returns how many keys went.
 pub async fn verdicts_sweep(
     bus: &Bus,
     now: i64,
@@ -289,7 +340,11 @@ pub async fn verdicts_sweep(
     ended: Option<&PrEnded>,
 ) -> Result<usize, StoreError> {
     let mut n = 0;
-    let mut prs = std::collections::BTreeSet::new();
+    let mut prs = if ended.is_some() {
+        train_requests(bus, TRAIN_BUILD_PREFIX).await?
+    } else {
+        BTreeMap::new()
+    };
     for k in bus.state_keys("verdict.").await? {
         let Some(e) = bus.state_get(&k).await? else {
             continue;
@@ -298,7 +353,7 @@ pub async fn verdicts_sweep(
             bus.state_del(&k).await?;
             n += 1;
         } else if let Some(p) = verdict_pr(&k) {
-            prs.insert(p);
+            prs.entry(p).or_default();
         }
     }
     for k in bus.verdict_keys("verdict.").await? {
@@ -309,12 +364,14 @@ pub async fn verdicts_sweep(
             bus.verdict_del(&k).await?;
             n += 1;
         } else if let Some(p) = verdict_pr(&k) {
-            prs.insert(p);
+            prs.entry(p).or_default();
         }
     }
     if let Some(ended) = ended {
-        for (repo, pr) in prs {
-            n += verdicts_purge(bus, ended, &repo, pr).await?.unwrap_or(0);
+        for ((repo, pr), slots) in prs {
+            n += purge_if_ended(bus, ended, &repo, pr, slots)
+                .await?
+                .unwrap_or(0);
         }
     }
     Ok(n)
