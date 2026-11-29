@@ -1,4 +1,4 @@
-//! Finite KV queries through ephemeral pull consumers.
+//! Finite KV queries using each account layout's read grants.
 
 use async_nats::jetstream::{
     self,
@@ -14,32 +14,31 @@ pub(crate) async fn keys(
     store: &kv::Store,
     keep: impl Fn(&str) -> bool,
 ) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    let read = read(bus, store, ">", DeliverPolicy::LastPerSubject, true, |m| {
-        let key = m
-            .subject
-            .strip_prefix(&store.prefix)
-            .ok_or_else(|| nats("listing keys", format!("unexpected subject {}", m.subject)))?;
-        if is_put(m.headers.as_ref()) && keep(key) {
-            out.push(key.to_string());
-        }
-        Ok(())
-    })
-    .await;
-    match read {
-        Err(e) if bus.legacy_kv_pull_denied(&e) => {
-            out = legacy_keys(store, keep).await?;
-        }
-        other => other?,
-    }
+    let mut out = if bus.uses_local_nkey_api() {
+        keys_by_subject(store, keep).await?
+    } else {
+        let mut out = Vec::new();
+        read(bus, store, ">", DeliverPolicy::LastPerSubject, true, |m| {
+            let key = m
+                .subject
+                .strip_prefix(&store.prefix)
+                .ok_or_else(|| nats("listing keys", format!("unexpected subject {}", m.subject)))?;
+            if is_put(m.headers.as_ref()) && keep(key) {
+                out.push(key.to_string());
+            }
+            Ok(())
+        })
+        .await?;
+        out
+    };
     out.sort();
     out.dedup();
     Ok(out)
 }
 
-// Deployed single-account configurations only permit push consumers on KV streams.
-// The existing stream-info and get grants suffice to list keys during rollout.
-async fn legacy_keys(store: &kv::Store, keep: impl Fn(&str) -> bool) -> Result<Vec<String>> {
+// Deployed single-account NKey grants can predate KV pulls. Stream-info and get
+// already suffice to list keys on those hubs.
+async fn keys_by_subject(store: &kv::Store, keep: impl Fn(&str) -> bool) -> Result<Vec<String>> {
     let mut subjects = store
         .stream
         .info_with_subjects(format!("{}>", store.prefix))
