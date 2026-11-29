@@ -382,6 +382,124 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
 }
 
 #[tokio::test]
+async fn routing_replans_unsent_reviews_on_recovery() {
+    use hgl_ai_config::ReviewPool;
+    use hgl_ai_proto::{
+        Family, HostRecord, Note, Role, Runtime, SeatRecord, TaskKey, TreeRecord, utc_now_stamp,
+    };
+    use serde_json::json;
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    let author = Seat::new("w1").unwrap();
+    let removed = Seat::new("removed").unwrap();
+    let reviewer = Seat::new("r1").unwrap();
+    s.review_pools.insert(
+        "alpha".into(),
+        ReviewPool {
+            seats: vec![reviewer.clone()],
+            manual: false,
+        },
+    );
+    b.host_put(&HostRecord {
+        host: "test".into(),
+        seats: vec![SeatRecord {
+            seat: reviewer.clone(),
+            role: Role::Reviewer,
+            runtime: Runtime::Agy,
+            family: Family::Claude,
+            model: "test".into(),
+            turn: None,
+        }],
+        memcap_gb: 64,
+        work_root_free_gb: 200,
+        updated_at: utc_now_stamp(),
+        accounts_capable: false,
+    })
+    .await
+    .unwrap();
+    b.tree_put(&TreeRecord {
+        host: "test".into(),
+        seat: author.clone(),
+        task: TaskKey {
+            repo: "alpha".into(),
+            issue: 980,
+        },
+        review: false,
+        path: "tree".into(),
+        branch: Some("codex/q980-fix".into()),
+        created_at: utc_now_stamp(),
+        size_bytes: 0,
+        families: vec![Family::Gpt],
+        class: None,
+        class_seq: None,
+        seq: Some(1),
+        handoff_seq: Some(1),
+    })
+    .await
+    .unwrap();
+    let response = json!({"data": {
+        "rateLimit": {"cost": 1, "remaining": 1000, "resetAt": "2100-01-01T00:00:00Z"},
+        "r0": {"pullRequests": {"nodes": [{"number": 7, "headRefOid": HEAD, "headRefName": "codex/q980-fix", "baseRefName": "main"}]}}
+    }});
+    let infos = crate::table::parse_batch(
+        &response,
+        &s.repos,
+        &s.review_bot,
+        &s.note_authors,
+        &s.owner,
+        &utc_now_stamp(),
+    )
+    .unwrap()
+    .0;
+    let mut ready = Note::new(author, s.coord_seat.clone(), Kind::Ready, "Ready");
+    ready.repo = Some("alpha".into());
+    ready.issue = 980;
+    ready.head = Some(HEAD.into());
+    let gh = FakeGh::default();
+
+    for disabled in [false, true] {
+        if disabled {
+            s.review_pools.get_mut("alpha").unwrap().manual = true;
+        }
+        let seq = b.send(&ready).await.unwrap().seq;
+        b.state_put("coord.routing", &json!({
+            "after": seq - 1, "digest": [], "outbox": {
+                "seq": seq, "action": {"Review": {"pr": 7, "to": removed, "earlier": null, "url": ""}},
+                "line": "alpha#7 → review by removed"
+            }
+        }).to_string()).await.unwrap();
+        crate::routing::round(&gh, &s, &b, &infos).await.unwrap();
+        let notes = b
+            .read_notes(
+                &[removed.clone(), reviewer.clone(), s.controller.clone()],
+                seq,
+                10,
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        assert!(notes.iter().all(|n| n.note.recipient != removed));
+        if disabled {
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.note.kind == Kind::Ready && n.note.recipient == s.controller)
+            );
+        } else {
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.note.kind == Kind::Review && n.note.recipient == reviewer)
+            );
+            assert!(notes.iter().any(|n| n.note.body.contains("review by r1")));
+        }
+    }
+}
+
+#[tokio::test]
 async fn routing_recovers_retained_outputs_and_drains_a_disabled_pool() {
     use hgl_ai_proto::Note;
     use serde_json::{Value, json};

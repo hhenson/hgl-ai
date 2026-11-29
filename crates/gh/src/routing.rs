@@ -781,9 +781,22 @@ async fn run<G: Gh>(
             let (notes, _) = bus.read_page(inbox, seq, 1).await?;
             match notes.first().filter(|item| item.seq == seq) {
                 Some(item) => {
-                    execute(gh, settings, bus, lease, infos, item, pending)
-                        .await?
-                        .0
+                    if matches!(pending.action, Action::Review { .. }) {
+                        let facts = Facts::load(bus, settings, infos).await?;
+                        c.outbox = Some(Pending::new(item, facts.plan(&item.note)));
+                        c.save(bus, lease, &mut revision).await?;
+                    }
+                    execute(
+                        gh,
+                        settings,
+                        bus,
+                        lease,
+                        infos,
+                        item,
+                        c.outbox.as_ref().unwrap(),
+                    )
+                    .await?
+                    .0
                 }
                 None => {
                     tracing::warn!(seq, "routing source is no longer retained");
