@@ -79,16 +79,24 @@ Open decisions are issues in this repository.
 - **Review routing for hgl-ai.** The controller runs `hgl-ai gh tier REPO PR HEAD`,
   sets one of `tier-1`, `tier-2` or `tier-3` at or above the computed tier, and
   names the deciding paths in its routing comment. A Ready line can suggest a
-  tier. Anyone may add `risk-high`. Only the owner removes it.
+  tier. `gh land` and `gh merge-if-clean` recompute the minimum at the head
+  being landed and require a tier label at or above it. The highest label
+  governs. Anyone may add `risk-high` to raise the minimum to tier 3. Only the
+  owner's removal in GitHub's label history clears that minimum on the PR or
+  an associated issue.
 - **ROLE-10 — Current main.** A change lands only after its gates ran on the
   `main` it merges onto. When `main` moves, the next candidate is revalidated. A
   branch the gate brings up to date keeps its parent's bot review only where `main`
   moved in files it does not touch and in no global path; otherwise the review
   bot reviews the new head. Receipt carry requires the bot and checks to pass
   at the merge head.
-- **ROLE-11 — Independence.** A merge needs a clean review receipt (PROTO-19) for
-  its exact head whose model family differs from every family that worked on the
-  task (the families the bridges record in its implementor trees, `HGL_TREES`);
+- **ROLE-11 — Independence.** On hgl-ai, tier 1 requires a clean bot review at
+  the landing head and passing ROLE-20 checks. A clean receipt is optional.
+  Unresolved receipt findings at the landing head or the requested head block
+  the merge. A merge
+  at tier 2 or 3, or in another repository, needs a clean review receipt
+  (PROTO-19) at its exact head from a model family that did not work on the
+  task. The bridges record the authors' families in `HGL_TREES`.
   `gh land` and `gh merge-if-clean` enforce it unless `[github.gate.<repo>]
   review_receipt = false`. For hgl-ai a receipt carries from a first-parent
   ancestor when every intervening commit merges a commit reachable from `main`
@@ -104,9 +112,8 @@ Open decisions are issues in this repository.
   The proof uses each merge's first-parent `.gitattributes` and Git 2.43 or later.
   A pull request the tool makes (the wrapper's pins) has
   no author and needs none. An agent never reviews work it wrote, paired on or
-  coordinated. When no other family is available, nothing lands: same-family
-  review is never a fallback, and failover never moves a task to a family that
-  would leave it none (PROTO-17).
+  coordinated. When a receipt is required, the change waits for another family.
+  Failover preserves access to an independent family (PROTO-17).
 - **ROLE-20 — Checks.** The merge bypasses the rulesets, so `gh land` and
   `gh merge-if-clean` judge GitHub's checks (check runs and commit statuses) themselves.
   A merge needs: GitHub computed the pull request `mergeable`; no check failed; every
@@ -130,6 +137,21 @@ Open decisions are issues in this repository.
   follow-up issue (ROLE-13) unless it is P1; a P3 found in a focused re-review is filed
   too and does not hold the pull request (HPH 2026-11-29: "Agree to the review
   changes").
+- **Review record.** Each landing records the highest PR tier label (or `null`),
+  `batch` (or `null`), `rounds` (mirrored sendbacks), `reviewer_turns` (retained
+  receipts), `bot_rounds` (visible completed reviews), `ready_to_landed` (seconds
+  from the first mirrored Ready, or `null`), and `dropped` (left a batch).
+  Label a defect issue or fix PR `escaped` and reference the landed PR in its
+  title or body. Issues and fixes authored by the owner or a configured note
+  author count, including reverts. The controller's `status post` includes each
+  complete group of 25 recorded landings, by tier, and counts late escapes across
+  retained landings. Batch drop rate uses landings that joined or left a batch.
+- **Review tier adjustments (#195, O6).** A tier 1 escape moves its path to
+  tier 2. A security, landing, state or credentials escape from tier 1 or 2 adds
+  its path to `tier3_paths` immediately. Above one batch drop in three, reduce
+  batch size by one. Below one in ten for two reports, it may rise to five. If
+  tier 2 escapes per PR exceed tier 3's for two reports, pause batching and ask
+  the owner. Only the owner can approve a lower tier for a path.
 
 ## 3. Model assignment
 
@@ -188,8 +210,8 @@ bridge records the class with the task and names it in the prompt (PROTO-21). A 
 to a seat for a higher class in one step, `hgl-ai gh sendback REPO PR HEAD --class C --to
 SEAT` (ROLE-15); no `assign` follows.
 
-The gate's reviewer is never of the author's family (ROLE-11). The GitHub review bot is
-a GPT model, so for a change a GPT model wrote a Neon or Carbon receipt is the gate.
+When ROLE-11 requires a receipt, its reviewer is never of the author's family.
+A change a GPT model wrote needs a Neon or Carbon receipt in that case.
 
 - **ROLE-14 — Spread by subscription.** The table spreads work over the three
   subscriptions (GPT implements runtime work, Claude refactors and tooling, Gemini

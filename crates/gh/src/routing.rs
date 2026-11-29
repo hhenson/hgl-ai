@@ -298,7 +298,7 @@ fn forwarded_from(id: Option<&str>) -> Option<u64> {
 }
 
 /// A receipt's identity apart from its recipient, which a forward changes.
-fn original(n: &Note) -> u64 {
+pub(crate) fn original(n: &Note) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (&n.sender, &n.created_at, &n.repo, n.issue, &n.head, &n.body).hash(&mut h);
