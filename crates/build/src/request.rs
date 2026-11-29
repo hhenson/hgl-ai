@@ -77,12 +77,17 @@ pub async fn send(
     job: &BuildJob,
 ) -> Result<(), StoreError> {
     store::run_put(bus, &queued(job, b)).await?;
+    bus.send(&note(sender, b, job)?).await?;
+    Ok(())
+}
+
+/// The build envelope, also kept by the train until it has been published.
+pub fn note(sender: Seat, b: &BuilderRecord, job: &BuildJob) -> Result<Note, StoreError> {
     let body = serde_json::to_string(job).map_err(|e| StoreError::Other(e.to_string()))?;
     let mut n = Note::new(sender, b.inbox.clone(), Kind::Build, body);
     n.repo = Some(job.repo.clone());
     n.head = Some(job.head.clone());
     n.base = job.base.clone();
     n.issue = job.issue;
-    bus.send(&n).await?;
-    Ok(())
+    Ok(n)
 }
