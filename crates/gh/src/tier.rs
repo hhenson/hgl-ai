@@ -515,21 +515,29 @@ pub(crate) async fn label_ready<G: exec::Gh>(
             });
             let Some(label) = label else { return Ok(true) };
             if writes == TIER_LABELS.len() {
-                return Ok(false);
+                break;
             }
-            if add {
+            lock.confirm("writing Ready labels").await?;
+            let write = if add {
                 let body = serde_json::json!({"labels": [label]});
-                exec::write_json(gh, "POST", &labels_path, &body).await?;
+                exec::write_json(gh, "POST", &labels_path, &body).await
             } else {
-                exec::write(gh, "DELETE", &format!("{labels_path}/{label}"), &[]).await?;
-            }
+                exec::write(gh, "DELETE", &format!("{labels_path}/{label}"), &[]).await
+            };
+            write.map_err(|error| Error::ReadyTierWrite {
+                number,
+                rate_limited: matches!(error, Error::RateLimited(_)),
+            })?;
         }
-        Ok(false)
+        Err(Error::ReadyTierWrite {
+            number,
+            rate_limited: false,
+        })
     }
     .await;
     result.map_err(|e| match e {
         Error::RateLimited(_) => Error::RateLimited("applying Ready review tiers".into()),
-        Error::Hold(_) | Error::LeaseLost(_) | Error::Bus(_) => e,
+        Error::Hold(_) | Error::LeaseLost(_) | Error::Bus(_) | Error::ReadyTierWrite { .. } => e,
         _ => invalid(format!(
             "{repo}#{number}: could not verify or apply the Ready review tier"
         )),
