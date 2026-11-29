@@ -1,0 +1,372 @@
+use super::*;
+
+impl Bus {
+    /// Validate and publish a note to its subject ([`Note::subject`]) with its message id,
+    /// and wait for the hub's acknowledgement.
+    pub async fn send(&self, note: &Note) -> Result<SendReceipt> {
+        self.send_with_id(note, &note.msg_id()).await
+    }
+
+    /// Send a note keyed by its source event when the note contents alone are not unique.
+    pub async fn send_with_id(&self, note: &Note, msg_id: &str) -> Result<SendReceipt> {
+        self.publish_note(note, msg_id, None).await
+    }
+
+    /// The durable inbox of `seat`, created on first use (at provisioning for the screen).
+    /// Only broadcasts published from its creation onward are delivered.
+    pub async fn inbox(&self, seat: &Seat) -> Result<Inbox> {
+        self.inbox_with(seat, InboxOptions::default()).await
+    }
+
+    /// The shadow worker requires the configured controller filters and serial delivery.
+    pub async fn shadow_inbox(&self, controller: &Seat) -> Result<Inbox> {
+        let inbox = self.inbox(&Seat::screen()).await?;
+        let cfg = &inbox.consumer.cached_info().config;
+        if cfg.max_ack_pending != 1
+            || !cfg.filter_subjects.contains(&controller.subject())
+            || !cfg.filter_subjects.contains(&controller.owner_subject())
+            || shadow_start(cfg).is_none()
+        {
+            return Err(nats(
+                "opening the shadow inbox",
+                "provision the hub with github.screen_intake first",
+            ));
+        }
+        Ok(inbox)
+    }
+
+    /// The durable inbox of `seat` with explicit consumer settings. The consumer
+    /// is created, or updated to these settings if it exists. The screen's consumer
+    /// uses the settings installed by provisioning.
+    pub async fn inbox_with(&self, seat: &Seat, opts: InboxOptions) -> Result<Inbox> {
+        check_inbox_seat(seat)?;
+        let mut consumer = if seat.is_screen() {
+            self.js
+                .get_consumer_from_stream(seat.consumer(), STREAM_NOTES)
+                .await
+                .map_err(|e| nats("opening the screen inbox (provisioned by hgl-ai init)", e))?
+        } else {
+            self.create_inbox_consumer(seat, opts).await?
+        };
+        // After a hub restart, CREATE can report the reload time as `created`.
+        // INFO refreshes the cached creation time used to skip old broadcasts.
+        let info = consumer
+            .info()
+            .await
+            .map_err(|e| nats(&format!("reading the inbox of {seat}"), e))?;
+        let startup = startup::Startup::new(
+            info.num_ack_pending,
+            info.delivered.stream_sequence,
+            info.config.ack_wait,
+        );
+        Ok(Inbox {
+            seat: seat.clone(),
+            consumer,
+            client: self.client.clone(),
+            startup,
+        })
+    }
+
+    async fn create_inbox_consumer(
+        &self,
+        seat: &Seat,
+        opts: InboxOptions,
+    ) -> Result<jetstream::consumer::Consumer<pull::Config>> {
+        self.configure_inbox(seat, opts, None).await
+    }
+
+    /// The notes for `seats` from stream sequence `from` on, oldest first, at most `max`;
+    /// waits up to `wait` for the first when none is there. Read through an ephemeral
+    /// consumer without acknowledgements, so no inbox delivery is spent and nothing is
+    /// acknowledged (`note peek`, the merge gate's receipts). A message that is not a valid
+    /// note is skipped.
+    pub async fn read_notes(
+        &self,
+        seats: &[Seat],
+        from: u64,
+        max: usize,
+        wait: Duration,
+    ) -> Result<Vec<StreamNote>> {
+        let subjects = seats.iter().map(Seat::subject).collect();
+        Ok(self.read(subjects, from, max, wait, None, None).await?.0)
+    }
+
+    /// One page of a whole-history read: at most `max` messages for `seats` from stream
+    /// sequence `from` on, without waiting, and the sequence of the last message read
+    /// (`None`: there was none), so a reader goes on from after it whatever it skipped.
+    pub async fn read_page(
+        &self,
+        seats: &[Seat],
+        from: u64,
+        max: usize,
+    ) -> Result<(Vec<StreamNote>, Option<u64>)> {
+        let subjects = seats.iter().map(Seat::subject).collect();
+        self.read(subjects, from, max, Duration::ZERO, None, None)
+            .await
+    }
+
+    /// Read unicast history even for seats absent from the current configuration.
+    pub async fn read_note_history_page(
+        &self,
+        from: u64,
+        max: usize,
+    ) -> Result<(Vec<StreamNote>, Option<u64>)> {
+        self.read(
+            vec![format!("{SUBJECT_PREFIX}.*")],
+            from,
+            max,
+            Duration::ZERO,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// [`Bus::read_note_history_page`], with each note's `Nats-Msg-Id` (`None`: none).
+    pub async fn read_note_history_page_with_ids(
+        &self,
+        from: u64,
+        max: usize,
+    ) -> Result<(Vec<(StreamNote, Option<String>)>, Option<u64>)> {
+        self.read_ids(
+            vec![format!("{SUBJECT_PREFIX}.*")],
+            from,
+            max,
+            Duration::ZERO,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Recover a publish by its retained ID after the JetStream deduplication window.
+    /// A missing recipient searches all regular note subjects.
+    pub async fn retained_note(
+        &self,
+        recipient: Option<&Seat>,
+        mut from: u64,
+        msg_id: &str,
+    ) -> Result<Option<StreamNote>> {
+        let subject = recipient.map_or_else(|| format!("{SUBJECT_PREFIX}.*"), Seat::subject);
+        loop {
+            let (notes, last) = self
+                .read(
+                    vec![subject.clone()],
+                    from,
+                    READ_BATCH,
+                    Duration::ZERO,
+                    None,
+                    Some(msg_id),
+                )
+                .await?;
+            if let Some(note) = notes.into_iter().next() {
+                return Ok(Some(note));
+            }
+            let Some(last) = last else { return Ok(None) };
+            from = last + 1;
+        }
+    }
+
+    /// What `seat`'s inbox has not acknowledged, oldest first, without a delivery: the notes
+    /// after its acknowledgement floor (one acknowledged out of order may be among them).
+    /// Until the inbox is created, only unicast is eligible.
+    pub async fn peek(&self, seat: &Seat, max: usize, wait: Duration) -> Result<Vec<StreamNote>> {
+        check_inbox_seat(seat)?;
+        let stream = self
+            .js
+            .get_stream(STREAM_NOTES)
+            .await
+            .map_err(|e| missing(&format!("stream {STREAM_NOTES}"), e))?;
+        let mut subjects = vec![seat.subject(), seat.owner_subject(), seat.screen_subject()];
+        let (from, broadcast_start) = match stream.consumer_info(seat.consumer()).await {
+            Ok(i) => {
+                subjects.push(Seat::broadcast().subject());
+                (i.ack_floor.stream_sequence + 1, Some(i.created))
+            }
+            Err(e) if e.kind() == jetstream::context::ConsumerInfoErrorKind::NotFound => (1, None),
+            Err(e) => return Err(nats(&format!("reading the inbox of {seat}"), e)),
+        };
+        Ok(self
+            .read(subjects, from, max, wait, broadcast_start, None)
+            .await?
+            .0)
+    }
+}
+
+impl Inbox {
+    /// Deliveries already outstanding when this consumer was opened. They can be
+    /// temporarily invisible until their acknowledgement timers expire after a crash.
+    pub fn startup_pending(&self) -> usize {
+        self.startup.remaining()
+    }
+
+    /// Time remaining in the bounded startup window.
+    pub fn startup_time_left(&self) -> Duration {
+        self.startup.time_left()
+    }
+
+    pub fn seat(&self) -> &Seat {
+        &self.seat
+    }
+
+    /// Wait up to `wait` for at least one note; return at most `max`.
+    /// A zero `wait` returns what is pending without waiting; `Duration::MAX`
+    /// waits without end. A malformed message is terminated and logged, never
+    /// returned.
+    pub async fn fetch(&mut self, max: usize, wait: Duration) -> Result<Vec<Delivery>> {
+        let mut out = Vec::new();
+        if max == 0 {
+            return Ok(out);
+        }
+        // `None`: no deadline.
+        let deadline = Instant::now().checked_add(wait);
+        loop {
+            let remaining = match deadline {
+                Some(d) => d.saturating_duration_since(Instant::now()),
+                None => MAX_PULL,
+            };
+            if remaining < MIN_PULL {
+                break;
+            }
+            // Hold one pull request open until a note arrives; a larger batch would
+            // keep waiting for more after the first.
+            let batch = self
+                .consumer
+                .batch()
+                .max_messages(1)
+                .expires(remaining.min(MAX_PULL))
+                .messages()
+                .await
+                .map_err(|e| nats(&format!("waiting on the inbox of {}", self.seat), e))?;
+            self.take(batch, &mut out, false).await?;
+            if !out.is_empty() {
+                break;
+            }
+        }
+        // Then whatever else is pending, without waiting.
+        while out.len() < max {
+            let remaining = max - out.len();
+            let batch = self
+                .consumer
+                .fetch()
+                .max_messages(remaining)
+                .messages()
+                .await
+                .map_err(|e| nats(&format!("reading the inbox of {}", self.seat), e))?;
+            if self.take(batch, &mut out, true).await? < remaining {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    async fn take(
+        &mut self,
+        mut batch: pull::Batch,
+        out: &mut Vec<Delivery>,
+        nonblocking: bool,
+    ) -> Result<usize> {
+        let mut received = 0;
+        loop {
+            // A no-wait pull can otherwise wait forever for a reply from a lost hub.
+            // Bound only the next response, keeping any deliveries already accepted.
+            let next = if nonblocking {
+                match tokio::time::timeout(Duration::from_secs(1), batch.next()).await {
+                    Ok(next) => next,
+                    Err(_) => break,
+                }
+            } else {
+                batch.next().await
+            };
+            let Some(m) = next else { break };
+            let msg = match m {
+                Ok(msg) => msg,
+                // Keep what already arrived; the caller sees an error only when nothing did.
+                Err(e) if !out.is_empty() => {
+                    tracing::warn!(
+                        target: "hgl_ai_bus",
+                        seat = %self.seat, "inbox read stopped early: {e}"
+                    );
+                    break;
+                }
+                Err(e) => return Err(nats(&format!("reading the inbox of {}", self.seat), e)),
+            };
+            received += 1;
+            let startup_info = if self.startup.remaining() > 0 {
+                let info = msg
+                    .info()
+                    .map_err(|e| nats("reading message metadata", e))?;
+                Some((info.stream_sequence, info.delivered))
+            } else {
+                None
+            };
+            if let Some(d) = self.accept(msg).await? {
+                out.push(d);
+            }
+            if let Some((seq, delivered)) = startup_info {
+                self.startup.observe(seq, delivered);
+            }
+        }
+        Ok(received)
+    }
+}
+
+impl Delivery {
+    /// A delivery not bound to the hub, for tests of code that consumes deliveries.
+    /// Its `ack`, `nak`, `in_progress` and `term` succeed and do nothing.
+    pub fn detached(seq: u64, delivered: u64, note: Note) -> Delivery {
+        Delivery {
+            seq,
+            delivered,
+            note,
+            published_at: chrono::Utc::now(),
+            handle: None,
+        }
+    }
+
+    /// Acknowledge, and wait for the hub to confirm it.
+    pub async fn ack(&self) -> Result<()> {
+        match &self.handle {
+            Some(h) => h
+                .msg
+                .double_ack()
+                .await
+                .map_err(|e| nats(&format!("acknowledging note {}", self.seq), e)),
+            None => Ok(()),
+        }
+    }
+
+    /// Ask for redelivery after `delay` (zero: at once). Counts toward `max_deliver`.
+    pub async fn nak(&self, delay: Duration) -> Result<()> {
+        let kind = if delay.is_zero() {
+            AckKind::Nak(None)
+        } else {
+            AckKind::Nak(Some(delay))
+        };
+        self.signal(kind, "returning").await
+    }
+
+    /// Restart the `ack_wait` timer while work on the note continues (PROTO-8).
+    pub async fn in_progress(&self) -> Result<()> {
+        self.signal(AckKind::Progress, "extending").await
+    }
+
+    /// Stop redelivery without acknowledging (a note that can never be handled).
+    pub async fn term(&self) -> Result<()> {
+        self.signal(AckKind::Term, "terminating").await
+    }
+
+    async fn signal(&self, kind: AckKind, what: &str) -> Result<()> {
+        let Some(h) = &self.handle else { return Ok(()) };
+        let ctx = || format!("{what} note {}", self.seq);
+        h.msg.ack_with(kind).await.map_err(|e| nats(&ctx(), e))?;
+        // Bounded: a hub that does not answer must not hold the caller.
+        match tokio::time::timeout(SIGNAL_WAIT, h.client.flush()).await {
+            Ok(r) => r.map_err(|e| nats(&ctx(), e)),
+            Err(_) => Err(BusError::Nats(format!(
+                "{}: the hub did not answer within {SIGNAL_WAIT:?}",
+                ctx()
+            ))),
+        }
+    }
+}

@@ -120,16 +120,18 @@ pub async fn init(ctx: &Ctx) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
     let bus = connect(ctx).await?;
     let who = bus.who().to_string();
-    bus.provision().await.with_context(|| {
-        if who.ends_with("(admin)") || who == "shared token" {
-            "provisioning the hub".to_string()
-        } else {
-            format!(
-                "provisioning the hub as {who}: it takes an admin hub user, \
+    bus.provision_for(Default::default(), cfg.screen_controller()?.as_ref())
+        .await
+        .with_context(|| {
+            if who.ends_with("(admin)") || who == "shared token" {
+                "provisioning the hub".to_string()
+            } else {
+                format!(
+                    "provisioning the hub as {who}: it takes an admin hub user, \
                  `HGL_AI_HUB_CREDENTIAL=~/.config/hgl-ai/hub-users/<hub>-admin.cred hgl-ai init`"
-            )
-        }
-    })?;
+                )
+            }
+        })?;
     // What an upgrade must undo too, the same on every provisioning path (hgl-ai#173):
     // the viewer's tree consumers.
     for line in hgl_ai_install::hub::upgrade_cleanup(&cfg)

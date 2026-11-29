@@ -1,0 +1,252 @@
+use super::*;
+
+impl Bus {
+    /// Create the stream and buckets, or update them to match §3 (idempotent).
+    pub async fn provision(&self) -> Result<()> {
+        self.provision_with(ProvisionOptions::default()).await
+    }
+
+    /// [`Bus::provision`] with explicit settings.
+    pub async fn provision_with(&self, opts: ProvisionOptions) -> Result<()> {
+        self.provision_for(opts, None).await
+    }
+
+    /// Provision the hub and its optional shadow subscription in one pass.
+    pub async fn provision_for(
+        &self,
+        opts: ProvisionOptions,
+        screen_controller: Option<&Seat>,
+    ) -> Result<()> {
+        self.js
+            .create_or_update_stream(stream::Config {
+                name: STREAM_NOTES.to_string(),
+                description: Some("hgl-ai notes".to_string()),
+                subjects: vec![format!("{SUBJECT_PREFIX}.>")],
+                retention: stream::RetentionPolicy::Limits,
+                discard: stream::DiscardPolicy::Old,
+                storage: stream::StorageType::File,
+                max_age: NOTES_MAX_AGE,
+                duplicate_window: NOTES_DUPLICATE_WINDOW,
+                // Room for the headers on top of the largest payload.
+                max_message_size: (MAX_NOTE_BYTES + (64 << 10)) as i32,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| nats(&format!("provisioning stream {STREAM_NOTES}"), e))?;
+        self.provision_screen_inbox(screen_controller).await?;
+        self.js
+            .create_or_update_stream(stream::Config {
+                name: STREAM_OWNER.to_string(),
+                description: Some("hgl-ai owner channel".to_string()),
+                subjects: vec![format!("{OWNER_PREFIX}.>"), format!("{CONSOLE_PREFIX}.>")],
+                retention: stream::RetentionPolicy::Limits,
+                discard: stream::DiscardPolicy::Old,
+                storage: stream::StorageType::File,
+                duplicate_window: OWNER_DUPLICATE_WINDOW,
+                max_message_size: (MAX_NOTE_BYTES + (64 << 10)) as i32,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| nats(&format!("provisioning stream {STREAM_OWNER}"), e))?;
+        self.js
+            .create_or_update_stream(stream::Config {
+                name: STREAM_USAGE.to_string(),
+                description: Some("hgl-ai subscription usage history".to_string()),
+                subjects: vec![format!("{USAGE_PREFIX}.>")],
+                retention: stream::RetentionPolicy::Limits,
+                discard: stream::DiscardPolicy::Old,
+                storage: stream::StorageType::File,
+                max_age: USAGE_MAX_AGE,
+                duplicate_window: NOTES_DUPLICATE_WINDOW,
+                max_message_size: (MAX_VALUE_BYTES + (64 << 10)) as i32,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| nats(&format!("provisioning stream {STREAM_USAGE}"), e))?;
+        let buckets = [
+            (
+                KV_STATE,
+                "hgl-ai shared state",
+                stream::StorageType::File,
+                STATE_HISTORY,
+                Duration::ZERO,
+            ),
+            (
+                KV_HOSTS,
+                "hgl-ai live hosts",
+                stream::StorageType::Memory,
+                1,
+                HOSTS_TTL,
+            ),
+            (
+                KV_TREES,
+                "hgl-ai task worktrees",
+                stream::StorageType::File,
+                TREES_HISTORY,
+                Duration::ZERO,
+            ),
+            (
+                KV_LOCKS,
+                "hgl-ai leases",
+                stream::StorageType::File,
+                1,
+                opts.locks_max_age,
+            ),
+            (
+                KV_ENDED,
+                "hgl-ai tasks ended per seat",
+                stream::StorageType::File,
+                1,
+                ENDED_MAX_AGE,
+            ),
+            (
+                KV_THREADS,
+                "hgl-ai owner threads",
+                stream::StorageType::File,
+                THREADS_HISTORY,
+                Duration::ZERO,
+            ),
+            (
+                KV_METRICS,
+                "hgl-ai daily metrics",
+                stream::StorageType::File,
+                1,
+                Duration::ZERO,
+            ),
+            (
+                KV_CONSOLE,
+                "hgl-ai console state",
+                stream::StorageType::File,
+                1,
+                Duration::ZERO,
+            ),
+            (
+                KV_SLACK,
+                "hgl-ai Slack delivery state",
+                stream::StorageType::File,
+                1,
+                Duration::ZERO,
+            ),
+            (
+                KV_SCREEN,
+                "hgl-ai screen rules and log",
+                stream::StorageType::File,
+                STATE_HISTORY,
+                Duration::ZERO,
+            ),
+            (
+                KV_USAGE,
+                "hgl-ai subscription usage per login",
+                stream::StorageType::File,
+                1,
+                Duration::ZERO,
+            ),
+            (
+                KV_PRECHECK,
+                "hgl-ai pre-check rules and counters",
+                stream::StorageType::File,
+                STATE_HISTORY,
+                Duration::ZERO,
+            ),
+            (
+                KV_VERDICTS,
+                "hgl-ai local build verdicts",
+                stream::StorageType::File,
+                STATE_HISTORY,
+                Duration::ZERO,
+            ),
+            build::BUCKET,
+        ];
+        for (bucket, description, storage, history, max_age) in buckets {
+            self.js
+                .create_or_update_key_value(kv::Config {
+                    bucket: bucket.to_string(),
+                    description: description.to_string(),
+                    storage,
+                    history,
+                    max_age,
+                    max_value_size: MAX_VALUE_BYTES as i32,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| nats(&format!("provisioning bucket {bucket}"), e))?;
+        }
+        self.provision_canary().await?;
+        Ok(())
+    }
+
+    /// `HGL_CANARY` (`doctor`, `hub boundary`): a bucket no role writes, which stays empty
+    /// while the hub holds role boundaries. A forbidden write that arrives is evidence: no
+    /// age limit, no rollup and no purge, so nothing but the admin's stream delete takes
+    /// it away (r6 on #192). Created as a bucket, then its stream set so, on creation and
+    /// on upgrade alike (a bucket update would turn rollups back on).
+    async fn provision_canary(&self) -> Result<()> {
+        let name = format!("KV_{KV_CANARY}");
+        let config = match self.js.get_stream(&name).await {
+            Ok(s) => s.cached_info().config.clone(),
+            Err(_) => {
+                // Another provision may have made it meanwhile, and set it so: a create
+                // that fails on a stream that is there is that one's (r6 on #192).
+                let created = self
+                    .js
+                    .create_key_value(kv::Config {
+                        bucket: KV_CANARY.to_string(),
+                        storage: stream::StorageType::File,
+                        history: 1,
+                        ..Default::default()
+                    })
+                    .await;
+                match (self.js.get_stream(&name).await, created) {
+                    (Ok(s), _) => s.cached_info().config.clone(),
+                    (Err(_), Err(e)) => {
+                        return Err(nats(&format!("provisioning bucket {KV_CANARY}"), e));
+                    }
+                    (Err(e), Ok(_)) => return Err(missing(&format!("stream {name}"), e)),
+                }
+            }
+        };
+        let mut want = config.clone();
+        want.description = Some("hgl-ai role boundary canary; no role writes it".to_string());
+        want.max_messages_per_subject = 1;
+        want.max_age = Duration::ZERO;
+        want.max_message_size = MAX_VALUE_BYTES as i32;
+        want.allow_rollup = false;
+        want.deny_purge = true;
+        want.deny_delete = true;
+        if want != config {
+            self.js
+                .update_stream(want)
+                .await
+                .map_err(|e| nats(&format!("provisioning bucket {KV_CANARY}"), e))?;
+        }
+        // No role makes a consumer here any more: retire any left from before (an earlier
+        // probe's, or anyone's), so none reads on unseen (r6 on #192).
+        let stream = self
+            .js
+            .get_stream(&name)
+            .await
+            .map_err(|e| missing(&format!("stream {name}"), e))?;
+        let mut names = stream.consumer_names();
+        let mut stale = Vec::new();
+        while let Some(n) = names.next().await {
+            stale.push(n.map_err(|e| nats(&format!("listing the consumers of {name}"), e))?);
+        }
+        // One another provision retired meanwhile is retired (r6 on #192).
+        for n in stale {
+            match stream.delete_consumer(&n).await {
+                Ok(_) => {}
+                Err(e) if consumer_gone(&e) => {}
+                Err(e) => return Err(nats(&format!("retiring the consumer {name}/{n}"), e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// A second durable consumer of the controller's original notes. The two inboxes
+    /// consume the same stored message independently, including during a screen outage.
+    pub async fn provision_screen_inbox(&self, controller: Option<&Seat>) -> Result<()> {
+        self.configure_inbox(&Seat::screen(), InboxOptions::default(), controller)
+            .await
+            .map(drop)
+    }
+}
