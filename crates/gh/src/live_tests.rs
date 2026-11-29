@@ -2390,6 +2390,50 @@ async fn tasks_without_a_task_write_nothing() {
 }
 
 #[tokio::test]
+async fn bot_pass_continues_after_invalid_intents() {
+    use crate::bot_request::{self, Request};
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.owner = "owner".into();
+    s.repos = vec!["alpha".into()];
+    let head = "1f461fa77bba922fe81383df4c475feb58b7c233";
+    store::put_latest(&b, "botreq.bad", "not json")
+        .await
+        .unwrap();
+    let removed = serde_json::json!({"repo":"removed", "pr":7, "head":head}).to_string();
+    store::put_latest(&b, "botreq.removed", &removed)
+        .await
+        .unwrap();
+    let mismatched = serde_json::json!({"repo":"alpha", "pr":7, "head":head}).to_string();
+    store::put_latest(&b, "botreq.mismatch", &mismatched)
+        .await
+        .unwrap();
+    let now = hgl_ai_proto::utc_now_stamp();
+    store::put_latest(
+        &b,
+        state::KEY_PRS,
+        &format!("# read {now}\nalpha\t7\t{head}\topen\tnone\t0\tpending\t20261128T000000Z\n"),
+    )
+    .await
+    .unwrap();
+    let gh = FakeGh::default()
+        .on("api user", r#"{"login":"owner"}"#)
+        .on("issues/7/comments", "[]")
+        .on("pulls/7/reviews", "[]")
+        .on("pulls/7", &fixture("pr-open.json"));
+    let results = bot_request::pass(&gh, &s, &b, true).await.unwrap();
+    assert_eq!(results.len(), 4);
+    assert_eq!(results.iter().filter(|r| r.3.is_err()).count(), 3);
+    assert!(
+        results
+            .iter()
+            .any(|r| r.0 == "alpha" && matches!(r.3, Ok(Request::Needed)))
+    );
+    assert_eq!(b.state_keys("botreq.").await.unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn bot_request_repeated_passes_use_hub_lease_and_scripted_github() {
     use crate::bot_request::{self, Request};
     let Some(h) = hub() else { return };

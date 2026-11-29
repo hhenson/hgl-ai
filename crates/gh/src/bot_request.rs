@@ -35,6 +35,18 @@ fn intent_key(repo: &str, pr: u64, head: &str) -> String {
     format!("{INTENT_PREFIX}{}", hex::encode(&digest[..16]))
 }
 
+fn parse_intent(s: &Settings, key: &str, value: &str) -> Result<Intent> {
+    let intent: Intent =
+        serde_json::from_str(value).map_err(|_| invalid("invalid bot request intent"))?;
+    validate(s, &intent.repo, intent.pr, &intent.head)?;
+    if key != intent_key(&intent.repo, intent.pr, &intent.head) {
+        return Err(invalid(
+            "bot request intent key does not match its contents",
+        ));
+    }
+    Ok(intent)
+}
+
 /// An owner-authored exact-head request marker.
 pub fn requested(comments: &[Comment], owner: &str, head: &str) -> bool {
     let marker = format!("<!-- hgl-ai-bot-request:v1 {head} -->");
@@ -205,14 +217,15 @@ pub async fn pass<G: Gh>(
         let Some(entry) = bus.state_get(&key).await? else {
             continue;
         };
-        let intent: Intent = serde_json::from_str(&entry.value)
-            .map_err(|e| invalid(format!("{key}: invalid bot request intent: {e}")))?;
-        validate(s, &intent.repo, intent.pr, &intent.head)?;
-        if key != intent_key(&intent.repo, intent.pr, &intent.head) {
-            return Err(invalid(format!(
-                "{key}: bot request intent key does not match its contents"
-            )));
-        }
+        let intent = match parse_intent(s, &key, &entry.value) {
+            Ok(intent) => intent,
+            Err(e) => {
+                // Identify corrupt records without emitting untrusted key or value text.
+                let id = hex::encode(&Sha256::digest(key.as_bytes())[..16]);
+                outcomes.push((format!("intent-{id}"), 0, String::new(), Err(e)));
+                continue;
+            }
+        };
         pending.insert((intent.repo.clone(), intent.pr, intent.head.clone()));
         check_hold(bus).await?;
         let result = if dry_run {
