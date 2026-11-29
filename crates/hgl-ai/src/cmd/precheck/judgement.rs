@@ -252,16 +252,11 @@ impl Events {
             }
             (Runtime::Codex, Some("turn.completed" | "turn.failed")) => {
                 self.succeeded = kind == Some("turn.completed");
-                self.tokens = usage(
-                    &v["usage"],
-                    "cached_input_tokens",
-                    "reasoning_output_tokens",
-                );
+                self.tokens = usage(runtime, &v["usage"]);
             }
             (Runtime::Agy, Some("step_update")) => {
                 let step = &v["step_update"];
-                if let Some(tokens) = usage(&step["usage"], "cache_read_tokens", "thinking_tokens")
-                {
+                if let Some(tokens) = usage(runtime, &step["usage"]) {
                     self.tokens = Some(tokens);
                 }
             }
@@ -269,24 +264,18 @@ impl Events {
                 let result = &v["result"];
                 self.succeeded = result["status"] == "SUCCESS";
                 self.answer(&result["response"]);
-                self.tokens =
-                    usage(&result["usage"], "cache_read_tokens", "thinking_tokens").or(self.tokens);
+                self.tokens = usage(runtime, &result["usage"]).or(self.tokens);
             }
             (Runtime::Claude, Some("assistant")) => {
                 let message = &v["message"];
-                if let Some(tokens) = usage(
-                    &message["usage"],
-                    "cache_read_input_tokens",
-                    "thinking_tokens",
-                ) {
+                if let Some(tokens) = usage(runtime, &message["usage"]) {
                     self.tokens = Some(tokens);
                 }
             }
             (Runtime::Claude, Some("result")) => {
                 self.succeeded = v["subtype"] == "success" && v["is_error"] == false;
                 self.answer(&v["result"]);
-                self.tokens = usage(&v["usage"], "cache_read_input_tokens", "thinking_tokens")
-                    .or(self.tokens);
+                self.tokens = usage(runtime, &v["usage"]).or(self.tokens);
             }
             _ => {}
         }
@@ -300,14 +289,31 @@ impl Events {
     }
 }
 
-fn usage(v: &Value, cached: &str, reasoning: &str) -> Option<Tokens> {
+fn usage(runtime: Runtime, v: &Value) -> Option<Tokens> {
+    let (cached, reasoning, cache_write) = match runtime {
+        Runtime::Codex => (
+            "cached_input_tokens",
+            "reasoning_output_tokens",
+            "cache_write_input_tokens",
+        ),
+        Runtime::Agy => (
+            "cache_read_tokens",
+            "thinking_tokens",
+            "cache_creation_input_tokens",
+        ),
+        Runtime::Claude => (
+            "cache_read_input_tokens",
+            "thinking_tokens",
+            "cache_creation_input_tokens",
+        ),
+    };
     let n = |key: &str| v[key].as_u64().unwrap_or_default();
     Some(Tokens {
         input: v["input_tokens"].as_u64()?,
         output: v["output_tokens"].as_u64()?,
         cached_input: n(cached),
         reasoning: n(reasoning),
-        cache_write: n("cache_creation_input_tokens"),
+        cache_write: n(cache_write),
     })
 }
 
@@ -343,5 +349,21 @@ mod tests {
             assert_eq!(events.answer.as_deref().unwrap().trim(), "OK");
             assert_eq!(events.tokens.unwrap().input, input);
         }
+    }
+
+    #[test]
+    fn records_codex_cache_write_tokens() {
+        let mut events = Events::default();
+        events.line(Runtime::Codex, r#"{"type":"turn.completed","usage":{"input_tokens":41,"cached_input_tokens":5,"cache_write_input_tokens":8,"output_tokens":9,"reasoning_output_tokens":3}}"#);
+        assert_eq!(
+            events.tokens,
+            Some(Tokens {
+                input: 41,
+                output: 9,
+                cached_input: 5,
+                reasoning: 3,
+                cache_write: 8,
+            })
+        );
     }
 }

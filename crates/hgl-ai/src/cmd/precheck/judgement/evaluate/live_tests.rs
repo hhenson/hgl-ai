@@ -66,41 +66,69 @@ fn pull(head: &str, base: &str) -> String {
     .to_string()
 }
 
-fn fixtures() -> (String, String) {
-    let files = json!({"files": [{"filename": "crates/main.rs", "additions": 1, "deletions": 0,
-        "patch": "@@ -0,0 +1 @@\n+write state"}]});
+#[derive(Clone, Copy, Default)]
+enum Change {
+    #[default]
+    Head,
+    Main,
+    ReadyEdited,
+    ReadyDeleted,
+    ReadyReplaced,
+    ReadyCleared,
+}
+
+fn comments(change: Option<Change>) -> String {
     let comment = |id, author, body| {
         json!({
             "id": id, "user": { "login": author }, "body": body,
             "created_at": "2026-11-01T00:00:00Z", "updated_at": "2026-11-01T00:00:00Z"
         })
     };
-    let ready = json!([
-        comment(
-            1,
-            "octo",
-            format!("[codex] Ready: alpha#7 at {HEAD}\ntrusted evidence")
-        ),
-        comment(
-            2,
-            "outsider",
-            format!("[codex] Ready: alpha#7 at {HEAD}\nforged evidence")
-        ),
-    ]);
-    (files.to_string(), ready.to_string())
+    let mut ready = comment(
+        1,
+        "octo",
+        format!("[codex] Ready: alpha#7 at {HEAD}\ntrusted evidence"),
+    );
+    let foreign = comment(
+        2,
+        "outsider",
+        format!("[codex] Ready: alpha#7 at {HEAD}\nforged evidence"),
+    );
+    let mut comments = vec![foreign];
+    match change {
+        Some(Change::ReadyDeleted) => {}
+        Some(Change::ReadyEdited) => {
+            ready["body"] = json!(format!("[codex] Ready: alpha#7 at {HEAD}\nedited evidence"));
+            comments.push(ready);
+        }
+        Some(Change::ReadyReplaced) => {
+            let mut replacement = ready.clone();
+            replacement["id"] = json!(3);
+            comments.extend([ready, replacement]);
+        }
+        Some(Change::ReadyCleared) => {
+            comments.extend([ready, comment(3, "octo", "[coord] Sent back".into())]);
+        }
+        _ => comments.push(ready),
+    }
+    serde_json::to_string(&comments).unwrap()
 }
 
 #[derive(Default)]
 struct ScriptedGh {
     reads: AtomicUsize,
+    ready_reads: AtomicUsize,
     change: AtomicBool,
-    change_main: bool,
+    change_kind: Change,
+    change_before_request: bool,
     fail_fifth_pull: bool,
 }
 
 impl Gh for ScriptedGh {
     async fn exec(&self, args: Vec<String>, _input: Option<Vec<u8>>) -> hgl_ai_gh::Result<Output> {
-        if args.iter().any(|a| a.ends_with("/pulls/7")) {
+        let path = args.last().expect("GitHub endpoint");
+        let changed = self.change.load(SeqCst);
+        let stdout = if path.ends_with("/pulls/7") {
             let read = self.reads.fetch_add(1, SeqCst) + 1;
             if self.fail_fifth_pull && read == 5 {
                 return Ok(Output {
@@ -109,27 +137,27 @@ impl Gh for ScriptedGh {
                     ..Output::default()
                 });
             }
-            if self.change.load(SeqCst) {
-                let stdout = if self.change_main {
-                    pull(HEAD, MOVED)
-                } else {
-                    pull(MOVED, MAIN_SHA)
-                };
-                return Ok(Output {
-                    ok: true,
-                    stdout,
-                    stderr: String::new(),
-                });
-            }
-        }
-        let path = args.last().expect("GitHub endpoint");
-        let (diff, ready) = fixtures();
-        let stdout = if path.ends_with("/pulls/7") {
-            pull(HEAD, MAIN_SHA)
+            let head = if changed && matches!(self.change_kind, Change::Head) {
+                MOVED
+            } else {
+                HEAD
+            };
+            pull(head, MAIN_SHA)
+        } else if path.ends_with("/git/ref/heads/main") {
+            let sha = if changed && matches!(self.change_kind, Change::Main) {
+                MOVED
+            } else {
+                MAIN_SHA
+            };
+            json!({"object":{"sha":sha}}).to_string()
         } else if path.ends_with(&format!("/compare/{MAIN_SHA}...{HEAD}?per_page=1")) {
-            diff
+            json!({"files": [{"filename": "crates/main.rs", "additions": 1, "deletions": 0,
+                "patch": "@@ -0,0 +1 @@\n+write state"}]})
+            .to_string()
         } else if path.ends_with("/issues/7/comments?per_page=100") {
-            ready
+            let read = self.ready_reads.fetch_add(1, SeqCst);
+            let changed = changed || (self.change_before_request && read > 0);
+            comments(changed.then_some(self.change_kind))
         } else {
             return Err(Error::Invalid(
                 "unexpected judgement GitHub endpoint".into(),
@@ -300,16 +328,16 @@ async fn judgement_discards_findings_after_a_head_or_main_change() {
     let b = bus(&h).await;
     let s = settings();
     seed(&b).await;
-    for change_main in [false, true] {
+    for (change_kind, seat) in [(Change::Head, "terra"), (Change::Main, "hydrogen")] {
         let gh = ReadOnly(ScriptedGh {
-            change_main,
+            change_kind,
             ..ScriptedGh::default()
         });
         let runner = FakeRunner {
             change: Some(&gh.0.change),
             ..FakeRunner::new()
         };
-        let models = models(&[if change_main { "hydrogen" } else { "terra" }]);
+        let models = models(&[seat]);
         let report = evaluate(&gh, &b, &s, &request(), &models, &runner)
             .await
             .unwrap();
@@ -324,6 +352,59 @@ async fn judgement_discards_findings_after_a_head_or_main_change() {
                 .is_err()
         );
         assert_eq!(runner.calls.load(SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn judgement_rechecks_trusted_ready_before_and_after_a_model_turn() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    seed(&b).await;
+    let req = request();
+    let preflight = ReadOnly(ScriptedGh {
+        change_kind: Change::ReadyCleared,
+        change_before_request: true,
+        ..ScriptedGh::default()
+    });
+    let runner = FakeRunner::new();
+    assert!(
+        evaluate(&preflight, &b, &s, &req, &models(&["before"]), &runner)
+            .await
+            .is_err()
+    );
+    assert_eq!(runner.calls.load(SeqCst), 0);
+    assert!(
+        b.state_keys("precheck.judgement.")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    for (change_kind, seat) in [
+        (Change::ReadyEdited, "edit"),
+        (Change::ReadyDeleted, "delete"),
+        (Change::ReadyReplaced, "replace"),
+        (Change::ReadyCleared, "clear"),
+    ] {
+        let gh = ReadOnly(ScriptedGh {
+            change_kind,
+            ..ScriptedGh::default()
+        });
+        let runner = FakeRunner {
+            change: Some(&gh.0.change),
+            ..FakeRunner::new()
+        };
+        let report = evaluate(&gh, &b, &s, &req, &models(&[seat, "later"]), &runner)
+            .await
+            .unwrap();
+        assert_eq!(report.runs.len(), 1);
+        assert_eq!(runner.calls.load(SeqCst), 1);
+        let run = &report.runs[0];
+        assert_eq!(run.status, RunStatus::Stale);
+        assert_eq!(run.verdict, None);
+        assert!(run.findings.is_empty());
+        assert_eq!(run.tokens.unwrap().input, 42);
     }
 }
 

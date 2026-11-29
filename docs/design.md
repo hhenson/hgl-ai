@@ -430,6 +430,9 @@ request or a write. Use `--json` for compact output.
 
 Judgement runs use the current `main` base and full PR head, a Ready from a
 configured note author, and the active and trial judgement rules at one hub
-revision. A rule's `applies` accepts path globs (`*` for any path, `**` across
+revision. The command revalidates the main ref, PR head and Ready before and
+after each model turn. A finding quotes one source line and uses the old line
+number for deletions or the new line number for additions and context.
+A rule's `applies` accepts path globs (`*` for any path, `**` across
 directories, `?` for one non-slash character) and `diff:<literal>` matches.
 The command skips incomplete or oversized input with an error.
