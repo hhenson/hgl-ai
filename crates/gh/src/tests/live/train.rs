@@ -1173,7 +1173,7 @@ async fn driver_reports_built_car_without_writes() {
         async fn inspect(&self, _: &train::Car) -> crate::Result<train::CarGate> {
             Ok(train::CarGate::Ready)
         }
-        async fn receipt_carries(&self, _: &train::Car) -> crate::Result<bool> {
+        async fn receipt_carries(&self, _: &train::Car, _: &str) -> crate::Result<bool> {
             Ok(true)
         }
     }
@@ -1255,6 +1255,140 @@ async fn driver_reports_built_car_without_writes() {
     assert_eq!(lines, ["#7: built"]);
     assert!(snap.train.cars[0].review_asked.is_none());
     assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
+    lock.release().await;
+}
+
+#[tokio::test]
+async fn non_front_docs_merge_carries_before_car_ahead_lands() {
+    use hgl_ai_proto::{Family, ReviewReceipt, Verdict};
+
+    struct Inspector<'a> {
+        gh: &'a FakeGh,
+        settings: &'a crate::Settings,
+        bus: &'a Bus,
+    }
+    impl train::Inspect for Inspector<'_> {
+        async fn inspect(&self, _: &train::Car) -> crate::Result<train::CarGate> {
+            Ok(train::CarGate::Ready)
+        }
+        async fn receipt_carries(&self, car: &train::Car, ahead: &str) -> crate::Result<bool> {
+            crate::gate::has_carried_receipt(
+                self.gh,
+                self.settings,
+                self.bus,
+                "hgl-ai",
+                car.pr,
+                &car.head,
+                ahead,
+            )
+            .await
+        }
+    }
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    register_pr_author(&b, "hgl-ai").await;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    git(path, &["init", "--quiet", "--template=", "-b", "main"]);
+    std::fs::write(path.join("guide.md"), "base").unwrap();
+    git(path, &["add", "guide.md"]);
+    git(path, &["commit", "-qm", "base"]);
+    let main = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["switch", "-c", "ahead"]);
+    std::fs::write(path.join("guide.md"), "ahead").unwrap();
+    git(path, &["commit", "-am", "ahead"]);
+    let ahead = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["switch", "-c", "car", "main"]);
+    std::fs::write(path.join("guide.md"), "reviewed").unwrap();
+    git(path, &["commit", "-am", "reviewed"]);
+    let reviewed = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["merge", "--no-ff", "--no-edit", "-Xours", "ahead"]);
+    let head = git(path, &["rev-parse", "HEAD"]);
+    let mut s = settings();
+    s.receipt_carry_url = path.to_str().unwrap().into();
+    let mut receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
+    receipt.repo = "hgl-ai".into();
+    receipt.head.clone_from(&reviewed);
+    receipt.main.clone_from(&main);
+    receipt.family = Family::Claude;
+    receipt.verdict = Verdict::Clean;
+    let mut note = Note::new(
+        receipt.reviewer.clone(),
+        s.controller.clone(),
+        Kind::Receipt,
+        serde_json::to_string(&receipt).unwrap(),
+    );
+    note.repo = Some("hgl-ai".into());
+    note.issue = 7;
+    note.head = Some(reviewed.clone());
+    b.send(&note).await.unwrap();
+    let ahead_pr = serde_json::json!({"number":6,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":ahead,"ref":"ahead"},"base":{"ref":"main"},"draft":false}).to_string();
+    let gh = FakeGh::default()
+        .on("pulls/6", &ahead_pr)
+        .on("pulls/7", &fixture("pr-open.json").replace(HEAD, &head))
+        .on(
+            "git/ref/heads/main",
+            &serde_json::json!({"object":{"sha":main}}).to_string(),
+        );
+    assert!(
+        !crate::gate::has_carried_receipt(&gh, &s, &b, "hgl-ai", 7, &head, &main)
+            .await
+            .unwrap()
+    );
+    assert!(
+        crate::gate::has_carried_receipt(&gh, &s, &b, "hgl-ai", 7, &head, &ahead)
+            .await
+            .unwrap()
+    );
+    let lock = LandLock::acquire(&b, "hgl-ai", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "hgl-ai").await.unwrap();
+    let car = |pr, own: String, head: String, merge| train::Car {
+        pr,
+        own,
+        head,
+        merge,
+        ready_at: "20261129T000000Z".into(),
+        ahead: None,
+        asked: None,
+        asked_at: None,
+        review_asked: None,
+        rebuild: false,
+        unproven: false,
+        tool_merges: vec![],
+    };
+    snap.train
+        .cars
+        .push(car(6, ahead.clone(), ahead.clone(), None));
+    snap.train
+        .cars
+        .push(car(7, reviewed, head, Some(train::MergeKind::Author)));
+    train::write(&b, "hgl-ai", &lock, &mut snap).await.unwrap();
+    let inspector = Inspector {
+        gh: &gh,
+        settings: &s,
+        bus: &b,
+    };
+    for dry in [true, false] {
+        let lines = train::step_existing(
+            &gh,
+            &s,
+            &b,
+            "hgl-ai",
+            &lock,
+            &mut snap,
+            &inspector,
+            &[],
+            path.to_str().unwrap(),
+            dry,
+        )
+        .await
+        .unwrap();
+        assert_eq!(lines, ["#6: built", "#7: built"]);
+        assert!(snap.train.cars[1].review_asked.is_none());
+    }
     lock.release().await;
 }
 

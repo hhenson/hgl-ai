@@ -494,7 +494,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     };
     send(&reviewed, Family::Claude, Verdict::Clean).await;
     assert!(
-        crate::gate::has_carried_receipt(&gh, &s, &b, repo, 7, &head)
+        crate::gate::has_carried_receipt(&gh, &s, &b, repo, 7, &head, &main)
             .await
             .unwrap()
     );

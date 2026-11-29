@@ -1219,6 +1219,7 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
     repo: &str,
     number: u64,
     head: &str,
+    ahead: &str,
 ) -> Result<bool> {
     if repo != RECEIPT_CARRY_REPO || !s.gate_rules(repo).receipt {
         return Ok(false);
@@ -1239,9 +1240,8 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
     if verdicts.get(head) == Some(&Verdict::Findings) {
         return Ok(false);
     }
-    let main = main_head(gh, s, repo).await?;
     Ok(
-        carry::from_remote(&s.receipt_carry_url, head, &main, &verdicts)
+        carry::from_remote(&s.receipt_carry_url, head, ahead, &verdicts)
             .await
             .map_err(Error::Invalid)?
             .is_some(),
