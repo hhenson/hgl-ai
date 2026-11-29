@@ -16,7 +16,7 @@ Roles and gates are in `docs/roles.md`; notes and worktrees in `docs/protocol.md
   `wrong-behaviour`, `target-gap`, `diagnostic`, `performance`, `enhancement`,
   `documentation`, `tooling`, `meta`; at most one root cause `arch-F1`..`arch-F5`.
 - **WORK-3 — Order.** Triage assigns with an `assign` note: `codex-priority` first, then
-  oldest first. `After #N` waits until #N is closed; `Start when …` waits for that.
+  the repositories of `[github] queue_priority` in its order, then oldest first. `After #N` waits until #N is closed; `Start when …` waits for that.
 - **WORK-4 — Who wrote it.** Agent comments start with their runtime tag (`[codex]`,
   `[claude]`, `[agy]`) and, for a seat, its name (`[codex] (w2)`). An untagged comment
   is the owner's, and the owner's word decides. An agent quoting the owner writes the
@@ -75,6 +75,16 @@ findings, and a `done` note.
   new head (ROLE-10, ROLE-11). Nobody re-reviews such a merge. A conflict resolved in
   any file outside `docs/**` and `*.md` gets a review of the resolution only, when a
   clean receipt covers the work before the merge; otherwise the whole change is reviewed.
+  On hgl-ai approved pull requests land as a train (HPH 2026-11-29). The first one is
+  gated on `main` as usual (ROLE-10). Each later one, in Ready order, merges the head of
+  the approved pull request ahead of it instead of `main`, and the original reviewer
+  checks only that merge. The controller may make a merge with no conflict or with
+  conflicts only in documentation. A code conflict goes to the author, unless the
+  controller's family is not the original reviewer's (ROLE-11); then the controller may
+  resolve it. They land in that order, so `main` only gains a pull request that
+  contains every one ahead of it. A pull request that fails leaves the train, and the ones
+  behind it are rebuilt. The controller runs the train by hand until hgl-ai#231 automates
+  it.
 - **WORK-7 — One conflict once.** Two tasks that turn out to touch the same code: finish
   one, then merge it into the other.
 

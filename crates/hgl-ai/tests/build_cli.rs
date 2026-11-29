@@ -761,20 +761,54 @@ fn detach_inside_a_turn_is_refused() {
 
 #[test]
 fn turn_term_stops_a_local_build_without_a_failure_verdict() {
-    turn_term_build(false, false);
+    turn_term_build(false, false, None);
 }
 
 #[test]
 fn turn_term_preserves_an_earlier_failure() {
-    turn_term_build(true, false);
+    turn_term_build(true, false, None);
 }
 
 #[test]
 fn turn_sigint_then_term_stops_a_local_build() {
-    turn_term_build(false, true);
+    turn_term_build(false, true, None);
 }
 
-fn turn_term_build(earlier_failure: bool, interrupt_first: bool) {
+#[cfg(target_os = "linux")]
+#[test]
+fn turn_term_preserves_an_earlier_failure_under_contention() {
+    let size = std::mem::size_of::<libc::cpu_set_t>();
+    // SAFETY: the zeroed mask is valid and the syscall writes up to its size.
+    let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::sched_getaffinity(0, size, &mut allowed) }, 0);
+    let cpu = (0..libc::CPU_SETSIZE as usize)
+        .find(|&cpu| unsafe { libc::CPU_ISSET(cpu, &allowed) })
+        .expect("at least one CPU is allowed");
+    // SAFETY: the selected CPU is within the mask and zeroed is an empty mask.
+    let mut one_cpu: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    unsafe { libc::CPU_SET(cpu, &mut one_cpu) };
+
+    let deadline = Instant::now() + Duration::from_secs(45);
+    // The worker's affinity is inherited by each runner and its step processes.
+    std::thread::scope(|scope| {
+        for _ in 0..16 {
+            scope.spawn(move || {
+                // SAFETY: pid 0 sets only this thread's mask to one allowed CPU.
+                assert_eq!(unsafe { libc::sched_setaffinity(0, size, &one_cpu) }, 0);
+                for _ in 0..10 {
+                    assert!(Instant::now() < deadline, "contention test timed out");
+                    turn_term_build(true, false, Some(deadline));
+                }
+            });
+        }
+    });
+}
+
+fn turn_term_build(
+    earlier_failure: bool,
+    interrupt_first: bool,
+    contention_deadline: Option<Instant>,
+) {
     use std::os::unix::process::CommandExt;
 
     let dir = Scratch::new("turn-term");
@@ -811,9 +845,14 @@ fn turn_term_build(earlier_failure: bool, interrupt_first: bool) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    if contention_deadline.is_some() {
+        // An empty runtime directory forces the Rlimit path even with systemd installed.
+        command.env("XDG_RUNTIME_DIR", &dir.0);
+    }
     let mut child = command.spawn().unwrap();
     let pid = child.id() as i32;
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = contention_deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(15));
+    let poll = Duration::from_millis(if contention_deadline.is_some() { 2 } else { 20 });
     loop {
         if child.try_wait().unwrap().is_some() {
             let output = child.wait_with_output().unwrap();
@@ -831,8 +870,13 @@ fn turn_term_build(earlier_failure: bool, interrupt_first: bool) {
         if started {
             break;
         }
-        assert!(Instant::now() < deadline, "build did not start");
-        std::thread::sleep(Duration::from_millis(20));
+        if Instant::now() >= deadline {
+            // SAFETY: signal only the process group created for this build.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+            let output = child.wait_with_output().unwrap();
+            panic!("build did not start: {}", text(&output));
+        }
+        std::thread::sleep(poll);
     }
     // Signal the whole group, as turn cleanup does.
     if interrupt_first {
@@ -840,6 +884,15 @@ fn turn_term_build(earlier_failure: bool, interrupt_first: bool) {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(unsafe { libc::kill(-pid, libc::SIGTERM) }, 0);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            // SAFETY: signal only the process group created for this build.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+            let output = child.wait_with_output().unwrap();
+            panic!("build did not stop after SIGTERM: {}", text(&output));
+        }
+        std::thread::sleep(poll);
+    }
     let output = child.wait_with_output().unwrap();
     let summary: serde_json::Value =
         serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{}", text(&output)));
@@ -847,7 +900,12 @@ fn turn_term_build(earlier_failure: bool, interrupt_first: bool) {
         assert_eq!(output.status.code(), Some(1), "{}", text(&output));
         assert_eq!(summary["status"], "fail");
         assert_eq!(summary["steps"][0]["status"], "fail");
-        assert_eq!(summary["steps"][1]["status"], "stopped");
+        assert_eq!(
+            summary["steps"][1]["status"],
+            "stopped",
+            "{}",
+            text(&output)
+        );
     } else {
         assert_eq!(output.status.code(), Some(1), "{}", text(&output));
         assert_eq!(summary["status"], "stopped", "{}", text(&output));

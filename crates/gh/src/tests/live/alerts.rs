@@ -1,4 +1,211 @@
 use super::*;
+use chrono::{DateTime, Utc};
+use hgl_ai_bus::{InboxCheck, InboxCheckResult, inbox_check_key};
+use hgl_ai_owner::{self as owner, event::status_subject};
+
+use crate::tasks::inbox_watch::check as check_controller_inbox;
+
+async fn owner_reports(bus: &Bus) -> Vec<owner::Status> {
+    owner::statuses(bus, DateTime::UNIX_EPOCH, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .rev()
+        .map(|(_, report)| report)
+        .collect()
+}
+
+#[tokio::test]
+async fn stopped_controller_alerts_once_and_clears_after_the_last_overdue_note() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let concurrent = Bus::connect_url(&h.url, None).await.unwrap();
+    let s = settings();
+    let key = inbox_check_key(&s.controller);
+    let check = async |bus: &Bus| {
+        check_controller_inbox(bus, &s.controller, &s.coord_seat, Duration::from_millis(20)).await
+    };
+    let mut first = Note::new(
+        Seat::new("w1").unwrap(),
+        s.controller.clone(),
+        Kind::Note,
+        "\u{1b}[31m sensitive note details https://example.invalid/?token=do-not-copy",
+    );
+    first.created_at = "20990101T000000Z".into();
+    let first = bus.send(&first).await.unwrap();
+    let second = bus
+        .send(&Note::new(
+            Seat::new("w2").unwrap(),
+            s.controller.clone(),
+            Kind::Note,
+            "second",
+        ))
+        .await
+        .unwrap();
+
+    check_controller_inbox(
+        &bus,
+        &s.controller,
+        &s.coord_seat,
+        Duration::from_secs(3600),
+    )
+    .await
+    .unwrap();
+    assert!(
+        owner_reports(&bus).await.is_empty(),
+        "a fresh note can wait until the threshold"
+    );
+
+    // Leave the controller stopped. A future-dated envelope still ages by hub time.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (a, b) = tokio::join!(check(&bus), check(&concurrent));
+    a.unwrap();
+    b.unwrap();
+    let reports = owner_reports(&bus).await;
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].sender, s.coord_seat);
+    assert!(
+        reports[0]
+            .body
+            .contains(&format!("unread note #{}", first.seq))
+    );
+    assert!(!reports[0].body.contains(['\u{1b}', '\n']));
+    assert!(!reports[0].body.contains("do-not-copy"));
+
+    check(&bus).await.unwrap();
+    assert_eq!(owner_reports(&bus).await.len(), 1);
+    let mut inbox = bus.inbox(&s.controller).await.unwrap();
+    let notes = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    assert_eq!(
+        notes
+            .iter()
+            .map(|n| (n.seq, n.delivered))
+            .collect::<Vec<_>>(),
+        [(first.seq, 1), (second.seq, 1)]
+    );
+    notes[0].ack().await.unwrap();
+    check(&bus).await.unwrap();
+    assert_eq!(
+        owner_reports(&bus).await.len(),
+        1,
+        "the second note is still overdue"
+    );
+    let result = async || {
+        let entry = bus.state_get(&key).await.unwrap().unwrap();
+        serde_json::from_value::<InboxCheck>(
+            serde_json::from_str::<serde_json::Value>(&entry.value).unwrap()["check"].clone(),
+        )
+        .unwrap()
+    };
+    let overdue = result().await;
+    assert!(matches!(overdue.result, InboxCheckResult::Overdue(note) if note.seq == second.seq));
+    notes[1].ack().await.unwrap();
+    let (a, b) = tokio::join!(check(&bus), check(&concurrent));
+    a.unwrap();
+    b.unwrap();
+    check(&bus).await.unwrap();
+    let clear = result().await;
+    assert_eq!(clear.result, InboxCheckResult::Clear);
+    assert!(clear.checked_at > overdue.checked_at);
+    let reports = owner_reports(&bus).await;
+    assert_eq!(reports.len(), 2);
+    assert!(reports[1].body.starts_with("Controller inbox clear"));
+}
+
+#[tokio::test]
+async fn controller_inbox_report_recovers_on_each_side_of_the_status_write() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let s = settings();
+    let key = inbox_check_key(&s.controller);
+    let check = async |bus: &Bus| {
+        check_controller_inbox(bus, &s.controller, &s.coord_seat, Duration::ZERO).await
+    };
+    bus.send(&Note::new(
+        Seat::new("w1").unwrap(),
+        s.controller.clone(),
+        Kind::Note,
+        "waiting",
+    ))
+    .await
+    .unwrap();
+
+    let reply = js_api(&h.url, "$JS.API.STREAM.DELETE.HGL_OWNER", "");
+    assert!(reply.contains("\"success\":true"), "{reply}");
+    assert!(check(&bus).await.is_err());
+    let waiting = bus.state_get(&key).await.unwrap().unwrap().value;
+    let waiting: serde_json::Value = serde_json::from_str(&waiting).unwrap();
+    assert!(waiting["check"]["result"].get("overdue").is_some());
+    assert!(waiting["pending"]["after"].is_null());
+    drop(bus);
+
+    let bus = Bus::connect_url(&h.url, None).await.unwrap();
+    bus.provision().await.unwrap();
+    let info = js_api(&h.url, "$JS.API.STREAM.INFO.HGL_OWNER", "");
+    let info: serde_json::Value = serde_json::from_str(&info).unwrap();
+    let mut read_only_status = info["config"].clone();
+    read_only_status["subjects"] = serde_json::json!(["hgl.owner.>", "hgl.console.thread.>"]);
+    let update_owner = |config: &serde_json::Value| {
+        let reply = js_api(
+            &h.url,
+            "$JS.API.STREAM.UPDATE.HGL_OWNER",
+            &config.to_string(),
+        );
+        assert!(!reply.contains("\"error\""), "{reply}");
+    };
+    update_owner(&read_only_status);
+    assert!(check(&bus).await.is_err());
+    let staged = bus.state_get(&key).await.unwrap().unwrap().value;
+    assert!(
+        bus.owner_event_last(&status_subject())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(bus);
+
+    update_owner(&info["config"]);
+    let bus = Bus::connect_url(&h.url, None).await.unwrap();
+    owner::status_post(&bus, &s.controller, "A concurrent status report")
+        .await
+        .unwrap();
+    check(&bus).await.unwrap();
+    assert_eq!(owner_reports(&bus).await.len(), 2);
+
+    // Restore the exact outbox contents at the first checkpoint after the competing
+    // status. This is the durable state a crashed process leaves after publishing.
+    let mut staged: serde_json::Value = serde_json::from_str(&staged).unwrap();
+    let first_status = bus
+        .owner_event_next(&status_subject(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    staged["pending"]["after"] = serde_json::json!(first_status.seq);
+    bus.state_put(&key, &staged.to_string()).await.unwrap();
+    owner::status_post(&bus, &s.controller, "A newer status report")
+        .await
+        .unwrap();
+    drop(bus);
+    let restarted = Bus::connect_url(&h.url, None).await.unwrap();
+    check(&restarted).await.unwrap();
+    let reports = owner_reports(&restarted).await;
+    assert_eq!(reports.len(), 3, "the persisted report was already sent");
+    assert!(reports[1].body.starts_with("Controller inbox overdue"));
+
+    // Simulate the end of the hourly window while the inbox remains overdue.
+    let entry = restarted.state_get(&key).await.unwrap().unwrap();
+    let mut record: serde_json::Value = serde_json::from_str(&entry.value).unwrap();
+    record["last_alert"] = serde_json::json!(Utc::now() - chrono::Duration::hours(1));
+    restarted
+        .state_update(&key, &record.to_string(), entry.revision)
+        .await
+        .unwrap();
+    check(&restarted).await.unwrap();
+    check(&restarted).await.unwrap();
+    let reports = owner_reports(&restarted).await;
+    assert_eq!(reports.len(), 4);
+    assert!(reports[3].body.starts_with("Controller inbox overdue"));
+}
 
 /// Alerts from consecutive failed rounds survive a restart, even after the table advances.
 #[tokio::test]

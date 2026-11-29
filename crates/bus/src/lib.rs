@@ -179,6 +179,32 @@ pub struct StreamNote {
     pub note: Note,
 }
 
+/// An unread note's stream sequence and the hub's publish time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, Serialize)]
+pub struct InboxNote {
+    pub seq: u64,
+    pub published_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Latest observation recorded by the coordinator's controller inbox watchdog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, Serialize)]
+pub struct InboxCheck {
+    pub checked_at: chrono::DateTime<chrono::Utc>,
+    pub result: InboxCheckResult,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxCheckResult {
+    Clear,
+    Overdue(InboxNote),
+    Unavailable,
+}
+
+pub fn inbox_check_key(seat: &Seat) -> String {
+    format!("coord.inbox.{seat}")
+}
+
 /// What a send returned: the stream sequence (the bus receipt id) and whether
 /// JetStream dropped it as a duplicate (PROTO-9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

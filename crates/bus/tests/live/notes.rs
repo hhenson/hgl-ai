@@ -1,5 +1,57 @@
 use super::*;
 
+#[tokio::test]
+async fn coordinator_observes_the_oldest_note_without_touching_the_inbox() {
+    let Some(hub) = Hub::start(Layout::Accounts) else {
+        return;
+    };
+    let ctl = seat("controller");
+    let bus = hub.ready().await;
+    let coord = hub.as_role(HubRole::Coord).await;
+    let old = bus.send(&note("w1", "all", "old broadcast")).await.unwrap();
+    let first = bus.send(&note("w1", "controller", "first")).await.unwrap();
+    let mut stream = hub
+        .raw()
+        .await
+        .get_stream(hgl_ai_proto::STREAM_NOTES)
+        .await
+        .unwrap();
+    let oldest = || async { coord.oldest_inbox_note(&ctl).await.unwrap().map(|n| n.seq) };
+    assert_eq!(oldest().await, Some(first.seq));
+    assert!(
+        stream.consumer_info(ctl.consumer()).await.is_err(),
+        "the read created no inbox"
+    );
+
+    let mut inbox = bus.inbox(&ctl).await.unwrap();
+    let second = bus.send(&note("w1", "all", "new broadcast")).await.unwrap();
+    let third = bus.send(&note("w1", "controller", "third")).await.unwrap();
+    let before = stream.consumer_info(ctl.consumer()).await.unwrap();
+    let consumers = stream.info().await.unwrap().state.consumer_count;
+    assert!(old.seq < first.seq);
+    assert_eq!(oldest().await, Some(first.seq));
+    let after = stream.consumer_info(ctl.consumer()).await.unwrap();
+    assert_eq!(after.delivered, before.delivered);
+    assert_eq!(after.ack_floor, before.ack_floor);
+    assert_eq!(after.num_pending, before.num_pending);
+    assert_eq!(stream.info().await.unwrap().state.consumer_count, consumers);
+    let got = inbox.fetch(3, Duration::ZERO).await.unwrap();
+    assert_eq!(
+        got.iter().map(|d| (d.seq, d.delivered)).collect::<Vec<_>>(),
+        [(first.seq, 1), (second.seq, 1), (third.seq, 1),]
+    );
+    got[1].ack().await.unwrap();
+    assert_eq!(oldest().await, Some(first.seq));
+    got[0].ack().await.unwrap();
+    assert_eq!(
+        oldest().await,
+        Some(third.seq),
+        "an out-of-order ack still counts"
+    );
+    got[2].ack().await.unwrap();
+    assert_eq!(oldest().await, None);
+}
+
 async fn send_fetch_ack(layout: Layout) {
     let Some(hub) = Hub::start(layout) else {
         return;

@@ -217,6 +217,11 @@ impl FakeBus {
         g(&self.0.hosts).last().cloned()
     }
 
+    /// Every host record written, oldest first.
+    pub fn host_records(&self) -> Vec<HostRecord> {
+        g(&self.0.hosts).clone()
+    }
+
     /// Another host's record, as its bridge would write it.
     pub fn put_host(&self, rec: HostRecord) {
         g(&self.0.hosts).push(rec);

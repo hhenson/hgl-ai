@@ -142,7 +142,7 @@ impl VerdictArgs {
     }
 }
 
-#[derive(clap::Subcommand)]
+#[derive(Clone, Copy, clap::Subcommand)]
 enum CoordCmd {
     /// Check PRs at least 5 minutes apart. Run backlog and intake every 15 minutes.
     Run {
@@ -383,6 +383,51 @@ fn bot_error(e: hgl_ai_gh::Error) -> anyhow::Error {
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
+    use hgl_ai_gh::tasks::inbox_watch;
+
+    let Cmd::Coord {
+        cmd:
+            mode @ CoordCmd::Run {
+                once,
+                dry_run: false,
+                interval,
+            },
+    } = *args.cmd
+    else {
+        return run_github(ctx, args).await;
+    };
+    let cfg = ctx.load_config()?;
+    let bus = Bus::connect(&cfg).await?;
+    let controller = cfg.controller()?;
+    let sender = Seat::new(cfg.github.coord_seat.clone())?;
+    let threshold = cfg.controller_inbox_overdue();
+    if once {
+        let checked = inbox_watch::check(&bus, &controller, &sender, threshold).await;
+        let result = run_github(ctx, args).await?;
+        checked.map_err(lift)?;
+        return Ok(result);
+    }
+    // The watchdog's connection and schedule survive a GitHub auth failure.
+    let retry = interval
+        .unwrap_or(duration(&cfg.github.coord_interval).expect("validated"))
+        .max(coord::MIN_INTERVAL);
+    let github = async {
+        loop {
+            let args = Args {
+                cmd: Box::new(Cmd::Coord { cmd: mode }),
+            };
+            let _ = run_github(ctx, args).await;
+            tracing::warn!("GitHub coordinator round stopped. Check GitHub access.");
+            tokio::time::sleep(retry).await;
+        }
+    };
+    tokio::select! {
+        r = github => r,
+        () = inbox_watch::run(&bus, &controller, &sender, threshold) => Ok(EXIT_OK),
+    }
+}
+
+async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     if let Cmd::Tap {
         cmd:
             TapCmd::Formula {
