@@ -1173,6 +1173,9 @@ async fn driver_reports_built_car_without_writes() {
         async fn inspect(&self, _: &train::Car) -> crate::Result<train::CarGate> {
             Ok(train::CarGate::Ready)
         }
+        async fn receipt_carries(&self, _: &train::Car) -> crate::Result<bool> {
+            Ok(true)
+        }
     }
     let Some(h) = hub() else { return };
     let dir = tempfile::tempdir().unwrap();
@@ -1211,7 +1214,7 @@ async fn driver_reports_built_car_without_writes() {
         head,
         ready_at: "20261129T000000Z".into(),
         ahead: None,
-        merge: None,
+        merge: Some(train::MergeKind::Author),
         asked: None,
         asked_at: None,
         review_asked: None,
@@ -1235,6 +1238,22 @@ async fn driver_reports_built_car_without_writes() {
     .await
     .unwrap();
     assert_eq!(lines, ["#7: built"]);
+    let lines = train::step_existing(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snap,
+        &Ready,
+        &[],
+        url,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(lines, ["#7: built"]);
+    assert!(snap.train.cars[0].review_asked.is_none());
     assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
     lock.release().await;
 }

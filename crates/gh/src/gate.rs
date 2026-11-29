@@ -1209,6 +1209,45 @@ fn carry_verdicts(f: &Facts) -> BTreeMap<&str, Verdict> {
     verdicts
 }
 
+/// Whether the current head has an independently reviewed ancestor whose receipt carries.
+/// Used by the train before requesting a merge-only review, including while CI or the bot
+/// is still pending. The landing gate remains authoritative for those other checks.
+pub(crate) async fn has_carried_receipt<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    head: &str,
+) -> Result<bool> {
+    if repo != RECEIPT_CARRY_REPO || !s.gate_rules(repo).receipt {
+        return Ok(false);
+    }
+    let pr = fetch_pr(gh, s, repo, number).await?;
+    if pr.head != head {
+        return Ok(false);
+    }
+    let issue = state::issue_from_branch(&pr.branch, &s.branch_prefix).unwrap_or(number);
+    let authors = state::author_families(&bus.trees().await?, repo, &pr.branch, issue);
+    let mut facts = Facts {
+        pr,
+        ..Facts::default()
+    };
+    facts.authors = Some(Ok(authors));
+    facts.receipts = Some(Ok(receipts(bus, s, repo, number).await?));
+    let verdicts = carry_verdicts(&facts);
+    if verdicts.get(head) == Some(&Verdict::Findings) {
+        return Ok(false);
+    }
+    let main = main_head(gh, s, repo).await?;
+    Ok(
+        carry::from_remote(&s.receipt_carry_url, head, &main, &verdicts)
+            .await
+            .map_err(Error::Invalid)?
+            .is_some(),
+    )
+}
+
 /// ROLE-11 over what was read: a clean receipt for the given head, sent by the reviewer it
 /// names, from a family none of the authors used. Else why not, and whether waiting may
 /// bring one.

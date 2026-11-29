@@ -92,20 +92,20 @@ pub(super) async fn from_remote(
         };
         hgl_ai_proto::check_head(auto_tree)
             .map_err(|_| "git merge-tree gave invalid tree".to_string())?;
+        let mut conflicts = BTreeSet::new();
         if automatic.status.code() == Some(1) {
-            let mut saw_conflict = false;
             let mut terminated = false;
             for path in fields {
                 if path.is_empty() {
                     terminated = true;
                     break;
                 }
-                saw_conflict = true;
                 if !documentation(path) {
                     return Ok(None);
                 }
+                conflicts.insert(path);
             }
-            if !saw_conflict || !terminated {
+            if conflicts.is_empty() || !terminated {
                 return Err("git merge-tree gave invalid conflict paths".into());
             }
         }
@@ -130,7 +130,7 @@ pub(super) async fn from_remote(
             .stdout
             .split(|&b| b == 0)
             .filter(|p| !p.is_empty())
-            .any(|p| !documentation(p))
+            .any(|p| !conflicts.contains(p))
         {
             return Ok(None);
         }
@@ -299,6 +299,68 @@ mod tests {
         repo.advance_main("guide.md", "main");
         repo.advance_main("code.rs", "main");
         repo.git(&["merge", "--no-ff", "--no-edit", "-Xours", "main"]);
+        assert_eq!(repo.carry(&[&reviewed]).await, None);
+    }
+
+    #[tokio::test]
+    async fn rejects_unconflicted_documentation_edits() {
+        let repo = History::new();
+        let reviewed = repo.commit("guide.md", "reviewed");
+        repo.advance_main("main", "change");
+        repo.git(&["merge", "--no-ff", "--no-edit", "main"]);
+        std::fs::write(repo.0.path().join("guide.md"), "unreviewed").unwrap();
+        repo.git(&["commit", "-a", "--amend", "--no-edit"]);
+        assert_eq!(repo.carry(&[&reviewed]).await, None);
+
+        let repo = History::new();
+        repo.git(&["switch", "main"]);
+        repo.commit("conflict.md", "base");
+        repo.git(&["switch", "pr"]);
+        repo.git(&["merge", "--ff-only", "main"]);
+        let reviewed = repo.commit("conflict.md", "reviewed");
+        repo.advance_main("conflict.md", "main");
+        repo.git(&["merge", "--no-ff", "--no-edit", "-Xours", "main"]);
+        assert_eq!(
+            repo.carry(&[&reviewed]).await.as_deref(),
+            Some(reviewed.as_str())
+        );
+        std::fs::write(repo.0.path().join("unrelated.md"), "unreviewed").unwrap();
+        repo.git(&["add", "unrelated.md"]);
+        repo.git(&["commit", "--amend", "--no-edit"]);
+        assert_eq!(repo.carry(&[&reviewed]).await, None);
+    }
+
+    #[tokio::test]
+    async fn rejects_committed_code_markers_and_reversed_parents() {
+        let repo = History::new();
+        let reviewed = repo.commit("common", "reviewed");
+        let main = repo.advance_main("common", "main");
+        let output = std::process::Command::new("git")
+            .current_dir(repo.0.path())
+            .args(["merge-tree", "--write-tree", &reviewed, &main])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let tree = String::from_utf8(output.stdout).unwrap();
+        let tree = tree.lines().next().unwrap();
+        let merge = repo.git(&[
+            "commit-tree",
+            tree,
+            "-p",
+            &reviewed,
+            "-p",
+            &main,
+            "-m",
+            "markers",
+        ]);
+        repo.git(&["reset", "--hard", &merge]);
+        assert_eq!(repo.carry(&[&reviewed]).await, None);
+
+        repo.git(&["switch", "main"]);
+        repo.git(&["merge", "--no-ff", "--no-edit", "-Xours", &reviewed]);
+        let reversed = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["switch", "pr"]);
+        repo.git(&["reset", "--hard", &reversed]);
         assert_eq!(repo.carry(&[&reviewed]).await, None);
     }
 

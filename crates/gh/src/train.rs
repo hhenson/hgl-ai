@@ -271,6 +271,18 @@ impl<G: crate::exec::Gh> Inspect for GateAdapter<'_, G> {
             _ => CarGate::Wait,
         })
     }
+
+    async fn receipt_carries(&self, car: &Car) -> Result<bool> {
+        crate::gate::has_carried_receipt(
+            self.gh,
+            self.settings,
+            self.bus,
+            self.repo,
+            car.pr,
+            &car.head,
+        )
+        .await
+    }
 }
 
 /// A departed car may enter again only after a newer Ready.
@@ -2085,6 +2097,12 @@ pub enum CarGate {
 
 pub trait Inspect: Sync {
     fn inspect(&self, car: &Car) -> impl std::future::Future<Output = Result<CarGate>> + Send;
+    fn receipt_carries(
+        &self,
+        _car: &Car,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send {
+        async { Ok(false) }
+    }
 }
 
 async fn external_departure<G: crate::exec::Gh>(
@@ -2360,6 +2378,7 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             history::Prediction::Contained => {
                 if car.merge == Some(MergeKind::Author)
                     && car.review_asked.as_deref() != Some(car.head.as_str())
+                    && !inspector.receipt_carries(&car).await?
                 {
                     if !dry_run {
                         request_review(gh, settings, bus, repo, lock, snapshot, index).await?;
@@ -2620,6 +2639,7 @@ pub async fn step<G: crate::exec::Gh>(
                     .await?,
                     history::Prediction::Contained
                 )
+                && !gate.receipt_carries(&car).await?
             {
                 lines.push(format!("#{}: would request merge-only review", car.pr));
                 stopped_at = Some(index);
