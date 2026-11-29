@@ -16,6 +16,7 @@
 //! | [`progress`] | `HGL_STATE/landing.<repo>.<pr>`: what a landing has done, so a retry resumes |
 //! | [`intent`] | the landing record's states: the only writer of `landing.<repo>.<pr>` |
 //! | [`pins`] | `gh pins sync`: the wrapper's submodule pins |
+//! | [`precheck`] | `gh precheck`: mechanical checks at an exact head |
 //! | [`release`] | `gh release watch`: every workflow run on a commit |
 //! | [`tap`] | `gh tap release`, `gh tap formula`: the Homebrew tap |
 //! | [`verdict`] | `gh approve`, `gh sendback`: the controller's verdict on an exact head |
@@ -36,6 +37,7 @@ pub mod landing;
 pub mod lock;
 pub mod merge;
 pub mod pins;
+pub mod precheck;
 pub use intent::progress;
 pub mod release;
 pub mod routing;
@@ -138,6 +140,7 @@ pub struct Settings {
     pub host: String,
     pub owner: String,
     pub(crate) receipt_carry_url: String,
+    clone_url: String,
     pub repos: Vec<String>,
     pub branch_prefix: String,
     pub wrapper: String,
@@ -226,6 +229,7 @@ impl Settings {
             host: cfg.host.clone(),
             owner: g.owner.clone(),
             receipt_carry_url: g.clone_url_for(gate::RECEIPT_CARRY_REPO),
+            clone_url: g.clone_url.clone(),
             repos: g.repos.clone(),
             branch_prefix: g.branch_prefix.clone(),
             wrapper: g.wrapper.clone(),
@@ -294,6 +298,12 @@ impl Settings {
     /// `owner/name`
     pub fn full(&self, repo: &str) -> String {
         format!("{}/{}", self.owner, repo)
+    }
+
+    pub(crate) fn clone_url_for(&self, repo: &str) -> String {
+        self.clone_url
+            .replace("{owner}", &self.owner)
+            .replace("{repo}", repo)
     }
 
     /// Repositories whose merges are followed by a pin update of the wrapper (ROLE-12).

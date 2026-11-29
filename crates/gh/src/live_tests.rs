@@ -553,6 +553,8 @@ mod landing;
 mod lock;
 #[path = "tests/live/pins.rs"]
 mod pins;
+#[path = "tests/live/precheck.rs"]
+mod precheck;
 #[path = "tests/live/retarget.rs"]
 mod retarget;
 #[path = "tests/live/routing.rs"]
