@@ -58,17 +58,31 @@ pub async fn evaluate<G: Gh>(
     let rules = Rules::read(bus).await?;
     let full = s.full(repo);
     let enabled = |id| rules.enabled(id, repo, &full);
+    for rule in &rules.rules {
+        if enabled(&rule.id)
+            && ![
+                "PC-1", "PC-2", "PC-3", "PC-4", "PC-5", "PC-6", "PC-7", "PC-8",
+            ]
+            .contains(&rule.id.as_str())
+        {
+            return Err(invalid(format!(
+                "enabled mechanical rule {} has no implementation",
+                rule.id
+            )));
+        }
+    }
     let pull = gate::fetch_pr(gh, s, repo, pr)
         .await
         .map_err(|_| invalid("could not read pull request"))?;
     let main = gate::main_head(gh, s, repo)
         .await
         .map_err(|_| invalid("could not read main"))?;
+    hgl_ai_proto::check_head(&main).map_err(|_| invalid("invalid main head"))?;
     if !pull.head.eq_ignore_ascii_case(head) {
         return Err(invalid("pull request head changed"));
     }
     let mut findings = Vec::new();
-    let comments = if ["PC-1", "PC-4", "PC-5", "PC-7"]
+    let comments = if ["PC-1", "PC-3", "PC-4", "PC-5", "PC-7"]
         .iter()
         .any(|id| enabled(id))
     {
@@ -89,7 +103,7 @@ pub async fn evaluate<G: Gh>(
     } else {
         Vec::new()
     };
-    let ready = exact_ready(&comments, &s.note_authors, &pull.head);
+    let ready = standing_ready(&comments, &s.note_authors, &pull.head);
     let latest_ready = comments
         .iter()
         .filter(|c| {
@@ -97,7 +111,7 @@ pub async fn evaluate<G: Gh>(
                 && bot::note_state(std::slice::from_ref(*c)) == Some(NoteState::Ready)
         })
         .max_by_key(|c| &c.created_at);
-    if enabled("PC-1") && ready.is_none() {
+    if enabled("PC-1") && exact_ready(&comments, &s.note_authors, &pull.head).is_none() {
         findings.push(finding(
             "PC-1",
             "No standing Ready from an allowed author names the full current head.",
@@ -116,11 +130,17 @@ pub async fn evaluate<G: Gh>(
         ));
     }
     if enabled("PC-2") {
-        if pull.base != "main" || pull.mergeable != Some(true) {
+        if pull.state != "open"
+            || pull.merged
+            || pull.base != "main"
+            || pull.mergeable == Some(false)
+        {
             findings.push(finding(
                 "PC-2",
                 "The pull request is not known to merge cleanly into main.",
             ));
+        } else if pull.mergeable.is_none() {
+            return Err(invalid("GitHub is still computing mergeability; retry"));
         } else {
             let comparison = exec::get(gh, &format!("repos/{full}/compare/{}...{main}", pull.head))
                 .await
@@ -134,7 +154,7 @@ pub async fn evaluate<G: Gh>(
                     exec::get(gh, &format!("repos/{full}/compare/{main}...{}", pull.head))
                         .await
                         .map_err(|_| invalid("could not compare main and head"))?;
-                if overlapping_crates(&comparison, &feature)? {
+                if overlapping_crates(&comparison, &feature, &s.gate_rules(repo).global_paths)? {
                     let names = s.gate_rules(repo).verdicts;
                     let mut passed = !names.is_empty();
                     for name in names {
@@ -159,7 +179,7 @@ pub async fn evaluate<G: Gh>(
     }
     if enabled("PC-6") {
         let query = format!(
-            "query($owner: String!, $name: String!, $endCursor: String) {{ repository(owner: $owner, name: $name) {{ pullRequest(number: {pr}) {{ reviewThreads(first: 100, after: $endCursor) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ isResolved comments(first: 1) {{ totalCount nodes {{ author {{ login }} }} }} }} }} }} }} }}"
+            "query($owner: String!, $name: String!, $endCursor: String) {{ repository(owner: $owner, name: $name) {{ pullRequest(number: {pr}) {{ reviewThreads(first: 100, after: $endCursor) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ isResolved comments(first: 100) {{ totalCount nodes {{ author {{ login }} originalCommit {{ oid }} commit {{ oid }} }} }} }} }} }} }} }}"
         );
         let pages = exec::graphql(
             gh,
@@ -169,7 +189,7 @@ pub async fn evaluate<G: Gh>(
         )
         .await
         .map_err(|_| invalid("could not read review threads"))?;
-        if bot_threads_open(&pages, &s.review_bot)? {
+        if bot_threads_open(&pages, &s.review_bot, &s.note_authors, &pull.head)? {
             findings.push(finding(
                 "PC-6",
                 "A bot review thread is unresolved or has no reply.",
@@ -220,7 +240,7 @@ pub async fn evaluate<G: Gh>(
         }
     }
     if enabled("PC-3") {
-        let remote = format!("https://github.com/{full}.git");
+        let remote = s.clone_url_for(repo);
         if !merge_shape(
             &remote,
             &pull.head,
@@ -259,7 +279,11 @@ pub async fn evaluate<G: Gh>(
     })
 }
 
-fn overlapping_crates(main: &serde_json::Value, feature: &serde_json::Value) -> Result<bool> {
+fn overlapping_crates(
+    main: &serde_json::Value,
+    feature: &serde_json::Value,
+    global_paths: &[String],
+) -> Result<bool> {
     fn paths(value: &serde_json::Value) -> Result<Vec<&str>> {
         let files = value
             .get("files")
@@ -282,22 +306,27 @@ fn overlapping_crates(main: &serde_json::Value, feature: &serde_json::Value) -> 
         }
         Ok(paths)
     }
-    fn crate_name(path: &str) -> Option<&str> {
-        path.strip_prefix("crates/")?
-            .split_once('/')
-            .map(|(name, _)| name)
+    fn project(path: &str) -> &str {
+        if let Some(rest) = path.strip_prefix("crates/") {
+            return rest.split('/').next().unwrap_or(rest);
+        }
+        path.split('/').next().unwrap_or(path)
     }
     let a = paths(main)?;
     let b = paths(feature)?;
     // Workspace-wide files may affect every crate.
-    let global = |path: &str| matches!(path, "Cargo.toml" | "Cargo.lock");
+    let global = |path: &str| {
+        matches!(path, "Cargo.toml" | "Cargo.lock")
+            || global_paths.iter().any(|prefix| {
+                path == prefix
+                    || path.starts_with(prefix)
+                        && (prefix.ends_with('/')
+                            || path.as_bytes().get(prefix.len()) == Some(&b'/'))
+            })
+    };
     Ok(a.iter().any(|p| global(p)) && !b.is_empty()
         || b.iter().any(|p| global(p)) && !a.is_empty()
-        || a.iter().filter_map(|p| crate_name(p)).any(|name| {
-            b.iter()
-                .filter_map(|p| crate_name(p))
-                .any(|other| name == other)
-        }))
+        || a.iter().any(|p| b.iter().any(|q| project(p) == project(q))))
 }
 
 /// Replay merges against their recorded parents in an isolated bare repository. Git's
@@ -350,6 +379,17 @@ async fn merge_shape(remote: &str, head: &str, main: &str, ready: &str) -> Resul
         let parents: Vec<_> = info.split_whitespace().collect();
         if parents.len() != 2 {
             return Ok(false);
+        }
+        let first_on_main = git(
+            dir.path(),
+            &["merge-base", "--is-ancestor", parents[0], main],
+            None,
+        )
+        .await?;
+        match first_on_main.status.code() {
+            Some(0) => return Ok(false),
+            Some(1) => {}
+            _ => return Err(invalid("could not inspect merge ancestry")),
         }
         let ancestor = git(
             dir.path(),
@@ -405,12 +445,22 @@ async fn merge_shape(remote: &str, head: &str, main: &str, ready: &str) -> Resul
         }
         for path in conflicts {
             let path = std::str::from_utf8(path).map_err(|_| invalid("invalid conflict path"))?;
-            if !ready.contains(path) {
+            if !mentions_path(ready, path) {
                 return Ok(false);
             }
         }
     }
     Ok(true)
+}
+
+fn mentions_path(text: &str, path: &str) -> bool {
+    fn path_char(c: char) -> bool {
+        c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')
+    }
+    text.match_indices(path).any(|(i, _)| {
+        !text[..i].chars().next_back().is_some_and(path_char)
+            && !text[i + path.len()..].chars().next().is_some_and(path_char)
+    })
 }
 
 async fn git(
@@ -426,6 +476,9 @@ async fn git(
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_GRAFT_FILE")
+        .env_remove("GIT_SHALLOW_FILE")
+        .env_remove("GIT_ATTR_SOURCE")
         .env_remove("GIT_CONFIG_PARAMETERS")
         .env_remove("GIT_CONFIG_COUNT")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
@@ -453,28 +506,33 @@ async fn git(
 
 fn added_lines(diff: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut path = "";
+    let mut in_hunk = false;
     diff.lines().filter_map(move |line| {
-        if let Some(p) = line.strip_prefix("+++ b/") {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            path = "";
+            return None;
+        }
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+            return None;
+        }
+        if !in_hunk && let Some(p) = line.strip_prefix("+++ b/") {
             path = p;
             return None;
         }
-        if line.starts_with("--- ") || line.starts_with("+++ ") {
+        if !in_hunk && (line.starts_with("--- ") || line.starts_with("+++ ")) {
             return None;
         }
         line.strip_prefix('+').map(|text| (path, text))
     })
 }
 
-fn sensitive(text: &str, host: &str) -> bool {
+fn sensitive(text: &str, _host: &str) -> bool {
     static PATTERNS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)(?:/home/[a-z0-9_.-]+\b|/users/[a-z0-9_.-]+\b|/t{1}mp/[a-z0-9_.-]+|[a-z]:\\users\\[a-z0-9_.-]+|\bgh[pousr]_[a-z0-9]{20,}\b|\bgithub_pat_[a-z0-9_]{20,}\b|\bsk-(?:proj-)?[a-z0-9_-]{20,}\b|\bAKIA[A-Z0-9]{16}\b|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)").unwrap()
+        regex::Regex::new(r"(?:/Users/[a-zA-Z0-9_.-]+\b|(?i:/home/[a-z0-9_.-]+\b|/t{1}mp/[a-z0-9_.-]+|[a-z]:\\users\\[a-z0-9_.-]+|\bgh[pousr]_[a-z0-9]{20,}\b|\bgithub_pat_[a-z0-9_]{20,}\b|\bsk-(?:proj-)?[a-z0-9_-]{20,}\b|\bAKIA[A-Z0-9]{16}\b|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\bhost(?:name)?\s*[:=]\s*[a-z0-9][a-z0-9.-]*))").unwrap()
     });
     PATTERNS.is_match(text)
-        || (!host.is_empty()
-            && host.len() >= 4
-            && text
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-                .any(|w| w.eq_ignore_ascii_case(host)))
 }
 
 fn test_path(path: &str) -> bool {
@@ -487,9 +545,17 @@ fn test_path(path: &str) -> bool {
 
 fn unsafe_test_line(line: &str) -> bool {
     static PATTERNS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)(?:/t{1}mp/|/var/(?:run|lib)/|(?:127\.0\.0\.1|localhost|0\.0\.0\.0):[1-9][0-9]{1,4}\b|(?:127\.0\.0\.1|localhost|0\.0\.0\.0)\"\s*,\s*[1-9][0-9]{1,4}\b|\b(?:write|create_dir|create_dir_all|File::create)\s*\(\s*\"(?:\./|src/|tests/))"#).unwrap()
+        regex::Regex::new(r#"(?i)(?:/t{1}mp/|/var/(?:run|lib)/|/run/user/|XDG_RUNTIME_DIR|\b(?:write|create_dir|create_dir_all|File::create)\s*\(\s*\"(?:\./|src/|tests/))"#).unwrap()
     });
-    PATTERNS.is_match(line)
+    static PORT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)(?:127\.0\.0\.1|localhost|0\.0\.0\.0)(?::|\"\s*,\s*)[1-9][0-9]{1,4}\b"#,
+        )
+        .unwrap()
+    });
+    static BIND: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:bind|listen)\s*\(").unwrap());
+    PATTERNS.is_match(line) || (BIND.is_match(line) && PORT.is_match(line))
 }
 
 fn unsafe_test_diff(diff: &str) -> bool {
@@ -502,10 +568,24 @@ fn unsafe_test_diff(diff: &str) -> bool {
             in_test = test_path(path);
             continue;
         }
-        if (line.starts_with('+') || line.starts_with(' '))
-            && (line.contains("#[cfg(test)]")
-                || line.contains("#[test]")
-                || line.contains("#[tokio::test]"))
+        if line.starts_with("@@ ")
+            && line
+                .split_once("@@ ")
+                .and_then(|(_, tail)| tail.split_once(" @@"))
+                .is_some_and(|(_, context)| {
+                    context.contains("mod tests") || context.contains("fn test_")
+                })
+        {
+            in_test = true;
+        }
+        let content = line
+            .strip_prefix('+')
+            .or_else(|| line.strip_prefix(' '))
+            .unwrap_or("")
+            .trim_start();
+        if content.starts_with("#[cfg(test)]")
+            || content.starts_with("#[test]")
+            || content.starts_with("#[tokio::test]")
         {
             in_test = true;
         }
@@ -516,7 +596,12 @@ fn unsafe_test_diff(diff: &str) -> bool {
     false
 }
 
-fn bot_threads_open(pages: &[serde_json::Value], bot_login: &str) -> Result<bool> {
+fn bot_threads_open(
+    pages: &[serde_json::Value],
+    bot_login: &str,
+    authors: &[String],
+    head: &str,
+) -> Result<bool> {
     let mut open = false;
     if pages.is_empty() {
         return Err(invalid("incomplete review threads"));
@@ -545,11 +630,35 @@ fn bot_threads_open(pages: &[serde_json::Value], bot_login: &str) -> Result<bool
                 .pointer("/comments/totalCount")
                 .and_then(|v| v.as_u64())
                 .ok_or_else(|| invalid("incomplete review threads"))?;
-            let author = thread
-                .pointer("/comments/nodes/0/author/login")
-                .and_then(|v| v.as_str())
+            let comments = thread
+                .pointer("/comments/nodes")
+                .and_then(|v| v.as_array())
                 .ok_or_else(|| invalid("incomplete review threads"))?;
-            if bot::is_bot(author, bot_login) && (!resolved || count < 2) {
+            if count != comments.len() as u64 || comments.is_empty() {
+                return Err(invalid("incomplete review thread comments"));
+            }
+            let first = &comments[0];
+            let Some(author) = first.pointer("/author/login").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !bot::is_bot(author, bot_login) {
+                continue;
+            }
+            let commit = first
+                .pointer("/originalCommit/oid")
+                .or_else(|| first.pointer("/commit/oid"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| invalid("bot thread has no commit"))?;
+            hgl_ai_proto::check_head(commit).map_err(|_| invalid("invalid bot thread commit"))?;
+            if commit.eq_ignore_ascii_case(head) {
+                continue;
+            }
+            let replied = comments
+                .iter()
+                .skip(1)
+                .filter_map(|c| c.pointer("/author/login").and_then(|v| v.as_str()))
+                .any(|login| !bot::is_bot(login, bot_login) && bot::is_note_author(login, authors));
+            if !resolved || !replied {
                 open = true;
             }
         }
@@ -558,39 +667,57 @@ fn bot_threads_open(pages: &[serde_json::Value], bot_login: &str) -> Result<bool
 }
 
 fn ready_fields(body: &str) -> bool {
-    let text = body.to_ascii_lowercase();
-    let family = [
-        "codex",
-        "claude",
-        "gemini",
-        "gpt",
-        "openai",
-        "anthropic",
-        "google",
-    ]
-    .iter()
-    .any(|s| text.contains(s));
-    let model = regex::Regex::new(r"(?i)\b(?:gpt-[a-z0-9][a-z0-9.-]*|claude-[a-z0-9][a-z0-9.-]*|gemini-[a-z0-9][a-z0-9.-]*|model\s*[:=]\s*[a-z0-9][a-z0-9._-]*)\b").unwrap().is_match(body);
+    let family = regex::Regex::new(r"(?i)(?:\[(?:codex|claude|gemini|gpt|openai|anthropic|google)\]|\bfamily\s*[:=]\s*[a-z0-9_-]+|\b(?:claude|gemini|openai|anthropic|google|codex)\s+)").unwrap().is_match(body);
+    let model = regex::Regex::new(r"(?i)\b(?:gpt-[a-z0-9][a-z0-9.-]*|claude-[a-z0-9][a-z0-9.-]*|gemini-[a-z0-9][a-z0-9.-]*|(?:claude|gemini)\s+[a-z0-9. -]*[0-9][a-z0-9. -]*|model\s*[:=]\s*[a-z0-9][a-z0-9._-]*)\b").unwrap().is_match(body);
     let scope =
-        regex::Regex::new(r"(?i)\b(?:unit|integration|jetstream|nats|end.to.end|e2e|live)\b")
+        regex::Regex::new(r"(?i)\b(?:unit|integration|jetstream|nats|end.to.end|e2e|live|recipe|fmt|clippy|docs.only|web)\b")
             .unwrap()
             .is_match(body);
     family && model && scope
 }
 
 fn bot_misuse(comments: &[Comment], authors: &[String], owner: &str) -> bool {
-    comments
+    let mut notes: Vec<_> = comments
         .iter()
-        .filter(|c| {
-            bot::is_note_author(&c.author, authors) && !c.author.eq_ignore_ascii_case(owner)
-        })
-        .any(|c| {
-            let lower = c.body.to_ascii_lowercase();
-            lower.contains(bot::REQUEST)
-                || (bot::note_state(std::slice::from_ref(c)) == Some(NoteState::Blocked)
-                    && lower.contains("bot")
-                    && (lower.contains("pending") || lower.contains("running")))
-        })
+        .filter(|c| bot::is_note_author(&c.author, authors))
+        .collect();
+    notes.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    let mut misuse = false;
+    for c in notes {
+        let state = bot::note_state(std::slice::from_ref(c));
+        if matches!(
+            state,
+            Some(NoteState::Ready | NoteState::Sendback | NoteState::Approved | NoteState::Landed)
+        ) {
+            misuse = false;
+        }
+        if c.author.eq_ignore_ascii_case(owner)
+            || matches!(
+                state,
+                Some(NoteState::Sendback | NoteState::Approved | NoteState::Landed)
+            )
+        {
+            continue;
+        }
+        let lower = c.body.to_ascii_lowercase();
+        let mut fenced = false;
+        let mut request = false;
+        for line in lower.lines() {
+            let line = line.trim();
+            if line.starts_with("```") || line.starts_with("~~~") {
+                fenced = !fenced;
+                continue;
+            }
+            if !fenced && line == bot::REQUEST {
+                request = true;
+            }
+        }
+        misuse |= request
+            || (state == Some(NoteState::Blocked)
+                && lower.contains("bot")
+                && (lower.contains("pending") || lower.contains("running")));
+    }
+    misuse
 }
 
 /// A validated snapshot of the hub's rule list and its KV revision.
@@ -636,6 +763,20 @@ impl Rules {
 
 /// Find the standing Ready from an allowed note author only when it names the exact full
 /// head. A later clearing note invalidates the earlier Ready.
+fn standing_ready<'a>(
+    comments: &'a [Comment],
+    authors: &[String],
+    head: &str,
+) -> Option<&'a Comment> {
+    let allowed = bot::by_note_authors(comments, authors);
+    let at = bot::ready_mark(&allowed, head).at?;
+    comments.iter().rfind(|c| {
+        c.created_at == at
+            && bot::is_note_author(&c.author, authors)
+            && bot::note_state(std::slice::from_ref(*c)) == Some(NoteState::Ready)
+    })
+}
+
 pub fn exact_ready<'a>(
     comments: &'a [Comment],
     authors: &[String],
@@ -644,13 +785,7 @@ pub fn exact_ready<'a>(
     if head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let allowed = bot::by_note_authors(comments, authors);
-    let at = bot::ready_mark(&allowed, head).at?;
-    let ready = comments.iter().rfind(|c| {
-        c.created_at == at
-            && bot::is_note_author(&c.author, authors)
-            && bot::note_state(std::slice::from_ref(*c)) == Some(NoteState::Ready)
-    })?;
+    let ready = standing_ready(comments, authors, head)?;
     let first = ready.body.lines().next()?;
     let re = regex::Regex::new(r"(?i)\bat\s+([0-9a-f]{7,40})\b").unwrap();
     let captures = re.captures(first)?;
@@ -685,6 +820,14 @@ mod tests {
         let full = format!("[codex] Ready: repo#1 at {head}");
         assert!(exact_ready(&[comment("fleet", &full, "1")], &authors, head).is_some());
         assert!(exact_ready(&[comment("stranger", &full, "1")], &authors, head).is_none());
+        assert!(
+            standing_ready(
+                &[comment("fleet", "[codex] Ready: repo#1 at 12345678", "1")],
+                &authors,
+                head
+            )
+            .is_some()
+        );
         assert!(
             exact_ready(
                 &[comment("fleet", &format!("{full}g"), "1")],
@@ -723,6 +866,9 @@ mod tests {
         ));
         assert!(!ready_fields("[codex] Ready; unit tests passed"));
         assert!(!ready_fields("[codex] gpt-6.1-terra Ready; tests passed"));
+        assert!(!ready_fields("gpt-6.1-terra; unit tests passed"));
+        assert!(ready_fields("Claude Opus 5.5; docs-only validation"));
+        assert!(ready_fields("Gemini 4 Carbon; fmt and recipe pass"));
     }
 
     #[test]
@@ -741,6 +887,33 @@ mod tests {
         ));
         assert!(bot_misuse(
             &[comment("fleet", text, "1")],
+            &authors,
+            "owner"
+        ));
+        assert!(!bot_misuse(
+            &[comment(
+                "fleet",
+                "[codex] Ready: No fleet @codex review requested; `@codex review` is skipped",
+                "1"
+            )],
+            &authors,
+            "owner"
+        ));
+        assert!(!bot_misuse(
+            &[comment(
+                "fleet",
+                "[codex] Ready:\n```\n@codex review\n```",
+                "1"
+            )],
+            &authors,
+            "owner"
+        ));
+        assert!(!bot_misuse(
+            &[
+                comment("fleet", "[codex] Blocked: bot pending", "1"),
+                comment("fleet", "[codex] Sent back: @codex review", "2"),
+                comment("fleet", "[codex] Ready: fixed", "3")
+            ],
             &authors,
             "owner"
         ));
@@ -769,16 +942,71 @@ mod tests {
             ""
         ));
         assert!(!sensitive("/home/[a-z]", ""));
-        assert!(sensitive("run on example-host today", "example-host"));
+        assert!(!sensitive("run on example-host today", "example-host"));
+        assert!(!sensitive("crates/install/src/users/mod.rs", "test"));
+        assert!(!sensitive("/users/list", "test"));
+        assert!(!unsafe_test_line(
+            "assert_eq!(url, \"nats://127.0.0.1:4222\");"
+        ));
+        assert!(unsafe_test_diff(&format!(
+            "diff --git a/src/a.rs b/src/a.rs\n+++ b/src/a.rs\n@@ -10,2 +10,3 @@ mod tests {{\n+let x = \"/{}/bad\";\n",
+            "tmp"
+        )));
+        assert!(!unsafe_test_diff(&format!(
+            "diff --git a/src/a.rs b/src/a.rs\n+++ b/src/a.rs\n+let s = \"#[cfg(test)]\";\n+let x = \"/{}/bad\";\n",
+            "tmp"
+        )));
+        assert_eq!(
+            added_lines("+++ b/a\n@@ -1 +1 @@\n+++ more\n")
+                .next()
+                .unwrap()
+                .1,
+            "++ more"
+        );
+        assert!(!mentions_path("docs/README.md", "README.md"));
+        assert!(mentions_path("resolved `README.md`", "README.md"));
     }
 
     #[test]
     fn bot_threads_require_reply_resolution_and_complete_pages() {
-        let page = |resolved, count, next| serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":next},"nodes":[{"isResolved":resolved,"comments":{"totalCount":count,"nodes":[{"author":{"login":"reviewer-bot"}}]}}]}}}}});
-        assert!(bot_threads_open(&[page(false, 2, false)], "reviewer-bot").unwrap());
-        assert!(bot_threads_open(&[page(true, 1, false)], "reviewer-bot").unwrap());
-        assert!(!bot_threads_open(&[page(true, 2, false)], "reviewer-bot").unwrap());
-        assert!(bot_threads_open(&[page(true, 2, true)], "reviewer-bot").is_err());
+        let old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let page = |resolved, author: Option<&str>, commit, reply: Option<&str>, next| {
+            let mut comments = vec![
+                serde_json::json!({"author":author.map(|v| serde_json::json!({"login":v})),"originalCommit":{"oid":commit}}),
+            ];
+            if let Some(reply) = reply {
+                comments.push(serde_json::json!({"author":{"login":reply}}));
+            }
+            serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":next},"nodes":[{"isResolved":resolved,"comments":{"totalCount":comments.len(),"nodes":comments}}]}}}}})
+        };
+        let authors = vec!["fleet".into()];
+        let check = |p| bot_threads_open(&[p], "reviewer-bot", &authors, head);
+        assert!(check(page(false, Some("reviewer-bot"), old, Some("fleet"), false)).unwrap());
+        assert!(
+            check(page(
+                true,
+                Some("reviewer-bot"),
+                old,
+                Some("stranger"),
+                false
+            ))
+            .unwrap()
+        );
+        assert!(
+            check(page(
+                true,
+                Some("reviewer-bot"),
+                old,
+                Some("reviewer-bot"),
+                false
+            ))
+            .unwrap()
+        );
+        assert!(!check(page(true, Some("reviewer-bot"), old, Some("fleet"), false)).unwrap());
+        assert!(!check(page(false, Some("reviewer-bot"), head, None, false)).unwrap());
+        assert!(!check(page(false, None, old, None, false)).unwrap());
+        assert!(check(page(true, Some("reviewer-bot"), old, Some("fleet"), true)).is_err());
     }
 
     #[test]
@@ -787,21 +1015,44 @@ mod tests {
         assert!(
             overlapping_crates(
                 &files(&["crates/a/src/lib.rs"]),
-                &files(&["crates/a/tests/x.rs"])
+                &files(&["crates/a/tests/x.rs"]),
+                &[]
             )
             .unwrap()
         );
         assert!(
             !overlapping_crates(
                 &files(&["crates/a/src/lib.rs"]),
-                &files(&["crates/b/src/lib.rs"])
+                &files(&["crates/b/src/lib.rs"]),
+                &[]
             )
             .unwrap()
         );
         assert!(
-            overlapping_crates(&files(&["Cargo.lock"]), &files(&["crates/a/src/lib.rs"])).unwrap()
+            overlapping_crates(
+                &files(&["Cargo.lock"]),
+                &files(&["crates/a/src/lib.rs"]),
+                &[]
+            )
+            .unwrap()
         );
-        assert!(overlapping_crates(&serde_json::json!({}), &files(&[])).is_err());
+        assert!(
+            overlapping_crates(
+                &files(&["runtime/cpp/arena.cpp"]),
+                &files(&["runtime/cpp/arena.cpp"]),
+                &[]
+            )
+            .unwrap()
+        );
+        assert!(
+            overlapping_crates(
+                &files(&["spec/hgl_spec/a"]),
+                &files(&["crates/a/a"]),
+                &["spec/hgl_spec".into()]
+            )
+            .unwrap()
+        );
+        assert!(overlapping_crates(&serde_json::json!({}), &files(&[]), &[]).is_err());
     }
 
     #[tokio::test]
@@ -846,6 +1097,14 @@ mod tests {
         let head = run(&["rev-parse", "HEAD"]);
         assert!(
             !merge_shape(dir.path().to_str().unwrap(), &head, &main, "")
+                .await
+                .unwrap()
+        );
+        run(&["checkout", "-q", "main"]);
+        run(&["merge", "-q", "--no-ff", "feature", "-m", "foxtrot"]);
+        let foxtrot = run(&["rev-parse", "HEAD"]);
+        assert!(
+            !merge_shape(dir.path().to_str().unwrap(), &foxtrot, &main, "")
                 .await
                 .unwrap()
         );
