@@ -1941,7 +1941,8 @@ fn failing_to_resolve_an_existing_checkout_tip_holds_cleanup() {
     assert!(bundle_heads(&e, &patch).contains(&private));
 }
 
-#[cfg(unix)]
+// APFS rejects the byte sequence before Git can create the ref.
+#[cfg(target_os = "linux")]
 #[test]
 fn removing_a_checkout_on_a_non_utf8_branch_salvages_its_tip() {
     let e = env();
