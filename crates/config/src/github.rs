@@ -70,6 +70,9 @@ pub struct RepoGate {
     /// Refused for the specification repositories ([`OWNER_MERGED`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub coordinator_lands: bool,
+    /// Enable the landing train for this repository; the coordinator integration is separate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub train: bool,
 }
 
 /// Repositories whose pull requests the owner merges: `coordinator_lands` is refused for
@@ -102,6 +105,7 @@ impl Default for RepoGate {
             relax_required: Vec::new(),
             relax_optional: Vec::new(),
             coordinator_lands: false,
+            train: false,
         }
     }
 }
@@ -344,8 +348,18 @@ fn default_pins() -> Vec<Pin> {
     ]
 }
 
-/// Refuse `coordinator_lands` for a repository the owner merges ([`OWNER_MERGED`]).
-pub fn validate_gates(gates: &BTreeMap<String, RepoGate>) -> Result<(), String> {
+/// Refuse train and coordinator landing for repositories the owner merges.
+pub fn validate_gates(
+    gates: &BTreeMap<String, RepoGate>,
+    spec_repos: &[String],
+) -> Result<(), String> {
+    if let Some((repo, _)) = gates.iter().find(|(r, g)| {
+        g.train && (owner_merged(r) || spec_repos.iter().any(|spec| spec.eq_ignore_ascii_case(r)))
+    }) {
+        return Err(format!(
+            "github.gate.{repo}: train is refused for owner-merged or spec repository {repo}"
+        ));
+    }
     match gates
         .iter()
         .find(|(r, g)| g.coordinator_lands && owner_merged(r))
@@ -461,7 +475,7 @@ mod tests {
         // No built-in entry opts in: only explicit configuration does.
         let all = gates();
         assert!(all.values().all(|g| !g.coordinator_lands), "{all:?}");
-        validate_gates(&all).unwrap();
+        validate_gates(&all, &[]).unwrap();
         for r in OWNER_MERGED
             .iter()
             .map(|r| r.to_string())
@@ -472,10 +486,27 @@ mod tests {
                 r.to_string(),
                 toml::from_str("coordinator_lands = true").unwrap(),
             );
-            let e = validate_gates(&g).unwrap_err();
+            let e = validate_gates(&g, &[]).unwrap_err();
             assert!(e.contains(&format!("github.gate.{r}")), "{e}");
             g.insert(r.to_string(), RepoGate::default());
-            validate_gates(&g).unwrap();
+            validate_gates(&g, &[]).unwrap();
         }
+    }
+    #[test]
+    fn train_is_opt_in_and_forbidden_for_owner_merged_repositories() {
+        assert!(!RepoGate::default().train);
+        let g: RepoGate = toml::from_str("train = true").unwrap();
+        assert!(g.train);
+        assert_eq!(toml::to_string(&g).unwrap().trim(), "train = true");
+        assert!(gates().values().all(|gate| !gate.train));
+        for repo in ["hgl_spec", "HGL_CORE"] {
+            let mut entries = gates();
+            entries.insert(repo.into(), g.clone());
+            assert!(validate_gates(&entries, &[]).is_err());
+        }
+        let mut entries = gates();
+        entries.insert("hgl-ai".into(), g);
+        assert!(validate_gates(&entries, &[]).is_ok());
+        assert!(validate_gates(&entries, &["HGL-AI".into()]).is_err());
     }
 }
