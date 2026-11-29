@@ -20,6 +20,15 @@ pub struct Output {
 
 /// Runs `gh` with arguments and optional standard input.
 pub trait Gh: Sync {
+    fn git_read_token(&self) -> Option<&str> {
+        None
+    }
+    /// Whether this runner permits a Git branch write. Read-only wrappers and
+    /// unrecognised runners fail closed.
+    fn git_write_token(&self) -> Result<Option<&str>> {
+        Err(crate::invalid("git branch write is not permitted"))
+    }
+
     fn exec(
         &self,
         args: Vec<String>,
@@ -104,6 +113,13 @@ impl GhCli {
 }
 
 impl Gh for GhCli {
+    fn git_read_token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+    fn git_write_token(&self) -> Result<Option<&str>> {
+        Ok(self.token.as_deref())
+    }
+
     async fn read_bounded(&self, path: &str, paginate: bool, max: usize) -> Result<String> {
         let failed = || crate::invalid("could not read bounded GitHub response");
         let mut cmd = tokio::process::Command::new(&self.program);
@@ -229,6 +245,9 @@ pub fn is_read_only(args: &[String]) -> bool {
 }
 
 impl<G: Gh> Gh for ReadOnly<G> {
+    fn git_read_token(&self) -> Option<&str> {
+        self.0.git_read_token()
+    }
     async fn read_bounded(&self, path: &str, paginate: bool, max: usize) -> Result<String> {
         self.0.read_bounded(path, paginate, max).await
     }
@@ -551,6 +570,10 @@ pub(crate) mod fake {
     }
 
     impl Gh for FakeGh {
+        fn git_write_token(&self) -> Result<Option<&str>> {
+            Ok(None)
+        }
+
         async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
             let joined = args.join(" ");
             self.calls.lock().unwrap().push(joined.clone());

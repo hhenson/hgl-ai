@@ -44,6 +44,7 @@ pub mod table;
 pub mod tap;
 pub mod tasks;
 pub mod tier;
+pub mod train;
 pub mod verdict;
 
 use std::collections::BTreeMap;
@@ -289,6 +290,14 @@ impl Settings {
             && self.gates.get(repo).is_some_and(|g| g.coordinator_lands)
     }
 
+    /// Whether the train is allowed to operate on this configured repository.
+    pub fn train_allowed(&self, repo: &str) -> bool {
+        self.repos.iter().any(|r| r == repo)
+            && self.gates.get(repo).is_some_and(|g| g.train)
+            && !hgl_ai_config::github::owner_merged(repo)
+            && !self.spec_repos.iter().any(|r| r.eq_ignore_ascii_case(repo))
+    }
+
     /// `owner/name`
     pub fn full(&self, repo: &str) -> String {
         format!("{}/{}", self.owner, repo)
@@ -383,6 +392,23 @@ pub(crate) mod testutil {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn train_requires_explicit_repo_opt_in() {
+        let mut s = testutil::settings();
+        let repo = s
+            .repos
+            .iter()
+            .find(|r| {
+                !hgl_ai_config::github::owner_merged(r)
+                    && !s.spec_repos.iter().any(|spec| spec.eq_ignore_ascii_case(r))
+            })
+            .unwrap()
+            .clone();
+        assert!(!s.train_allowed(&repo));
+        s.gates.entry(repo.clone()).or_default().train = true;
+        assert!(s.train_allowed(&repo));
+    }
 
     #[test]
     fn settings_from_defaults() {

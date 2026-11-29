@@ -557,3 +557,5 @@ mod retarget;
 mod routing;
 #[path = "tests/live/table.rs"]
 mod table;
+#[path = "tests/live/train.rs"]
+mod train;
