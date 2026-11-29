@@ -126,6 +126,13 @@ pub async fn hold_now(bus: &Bus) -> Result<Option<String>> {
         .map(|h| bounded(h.value.trim())))
 }
 
+/// Whether any landing record exists for `repo` #`number`: an intent, a merged record or
+/// one that cannot be read. Reads that key only and changes nothing; a train refuses to
+/// remove a car while a landing of it may be in flight.
+pub async fn record_exists(bus: &Bus, repo: &str, number: u64) -> Result<bool> {
+    Ok(bus.state_get(&progress::key(repo, number)).await?.is_some())
+}
+
 /// The HOLD outcome of row 13: nothing read, nothing changed. Tried again: `gh land`
 /// waits for the hold to pass, up to its deadline.
 pub fn held(repo: &str, number: u64, head: &str, until: &str) -> Outcome {

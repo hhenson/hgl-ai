@@ -447,6 +447,47 @@ async fn the_hold_is_read_before_each_transition() {
     assert_eq!((rec.sent, rec.uuid.as_deref()), (true, Some("u-1")));
 }
 
+/// `intent::record_exists`: true for an intent, a merged record and an unreadable one;
+/// false with none, or with only another pull request's; nothing written.
+#[tokio::test]
+async fn record_exists_reports_any_landing_record() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let exists = |n: u64| crate::intent::record_exists(&b, "alpha", n);
+    assert!(!exists(7).await.unwrap());
+    crate::progress::put_for_test(&b, "alpha", 8, &Progress::intent(HEAD))
+        .await
+        .unwrap();
+    assert!(!exists(7).await.unwrap(), "another pull request's");
+    put(&b, &Progress::intent(HEAD)).await;
+    let rev = b
+        .state_get(&crate::progress::key("alpha", 7))
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    assert!(exists(7).await.unwrap(), "an intent");
+    assert_eq!(
+        b.state_get(&crate::progress::key("alpha", 7))
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        rev,
+        "read only"
+    );
+    put(&b, &Progress::recorded(HEAD, Some(MERGE))).await;
+    assert!(exists(7).await.unwrap(), "a merged record");
+    store::put_latest(&b, &crate::progress::key("alpha", 7), "not json")
+        .await
+        .unwrap();
+    assert!(exists(7).await.unwrap(), "an unreadable record");
+    crate::progress::delete_for_test(&b, "alpha", 7)
+        .await
+        .unwrap();
+    assert!(!exists(7).await.unwrap(), "deleted");
+}
+
 /// r5's probes on #241 (review 6101701880), kept as regression tests of its 13 findings.
 #[path = "intent_r5.rs"]
 mod r5;
