@@ -617,3 +617,20 @@ It stores checked rule IDs, grounded findings, status and token counts when the 
 them. A timeout, failure, invalid response or stale snapshot carries no verdict.
 The hub lease serializes model requests for the same key. A create-only record
 lets a retry reuse completed runs, including failures.
+
+For an automatically routed Ready, the coordinator parks the source note
+sequence and PR number in `coord.routing`. Under the routing lease it checks
+the current implementor, PR head, main and standing Ready. The hub record
+`coord.precheck.<digest>` tracks the bot wait and at most two sendbacks per PR.
+A sendback reserves its slot before posting a marked PR comment. A retry
+recognizes the allowed author's marker and the retained note's message ID.
+
+A pre-check sendback carries `sendback_class: "precheck"`. It goes to the current
+author and carries no task difficulty. Review sendbacks omit this field and
+have their own ROLE-15 accounting. Answer each reported rule in the next Ready
+with `PC-n fixed in <full SHA>` or, for a judgement finding, `PC-n disputed:
+<reason>`. Reply to bot findings on the review threads. Disputes and findings
+remaining after the second sendback accompany the review request.
+
+`precheck.shadow.<sequence>` queues a judgement snapshot for the coordinator's
+shadow worker. The worker removes the matching revision after evaluation.

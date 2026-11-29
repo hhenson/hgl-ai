@@ -470,3 +470,46 @@ async fn bus(hub: &Hub) -> Bus {
     bus.provision().await.unwrap();
     bus
 }
+
+#[tokio::test]
+async fn shadow_request_survives_restart_and_only_enforcing_runs_return_findings() {
+    use crate::cmd::precheck::judgement::Coordinator;
+    use hgl_ai_gh::routing::{CheckRequest, Judgement, JudgementResult, ready_digest};
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let version = seed(&b).await;
+    let s = settings();
+    let gh = ReadOnly(ScriptedGh::default());
+    let req = CheckRequest {
+        seq: 17,
+        repo: "alpha".into(),
+        pr: 7,
+        head: HEAD.into(),
+        main: MAIN_SHA.into(),
+        rules_version: version,
+        ready_comment: 1,
+        ready_digest: ready_digest(
+            1,
+            &format!("[codex] Ready: alpha#7 at {HEAD}\ntrusted evidence"),
+        ),
+    };
+    let producer = Coordinator::for_test(models(&["terra", "hydrogen"]), true, FakeRunner::new());
+    assert!(
+        matches!(producer.check(&gh,&b,&s,req.clone()).await.unwrap(),JudgementResult::Finished(f) if f.is_empty())
+    );
+    assert_eq!(gh.0.reads.load(SeqCst), 0);
+    let queue = b.state_get("precheck.shadow.17").await.unwrap().unwrap();
+    let consumer = Coordinator::for_test(models(&["terra", "hydrogen"]), true, FakeRunner::new());
+    consumer.shadow_pass(&gh, &b, &s).await.unwrap();
+    assert!(b.state_get("precheck.shadow.17").await.unwrap().is_none());
+    assert_eq!(b.state_keys("precheck.judgement.").await.unwrap().len(), 2);
+    b.state_put("precheck.shadow.17", &queue.value)
+        .await
+        .unwrap();
+    consumer.shadow_pass(&gh, &b, &s).await.unwrap();
+    assert_eq!(b.state_keys("precheck.judgement.").await.unwrap().len(), 2);
+    let enforcing = Coordinator::for_test(models(&["terra"]), false, FakeRunner::new());
+    assert!(
+        matches!(enforcing.check(&gh,&b,&s,req).await.unwrap(),JudgementResult::Finished(f) if f.contains_key("PC-10"))
+    );
+}

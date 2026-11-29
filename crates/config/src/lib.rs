@@ -90,8 +90,10 @@ pub struct Config {
 pub struct Precheck {
     /// Local seats whose primary model bindings run the judgement rules.
     pub models: Vec<Seat>,
-    /// Reserved for coordinator enforcement. The judgement command always records only.
+    /// Record judgement evidence without enforcing it. Multiple models always run in shadow.
     pub shadow: bool,
+    /// Longest wait for a bot round, measured from the Ready note.
+    pub bot_wait: String,
 }
 
 impl Default for Precheck {
@@ -99,6 +101,7 @@ impl Default for Precheck {
         Self {
             models: Vec::new(),
             shadow: true,
+            bot_wait: "30m".into(),
         }
     }
 }

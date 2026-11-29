@@ -251,6 +251,17 @@ pub async fn run<G: Gh>(
     o: &CoordOpts,
     out: &mut impl Write,
 ) -> Result<()> {
+    run_with_judgement(gh, s, bus, o, out, &()).await
+}
+
+pub async fn run_with_judgement<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: Option<&Bus>,
+    o: &CoordOpts,
+    out: &mut impl Write,
+    judgement: &impl routing::Judgement,
+) -> Result<()> {
     let bus = if o.dry_run { None } else { bus };
     if let Err(auth) = exec::check_auth(gh).await {
         if let Err(e) = retry_alerts(bus, s).await {
@@ -308,7 +319,7 @@ pub async fn run<G: Gh>(
         let drained = if let Some(b) = bus
             && s.review_pools.is_empty()
         {
-            routing::round(gh, s, b, &[]).await
+            routing::round_with(gh, s, b, &[], judgement).await
         } else {
             Ok(())
         };
@@ -372,7 +383,7 @@ pub async fn run<G: Gh>(
                         .as_deref()
                         .is_some_and(|h| table::hold_active(h, Utc::now()))
                 {
-                    match routing::round(gh, s, b, &infos).await {
+                    match routing::round_with(gh, s, b, &infos, judgement).await {
                         Err(Error::RateLimited(m)) => {
                             hold = Some(
                                 on_rate_limit(gh, bus, last_rate.as_ref(), &m, Utc::now(), out)

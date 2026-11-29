@@ -1,9 +1,9 @@
 //! Shadow judgement pre-checks. The coordinator can call this without routing a PR.
 
+use hgl_ai_gh::precheck::{redact, redact_patch};
 use std::collections::HashSet;
 use std::future::Future;
 use std::ops::Range;
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -114,6 +114,39 @@ pub struct Report {
     pub checked_rules: Vec<String>,
     pub runs: Vec<Run>,
     pub dry_run: bool,
+}
+
+impl Report {
+    pub(super) fn routing_result(
+        &self,
+        req: &hgl_ai_gh::routing::CheckRequest,
+        shadow: bool,
+    ) -> hgl_ai_gh::routing::JudgementResult {
+        use hgl_ai_gh::routing::JudgementResult;
+        if self.rules_version == Some(req.rules_version)
+            && !self.checked_rules.is_empty()
+            && self.runs.len() != self.models.len()
+            && self.runs.iter().all(|r| r.status != RunStatus::Stale)
+        {
+            return JudgementResult::Pending;
+        }
+        let mut findings = std::collections::BTreeMap::new();
+        if !shadow {
+            for run in self.runs.iter().filter(|r| {
+                r.status == RunStatus::Complete
+                    && r.main == req.main
+                    && r.head == req.head
+                    && r.ready_comment == req.ready_comment
+            }) {
+                for f in &run.findings {
+                    findings
+                        .entry(f.rule.clone())
+                        .or_insert_with(|| format!("{}:{} {}", f.file, f.line, f.why));
+                }
+            }
+        }
+        JudgementResult::Finished(findings)
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -368,43 +401,6 @@ fn usable(rule: &Rule, repo: &str, full: &str) -> bool {
         && applies_to_repo(rule, repo, full)
 }
 
-// The model sees only bounded JSON. Drop private-key blocks across diff lines and mask
-// known credential shapes and local home paths in both the inputs and the report.
-static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
-        r"|(?i:\b(?:github_pat_|gh[pousr]_|sk-(?:proj-|ant-)?|AIza)[A-Za-z0-9_-]{12,})",
-        r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bS[UAON][A-Z2-7]{54,56}\b",
-        r#"|(?i:\b(?:password|passwd|api[_-]?key|(?:access[_-]?)?token|secret|seed)["']?[ \t]*[:=][ \t]*)"#,
-        r#"(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,'";]+)"#,
-        r"|(?i:\bBearer[ \t]+[A-Za-z0-9._~+/=-]{12,})",
-        r#"|(?i:(?:/(?:home|Users)/|[A-Z]:\\Users\\)[^\s"'<>]+)"#,
-        r"|(?i:\b(?:https?|nats|tls)://[^\s/:@]+:[^\s/@]+@)"
-    ))
-    .expect("credential patterns")
-});
-
-fn redact(s: &str) -> String {
-    SENSITIVE.replace_all(s, "[redacted]").into_owned()
-}
-
-fn redact_patch(patch: &str) -> String {
-    SENSITIVE
-        .replace_all(patch, |capture: &regex::Captures<'_>| {
-            let mut replacement = String::from("[redacted]");
-            // Preserve the diff row markers and line count when a secret spans rows.
-            for row in capture[0].split('\n').skip(1) {
-                replacement.push('\n');
-                if let Some(marker @ (' ' | '+' | '-')) = row.chars().next() {
-                    replacement.push(marker);
-                }
-                replacement.push_str("[redacted]");
-            }
-            replacement
-        })
-        .into_owned()
-}
-
 fn hunk_range(field: &str, prefix: char) -> Option<Range<u64>> {
     let field = field.strip_prefix(prefix)?;
     let (start, count) = field.split_once(',').unwrap_or((field, "1"));
@@ -613,6 +609,18 @@ pub async fn evaluate(
     models: &[Model],
     runner: &impl Runner,
 ) -> Result<Report> {
+    evaluate_at(gh, bus, settings, req, models, runner, None).await
+}
+
+pub(super) async fn evaluate_at(
+    gh: &impl Gh,
+    bus: &Bus,
+    settings: &Settings,
+    req: &Request<'_>,
+    models: &[Model],
+    runner: &impl Runner,
+    expected: Option<&hgl_ai_gh::routing::CheckRequest>,
+) -> Result<Report> {
     let mut report = Report {
         dry_run: req.dry_run,
         models: models.iter().map(|model| model.seat.clone()).collect(),
@@ -638,6 +646,9 @@ pub async fn evaluate(
     let Some((value, version)) = bus.precheck_rules_get().await? else {
         return Ok(report);
     };
+    if expected.is_some_and(|e| e.rules_version != version) {
+        return Ok(report);
+    }
     let stored: StoredRules =
         serde_json::from_str(&value).map_err(|_| invalid("invalid stored pre-check rules"))?;
     let list = RuleList {
@@ -665,6 +676,9 @@ pub async fn evaluate(
     }
     let head = original.pull.head.sha.to_ascii_lowercase();
     let main = &original.main;
+    if expected.is_some_and(|e| e.main != *main) {
+        return Ok(report);
+    }
     let compare = format!("repos/{full}/compare/{main}...{head}?per_page=1");
     let Comparison { files } = decode(&gh.read_bounded(&compare, false, MAX_RESPONSE).await?)?;
     if files.len() != original.pull.changed_files || files.iter().any(|f| !f.complete()) {
@@ -706,6 +720,12 @@ pub async fn evaluate(
         .as_deref()
         .filter(|b| b.len() <= MAX_READY)
         .ok_or_else(|| invalid("Ready exceeds the judgement size limit"))?;
+    if expected.is_some_and(|e| {
+        e.ready_comment != ready.id
+            || e.ready_digest != hgl_ai_gh::routing::ready_digest(ready.id, body)
+    }) {
+        return Err(revised());
+    }
     if revision(gh, &full, req.pr).await? != original {
         return Err(revised());
     }

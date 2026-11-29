@@ -5,7 +5,9 @@ use crate::exec::Gh;
 use crate::{Result, Settings, exec, gate, invalid};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::precheck::{Kind, Rule, RuleList, Status, StoredRules};
+use regex::Regex;
 use serde::Serialize;
+use std::sync::LazyLock;
 
 #[derive(Debug, Serialize)]
 pub struct Finding {
@@ -21,6 +23,8 @@ pub struct Assessment {
     pub repo: String,
     pub pr: u64,
     pub head: String,
+    #[serde(skip)]
+    pub main: String,
     pub rules_version: u64,
     pub model: &'static str,
     pub verdict: &'static str,
@@ -56,6 +60,18 @@ pub async fn evaluate<G: Gh>(
         ));
     }
     let rules = Rules::read(bus).await?;
+    evaluate_rules(gh, s, bus, repo, pr, head, &rules).await
+}
+
+pub(crate) async fn evaluate_rules<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    rules: &Rules,
+) -> Result<Assessment> {
     let full = s.full(repo);
     let enabled = |id| rules.enabled(id, repo, &full);
     for rule in &rules.rules {
@@ -268,6 +284,7 @@ pub async fn evaluate<G: Gh>(
         repo: repo.into(),
         pr,
         head: pull.head,
+        main,
         rules_version: rules.revision,
         model: "",
         verdict: if findings.is_empty() {
@@ -534,6 +551,43 @@ fn added_lines(diff: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
+// The model sees only bounded JSON. Drop private-key blocks across diff lines and mask
+// known credential shapes and local home paths in both the inputs and the report.
+static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
+        r"|(?i:\b(?:github_pat_|gh[pousr]_|sk-(?:proj-|ant-)?|AIza)[A-Za-z0-9_-]{12,})",
+        r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bS[UAON][A-Z2-7]{54,56}\b",
+        r#"|(?i:\b(?:password|passwd|api[_-]?key|(?:access[_-]?)?token|secret|seed)["']?[ \t]*[:=][ \t]*)"#,
+        r#"(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,'";]+)"#,
+        r"|(?i:\bBearer[ \t]+[A-Za-z0-9._~+/=-]{12,})",
+        r#"|(?i:(?:/(?:home|Users)/|[A-Z]:\\Users\\)[^\s"'<>]+)"#,
+        r"|(?i:\b(?:https?|nats|tls)://[^\s/:@]+:[^\s/@]+@)"
+    ))
+    .expect("credential patterns")
+});
+
+pub fn redact(s: &str) -> String {
+    SENSITIVE.replace_all(s, "[redacted]").into_owned()
+}
+
+pub fn redact_patch(patch: &str) -> String {
+    SENSITIVE
+        .replace_all(patch, |capture: &regex::Captures<'_>| {
+            let mut replacement = String::from("[redacted]");
+            // Preserve the diff row markers and line count when a secret spans rows.
+            for row in capture[0].split('\n').skip(1) {
+                replacement.push('\n');
+                if let Some(marker @ (' ' | '+' | '-')) = row.chars().next() {
+                    replacement.push(marker);
+                }
+                replacement.push_str("[redacted]");
+            }
+            replacement
+        })
+        .into_owned()
+}
+
 pub(crate) fn sensitive(text: &str) -> bool {
     static PATTERNS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?:/Users/[a-zA-Z0-9_.-]+\b|(?i:/home/[a-z0-9_.-]+\b|/t{1}mp/[a-z0-9_.-]+|[a-z]:\\users\\[a-z0-9_.-]+|\bgh[pousr]_[a-z0-9]{20,}\b|\bgithub_pat_[a-z0-9_]{20,}\b|\bsk-(?:proj-)?[a-z0-9_-]{20,}\b|\bAKIA[A-Z0-9]{16}\b|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----))").unwrap()
@@ -744,10 +798,15 @@ pub struct Rules {
 impl Rules {
     /// Read one version of the rule list; absence is not an empty rule list.
     pub async fn read(bus: &Bus) -> Result<Self> {
-        let (value, revision) = bus
-            .precheck_rules_get()
+        Self::optional(bus)
             .await?
-            .ok_or_else(|| invalid("pre-check rules are absent from the hub"))?;
+            .ok_or_else(|| invalid("pre-check rules are absent from the hub"))
+    }
+
+    pub(crate) async fn optional(bus: &Bus) -> Result<Option<Self>> {
+        let Some((value, revision)) = bus.precheck_rules_get().await? else {
+            return Ok(None);
+        };
         let stored: StoredRules =
             serde_json::from_str(&value).map_err(|_| invalid("invalid stored pre-check rules"))?;
         RuleList {
@@ -755,10 +814,10 @@ impl Rules {
         }
         .validate()
         .map_err(|_| invalid("invalid stored pre-check rules"))?;
-        Ok(Self {
+        Ok(Some(Self {
             revision,
             rules: stored.rules,
-        })
+        }))
     }
 
     /// Whether a code-backed rule is enabled for this repository.
