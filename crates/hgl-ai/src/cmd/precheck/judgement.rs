@@ -25,21 +25,7 @@ pub(super) struct Args {
 
 pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
-    let models = cfg
-        .precheck
-        .models
-        .iter()
-        .map(|seat| {
-            let configured = cfg.seat(seat.as_str()).expect("validated config");
-            let binding = cfg
-                .resolve(&configured.binding)
-                .map_err(anyhow::Error::msg)?;
-            Ok(Model {
-                seat: seat.clone(),
-                binding,
-            })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let models = resolve_models(&cfg)?;
     let report = if models.is_empty() {
         evaluate::Report {
             dry_run: args.dry_run,
@@ -75,11 +61,31 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     Ok(EXIT_OK)
 }
 
+fn resolve_models(cfg: &hgl_ai_config::Config) -> anyhow::Result<Vec<Model>> {
+    cfg.precheck
+        .models
+        .iter()
+        .map(|seat| {
+            let configured = cfg.seat(seat.as_str()).expect("validated config");
+            let binding = cfg
+                .resolve(&configured.binding)
+                .map_err(anyhow::Error::msg)?;
+            Ok(Model {
+                seat: seat.clone(),
+                binding,
+            })
+        })
+        .collect()
+}
+
+mod coordinator;
+pub(crate) use coordinator::Coordinator;
+
 const TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_EVENT: usize = 128 * 1024;
 const MAX_ANSWER: usize = 64 * 1024;
 
-struct LocalRunner {
+pub(crate) struct LocalRunner {
     mem_bytes: u64,
 }
 

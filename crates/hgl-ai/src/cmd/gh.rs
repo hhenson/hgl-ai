@@ -638,14 +638,18 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     .map_err(lift)?;
             } else {
                 let bus = Bus::connect(&cfg).await?;
-                let round = coord::run(&gh, &s, Some(&bus), &o, &mut out);
+                let judgement = super::precheck::judgement::Coordinator::new(&cfg)?;
+                let round =
+                    coord::run_with_judgement(&gh, &s, Some(&bus), &o, &mut out, &judgement);
                 if once {
                     round.await.map_err(lift)?;
+                    judgement.shadow_pass(&gh, &bus, &s).await?;
                 } else {
                     // Beside the rounds, every few seconds: each task's last note.
                     tokio::select! {
                         r = round => r.map_err(lift)?,
                         () = hgl_ai_gh::tasks::run(&bus) => {}
+                        () = judgement.shadow_worker(&gh,&bus,&s) => {}
                     }
                 }
             }
