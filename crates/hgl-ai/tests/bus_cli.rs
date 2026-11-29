@@ -1110,11 +1110,13 @@ async fn terminated_landing_helper_releases_its_lease_before_exit() {
     cfg.github.merge_token_file = cfg.github.token_file.clone();
     cfg.save(&hub.config).unwrap();
     let gh = hub.dir.0.join("gh");
-    std::fs::write(&gh, "#!/bin/sh\n[ \"$1\" = auth ]\n").unwrap();
+    // A slow GitHub read gives the helper work in flight under the lock. The stub
+    // also exits if a hard kill reparents it.
+    std::fs::write(&gh, "#!/bin/sh\n[ \"$1\" = auth ] && exit 0\nparent=$PPID\nwhile kill -0 \"$parent\" 2>/dev/null; do /bin/sleep 0.1; done\n").unwrap();
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
     let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
     let key = "lock.land.hgl-ai";
-    bus.state_put("hold", "test hold").await.unwrap();
+
     let head = "1".repeat(40);
     let main = "2".repeat(40);
     let land = |timeout| {
@@ -1137,6 +1139,23 @@ async fn terminated_landing_helper_releases_its_lease_before_exit() {
             .unwrap();
         child
     };
+    bus.state_put("hold", "test hold").await.unwrap();
+    let held = land(120);
+    let done = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || held.wait_with_output().unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(done.status.code(), Some(3));
+    assert!(
+        err(&done).contains("hold active (test hold) HOLD"),
+        "{}",
+        err(&done)
+    );
+    assert!(bus.lock_get(key).await.unwrap().is_none());
+    bus.state_del("hold").await.unwrap();
     let recovery = ["gh", "release-stale-land", "hgl-ai"];
     for sig in [Some(libc::SIGTERM), Some(libc::SIGKILL), None] {
         let child = land(if sig.is_some() { 120 } else { 2 });

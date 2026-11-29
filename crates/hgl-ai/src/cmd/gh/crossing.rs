@@ -376,7 +376,11 @@ async fn execute(
     if main.is_some() {
         o.timeout = o.timeout.min(MAX_HELPER_TIME);
         o.interval = o.interval.min(MAX_HELPER_TIME);
-        o.lock_wait = o.lock_wait.min(MAX_HELPER_TIME);
+        o.lock_wait = op
+            .gate()
+            .lock_wait
+            .unwrap_or(Duration::ZERO)
+            .min(MAX_HELPER_TIME);
     }
     let g = op.gate();
     let result = match &op {

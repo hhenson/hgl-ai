@@ -240,7 +240,7 @@ struct GateArgs {
     /// Post no GitHub comment for the `landed` note.
     #[arg(long)]
     no_comment: bool,
-    /// How long to wait for the landing lock (default: 0s for merge-if-clean, 2h for land).
+    /// How long to wait for the landing lock (2h for direct land, 0s otherwise).
     #[arg(long, value_parser = duration)]
     lock_wait: Option<Duration>,
 }

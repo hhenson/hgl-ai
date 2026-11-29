@@ -2951,6 +2951,17 @@ async fn delegated_landing_finishes_its_own_branch_update() {
             assert_eq!(first.outcome.kind(), crate::gate::Kind::Updated);
             land::merge_once(&gh, &s, &bus(&h).await, repo, 7, &head, &opts).await
         } else {
+            let first = land::land(&gh, &s, &b, repo, 7, &head, &opts)
+                .await
+                .unwrap();
+            assert_eq!(
+                first.outcome.kind(),
+                crate::gate::Kind::Wait,
+                "{}",
+                first.outcome.line
+            );
+            assert!(first.outcome.line.contains("waiting for branch update"));
+            assert!(b.lock_get("lock.land.hgl-ai").await.unwrap().is_none());
             land::land(&gh, &s, &b, repo, 7, &head, &opts).await
         }
         .unwrap();
@@ -2990,7 +3001,7 @@ async fn delegated_landing_finishes_its_own_branch_update() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn delegated_landing_requests_a_missing_verdict_and_merges_when_it_arrives() {
+async fn delegated_landing_returns_each_wait_and_merges_on_a_fresh_attempt() {
     use hgl_ai_install::{
         nats::{Auth, render_conf},
         users::{Registry, Role},
@@ -3073,6 +3084,7 @@ async fn delegated_landing_requests_a_missing_verdict_and_merges_when_it_arrives
         .once("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"isResolved":false}]}}}}}"#)
         .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#)
         .on("compare/", files)
+        .once("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"in_progress","conclusion":null}]}"#)
         .on("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
         .on("/status?per_page", r#"{"statuses":[]}"#)
         .on("reviews?per_page", "[]")
@@ -3092,22 +3104,70 @@ async fn delegated_landing_requests_a_missing_verdict_and_merges_when_it_arrives
         },
         interval: Duration::from_secs(90),
         timeout: Duration::from_secs(120),
-        builds: Some(std::sync::Arc::new(controller_builds())),
         notify: false,
         comment: false,
         ..Default::default()
     };
-    let land = || {
-        tokio::time::timeout(
-            Duration::from_secs(30),
-            land::land(&gh, &s, &lander, repo, 7, head, &opts),
+    let land = async || {
+        // Each controller retry starts a new helper with no in-memory build requests.
+        let opts = land::LandOpts {
+            builds: Some(std::sync::Arc::new(controller_builds())),
+            ..opts.clone()
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            Box::pin(land::land(&gh, &s, &lander, repo, 7, head, &opts)),
         )
+        .await
+        .expect("no gate retry sleep")
+        .unwrap();
+        assert!(lander.lock_get("lock.land.hgl-ai").await.unwrap().is_none());
+        result
     };
-    let blocked = land().await.unwrap().unwrap();
+    let table = land().await;
+    assert_eq!(table.outcome.kind(), crate::gate::Kind::Wait);
+    assert!(
+        table.outcome.line.contains("1 unresolved"),
+        "{}",
+        table.outcome.line
+    );
+    r.b.state_del(state::KEY_PRS).await.unwrap();
+    let blocked = land().await;
     assert_eq!(blocked.outcome.kind(), crate::gate::Kind::Blocked);
     assert!(blocked.outcome.line.contains("unresolved threads"));
     assert!(r.b.build_keys("run.").await.unwrap().is_empty());
-    let merged = land().await.unwrap().unwrap();
+    let building = land().await;
+    assert_eq!(building.outcome.kind(), crate::gate::Kind::Wait);
+    assert!(
+        building.outcome.line.contains("asked "),
+        "{}",
+        building.outcome.line
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if r.b
+                .verdict_get(&key)
+                .await
+                .unwrap()
+                .is_some_and(|entry| entry.value.starts_with(&format!("{head} {main} pass ")))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("builder wrote the passing verdict");
+    let checking = land().await;
+    assert_eq!(checking.outcome.kind(), crate::gate::Kind::Wait);
+    assert!(
+        checking.outcome.line.contains("lint"),
+        "{}",
+        checking.outcome.line
+    );
+    assert_eq!(posts(&gh.gh, "/reviews"), 0);
+    assert_eq!(posts(&gh.gh, "merge-async"), 0);
+    let merged = land().await;
     assert_eq!(
         merged.outcome.merge_commit(),
         Some(MERGE),

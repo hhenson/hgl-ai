@@ -1,6 +1,6 @@
 //! `gh land REPO PR HEAD`: one landing at a time per repository, on any host (the landing
-//! lock, a hub lease: [`crate::lock`]). The gate runs until it merges or refuses for good: it
-//! is tried again while it waits for checks, a review or an update. After the merge, still
+//! lock, a hub lease: [`crate::lock`]). Delegated attempts return the first gate deferral.
+//! Direct attempts retry while they wait for checks, a review or an update. After the merge, still
 //! under the lock: `landed.log` and `main` (docs/protocol.md §8), the `landed` notes (to the
 //! author's seat and to `all`; the bridges remove the task's worktrees on them), one GitHub
 //! comment for the note (PROTO-1). Then, without it, the wrapper's pins when the repository
@@ -70,6 +70,19 @@ impl Default for LandOpts {
     }
 }
 
+impl LandOpts {
+    /// A delegated attempt reports the first deferral. Its process deadline still
+    /// bounds active work and cleanup, independently of gate retries.
+    fn retry_deadline(&self) -> Instant {
+        let now = Instant::now();
+        if self.gate.pinned_main.is_some() {
+            now
+        } else {
+            now + self.timeout
+        }
+    }
+}
+
 /// What a landing did.
 #[derive(Debug, Clone)]
 pub struct Landing {
@@ -104,8 +117,8 @@ pub(crate) async fn report_wait<F: Future>(
     work.await
 }
 
-/// Wait on the shared table until it says the pull request can land, before any GitHub
-/// call (the shell `land-when-ready`). `Some` is a decision without GitHub: the bot's limit.
+/// Consult the shared table before running the gate. A bot limit or a delegated
+/// deferral supplies the outcome directly.
 async fn wait_for_table(
     bus: &Bus,
     repo: &str,
@@ -132,10 +145,12 @@ async fn wait_for_table(
                 return Ok(Some(Outcome::new(Kind::BotLimit, line, false, head)));
             }
             TableWord::NotYet(why) if opts.pinned_main.is_some() => {
-                // A fresh verdict cannot change an unresolved thread in the advisory
-                // table. Read the live gate now and return its decision to the caller.
-                eprintln!("landing helper checking GitHub after table reported {why}");
-                return Ok(None);
+                return Ok(Some(Outcome::new(
+                    Kind::Wait,
+                    format!("{repo} #{number}: the table reports {why} WAIT"),
+                    true,
+                    head,
+                )));
             }
             TableWord::NotYet(why) => {
                 if Instant::now() + TABLE_POLL >= deadline {
@@ -323,7 +338,7 @@ async fn land_locked<G: Gh>(
     o: &LandOpts,
     lock: &LandLock,
 ) -> Result<(Landing, String)> {
-    let deadline = Instant::now() + o.timeout;
+    let deadline = o.retry_deadline();
     let gate_opts = with_deadline(s, repo, o, deadline);
     let mut updating_head: Option<String> = None;
     let mut table_read = false;
@@ -333,9 +348,13 @@ async fn land_locked<G: Gh>(
         if let Some(until) = wait_for_hold(bus, deadline).await? {
             let outcome = Outcome::new(
                 Kind::Hold,
-                format!(
-                    "{repo} #{number}: hold still active at the deadline (hold until {until}) HOLD"
-                ),
+                if gate_opts.pinned_main.is_some() {
+                    format!("{repo} #{number}: hold active ({until}) HOLD")
+                } else {
+                    format!(
+                        "{repo} #{number}: hold still active at the deadline (hold until {until}) HOLD"
+                    )
+                },
                 false,
                 head,
             );
@@ -427,33 +446,18 @@ async fn land_locked<G: Gh>(
             Err(e) => return Err(e),
         };
         if out.kind() == Kind::Updated && gate_opts.pinned_main.is_some() {
+            // An accepted update can already be visible. Check once without waiting.
             updating_head = Some(out.head().to_owned());
+            continue;
         }
         if out.line != shown {
             eprintln!("{}", status_line(&out.line));
             shown = out.line.clone();
         }
-        if !out.retry || Instant::now() >= deadline {
+        if !out.retry || Instant::now() + o.interval >= deadline {
             break out;
         }
-        if let Some(main) = gate_opts.pinned_main.filter(|_| out.waiting_for_verdict) {
-            let main =
-                std::str::from_utf8(&main).map_err(|_| crate::invalid("invalid pinned main"))?;
-            crate::builds::wait_for_verdicts(
-                bus,
-                repo,
-                number,
-                out.head(),
-                main,
-                &s.gate_rules(repo).verdicts,
-                deadline.min(Instant::now() + o.interval).into(),
-            )
-            .await?;
-        } else if Instant::now() + o.interval >= deadline {
-            break out;
-        } else {
-            tokio::time::sleep(o.interval).await;
-        }
+        tokio::time::sleep(o.interval).await;
     };
     settle(gh, s, bus, repo, number, outcome, o, lock).await
 }
@@ -610,7 +614,7 @@ pub(crate) async fn merge_locked<G: Gh>(
             confirmed(gh, s, bus, repo, number, m, found, o, lock).await?
         }
         Verdict::Merge(pr) => {
-            let gate_opts = with_deadline(s, repo, o, Instant::now() + o.timeout);
+            let gate_opts = with_deadline(s, repo, o, o.retry_deadline());
             let outcome = gate::evaluate(
                 gh,
                 s,

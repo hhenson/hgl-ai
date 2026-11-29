@@ -125,9 +125,10 @@ require automatic gate checks. Dry runs use the agent's bot account locally.
 During setup, verify from the agent login that the token file is unreadable
 and that `sudo -l` grants only the intended landing command as this user.
 
-The helper reports its gate waits on stderr. On an unresolved-thread table row
-it reads the current GitHub threads before deciding. While waiting for a build
-it checks the hub every five seconds and reruns the gate when the verdict arrives.
+The helper returns the reason for a gate deferral and releases the landing
+lock. An unresolved review thread, pending check or requested build returns
+exit 3. Retry the same command after the condition clears. The new attempt
+checks the current head, main and verdict. Slow reads report their stage on stderr.
 The delegated operation has an 18-minute ceiling (or a shorter positive
 `gh land --timeout`). On timeout or SIGTERM it drains lease releases. The
 client allows another 20 seconds for startup and cleanup, then sends TERM to

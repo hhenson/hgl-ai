@@ -637,52 +637,6 @@ pub(crate) async fn verdict_state_with(
     )
 }
 
-/// A delegated landing waiting on builders rechecks GitHub on its normal interval,
-/// or sooner if the hub has a decision. This poll never dispatches work.
-pub(crate) async fn wait_for_verdicts(
-    bus: &Bus,
-    repo: &str,
-    pr: u64,
-    head: &str,
-    main: &str,
-    names: &[String],
-    until: tokio::time::Instant,
-) -> Result<()> {
-    use tokio::time::{Duration, Instant, sleep_until};
-    loop {
-        sleep_until(until.min(Instant::now() + Duration::from_secs(5))).await;
-        if Instant::now() >= until {
-            return Ok(());
-        }
-        let Some(recipe) = hgl_ai_build::store::recipe_get(bus, repo, None)
-            .await
-            .map_err(store_err)?
-        else {
-            continue;
-        };
-        let mut pending = false;
-        for name in names {
-            let w = Want {
-                repo,
-                pr,
-                name,
-                head,
-                main,
-                recipe: recipe.revision,
-            };
-            let (_, value) = read(bus, &w.key(), &w).await?;
-            match value.filter(|v| v.is_for(head, main)).map(|v| v.word) {
-                Some(VerdictWord::Pass) => {}
-                Some(VerdictWord::Fail | VerdictWord::NotRun) => return Ok(()),
-                _ => pending = true,
-            }
-        }
-        if !pending {
-            return Ok(());
-        }
-    }
-}
-
 /// `hgl-ai build gate`: every local build verdict `repo#pr` needs, for its head on the
 /// present `main`, asking for those neither judged nor being built (as `gh land` does).
 /// Returns the head, `main` and each verdict.
