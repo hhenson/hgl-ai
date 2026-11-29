@@ -283,6 +283,7 @@ async fn issue_labels<G: exec::Gh>(
     number: u64,
     pr: &Pull,
     landing_task: Option<u64>,
+    use_branch_task: bool,
 ) -> Result<(bool, bool)> {
     let args = [("owner", s.owner.clone()), ("name", repo.to_string())];
     let query = CLOSING_ISSUES.replace("PR_NUMBER", &number.to_string());
@@ -308,7 +309,11 @@ async fn issue_labels<G: exec::Gh>(
         .is_some_and(|source| source.full_name.eq_ignore_ascii_case(&full));
     let task = if same_repo {
         landing_task
-            .or_else(|| state::issue_from_branch(&pr.head.branch, &s.branch_prefix))
+            .or_else(|| {
+                use_branch_task
+                    .then(|| state::issue_from_branch(&pr.head.branch, &s.branch_prefix))
+                    .flatten()
+            })
             .map(|n| (full.clone(), n))
     } else {
         None
@@ -407,7 +412,8 @@ async fn assess<G: exec::Gh>(
             "{repo} #{number} has a comparison file without a path"
         )));
     }
-    let (issue_risk, bug) = issue_labels(gh, s, repo, number, &pr, landing_task).await?;
+    let (issue_risk, bug) =
+        issue_labels(gh, s, repo, number, &pr, landing_task, main.is_none()).await?;
     let raw = exec::get(gh, &path).await?;
     let current: Pull = decode(&path, &raw)?;
     if current.head != pr.head
@@ -444,9 +450,9 @@ pub(crate) async fn for_landing<G: exec::Gh>(
         Some(bus) => bus.trees().await?,
         None => Vec::new(),
     };
-    let task = closes.unwrap_or_else(|| state::pr_task(&trees, repo, &pr.branch, pr.number));
+    let task = closes.or_else(|| state::registered_pr_task(&trees, repo, &pr.branch, pr.number));
     let Some((assessment, current, raw)) =
-        assess(gh, s, repo, pr.number, &pr.head, Some(main), Some(task))
+        assess(gh, s, repo, pr.number, &pr.head, Some(main), task)
             .await
             .map_err(landing_read_error)?
     else {
@@ -823,7 +829,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn landing_uses_explicit_closes_and_pr_fallback() {
+    async fn landing_uses_explicit_and_linked_issues_without_pr_fallback() {
         let s = settings();
         let repo = s.full("hgl-ai");
         let mut raw = pr(HEAD, 1, &[json!({"name":"tier-1"})]);
@@ -839,11 +845,12 @@ mod tests {
             raw[key] = value;
         }
         let pr = crate::gate::Pr::from_rest(&raw).unwrap();
-        let gh = fake(&[])
+        let gh = fake(&[(&repo, 54)])
             .on(PR_PATH, &raw.to_string())
             .on("issues/41", &issue(&repo, 41, Some("bug")))
             .on("issues/53", &issue(&repo, 53, Some("risk-high")))
-            .on("issues/7", &issue(&repo, 7, Some("bug")));
+            .on("issues/54", &issue(&repo, 54, Some("bug")))
+            .on("issues/7", &json!({"number":7,"labels":[], "repository_url":format!("https://api.github.com/repos/{repo}"), "pull_request": {}}).to_string());
         assert_eq!(
             for_landing(&gh, &s, "hgl-ai", &pr, BASE, None, Some(53))
                 .await
@@ -860,5 +867,30 @@ mod tests {
             LandingTier::Labeled(1)
         );
         assert!(gh.calls().iter().all(|call| !call.contains("issues/41")));
+        assert!(gh.calls().iter().all(|call| !call.ends_with("/issues/7")));
+
+        let gh = fake(&[(&repo, 54)])
+            .on(PR_PATH, &raw.to_string())
+            .on("issues/54", &issue(&repo, 54, None));
+        assert_eq!(
+            for_landing(&gh, &s, "hgl-ai", &pr, BASE, None, None)
+                .await
+                .unwrap(),
+            LandingTier::TooLow {
+                label: 1,
+                minimum: 2
+            }
+        );
+
+        let gh = fake(&[]).on(PR_PATH, &raw.to_string());
+        assert_eq!(
+            for_landing(&gh, &s, "hgl-ai", &pr, BASE, None, None)
+                .await
+                .unwrap(),
+            LandingTier::TooLow {
+                label: 1,
+                minimum: 2
+            }
+        );
     }
 }

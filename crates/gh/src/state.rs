@@ -56,6 +56,16 @@ pub fn issue_from_branch(branch: &str, prefix: &str) -> Option<u64> {
 /// The implementor task of a PR. A tree keyed to the PR wins even if it still
 /// has a title-derived branch. Otherwise reuse a task bound to the exact ref.
 pub(crate) fn pr_task(trees: &[TreeRecord], repo: &str, branch: &str, pr: u64) -> u64 {
+    registered_pr_task(trees, repo, branch, pr).unwrap_or(pr)
+}
+
+/// A matching registered task, without the synthetic PR-number fallback.
+pub(crate) fn registered_pr_task(
+    trees: &[TreeRecord],
+    repo: &str,
+    branch: &str,
+    pr: u64,
+) -> Option<u64> {
     trees
         .iter()
         .filter(|t| {
@@ -64,7 +74,7 @@ pub(crate) fn pr_task(trees: &[TreeRecord], repo: &str, branch: &str, pr: u64) -
                 && (t.task.issue == pr || t.branch.as_deref() == Some(branch))
         })
         .max_by_key(|t| (t.task.issue == pr, handoff(t), t.task.issue))
-        .map_or(pr, |t| t.task.issue)
+        .map(|t| t.task.issue)
 }
 
 /// The seats a `landed` note should reach besides `all`: the implementor trees registered
