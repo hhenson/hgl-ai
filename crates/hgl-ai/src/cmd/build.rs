@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -329,6 +330,7 @@ fn print_summary(ctx: &Ctx, s: &Summary) {
 
 #[derive(Default)]
 struct TurnSignal {
+    pending: Arc<AtomicBool>,
     active: Option<String>,
     interrupted: HashSet<String>,
     failed_tests: HashSet<String>,
@@ -336,49 +338,75 @@ struct TurnSignal {
 }
 
 impl TurnSignal {
-    fn progress(&mut self, s: &Summary) {
-        if let Some(step) = s.steps.last() {
-            if step.status == StepStatus::Running {
-                self.active = Some(step.name.clone());
-            } else {
-                if s.tests.failed > self.tests_failed {
-                    self.failed_tests.insert(step.name.clone());
-                }
-                self.tests_failed = s.tests.failed;
-                self.active = None;
-            }
+    fn progress(&mut self, s: &Summary) -> bool {
+        let Some(step) = s.steps.last() else {
+            return false;
+        };
+        if step.status == StepStatus::Running {
+            self.active = Some(step.name.clone());
         }
+        // A group signal can end the command before Tokio wakes the signal task.
+        let signalled = self.record_pending_signal();
+        if step.status != StepStatus::Running {
+            if s.tests.failed > self.tests_failed {
+                self.failed_tests.insert(step.name.clone());
+            }
+            self.tests_failed = s.tests.failed;
+            self.active = None;
+        }
+        signalled
     }
 
-    fn signal(&mut self) {
-        if let Some(step) = &self.active {
+    fn record_pending_signal(&mut self) -> bool {
+        let received = self.pending.swap(false, Ordering::SeqCst);
+        if received && let Some(step) = &self.active {
             self.interrupted.insert(step.clone());
+        }
+        received
+    }
+}
+
+struct TurnSignalHooks(Vec<signal_hook_registry::SigId>);
+
+impl Drop for TurnSignalHooks {
+    fn drop(&mut self) {
+        for hook in self.0.drain(..) {
+            signal_hook_registry::unregister(hook);
         }
     }
 }
 
 /// Cancel on either signal, and keep listening after SIGINT for the turn's SIGTERM.
-fn cancel_on_signal(cancel: Cancel) -> Arc<Mutex<TurnSignal>> {
-    let state = Arc::new(Mutex::new(TurnSignal::default()));
+fn cancel_on_signal(cancel: Cancel) -> std::io::Result<Arc<Mutex<TurnSignal>>> {
     use tokio::signal::unix::{SignalKind, signal};
-    let (Ok(mut term), Ok(mut interrupt)) = (
-        signal(SignalKind::terminate()),
-        signal(SignalKind::interrupt()),
-    ) else {
-        return state;
-    };
+    let signals = TurnSignal::default();
+    // Register before Tokio so the flag is set before its handler wakes the reactor.
+    let mut hooks = TurnSignalHooks(Vec::new());
+    for sig in [libc::SIGTERM, libc::SIGINT] {
+        let pending = signals.pending.clone();
+        // SAFETY: the handler only performs an atomic store.
+        hooks.0.push(unsafe {
+            signal_hook_registry::register(sig, move || pending.store(true, Ordering::SeqCst))?
+        });
+    }
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let state = Arc::new(Mutex::new(signals));
     let seen = state.clone();
     tokio::spawn(async move {
+        let _hooks = hooks;
         loop {
             tokio::select! {
                 _ = interrupt.recv() => {},
                 _ = term.recv() => {},
             }
-            seen.lock().unwrap_or_else(|e| e.into_inner()).signal();
+            seen.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_pending_signal();
             cancel.cancel();
         }
     });
-    state
+    Ok(state)
 }
 
 fn mark_turn_interruption(s: &mut Summary, state: &TurnSignal) {
@@ -569,7 +597,8 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         log_dir: run_dir.clone(),
     };
     let cancel = Cancel::default();
-    let signal_state = cancel_on_signal(cancel.clone());
+    let signal_state =
+        cancel_on_signal(cancel.clone()).context("setting up build signal handlers")?;
     let bus = bus.map(Arc::new);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Summary>();
     let fwd = {
@@ -592,10 +621,13 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let progress_state = signal_state.clone();
     let driven = tokio::task::spawn_blocking(move || {
         driver::drive(&exec, &ws, &recipe, &meta, &opts, &c2, &mut |s| {
-            progress_state
+            let interrupted = progress_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .progress(s);
+            if interrupted {
+                c2.cancel();
+            }
             let _ = tx.send(s.clone());
         })
     })
@@ -1261,7 +1293,8 @@ mod tests {
             let mut state = TurnSignal::default();
             s.steps.push(signal_step("a", StepStatus::Running, None));
             state.progress(&s);
-            state.signal();
+            state.pending.store(true, Ordering::SeqCst);
+            state.record_pending_signal();
             s.steps[0] = signal_step("a", StepStatus::Stopped, Some(143));
             if tests {
                 s.tests.failed = 1;
@@ -1285,13 +1318,66 @@ mod tests {
         s.steps
             .push(signal_step("second", StepStatus::Running, None));
         state.progress(&s);
-        state.signal();
+        state.pending.store(true, Ordering::SeqCst);
+        state.record_pending_signal();
         s.steps[1] = signal_step("second", StepStatus::Fail, Some(143));
         state.progress(&s);
         mark_turn_interruption(&mut s, &state);
         assert_eq!(s.steps[0].status, StepStatus::Fail);
         assert_eq!(s.steps[1].status, StepStatus::Stopped);
         assert_eq!(s.status, BuildStatus::Fail);
+    }
+
+    #[test]
+    fn step_reaped_before_turn_signal_task_runs() {
+        const CHILD: &str = "HGL_AI_TEST_LATE_TURN_SIGNAL";
+        if std::env::var_os(CHILD).is_none() {
+            // Isolate the process-wide signal handlers from the other tests.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cmd::build::tests::step_reaped_before_turn_signal_task_runs",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap()
+            .block_on(async {
+                // With no await, the Tokio signal task cannot run while the driver reports
+                // the exit. Raise delivers SIGTERM to this thread before returning.
+                let cancel = Cancel::default();
+                let state = cancel_on_signal(cancel.clone()).unwrap();
+                let mut state = state.lock().unwrap();
+                let mut s = signal_summary();
+                s.steps
+                    .push(signal_step("first", StepStatus::Fail, Some(143)));
+                state.progress(&s);
+                s.steps
+                    .push(signal_step("second", StepStatus::Running, None));
+                state.progress(&s);
+                // SAFETY: this subprocess installed the SIGTERM handler above.
+                assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+                assert!(!cancel.is_cancelled());
+                s.steps[1] = signal_step("second", StepStatus::Fail, Some(143));
+                assert!(state.progress(&s));
+                assert!(!state.record_pending_signal());
+                mark_turn_interruption(&mut s, &state);
+                assert_eq!(s.steps[0].status, StepStatus::Fail);
+                assert_eq!(s.steps[1].status, StepStatus::Stopped);
+                assert_eq!(s.status, BuildStatus::Fail);
+            });
     }
 
     #[test]
@@ -1302,7 +1388,8 @@ mod tests {
         state.progress(&s);
         s.steps[0] = signal_step("a", StepStatus::Pass, Some(0));
         state.progress(&s);
-        state.signal();
+        state.pending.store(true, Ordering::SeqCst);
+        state.record_pending_signal();
         mark_turn_interruption(&mut s, &state);
         assert_eq!(s.status, BuildStatus::Pass);
     }
@@ -1313,7 +1400,8 @@ mod tests {
         let mut state = TurnSignal::default();
         s.steps.push(signal_step("a", StepStatus::Running, None));
         state.progress(&s);
-        state.signal();
+        state.pending.store(true, Ordering::SeqCst);
+        state.record_pending_signal();
         s.steps[0] = signal_step("a", StepStatus::Fail, Some(130));
         state.progress(&s);
         mark_turn_interruption(&mut s, &state);
