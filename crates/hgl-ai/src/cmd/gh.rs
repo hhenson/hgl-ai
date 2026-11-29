@@ -39,6 +39,8 @@ enum Cmd {
     },
     /// Compute the minimum review tier and deciding paths for an exact pull request head.
     Tier(TierArgs),
+    /// Run the hub's mechanical pre-check rules at an exact head.
+    Precheck(PrecheckArgs),
     /// Merge a pull request at HEAD if every gate holds (one attempt).
     MergeIfClean(GateArgs),
     /// Land a pull request: the gate until it decides, then `main`, `landed.log`, notes and pins.
@@ -95,6 +97,16 @@ struct TierArgs {
     /// The full 40-character head to classify.
     head: String,
     /// Read-only, as with a regular tier check.
+    #[arg(long = "dry-run")]
+    _dry_run: bool,
+}
+
+#[derive(clap::Args)]
+struct PrecheckArgs {
+    repo: String,
+    pr: u64,
+    head: String,
+    /// The pre-check always reads only.
     #[arg(long = "dry-run")]
     _dry_run: bool,
 }
@@ -544,6 +556,14 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 Request::Refused(reason) => return Err(NotReady(reason).into()),
             }
             Ok(EXIT_OK)
+        }
+        Cmd::Precheck(a) => {
+            let bus = Bus::connect(&cfg).await?;
+            let r = hgl_ai_gh::precheck::evaluate(&ReadOnly(gh), &s, &bus, &a.repo, a.pr, &a.head)
+                .await
+                .map_err(lift)?;
+            println!("{}", serde_json::to_string(&r)?);
+            Ok(if r.findings.is_empty() { EXIT_OK } else { 3 })
         }
         Cmd::Tier(a) => {
             let r = tier::evaluate(&ReadOnly(gh), &s, &a.repo, a.pr, &a.head)
