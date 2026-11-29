@@ -2382,3 +2382,39 @@ fn an_unreadable_ref_directory_never_reads_as_absent() {
         assert!(bundle_heads(&e, &patches[0]).contains(&private), "{m:o}");
     }
 }
+
+#[test]
+fn merged_branch_is_skipped_even_when_it_matches_the_new_title() {
+    let e = env();
+    let old = "codex/q328-same-title";
+    e.git.run(&e.seed, ["checkout", "-b", old]).unwrap();
+    let old_head = commit(&e.git, &e.seed, "old", "old", "old");
+    e.git.run(&e.seed, ["push", "origin", old]).unwrap();
+    let made = e
+        .trees
+        .create_for_checked(
+            &seat("w1"),
+            &task(328),
+            &implement("Same title"),
+            1,
+            &|| Some("Same title".into()),
+            &|branch| Ok(branch != old),
+        )
+        .unwrap();
+    assert_eq!(made.file.branch.as_deref(), Some("codex/q328-same-title-2"));
+    assert_ne!(made.file.start, old_head);
+}
+
+#[test]
+fn failed_merged_lookup_refuses_assignment() {
+    let e = env();
+    let result = e.trees.create_for_checked(
+        &seat("w1"),
+        &task(328),
+        &implement("Task"),
+        1,
+        &|| None,
+        &|_| Err(TreeError::Invalid("lookup failed".into())),
+    );
+    assert!(result.is_err());
+}

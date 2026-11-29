@@ -245,6 +245,51 @@ impl IssueTitle for GhTitle {
         let gh = self.gh.as_ref().map_err(Clone::clone)?;
         self.rt.block_on(issue_title(gh, &self.owner, repo, issue))
     }
+
+    fn branch_merged(&self, repo: &str, branch: &str) -> std::result::Result<bool, String> {
+        let gh = self.gh.as_ref().map_err(Clone::clone)?;
+        self.rt
+            .block_on(merged_branch(gh, &self.owner, repo, branch))
+    }
+}
+
+/// Check the exact head branch against merged PRs, failing closed on malformed output.
+pub async fn merged_branch<G: Gh>(
+    gh: &G,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+) -> std::result::Result<bool, String> {
+    let slug = format!("{owner}/{repo}");
+    let args = [
+        "pr",
+        "list",
+        "--repo",
+        &slug,
+        "--head",
+        branch,
+        "--state",
+        "merged",
+        "--limit",
+        "1",
+        "--json",
+        "headRefName",
+    ];
+    let out = exec::text(gh, args.map(String::from).to_vec())
+        .await
+        .map_err(|_| "merged PR lookup failed".to_string())?;
+    let pulls: Vec<serde_json::Value> =
+        serde_json::from_str(&out).map_err(|_| "invalid merged PR response".to_string())?;
+    for pull in pulls {
+        let head = pull
+            .get("headRefName")
+            .and_then(|v| v.as_str())
+            .ok_or("invalid merged PR response")?;
+        if head == branch {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `gh issue view ISSUE --repo OWNER/REPO --json title`: the title, else why not.
@@ -319,6 +364,32 @@ mod tests {
             token: Some("t0k".into()),
             ..GhCli::default()
         }
+    }
+
+    #[tokio::test]
+    async fn merged_branch_lookup_fails_closed_and_redacts_errors() {
+        let d = tempfile::tempdir().unwrap();
+        let gh = fake_gh(d.path(), r#"echo '[{"headRefName":"codex/q328-old"}]'"#);
+        assert!(
+            merged_branch(&gh, "o", "r", "codex/q328-old")
+                .await
+                .unwrap()
+        );
+        let args = std::fs::read_to_string(d.path().join("args")).unwrap();
+        assert!(args.contains("--state\nmerged\n"));
+        let gh = fake_gh(d.path(), "echo secret-token >&2; exit 1");
+        assert!(
+            !merged_branch(&gh, "o", "r", "codex/q328-old")
+                .await
+                .unwrap_err()
+                .contains("secret-token")
+        );
+        let gh = fake_gh(d.path(), "echo invalid");
+        assert!(
+            merged_branch(&gh, "o", "r", "codex/q328-old")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

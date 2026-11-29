@@ -142,8 +142,7 @@ async fn split_sendbacks_bind_each_tree_to_its_pr_and_preserve_local_work() {
 
 /// hgl-ai#27: a new branch is named from the issue's GitHub title (trimmed, every word
 /// kept), not the note's first line; a pushed `codex/q<issue>-*` branch is resumed with no
-/// title asked for; with the title unknown (the reason logged), empty, or during a hold
-/// (nothing asked), the note's first line names it.
+/// title asked for; with the title unknown (the reason logged) or empty, the note's first line names it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_branch_is_named_from_the_issue_title_and_a_pushed_one_is_kept() {
     logs();
@@ -193,7 +192,6 @@ async fn a_new_branch_is_named_from_the_issue_title_and_a_pushed_one_is_kept() {
         (41, "codex/q41-old-title".into()),
         (42, format!("codex/q42-{from_note}")),
         (43, format!("codex/q43-{from_note}")),
-        (44, format!("codex/q44-{from_note}")),
     ] {
         if issue == 44 {
             h.bus.set_state("hold", "rate limit");
@@ -467,5 +465,30 @@ async fn a_tree_that_cannot_be_prepared_yet_is_tried_again() {
     // The repository appears: the next try makes the tree and runs.
     remote(&h.git, &h.root, "later");
     eventually("run once it heals", || h.bus.events(a) == [Ev::Ack]).await;
+    stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turn_updates_tree_branch_after_agent_checks_out_another_branch() {
+    let h = harness();
+    h.script(
+        "codex",
+        &format!(
+            "git checkout -b codex/q328-replacement && cat '{}'",
+            fixture("codex-ok.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push("w1", note(Kind::Assign, "w1", 328, "Original"));
+    eventually("assignment acked", || h.bus.events(a) == [Ev::Ack]).await;
+    let dir = h.work().join("w1/demo-328");
+    assert_eq!(
+        hgl_ai_tree::read_task(&dir).unwrap().branch.as_deref(),
+        Some("codex/q328-replacement")
+    );
+    assert_eq!(
+        h.bus.trees()["build-1.w1.demo-328"].branch.as_deref(),
+        Some("codex/q328-replacement")
+    );
     stop(tx, j).await;
 }

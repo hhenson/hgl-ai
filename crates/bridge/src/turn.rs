@@ -603,7 +603,12 @@ impl<B: BusApi> Bridge<B> {
                         // No GitHub call during a hold (ROLE-19).
                         let lookup = job.hold.is_none().then(|| self.deps.title.clone());
                         match tokio::task::spawn_blocking(move || {
-                            trees.create_for(&s, &t, &c, seq, &|| new_title(lookup.as_deref(), &t))
+                            trees.create_for_checked(&s, &t, &c, seq, &|| new_title(lookup.as_deref(), &t), &|branch| {
+                                let lookup = lookup.as_ref().ok_or_else(|| hgl_ai_tree::TreeError::Invalid("cannot check merged branches during a hold".into()))?;
+                                lookup.branch_merged(&t.repo, branch)
+                                    .map(|merged| !merged)
+                                    .map_err(|_| hgl_ai_tree::TreeError::Invalid("could not check whether the branch has a merged PR".into()))
+                            })
                         })
                         .await
                         {
@@ -889,6 +894,27 @@ impl<B: BusApi> Bridge<B> {
                         tracing::error!("restoring the family after failed rollback: {e}");
                     }
                 }
+            }
+        }
+        // Serialize the read, local update and publication with reports, so an older
+        // report cannot put the pre-turn branch back into the registry.
+        if run.reaped
+            && let Some(f) = file.as_mut()
+            && !f.review
+        {
+            let key = self.trees.record(&dir, f, 0).key();
+            let _local = self.registry_lock(&key).await;
+            match FileLock::registry(self.trees.layout().root(), &key).await {
+                Ok(_shared) => match self.trees.checkout_branch(&dir, f) {
+                    Ok(_) => {
+                        let rec = self.trees.record(&dir, f, hgl_ai_tree::dir_size(&dir));
+                        if self.bus.tree_put(&rec).await.is_err() {
+                            rollback_error = Some("registering the checkout branch failed".into());
+                        }
+                    }
+                    Err(_) => rollback_error = Some("reading the checkout branch failed".into()),
+                },
+                Err(_) => rollback_error = Some("locking the tree record failed".into()),
             }
         }
         if let (Some(id), Target::Tree { .. }) = (&parsed.session_id, &job.target)

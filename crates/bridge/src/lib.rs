@@ -153,6 +153,9 @@ impl Options {
 /// else why not (a failed or timed-out `gh`, its stderr), and the note's line names it.
 pub trait IssueTitle {
     fn issue_title(&self, repo: &str, issue: u64) -> std::result::Result<String, String>;
+    fn branch_merged(&self, _repo: &str, _branch: &str) -> std::result::Result<bool, String> {
+        Ok(false)
+    }
 }
 
 impl<F: Fn(&str, u64) -> std::result::Result<String, String>> IssueTitle for F {
