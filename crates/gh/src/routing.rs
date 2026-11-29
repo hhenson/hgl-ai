@@ -1017,6 +1017,7 @@ mod tests {
                 std::slice::from_ref(&key.repo),
                 "bot",
                 &[],
+                "owner",
                 "",
             )
             .unwrap();

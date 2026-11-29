@@ -53,6 +53,7 @@ pub async fn round<G: Gh>(gh: &G, s: &Settings) -> Result<(Vec<PrInfo>, RateLimi
         &s.repos,
         &s.review_bot,
         &s.note_authors,
+        &s.owner,
         &utc_now_stamp(),
     )
 }
