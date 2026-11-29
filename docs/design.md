@@ -17,7 +17,7 @@ no GitHub or git library.
 | `bus` | NATS connection, provisioning, send, inbox fetch, ack/nak/term/in-progress, KV, leases. | `proto`, `config` |
 | `cap` | Memory and time caps for a command tree (`systemd-run --user --scope` on Linux, `setrlimit` and a resident-memory watchdog elsewhere; macOS does not enforce `RLIMIT_AS`, so there the watchdog alone limits memory). A bridge turn gets a transient slice of its own, `app-hgl_ai_turn_<id>.slice` with the seat's `MemoryMax`, named in `HGL_AI_SLICE`; a cap inside the turn puts its scope there. The command leads a process group, which is signalled too. Tests that go over a cap on purpose run only with `HGL_AI_OOM_TESTS=1` (CI sets it). | — |
 | `tree` | Worktree layout, create, register, salvage, remove, stale listing. | `proto`, `config`, `bus` |
-| `bridge` | Seat loops, runtime adapters, prompt building, heartbeats, failover, cleanup on `landed`. | all above |
+| `bridge` | Seat loops, runtime adapters, prompt building, heartbeats, failover, usage scheduling, cleanup on `landed`. | `proto`, `config`, `bus`, `cap`, `tree`, `usage` |
 | `install` | Hub and client installers, user services, `nats-server` provisioning, skill installation, agent launch. | `config`, `bus` |
 | `gh` | Coordinator service, merge gate, landing, pin sync, release watch, tap release; `backlog` and `HGL_METRICS`. Landing and release watch hold the hub lease `HGL_LOCKS/lock.land.<repo>`, so they exclude each other across hosts. | `proto`, `config`, `bus` |
 | `owner` | Owner channel: thread records, events, the console's fold, status reports, `decisions.log`. | `proto`, `bus` |
@@ -83,6 +83,7 @@ hgl-ai tree remove SEAT REPO ISSUE [--review]  what the bridge does on `landed`,
 hgl-ai cap SIZE [--time DUR] [--no-address-limit] -- CMD ...   memory and time cap for a command tree
 
 hgl-ai gh coord run [--once] [--dry-run]  coordinator service loop
+hgl-ai gh tier REPO PR HEAD [--json]      minimum review tier and deciding paths
 hgl-ai gh approve|sendback REPO PR HEAD (--body T | --body-file F)
 hgl-ai gh merge-if-clean REPO PR HEAD     one gate attempt under the landing lock
 hgl-ai gh land REPO PR HEAD               the gate until it decides, then the steps after the merge
@@ -136,12 +137,18 @@ failover_cooldown = "1h"               # back to the primary binding after a fai
 
 [github]
 owner = "hhenson"
-# token_file = "~/.config/hgl-ai/github.token"   # the coordinator's own read-only token
+# token_file = "~/.config/hgl-ai/github.token"   # coordinator token, mode 0600
 repos = ["hgl-compiler", "hgl_spec", "hgl_core", "hgl-project", "homebrew-hgraph"]
 branch_prefix = "codex/"
 wrapper = "hgl-project"
 clone_url = "https://github.com/{owner}/{repo}.git"   # default
 controller = "controller"              # default; the seat that gets the bridge's and coordinator's notes
+
+# hgl_spec and hgl_core always go to the controller. List additional spec repos here.
+# spec_repos = ["another-spec"]
+
+[github.review_pools.hgl-compiler]      # set this pool on the coordinator and sending hosts
+seats = ["r1", "r2"]
 
 [github.gate.hgl-compiler]             # per repository; every key optional
 review_receipt = true                  # default: a clean receipt from another family (ROLE-11)
@@ -153,6 +160,8 @@ relax_required = ["lint", "test (ubuntu-latest)", "cpp (plain, runtime and core)
 
 [github.gate.hgl-ai]
 checks = ["lint", "lint (macos-latest)", "test (ubuntu-latest)", "test (macos-latest)"]
+# tier3_paths defaults to the built-in hgl-ai prefix list. Set it to replace that list.
+# tier3_new_exceptions = ["crates/gh/tests/example.rs"]  # clear an exact new path
 
 [github.gate.hgl-project]
 checks = ["docs/readthedocs.org:hgl-project"]   # a commit status
@@ -244,6 +253,23 @@ from = "console@example.com"
 # user = "console@example.com"
 # password_file = "~/.config/hgl-ai/console/smtp.password"
 ```
+
+`gh tier` checks the PR's current head and reads its diff by commit ID. It
+refuses a moved head or an incomplete file list. GitHub's comparison API
+returns at most 300 files. `tier3_paths` matches
+repository-relative prefixes on either side of a rename. hgl-ai also treats
+unlisted paths in sensitive crates as tier 3 until an exact path is cleared
+through `tier3_new_exceptions`. A `risk-high` label on the PR, a same-repository
+branch's task issue or a GitHub closing issue raises the minimum to tier 3.
+
+Docs and standalone test files qualify for tier 1. GitHub workflows, recipes,
+`AGENTS.md`, `Cargo.toml` and `Cargo.lock` files at any depth, `skill/`,
+`docs/roles.md` and `docs/protocol.md` require at least tier 2.
+A source fix can qualify for tier 1 on a same-repository PR with at least
+one task or closing issue. Every associated issue must be in the PR's
+repository and labelled `bug`. The fix can touch at most three files and
+have at most 40 added plus deleted lines outside tests. Paths with a tier
+2 or tier 3 minimum keep that minimum. Other changes default to tier 2.
 
 `hub.token_file` holds the host's hub credential: its own hub user's NKey seed, or
 the shared token of an older hub. `HGL_AI_HUB_CREDENTIAL` overrides it for one

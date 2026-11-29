@@ -72,6 +72,7 @@ use tokio::sync::OnceCell;
 
 mod build;
 pub use build::BUILD_HISTORY;
+use hgl_ai_proto::build::KV_VERDICTS;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BusError {
@@ -186,6 +187,8 @@ pub struct StateEntry {
     pub revision: u64,
     /// Unix seconds of the write, by the hub's clock.
     pub created: i64,
+    /// Unix nanoseconds of the write, by the hub's clock.
+    pub created_nanos: i128,
 }
 
 /// Inbox consumer settings. [`Default`] is the protocol's (§3); other values
@@ -243,6 +246,7 @@ pub struct Bus {
     denied_tick: Arc<tokio::sync::Notify>,
     scoped_api: OnceCell<&'static str>,
     state: OnceCell<kv::Store>,
+    verdicts: OnceCell<kv::Store>,
     hosts: OnceCell<kv::Store>,
     trees: OnceCell<kv::Store>,
     locks: OnceCell<kv::Store>,
@@ -332,6 +336,7 @@ impl Bus {
             denied_tick,
             scoped_api: OnceCell::new(),
             state: OnceCell::new(),
+            verdicts: OnceCell::new(),
             hosts: OnceCell::new(),
             trees: OnceCell::new(),
             locks: OnceCell::new(),
@@ -549,6 +554,13 @@ impl Bus {
                 1,
                 Duration::ZERO,
             ),
+            (
+                KV_VERDICTS,
+                "hgl-ai local build verdicts",
+                stream::StorageType::File,
+                STATE_HISTORY,
+                Duration::ZERO,
+            ),
             build::BUCKET,
         ];
         for (bucket, description, storage, history, max_age) in buckets {
@@ -576,15 +588,8 @@ impl Bus {
 
     /// Send a note keyed by its source event when the note contents alone are not unique.
     pub async fn send_with_id(&self, note: &Note, msg_id: &str) -> Result<SendReceipt> {
-        note.validate()?;
+        let payload = encode_note(note)?;
         let subject = note.subject();
-        let payload = serde_json::to_vec(note).map_err(|e| nats("encoding the note", e))?;
-        if payload.len() > MAX_NOTE_BYTES {
-            return Err(BusError::Nats(format!(
-                "the note is {} bytes encoded; the limit is {MAX_NOTE_BYTES}",
-                payload.len()
-            )));
-        }
         let publish = Publish::build().payload(payload.into()).message_id(msg_id);
         let ack = self
             .guarded(&subject, async {
@@ -677,7 +682,7 @@ impl Bus {
         wait: Duration,
     ) -> Result<Vec<StreamNote>> {
         let subjects = seats.iter().map(Seat::subject).collect();
-        Ok(self.read(subjects, from, max, wait, None).await?.0)
+        Ok(self.read(subjects, from, max, wait, None, None).await?.0)
     }
 
     /// One page of a whole-history read: at most `max` messages for `seats` from stream
@@ -690,7 +695,53 @@ impl Bus {
         max: usize,
     ) -> Result<(Vec<StreamNote>, Option<u64>)> {
         let subjects = seats.iter().map(Seat::subject).collect();
-        self.read(subjects, from, max, Duration::ZERO, None).await
+        self.read(subjects, from, max, Duration::ZERO, None, None)
+            .await
+    }
+
+    /// Read unicast history even for seats absent from the current configuration.
+    pub async fn read_note_history_page(
+        &self,
+        from: u64,
+        max: usize,
+    ) -> Result<(Vec<StreamNote>, Option<u64>)> {
+        self.read(
+            vec![format!("{SUBJECT_PREFIX}.*")],
+            from,
+            max,
+            Duration::ZERO,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Recover a publish by its retained ID after the JetStream deduplication window.
+    /// A missing recipient searches all regular note subjects.
+    pub async fn retained_note(
+        &self,
+        recipient: Option<&Seat>,
+        mut from: u64,
+        msg_id: &str,
+    ) -> Result<Option<StreamNote>> {
+        let subject = recipient.map_or_else(|| format!("{SUBJECT_PREFIX}.*"), Seat::subject);
+        loop {
+            let (notes, last) = self
+                .read(
+                    vec![subject.clone()],
+                    from,
+                    READ_BATCH,
+                    Duration::ZERO,
+                    None,
+                    Some(msg_id),
+                )
+                .await?;
+            if let Some(note) = notes.into_iter().next() {
+                return Ok(Some(note));
+            }
+            let Some(last) = last else { return Ok(None) };
+            from = last + 1;
+        }
     }
 
     async fn read(
@@ -700,6 +751,7 @@ impl Bus {
         max: usize,
         wait: Duration,
         broadcast_start: Option<OffsetDateTime>,
+        msg_id: Option<&str>,
     ) -> Result<(Vec<StreamNote>, Option<u64>)> {
         let mut out = Vec::new();
         if max == 0 || subjects.is_empty() {
@@ -725,7 +777,16 @@ impl Bus {
             .map_err(|e| nats("opening a stream reader", e))?;
         let name = reader.cached_info().name.clone();
         let mut last = None;
-        let read = Self::read_with(&reader, max, wait, &mut out, &mut last, broadcast_start).await;
+        let read = Self::read_with(
+            &reader,
+            max,
+            wait,
+            &mut out,
+            &mut last,
+            broadcast_start,
+            msg_id,
+        )
+        .await;
         if let Err(e) = stream.delete_consumer(&name).await {
             tracing::debug!("deleting the stream reader {name}: {e}");
         }
@@ -741,6 +802,7 @@ impl Bus {
         out: &mut Vec<StreamNote>,
         last: &mut Option<u64>,
         broadcast_start: Option<OffsetDateTime>,
+        msg_id: Option<&str>,
     ) -> Result<()> {
         let deadline = Instant::now().checked_add(wait);
         let mut seen = 0;
@@ -760,7 +822,7 @@ impl Bus {
                 .messages()
                 .await
                 .map_err(|e| nats("reading the stream", e))?;
-            let (_, n) = take_read(batch, out, last, broadcast_start).await?;
+            let (_, n) = take_read(batch, out, last, broadcast_start, msg_id).await?;
             seen += n;
             if n > 0 {
                 break;
@@ -773,7 +835,7 @@ impl Bus {
                 .messages()
                 .await
                 .map_err(|e| nats("reading the stream", e))?;
-            let (received, n) = take_read(batch, out, last, broadcast_start).await?;
+            let (received, n) = take_read(batch, out, last, broadcast_start, msg_id).await?;
             if !received {
                 break;
             }
@@ -802,7 +864,7 @@ impl Bus {
             Err(e) => return Err(nats(&format!("reading the inbox of {seat}"), e)),
         };
         Ok(self
-            .read(subjects, from, max, wait, broadcast_start)
+            .read(subjects, from, max, wait, broadcast_start, None)
             .await?
             .0)
     }
@@ -819,6 +881,7 @@ impl Bus {
                     value,
                     revision: e.revision,
                     created: e.created.unix_timestamp(),
+                    created_nanos: e.created.unix_timestamp_nanos(),
                 }))
             }
             None => Ok(None),
@@ -963,6 +1026,141 @@ impl Bus {
         let mut out = Vec::new();
         while let Some(k) = keys.next().await {
             let k = k.map_err(|e| nats("listing state keys", e))?;
+            if k.starts_with(prefix) {
+                out.push(k);
+            }
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    pub async fn verdict_get(&self, key: &str) -> Result<Option<StateEntry>> {
+        check_state_key(key)?;
+        let store = self.store(&self.verdicts, KV_VERDICTS).await?;
+        match live_entry(store, key).await? {
+            Some(e) => {
+                check_value_size(key, e.value.len())?;
+                let value = String::from_utf8(e.value.to_vec())
+                    .map_err(|_| BusError::Nats(format!("verdict {key} is not UTF-8")))?;
+                Ok(Some(StateEntry {
+                    value,
+                    revision: e.revision,
+                    created: e.created.unix_timestamp(),
+                    created_nanos: e.created.unix_timestamp_nanos(),
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Put `value` whatever the key holds; an empty value deletes the key (§8).
+    /// Returns the new revision (0 on delete). A blind write: writers of shared
+    /// keys use [`Bus::verdict_create`] or [`Bus::verdict_update`].
+    pub async fn verdict_put(&self, key: &str, value: &str) -> Result<u64> {
+        if value.is_empty() {
+            self.verdict_del(key).await?;
+            return Ok(0);
+        }
+        check_state_key(key)?;
+        check_value_size(key, value.len())?;
+        let store = self.store(&self.verdicts, KV_VERDICTS).await?;
+        self.guarded(&format!("$KV.{KV_VERDICTS}.{key}"), async {
+            store
+                .put(key, value.as_bytes().to_vec().into())
+                .await
+                .map_err(|e| nats(&format!("writing verdict {key}"), e))
+        })
+        .await
+    }
+
+    /// Create `key` only if it is absent (a deleted key counts as absent).
+    /// Fails with [`BusError::Conflict`] (`expected: 0`) when it exists.
+    pub async fn verdict_create(&self, key: &str, value: &str) -> Result<u64> {
+        check_state_key(key)?;
+        if value.is_empty() {
+            return Err(BusError::Nats(format!(
+                "verdict {key}: an empty value deletes; nothing to create"
+            )));
+        }
+        check_value_size(key, value.len())?;
+        let store = self.store(&self.verdicts, KV_VERDICTS).await?;
+        self.guarded(&format!("$KV.{KV_VERDICTS}.{key}"), async {
+            store
+                .create(key, value.as_bytes().to_vec().into())
+                .await
+                .map_err(|e| match e.kind() {
+                    kv::CreateErrorKind::AlreadyExists => BusError::Conflict {
+                        key: key.to_string(),
+                        expected: 0,
+                    },
+                    _ => nats(&format!("creating verdict {key}"), e),
+                })
+        })
+        .await
+    }
+
+    /// Replace `key` only if it is still at `expected_revision` (compare-and-set);
+    /// `expected_revision == 0` means "only if absent" ([`Bus::verdict_create`]).
+    /// An empty value deletes, under the same condition, and returns 0.
+    /// Fails with [`BusError::Conflict`] when another writer got there first.
+    pub async fn verdict_update(
+        &self,
+        key: &str,
+        value: &str,
+        expected_revision: u64,
+    ) -> Result<u64> {
+        if expected_revision == 0 {
+            return self.verdict_create(key, value).await;
+        }
+        check_state_key(key)?;
+        check_value_size(key, value.len())?;
+        let store = self.store(&self.verdicts, KV_VERDICTS).await?;
+        let conflict = |e: kv::UpdateError| match e.kind() {
+            kv::UpdateErrorKind::WrongLastRevision => BusError::Conflict {
+                key: key.to_string(),
+                expected: expected_revision,
+            },
+            _ => nats(&format!("writing verdict {key}"), e),
+        };
+        self.guarded(&format!("$KV.{KV_VERDICTS}.{key}"), async {
+            if value.is_empty() {
+                store
+                    .purge_expect_revision(key, Some(expected_revision))
+                    .await
+                    .map_err(conflict)?;
+                return Ok(0);
+            }
+            store
+                .update(key, value.as_bytes().to_vec().into(), expected_revision)
+                .await
+                .map_err(conflict)
+        })
+        .await
+    }
+
+    pub async fn verdict_del(&self, key: &str) -> Result<()> {
+        check_state_key(key)?;
+        let store = self.store(&self.verdicts, KV_VERDICTS).await?;
+        self.guarded(&format!("$KV.{KV_VERDICTS}.{key}"), async {
+            store
+                .purge(key)
+                .await
+                .map_err(|e| nats(&format!("deleting verdict {key}"), e))
+        })
+        .await
+    }
+
+    /// The live keys of `HGL_VERDICTS` that start with `prefix`, sorted.
+    pub async fn verdict_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        let store = self.store(&self.verdicts, KV_VERDICTS).await?;
+        let mut keys = store
+            .keys()
+            .await
+            .map_err(|e| nats("listing verdict keys", e))?;
+        let mut out = Vec::new();
+        while let Some(k) = keys.next().await {
+            let k = k.map_err(|e| nats("listing verdict keys", e))?;
             if k.starts_with(prefix) {
                 out.push(k);
             }
@@ -1397,6 +1595,7 @@ async fn take_read(
     out: &mut Vec<StreamNote>,
     last: &mut Option<u64>,
     broadcast_start: Option<OffsetDateTime>,
+    msg_id: Option<&str>,
 ) -> Result<(bool, usize)> {
     let mut received = false;
     let mut n = 0;
@@ -1412,6 +1611,16 @@ async fn take_read(
         n += 1;
         let seq = info.stream_sequence;
         *last = Some(last.map_or(seq, |l| l.max(seq)));
+        if let Some(id) = msg_id
+            && msg
+                .headers
+                .as_ref()
+                .and_then(|h| h.get(async_nats::header::NATS_MESSAGE_ID))
+                .map(|v| v.as_str())
+                != Some(id)
+        {
+            continue;
+        }
         match parse_note(msg.subject.as_str(), &msg.payload) {
             Ok(note) => out.push(StreamNote { seq, note }),
             Err(why) => tracing::debug!(seq, "skipping a malformed note: {why}"),
@@ -1437,6 +1646,23 @@ fn broadcast_before(
 ) -> bool {
     info.published < start
         && msg.subject.as_str().rsplit_once('.') == Some((SUBJECT_PREFIX, BROADCAST))
+}
+
+/// Check that the finished envelope fits the note stream.
+pub fn check_note(note: &Note) -> Result<()> {
+    encode_note(note).map(|_| ())
+}
+
+fn encode_note(note: &Note) -> Result<Vec<u8>> {
+    note.validate()?;
+    let payload = serde_json::to_vec(note).map_err(|e| nats("encoding the note", e))?;
+    if payload.len() > MAX_NOTE_BYTES {
+        return Err(BusError::Nats(format!(
+            "the note is {} bytes encoded; the limit is {MAX_NOTE_BYTES}",
+            payload.len()
+        )));
+    }
+    Ok(payload)
 }
 
 /// Parse and check one inbox payload; the error says why it is rejected. The subject is
