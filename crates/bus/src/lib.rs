@@ -922,6 +922,7 @@ pub struct Delivery {
 /// call [`Lease::release`], or the lease expires after the bucket's `max_age`.
 pub struct Lease {
     store: kv::Store,
+    url: String,
     name: String,
     record: LockRecord,
     value: bytes::Bytes,

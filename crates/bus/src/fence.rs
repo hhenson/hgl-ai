@@ -13,6 +13,7 @@
 use async_nats::jetstream::context::PublishErrorKind;
 use async_nats::{HeaderMap, HeaderValue, header};
 use hgl_ai_proto::{KV_STATE, check_state_key};
+use semver::Version;
 
 use crate::{Bus, BusError, Result, check_value_size, nats};
 
@@ -20,22 +21,29 @@ use crate::{Bus, BusError, Result, check_value_size, nats};
 /// whatever the header order (nats-io/nats-server 2.11.7's release notes).
 pub const FENCE_MIN_SERVER: (u64, u64, u64) = (2, 11, 7);
 
+fn parse_server_version(text: &str) -> Option<Version> {
+    let text = text.trim();
+    let text = text.strip_prefix('v').unwrap_or(text);
+    // Older version strings may omit the patch number.
+    let (core, suffix) = text.split_at(text.find(['-', '+']).unwrap_or(text.len()));
+    if core.split('.').count() == 2 {
+        Version::parse(&format!("{core}.0{suffix}")).ok()
+    } else {
+        Version::parse(text).ok()
+    }
+}
+
 /// `major.minor.patch` of a server version string (`2.15.3`, `v2.11.0-RC.1`).
 pub fn server_version(v: &str) -> Option<(u64, u64, u64)> {
-    let v = v.trim().trim_start_matches('v');
-    let core = v.split(['-', '+']).next()?;
-    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
-    Some((
-        parts.next()??,
-        parts.next()??,
-        parts.next().flatten().unwrap_or(0),
-    ))
+    parse_server_version(v).map(|v| (v.major, v.minor, v.patch))
 }
 
 /// Whether a nats-server of `version` fences ([`FENCE_MIN_SERVER`] or later). Landings
 /// need it, and the hub is never taken below it while they run (docs/protocol.md §8).
 pub fn fence_supported(version: &str) -> bool {
-    server_version(version).is_some_and(|v| v >= FENCE_MIN_SERVER)
+    let (major, minor, patch) = FENCE_MIN_SERVER;
+    parse_server_version(version)
+        .is_some_and(|v| v.cmp_precedence(&Version::new(major, minor, patch)).is_ge())
 }
 
 /// The error of a fenced write that got no answer: the hub is unreachable (exit 10), and

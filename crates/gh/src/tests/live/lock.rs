@@ -593,6 +593,22 @@ async fn a_hold_raised_during_the_main_read_stops_its_requests() {
     lock.release().await;
 }
 
+#[tokio::test]
+async fn confirming_a_lease_during_a_hub_outage_is_unreachable() {
+    let Some(mut h) = hub() else { return };
+    let b = bus(&h).await;
+    let lock = LandLock::acquire(&b, "alpha", "x", Duration::ZERO)
+        .await
+        .unwrap();
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    let r = lock.confirm("recording the merge").await;
+    assert!(
+        matches!(r, Err(Error::Bus(hgl_ai_bus::BusError::Unreachable { .. }))),
+        "{r:?}"
+    );
+}
+
 /// r6's finding 6 on #254: a fenced write that gets no answer (the hub stopped after the
 /// lock was taken) is the hub unreachable (exit 10), not a plain error; the token is then
 /// unknown, so nothing more is written.
