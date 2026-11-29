@@ -272,6 +272,7 @@ pub struct Bus {
     client: async_nats::Client,
     js: jetstream::Context,
     api_prefix: &'static str,
+    uses_nkey: bool,
     url: String,
     who: String,
     /// The hub's permissions violations on this connection, newest last (a few kept).
@@ -357,6 +358,7 @@ impl Bus {
         if let Some(p) = cred.as_ref().and_then(Credential::inbox_prefix) {
             opts = opts.custom_inbox_prefix(p);
         }
+        let uses_nkey = matches!(cred, Some(Credential::Nkey { .. }));
         match cred {
             Some(Credential::Token(t)) => opts = opts.token(t),
             Some(Credential::Nkey { seed, .. }) => opts = opts.nkey(seed),
@@ -370,6 +372,7 @@ impl Bus {
             js: jetstream::new(client.clone()),
             client,
             api_prefix: DEFAULT_API_PREFIX,
+            uses_nkey,
             url: url.to_string(),
             who,
             denied,
@@ -418,10 +421,8 @@ impl Bus {
         }
     }
 
-    fn legacy_kv_pull_denied(&self, error: &BusError) -> bool {
-        self.api_prefix == DEFAULT_API_PREFIX
-            && matches!(error, BusError::Denied { subject, .. }
-                if subject.starts_with("$JS.API.CONSUMER.MSG.NEXT.KV_"))
+    fn uses_local_nkey_api(&self) -> bool {
+        self.uses_nkey && self.api_prefix == DEFAULT_API_PREFIX
     }
 
     /// Who this connection is: `hub user NAME (ROLE)` or `shared token`.
@@ -952,6 +953,7 @@ impl Bus {
                 ack_policy: AckPolicy::None,
                 filter_subjects: subjects,
                 inactive_threshold: READER_IDLE,
+                memory_storage: true,
                 ..Default::default()
             })
             .await
@@ -967,7 +969,9 @@ impl Bus {
             msg_id,
         )
         .await;
-        if self.api_prefix == DEFAULT_API_PREFIX {
+        // NKey readers expire after READER_IDLE. Role imports and single-account
+        // seat grants both omit consumer deletion.
+        if !self.uses_nkey && self.api_prefix == DEFAULT_API_PREFIX {
             let name = &reader.cached_info().name;
             let subject = self.api_subject(&format!("CONSUMER.DELETE.{STREAM_NOTES}.{name}"));
             if let Err(e) = self
