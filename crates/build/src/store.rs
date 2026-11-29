@@ -102,6 +102,26 @@ pub async fn run_put(bus: &Bus, s: &Summary) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Whether a gate job already has a pass or fail for its exact pair and recipe.
+pub(crate) async fn verdict_exists(
+    bus: &Bus,
+    job: &BuildJob,
+    recipe: u64,
+) -> Result<bool, StoreError> {
+    let (Some(name), Some(base)) = (&job.verdict, &job.base) else {
+        return Ok(false);
+    };
+    let key = verdict_key(&job.repo, job.issue, name, &job.head, base, recipe);
+    let judged = |value: &str| {
+        VerdictValue::parse(value).is_some_and(|v| v.judged() && v.is_for(&job.head, base))
+    };
+    Ok(bus
+        .verdict_get(&key)
+        .await?
+        .is_some_and(|e| judged(&e.value))
+        || bus.state_get(&key).await?.is_some_and(|e| judged(&e.value)))
+}
+
 /// Write a gate build's verdict (BUILD-15) from its summary, or `running` (bounded by
 /// `until`) while it builds, in the key of what it judges: its head, the `main` commit it
 /// was asked to merge onto, and the recipe revision it runs ([`verdict_key`]). In that key

@@ -693,9 +693,12 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         .ok_or_else(|| anyhow::anyhow!("give a repository or train subcommand"))?;
                     let url = cfg.github.clone_url_for(&repo);
                     let lines = if dry_run {
-                        hgl_ai_gh::train::step(&ReadOnly(gh), &s, &bus, &repo, &url, true).await
+                        hgl_ai_gh::train::step(&ReadOnly(gh), &s, &bus, &repo, &url, true, None)
+                            .await
                     } else {
-                        hgl_ai_gh::train::step(&gh, &s, &bus, &repo, &url, false).await
+                        let builds = gate_builds(&cfg)?;
+                        hgl_ai_gh::train::step(&gh, &s, &bus, &repo, &url, false, Some(&builds))
+                            .await
                     }
                     .map_err(train_error)?;
                     if lines.is_empty() {
