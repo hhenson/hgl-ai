@@ -32,6 +32,12 @@ pub fn server_version(v: &str) -> Option<(u64, u64, u64)> {
     ))
 }
 
+/// Whether a nats-server of `version` fences ([`FENCE_MIN_SERVER`] or later). Landings
+/// need it, and the hub is never taken below it while they run (docs/protocol.md §8).
+pub fn fence_supported(version: &str) -> bool {
+    server_version(version).is_some_and(|v| v >= FENCE_MIN_SERVER)
+}
+
 /// The error of a fenced write that got no answer: the hub is unreachable (exit 10), and
 /// whether it was written is unknown.
 fn unanswered(bus: &Bus, key: &str, why: impl std::fmt::Display) -> BusError {
@@ -42,6 +48,11 @@ fn unanswered(bus: &Bus, key: &str, why: impl std::fmt::Display) -> BusError {
 }
 
 impl Bus {
+    /// The version the hub's server reported in its `INFO` on this connection.
+    pub fn server_version_text(&self) -> String {
+        self.client.server_info().version
+    }
+
     /// The stream subject of the `HGL_STATE` keys one token under `prefix`
     /// (`landing.<repo>.`), as the filter a fenced write asserts: the stored subject, not
     /// the publish route. One token, so `landing.alpha.` does not take in the keys of a
@@ -160,9 +171,9 @@ impl Bus {
         {
             return Ok(());
         }
-        match server_version(&info.version) {
-            Some(v) if v >= FENCE_MIN_SERVER => {}
-            _ => {
+        match fence_supported(&info.version) {
+            true => {}
+            false => {
                 return Err(BusError::FenceUnsupported(format!(
                     "nats-server {} is older than 2.11.7 (Nats-Expected-Last-Subject-Sequence-Subject missing, or skipped by header order)",
                     info.version.chars().take(40).collect::<String>()
@@ -215,6 +226,7 @@ mod tests {
         assert!(server_version("2.11.6").unwrap() < FENCE_MIN_SERVER);
         assert!(server_version("2.11.7").unwrap() >= FENCE_MIN_SERVER);
         assert!(server_version("2.12.0").unwrap() >= FENCE_MIN_SERVER);
+        assert!(!fence_supported("2.11.6") && fence_supported("v2.11.7") && !fence_supported("x"));
         // r6's finding 4: one token, so a dotted repository is not under its parent.
         assert_eq!(
             Bus::state_filter("landing.alpha."),

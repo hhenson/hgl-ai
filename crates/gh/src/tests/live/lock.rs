@@ -387,6 +387,115 @@ async fn a_delayed_former_holder_cannot_install_its_epoch() {
     third.release().await;
 }
 
+/// r6 at a29ab713 on #254, finding 1: a holder delayed before installing its epoch while
+/// `HGL_LOCKS` was made again, and a second holder took the lease there, installed its
+/// epoch and wrote a record, gets LeaseLost: with its generation above the second's, and
+/// with its lease at the very revision the second's is at now (its epoch install refreshed
+/// it once), so a compare-and-set refresh alone would take the lease back. The lease stays
+/// the second's, the first's release included, and so does the record.
+#[tokio::test]
+async fn a_former_holder_cannot_take_the_fence_back_in_a_bucket_made_again() {
+    for higher in [true, false] {
+        let Some(h) = hub() else { return };
+        let (a, b) = (bus(&h).await, bus(&h).await);
+        // Leases written before the first's, kept (no refresher): its revision after them.
+        let mut kept = Vec::new();
+        for n in 0..if higher { 3 } else { 1 } {
+            kept.push(
+                a.lock_acquire(&format!("lock.other{n}"), "x")
+                    .await
+                    .unwrap(),
+            );
+        }
+        let p = |head: &str| crate::progress::Progress::intent(head);
+        let mut first =
+            LandLock::lease_only(&a, "lock.land.alpha", "first", Duration::from_secs(100))
+                .await
+                .unwrap();
+        js_api(&h.url, "$JS.API.STREAM.DELETE.KV_HGL_LOCKS", "{}");
+        b.provision().await.unwrap();
+        let second = LandLock::acquire(&b, "alpha", "second", Duration::ZERO)
+            .await
+            .unwrap();
+        let last = js_api(
+            &h.url,
+            "$JS.API.STREAM.MSG.GET.KV_HGL_LOCKS",
+            "{\"last_by_subj\":\"$KV.HGL_LOCKS.lock.land.alpha\"}",
+        );
+        let now = serde_json::from_str::<serde_json::Value>(&last).unwrap()["message"]["seq"]
+            .as_u64()
+            .unwrap();
+        if higher {
+            assert!(first.generation() > second.generation());
+        } else {
+            assert_eq!(
+                first.generation(),
+                now,
+                "the second's lease is at the first's revision"
+            );
+        }
+        crate::progress::write(&b, &second, "alpha", 7, &p(HEAD))
+            .await
+            .unwrap();
+        let r = first.install_fence(&a, "alpha", "first").await;
+        assert!(
+            matches!(r, Err(Error::LeaseLost(_))),
+            "higher {higher}: {r:?}"
+        );
+        first.release().await;
+        let held = b.lock_get("lock.land.alpha").await.unwrap().unwrap();
+        assert_eq!(held.holder, "second", "higher {higher}");
+        let rec = crate::progress::read(&b, "alpha", 7)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.head, HEAD, "higher {higher}");
+        crate::progress::write(&b, &second, "alpha", 7, &p(&"c".repeat(40)))
+            .await
+            .unwrap();
+        second.release().await;
+    }
+}
+
+/// r6 at a29ab713 on #254, finding 3: the hub restarted with a fresh store at the same
+/// address; a second holder takes the lock there and writes the record, at the sequences
+/// the first holder's token had. The first, reconnected, is refused (its lease is in a
+/// bucket that is gone), and the second's record stays.
+#[tokio::test]
+async fn a_fresh_store_does_not_take_an_old_token() {
+    let Some(mut h) = hub() else { return };
+    let a = bus(&h).await;
+    let p = |head: &str| crate::progress::Progress::intent(head);
+    let first = LandLock::acquire(&a, "alpha", "first", Duration::ZERO)
+        .await
+        .unwrap();
+    crate::progress::write(&a, &first, "alpha", 7, &p(HEAD))
+        .await
+        .unwrap();
+    h.restart_fresh();
+    let b = bus(&h).await;
+    let second = LandLock::acquire(&b, "alpha", "second", Duration::ZERO)
+        .await
+        .unwrap();
+    crate::progress::write(&b, &second, "alpha", 7, &p(&"c".repeat(40)))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while a.state_get("main").await.is_err() {
+        assert!(Instant::now() < deadline, "no reconnect");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let r = crate::progress::write(&a, &first, "alpha", 7, &p(&"b".repeat(40))).await;
+    assert!(matches!(r, Err(Error::LeaseLost(_))), "{r:?}");
+    let rec = crate::progress::read(&b, "alpha", 7)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.head, "c".repeat(40));
+    drop(first);
+    second.release().await;
+}
+
 /// r6's findings 4 and 5 on #254: a dotted repository's fence is its own, not under its
 /// parent's (`landing.alpha.*` is one token), and a parent's lock writes none of its
 /// records; a repository as long as a record key allows is fenced (its epoch and probe fit).

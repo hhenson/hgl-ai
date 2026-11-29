@@ -43,6 +43,8 @@ pub trait Hub {
     fn boundary(&self, cfg: &Config) -> impl Future<Output = Result<Option<Boundary>, String>>;
     /// Doctor, on the hub's host (`hub clients`): the live hosts' records.
     fn hosts(&self, cfg: &Config) -> impl Future<Output = Result<Vec<HostRecord>, String>>;
+    /// Doctor (`hub version`): the version the hub's server reports.
+    fn server_version(&self, cfg: &Config) -> impl Future<Output = Result<String, String>>;
 }
 
 /// A consumer on the telemetry streams that lives on without its page: durable, or with an
@@ -351,6 +353,13 @@ impl Hub for BusHub {
         Bus::connect(cfg).await.map(drop)
     }
 
+    async fn server_version(&self, cfg: &Config) -> Result<String, String> {
+        Bus::connect(cfg)
+            .await
+            .map(|b| b.server_version_text())
+            .map_err(|e| e.to_string())
+    }
+
     /// Then [`upgrade_cleanup`]; a failure there fails the provisioning.
     async fn provision(&self, cfg: &Config) -> Result<(), BusError> {
         Bus::connect(cfg)
@@ -602,6 +611,8 @@ pub(crate) mod fake {
         pub boundary: Result<Option<Boundary>, String>,
         /// What [`Hub::hosts`] answers when reachable.
         pub hosts: Vec<HostRecord>,
+        /// What [`Hub::server_version`] answers when reachable.
+        pub version: String,
     }
 
     impl FakeHub {
@@ -620,6 +631,7 @@ pub(crate) mod fake {
                     wrote: Vec::new(),
                 })),
                 hosts: Vec::new(),
+                version: "2.15.3".into(),
             }
         }
         pub fn down() -> Self {
@@ -645,6 +657,14 @@ pub(crate) mod fake {
     impl Hub for FakeHub {
         async fn check(&self, cfg: &Config) -> Result<(), BusError> {
             self.answer("check", cfg)
+        }
+        /// Not in `calls`: the other checks' order is what those record.
+        async fn server_version(&self, cfg: &Config) -> Result<String, String> {
+            if self.reachable {
+                Ok(self.version.clone())
+            } else {
+                Err(format!("unreachable at {}", cfg.hub.url))
+            }
         }
         async fn provision(&self, cfg: &Config) -> Result<(), BusError> {
             self.answer("provision", cfg)

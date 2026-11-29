@@ -41,39 +41,65 @@ fn hub() -> Option<Hub> {
         return None;
     };
     let dir = tempfile::tempdir().unwrap();
-    let child = Command::new(bin)
-        .args(["-js", "-a", "127.0.0.1", "-p", "-1"])
-        .arg("-sd")
-        .arg(dir.path().join("store"))
-        .arg("--ports_file_dir")
-        .arg(dir.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let ports = dir.path().join(format!("nats-server_{}.ports", child.id()));
+    let child = spawn_hub(&bin, dir.path(), "-1");
     let mut h = Hub {
         child,
         _dir: dir,
         url: String::new(),
     };
+    h.url = hub_url(&h);
+    Some(h)
+}
+
+fn spawn_hub(bin: &std::path::Path, dir: &std::path::Path, port: &str) -> Child {
+    Command::new(bin)
+        .args(["-js", "-a", "127.0.0.1", "-p", port])
+        .arg("-sd")
+        .arg(dir.join("store"))
+        .arg("--ports_file_dir")
+        .arg(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// The URL the hub's server reports in its ports file.
+fn hub_url(h: &Hub) -> String {
+    let ports = h
+        ._dir
+        .path()
+        .join(format!("nats-server_{}.ports", h.child.id()));
     let deadline = Instant::now() + Duration::from_secs(15);
-    h.url = loop {
+    loop {
         let found = std::fs::read_to_string(&ports)
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
             .and_then(|v| v["nats"][0].as_str().map(String::from));
         if let Some(u) = found {
-            break u;
+            return u;
         }
         assert!(
             Instant::now() < deadline,
             "nats-server did not report its port"
         );
         std::thread::sleep(Duration::from_millis(50));
-    };
-    Some(h)
+    }
+}
+
+impl Hub {
+    /// Stop the server, remove its store, and start another on the same port: a fresh store
+    /// at the same endpoint, which a connected client reconnects to.
+    fn restart_fresh(&mut self) {
+        let port = self.url.rsplit(':').next().unwrap().to_string();
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        std::fs::remove_dir_all(self._dir.path().join("store")).unwrap();
+        let bin = on_path("nats-server").unwrap();
+        self.child = spawn_hub(&bin, self._dir.path(), &port);
+        assert_eq!(hub_url(self), self.url);
+    }
 }
 
 async fn bus(h: &Hub) -> Bus {
