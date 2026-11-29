@@ -296,7 +296,8 @@ pub const VIEWER_BUCKETS: [&str; 6] =
 /// filter the server holds the body to (one filter, the subject's); never the bare or
 /// durable form. What subjects cannot stop (a `durable_name` in the body, any
 /// `deliver_subject`, an `inactive_threshold`) `doctor` reports (docs/design.md §9). Subscribes
-/// to [`VIEWER_INBOX`] only ([`subscribe_allow`]): no other client's replies.
+/// to [`VIEWER_INBOX`] only ([`subscribe_allow`]): no other client's replies. And the
+/// canary's three reads, as every role that runs `doctor` (`hub boundary`).
 fn viewer() -> Permissions {
     let mut allow = vec!["$JS.API.INFO".to_string(), "$JS.FC.>".to_string()];
     let mut deny = Vec::new();
@@ -327,6 +328,8 @@ fn viewer() -> Permissions {
             format!("$JS.API.CONSUMER.DURABLE.CREATE.{s}.>"),
         ]);
     }
+    // The canary's three reads, as every role that runs `doctor` (`hub boundary`).
+    allow.extend(canary_legacy());
     Permissions {
         publish_allow: allow,
         publish_deny: deny,
@@ -502,6 +505,9 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         format!("$JS.API.DIRECT.GET.{screen_bucket}"),
         format!("$JS.API.DIRECT.GET.{screen_bucket}.>"),
     ]);
+    // The canary: its three reads only (`canary_legacy`), not the wildcards' consumer
+    // state (r6 on #192).
+    deny.push(format!("$JS.API.CONSUMER.INFO.{}.*", kv(KV_CANARY)));
     deny.push(format!("$JS.API.DIRECT.GET.{slack_bucket}"));
     deny.push(format!("$JS.API.STREAM.MSG.GET.{slack_bucket}"));
     // The console can read the link index (links.<scope>.<id>), while the
@@ -669,6 +675,17 @@ impl Row {
             .map_or(Access::No, |i| self.access[i])
     }
 }
+
+/// The roles a host's hub credential (`hub.token`) has, which `doctor` runs as: each reads
+/// the canary (`hub boundary`). The screen roles are services' own, with exact rights
+/// (hgl-ai#184), and no host's.
+pub const DOCTOR_ROLES: [Role; 5] = [
+    Role::Seat,
+    Role::Coord,
+    Role::Builder,
+    Role::Console,
+    Role::Slack,
+];
 
 /// The access map of hgl-ai#141: role → reads and writes. Stream create, update, delete
 /// and purge, and consumer deletion, are the admin's, who is in `HUB` itself.
@@ -1053,7 +1070,11 @@ pub fn audit(text: &str, reg: &Registry) -> std::result::Result<Audit, String> {
             problems: Vec::new(),
         });
     };
-    let mut problems = Vec::new();
+    let mut problems: Vec<String> = conf
+        .repeated_keys()
+        .into_iter()
+        .map(|k| format!("{k} is given more than once (by case): ambiguous"))
+        .collect();
     if accounts.get(HUB_ACCOUNT).is_none() {
         problems.push(format!("no {HUB_ACCOUNT} account"));
     }
@@ -1806,7 +1827,7 @@ mod tests {
             crate::nats::render_conf("127.0.0.1", 4222, Path::new("/s"), auth)
         };
         let users = audit(&conf(&crate::nats::Auth::Users(&reg)), &reg).unwrap();
-        assert_eq!(users.layout, Layout::OneAccount { users: 7 });
+        assert_eq!(users.layout, Layout::OneAccount { users: 9 });
         let token = audit(&conf(&crate::nats::Auth::Token("t")), &reg).unwrap();
         assert_eq!(token.layout, Layout::Token);
         let text = conf(&crate::nats::Auth::Accounts(&reg));
@@ -1938,6 +1959,29 @@ mod tests {
                 "hub (seat) is in no account".to_string(),
             ),
         ];
+        // An export or import list split over keys that differ by case: the server applies
+        // both, `get` would see one (r6 on #192).
+        let at = text.find("  HUB {\n").unwrap();
+        let split_exports = format!(
+            "{}  HUB {{\n    Exports: [ {{ service: \"$JS.API.STREAM.INFO.KV_HGL_CONSOLE\", accounts: [SEAT] }} ]\n{}",
+            &text[..at],
+            &text[at + "  HUB {\n".len()..]
+        );
+        let at = text.find("  SEAT {\n").unwrap();
+        let split_imports = format!(
+            "{}  SEAT {{\n    IMPORTS: [ {{ service: {{ account: HUB, subject: \"$KV.HGL_CONSOLE.>\" }} }} ]\n{}",
+            &text[..at],
+            &text[at + "  SEAT {\n".len()..]
+        );
+        let mut cases = cases;
+        cases.push((
+            split_exports,
+            "accounts.HUB.exports is given more than once".to_string(),
+        ));
+        cases.push((
+            split_imports,
+            "accounts.SEAT.imports is given more than once".to_string(),
+        ));
         for (conf, want) in cases {
             let a = audit(&conf, &reg).unwrap();
             assert!(
@@ -1969,5 +2013,39 @@ mod tests {
         assert_eq!(slack, ["HGL_OWNER", "KV_HGL_CANARY", "KV_HGL_SLACK"]);
         let console = stream_reads(Role::Console);
         assert!(console.contains("KV_HGL_CONSOLE") && !console.contains("KV_HGL_SLACK"));
+    }
+
+    /// The canary's grants on one account, as ruled (seq 2068, r6 on #192): the three
+    /// reads for every role that runs `doctor` and the viewer, no consumer state through a
+    /// wildcard, and nothing for the screen roles.
+    #[test]
+    fn canary_grants_are_its_three_reads() {
+        let reads = canary_legacy();
+        for role in DOCTOR_ROLES.into_iter().chain([Role::Viewer]) {
+            let p = permissions(role).unwrap();
+            for r in &reads {
+                assert!(p.publish_allow.contains(r), "{role}: {r}");
+            }
+            assert!(
+                !p.publish_allow
+                    .iter()
+                    .any(|a| a.contains("HGL_CANARY") && !reads.contains(a)),
+                "{role}: {:?}",
+                p.publish_allow
+            );
+            let info = "$JS.API.CONSUMER.INFO.KV_HGL_CANARY.*".to_string();
+            let wildcard = p
+                .publish_allow
+                .iter()
+                .any(|a| a == "$JS.API.CONSUMER.INFO.*.*");
+            assert_eq!(p.publish_deny.contains(&info), wildcard, "{role}");
+        }
+        for role in [Role::Screen, Role::ScreenRules] {
+            let p = permissions(role).unwrap();
+            assert!(
+                !p.publish_allow.iter().any(|a| a.contains("HGL_CANARY")),
+                "{role}"
+            );
+        }
     }
 }

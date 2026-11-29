@@ -645,6 +645,24 @@ impl Bus {
                 .await
                 .map_err(|e| nats(&format!("provisioning bucket {KV_CANARY}"), e))?;
         }
+        // No role makes a consumer here any more: retire any left from before (an earlier
+        // probe's, or anyone's), so none reads on unseen (r6 on #192).
+        let stream = self
+            .js
+            .get_stream(&name)
+            .await
+            .map_err(|e| missing(&format!("stream {name}"), e))?;
+        let mut names = stream.consumer_names();
+        let mut stale = Vec::new();
+        while let Some(n) = names.next().await {
+            stale.push(n.map_err(|e| nats(&format!("listing the consumers of {name}"), e))?);
+        }
+        for n in stale {
+            stream
+                .delete_consumer(&n)
+                .await
+                .map_err(|e| nats(&format!("retiring the consumer {name}/{n}"), e))?;
+        }
         Ok(())
     }
 

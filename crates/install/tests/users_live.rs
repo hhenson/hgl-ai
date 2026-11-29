@@ -2446,8 +2446,32 @@ async fn doctor_boundary_fails_on_one_account_and_passes_on_accounts() {
         }
         let purge = admin.get_stream(&canary).await.unwrap().purge().await;
         assert!(purge.is_err(), "{purge:?}");
+        // A consumer left on the canary (an earlier probe's, or anyone's): provisioning
+        // retires it (r6 on #192).
+        admin
+            .get_stream(&canary)
+            .await
+            .unwrap()
+            .create_consumer(consumer::pull::Config {
+                durable_name: Some("left-over".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        hub.bus("hub-admin").await.provision().await.unwrap();
+        let mut left = admin.get_stream(&canary).await.unwrap().consumer_names();
+        assert!(
+            left.next().await.is_none(),
+            "a consumer survived provisioning"
+        );
         let before = count().await;
-        for (_, who) in ROLE_USERS {
+        let doctors: Vec<&str> = ROLE_USERS
+            .iter()
+            .filter(|(r, _)| hgl_ai_install::users::DOCTOR_ROLES.contains(r))
+            .map(|(_, w)| *w)
+            .collect();
+        assert_eq!(doctors.len(), 5);
+        for who in doctors.iter().copied() {
             let cfg = hub.host_cfg(who);
             assert_eq!(
                 BusHub.health(&cfg).await.unwrap(),
@@ -2467,7 +2491,12 @@ async fn doctor_boundary_fails_on_one_account_and_passes_on_accounts() {
         if accounts {
             assert_eq!(after, before, "nothing arrived");
         } else {
-            assert_eq!(after, before + ROLE_USERS.len() as u64);
+            assert_eq!(after, before + doctors.len() as u64);
+        }
+        // The screen roles have no canary grant: their probe cannot run, never a pass.
+        for who in ["screen", "screen-rules"] {
+            let r = BusHub.boundary(&hub.host_cfg(who)).await;
+            assert!(r.is_err(), "{who}, accounts {accounts}: {r:?}");
         }
         assert_eq!(BusHub.boundary(&hub.host_cfg("hub-admin")).await, Ok(None));
         // A bare seed names no role: `hub` checks what every role may look up. In a role
@@ -2484,6 +2513,16 @@ async fn doctor_boundary_fails_on_one_account_and_passes_on_accounts() {
         let r = BusHub.boundary(&bare_admin).await;
         assert!(matches!(&r, Err(e) if e.contains("names no role")), "{r:?}");
         assert_eq!(count().await, after, "no untried credential wrote");
+        // The viewer, on one account (its account is hgl-ai#148): it reads the canary back,
+        // so the reply route it can still take is seen.
+        if !accounts {
+            let b = BusHub.boundary(&hub.host_cfg("viewer")).await;
+            assert_eq!(
+                b.map(|b| b.map(|b| b.wrote)),
+                Ok(Some(vec!["by the reply route"])),
+                "viewer"
+            );
+        }
 
         let rec = |host: &str, accounts_capable| hgl_ai_proto::HostRecord {
             host: host.into(),

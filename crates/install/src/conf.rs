@@ -14,6 +14,45 @@ pub enum Value {
 }
 
 impl Value {
+    /// Every key that more than one entry of some map in `self` has, compared without
+    /// case, as `<path>.<key>`. The server may apply each (`exports` and `Exports` are two
+    /// lists to it, r6 on #192) while [`Value::get`] sees one: a reader must refuse them.
+    pub fn repeated_keys(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.repeated_at("", &mut out);
+        out
+    }
+
+    fn repeated_at(&self, path: &str, out: &mut Vec<String>) {
+        match self {
+            Value::Map(m) => {
+                let mut seen: Vec<String> = Vec::new();
+                for (k, v) in m {
+                    let lower = k.to_ascii_lowercase();
+                    let at = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    if seen.contains(&lower) {
+                        if !out.contains(&at) {
+                            out.push(at.clone());
+                        }
+                    } else {
+                        seen.push(lower);
+                    }
+                    v.repeated_at(&at, out);
+                }
+            }
+            Value::List(l) => {
+                for (i, v) in l.iter().enumerate() {
+                    v.repeated_at(&format!("{path}[{i}]"), out);
+                }
+            }
+            Value::Str(_) => {}
+        }
+    }
+
     /// The last value of `key` in a map, the key compared without case as the server does.
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.entries()

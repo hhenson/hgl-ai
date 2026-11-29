@@ -817,10 +817,11 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         // Any host: the live probe detects a write outside this host's role that reaches the
         // hub; it never shows that none can. That the boundary holds is the audit's
         // (r6 on #192): `ok` only on the hub, from an audited account layout.
+        // Unreachable: the probe cannot run, which is "cannot test" (seq 2068).
         let boundary = if reached {
             hub.boundary(&health_cfg).await
         } else {
-            Ok(None)
+            Err("the hub is unreachable".to_string())
         };
         let canary = hgl_ai_proto::KV_CANARY;
         match &boundary {
@@ -869,10 +870,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                     ),
                     Some(why) => Check::warn(
                         "hub boundary",
-                        format!(
-                            "cannot test: {why}; the live probe saw no breach, which proves \
-                             none"
-                        ),
+                        format!("cannot test: {why}; the live probe saw no breach"),
                         "run `hgl-ai doctor` on the hub, as its server user, where \
                          `hub accounts` audits nats.conf",
                     ),
@@ -881,7 +879,11 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             Err(e) => out.push(Check::warn(
                 "hub boundary",
                 format!("cannot test: {e}"),
-                "`hgl-ai init` provisions the canary bucket",
+                if reached {
+                    "`hgl-ai init` provisions the canary bucket"
+                } else {
+                    "check the link to the hub and the token"
+                },
             )),
         }
         if hub_host {
@@ -2543,8 +2545,17 @@ mod tests {
         assert_eq!(check(&cs, "hub boundary").unwrap().level, Level::Warn);
         let cs = run(&f, &with(Ok(None))).await;
         assert!(check(&cs, "hub boundary").is_none(), "{cs:?}");
+        // Unreachable: the probe cannot run, "cannot test" (seq 2068, r6 on #192).
         let cs = run(&f, &FakeHub::down()).await;
-        assert!(check(&cs, "hub boundary").is_none(), "{cs:?}");
+        let c = check(&cs, "hub boundary").unwrap();
+        assert!(
+            c.level == Level::Warn && c.detail == "cannot test: the hub is unreachable",
+            "{c:?}"
+        );
+        // The client warning claims no more than it saw.
+        let cs = run(&f, &FakeHub::up()).await;
+        let c = check(&cs, "hub boundary").unwrap();
+        assert!(c.detail.ends_with("the live probe saw no breach"), "{c:?}");
     }
 
     fn host(name: &str, accounts_capable: bool) -> hgl_ai_proto::HostRecord {

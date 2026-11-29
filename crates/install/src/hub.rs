@@ -183,14 +183,15 @@ const BUCKETS: [&str; 13] = [
 
 /// The streams and buckets `who` may look up, of [`STREAMS`] and [`BUCKETS`]: by the access
 /// table for a role with an account, the viewer's own buckets, all for the admin and a
-/// shared token, and for a credential of unknown role those every role may.
+/// shared token, and for a credential of unknown role those every role a host's
+/// credential can have may ([`crate::users::DOCTOR_ROLES`]).
 fn health_scope(who: Who) -> (Vec<&'static str>, Vec<&'static str>) {
     let reads = match who {
         Who::Token | Who::Role(Role::Admin) => return (STREAMS.to_vec(), BUCKETS.to_vec()),
         Who::Role(Role::Viewer) => return (Vec::new(), crate::users::VIEWER_BUCKETS.to_vec()),
         Who::Role(r) => crate::users::stream_reads(r),
         Who::Unknown => {
-            let mut all = crate::users::ACCOUNT_ROLES.map(crate::users::stream_reads);
+            let mut all = crate::users::DOCTOR_ROLES.map(crate::users::stream_reads);
             let mut common = std::mem::take(&mut all[0]);
             common.retain(|s| all[1..].iter().all(|r| r.contains(s)));
             common
