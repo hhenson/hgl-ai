@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use hgl_ai_bus::{Bus, ProvisionOptions};
-use hgl_ai_proto::{Kind, Seat};
+use hgl_ai_proto::{Kind, Note, Seat};
 
 use crate::backlog::Backlog;
 use crate::coord::{self, CoordOpts};
@@ -578,7 +578,7 @@ async fn a_hold_at_the_deadline_stops_the_landing() {
 
 /// A JetStream API request over the plain NATS protocol (the hub here has no auth), for a
 /// test to change the hub under the code it tests. Returns the reply's payload.
-fn js_api(url: &str, subject: &str) -> String {
+fn js_api(url: &str, subject: &str, payload: &str) -> String {
     use std::io::{BufRead, BufReader, Write};
     let addr = url.trim_start_matches("nats://");
     let stream = std::net::TcpStream::connect(addr).unwrap();
@@ -592,7 +592,8 @@ fn js_api(url: &str, subject: &str) -> String {
     assert!(line.starts_with("INFO"), "{line}");
     write!(
         w,
-        "CONNECT {{\"verbose\":false,\"pedantic\":false}}\r\nSUB _INBOX.t 1\r\nPUB {subject} _INBOX.t 0\r\n\r\nPING\r\n"
+        "CONNECT {{\"verbose\":false,\"pedantic\":false}}\r\nSUB _INBOX.t 1\r\nPUB {subject} _INBOX.t {}\r\n{payload}\r\nPING\r\n",
+        payload.len()
     )
     .unwrap();
     loop {
@@ -743,7 +744,7 @@ async fn intake_retries_pending_delivery_and_checks_history_after_the_duplicate_
     b.state_create(crate::intake::KEY, &cursor(&note).to_string())
         .await
         .unwrap();
-    let reply = js_api(&h.url, "$JS.API.STREAM.DELETE.HGL_NOTES");
+    let reply = js_api(&h.url, "$JS.API.STREAM.DELETE.HGL_NOTES", "");
     assert!(reply.contains("\"success\":true"), "{reply}");
     let round = crate::intake::Round::load(Some(&b), chrono::Utc::now())
         .await
@@ -784,11 +785,9 @@ async fn intake_retries_pending_delivery_and_checks_history_after_the_duplicate_
     assert!(serde_json::from_str::<serde_json::Value>(&entry.value).unwrap()["pending"].is_null());
 }
 
-/// Carbon's check 8b (hgl-ai#8): a round whose alerts cannot be sent (the notes stream is
-/// gone) keeps them on the hub, and the next run sends them, though the table it compares
-/// with no longer shows the change.
+/// Alerts from consecutive failed rounds survive a restart, even after the table advances.
 #[tokio::test]
-async fn an_alert_whose_send_failed_is_sent_by_the_next_round() {
+async fn alerts_from_consecutive_failed_rounds_survive_a_restart() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let mut s = settings();
@@ -796,43 +795,55 @@ async fn an_alert_whose_send_failed_is_sent_by_the_next_round() {
     store::put_latest(&b, state::KEY_PRS, &fixture("coord-prev.prs"))
         .await
         .unwrap();
-    // The run's backlog round too (merged with the owner console's coordinator).
-    let gh = || {
+    let prs = fixture("coord-batch.json");
+    let gh = |prs: &str| {
         FakeGh::default()
             .on("auth status", "")
             .on("query Backlog", &fixture("backlog-batch.json"))
             .on("query Intake", &empty_intake(3).to_string())
-            .on("graphql", &fixture("coord-batch.json"))
+            .on("graphql", prs)
     };
     let o = CoordOpts {
         once: true,
         dry_run: false,
         interval: coord::MIN_INTERVAL,
     };
-    let reply = js_api(&h.url, "$JS.API.STREAM.DELETE.HGL_NOTES");
+    let reply = js_api(&h.url, "$JS.API.STREAM.DELETE.HGL_NOTES", "");
     assert!(reply.contains("\"success\":true"), "{reply}");
-    let r = coord::run(&gh(), &s, Some(&b), &o, &mut Vec::new()).await;
-    assert!(r.is_err(), "the sends failed");
-    // The table moved on; the alerts wait on the hub.
-    let t = Table::parse(&b.state_get(state::KEY_PRS).await.unwrap().unwrap().value);
-    assert_eq!(t.rows.len(), 6);
-    let kept = b.state_get(coord::KEY_UNSENT).await.unwrap().unwrap().value;
-    let kept: Vec<hgl_ai_proto::Note> = serde_json::from_str(&kept).unwrap();
-    assert_eq!(kept.len(), 2);
+    let first = prs.replace("\"state\": \"FAILURE\"", "\"state\": \"SUCCESS\"");
+    let mut ids = Vec::new();
+    for (snapshot, expected) in [(&first, vec![11]), (&prs, vec![11, 12])] {
+        let r = coord::run(&gh(snapshot), &s, Some(&b), &o, &mut Vec::new()).await;
+        assert!(r.is_err(), "the sends failed");
+        let t = Table::parse(&b.state_get(state::KEY_PRS).await.unwrap().unwrap().value);
+        assert_eq!(t.rows.len(), 6);
+        let kept = b.state_get(coord::KEY_UNSENT).await.unwrap().unwrap().value;
+        let kept: Vec<hgl_ai_proto::Note> = serde_json::from_str(&kept).unwrap();
+        assert_eq!(kept.iter().map(|n| n.issue).collect::<Vec<_>>(), expected);
+        let stored_ids: Vec<_> = kept.iter().map(hgl_ai_proto::Note::msg_id).collect();
+        assert!(stored_ids.starts_with(&ids), "the retry keeps the same ID");
+        ids = stored_ids;
+    }
 
     // The stream is back; a new run (a restarted service) sends them.
     b.provision().await.unwrap();
     let controller = Seat::new("controller").unwrap();
     let mut inbox = b.inbox(&controller).await.unwrap();
-    coord::run(&gh(), &s, Some(&b), &o, &mut Vec::new())
-        .await
-        .unwrap();
+    let offline = FakeGh::default()
+        .on("auth status", "")
+        .fail("graphql", "gh: Server Error (HTTP 502)");
+    assert!(
+        coord::run(&offline, &s, Some(&b), &o, &mut Vec::new())
+            .await
+            .is_err()
+    );
     let got = inbox.fetch(10, Duration::from_secs(5)).await.unwrap();
     let firsts: Vec<String> = got
         .iter()
         .map(|d| d.note.body.lines().next().unwrap_or("").to_string())
         .collect();
     assert_eq!(got.len(), 2, "{firsts:?}");
+    assert_eq!(got.iter().map(|d| d.note.msg_id()).collect::<Vec<_>>(), ids);
     assert!(
         firsts[0].starts_with("[coord] Alert: alpha#11"),
         "{firsts:?}"
@@ -841,8 +852,8 @@ async fn an_alert_whose_send_failed_is_sent_by_the_next_round() {
     for d in &got {
         d.ack().await.unwrap();
     }
-    // Sent once: a third round sends nothing.
-    coord::run(&gh(), &s, Some(&b), &o, &mut Vec::new())
+    // After recovery, an unchanged round sends nothing.
+    coord::run(&gh(&prs), &s, Some(&b), &o, &mut Vec::new())
         .await
         .unwrap();
     assert!(
@@ -854,21 +865,314 @@ async fn an_alert_whose_send_failed_is_sent_by_the_next_round() {
     );
 }
 
+#[tokio::test]
+async fn the_table_waits_for_a_durable_alert_queue() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+    let previous = fixture("coord-prev.prs");
+    store::put_latest(&b, state::KEY_PRS, &previous)
+        .await
+        .unwrap();
+    let gh = FakeGh::default()
+        .on("auth status", "")
+        .on("query Backlog", &fixture("backlog-batch.json"))
+        .on("query Intake", &empty_intake(3).to_string())
+        .on("graphql", &fixture("coord-batch.json"));
+    let o = CoordOpts {
+        once: true,
+        dry_run: false,
+        interval: coord::MIN_INTERVAL,
+    };
+    let controller = Seat::new("controller").unwrap();
+    let mut inbox = b.inbox(&controller).await.unwrap();
+
+    // Keep the table writable while the stream refuses the alert queue subject.
+    let info = js_api(&h.url, "$JS.API.STREAM.INFO.KV_HGL_STATE", "");
+    let info: serde_json::Value = serde_json::from_str(&info).unwrap();
+    let mut config = info["config"].clone();
+    config["subjects"] = serde_json::json!(["$KV.HGL_STATE.prs", "$KV.HGL_STATE.hold"]);
+    let reply = js_api(
+        &h.url,
+        "$JS.API.STREAM.UPDATE.KV_HGL_STATE",
+        &config.to_string(),
+    );
+    assert!(!reply.contains("\"error\""), "{reply}");
+
+    let r = coord::run(&gh, &s, Some(&b), &o, &mut Vec::new()).await;
+    assert!(r.is_err(), "writing the alert queue should fail");
+    assert_eq!(
+        b.state_get(state::KEY_PRS).await.unwrap().unwrap().value,
+        previous
+    );
+    assert!(
+        inbox
+            .fetch(10, Duration::from_millis(300))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let reply = js_api(
+        &h.url,
+        "$JS.API.STREAM.UPDATE.KV_HGL_STATE",
+        &info["config"].to_string(),
+    );
+    assert!(!reply.contains("\"error\""), "{reply}");
+    coord::run(&gh, &s, Some(&b), &o, &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        inbox.fetch(10, Duration::from_secs(2)).await.unwrap().len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn an_overflowing_alert_queue_drops_the_oldest_and_drains_during_hold() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+    let previous = fixture("coord-prev.prs");
+    b.state_create(state::KEY_PRS, &previous).await.unwrap();
+    let large = "\"é".repeat(130_000);
+    let legacy: Vec<_> = (1..=2)
+        .map(|issue| {
+            let mut note = Note::new(
+                s.coord_seat.clone(),
+                s.controller.clone(),
+                Kind::Note,
+                &large,
+            );
+            note.issue = issue;
+            note
+        })
+        .collect();
+    let saved = serde_json::to_string(&legacy).unwrap();
+    b.state_create(coord::KEY_UNSENT, &saved).await.unwrap();
+    let url = "https://github.com/o/alpha/pull/12";
+    let prs = fixture("coord-batch.json").replace(
+        &format!("\"{url}\""),
+        &format!("\"{url}/{}\"", "x".repeat(12_000)),
+    );
+    let gh = FakeGh::default().on("auth status", "").on("graphql", &prs);
+    let opts = CoordOpts {
+        once: true,
+        dry_run: false,
+        interval: coord::MIN_INTERVAL,
+    };
+    let reply = js_api(&h.url, "$JS.API.STREAM.DELETE.HGL_NOTES", "");
+    assert!(reply.contains("\"success\":true"), "{reply}");
+
+    assert!(
+        coord::run(&gh, &s, Some(&b), &opts, &mut Vec::new())
+            .await
+            .is_err()
+    );
+    let current = b.state_get(state::KEY_PRS).await.unwrap().unwrap().value;
+    assert_ne!(
+        previous, current,
+        "the bounded queue lets the table advance"
+    );
+    let entry = b.state_get(coord::KEY_UNSENT).await.unwrap().unwrap();
+    assert!(entry.value.len() <= hgl_ai_bus::MAX_VALUE_BYTES);
+    let kept: Vec<Note> = serde_json::from_str(&entry.value).unwrap();
+    assert_eq!(
+        kept.iter().map(|n| n.issue).collect::<Vec<_>>(),
+        [2, 11, 12, 0]
+    );
+    assert!(kept[3].body.contains("dropped 1 oldest"));
+
+    b.provision().await.unwrap();
+    let mut inbox = b.inbox(&s.controller).await.unwrap();
+    b.state_create(state::KEY_HOLD, "2100-01-01T00:00:00Z")
+        .await
+        .unwrap();
+    let held = FakeGh::default().on("auth status", "");
+    coord::run(&held, &s, Some(&b), &opts, &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(held.calls().len(), 1, "hold suppressed all GitHub reads");
+    let got = inbox.fetch(10, Duration::from_secs(2)).await.unwrap();
+    assert_eq!(got.into_iter().map(|d| d.note).collect::<Vec<_>>(), kept);
+    assert!(b.state_get(coord::KEY_UNSENT).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn an_invalid_alert_becomes_a_durable_dead_letter_after_five_failures() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let mut invalid = Note::new(
+        s.coord_seat.clone(),
+        s.controller.clone(),
+        Kind::Note,
+        "bad alert",
+    );
+    invalid.v = 0;
+    invalid.repo = Some("alpha".to_string());
+    invalid.issue = 11;
+    let good = Note::new(
+        s.coord_seat.clone(),
+        s.controller.clone(),
+        Kind::Note,
+        "good alert",
+    );
+    b.state_create(
+        coord::KEY_UNSENT,
+        &serde_json::to_string(&[invalid, good.clone()]).unwrap(),
+    )
+    .await
+    .unwrap();
+    b.state_create(state::KEY_HOLD, "2100-01-01T00:00:00Z")
+        .await
+        .unwrap();
+    let gh = FakeGh::default().on("auth status", "");
+    let opts = CoordOpts {
+        once: true,
+        dry_run: false,
+        interval: coord::MIN_INTERVAL,
+    };
+    let mut inbox = b.inbox(&s.controller).await.unwrap();
+    for _ in 0..5 {
+        let error = coord::run(&gh, &s, Some(&b), &opts, &mut Vec::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Bus(hgl_ai_bus::BusError::Proto(_))));
+    }
+    let entry = b.state_get(coord::KEY_UNSENT).await.unwrap().unwrap();
+    let queued: Vec<Note> = serde_json::from_str(&entry.value).unwrap();
+    let [report] = queued.as_slice() else {
+        panic!("expected just the dead letter")
+    };
+    assert_eq!(report.issue, 11);
+    assert!(report.body.starts_with("[coord] Dead letter:"));
+    assert!(report.body.contains("unsupported version 0"));
+    assert!(report.body.contains("bad alert"));
+
+    let signed_out = FakeGh::default().fail("auth status", "bad credentials");
+    let error = coord::run(&signed_out, &s, Some(&b), &opts, &mut Vec::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Auth(_)));
+    let got = inbox.fetch(10, Duration::from_secs(2)).await.unwrap();
+    assert_eq!(
+        got.into_iter().map(|d| d.note).collect::<Vec<_>>(),
+        [good, report.clone()]
+    );
+    assert!(b.state_get(coord::KEY_UNSENT).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn alert_report_failures_drop_invalid_reports_and_retry_transient_failures() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let invalid = Note::new(
+        s.coord_seat.clone(),
+        Seat::owner(),
+        Kind::Note,
+        "[coord] Invalid report recipient",
+    );
+    let valid = Note::new(
+        s.coord_seat.clone(),
+        s.controller.clone(),
+        Kind::Note,
+        "[coord] Dead letter: pending report",
+    );
+    let report = |note: &Note| {
+        let mut value = serde_json::to_value(note).unwrap();
+        value["report"] = true.into();
+        value
+    };
+    let saved = serde_json::json!([report(&invalid), report(&valid)]);
+    b.state_create(coord::KEY_UNSENT, &saved.to_string())
+        .await
+        .unwrap();
+    b.state_create(state::KEY_HOLD, "2100-01-01T00:00:00Z")
+        .await
+        .unwrap();
+    let reply = js_api(&h.url, "$JS.API.STREAM.DELETE.HGL_NOTES", "");
+    assert!(reply.contains("\"success\":true"), "{reply}");
+    let gh = FakeGh::default().on("auth status", "");
+    let opts = CoordOpts {
+        once: true,
+        dry_run: false,
+        interval: coord::MIN_INTERVAL,
+    };
+
+    let result = coord::run(&gh, &s, Some(&b), &opts, &mut Vec::new()).await;
+    assert!(matches!(
+        result,
+        Err(Error::Bus(hgl_ai_bus::BusError::Proto(_)))
+    ));
+    let kept = b.state_get(coord::KEY_UNSENT).await.unwrap().unwrap();
+    let queued: Vec<Note> = serde_json::from_str(&kept.value).unwrap();
+    assert_eq!(queued.as_slice(), std::slice::from_ref(&valid));
+
+    let result = coord::run(&gh, &s, Some(&b), &opts, &mut Vec::new()).await;
+    assert!(matches!(
+        result,
+        Err(Error::Bus(hgl_ai_bus::BusError::Nats(_)))
+    ));
+    let retried = b.state_get(coord::KEY_UNSENT).await.unwrap().unwrap();
+    assert_eq!(retried.revision, kept.revision);
+
+    b.provision().await.unwrap();
+    let mut inbox = b.inbox(&s.controller).await.unwrap();
+    coord::run(&gh, &s, Some(&b), &opts, &mut Vec::new())
+        .await
+        .unwrap();
+    let got = inbox.fetch(10, Duration::from_secs(2)).await.unwrap();
+    assert_eq!(got.into_iter().map(|d| d.note).collect::<Vec<_>>(), [valid]);
+    assert!(b.state_get(coord::KEY_UNSENT).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn malformed_alert_state_is_replaced_before_advancing_the_table() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    b.state_create(coord::KEY_UNSENT, "{").await.unwrap();
+    b.state_create(state::KEY_PRS, &fixture("coord-prev.prs"))
+        .await
+        .unwrap();
+    let mut s = settings();
+    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+    let gh = FakeGh::default()
+        .on("auth status", "")
+        .on("query Backlog", &fixture("backlog-batch.json"))
+        .on("query Intake", &empty_intake(3).to_string())
+        .on("graphql", &fixture("coord-batch.json"));
+    let opts = CoordOpts {
+        once: true,
+        dry_run: false,
+        interval: coord::MIN_INTERVAL,
+    };
+    let mut inbox = b.inbox(&s.controller).await.unwrap();
+    coord::run(&gh, &s, Some(&b), &opts, &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        inbox.fetch(10, Duration::from_secs(2)).await.unwrap().len(),
+        2
+    );
+    assert!(b.state_get(coord::KEY_UNSENT).await.unwrap().is_none());
+}
+
 const MERGE: &str = "01e99ea5e46457bac035ca8a2699b6b6575b32ed";
 
-/// The hub as a landing of `alpha#7` (issue 980) finds it: the author's tree with its
-/// family, and a clean review receipt from another family among the controller's notes
-/// (with notes that are not one for it around it).
-async fn authored_and_reviewed(b: &Bus) {
+async fn register_pr_author(b: &Bus, repo: &str) {
     let tree = hgl_ai_proto::TreeRecord {
         host: "build-1".into(),
         seat: Seat::new("w1").unwrap(),
         task: hgl_ai_proto::TaskKey {
-            repo: "alpha".into(),
+            repo: repo.into(),
             issue: 980,
         },
         review: false,
-        path: "/w/w1/alpha-980".into(),
+        path: format!("/w/w1/{repo}-980"),
         branch: Some("codex/980-format-patterns".into()),
         created_at: "20260101T000000Z".into(),
         size_bytes: 0,
@@ -879,6 +1183,13 @@ async fn authored_and_reviewed(b: &Bus) {
         handoff_seq: None,
     };
     b.tree_put(&tree).await.unwrap();
+}
+
+/// The hub as a landing of `alpha#7` (issue 980) finds it: the author's tree with its
+/// family, and a clean review receipt from another family among the controller's notes
+/// (with notes that are not one for it around it).
+async fn authored_and_reviewed(b: &Bus) {
+    register_pr_author(b, "alpha").await;
     let controller = Seat::new("controller").unwrap();
     let note = |kind: Kind, from: &str, pr: u64, body: &str| {
         let mut n =
@@ -1319,6 +1630,139 @@ fn commit_on(seed: &std::path::Path, branch: &str, from: &str, file: &str, text:
     );
     git(seed, &["push", "--quiet", "--force", "origin", branch]);
     git(seed, &["rev-parse", "HEAD"])
+}
+
+#[tokio::test]
+async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
+    use crate::gate::{Kind as GateKind, Opts, evaluate};
+    use hgl_ai_proto::{Family, Note, ReviewReceipt, Verdict};
+    use serde_json::json;
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let repo = "hgl-ai";
+    register_pr_author(&b, repo).await;
+
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    git(path, &["init", "--quiet", "--template=", "-b", "main"]);
+    let commit = |file: &str| {
+        std::fs::write(path.join(file), file).unwrap();
+        git(path, &["add", file]);
+        git(path, &["commit", "--quiet", "-m", file]);
+        git(path, &["rev-parse", "HEAD"])
+    };
+    commit("base");
+    git(path, &["switch", "-c", "pr"]);
+    let reviewed = commit("pr");
+    let update = |file: &str| {
+        git(path, &["switch", "main"]);
+        let main = commit(file);
+        git(path, &["switch", "pr"]);
+        git(path, &["merge", "--no-ff", "--no-edit", "main"]);
+        (main, git(path, &["rev-parse", "HEAD"]))
+    };
+    let (_, middle) = update("main-first");
+    let (main, head) = update("main-second");
+
+    let mut s = settings();
+    s.receipt_carry_url = path.to_str().unwrap().into();
+    s.gates.entry(repo.into()).or_default().checks = vec!["lint".into()];
+    let gh = FakeGh::default()
+        .on("pulls/7/files", &fixture("pr-files.json"))
+        .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
+        .on("pulls/7", &fixture("pr-open.json").replace(HEAD, &head))
+        .on("git/ref/heads/main", &json!({"object": {"sha": main}}).to_string())
+        .on("compare/", r#"{"ahead_by":0}"#)
+        .on(
+            "graphql",
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+        )
+        .on(
+            "issues/7/comments",
+            &fixture("comments-clean.json").replace(HEAD, &head).replace(&HEAD[..10], &head[..10]),
+        )
+        .on(
+            &format!("git/commits/{head}"),
+            &json!({"parents": [{"sha": middle}, {"sha": main}]}).to_string(),
+        )
+        .on(
+            &format!("commits/{head}/check-runs"),
+            r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#,
+        )
+        .on(&format!("commits/{head}/status?"), r#"{"statuses":[]}"#);
+    let receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
+    let send = async |sha: &str, family: Family, verdict: Verdict| {
+        let mut receipt = receipt.clone();
+        receipt.repo = repo.into();
+        receipt.head = sha.into();
+        receipt.main.clone_from(&main);
+        receipt.family = family;
+        receipt.verdict = verdict;
+        let mut note = Note::new(
+            receipt.reviewer.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&receipt).unwrap(),
+        );
+        note.repo = Some(repo.into());
+        note.issue = 7;
+        note.head = Some(sha.into());
+        b.send(&note).await.unwrap();
+    };
+    let run = async || {
+        evaluate(
+            &gh,
+            &s,
+            Some(&b),
+            repo,
+            7,
+            &head,
+            &Opts::default(),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    };
+    send(&reviewed, Family::Claude, Verdict::Clean).await;
+    let o = run().await;
+    assert_eq!(o.kind, GateKind::WouldMerge, "{}", o.line);
+    assert!(
+        o.line.contains(&format!("receipt carried from {reviewed}")),
+        "{}",
+        o.line
+    );
+
+    send(&middle, Family::Claude, Verdict::Findings).await;
+    send(&middle, Family::Gpt, Verdict::Clean).await;
+    let o = run().await;
+    assert_eq!(o.kind, GateKind::Blocked, "{}", o.line);
+
+    send(&middle, Family::Claude, Verdict::Clean).await;
+    let o = run().await;
+    assert_eq!(o.kind, GateKind::WouldMerge, "{}", o.line);
+    assert!(
+        o.line.contains(&format!("receipt carried from {middle}")),
+        "{}",
+        o.line
+    );
+
+    send(&head, Family::Claude, Verdict::Findings).await;
+    send(&head, Family::Gpt, Verdict::Clean).await;
+    let o = run().await;
+    assert_eq!(o.kind, GateKind::Blocked, "{}", o.line);
+    assert!(
+        o.line.contains("receipts at the head have findings"),
+        "{}",
+        o.line
+    );
+
+    send(&head, Family::Claude, Verdict::Clean).await;
+    let o = run().await;
+    assert_eq!(o.kind, GateKind::WouldMerge, "{}", o.line);
+    assert!(o.line.contains("receipt r1/claude"), "{}", o.line);
 }
 
 /// Ask until the verdict is judged (pass, fail) or the gate build did not run.
@@ -1943,6 +2387,536 @@ async fn tasks_without_a_task_write_nothing() {
         .await
         .unwrap();
     assert!(b.state_get(state::KEY_TASKS).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller() {
+    use hgl_ai_config::ReviewPool;
+    use hgl_ai_proto::{
+        Family, HostRecord, Note, ReviewReceipt, Role, Runtime, SeatRecord, TaskKey, TreeRecord,
+        Verdict, utc_now_stamp,
+    };
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    let seat = |name| Seat::new(name).unwrap();
+    let (r1, r2, r3, w1, w2) = (seat("r1"), seat("r2"), seat("r3"), seat("w1"), seat("w2"));
+    s.review_pools.insert(
+        "alpha".into(),
+        ReviewPool {
+            seats: vec![r1.clone(), r2.clone(), r3.clone()],
+            manual: false,
+        },
+    );
+    let h = HostRecord {
+        host: "test".into(),
+        seats: [
+            (&r1, Family::Claude),
+            (&r2, Family::Gemini),
+            (&r3, Family::Gpt),
+        ]
+        .into_iter()
+        .map(|(reviewer, family)| SeatRecord {
+            seat: reviewer.clone(),
+            role: Role::Reviewer,
+            runtime: Runtime::Agy,
+            family,
+            model: family.to_string(),
+        })
+        .collect(),
+        memcap_gb: 64,
+        work_root_free_gb: 200,
+        updated_at: utc_now_stamp(),
+    };
+    b.host_put(&h).await.unwrap();
+
+    let tree = |seat: &Seat, handoff| TreeRecord {
+        host: "test".into(),
+        seat: seat.clone(),
+        task: TaskKey {
+            repo: "alpha".into(),
+            issue: 980,
+        },
+        review: false,
+        path: "tree".into(),
+        branch: Some("codex/q980-fix".into()),
+        created_at: utc_now_stamp(),
+        size_bytes: 0,
+        families: vec![Family::Gpt],
+        class: None,
+        class_seq: None,
+        seq: Some(handoff),
+        handoff_seq: Some(handoff),
+    };
+    b.tree_put(&tree(&w1, 1)).await.unwrap();
+
+    let note = |kind, from: &Seat, to: &Seat, issue, head: &str, body: &str| {
+        let mut n = Note::new(from.clone(), to.clone(), kind, body);
+        n.repo = Some("alpha".into());
+        n.issue = issue;
+        n.head = Some(head.into());
+        n
+    };
+    let read = |head: &str| {
+        let response = serde_json::json!({
+            "data": {
+                "rateLimit": {"cost": 1, "remaining": 1000, "resetAt": "2100-01-01T00:00:00Z"},
+                "r0": {"pullRequests": {"nodes": [
+                    {"number": 7, "headRefOid": head, "headRefName": "codex/q980-fix", "baseRefName": "main"},
+                    {"number": 8, "headRefOid": HEAD, "headRefName": "codex/q981-other", "baseRefName": "main"},
+                    {"number": 9, "headRefOid": HEAD, "headRefName": "codex/q982-other", "baseRefName": "main"}
+                ]}}
+            }
+        });
+        crate::table::parse_batch(&response, &s.repos, &s.review_bot, &utc_now_stamp())
+            .unwrap()
+            .0
+    };
+    let ready = |from, head| {
+        note(
+            Kind::Ready,
+            from,
+            &s.coord_seat,
+            980,
+            head,
+            "Ready to review",
+        )
+    };
+    let receipt = |head: &str, verdict| {
+        let body = serde_json::to_string(&ReviewReceipt {
+            repo: "alpha".into(),
+            pr: 7,
+            head: head.into(),
+            main: "a".repeat(40),
+            reviewer: r2.clone(),
+            family: Family::Gemini,
+            model: "gemini-test".into(),
+            verdict,
+            evidence: "The retry loses a checkpoint.".into(),
+            limitations: "Linux".into(),
+        })
+        .unwrap();
+        note(Kind::Receipt, &r2, &s.coord_seat, 7, head, &body)
+    };
+    let no_gh = FakeGh::default();
+    b.send(&note(Kind::Review, &s.controller, &r1, 8, HEAD, "Queued"))
+        .await
+        .unwrap();
+    let first = b.send(&ready(&w1, HEAD)).await.unwrap();
+    crate::routing::round(&no_gh, &s, &b, &read(HEAD))
+        .await
+        .unwrap();
+    let notes = b
+        .read_notes(
+            &[r1.clone(), r2.clone(), r3.clone(), s.controller.clone()],
+            first.seq,
+            10,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(
+        notes[0].note.recipient, r2,
+        "same-family r3 is ineligible and r1 has queued work"
+    );
+    assert_eq!(notes[0].note.kind, Kind::Review);
+    assert_eq!(notes[0].note.issue, 7);
+    assert_eq!(notes[0].note.head.as_deref(), Some(HEAD));
+    assert!(notes[1].note.body.contains("review by r2"));
+    assert!(no_gh.calls().is_empty());
+
+    // GitHub accepts the comment but loses its response, leaving a pending sendback.
+    let sequence = b.send(&receipt(HEAD, Verdict::Findings)).await.unwrap().seq;
+    let gh = FakeGh::default()
+        .on("comments?per_page", "[]")
+        .on("pulls/7", &fixture("pr-open.json"))
+        .fail("-X POST", "connection reset after sending the request");
+    assert!(
+        crate::routing::round(&gh, &s, &b, &read(HEAD))
+            .await
+            .is_err()
+    );
+    let inputs = gh.inputs.lock().unwrap().clone();
+    assert_eq!(inputs.len(), 1);
+    let posted: serde_json::Value = serde_json::from_str(&inputs[0].1).unwrap();
+    assert!(
+        posted["body"]
+            .as_str()
+            .unwrap()
+            .contains("The retry loses a checkpoint.")
+    );
+    let checkpoint = b.state_get("coord.routing").await.unwrap().unwrap().value;
+    let mut moved = tree(&w2, first.seq + 10);
+    moved.task.issue = 981; // The new tree matches by branch, using its own task key.
+    b.tree_put(&moved).await.unwrap();
+
+    let recovered = FakeGh::default()
+        .on(
+            "comments?per_page",
+            &serde_json::json!([posted]).to_string(),
+        )
+        .on("pulls/7", &fixture("pr-open.json"));
+    // The accepted comment is recoverable when the PR is still open at the same head,
+    // even if the PR is missing from the batch.
+    crate::routing::round(&recovered, &s, &b, &[])
+        .await
+        .unwrap();
+    // Replaying after a lost checkpoint write recovers the already delivered recipient.
+    b.state_put("coord.routing", &checkpoint).await.unwrap();
+    crate::routing::round(&recovered, &s, &b, &read(HEAD))
+        .await
+        .unwrap();
+    let notes = b
+        .read_notes(
+            &[w1.clone(), w2.clone(), s.controller.clone()],
+            sequence,
+            10,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 2);
+    let sendback = &notes[0].note;
+    assert_eq!((sendback.kind, &sendback.recipient), (Kind::Sendback, &w2));
+    assert_eq!(sendback.task().as_ref(), Some(&moved.task));
+    assert_eq!(sendback.head.as_deref(), Some(HEAD));
+    assert_eq!(sendback.class, None);
+    assert!(
+        notes[1]
+            .note
+            .body
+            .contains(&format!("alpha#7 at {HEAD} → sendback to w2"))
+    );
+    assert_eq!(
+        recovered.calls().len(),
+        2,
+        "read the accepted comment and current PR once without posting again"
+    );
+
+    // The earlier reviewer gets the rerun even though r1 has less queued work now.
+    b.send(&note(Kind::Review, &s.controller, &r2, 8, HEAD, "Queued"))
+        .await
+        .unwrap();
+    b.send(&note(Kind::Review, &s.controller, &r2, 9, HEAD, "Queued"))
+        .await
+        .unwrap();
+    let w3 = seat("w3");
+    b.tree_del(&moved.key()).await.unwrap();
+    b.tree_put(&tree(&w3, sequence + 10)).await.unwrap();
+    let head = "b".repeat(40);
+    let sequence = b.send(&ready(&w3, &head)).await.unwrap().seq;
+    crate::routing::round(&no_gh, &s, &b, &read(&head))
+        .await
+        .unwrap();
+    let notes = b
+        .read_notes(&[r1, r2.clone()], sequence, 10, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].note.recipient, r2);
+    assert!(!notes[0].note.body.contains("Earlier reviewed head"));
+
+    let mut second = receipt(&head, Verdict::Findings);
+    let sequence = b.send(&second).await.unwrap().seq;
+    second.recipient = s.controller.clone();
+    crate::routing::round(&no_gh, &s, &b, &read(&head))
+        .await
+        .unwrap();
+    let notes = b
+        .read_notes(&[s.controller.clone(), w2], sequence, 10, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        notes[0].note, second,
+        "the controller judges repeat findings"
+    );
+
+    let mut wrong_family = receipt(&head, Verdict::Clean);
+    let mut body = state::routed_receipt(&wrong_family).unwrap();
+    body.family = Family::Claude;
+    wrong_family.body = serde_json::to_string(&body).unwrap();
+    let sequence = b.send(&wrong_family).await.unwrap().seq;
+    crate::routing::round(&no_gh, &s, &b, &read(&head))
+        .await
+        .unwrap();
+    wrong_family.recipient = s.controller.clone();
+    let notes = b
+        .read_notes(
+            std::slice::from_ref(&s.controller),
+            sequence,
+            10,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].note, wrong_family);
+
+    let sequence = b.send(&receipt(&head, Verdict::Clean)).await.unwrap().seq;
+    crate::routing::round(&no_gh, &s, &b, &read(&head))
+        .await
+        .unwrap();
+    let notes = b
+        .read_notes(
+            std::slice::from_ref(&s.controller),
+            sequence,
+            10,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].note.body.contains("landing candidate"));
+    let receipts = crate::gate::receipts(&b, &s, "alpha", 7).await.unwrap();
+    assert_eq!(
+        receipts.len(),
+        3,
+        "the gate rejects the mismatched family and counts a forwarded receipt once"
+    );
+    assert!(
+        receipts
+            .iter()
+            .any(|r| r.receipt.head == head && r.receipt.verdict == Verdict::Clean)
+    );
+
+    // The accepted comment is still present, but the PR has moved or closed since
+    // the outbox entry was saved. Even a stale batch can say it is still current.
+    let closed_head = "e".repeat(40);
+    let closed = fixture("pr-open.json")
+        .replace(HEAD, &closed_head)
+        .replace("\"state\": \"open\"", "\"state\": \"closed\"");
+    for (reviewed, current_pr) in [
+        ("d".repeat(40), fixture("pr-open.json")),
+        (closed_head, closed),
+    ] {
+        let mut findings = receipt(&reviewed, Verdict::Findings);
+        let seq = b.send(&findings).await.unwrap().seq;
+        let cursor = serde_json::json!({
+            "after": seq - 1,
+            "digest": [],
+            "outbox": {
+                "seq": seq,
+                "action": {"Sendback": {"pr": 7, "issue": 980, "branch": "codex/q980-fix", "fallback": s.controller}},
+                "line": null
+            }
+        });
+        b.state_put("coord.routing", &cursor.to_string())
+            .await
+            .unwrap();
+        let comments = serde_json::json!([{
+            "body": format!("<!-- hgl-ai coordinator sendback {reviewed} {seq} -->\n"),
+        }]);
+        let gh = FakeGh::default()
+            .on("comments?per_page", &comments.to_string())
+            .on("pulls/7", &current_pr);
+        crate::routing::round(&gh, &s, &b, &read(&reviewed))
+            .await
+            .unwrap();
+        findings.recipient = s.controller.clone();
+        let notes = b
+            .read_notes(
+                &[s.controller.clone(), w1.clone(), w3.clone()],
+                seq,
+                10,
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            notes[0].note, findings,
+            "a stale sendback goes to the controller as the original receipt"
+        );
+        assert_eq!(gh.calls().len(), 2);
+    }
+
+    // An old outbox without a branch cannot rule out a branch-based handoff when
+    // GitHub omits the PR from its batch. Forward the original findings in that case.
+    let mut old = receipt(&"c".repeat(40), Verdict::Findings);
+    let seq = b.send(&old).await.unwrap().seq;
+    let cursor = serde_json::json!({
+        "after": seq - 1,
+        "digest": [],
+        "outbox": {
+            "seq": seq,
+            "action": {"Sendback": {"pr": 7, "issue": 980, "to": w1, "fallback": s.controller}},
+            "line": "alpha#7 → sendback to w1"
+        }
+    });
+    b.state_put("coord.routing", &cursor.to_string())
+        .await
+        .unwrap();
+    crate::routing::round(&no_gh, &s, &b, &[]).await.unwrap();
+    old.recipient = s.controller.clone();
+    let notes = b
+        .read_notes(&[s.controller.clone(), w1, w3], seq, 10, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].note, old);
+    assert!(no_gh.calls().is_empty());
+}
+
+#[tokio::test]
+async fn routing_recovers_retained_outputs_and_drains_a_disabled_pool() {
+    use hgl_ai_proto::Note;
+    use serde_json::{Value, json};
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let mut config: Value =
+        serde_json::from_str(&js_api(&h.url, "$JS.API.STREAM.INFO.HGL_NOTES", "")).unwrap();
+    let config = &mut config["config"];
+    config["duplicate_window"] = json!(100_000_000);
+    let updated: Value = serde_json::from_str(&js_api(
+        &h.url,
+        "$JS.API.STREAM.UPDATE.HGL_NOTES",
+        &config.to_string(),
+    ))
+    .unwrap();
+    assert!(updated.get("error").is_none(), "{updated}");
+
+    let reviewer = Seat::new("removed").unwrap();
+    let author = Seat::new("w1").unwrap();
+    let mut ready = Note::new(author, s.coord_seat.clone(), Kind::Ready, "Ready");
+    ready.repo = Some("alpha".into());
+    ready.issue = 7;
+    ready.head = Some(HEAD.into());
+    let first = b.send(&ready).await.unwrap().seq;
+    let mut review = ready.clone();
+    review.sender = s.coord_seat.clone();
+    review.recipient = reviewer.clone();
+    review.kind = Kind::Review;
+    let routed = b
+        .send_with_id(&review, &format!("coord-routing-{first}"))
+        .await
+        .unwrap()
+        .seq;
+    let gh = FakeGh::default();
+    let checkpoint = "coord.routing";
+    b.state_put(
+        checkpoint,
+        &json!({
+            "after": first - 1,
+            "digest": [],
+            "outbox": {
+                "seq": first,
+                "action": { "Review": { "pr": 7, "to": reviewer, "earlier": null, "url": "" } },
+                "line": "alpha#7 → review by removed"
+            }
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+
+    let queued = Note::new(
+        ready.sender.clone(),
+        s.coord_seat.clone(),
+        Kind::Question,
+        "Queued",
+    );
+    b.send(&queued).await.unwrap();
+    let probe = b
+        .send_with_id(&queued, "duplicate-window-probe")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let probe_again = b
+        .send_with_id(&queued, "duplicate-window-probe")
+        .await
+        .unwrap();
+    assert!(!probe_again.duplicate && probe.seq != probe_again.seq);
+
+    crate::routing::round(&gh, &s, &b, &[]).await.unwrap();
+    let reviews = b
+        .read_notes(&[reviewer], first, 10, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].seq, routed);
+    let notes = b
+        .read_notes(
+            std::slice::from_ref(&s.controller),
+            first,
+            10,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 4);
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|n| n.note.body.trim_end() == "Queued")
+            .count(),
+        3
+    );
+    assert!(notes[3].note.body.contains("review by removed"));
+
+    // Lose the cursor update after sending the digest.
+    b.state_put(
+        checkpoint,
+        &json!({
+            "after": probe_again.seq,
+            "digest": ["alpha#7 → review by removed"],
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    crate::routing::round(&gh, &s, &b, &[]).await.unwrap();
+
+    // Lose the cursor update after forwarding a new input.
+    let next = b.send(&queued).await.unwrap().seq;
+    let mut forwarded = queued;
+    forwarded.recipient = s.controller.clone();
+    b.send_with_id(&forwarded, &format!("coord-routing-{next}"))
+        .await
+        .unwrap();
+    b.state_put(
+        checkpoint,
+        &json!({
+            "after": probe_again.seq,
+            "digest": [],
+            "outbox": {
+                "seq": next,
+                "action": { "Forward": { "to": s.controller } },
+                "line": null
+            }
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    crate::routing::round(&gh, &s, &b, &[]).await.unwrap();
+    let recovered = b
+        .read_notes(&[s.controller], first, 10, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(recovered.len(), 5);
+    assert_eq!(
+        recovered
+            .iter()
+            .filter(|n| n.note.body.contains("review by removed"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        recovered
+            .iter()
+            .filter(|n| n.note.body.trim_end() == "Queued")
+            .count(),
+        4
+    );
+    assert!(gh.calls().is_empty());
 }
 
 /// `gh` for [`a_pin_landing_finished_by_another_sync_is_done`]: at the first call matching
