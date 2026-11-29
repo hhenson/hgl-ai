@@ -258,6 +258,12 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
 /// stream operations.
 #[tokio::test]
 async fn accounts_refuse_every_write_outside_a_row() {
+    // Each pair has its own server, ephemeral ports and seeded store. A write or
+    // revision from one group cannot satisfy another group's assertions.
+    futures::future::join_all(ROLE_USERS.chunks(2).map(check_write_rows)).await;
+}
+
+async fn check_write_rows(roles: &[(Role, &str)]) {
     let Some(hub) = Hub::accounts() else { return };
     let admin = seeded(&hub).await;
     let patterns: Vec<String> = access_table()
@@ -268,7 +274,7 @@ async fn accounts_refuse_every_write_outside_a_row() {
             format!("$KV.{}.>", hgl_ai_proto::KV_PRECHECK),
         ])
         .collect();
-    for (role, who) in ROLE_USERS {
+    for &(role, who) in roles {
         let decisions_before = admin
             .get_key_value(hgl_ai_proto::KV_STATE)
             .await
