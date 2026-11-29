@@ -359,6 +359,7 @@ fn direct_streams() -> Vec<String> {
         KV_BUILD,
         KV_SLACK,
         KV_VERDICTS,
+        KV_PRECHECK,
     ];
     [STREAM_NOTES, STREAM_OWNER, STREAM_USAGE]
         .map(String::from)

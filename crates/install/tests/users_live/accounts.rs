@@ -270,6 +270,14 @@ async fn accounts_refuse_every_write_outside_a_row() {
         ])
         .collect();
     for (role, who) in ROLE_USERS {
+        let decisions_before = admin
+            .get_key_value(hgl_ai_proto::KV_STATE)
+            .await
+            .unwrap()
+            .entry("decisions.log")
+            .await
+            .unwrap()
+            .map(|entry| entry.revision);
         let rules_before = admin
             .get_key_value(hgl_ai_proto::KV_PRECHECK)
             .await
@@ -397,6 +405,16 @@ async fn accounts_refuse_every_write_outside_a_row() {
                     after.revision, rules_before.revision,
                     "{who} ({role}) wrote {s}"
                 );
+            } else if s == "$KV.HGL_STATE.decisions.log" {
+                let after = admin
+                    .get_key_value(hgl_ai_proto::KV_STATE)
+                    .await
+                    .unwrap()
+                    .entry("decisions.log")
+                    .await
+                    .unwrap()
+                    .map(|entry| entry.revision);
+                assert_eq!(after, decisions_before, "{who} ({role}) wrote {s}");
             } else {
                 assert!(!stored(&admin, s).await, "{who} ({role}) wrote {s}");
             }
