@@ -473,7 +473,7 @@ impl<B: BusApi> Bridge<B> {
     pub async fn run(
         self: Arc<Self>,
         only: &[Seat],
-        control: watch::Receiver<RunState>,
+        mut control: watch::Receiver<RunState>,
     ) -> Result<()> {
         let seats = self.select(only)?;
         if seats.is_empty() {
@@ -526,6 +526,9 @@ impl<B: BusApi> Bridge<B> {
                 tracing::error!("bridge seat task failed: {e}");
             }
         }
+        // An inbox failure can end a seat while the daemon is still serving.
+        // Keep the host services alive until a shutdown or handover is requested.
+        let _ = control.wait_for(|state| *state != RunState::Serving).await;
         stop.send_replace(true);
         while let Some(r) = services.join_next().await {
             if let Err(e) = r {
