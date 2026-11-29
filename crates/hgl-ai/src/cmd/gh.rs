@@ -505,7 +505,8 @@ fn batch_error(e: hgl_ai_gh::Error) -> anyhow::Error {
     use hgl_ai_gh::Error;
     match e {
         Error::Bus(b) => b.into(),
-        Error::Invalid(msg) | Error::Hold(msg) => NotReady(msg).into(),
+        Error::Invalid(msg) => NotReady(msg).into(),
+        e @ Error::Held { .. } => lift(e),
         Error::Locked(_) | Error::LeaseLost(_) => {
             NotReady("batch deferred; retry the operation".into()).into()
         }
@@ -1076,6 +1077,18 @@ fn formula(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_hold_is_not_ready_and_reports_until() {
+        let error = batch_error(hgl_ai_gh::Error::Held {
+            until: "2026-11-30T00:00:00Z".into(),
+            before: "batch operation".into(),
+        });
+        assert_eq!(
+            error.downcast_ref::<NotReady>().unwrap().0,
+            "hold until 2026-11-30T00:00:00Z; stopped before batch operation"
+        );
+    }
 
     #[test]
     fn batch_inherits_global_json_and_dry_run_reaches_subcommand() {

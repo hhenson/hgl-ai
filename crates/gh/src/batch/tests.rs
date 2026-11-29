@@ -397,6 +397,29 @@ fn batch_bot_verdict_requires_the_configured_bot() {
 }
 
 #[tokio::test]
+async fn batch_hold_preserves_until_before_github_access() {
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let until = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    bus.state_put(state::KEY_HOLD, &until).await.unwrap();
+    let mut s = crate::testutil::settings();
+    s.repos.push(REPO.into());
+    let gh = crate::exec::fake::FakeGh::default();
+    let members = (1..=3)
+        .map(|pr| MemberHead {
+            pr,
+            head: format!("{pr:040x}"),
+        })
+        .collect();
+    let err = open(&gh, &s, &bus, REPO, members, true).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Held { until: ref actual, .. } if actual == &until),
+        "{err}"
+    );
+    assert!(gh.calls().is_empty());
+}
+
+#[tokio::test]
 async fn batch_orders_two_parent_commits_and_skips_a_conflict() {
     let repo = Repo::new(&["one", "one", "two", "three"]);
     let members: Vec<_> = repo

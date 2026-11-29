@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::exec::Gh;
 use crate::lock::{LandLock, holder};
-use crate::{Error, Result, Settings, invalid, state, tier, train};
+use crate::{Error, Result, Settings, intent, invalid, state, tier, train};
 use git::Git;
 
 pub use receipts::{Review, review};
@@ -157,8 +157,11 @@ struct Service<'a, G> {
 
 impl<G: Gh> Service<'_, G> {
     async fn available(&self) -> Result<()> {
-        if train::hold_now(self.bus).await?.is_some() {
-            return Err(Error::Hold("batch deferred while GitHub is on hold".into()));
+        if let Some(until) = intent::hold_now(self.bus).await? {
+            return Err(Error::Held {
+                until,
+                before: "batch operation".into(),
+            });
         }
         Ok(())
     }
