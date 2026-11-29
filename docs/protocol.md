@@ -159,9 +159,9 @@ was matched through) at another head and the repository still routes automatical
 findings receipt whose sendback check finds such a push is dropped the same way. A
 `ready` at a new head while a review is out at the previously reviewed head retargets
 that review, to the same reviewer when ROLE-11 and the pool allow. A request is out
-until its reviewer sends a receipt at its head after it. A pending drop or sendback for a
-repository that no longer routes automatically forwards the note to the controller without
-reading GitHub.
+until its reviewer sends a receipt at its head after it; a forwarded receipt counts at the
+original's place. A pending drop or sendback for a repository that no longer routes
+automatically forwards the note to the controller without reading GitHub.
 The controller handles findings following any earlier sendback so it can apply ROLE-15.
 The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.spec_repos`.
 

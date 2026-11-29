@@ -105,7 +105,10 @@ struct History {
 struct PullHistory {
     /// Review requests by head and reviewer, with the request's sequence.
     reviews: BTreeMap<(String, Seat), u64>,
+    /// The latest receipt by head and reviewer, with the original note's sequence.
     receipts: BTreeMap<(String, Seat), (u64, Verdict)>,
+    /// The first sequence of each receipt note, by [`original`].
+    originals: BTreeMap<u64, u64>,
     sendbacks: BTreeSet<String>,
     earlier: BTreeMap<Seat, EarlierReview>,
     /// The latest review request still without a receipt at the previously reviewed
@@ -189,11 +192,17 @@ impl History {
                 if let Some(receipt) = state::routed_receipt(n)
                     && state::reviewer_family_matches(hosts, &receipt) == Some(true)
                 {
-                    self.pulls
-                        .entry(key)
-                        .or_default()
+                    let past = self.pulls.entry(key).or_default();
+                    // A forwarded copy is the original with another recipient: it answers
+                    // only what the original answered, so it keeps the original's sequence.
+                    let seq = *past.originals.entry(original(n)).or_insert(item.seq);
+                    let latest = past
                         .receipts
-                        .insert((head, n.sender.clone()), (item.seq, receipt.verdict));
+                        .entry((head, n.sender.clone()))
+                        .or_insert((0, receipt.verdict));
+                    if seq >= latest.0 {
+                        *latest = (seq, receipt.verdict);
+                    }
                 }
             }
             _ => {}
@@ -265,6 +274,14 @@ impl History {
             })
             .sum()
     }
+}
+
+/// A receipt's identity apart from its recipient, which a forward changes.
+fn original(n: &Note) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&n.sender, &n.created_at, &n.repo, n.issue, &n.head, &n.body).hash(&mut h);
+    h.finish()
 }
 
 fn sendback_pr(note: &Note, repo: &str, head: &str) -> Option<u64> {
