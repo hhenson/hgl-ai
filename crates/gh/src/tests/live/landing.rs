@@ -1695,3 +1695,143 @@ async fn a_merge_after_the_entry_read_is_judged_by_the_verdict() {
         }
     }
 }
+
+/// `gh` that, at the second read of the pin pull request #50 (the final scan under the
+/// wrapper's lock, after its records are listed), waits for that lock's lease to expire,
+/// takes it as another lander, and leaves a new pin landing (#51) with only `landed.log`
+/// done, keeping the lock.
+struct PinLeaseRace {
+    gh: FakeGh,
+    bus: Bus,
+    reads: std::sync::atomic::AtomicUsize,
+    held: tokio::sync::Mutex<Option<crate::lock::LandLock>>,
+}
+
+impl crate::exec::Gh for PinLeaseRace {
+    async fn exec(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+    ) -> crate::Result<crate::exec::Output> {
+        if args.join(" ").contains("hgl-project/pulls/50")
+            && self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+        {
+            let end = Instant::now() + Duration::from_secs(20);
+            let lock = loop {
+                match crate::lock::LandLock::acquire(
+                    &self.bus,
+                    "hgl-project",
+                    "racer",
+                    Duration::ZERO,
+                )
+                .await
+                {
+                    Ok(l) => break l,
+                    Err(Error::Locked(_)) if Instant::now() < end => {
+                        tokio::time::sleep(Duration::from_millis(100)).await
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            let merge = "03e99ea5e46457bac035ca8a2699b6b6575b32ed";
+            let mut p = crate::progress::Progress::recorded(&"e".repeat(40), Some(merge));
+            p.mark(crate::progress::LANDED_LOG);
+            crate::progress::write(&self.bus, "hgl-project", 51, &p)
+                .await
+                .unwrap();
+            let line = state::landed_line("20261128T000000Z", "hgl-project", 51, merge);
+            store::append_bounded(&self.bus, state::KEY_LANDED, &line, 100)
+                .await
+                .unwrap();
+            *self.held.lock().await = Some(lock);
+        }
+        self.gh.exec(args, stdin).await
+    }
+}
+
+/// r6 at 11a9617d, P2: the wrapper's lease expires during the final pin scan, after its
+/// records are listed, and another lander takes it and leaves a new pin landing with only
+/// `landed.log` done. The lease is confirmed before the pins are reported current: lost, the
+/// sync is not Current, the source landing stays PARTIAL, and every record is kept.
+#[tokio::test]
+async fn a_lease_lost_during_the_final_pin_scan_keeps_the_source_partial() {
+    let Some(h) = hub() else { return };
+    let b = Bus::connect_url(&h.url, None).await.unwrap();
+    b.provision_with(ProvisionOptions {
+        locks_max_age: Duration::from_secs(1),
+    })
+    .await
+    .unwrap();
+    let mut s = settings();
+    s.repos = vec!["hgl-compiler".into()];
+    let pin_merge = "02e99ea5e46457bac035ca8a2699b6b6575b32ed";
+    let pin_head = "d".repeat(40);
+    let mut src = crate::progress::Progress::recorded(HEAD, Some(MERGE));
+    for step in [
+        crate::progress::LANDED_LOG,
+        crate::progress::MAIN,
+        crate::progress::NOTES,
+        crate::progress::COMMENT,
+    ] {
+        src.mark(step);
+    }
+    crate::progress::write(&b, "hgl-compiler", 7, &src)
+        .await
+        .unwrap();
+    // A pin intent whose pull request is open: listed by the scan, no landing in flight.
+    crate::progress::write(
+        &b,
+        "hgl-project",
+        50,
+        &crate::progress::Progress::intent(&pin_head),
+    )
+    .await
+    .unwrap();
+    let gh = pins_current_gh(50, pin_merge);
+    let open = fixture("pr-open.json")
+        .replace("\"number\": 7", "\"number\": 50")
+        .replace(HEAD, &pin_head)
+        .replace("codex/980-format-patterns", "codex/pins-compiler-cccccccc");
+    put_first(&gh, FakeGh::default().on("hgl-project/pulls/50", &open));
+    let gh = PinLeaseRace {
+        gh,
+        bus: Bus::connect_url(&h.url, None).await.unwrap(),
+        reads: Default::default(),
+        held: Default::default(),
+    };
+    let l = land::land(
+        &gh,
+        &s,
+        &b,
+        "hgl-compiler",
+        7,
+        HEAD,
+        &land::LandOpts::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        gh.held.lock().await.is_some(),
+        "the race ran: the lease expired and was taken"
+    );
+    assert_eq!(
+        l.outcome.kind(),
+        crate::gate::Kind::Partial,
+        "{}",
+        l.outcome.line
+    );
+    assert!(!l.outcome.satisfied());
+    for (repo, n) in [
+        ("hgl-compiler", 7),
+        ("hgl-project", 50),
+        ("hgl-project", 51),
+    ] {
+        assert!(
+            crate::progress::read(&b, repo, n).await.unwrap().is_some(),
+            "{repo} #{n} kept"
+        );
+    }
+    if let Some(lock) = gh.held.lock().await.take() {
+        lock.release().await;
+    }
+}

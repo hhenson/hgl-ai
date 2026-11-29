@@ -471,7 +471,13 @@ async fn unsettled<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Option<Outc
                 ns.join(", ")
             )));
         }
-        Ok(None)
+        // The scan counts only while the lease held: lost meanwhile (expired, taken by
+        // another lander), a pin landing may have begun that the scan did not see.
+        match lock.confirm("reporting the pins current").await {
+            Ok(()) => Ok(None),
+            Err(Error::LeaseLost(m)) => Ok(wait(m)),
+            Err(e) => Err(e),
+        }
     }
     .await;
     lock.release().await;
