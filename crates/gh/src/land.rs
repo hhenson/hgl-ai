@@ -18,6 +18,7 @@ use hgl_ai_proto::{Kind as NoteKind, Note, Seat, utc_now_stamp};
 use crate::bot::{Comment, by_note_authors, ready_signers};
 use crate::exec::{self, Gh};
 use crate::gate::{self, Kind, LandedMerge, Opts, Outcome};
+use crate::intent::{self, Lander};
 use crate::landing::{self, Found, Verdict};
 use crate::lock::{LandLock, holder};
 use crate::progress::{self, Progress};
@@ -215,7 +216,7 @@ async fn drop_record(
     outcome: Outcome,
     after: Vec<String>,
 ) -> Result<Landing> {
-    if let Err(e) = progress::delete(bus, repo, number).await {
+    if let Err(e) = intent::retire(bus, repo, number).await {
         let outcome = Outcome::partial(
             repo,
             number,
@@ -260,10 +261,21 @@ async fn land_locked<G: Gh>(
             let after = Vec::new();
             return Ok((Landing { outcome, after }, String::new()));
         }
+        // Row 16: another lander's merged landing, before any GitHub call.
+        if let Some(outcome) = intent::owned_elsewhere(bus, repo, number, o.gate.by, head).await? {
+            return Ok((
+                Landing {
+                    outcome,
+                    after: Vec::new(),
+                },
+                String::new(),
+            ));
+        }
         // Read point 1, each attempt: what GitHub and the hub say together. The gate decides
         // on this pull request read, the one the verdict was MERGE on.
         let a = landing::assess(gh, s, Some(bus), repo, number, head).await;
-        let pr = match a.verdict {
+        let verdict = resolved(bus, repo, number, o.gate.by, a).await;
+        let pr = match verdict {
             Verdict::Confirmed(m, found) => {
                 return confirmed(gh, s, bus, repo, number, m, found, o, lock).await;
             }
@@ -331,6 +343,16 @@ async fn land_locked<G: Gh>(
         tokio::time::sleep(o.interval).await;
     };
     settle(gh, s, bus, repo, number, outcome, o, lock).await
+}
+
+/// The entry verdict as the record leaves `by` ([`intent::resolve`]), and its change made:
+/// an obsolete intent deleted (row 8). A failed delete is left for the next run.
+async fn resolved(bus: &Bus, repo: &str, number: u64, by: Lander, a: landing::Assessed) -> Verdict {
+    let (v, change) = intent::resolve(by, a.verdict, a.record.as_ref());
+    if let Err(e) = intent::apply(bus, repo, number, &change).await {
+        eprintln!("{repo} #{number}: removing an obsolete landing intent: {e}");
+    }
+    v
 }
 
 /// The landing of a merge the verdict confirmed ([`landing::Found`]): its record's steps
@@ -478,8 +500,23 @@ pub(crate) async fn merge_locked<G: Gh>(
         sync_pins: false,
         ..o.clone()
     };
+    let early = |outcome: Outcome| {
+        Ok(Landing {
+            outcome,
+            after: Vec::new(),
+        })
+    };
+    // Row 13: no GitHub call while `hold` holds, the entry read included.
+    if let Some(until) = intent::hold_now(bus).await? {
+        return early(intent::held(repo, number, head, &until));
+    }
+    // Row 16: another lander's merged landing, before any GitHub call.
+    if let Some(outcome) = intent::owned_elsewhere(bus, repo, number, o.gate.by, head).await? {
+        return early(outcome);
+    }
     let a = landing::assess(gh, s, Some(bus), repo, number, head).await;
-    let (Landing { outcome, mut after }, _) = match a.verdict {
+    let verdict = resolved(bus, repo, number, o.gate.by, a).await;
+    let (Landing { outcome, mut after }, _) = match verdict {
         Verdict::Confirmed(m, found) => {
             confirmed(gh, s, bus, repo, number, m, found, o, lock).await?
         }
@@ -544,8 +581,15 @@ async fn finish<G: Gh>(
         )));
     };
     let merge = m.merge().to_string();
-    let mut p = prog.unwrap_or_else(|| Progress::merged(&m));
+    let mut p = prog.unwrap_or_else(|| Progress::merged(&m, o.gate.by));
     let mut after = Vec::new();
+    // Row 13: no step while `hold` holds; the record kept for the same command.
+    if let Some(until) = intent::hold_now(bus).await? {
+        let left = left_of(s, repo, Some(&p), o);
+        let e = Error::Invalid(format!("hold until {until}"));
+        let outcome = Outcome::partial(repo, number, outcome.head(), Some(&merge), &left, e)?;
+        return Ok((Landing { outcome, after }, String::new()));
+    }
     match after_merge(
         gh, s, bus, repo, number, &outcome, &m, o, lock, &mut p, &mut after,
     )
@@ -594,7 +638,7 @@ pub(crate) async fn after_merge<G: Gh>(
         .await?;
         append_landed(bus, repo, number, &merge).await?;
         p.mark(progress::LANDED_LOG);
-        progress::write(bus, repo, number, p).await?;
+        intent::step(bus, repo, number, p).await?;
         recorded = true;
     }
     if !p.has(progress::MAIN) {
@@ -608,7 +652,7 @@ pub(crate) async fn after_merge<G: Gh>(
         .await?;
         store::put_latest(bus, state::KEY_MAIN, &text).await?;
         p.mark(progress::MAIN);
-        progress::write(bus, repo, number, p).await?;
+        intent::step(bus, repo, number, p).await?;
         recorded = true;
     }
     if recorded {
@@ -643,7 +687,7 @@ pub(crate) async fn after_merge<G: Gh>(
             None => {
                 let at = utc_now_stamp();
                 p.notes_at = Some(at.clone());
-                progress::write(bus, repo, number, p).await?;
+                intent::step(bus, repo, number, p).await?;
                 at
             }
         };
@@ -669,7 +713,7 @@ pub(crate) async fn after_merge<G: Gh>(
             .await?,
         );
         p.mark(progress::NOTES);
-        progress::write(bus, repo, number, p).await?;
+        intent::step(bus, repo, number, p).await?;
     }
     if o.comment && !p.has(progress::COMMENT) {
         let first = body.lines().next().unwrap_or_default();
@@ -681,7 +725,7 @@ pub(crate) async fn after_merge<G: Gh>(
             after.push(format!("commented on {repo}#{number}"));
         }
         p.mark(progress::COMMENT);
-        progress::write(bus, repo, number, p).await?;
+        intent::step(bus, repo, number, p).await?;
     }
     Ok(what)
 }
@@ -748,7 +792,9 @@ pub async fn plan<G: Gh>(
     let mut after = Vec::new();
     let a = landing::assess(gh, s, bus, repo, number, head).await;
     let read = a.pr.clone();
-    let outcome = match a.verdict {
+    // What the record leaves this lander, as the run judges it; nothing changed here.
+    let (verdict, _) = intent::resolve(o.gate.by, a.verdict, a.record.as_ref());
+    let outcome = match verdict {
         Verdict::Merge(pr) => {
             gate::evaluate(
                 gh, s, bus, repo, number, head, pr, &o.gate, false, None, None,

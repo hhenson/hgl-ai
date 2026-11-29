@@ -67,18 +67,25 @@ pub struct RepoGate {
     pub relax_optional: Vec<String>,
     /// The coordinator lands this repository's pull requests itself once every gate passes,
     /// in Ready order (docs/work.md WORK-6). Default `false`: the controller lands them.
-    /// Refused for the specification repositories ([`OWNER_MERGED`]).
+    /// Refused for every specification repository: [`OWNER_MERGED`] and
+    /// `github.spec_repos` ([`owner_merged`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub coordinator_lands: bool,
 }
 
-/// Repositories whose pull requests the owner merges: `coordinator_lands` is refused for
-/// them whatever the configuration says. Compared case-insensitively ([`owner_merged`]).
+/// The built-in specification repositories, whose pull requests the owner merges:
+/// `coordinator_lands` is refused for them, and for every one in `github.spec_repos`,
+/// whatever the configuration says. Compared case-insensitively ([`owner_merged`]).
 pub const OWNER_MERGED: &[&str] = &["hgl_spec", "hgl_core"];
 
-/// Whether the owner merges `repo` ([`OWNER_MERGED`], in any letter case).
-pub fn owner_merged(repo: &str) -> bool {
-    OWNER_MERGED.iter().any(|r| r.eq_ignore_ascii_case(repo))
+/// Whether the owner merges `repo`: a specification repository, built in ([`OWNER_MERGED`])
+/// or listed in `spec_repos` (`github.spec_repos`), in any letter case.
+pub fn owner_merged(repo: &str, spec_repos: &[String]) -> bool {
+    OWNER_MERGED
+        .iter()
+        .copied()
+        .chain(spec_repos.iter().map(String::as_str))
+        .any(|r| r.eq_ignore_ascii_case(repo))
 }
 
 fn yes() -> bool {
@@ -343,11 +350,15 @@ fn default_pins() -> Vec<Pin> {
     ]
 }
 
-/// Refuse `coordinator_lands` for a repository the owner merges ([`OWNER_MERGED`]).
-pub fn validate_gates(gates: &BTreeMap<String, RepoGate>) -> Result<(), String> {
+/// Refuse `coordinator_lands` for a repository the owner merges ([`owner_merged`]: the
+/// built-in specification repositories and `spec_repos`).
+pub fn validate_gates(
+    gates: &BTreeMap<String, RepoGate>,
+    spec_repos: &[String],
+) -> Result<(), String> {
     match gates
         .iter()
-        .find(|(r, g)| g.coordinator_lands && owner_merged(r))
+        .find(|(r, g)| g.coordinator_lands && owner_merged(r, spec_repos))
     {
         Some((r, _)) => Err(format!(
             "github.gate.{r}: coordinator_lands is refused; the owner merges {r}"
@@ -460,21 +471,30 @@ mod tests {
         // No built-in entry opts in: only explicit configuration does.
         let all = gates();
         assert!(all.values().all(|g| !g.coordinator_lands), "{all:?}");
-        validate_gates(&all).unwrap();
+        let spec = vec!["another-spec".to_string()];
+        validate_gates(&all, &spec).unwrap();
         for r in OWNER_MERGED
             .iter()
             .map(|r| r.to_string())
             .chain(["HGL_SPEC".into(), "Hgl_Core".into()])
+            .chain(["another-spec".into(), "Another-Spec".into()])
         {
             let mut g = all.clone();
             g.insert(
                 r.to_string(),
                 toml::from_str("coordinator_lands = true").unwrap(),
             );
-            let e = validate_gates(&g).unwrap_err();
+            let e = validate_gates(&g, &spec).unwrap_err();
             assert!(e.contains(&format!("github.gate.{r}")), "{e}");
             g.insert(r.to_string(), RepoGate::default());
-            validate_gates(&g).unwrap();
+            validate_gates(&g, &spec).unwrap();
         }
+        // Not a specification repository without `spec_repos` naming it.
+        let mut g = all.clone();
+        g.insert(
+            "another-spec".into(),
+            toml::from_str("coordinator_lands = true").unwrap(),
+        );
+        validate_gates(&g, &[]).unwrap();
     }
 }

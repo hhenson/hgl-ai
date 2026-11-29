@@ -191,6 +191,16 @@ mod tests {
         assert!(s.coordinator_lands("hgl-compiler"));
         let s = with_coordinator_lands(hgl_ai_on(), &["hgl-ai"], false);
         assert!(!s.coordinator_lands("hgl-ai"));
+        // Every specification repository, `github.spec_repos` included (r4 on #138).
+        let mut s = with_coordinator_lands(settings(), &["custom-spec", "Custom-Spec"], true);
+        assert!(
+            s.coordinator_lands("custom-spec"),
+            "not a spec repository yet"
+        );
+        s.spec_repos.push("custom-spec".into());
+        for r in ["custom-spec", "Custom-Spec"] {
+            assert!(!s.coordinator_lands(r), "{r}");
+        }
     }
 
     #[test]

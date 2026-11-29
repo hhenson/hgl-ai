@@ -205,6 +205,8 @@ impl GateArgs {
                 merge_until: None,
                 // The landing sets it from its options.
                 after: Default::default(),
+                // The controller's commands.
+                by: hgl_ai_gh::intent::Lander::Controller,
             },
             closes: self.closes,
             what: self.what.clone(),

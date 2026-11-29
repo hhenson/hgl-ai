@@ -340,7 +340,7 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
 | `backlog` | coordinator service | Open issues by label and the claimable queue (docs/owner.md §3). Every 15 min. |
 | `tasks` | coordinator service | The last note about each task with a worktree: rows `REPO ISSUE KIND SENDER RECIPIENT AT`, tab-separated, sorted. Read from the notes stream every 10 s; written when it changes. |
 | `decisions.log` | controller, console | The controller's decision log (OWN-8): newest 2000 lines. |
-| `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","notes_at","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call; deleted when every step is done. |
+| `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","by","sent","uuid","notes_at","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, by the intent's state table only (crates/gh/src/intent.rs); deleted when every step is done. |
 | `botreq.<digest>` | controller | A bot request intent (repository, PR and head), saved before posting and removed after the decision log is recorded. The bot loop retries intents independently of the PR table. |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
@@ -399,6 +399,21 @@ records are assessed again under the wrapper's landing lock, taken without waiti
 held lock, or a pin merge recorded since the first scan, is `WAIT`, the source `PARTIAL`. A `landed.log` line written by hand between the second
 read point and the merge request cannot be excluded; the third read point then blocks with
 everything kept.
+
+The record's states (crates/gh/src/intent.rs, the table on hgl-ai#123): none; an
+intent, new (no request of it may be in); an intent, sent (a request got no answer or
+was accepted, with its `uuid`; never cleared); merged. `by` is its owner, `controller` or
+`coordinator` (a record without it is the controller's); only the owner sends the merge
+request, writes the merge and runs the steps after it. The controller takes over the
+coordinator's intent at the same head (`by` only), never the reverse; another lander's
+merged landing is `BLOCKED` before any GitHub call. Only a 4xx answer read to the merge
+request is a refusal; EOF, a timeout, 5xx or no answer makes the intent sent. A refusal
+deletes the intent only when it is new, or when GitHub failed the request it accepted;
+refused credentials and a rate limit then go to the caller. An intent at a pull request
+merged otherwise or closed, with nothing claimed, or open at another head, is obsolete:
+any lander deletes it. A record the hub's claims disagree with, or one that cannot be
+read, is never deleted or rewritten by a tool. While `hold` holds, no entry read, no
+merge request, no read after it and no step runs: `HOLD`, every record as it is.
 
 Each step after the merge (`landed.log`, `main`, the `landed` notes, the comment;
 then, for `gh land`, the pins) is recorded in `landing.<repo>.<pr>` as it is done.

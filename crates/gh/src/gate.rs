@@ -39,6 +39,7 @@ use serde_json::Value;
 use crate::bot::{BotView, Comment, Review};
 pub use crate::builds::{GateBuilds, VerdictState};
 use crate::exec::{self, Gh};
+use crate::intent::{self, Change, Lander};
 use crate::landing::{self, Put, Verdict as Landing};
 use crate::lock::LandLock;
 use crate::merge::{self, Merge};
@@ -327,6 +328,8 @@ pub struct Opts {
     pub merge_until: Option<tokio::time::Instant>,
     /// The steps the landing does after a merge: what a `PARTIAL` right after it names.
     pub after: AfterSteps,
+    /// Who lands: the owner the intent names ([`crate::intent`]).
+    pub by: Lander,
 }
 
 /// Which of the optional steps after a merge a landing does (`landed.log` and `main` are
@@ -394,7 +397,8 @@ pub enum Kind {
     Blocked,
     BotLimit,
     Behind,
-    /// `gh land`: `HGL_STATE/hold` was still active at the deadline; the gate did not run.
+    /// `HGL_STATE/hold` is active (`gh land`: still at the deadline): no merge request, no
+    /// read that changes the landing record, the record as it is.
     Hold,
     /// Dry run: the gate is satisfied and it would merge.
     WouldMerge,
@@ -1417,7 +1421,7 @@ pub async fn evaluate<G: Gh>(
                 }
                 // Read point 2: the record and `landed.log` again, the pull request the gate's
                 // last read. Anything but MERGE: no intent, no merge request.
-                match landing::assess_read(
+                let (v, record) = landing::assess_read(
                     bus,
                     repo,
                     number,
@@ -1425,14 +1429,28 @@ pub async fn evaluate<G: Gh>(
                     Ok(f.pr.clone()),
                     Put::NotSent,
                 )
-                .await
-                {
+                .await;
+                match v {
                     Landing::Merge(_) => {}
                     v => return v.outcome(repo, number, &f.pr.head),
                 }
-                // The intent first: a failure from here on leaves a record a retry resumes.
+                // The intent's rows 1, 8 and 12: the record this request is sent under.
+                let change = match intent::begin(opts.by, &f.pr.head, record.as_ref()) {
+                    Ok(c) => c,
+                    Err(why) => return Landing::Blocked(why).outcome(repo, number, &f.pr.head),
+                };
+                let mut rec = match &change {
+                    Change::Write(p) => Some(p.clone()),
+                    _ => record,
+                };
                 if let Some(b) = bus {
-                    progress::write(b, repo, number, &Progress::intent(&f.pr.head)).await?;
+                    // Row 13: no merge request while the hold holds; nothing written.
+                    if let Some(until) = intent::hold_now(b).await? {
+                        return Ok(intent::held(repo, number, &f.pr.head, &until));
+                    }
+                    // The intent first: a failure from here on leaves a record a retry
+                    // resumes; no request when it cannot be written.
+                    intent::apply(b, repo, number, &change).await?;
                 }
                 // The lease as it is now, just confirmed: not as it was when the landing began.
                 let lease = match (lock, bus) {
@@ -1448,28 +1466,50 @@ pub async fn evaluate<G: Gh>(
                     until,
                     merge::POLL_EVERY,
                 )
-                .await?;
-                let put = match &res {
-                    Merge::Merged => Put::ReportedMerged,
-                    Merge::Pending(_) => Put::Accepted,
-                    Merge::Refused(why) => Put::Refused(why.clone()),
+                .await;
+                let (put, stop) = match &res {
+                    Merge::Merged { .. } => (Put::ReportedMerged, None),
+                    Merge::Pending { .. } => (Put::Accepted, None),
+                    Merge::NoAnswer { why, stop } => {
+                        eprintln!("{repo} #{number}: the merge request got no answer ({why})");
+                        (Put::NoAnswer, stop.clone())
+                    }
+                    Merge::Refused { why, stop } => (Put::Refused(why.clone()), stop.clone()),
+                    Merge::Failed { why, .. } => (Put::Refused(why.clone()), None),
                 };
+                // Rows 3 and 4: a request that may be in makes the intent sent, before
+                // anything else, so no later refusal deletes it.
+                if let (Some(b), Some(p)) = (bus, rec.as_mut()) {
+                    let c = intent::sent(p, &res);
+                    intent::apply(b, repo, number, &c).await?;
+                    if let Change::Write(n) = c {
+                        *p = n;
+                    }
+                    // Row 13: the hold, read again before the read back; the record as it is.
+                    if let Some(until) = intent::hold_now(b).await? {
+                        return Ok(intent::held(repo, number, &f.pr.head, &until));
+                    }
+                }
                 // Read point 3: the pull request, then the lease confirmed ours, then the
                 // record and `landed.log`, then the verdict, then the write of the merge;
                 // nothing else read or awaited between. A lease lost by now writes nothing:
                 // the record may be the next holder's.
-                let after = read_back(gh, s, repo, number, res == Merge::Merged).await;
+                let reported = matches!(res, Merge::Merged { .. });
+                let after = read_back(gh, s, repo, number, reported).await;
                 if let Some(l) = lock {
                     l.confirm(&format!(
                         "recording the merge request's result for {repo} #{number}"
                     ))
                     .await?;
                 }
-                match landing::assess_read(bus, repo, number, &f.pr.head, after, put).await {
+                let (v, record) =
+                    landing::assess_read(bus, repo, number, &f.pr.head, after, put).await;
+                match v {
+                    // Row 5: the owner records the merge.
                     Landing::Confirmed(m, _) => {
+                        let c = intent::merged(record.as_ref(), &m, opts.by);
                         if let Some(b) = bus
-                            && let Err(e) =
-                                progress::write(b, repo, number, &Progress::merged(&m)).await
+                            && let Err(e) = intent::apply(b, repo, number, &c).await
                         {
                             let left = left_of(None, opts.after, &s.wrapper);
                             return Outcome::partial(
@@ -1487,15 +1527,25 @@ pub async fn evaluate<G: Gh>(
                             &m,
                         ));
                     }
-                    // Refused, still open, nothing claimed: nothing can merge from it, so its
-                    // intent goes; the outcome is the verdict's.
+                    // Refused, still open, nothing claimed (rule 9): the intent goes when no
+                    // request of it may be in (rows 2, 2a, 6); the outcome is the verdict's,
+                    // refused credentials and a rate limit the caller's.
                     v @ Landing::Refused(_) => {
-                        if let Some(b) = bus
-                            && let Err(e) = progress::delete(b, repo, number).await
+                        if let (Some(b), Some(p)) = (bus, record.as_ref())
+                            && let Err(e) =
+                                intent::apply(b, repo, number, &intent::refused(p, &res)).await
                         {
                             eprintln!("{repo} #{number}: removing the landing record: {e}");
                         }
+                        if let Some(stop) = stop {
+                            return Err(stop.into_error());
+                        }
                         return v.outcome(repo, number, &f.pr.head);
+                    }
+                    // A request that got no answer, waiting: the intent is kept, the error
+                    // the caller's (row 3).
+                    Landing::Wait(_) if stop.is_some() => {
+                        return Err(stop.expect("matched").into_error());
                     }
                     // Every other verdict keeps the intent: WAIT, BLOCKED, PARTIAL, the error.
                     v => {

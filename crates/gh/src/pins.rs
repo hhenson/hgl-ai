@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::exec::{self, Gh};
 use crate::gate::{self, Kind, Outcome};
+use crate::intent::Lander;
 use crate::land::{self, LandOpts};
 use crate::landing::{self, Found, Verdict};
 use crate::progress;
@@ -510,6 +511,11 @@ pub(crate) async fn unfinished<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result
         let Some(p) = progress::read(bus, &s.wrapper, n).await? else {
             continue;
         };
+        // Row 13: no read while `hold` holds; the sync stops, every record kept.
+        if let Some(until) = crate::intent::hold_now(bus).await? {
+            out.stopped = Some(crate::intent::held(&s.wrapper, n, &p.head, &until));
+            return Ok(out);
+        }
         let a = landing::assess(gh, s, Some(bus), &s.wrapper, n, &p.head).await;
         if a.pr
             .as_ref()
@@ -517,7 +523,17 @@ pub(crate) async fn unfinished<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result
         {
             continue;
         }
-        match a.verdict {
+        // The controller's command: an obsolete pin intent goes (row 8), another lander's
+        // merged landing is left to it (rows 5, 16).
+        let (verdict, change) =
+            crate::intent::resolve(Lander::Controller, a.verdict, a.record.as_ref());
+        if let Err(e) = crate::intent::apply(bus, &s.wrapper, n, &change).await {
+            eprintln!(
+                "{} #{n}: removing an obsolete landing intent: {e}",
+                s.wrapper
+            );
+        }
+        match verdict {
             Verdict::Confirmed(m, Found::Recorded(_)) => {
                 out.landings.push((n, m.head().to_string()))
             }
