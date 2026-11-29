@@ -439,9 +439,12 @@ the merge, `landed.log`, `main` and the `landed` notes are done.
 
 For delegated landings the controller calls the fixed sudo helper with the
 repository, PR, head and main SHA. The landing user runs the gate and owns
-the lease through bookkeeping. After the gate passes, it records the intent
-and reads the owner's latest decisive review on the exact head. An outstanding
-changes request blocks landing. Otherwise it reuses the owner's approval or
+the lease through bookkeeping. After a branch update, it accepts the new head
+only if its ordered parents are the requested head and pinned main and its
+tree matches Git's clean merge. It runs the gate again on that head.
+After the gate passes, it records the intent and reads the owner's latest
+decisive review. An outstanding changes request blocks landing across pushes.
+Otherwise it reuses the owner's approval at this exact head or
 submits an `APPROVE` review with `commit_id` set to the gated head.
 
 Before approval and again before merge it reads the PR head and base branch,

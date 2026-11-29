@@ -118,7 +118,6 @@ async fn owner_review<G: Gh>(gh: &G, request: &MergeRequest) -> Result<OwnerRevi
     let reviews = exec::flatten(pages);
     let latest = reviews.iter().rev().find(|r| {
         by_owner(r, request)
-            && r["commit_id"] == request.head
             && matches!(
                 r["state"].as_str(),
                 Some("APPROVED" | "DISMISSED" | "CHANGES_REQUESTED")
@@ -224,7 +223,7 @@ pub(crate) async fn approve_and_merge<G: Gh>(
     let approval_id = match owner_review(gh, request).await? {
         OwnerReview::ChangesRequested => {
             return Ok(Merge::Refused(
-                "owner requested changes at the gated head".into(),
+                "owner has requested changes on this pull request".into(),
             ));
         }
         OwnerReview::Approved(id) => id,
@@ -622,9 +621,37 @@ mod tests {
             approve_and_merge(&gh, &target, OTHER, None, None, soon(MS), MS)
                 .await
                 .unwrap(),
-            Merge::Refused("owner requested changes at the gated head".into())
+            Merge::Refused("owner has requested changes on this pull request".into())
         );
         assert_eq!(calls(&gh, "-X"), 0);
+    }
+
+    #[tokio::test]
+    async fn owner_changes_request_survives_a_push_until_resolved() {
+        let target = MergeRequest::new("o/r", 7, HEAD).unwrap();
+        let change = json!({"user":{"login":"o"}, "commit_id":OTHER, "state":"CHANGES_REQUESTED"});
+        let mut reviews = vec![
+            change,
+            json!({"user":{"login":"outside"}, "commit_id":HEAD, "state":"APPROVED"}),
+            json!({"user":{"login":"o"}, "commit_id":HEAD, "state":"COMMENTED"}),
+        ];
+        let gh = FakeGh::default().on("/reviews?", &json!(reviews).to_string());
+        let result = approve_and_merge(&gh, &target, OTHER, None, None, soon(MS), MS)
+            .await
+            .unwrap();
+        assert!(matches!(result, Merge::Refused(_)));
+        assert_eq!(calls(&gh, "-X"), 0);
+
+        for (state, commit, want) in [
+            ("DISMISSED", OTHER, OwnerReview::Needed),
+            ("APPROVED", OTHER, OwnerReview::Needed),
+            ("APPROVED", HEAD, OwnerReview::Approved(None)),
+        ] {
+            reviews.push(json!({"user":{"login":"o"}, "commit_id":commit, "state":state}));
+            let gh = FakeGh::default().on("/reviews?", &json!(reviews).to_string());
+            assert_eq!(owner_review(&gh, &target).await.unwrap(), want);
+            reviews.pop();
+        }
     }
 
     #[tokio::test]

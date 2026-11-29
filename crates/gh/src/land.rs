@@ -293,6 +293,7 @@ async fn land_locked<G: Gh>(
 ) -> Result<(Landing, String)> {
     let deadline = Instant::now() + o.timeout;
     let gate_opts = with_deadline(s, repo, o, deadline);
+    let mut updating_head: Option<String> = None;
     let mut table_read = false;
     let mut shown = String::new();
     let outcome = loop {
@@ -347,21 +348,33 @@ async fn land_locked<G: Gh>(
             // gate decides on a read just made.
             continue;
         }
-        let out = match gate::evaluate(
-            gh,
-            s,
-            Some(bus),
-            repo,
-            number,
-            head,
-            pr,
-            &gate_opts,
-            true,
-            Some(lock),
-            o.builds.as_deref(),
-        )
-        .await
-        {
+        // GitHub accepted the update but may still show the old head. Poll without
+        // submitting it twice; the original requested head still identifies its receipts.
+        let result = if updating_head.as_deref() == Some(pr.head.as_str()) {
+            Ok(Outcome::new(
+                Kind::Wait,
+                format!("{repo} #{number} waiting for branch update WAIT"),
+                true,
+                head,
+            ))
+        } else {
+            updating_head = None;
+            gate::evaluate(
+                gh,
+                s,
+                Some(bus),
+                repo,
+                number,
+                head,
+                pr,
+                &gate_opts,
+                true,
+                Some(lock),
+                o.builds.as_deref(),
+            )
+            .await
+        };
+        let out = match result {
             Ok(out) => out,
             Err(Error::RateLimited(m)) if Instant::now() + o.interval < deadline => {
                 eprintln!("{repo} #{number}: GitHub rate limit ({m}); trying again");
@@ -370,6 +383,9 @@ async fn land_locked<G: Gh>(
             }
             Err(e) => return Err(e),
         };
+        if out.kind() == Kind::Updated && gate_opts.pinned_main.is_some() {
+            updating_head = Some(out.head().to_owned());
+        }
         if out.line != shown {
             eprintln!("{}", out.line);
             shown = out.line.clone();

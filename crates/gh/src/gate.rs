@@ -412,7 +412,7 @@ pub(crate) const RECEIPT_CARRY_REPO: &str = "hgl-ai";
 /// bound to the head asked for.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Opts {
-    /// Main pinned by the fixed-command landing helper. Its PR head is `asked`.
+    /// Main pinned by the fixed-command helper. Its requested head can advance by a verified update.
     pub pinned_main: Option<[u8; 40]>,
     /// Evaluate explicit failures even while review or receipt carry is pending.
     pub train: bool,
@@ -1704,6 +1704,19 @@ pub async fn evaluate<G: Gh>(
     lock: Option<&LandLock>,
     builds: Option<&GateBuilds>,
 ) -> Result<Outcome> {
+    if let Some(pin) = opts.pinned_main
+        && pr.head != asked
+    {
+        let main = std::str::from_utf8(&pin).map_err(|_| crate::invalid("invalid pinned main"))?;
+        if !Box::pin(matches_branch_update(gh, s, repo, asked, main, &pr.head)).await? {
+            return Ok(Outcome::new(
+                Kind::Blocked,
+                "helper target changed after dispatch BLOCKED".into(),
+                false,
+                asked,
+            ));
+        }
+    }
     evaluate_with(
         gh, s, bus, repo, number, asked, pr, opts, act, lock, builds, None,
     )
@@ -1746,6 +1759,46 @@ pub(crate) async fn evaluate_train<G: Gh>(
     .await
 }
 
+/// GitHub's update-branch response has no new SHA. Verify the observed commit against
+/// both dispatched parents and Git's clean merge tree before accepting it on retry.
+async fn matches_branch_update<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    repo: &str,
+    asked: &str,
+    main: &str,
+    observed: &str,
+) -> Result<bool> {
+    for sha in [asked, main, observed] {
+        hgl_ai_proto::check_head(sha)
+            .map_err(|_| crate::invalid("invalid branch update target"))?;
+    }
+    let path = format!("repos/{}/git/commits/{observed}", s.full(repo));
+    let raw = gh.read_bounded(&path, false, 256 * 1024).await?;
+    let commit: Value = serde_json::from_str(&raw)
+        .map_err(|_| crate::invalid("unreadable branch update commit"))?;
+    let Some(parents) = commit["parents"].as_array() else {
+        return Ok(false);
+    };
+    if commit["sha"] != observed
+        || parents.len() != 2
+        || parents[0]["sha"] != asked
+        || parents[1]["sha"] != main
+    {
+        return Ok(false);
+    }
+    let expected = crate::train::history::predict_with_token(
+        &s.clone_url_for(repo),
+        asked,
+        main,
+        gh.git_read_token(),
+    )
+    .await?;
+    Ok(
+        matches!(expected, crate::train::history::Prediction::Clean(tree) if commit["tree"]["sha"] == tree),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn evaluate_with<G: Gh>(
     gh: &G,
@@ -1777,7 +1830,7 @@ async fn evaluate_with<G: Gh>(
     let repo = tier::landing_repo(repo)?;
     loop {
         if let Some(main) = opts.pinned_main
-            && (f.pr.head != asked || f.main.as_ref().is_some_and(|m| m.as_bytes() != main))
+            && f.main.as_ref().is_some_and(|m| m.as_bytes() != main)
         {
             return Ok(Outcome::new(
                 Kind::Blocked,
@@ -3415,6 +3468,10 @@ mod tests {
             let gh = tier_gh(FakeGh::default(), "docs/help.md", false).on(
                 "pulls/7",
                 &tiered_pr(&s, HEAD, MAIN, &["tier-1"]).to_string(),
+            );
+            let gh = gh.on(
+                "git/commits/",
+                &serde_json::json!({"sha":HEAD, "parents":[{"sha": MAIN}]}).to_string(),
             );
             let opts = Opts {
                 pinned_main: Some(pinned.as_bytes().try_into().unwrap()),
