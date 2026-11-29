@@ -39,6 +39,7 @@ impl Repo {
         for path in paths {
             std::fs::write(dir.path().join(path), "in main\n").unwrap();
         }
+        std::fs::write(dir.path().join("shared"), "first\na\nb\nc\nd\nlast\n").unwrap();
         git(dir.path(), &["add", "."]);
         git(dir.path(), &["commit", "-qm", "base"]);
         let main = git(dir.path(), &["rev-parse", "HEAD"]);
@@ -179,11 +180,12 @@ impl Gh for Github<'_> {
                 }
                 json!({"number": DRAFT})
             }
-            (Some("POST"), "issues/1/comments") => {
+            (Some("POST"), path) if path.starts_with("issues/") && path.ends_with("/comments") => {
+                let pr = path.split('/').nth(1).unwrap().parse::<u64>().unwrap();
                 writes.posts += 1;
-                writes
-                    .comments
-                    .push(json!({"user":{"login":self.settings.owner},"body": input()["body"]}));
+                writes.comments.push(
+                    json!({"pr": pr, "user":{"login":self.settings.owner},"body": input()["body"]}),
+                );
                 if fail(&mut writes, "comment-posted") {
                     return error();
                 }
@@ -240,9 +242,13 @@ impl Gh for Github<'_> {
                     "user":{"login":format!("{}[bot]", self.settings.review_bot), "type":"Bot"},
                     "body": clean_marker(&self.git.members[pr-1].head),
                 })];
-                if pr == 1 {
-                    comments.extend(writes.comments.clone());
-                }
+                comments.extend(
+                    writes
+                        .comments
+                        .iter()
+                        .filter(|c| c["pr"].as_u64() == Some(pr as u64))
+                        .cloned(),
+                );
                 json!(comments)
             }
             (None, path) if path.starts_with("issues/") => {
@@ -341,7 +347,7 @@ async fn register(bus: &Bus, repo: &Repo) {
     .unwrap();
 }
 
-fn receipt(s: &Settings, batch: &Batch) -> Note {
+fn receipt(s: &Settings, batch: &Batch, findings: &[u64]) -> Note {
     let reviewer = Seat::new("r1").unwrap();
     let body = serde_json::to_string(&BatchReviewReceipt {
         repo: REPO.into(),
@@ -359,7 +365,7 @@ fn receipt(s: &Settings, batch: &Batch) -> Note {
                 pr: m.pr,
                 head: m.head.clone(),
                 evidence: SECRET.into(),
-                verdict: if m.pr == 1 {
+                verdict: if findings.contains(&m.pr) {
                     Verdict::Findings
                 } else {
                     Verdict::Clean
@@ -474,7 +480,7 @@ async fn batch_restarts_and_carries_only_with_green_ci() {
     assert_eq!(batch.draft_pr, Some(DRAFT));
     assert_eq!(batch.title(), "Batch 1: #1 #2 #3");
     assert_eq!(gh.writes.lock().unwrap().creates, 1);
-    let good = receipt(&s, &batch);
+    let good = receipt(&s, &batch, &[1]);
     let mut foreign = good.clone();
     foreign.sender = Seat::new("w1").unwrap();
     bus.send(&foreign).await.unwrap();
@@ -516,6 +522,7 @@ async fn batch_restarts_and_carries_only_with_green_ci() {
         Some(Verdict::Findings)
     );
     gh.writes.lock().unwrap().comments.push(json!({
+        "pr": 1,
         "user": {"login":"foreign"},
         "body": format!(
             "[{}] Sent back: {REPO}#1 at {}\n\nBatch 1 (#99), reviewed at `{}`. Fix the findings on this PR and send Ready for a focused single-PR re-review.\n",
@@ -596,12 +603,13 @@ async fn batch_restarts_and_carries_only_with_green_ci() {
         .unwrap();
     assert!(
         !service
-            .disjoint(
+            .prove_drop_paths(
                 &git,
                 &batch,
                 &batch.members[0],
                 &rebuilt.members,
-                &rebuilt.tip
+                &rebuilt.tip,
+                &mut BTreeSet::new(),
             )
             .await
             .unwrap()
@@ -625,4 +633,167 @@ async fn batch_refuses_push_between_member_checks_and_publication() {
     assert!(err.to_string().contains("#1 changed head"), "{err}");
     assert!(repo.head("codex/batch-hgl-ai-1").is_none());
     assert_eq!(gh.writes.lock().unwrap().creates, 0);
+}
+
+#[tokio::test]
+async fn batch_rejects_stacked_members_in_either_order() {
+    let mut repo = Repo::new(&["one", "two", "three", "four"]);
+    git(repo.dir.path(), &["switch", "-q", "pr-1"]);
+    git(repo.dir.path(), &["merge", "-q", "--no-edit", "pr-2"]);
+    repo.members[0].head = git(repo.dir.path(), &["rev-parse", "HEAD"]);
+    let mut members: Vec<_> = repo
+        .members
+        .iter()
+        .cloned()
+        .map(|at| Member { task: at.pr, at })
+        .collect();
+    let git = Git::fetch(repo.url(), &repo.main, &members, None)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let err = git.integrate(1, &repo.main, &members).await.unwrap_err();
+        assert!(
+            err.to_string().contains("contains another member's head"),
+            "{err}"
+        );
+        members.swap(0, 1);
+    }
+}
+
+#[tokio::test]
+async fn batch_can_drop_several_findings_and_review_an_undrafted_tip() {
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    // Both findings touch "shared", but their changes merge cleanly.
+    let mut repo = Repo::new(&["one", "two", "three"]);
+    for (index, text) in [
+        "new first\na\nb\nc\nd\nlast\n",
+        "first\na\nb\nc\nd\nnew last\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        git(
+            repo.dir.path(),
+            &["switch", "-q", &format!("pr-{}", index + 1)],
+        );
+        std::fs::write(repo.dir.path().join("shared"), text).unwrap();
+        git(repo.dir.path(), &["add", "shared"]);
+        git(repo.dir.path(), &["commit", "-qm", "edit shared file"]);
+        repo.members[index].head = git(repo.dir.path(), &["rev-parse", "HEAD"]);
+    }
+    git(repo.dir.path(), &["switch", "-q", "main"]);
+    register(&bus, &repo).await;
+    let mut s = crate::testutil::settings();
+    s.repos.push(REPO.into());
+    s.clone_url = repo.url().into();
+    let gh = Github::new(&repo, &s);
+    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+        .await
+        .unwrap();
+    bus.send(&receipt(&s, &batch, &[1, 2])).await.unwrap();
+
+    gh.writes.lock().unwrap().draft.as_mut().unwrap()["draft"] = json!(false);
+    assert_eq!(
+        review(&gh, &s, &bus, REPO, 1, &batch.tip)
+            .await
+            .unwrap()
+            .unwrap()
+            .verdict(&repo.members[1]),
+        Some(Verdict::Findings)
+    );
+    assert!(
+        drop(&gh, &s, &bus, REPO, 1, &repo.members[0], false)
+            .await
+            .is_err()
+    );
+    gh.writes.lock().unwrap().draft.as_mut().unwrap()["draft"] = json!(true);
+
+    let first = drop(&gh, &s, &bus, REPO, 1, &repo.members[0], false)
+        .await
+        .unwrap();
+    assert!(!first.carry_candidate());
+    gh.green_tip.store(true, Ordering::SeqCst);
+    assert!(
+        review(&gh, &s, &bus, REPO, 1, &first.tip)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let second = drop(&gh, &s, &bus, REPO, 1, &repo.members[1], false)
+        .await
+        .unwrap();
+    assert!(second.carry_candidate());
+    gh.writes.lock().unwrap().draft.as_mut().unwrap()["draft"] = json!(false);
+    let carried = review(&gh, &s, &bus, REPO, 1, &second.tip)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(carried.carried);
+    assert_eq!(carried.verdict(&repo.members[2]), Some(Verdict::Clean));
+    assert_eq!(carried.verdict(&repo.members[1]), None);
+    assert_eq!(gh.writes.lock().unwrap().posts, 2);
+}
+
+#[tokio::test]
+async fn batch_replays_a_commented_drop_after_member_moves_and_old_head_is_pruned() {
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let repo = Repo::new(&["one", "two", "three"]);
+    register(&bus, &repo).await;
+    let mut s = crate::testutil::settings();
+    s.repos.push(REPO.into());
+    s.clone_url = repo.url().into();
+    let gh = Github::new(&repo, &s);
+    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+        .await
+        .unwrap();
+    bus.send(&receipt(&s, &batch, &[1])).await.unwrap();
+
+    let drop_member = || drop(&gh, &s, &bus, REPO, 1, &repo.members[0], false);
+    gh.fail_at("comment-posted");
+    assert!(
+        drop_member()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("could not post batch sendback")
+    );
+    gh.moved.store(true, Ordering::SeqCst);
+    git(
+        repo.dir.path(),
+        &["update-ref", "refs/heads/pr-1", &repo.main],
+    );
+    gh.fail_at("before-title");
+    assert!(
+        drop_member()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("could not update batch draft title")
+    );
+    git(
+        repo.dir.path(),
+        &["reflog", "expire", "--expire=now", "--all"],
+    );
+    git(repo.dir.path(), &["gc", "--prune=now"]);
+    let old = Command::new("git")
+        .current_dir(repo.dir.path())
+        .args(["cat-file", "-e", &repo.members[0].head])
+        .output()
+        .unwrap();
+    assert!(!old.status.success(), "old member head is still available");
+
+    let rebuilt = drop_member().await.unwrap();
+    assert_eq!(rebuilt.title(), "Batch 1: #2 #3");
+    assert!(rebuilt.pending.is_none());
+    assert_eq!(gh.writes.lock().unwrap().posts, 1);
+    let notes = bus
+        .read_notes(&[Seat::new("w1").unwrap()], 1, 10, Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(
+        notes.is_empty(),
+        "no note should be published at a superseded head"
+    );
 }

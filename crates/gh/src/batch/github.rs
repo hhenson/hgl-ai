@@ -66,26 +66,34 @@ impl<G: Gh> Service<'_, G> {
     }
 
     async fn pull(&self, number: u64) -> Result<(gate::Pr, Value)> {
-        let raw = self
-            .get(&self.repo_path(&format!("pulls/{number}")))
-            .await?;
-        let pr = gate::Pr::from_rest(&raw)
-            .map_err(redacted_gh_error("could not read batch pull request"))?;
-        let full = self.settings.full(self.repo);
-        if pr.number != number
-            || pr.merged
-            || pr.state != "open"
-            || pr.base != "main"
-            || !pr.head_is_on(&full)
-            || !raw["base"]["repo"]["full_name"]
-                .as_str()
-                .is_some_and(|r| r.eq_ignore_ascii_case(&full))
-        {
+        let (pr, raw) = self.read_pull(number).await?;
+        if !self.is_open_main(&pr, &raw, number) {
             return Err(invalid(format!(
                 "#{number} must be open against main in the batch repository"
             )));
         }
         Ok((pr, raw))
+    }
+
+    async fn read_pull(&self, number: u64) -> Result<(gate::Pr, Value)> {
+        let raw = self
+            .get(&self.repo_path(&format!("pulls/{number}")))
+            .await?;
+        let pr = gate::Pr::from_rest(&raw)
+            .map_err(redacted_gh_error("could not read batch pull request"))?;
+        Ok((pr, raw))
+    }
+
+    fn is_open_main(&self, pr: &gate::Pr, raw: &Value, number: u64) -> bool {
+        let full = self.settings.full(self.repo);
+        pr.number == number
+            && !pr.merged
+            && pr.state == "open"
+            && pr.base == "main"
+            && pr.head_is_on(&full)
+            && raw["base"]["repo"]["full_name"]
+                .as_str()
+                .is_some_and(|r| r.eq_ignore_ascii_case(&full))
     }
 
     async fn member_pr(&self, at: &MemberHead) -> Result<gate::Pr> {
@@ -256,13 +264,22 @@ impl<G: Gh> Service<'_, G> {
     }
 
     pub(super) async fn verify_draft(&self, batch: &Batch, tips: &[&str]) -> Result<gate::Pr> {
+        let pr = self.verify_batch_pull(batch, tips).await?;
+        if !pr.draft {
+            return Err(invalid(
+                "batch pull request must be a draft to change the batch",
+            ));
+        }
+        Ok(pr)
+    }
+
+    pub(super) async fn verify_batch_pull(&self, batch: &Batch, tips: &[&str]) -> Result<gate::Pr> {
         let (pr, raw) = self.pull(batch.draft()?).await?;
-        if !pr.draft
-            || pr.branch != batch.branch(self.repo)
+        if pr.branch != batch.branch(self.repo)
             || !tips.contains(&pr.head.as_str())
             || !self.trusted_author(&raw["user"])
         {
-            return Err(invalid("batch draft identity or head changed"));
+            return Err(invalid("batch pull request identity or head changed"));
         }
         Ok(pr)
     }
@@ -345,17 +362,22 @@ impl<G: Gh> Service<'_, G> {
             .iter()
             .find(|m| m.at == drop.member)
             .ok_or_else(|| invalid("pending sendback member is absent"))?;
-        let trees = self.bus.trees().await?;
-        if !self
-            .receipt(batch, &trees, None)
-            .await?
-            .is_some_and(|r| r.seq == drop.receipt_seq)
-        {
-            return Err(invalid("the batch receipt changed before the sendback"));
-        }
         let path = self.comments_path(member.pr);
         if !self.has_sendback(&path, &note.body).await? {
-            self.verify_sendback(batch, member, note).await?;
+            let trees = self.bus.trees().await?;
+            if !self
+                .drop_receipt(batch, &trees)
+                .await?
+                .is_some_and(|(r, _)| r.seq == drop.receipt_seq)
+            {
+                return Err(invalid("the batch receipt changed before the sendback"));
+            }
+            self.verify_draft(batch, &[&batch.tip]).await?;
+            self.verify_members(&batch.main, &batch.members, false)
+                .await?;
+            if !self.sendback_still_current(member, note).await? {
+                return Err(invalid("batch sendback head, branch or recipient changed"));
+            }
             self.guard(lock).await?;
             exec::write_json(
                 self.gh,
@@ -371,7 +393,19 @@ impl<G: Gh> Service<'_, G> {
                 return Err(invalid("batch sendback comment is not visible yet"));
             }
         }
-        self.verify_sendback(batch, member, note).await?;
+        // The trusted comment commits the drop. An implementor who has already
+        // advanced past it should not receive a second instruction at the old head.
+        let retained: Vec<_> = batch
+            .members
+            .iter()
+            .filter(|m| m.at != drop.member)
+            .cloned()
+            .collect();
+        self.verify_draft(batch, &[&batch.tip]).await?;
+        self.verify_members(&batch.main, &retained, false).await?;
+        if !self.sendback_still_current(member, note).await? {
+            return Ok(());
+        }
         self.guard(lock).await?;
         self.bus.send(note).await?;
         Ok(())
@@ -383,24 +417,25 @@ impl<G: Gh> Service<'_, G> {
         }))
     }
 
-    async fn verify_sendback(
+    async fn sendback_still_current(
         &self,
-        batch: &Batch,
         member: &Member,
         note: &hgl_ai_proto::Note,
-    ) -> Result<()> {
-        self.verify_draft(batch, &[&batch.tip]).await?;
-        self.verify_members(&batch.main, &batch.members, false)
-            .await?;
-        let pr = self.current_member(member).await?;
+    ) -> Result<bool> {
+        let (pr, raw) = self.read_pull(member.pr).await?;
+        if !self.is_open_main(&pr, &raw, member.pr)
+            || pr.draft
+            || pr.head != member.head
+            || note.branch.as_deref() != Some(pr.branch.as_str())
+        {
+            return Ok(false);
+        }
         let trees = self.bus.trees().await?;
         let implementor = state::current_implementor(&trees, self.repo, member.task);
-        if note.branch.as_deref() != Some(pr.branch.as_str())
-            || !implementor.is_some_and(|tree| tree.seat == note.recipient)
-        {
-            return Err(invalid("batch sendback recipient or branch changed"));
-        }
-        Ok(())
+        Ok(
+            state::pr_task(&trees, self.repo, &pr.branch, member.pr) == member.task
+                && implementor.is_some_and(|tree| tree.seat == note.recipient),
+        )
     }
 }
 

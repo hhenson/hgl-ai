@@ -78,24 +78,35 @@ pub struct Batch {
     pub dropped: Vec<MemberHead>,
     pub reviewer_families: Vec<Family>,
     requested: Vec<MemberHead>,
-    carry: Option<Carry>,
+    #[serde(default, alias = "carry")]
+    drop_source: Option<DropSource>,
     pending: Option<Drop>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Carry {
+struct DropSource {
+    // The original reviewed tip and member set also authorize later removals.
     tip: String,
     members: Vec<Member>,
     receipt_seq: u64,
+    #[serde(default)]
+    paths_proven: bool,
+    // Overlap with another dropped member is harmless once both are gone.
+    #[serde(default)]
+    overlaps: BTreeSet<u64>,
+    #[serde(default)]
+    remaining_clean: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Drop {
     tip: String,
     member: MemberHead,
-    carry: Option<Carry>,
+    #[serde(default, alias = "carry")]
+    source: Option<DropSource>,
     receipt_seq: u64,
     note: Note,
+    // A published note or a trusted comment whose member has since advanced.
     sent: bool,
 }
 
@@ -111,7 +122,14 @@ impl Batch {
 
     /// A disjoint-file proof is recorded. The receipt gate still requires green CI.
     pub fn carry_candidate(&self) -> bool {
-        self.carry.is_some()
+        self.drop_source.as_ref().is_some_and(|source| {
+            source.paths_proven
+                && source.remaining_clean
+                && self
+                    .members
+                    .iter()
+                    .all(|m| !source.overlaps.contains(&m.pr))
+        })
     }
 
     fn draft(&self) -> Result<u64> {
@@ -124,7 +142,7 @@ impl Batch {
         next.tip = drop.tip.clone();
         next.members.retain(|m| m.at != drop.member);
         next.dropped.push(drop.member.clone());
-        next.carry.clone_from(&drop.carry);
+        next.drop_source.clone_from(&drop.source);
         next.pending = None;
         next
     }
@@ -240,7 +258,7 @@ impl<G: Gh> Service<'_, G> {
                 draft_pr: None,
                 dropped: Vec::new(),
                 pending: None,
-                carry: None,
+                drop_source: None,
             }
         };
         let Some(lock) = lock else {
@@ -304,7 +322,19 @@ impl<G: Gh> Service<'_, G> {
             .cloned()
             .collect();
         let url = self.settings.clone_url_for(self.repo);
-        let git = Git::fetch(&url, &batch.main, &batch.members, self.gh.git_read_token()).await?;
+        if batch
+            .pending
+            .as_ref()
+            .is_some_and(|drop| &drop.member != member)
+        {
+            return Err(invalid("a different batch drop is pending"));
+        }
+        let inputs = if batch.pending.is_some() {
+            &retained
+        } else {
+            &batch.members
+        };
+        let git = Git::fetch(&url, &batch.main, inputs, self.gh.git_read_token()).await?;
         let (tip, integrated) = git.integrate(id, &batch.main, &retained).await?;
         if integrated != retained {
             return Err(invalid(
@@ -312,49 +342,40 @@ impl<G: Gh> Service<'_, G> {
             ));
         }
         let drop = if let Some(drop) = &batch.pending {
-            if &drop.member != member || drop.tip != tip {
-                return Err(invalid("a different batch drop is pending"));
+            if drop.tip != tip {
+                return Err(invalid("could not reproduce the pending drop tip"));
             }
             drop.clone()
         } else {
             self.verify_draft(&batch, &[&batch.tip]).await?;
             let trees = self.bus.trees().await?;
             let pr = self.current_member(removed).await?;
-            let receipt = self
-                .receipt(&batch, &trees, None)
+            let (receipt, mut source) = self
+                .drop_receipt(&batch, &trees)
                 .await?
-                .ok_or_else(|| invalid("no independent receipt covers the current batch"))?;
-            if !receipt
-                .value
-                .members
-                .iter()
-                .any(|m| m.pr == member.pr && m.verdict == Verdict::Findings)
-            {
+                .ok_or_else(|| invalid("no independent receipt covers this batch drop"))?;
+            if receipt.verdict(member) != Some(Verdict::Findings) {
                 return Err(invalid(
                     "the current batch receipt has no findings on this member",
                 ));
             }
             let tree = state::current_implementor(&trees, self.repo, removed.task)
                 .ok_or_else(|| invalid("no current implementor found for the batch member"))?;
-            let carry = if self
-                .disjoint(&git, &batch, removed, &retained, &tip)
-                .await?
-            {
-                Some(Carry {
-                    tip: batch.tip.clone(),
-                    members: batch.members.clone(),
-                    receipt_seq: receipt.seq,
-                })
-            } else {
-                None
-            };
+            if source.paths_proven {
+                source.paths_proven = self
+                    .prove_drop_paths(&git, &batch, removed, &retained, &tip, &mut source.overlaps)
+                    .await?;
+            }
+            source.remaining_clean = retained
+                .iter()
+                .all(|m| receipt.verdict(&m.at) == Some(Verdict::Clean));
             let heading = format!(
                 "[{}] Sent back: {}#{} at {}",
                 self.settings.controller_runtime, self.repo, member.pr, member.head,
             );
             let body = format!(
                 "{heading}\n\nBatch {id} (#{}), reviewed at `{}`. Fix the findings on this PR and send Ready for a focused single-PR re-review.\n",
-                draft, batch.tip,
+                draft, source.tip,
             );
             let mut note = Note::new(
                 self.settings.controller.clone(),
@@ -369,7 +390,7 @@ impl<G: Gh> Service<'_, G> {
             Drop {
                 tip,
                 member: member.clone(),
-                carry,
+                source: Some(source),
                 receipt_seq: receipt.seq,
                 note,
                 sent: false,
@@ -422,13 +443,14 @@ impl<G: Gh> Service<'_, G> {
         Ok(next)
     }
 
-    async fn disjoint(
+    async fn prove_drop_paths(
         &self,
         git: &Git,
         batch: &Batch,
         removed: &Member,
         retained: &[Member],
         new_tip: &str,
+        overlaps: &mut BTreeSet<u64>,
     ) -> Result<bool> {
         let dropped = git.member_changes(&batch.main, removed).await?.paths;
         let rules = self.settings.gate_rules(self.repo);
@@ -444,7 +466,7 @@ impl<G: Gh> Service<'_, G> {
         }
         for m in retained {
             if !dropped.is_disjoint(&git.member_changes(&batch.main, m).await?.paths) {
-                return Ok(false);
+                overlaps.insert(m.pr);
             }
         }
         let (old_tip, members) = git.integrate(batch.id, &batch.main, &batch.members).await?;

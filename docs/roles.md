@@ -135,10 +135,12 @@ Open decisions are issues in this repository.
   a batch has not formed.
   `gh batch drop REPO BATCH PR@HEAD` sends back a member with findings and
   rebuilds the draft. The returned member follows focused single-PR re-review.
-  Clean verdicts carry only when the dropped member shares no changed file
-  with a remaining member, touches no global path, and CI passes on the
-  rebuilt tip. Otherwise the reviewer re-reviews the rebuilt tip, focusing
-  on overlap. Batch landing is tracked in hgl-ai#201.
+  Further drops may use findings from the same receipt at each member's
+  exact head. Clean verdicts carry only when every remaining member has a
+  clean verdict, the dropped members share no changed file with any
+  remaining member, none touches a global path, and CI passes on the rebuilt
+  tip. Otherwise the reviewer re-reviews the rebuilt tip, focusing on overlap.
+  Batch landing is tracked in hgl-ai#201.
 - **ROLE-12 — Pins follow merges.** A merge in `hgl_spec`, `hgl_core` or
   `hgl-compiler` is followed by the wrapper pin update and a new `main` state.
 - **ROLE-13 — No scope creep.** A defect found on the way that the change does

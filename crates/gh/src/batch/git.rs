@@ -55,14 +55,27 @@ impl Git {
         main: &str,
         members: &[Member],
     ) -> Result<(String, Vec<Member>)> {
-        let path = self.0.path();
-        let mut tip = main.to_string();
-        let mut included: Vec<Member> = Vec::new();
-        let mut lines = 0u64;
+        let mut candidates: Vec<&Member> = Vec::new();
         for member in members {
-            if self.ancestor(&member.head, &tip).await? {
+            if self.ancestor(&member.head, main).await? {
                 continue;
             }
+            // Check all requested heads before merging. A skipped conflict can
+            // still be an ancestor of a later candidate.
+            for previous in &candidates {
+                if self.ancestor(&previous.head, &member.head).await?
+                    || self.ancestor(&member.head, &previous.head).await?
+                {
+                    return Err(invalid("a batch member contains another member's head"));
+                }
+            }
+            candidates.push(member);
+        }
+        let path = self.0.path();
+        let mut tip = main.to_string();
+        let mut included = Vec::new();
+        let mut lines = 0u64;
+        for member in candidates {
             let merged = run(
                 path,
                 &[
@@ -80,11 +93,6 @@ impl Git {
                 Some(1) => continue,
                 _ => return Err(invalid("could not merge batch member")),
             };
-            for previous in &included {
-                if self.ancestor(&previous.head, &member.head).await? {
-                    return Err(invalid("a batch member contains another member's head"));
-                }
-            }
             lines = lines.saturating_add(self.member_changes(main, member).await?.lines);
             if lines > 1_500 {
                 return Err(invalid("batch exceeds 1,500 changed lines"));

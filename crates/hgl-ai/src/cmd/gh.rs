@@ -60,8 +60,6 @@ enum Cmd {
     Batch {
         #[arg(long, global = true)]
         dry_run: bool,
-        #[arg(long, global = true)]
-        json: bool,
         #[command(subcommand)]
         cmd: BatchCmd,
     },
@@ -118,6 +116,35 @@ enum BatchCmd {
         #[arg(value_name = "PR@HEAD")]
         member: batch::MemberHead,
     },
+}
+
+impl BatchCmd {
+    async fn run<G: hgl_ai_gh::exec::Gh>(
+        self,
+        gh: &G,
+        s: &Settings,
+        bus: &Bus,
+        dry_run: bool,
+    ) -> anyhow::Result<(String, batch::Batch)> {
+        match self {
+            Self::Open { repo, members } => {
+                let batch = batch::open(gh, s, bus, &repo, members, dry_run)
+                    .await
+                    .map_err(batch_error)?;
+                Ok((repo, batch))
+            }
+            Self::Drop {
+                repo,
+                batch,
+                member,
+            } => {
+                let batch = batch::drop(gh, s, bus, &repo, batch, &member, dry_run)
+                    .await
+                    .map_err(batch_error)?;
+                Ok((repo, batch))
+            }
+        }
+    }
 }
 
 #[derive(clap::Subcommand)]
@@ -717,35 +744,25 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             crossing::run(ctx, &cfg, &s, &gh, crossing::Operation::Once(a)).await
         }
         Cmd::Land(a) => crossing::run(ctx, &cfg, &s, &gh, crossing::Operation::Land(a)).await,
-        Cmd::Batch { dry_run, json, cmd } => {
+        Cmd::Batch { dry_run, cmd } => {
             let me = std::env::var("HGL_AI_SEAT").ok();
             if !dry_run && me.as_deref() != Some(s.controller.as_str()) {
                 return Err(NotReady("batch writes require the controller seat".into()).into());
             }
             let bus = Bus::connect(&cfg).await?;
-            let (repo, result) = match cmd {
-                BatchCmd::Open { repo, members } => {
-                    let result = batch::open(&gh, &s, &bus, &repo, members, dry_run).await;
-                    (repo, result)
-                }
-                BatchCmd::Drop {
-                    repo,
-                    batch,
-                    member,
-                } => {
-                    let result = batch::drop(&gh, &s, &bus, &repo, batch, &member, dry_run).await;
-                    (repo, result)
-                }
-            };
-            let batch = result.map_err(batch_error)?;
-            if json {
+            let (repo, batch) = if dry_run {
+                cmd.run(&ReadOnly(gh), &s, &bus, true).await
+            } else {
+                cmd.run(&gh, &s, &bus, false).await
+            }?;
+            if ctx.json {
                 println!(
                     "{}",
                     serde_json::json!({
                         "dry_run": dry_run, "batch": batch.id, "repo": repo,
                         "main": batch.main, "tip": batch.tip, "members": batch.members,
                         "draft_pr": batch.draft_pr, "omitted": batch.omitted,
-                    "carry_candidate": batch.carry_candidate(),
+                        "carry_candidate": batch.carry_candidate(),
                         "reviewer_families": batch.reviewer_families,
                     })
                 );
@@ -768,7 +785,7 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     if batch.carry_candidate() {
                         println!("clean verdicts can carry after CI passes on this tip");
                     } else {
-                        println!("the rebuilt tip requires a fresh review");
+                        println!("a fresh review or another drop is required for this tip");
                     }
                 }
                 let families = batch
@@ -1045,6 +1062,49 @@ fn formula(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_inherits_global_json_and_dry_run_reaches_subcommand() {
+        use clap::Parser;
+        let member = format!("1@{}", "a".repeat(40));
+        for args in [
+            vec![
+                "test",
+                "--json",
+                "gh",
+                "batch",
+                "--dry-run",
+                "drop",
+                "hgl-ai",
+                "1",
+                &member,
+            ],
+            vec![
+                "test",
+                "gh",
+                "batch",
+                "drop",
+                "hgl-ai",
+                "1",
+                &member,
+                "--json",
+                "--dry-run",
+            ],
+        ] {
+            let parsed = crate::Cli::try_parse_from(args).unwrap();
+            assert!(parsed.json);
+            let crate::Command::Gh(args) = parsed.command else {
+                panic!("expected a GitHub command")
+            };
+            assert!(matches!(
+                *args.cmd,
+                Cmd::Batch {
+                    dry_run: true,
+                    cmd: BatchCmd::Drop { .. }
+                }
+            ));
+        }
+    }
 
     #[test]
     fn wrapped_hub_disconnect_maps_to_exit_ten() {

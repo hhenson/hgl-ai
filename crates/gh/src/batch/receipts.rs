@@ -3,11 +3,25 @@ use hgl_ai_proto::{BatchReviewReceipt, HostRecord, Seat, TreeRecord, Verdict};
 
 use crate::{Result, Settings, exec::Gh, state};
 
-use super::{Batch, Carry, Member, MemberHead, Service, read, validate_repo};
+use super::{Batch, DropSource, Member, MemberHead, Service, read, validate_repo};
 
 pub(super) struct Receipt {
     pub seq: u64,
     pub value: BatchReviewReceipt,
+}
+
+impl Receipt {
+    pub fn verdict(&self, member: &MemberHead) -> Option<Verdict> {
+        member_verdict(&self.value, member)
+    }
+}
+
+fn member_verdict(receipt: &BatchReviewReceipt, member: &MemberHead) -> Option<Verdict> {
+    receipt
+        .members
+        .iter()
+        .find(|m| m.pr == member.pr && m.head == member.head)
+        .map(|m| m.verdict)
 }
 
 /// A review applicable to the current batch. A carried review exposes only the
@@ -25,22 +39,41 @@ impl Review {
 
     pub fn verdict(&self, member: &MemberHead) -> Option<Verdict> {
         self.members.iter().find(|m| m.at == *member)?;
-        let verdict = self
-            .receipt
-            .members
-            .iter()
-            .find(|m| m.pr == member.pr && m.head == member.head)?
-            .verdict;
-        (!self.carried || verdict == Verdict::Clean).then_some(verdict)
+        member_verdict(&self.receipt, member)
     }
 }
 
 impl<G: Gh> Service<'_, G> {
+    pub(super) async fn drop_receipt(
+        &self,
+        batch: &Batch,
+        trees: &[TreeRecord],
+    ) -> Result<Option<(Receipt, DropSource)>> {
+        if let Some(receipt) = self.receipt(batch, trees, None).await? {
+            let source = DropSource {
+                tip: batch.tip.clone(),
+                members: batch.members.clone(),
+                receipt_seq: receipt.seq,
+                paths_proven: true,
+                overlaps: Default::default(),
+                remaining_clean: false,
+            };
+            return Ok(Some((receipt, source)));
+        }
+        let Some(source) = &batch.drop_source else {
+            return Ok(None);
+        };
+        Ok(self
+            .receipt(batch, trees, Some(source))
+            .await?
+            .map(|r| (r, source.clone())))
+    }
+
     pub(super) async fn receipt(
         &self,
         batch: &Batch,
         trees: &[TreeRecord],
-        carry: Option<&Carry>,
+        source: Option<&DropSource>,
     ) -> Result<Option<Receipt>> {
         let draft = batch.draft()?;
         let seats = [
@@ -53,7 +86,10 @@ impl<G: Gh> Service<'_, G> {
             &seats[..]
         };
         let hosts = self.bus.hosts().await?;
-        let (tip, members, mut from) = carry
+        if source.is_some_and(|s| !batch.members.iter().all(|m| s.members.contains(m))) {
+            return Ok(None);
+        }
+        let (tip, members, mut from) = source
             .map_or((batch.tip.as_str(), batch.members.as_slice(), 1), |c| {
                 (c.tip.as_str(), c.members.as_slice(), c.receipt_seq)
             });
@@ -61,7 +97,7 @@ impl<G: Gh> Service<'_, G> {
         loop {
             let (notes, last) = self.bus.read_page(seats, from, 1000).await?;
             for note in notes {
-                if carry.is_some_and(|c| c.receipt_seq != note.seq) {
+                if source.is_some_and(|c| c.receipt_seq != note.seq) {
                     return Ok(found);
                 }
                 if let Some(value) = state::routed_batch_receipt(&note.note, draft)
@@ -74,7 +110,7 @@ impl<G: Gh> Service<'_, G> {
                 }
             }
             let Some(last) = last else { return Ok(found) };
-            if carry.is_some() {
+            if source.is_some() {
                 return Ok(found);
             }
             from = last + 1;
@@ -133,18 +169,23 @@ pub async fn review<G: Gh>(
     let trees = bus.trees().await?;
     let (receipt, carried) = if let Some(r) = service.receipt(&batch, &trees, None).await? {
         (r, false)
-    } else if let Some(carry) = &batch.carry
+    } else if batch.carry_candidate()
+        && let Some(source) = &batch.drop_source
         && service.green(tip).await?
-        && let Some(r) = service.receipt(&batch, &trees, Some(carry)).await?
+        && let Some(r) = service.receipt(&batch, &trees, Some(source)).await?
+        && batch
+            .members
+            .iter()
+            .all(|m| r.verdict(&m.at) == Some(Verdict::Clean))
     {
         (r, true)
     } else {
         return Ok(None);
     };
-    service.verify_draft(&batch, &[tip]).await?;
     service
         .verify_members(&batch.main, &batch.members, false)
         .await?;
+    service.verify_batch_pull(&batch, &[tip]).await?;
     if read(bus, repo, id).await? != batch {
         return Ok(None);
     }
