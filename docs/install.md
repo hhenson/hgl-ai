@@ -279,7 +279,9 @@ On Linux, the first install over a bridge without handover support restarts it
 normally. Later installs alternate between `hgl-ai-bridge.service` and
 `hgl-ai-bridge-next.service`. The replacement starts in its own service cgroup,
 signals readiness after connecting to the hub, and waits for the seat leases.
-SIGHUP tells the old bridge to stop taking work. It
+If startup fails, the incumbent stays selected and the install can be retried.
+The installer disables automatic restarts for the retiring unit before asking
+it to drain with SIGHUP. The old bridge
 hands back unacknowledged notes and releases each seat as soon as that seat's
 turn finishes. Once all seats are released, the old service exits cleanly.
 `hgl-ai bridge status`, `hgl-ai hosts`, `hgl-ai doctor`, and telemetry show the
