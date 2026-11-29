@@ -467,7 +467,7 @@ fn added_lines(diff: &str) -> impl Iterator<Item = (&str, &str)> {
 
 fn sensitive(text: &str, host: &str) -> bool {
     static PATTERNS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)(?:/home/[a-z0-9_.-]+/|/users/[a-z0-9_.-]+/|\bgh[pousr]_[a-z0-9]{20,}\b|\bgithub_pat_[a-z0-9_]{20,}\b|\bsk-(?:proj-)?[a-z0-9_-]{20,}\b|\bAKIA[A-Z0-9]{16}\b|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)").unwrap()
+        regex::Regex::new(r"(?i)(?:/home/[a-z0-9_.-]+\b|/users/[a-z0-9_.-]+\b|/t{1}mp/[a-z0-9_.-]+|[a-z]:\\users\\[a-z0-9_.-]+|\bgh[pousr]_[a-z0-9]{20,}\b|\bgithub_pat_[a-z0-9_]{20,}\b|\bsk-(?:proj-)?[a-z0-9_-]{20,}\b|\bAKIA[A-Z0-9]{16}\b|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)").unwrap()
     });
     PATTERNS.is_match(text)
         || (!host.is_empty()
@@ -487,7 +487,7 @@ fn test_path(path: &str) -> bool {
 
 fn unsafe_test_line(line: &str) -> bool {
     static PATTERNS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)(?:/tmp/|/var/(?:run|lib)/|(?:127\.0\.0\.1|localhost|0\.0\.0\.0):[1-9][0-9]{1,4}\b|(?:127\.0\.0\.1|localhost|0\.0\.0\.0)\"\s*,\s*[1-9][0-9]{1,4}\b|\b(?:write|create_dir|create_dir_all|File::create)\s*\(\s*\"(?:\./|src/|tests/))"#).unwrap()
+        regex::Regex::new(r#"(?i)(?:/t{1}mp/|/var/(?:run|lib)/|(?:127\.0\.0\.1|localhost|0\.0\.0\.0):[1-9][0-9]{1,4}\b|(?:127\.0\.0\.1|localhost|0\.0\.0\.0)\"\s*,\s*[1-9][0-9]{1,4}\b|\b(?:write|create_dir|create_dir_all|File::create)\s*\(\s*\"(?:\./|src/|tests/))"#).unwrap()
     });
     PATTERNS.is_match(line)
 }

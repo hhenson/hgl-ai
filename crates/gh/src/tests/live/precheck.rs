@@ -70,20 +70,33 @@ async fn sensitive_pr_text_is_reported_without_echoing_it() {
     let mut s = settings();
     s.owner = "owner".into();
     s.repos = vec!["alpha".into()];
-    let mut pull: serde_json::Value = serde_json::from_str(&fixture("pr-open.json")).unwrap();
     let secret = format!("ghp_{}", "a".repeat(36));
-    pull["title"] = secret.as_str().into();
+    let main = "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}";
+    for field in ["title", "body", "branch"] {
+        let mut pull: serde_json::Value = serde_json::from_str(&fixture("pr-open.json")).unwrap();
+        if field == "branch" {
+            pull["head"]["ref"] = secret.as_str().into();
+        } else {
+            pull[field] = secret.as_str().into();
+        }
+        let gh = FakeGh::default()
+            .on("Accept: application/vnd.github.v3.diff", "")
+            .on("issues/7/comments", "[]")
+            .on("git/ref/heads/main", main)
+            .on("pulls/7", &pull.to_string());
+        let result = crate::precheck::evaluate(&gh, &s, &b, "alpha", 7, HEAD)
+            .await
+            .unwrap();
+        assert_eq!(result.findings[0].rule, "PC-4");
+        assert!(!serde_json::to_string(&result).unwrap().contains(&secret));
+    }
     let gh = FakeGh::default()
-        .on("Accept: application/vnd.github.v3.diff", "")
+        .fail("Accept: application/vnd.github.v3.diff", &secret)
         .on("issues/7/comments", "[]")
-        .on(
-            "git/ref/heads/main",
-            "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}",
-        )
-        .on("pulls/7", &pull.to_string());
-    let result = crate::precheck::evaluate(&gh, &s, &b, "alpha", 7, HEAD)
+        .on("git/ref/heads/main", main)
+        .on("pulls/7", &fixture("pr-open.json"));
+    let error = crate::precheck::evaluate(&gh, &s, &b, "alpha", 7, HEAD)
         .await
-        .unwrap();
-    assert_eq!(result.findings[0].rule, "PC-4");
-    assert!(!serde_json::to_string(&result).unwrap().contains(&secret));
+        .unwrap_err();
+    assert!(!error.to_string().contains(&secret));
 }
