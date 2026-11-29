@@ -2208,13 +2208,17 @@ impl crate::exec::Gh for WriteRefused {
 }
 
 /// r5 at 7c22d907 on #252 (finding 2, the last path): A passes the gate, the intent is
-/// replaced by B's during the merge request, GitHub shows B merged, and the merged
-/// record's write is refused. PARTIAL names B, not approved. The control, no replacement:
-/// PARTIAL at A, approved.
+/// replaced by B's during the merge request, GitHub shows B merged as MERGE, and writes
+/// are refused from the read back on. B's merge is never named with A's approval. A's
+/// request reported merged: under the fence (part c) the foreign write stops the landing
+/// at the read back, before GitHub's answer is used: PARTIAL at A, no merge commit,
+/// approved (A's own merge). A's request refused (HTTP 405), the read back showing B merged
+/// and the merged write refused (r5's case): PARTIAL naming B, not approved. The control, no
+/// replacement: PARTIAL at A with MERGE, approved.
 #[tokio::test]
 async fn a_refused_merged_write_after_a_replaced_intent_is_not_approved() {
     let other = "b".repeat(40);
-    for replaced in [true, false] {
+    for (replaced, refused) in [(true, false), (true, true), (false, false)] {
         let Some(h) = hub() else { return };
         let b = bus(&h).await;
         authored_and_reviewed(&b).await;
@@ -2226,28 +2230,70 @@ async fn a_refused_merged_write_after_a_replaced_intent_is_not_approved() {
         } else {
             fixture("pr-merged.json")
         };
+        let gh = merge_once_gh(|g| g.once("pulls/7", &shown));
+        if refused {
+            put_first(
+                &gh,
+                FakeGh::default().fail(
+                    "pulls/7/merge-async",
+                    "gh: Pull Request is not mergeable (HTTP 405)",
+                ),
+            );
+        }
         let gh = WriteRefused {
-            gh: merge_once_gh(|g| g.once("pulls/7", &shown)),
+            gh,
             bus: bus(&h).await,
             url: h.url.clone(),
             other: replaced.then(|| other.clone()),
             step: Default::default(),
         };
-        let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default())
-            .await
-            .unwrap();
-        assert_eq!(
-            gh.step.load(std::sync::atomic::Ordering::SeqCst),
-            2,
-            "the race ran"
+        let r = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &land::LandOpts::default()).await;
+        let case = format!("replaced {replaced}, refused {refused}: {r:?}");
+        assert!(
+            gh.step.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "{case}"
         );
-        let want = if replaced { other.as_str() } else { HEAD };
-        assert_eq!(
-            (l.outcome.kind(), l.outcome.head(), l.outcome.merge_commit()),
-            (crate::gate::Kind::Partial, want, Some(MERGE)),
-            "replaced {replaced}: {}",
-            l.outcome.line
-        );
-        assert_eq!(l.outcome.approved(), !replaced, "{}", l.outcome.line);
+        match (replaced, refused) {
+            (true, true) => {
+                let o = &r.as_ref().unwrap().outcome;
+                assert_eq!(
+                    (o.kind(), o.head(), o.merge_commit(), o.approved()),
+                    (
+                        crate::gate::Kind::Partial,
+                        other.as_str(),
+                        Some(MERGE),
+                        false
+                    ),
+                    "{case}"
+                );
+            }
+            (true, false) => {
+                let o = &r.as_ref().unwrap().outcome;
+                assert_eq!(
+                    (o.kind(), o.head(), o.merge_commit(), o.approved()),
+                    (crate::gate::Kind::Partial, HEAD, None, true),
+                    "{case}"
+                );
+            }
+            (false, _) => {
+                let o = &r.as_ref().unwrap().outcome;
+                assert_eq!(
+                    (o.kind(), o.head(), o.merge_commit(), o.approved()),
+                    (crate::gate::Kind::Partial, HEAD, Some(MERGE), true),
+                    "{case}"
+                );
+            }
+        }
+        if replaced {
+            let rec = crate::progress::read(&b, "alpha", 7)
+                .await
+                .unwrap()
+                .expect("B's record kept");
+            assert_eq!(
+                (rec.head.as_str(), rec.merge()),
+                (other.as_str(), None),
+                "{case}"
+            );
+        }
     }
 }
