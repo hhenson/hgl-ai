@@ -918,3 +918,98 @@ async fn failed_car_removal_resumes_after_comment() {
     assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
     lock.release().await;
 }
+
+#[tokio::test]
+async fn dry_run_predicts_three_car_train_without_writes() {
+    let Some(h) = hub() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| -> String {
+        let o = Command::new("git")
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dir.path().join("none"))
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap().trim().into()
+    };
+    git(&["init", "-q", "--template=", "-b", "main"]);
+    std::fs::write(dir.path().join("shared"), "base\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    git(&["switch", "-qc", "one"]);
+    std::fs::write(dir.path().join("shared"), "one\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "one"]);
+    let one = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "main"]);
+    git(&["switch", "-qc", "two"]);
+    std::fs::write(dir.path().join("shared"), "two\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "two"]);
+    let two = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "main"]);
+    git(&["switch", "-qc", "three"]);
+    std::fs::write(dir.path().join("three"), "three").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "three"]);
+    let three = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "main"]);
+    std::fs::write(dir.path().join("main"), "main").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "main"]);
+    let main = git(&["rev-parse", "HEAD"]);
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos.push("alpha".into());
+    let pr = |n: u64, head: &str| {
+        serde_json::json!({"number":n,"state":"open","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string()
+    };
+    let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
+    let gh = FakeGh::default()
+        .on("pulls/1", &pr(1, &one))
+        .on("pulls/2", &pr(2, &two))
+        .on("pulls/3", &pr(3, &three))
+        .on("git/ref/heads/main", &main_json);
+    let lock = LandLock::acquire(&b, "alpha", "setup", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    for (pr, head) in [(1, one), (2, two), (3, three)] {
+        snap.train.cars.push(train::Car {
+            pr,
+            own: head.clone(),
+            head,
+            ready_at: "20261129T000000Z".into(),
+            ahead: None,
+            merge: None,
+            asked: None,
+            asked_at: None,
+            review_asked: None,
+            rebuild: false,
+            unproven: false,
+            tool_merges: vec![],
+        });
+    }
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    lock.release().await;
+    let before = b.state_get("train.alpha").await.unwrap().unwrap();
+    let lines = train::step(&gh, &s, &b, "alpha", dir.path().to_str().unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        lines,
+        [
+            "#1: would make clean merge",
+            "#2: would send merge-only request",
+            "#3: waiting for car ahead"
+        ]
+    );
+    assert_eq!(
+        b.state_get("train.alpha").await.unwrap().unwrap().revision,
+        before.revision
+    );
+    assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
+}

@@ -1427,12 +1427,20 @@ pub async fn step<G: crate::exec::Gh>(
             };
             cars.push((car.pr, head));
         }
-        for (pr, prediction) in history::predict_chain(url, &main, &cars).await? {
+        let predictions = history::predict_chain(url, &main, &cars).await?;
+        let blocked = matches!(predictions.last(), Some((_, history::Prediction::Conflict)));
+        let done = predictions.len();
+        for (pr, prediction) in predictions {
             lines.push(match prediction {
                 history::Prediction::Contained => format!("#{pr}: built"),
                 history::Prediction::Clean(_) => format!("#{pr}: would make clean merge"),
                 history::Prediction::Conflict => format!("#{pr}: would send merge-only request"),
             });
+        }
+        if blocked {
+            for (pr, _) in &cars[done..] {
+                lines.push(format!("#{pr}: waiting for car ahead"));
+            }
         }
         return Ok(lines);
     }
@@ -1574,17 +1582,11 @@ pub async fn status<G: crate::exec::Gh>(
     if let Some(pending) = snapshot.train.pending {
         lines.push(format!("pending {:?} for #{}", pending.op, pending.pr));
     }
+    let mut opts = crate::land::LandOpts::default();
+    opts.gate.by = crate::intent::Lander::Coordinator;
     for car in snapshot.train.cars {
-        let result = crate::land::plan(
-            gh,
-            settings,
-            Some(bus),
-            repo,
-            car.pr,
-            &car.head,
-            &crate::land::LandOpts::default(),
-        )
-        .await?;
+        let result =
+            crate::land::plan(gh, settings, Some(bus), repo, car.pr, &car.head, &opts).await?;
         lines.push(format!(
             "#{}{}{}: {}",
             car.pr,
