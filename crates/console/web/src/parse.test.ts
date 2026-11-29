@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { age, parseBacklog, parseLanded, parsePrs, parseTasks, parseTrees, relative, span, stage, when } from "./parse";
+import { age, parseBacklog, parseLanded, realStamp, parsePrs, parseTasks, parseTrees, relative, span, stage, when } from "./parse";
 import { runOut, severity, windowMinutes } from "./tables";
 
 describe("parsers", () => {
@@ -41,16 +41,24 @@ describe("parsers", () => {
   });
 
   it("reads landings newest first and tasks by issue", () => {
-    const l = parseLanded("20261127T040000Z alpha #5 0123abcd\n20261128T010000Z beta #9 abcdef01\n");
+    const l = parseLanded("20261127T040000Z alpha #5 0123abcd\n20261128T010000Z beta #9 abcdef01\n", ["alpha", "beta"]);
     expect(l.map((x) => [x.repo, x.pr, x.sha])).toEqual([["beta", "#9", "abcdef01"], ["alpha", "#5", "0123abcd"]]);
     // Only the four documented fields: a fifth (a title, a path) is never kept, and a line
     // without them is skipped (r5 on #230).
     const odd = parseLanded(
       "20261127T040000Z alpha #5 0123abcd Bluebird title /home/bluebird\n" +
         "not a landing at all\n20261127T040000Z alpha 5 0123abcd\n20261127T040000Z alpha #6 /home/bluebird\n" +
-        "yesterday alpha #7 0123abcd\n20261127T040000Z ../x #8 0123abcd\n",
+        "yesterday alpha #7 0123abcd\n20261127T040000Z ../x #8 0123abcd\n" +
+        // Not a configured repository, no pull request 0, no February 31 or hour 24 (#232).
+        "20261127T040000Z .. #5 0123abcd\n20261127T040000Z . #5 0123abcd\n20261127T040000Z gamma #5 0123abcd\n" +
+        "20261127T040000Z alpha #0 0123abcd\n20261127T040000Z alpha #05 0123abcd\n" +
+        "20260231T040000Z alpha #5 0123abcd\n20261127T240000Z alpha #5 0123abcd\n20261127T046000Z alpha #5 0123abcd\n",
+      ["alpha", "beta"],
     );
     expect(odd).toEqual([{ at: "20261127T040000Z", repo: "alpha", pr: "#5", sha: "0123abcd", line: "20261127T040000Z alpha #5 0123abcd" }]);
+    // No repositories known yet: no landings.
+    expect(parseLanded("20261127T040000Z alpha #5 0123abcd\n", [])).toEqual([]);
+    expect([realStamp("20240229T235959Z"), realStamp("20250229T000000Z"), realStamp("20261131T000000Z")]).toEqual([true, false, false]);
     const text = "alpha\t7\tsendback\tcontroller\tw1\t20261128T000000Z\nnot a line\n# tree\tshort\n";
     const t = parseTasks(text);
     expect(t.get("alpha#7")).toEqual({ kind: "sendback", sender: "controller", recipient: "w1", at: "20261128T000000Z" });
@@ -109,6 +117,13 @@ describe("parsers", () => {
     expect(over.text).toContain("runs out");
     // Just under 80, unrounded: 79.6 is ok, though it would show as 80.
     expect(runOut(15.92, now + 0.8 * week, "week", now, now)).toMatchObject({ level: "ok", projected: 80 });
+    // Reaching 100% at the reset itself is not out (#232): 5.2% 15m 36s into a 5h window
+    // projects to 100.00000000000001 in floating point, and runs out exactly at the reset.
+    const atReset = runOut(5.2, now + 5 * H - 936_000, "5h", now, now);
+    expect(atReset).toMatchObject({ level: "watch", projected: 100, outAt: null, text: "on pace for 100% by the reset" });
+    expect(severity(5.2, atReset.level)).toBe("warn");
+    // A second less into the window, a faster rate: out before the reset.
+    expect(runOut(5.2, now + 5 * H - 935_000, "5h", now, now)).toMatchObject({ level: "out", projected: 100.2 });
     // The record's own time counts, not the page's: observed an hour ago.
     expect(runOut(30, now + 3 * H, "5h", now - H, now).outAt).toBe(now - H + (70 / 30) * H);
     expect(runOut(100, now + H, "5h", now, now).level).toBe("out");

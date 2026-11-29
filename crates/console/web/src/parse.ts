@@ -132,19 +132,38 @@ export interface Landing {
   line: string;
 }
 
+/** A `YYYYMMDDTHHMMSSZ` stamp that is a real UTC time (no February 31, no hour 24). */
+export function realStamp(at: string): boolean {
+  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(at);
+  if (!m) return false;
+  const [y, mo, d, h, mi, se] = m.slice(1).map(Number);
+  const t = new Date(Date.UTC(y, mo - 1, d, h, mi, se));
+  return (
+    t.getUTCFullYear() === y &&
+    t.getUTCMonth() === mo - 1 &&
+    t.getUTCDate() === d &&
+    t.getUTCHours() === h &&
+    t.getUTCMinutes() === mi &&
+    t.getUTCSeconds() === se
+  );
+}
+
 /** `HGL_STATE/landed.log`, newest first: `<UTC> <repo> #<pr> <merge sha>`. Only those four
- *  fields are read, each checked; anything after them (a title, a path) is never kept, and
- *  a line that does not have them is skipped. `line` is the four fields again. */
-export function parseLanded(text: string): Landing[] {
+ *  fields are read, each checked: a real UTC time, one of `repos` (`[github] repos`), a pull
+ *  request number from 1, a hex sha. Anything after them (a title, a path) is never kept, and
+ *  a line that fails a check is skipped, so it never counts toward the newest shown. `line` is
+ *  the four fields again. */
+export function parseLanded(text: string, repos: readonly string[]): Landing[] {
+  const known = new Set(repos);
   const out: Landing[] = [];
   for (const raw of text.split("\n")) {
     const w = raw.trim().split(/\s+/);
     if (w.length < 4) continue;
     const [at, repo, pr, sha] = w;
     if (
-      !/^\d{8}T\d{6}Z$/.test(at) ||
-      !/^[A-Za-z0-9_.-]+$/.test(repo) ||
-      !/^#\d+$/.test(pr) ||
+      !realStamp(at) ||
+      !known.has(repo) ||
+      !/^#[1-9]\d{0,9}$/.test(pr) ||
       !/^[0-9a-f]{7,64}$/.test(sha)
     )
       continue;

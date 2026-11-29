@@ -10,6 +10,8 @@ export interface Session {
   hosts_ttl_secs: number;
   /** `[github] owner`: the page links issues and pull requests there. */
   github_owner?: string;
+  /** `[github] repos`: the page shows a landing only of one of these. */
+  github_repos?: string[];
 }
 
 async function get<T>(path: string): Promise<T> {

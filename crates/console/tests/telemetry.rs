@@ -53,7 +53,7 @@ async fn the_page_and_its_files_are_the_consoles_own() {
         .issue("viewer", hgl_ai_install::users::Role::Viewer, false)
         .unwrap();
     write_secret(&cred, &text);
-    let (_p, _h, base) = console(Some(&cred)).await;
+    let (_p, h, base) = console(Some(&cred)).await;
 
     // Signed out: the page sends the browser to sign in; the API says 401.
     let mut anon = Browser::new(&base);
@@ -148,6 +148,11 @@ async fn the_page_and_its_files_are_the_consoles_own() {
     assert_eq!(s["stale_after_secs"], 3 * 86_400, "[limits] stale_after");
     assert_eq!(s["hosts_ttl_secs"], 120);
     assert_eq!(s["github_owner"], "hhenson", "[github] owner");
+    assert_eq!(
+        s["github_repos"],
+        serde_json::json!(h.cfg.github.repos),
+        "[github] repos"
+    );
 
     // The viewer credential, for this signed-in page only, never cached.
     let r = b.get("/api/viewer").await;

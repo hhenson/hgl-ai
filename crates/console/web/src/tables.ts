@@ -264,11 +264,13 @@ export function runOut(usedPct: number, resetsMs: number | null, window: string,
   const elapsed = winMs - (resetsMs - observedMs);
   if (elapsed < winMs / 20) return { level: "unknown", projected: null, outAt: null, text: "too early in the window to judge" };
   const rate = usedPct / elapsed;
-  // Decided on the projection as it is; rounded only to show (100.45 is over, and shows so).
   const exact = usedPct + rate * Math.max(0, resetsMs - observedMs);
-  const projected = exact > 100 && Math.round(exact) <= 100 ? Math.ceil(exact * 10) / 10 : Math.round(exact);
-  if (rate > 0 && exact > 100) {
-    const outAt = observedMs + (100 - usedPct) / rate;
+  // Out only if it runs out before the reset, to the millisecond: reaching 100 % at the
+  // reset itself is not out, though floating point may put the projection a hair over
+  // 100 (r5 on #230). Decided before rounding: 100.45 % is over, and shows so.
+  const outAt = rate > 0 ? observedMs + (100 - usedPct) / rate : null;
+  if (outAt !== null && Math.round(outAt) < resetsMs) {
+    const projected = Math.round(exact) <= 100 ? Math.ceil(exact * 10) / 10 : Math.round(exact);
     const left = outAt - now;
     return {
       level: "out",
@@ -277,6 +279,7 @@ export function runOut(usedPct: number, resetsMs: number | null, window: string,
       text: `on pace for ${projected}%: runs out ${left > 0 ? `in about ${span(left / 60000)}` : "about now"}, ${span((resetsMs - outAt) / 60000)} before the reset`,
     };
   }
+  const projected = Math.round(exact);
   return { level: exact >= 80 ? "watch" : "ok", projected, outAt: null, text: `on pace for ${projected}% by the reset` };
 }
 
@@ -305,6 +308,9 @@ export interface Context {
   hostsAt?: Map<string, number>;
   /** `[github] owner`, for links (from the console's API). */
   githubOwner?: string;
+  /** `[github] repos` (from the console's API): a landing of another is no row; none are
+   *  shown while these are not known. */
+  githubRepos?: readonly string[];
 }
 
 /** Runs and landings shown; burndown days per repository. */
@@ -476,7 +482,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   }
 
   const seen = new Map<string, number>();
-  const landed = parseLanded(state("landed.log"));
+  const landed = parseLanded(state("landed.log"), ctx.githubRepos ?? []);
   out.landings = landed
     .slice(0, LANDINGS_MAX)
     .map((l, i) => {
