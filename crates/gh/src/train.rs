@@ -910,6 +910,7 @@ pub async fn adopt_author<G: crate::exec::Gh>(
     {
         return Ok(false);
     }
+    // TODO(hgl-ai#141): accept Ready notes once ordinary sender identity is authenticated.
     // A Ready comment has already been filtered to configured note authors by the
     // coordinator batch. Refuse old or ambiguous Ready evidence.
     let ready = info.ready_at.as_deref().and_then(parse_time);
@@ -944,6 +945,21 @@ pub async fn adopt_author<G: crate::exec::Gh>(
     Ok(true)
 }
 
+/// Fail closed if a landing record exists or cannot be read. The caller holds the
+/// same repository lock used by landing while this check and removal run.
+pub(crate) async fn check_removal(bus: &Bus, repo: &str, pr: u64, lock: &LandLock) -> Result<()> {
+    lock.confirm("train landing-record check").await?;
+    if crate::intent::record_exists(bus, repo, pr)
+        .await
+        .unwrap_or(true)
+    {
+        return Err(Error::Invalid(
+            "train car has a landing record or its state is unavailable".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn following_summary(cars: &[Car]) -> String {
     if cars.is_empty() {
         return "none".into();
@@ -960,7 +976,7 @@ fn following_summary(cars: &[Car]) -> String {
     text
 }
 
-/// Record a failed non-front car leaving. The generic reason avoids echoing untrusted
+/// Record a failed car leaving. The generic reason avoids echoing untrusted
 /// check names, titles or log text into a comment or a bus note.
 #[allow(clippy::too_many_arguments)]
 pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
@@ -979,17 +995,13 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
     }
-    if index == 0 {
-        return Err(Error::Invalid(
-            "front car cannot leave until its landing state is checked".into(),
-        ));
-    }
     let car = snapshot
         .train
         .cars
         .get(index)
         .cloned()
         .ok_or_else(|| Error::Invalid("train car missing".into()))?;
+    check_removal(bus, repo, car.pr, lock).await?;
     hgl_ai_proto::check_head(&car.head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     let first = format!(
         "[{}] Train: {}#{} at {} gate blocked",
@@ -1113,6 +1125,7 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
             .notes[0],
     )
     .await?;
+    check_removal(bus, repo, car.pr, lock).await?;
     snapshot.train.cars.remove(index);
     for following in &mut snapshot.train.cars[index..] {
         following.rebuild = true;
@@ -1127,8 +1140,7 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
     Ok(())
 }
 
-/// Remove a non-front car that became draft, closed or merged. The front is left
-/// alone until the landing-record interface can prove that removal is safe.
+/// Remove a car that became draft, closed or merged when it has no landing record.
 #[allow(clippy::too_many_arguments)]
 pub async fn retire_inactive<G: crate::exec::Gh>(
     gh: &G,
@@ -1145,17 +1157,13 @@ pub async fn retire_inactive<G: crate::exec::Gh>(
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
     }
-    if index == 0 {
-        return Err(Error::Invalid(
-            "front car cannot leave until its landing state is checked".into(),
-        ));
-    }
     let car = snapshot
         .train
         .cars
         .get(index)
         .cloned()
         .ok_or_else(|| Error::Invalid("train car missing".into()))?;
+    check_removal(bus, repo, car.pr, lock).await?;
     hgl_ai_proto::check_head(&car.head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     let state_of = |pr: &gate::Pr| {
         if pr.merged {
@@ -1234,6 +1242,7 @@ pub async fn retire_inactive<G: crate::exec::Gh>(
             .notes[0],
     )
     .await?;
+    check_removal(bus, repo, car.pr, lock).await?;
     snapshot.train.cars.remove(index);
     for following in &mut snapshot.train.cars[index..] {
         following.rebuild = true;
@@ -1265,17 +1274,13 @@ pub async fn retire_moved<G: crate::exec::Gh>(
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
     }
-    if index == 0 {
-        return Err(Error::Invalid(
-            "front car cannot leave until its landing state is checked".into(),
-        ));
-    }
     let car = snapshot
         .train
         .cars
         .get(index)
         .cloned()
         .ok_or_else(|| Error::Invalid("train car missing".into()))?;
+    check_removal(bus, repo, car.pr, lock).await?;
     hgl_ai_proto::check_head(&car.head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     let pr = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
     hgl_ai_proto::check_head(&pr.head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
@@ -1338,6 +1343,7 @@ pub async fn retire_moved<G: crate::exec::Gh>(
             .notes[0],
     )
     .await?;
+    check_removal(bus, repo, car.pr, lock).await?;
     snapshot.train.cars.remove(index);
     for following in &mut snapshot.train.cars[index..] {
         following.rebuild = true;
@@ -1465,9 +1471,7 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
         let car = snapshot.train.cars[index].clone();
         let pr = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
         if pr.state != "open" || pr.draft || pr.merged {
-            if index == 0 {
-                lines.push(format!("#{}: front landing state must be checked", car.pr));
-            } else if dry_run {
+            if dry_run {
                 lines.push(format!("#{}: would leave (inactive)", car.pr));
             } else {
                 retire_inactive(gh, settings, bus, repo, lock, snapshot, index).await?;
@@ -1495,8 +1499,6 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                 } else {
                     lines.push(format!("#{}: waiting for author Ready", car.pr));
                 }
-            } else if index == 0 {
-                lines.push(format!("#{}: front landing state must be checked", car.pr));
             } else if dry_run {
                 lines.push(format!("#{}: would leave after branch change", car.pr));
             } else {
@@ -1541,12 +1543,7 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
         // A non-retryable gate failure removes a car from consideration before any
         // branch build. Until notification is available, stop rather than mutate it.
         if matches!(inspector.inspect(&car).await?, CarGate::Failed(_)) {
-            if index == 0 {
-                lines.push(format!(
-                    "#{}: gate blocked; front landing state must be checked",
-                    car.pr
-                ));
-            } else if dry_run {
+            if dry_run {
                 lines.push(format!("#{}: would leave after gate failure", car.pr));
             } else {
                 leave_failed(gh, settings, bus, repo, lock, snapshot, index, inspector).await?;
@@ -1641,6 +1638,7 @@ async fn ready_candidates<G: crate::exec::Gh>(
             "repository unavailable in coordinator batch".into(),
         ));
     }
+    // TODO(hgl-ai#141): accept Ready notes once ordinary sender identity is authenticated.
     // A Ready comment has been filtered to configured note authors by the batch.
     let mut ready = infos
         .iter()
@@ -1846,6 +1844,26 @@ pub async fn step<G: crate::exec::Gh>(
 pub async fn drop_car(bus: &Bus, repo: &str, pr: u64, dry_run: bool) -> Result<bool> {
     use std::time::Duration;
     key(repo)?;
+    if dry_run {
+        let snapshot = read(bus, repo).await?;
+        if snapshot.train.pending.is_some() {
+            return Err(Error::Invalid(
+                "settle the pending train operation before dropping a car".into(),
+            ));
+        }
+        if !snapshot.train.cars.iter().any(|car| car.pr == pr) {
+            return Ok(false);
+        }
+        if crate::intent::record_exists(bus, repo, pr)
+            .await
+            .unwrap_or(true)
+        {
+            return Err(Error::Invalid(
+                "train car has a landing record or its state is unavailable".into(),
+            ));
+        }
+        return Ok(true);
+    }
     let lock = LandLock::acquire(bus, repo, "train drop", Duration::ZERO).await?;
     let result = async {
         let mut snapshot = read(bus, repo).await?;
@@ -1857,11 +1875,7 @@ pub async fn drop_car(bus: &Bus, repo: &str, pr: u64, dry_run: bool) -> Result<b
         let Some(index) = snapshot.train.cars.iter().position(|car| car.pr == pr) else {
             return Ok(false);
         };
-        if index == 0 {
-            return Err(Error::Invalid(
-                "front car cannot be dropped until its landing state is checked".into(),
-            ));
-        }
+        check_removal(bus, repo, pr, &lock).await?;
         if !dry_run {
             snapshot.train.cars.remove(index);
             for car in &mut snapshot.train.cars[index..] {
