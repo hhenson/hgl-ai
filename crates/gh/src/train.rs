@@ -905,6 +905,7 @@ pub async fn request_review<G: crate::exec::Gh>(
     snapshot: &mut Snapshot,
     index: usize,
 ) -> Result<()> {
+    use crate::state;
     use hgl_ai_proto::{Kind, Note, Verdict};
     key(repo)?;
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
@@ -942,9 +943,9 @@ pub async fn request_review<G: crate::exec::Gh>(
             write(bus, repo, lock, snapshot).await?;
             return Ok(());
         }
-        let issue =
-            crate::state::issue_from_branch(&pr.branch, &settings.branch_prefix).unwrap_or(car.pr);
-        let authors = crate::state::author_families(&bus.trees().await?, repo, &pr.branch, issue);
+        let trees = bus.trees().await?;
+        let issue = state::pr_task(&trees, repo, &pr.branch, car.pr);
+        let authors = state::author_families(&trees, repo, issue);
         let hosts = bus.hosts().await?;
         let receipts = crate::gate::receipts(bus, settings, repo, car.pr).await?;
         // Coordinator routing and the train share review requests. Do not

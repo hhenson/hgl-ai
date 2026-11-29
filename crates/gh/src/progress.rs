@@ -35,6 +35,9 @@ pub struct Progress {
     /// hub drops the copies (PROTO-9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes_at: Option<String>,
+    /// Task resolved before notifying its trees, which may disappear before a retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<u64>,
     pub updated_at: String,
 }
 
@@ -46,6 +49,7 @@ impl Progress {
             merge: None,
             done: Vec::new(),
             notes_at: None,
+            task: None,
             updated_at: hgl_ai_proto::utc_now_stamp(),
         }
     }

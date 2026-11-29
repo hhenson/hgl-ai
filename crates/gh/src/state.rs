@@ -68,7 +68,7 @@ pub(crate) fn pr_task(trees: &[TreeRecord], repo: &str, branch: &str, pr: u64) -
 }
 
 /// The seats a `landed` note should reach besides `all`: the implementor trees registered
-/// for this branch or issue; else a known seat named as the branch's last part
+/// for this issue; else a known seat named as the branch's last part
 /// (`codex/q695-helper-w5`); else the seat that signed the `Ready` comment.
 pub fn author_seats(
     trees: &[TreeRecord],
@@ -87,10 +87,11 @@ pub fn author_seats(
         }
     }
     let mut out: Vec<Seat> = Vec::new();
-    for t in trees.iter().filter(|t| t.task.repo == repo && !t.review) {
-        if t.branch.as_deref() == Some(branch) || t.task.issue == issue {
-            add(&mut out, t.seat.as_str());
-        }
+    for t in trees
+        .iter()
+        .filter(|t| t.task.repo == repo && t.task.issue == issue && !t.review)
+    {
+        add(&mut out, t.seat.as_str());
     }
     if out.is_empty()
         && let Some(last) = branch.rsplit(['-', '/']).next()
@@ -164,12 +165,11 @@ fn current_trees<'a>(trees: &'a [TreeRecord], repo: &str, issue: u64) -> Vec<&'a
 }
 
 /// The task's author families (ROLE-11): the families recorded in the implementor trees of
-/// `repo` registered for this branch or issue (`HGL_TREES`, written by the bridges).
-pub fn author_families(trees: &[TreeRecord], repo: &str, branch: &str, issue: u64) -> Vec<Family> {
+/// `repo` registered for this issue (`HGL_TREES`, written by the bridges).
+pub fn author_families(trees: &[TreeRecord], repo: &str, issue: u64) -> Vec<Family> {
     let mut out: Vec<Family> = trees
         .iter()
-        .filter(|t| t.task.repo == repo && !t.review)
-        .filter(|t| t.branch.as_deref() == Some(branch) || t.task.issue == issue)
+        .filter(|t| t.task.repo == repo && t.task.issue == issue && !t.review)
         .flat_map(|t| t.families.iter().copied())
         .collect();
     out.sort();
@@ -321,11 +321,11 @@ mod tests {
         other.families = vec![Family::Gemini];
         let trees = vec![a, b, r, other];
         assert_eq!(
-            author_families(&trees, "alpha", "codex/q980-x", 980),
+            author_families(&trees, "alpha", 980),
             [Family::Claude, Family::Gpt],
             "the implementor trees of the task; a review tree is not an author"
         );
-        assert!(author_families(&trees, "alpha", "codex/q7-y", 7).is_empty());
+        assert!(author_families(&trees, "alpha", 7).is_empty());
 
         let json = r#"{"repo":"alpha","pr":7,"head":"h","main":"m","reviewer":"r1","family":"gemini","model":"gemini-4-neon","verdict":"clean","evidence":"e"}"#;
         let r = parse_receipt(json).unwrap();

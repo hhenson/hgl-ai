@@ -27,7 +27,7 @@ use crate::{Error, Result, Settings, pins, short, state, store};
 #[derive(Debug, Clone)]
 pub struct LandOpts {
     pub gate: Opts,
-    /// The issue the pull request closes; else the issue in its branch name.
+    /// Override the registered PR task for landed notes and their comment.
     pub closes: Option<u64>,
     /// What `main` gained, for the note and the pin pull request; else the title.
     pub what: Option<String>,
@@ -625,33 +625,51 @@ pub(crate) async fn after_merge<G: Gh>(
     }
     let pr = gate::fetch_pr(gh, s, repo, number).await?;
     let what = o.what.clone().unwrap_or_else(|| pr.title.clone());
-    let issue = o
-        .closes
-        .or_else(|| state::issue_from_branch(&pr.branch, &s.branch_prefix));
+    let notify = o.notify && !p.has(progress::NOTES);
+    let comment = o.comment && !p.has(progress::COMMENT);
+    if !notify && !comment {
+        return Ok(what);
+    }
+    let task = p.task.or(o.closes);
+    let trees = if task.is_none() || (notify && o.seats.is_empty()) {
+        bus.trees().await?
+    } else {
+        Vec::new()
+    };
+    let task = task.unwrap_or_else(|| state::pr_task(&trees, repo, &pr.branch, number));
     let body = state::landed_body(
         &s.controller_runtime,
         repo,
         number,
         &merge,
         &what,
-        issue.filter(|i| *i != number),
+        (task != number).then_some(task),
     );
-    if o.notify && !p.has(progress::NOTES) {
+    if notify {
         let seats = if o.seats.is_empty() {
-            let trees = bus.trees().await?;
-            author_seats(gh, s, bus, &trees, repo, &pr.branch, number, issue, false).await?
+            author_seats(
+                gh,
+                s,
+                bus,
+                &trees,
+                repo,
+                &pr.branch,
+                number,
+                Some(task),
+                false,
+            )
+            .await?
         } else {
             o.seats.clone()
         };
-        let at = match &p.notes_at {
-            Some(at) => at.clone(),
-            None => {
-                let at = utc_now_stamp();
-                p.notes_at = Some(at.clone());
-                progress::write(bus, repo, number, p).await?;
-                at
-            }
-        };
+        let at = p.notes_at.clone().unwrap_or_else(utc_now_stamp);
+        if p.task.is_none() || p.notes_at.is_none() {
+            lock.confirm("recording the task for the landed notes")
+                .await?;
+            p.task = Some(task);
+            p.notes_at = Some(at.clone());
+            progress::write(bus, repo, number, p).await?;
+        }
         lock.confirm(&format!(
             "sending the landed notes: {merged} and recorded in {} and {}",
             state::KEY_LANDED,
@@ -664,7 +682,7 @@ pub(crate) async fn after_merge<G: Gh>(
                 bus,
                 repo,
                 number,
-                issue,
+                task,
                 outcome.head(),
                 &merge,
                 &body,
@@ -676,7 +694,7 @@ pub(crate) async fn after_merge<G: Gh>(
         p.mark(progress::NOTES);
         progress::write(bus, repo, number, p).await?;
     }
-    if o.comment && !p.has(progress::COMMENT) {
+    if comment {
         let first = body.lines().next().unwrap_or_default();
         if resumed && commented(gh, s, repo, number, first).await? {
             after.push(format!("commented on {repo}#{number} earlier"));
@@ -797,9 +815,6 @@ pub async fn plan<G: Gh>(
     if outcome.kind() == Kind::WouldMerge
         && let Some(pr) = read
     {
-        let issue = o
-            .closes
-            .or_else(|| state::issue_from_branch(&pr.branch, &s.branch_prefix));
         after.push(format!(
             "would append {repo} #{number} to {} and rewrite {}",
             state::KEY_LANDED,
@@ -815,10 +830,14 @@ pub async fn plan<G: Gh>(
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            let task = issue
-                .map(|i| format!("{repo}-{i}"))
-                .unwrap_or_else(|| format!("{repo}-{number}"));
-            after.push(format!("would send landed for {task} to {to} and to all"));
+            let task = match (o.closes, bus) {
+                (Some(task), _) => task,
+                (None, Some(bus)) => state::pr_task(&bus.trees().await?, repo, &pr.branch, number),
+                (None, None) => number,
+            };
+            after.push(format!(
+                "would send landed for {repo}-{task} to {to} and to all"
+            ));
         }
         if o.comment {
             after.push(format!("would comment on {repo}#{number}"));
@@ -973,7 +992,7 @@ async fn send_landed(
     bus: &Bus,
     repo: &str,
     number: u64,
-    issue: Option<u64>,
+    task: u64,
     head: &str,
     merge: &str,
     body: &str,
@@ -982,8 +1001,8 @@ async fn send_landed(
 ) -> Result<Vec<String>> {
     let mut sent = Vec::new();
     // The issue's worktrees, and the review trees named by the pull request's number.
-    let mut tasks = vec![issue.unwrap_or(number)];
-    if !tasks.contains(&number) {
+    let mut tasks = vec![task];
+    if task != number {
         tasks.push(number);
     }
     for (i, task) in tasks.iter().enumerate() {
@@ -1198,7 +1217,7 @@ mod tests {
         assert_eq!(l.outcome.kind(), Kind::WouldMerge, "{}", l.outcome.line);
         assert_eq!(l.after.len(), 3, "{:?}", l.after);
         assert!(
-            l.after[1].contains("landed for hgl_spec-980"),
+            l.after[1].contains("landed for hgl_spec-7"),
             "{:?}",
             l.after
         );
