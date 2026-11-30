@@ -1,0 +1,3 @@
+[env]
+# One test-thread stack size for local Cargo, the recipe and CI (docs/build.md).
+RUST_MIN_STACK = { value = "2097152", force = true }
