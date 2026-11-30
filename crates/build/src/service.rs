@@ -1254,12 +1254,13 @@ where
             .with_cargo_cache(&cache_index, cfg.builder.cargo_cache_gib),
         ));
     }
-    let refused = refused_remotes(cfg);
+    let mut refused = false;
     for r in &cfg.builder.remote {
         let label = r.label(&cfg.host);
         // Never connected nor advertised; the other lanes serve (hgl-ai#555).
-        if let Some((_, why)) = refused.iter().find(|(l, _)| *l == label) {
+        if let Err(why) = ssh::supported(r.platform) {
             tracing::warn!("builder {label}: skipped: {why}");
+            refused = true;
             continue;
         }
         let dialect = ssh::Dialect::parse(&r.shell)
@@ -1294,7 +1295,7 @@ where
         ));
     }
     if out.is_empty() {
-        return Err(ServiceError::Other(if refused.is_empty() {
+        return Err(ServiceError::Other(if !refused {
             "no builder configured: builder.local is false and there is no [[builder.remote]]"
                 .into()
         } else {

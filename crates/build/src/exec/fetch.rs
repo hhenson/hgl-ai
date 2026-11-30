@@ -96,12 +96,20 @@ fn shown(src: &Path, path: &Path) -> String {
     hgl_ai_proto::redact::single_line(&rel, 160)
 }
 
-/// Every `package-lock.json` below `src`, and the first symlink that leads out of it.
-fn survey(src: &Path) -> Result<Vec<PathBuf>, String> {
+/// What a checkout holds for the fetch.
+struct Survey {
+    /// Every `package-lock.json` of the checkout's own.
+    locks: Vec<PathBuf>,
+    /// The first symlink that leads out of the checkout.
+    escape: Option<String>,
+}
+
+fn survey(src: &Path) -> Result<Survey, String> {
     let root = src
         .canonicalize()
         .map_err(|e| format!("the checkout: {e}"))?;
     let mut locks = Vec::new();
+    let mut escape = None;
     let mut seen = 0usize;
     // Every directory is looked at for symlinks (a Cargo member may be anywhere); only
     // those `own` hold the checkout's own lockfiles.
@@ -122,10 +130,11 @@ fn survey(src: &Path) -> Result<Vec<PathBuf>, String> {
             if kind.is_symlink() {
                 // A link that resolves nowhere reads nothing; one that resolves outside
                 // the checkout would let a manifest name the builder account's files.
-                if let Ok(target) = path.canonicalize()
+                if escape.is_none()
+                    && let Ok(target) = path.canonicalize()
                     && !target.starts_with(&root)
                 {
-                    return Err(format!(
+                    escape = Some(format!(
                         "{} is a symlink out of the checkout",
                         shown(src, &path)
                     ));
@@ -149,7 +158,7 @@ fn survey(src: &Path) -> Result<Vec<PathBuf>, String> {
         ));
     }
     locks.sort();
-    Ok(locks)
+    Ok(Survey { locks, escape })
 }
 
 /// `/usr/bin/env -i NAME=VALUE ... PROGRAM`: nothing of the builder's environment
@@ -178,7 +187,7 @@ pub(crate) fn plan(p: &Paths, tools: &Tools) -> Result<Vec<Fetch>, String> {
     if p.scratch.starts_with(&p.src) {
         return Err("the fetch scratch directory is inside the checkout".into());
     }
-    let npm_locks = survey(&p.src)?;
+    let survey = survey(&p.src)?;
     let home = p.scratch.join("home");
     let base = |extra: Vec<(&'static str, OsString)>| {
         let mut v: Vec<(&str, OsString)> = vec![
@@ -216,7 +225,7 @@ pub(crate) fn plan(p: &Paths, tools: &Tools) -> Result<Vec<Fetch>, String> {
             });
         }
     }
-    for (i, lock_path) in npm_locks.iter().enumerate() {
+    for (i, lock_path) in survey.locks.iter().enumerate() {
         let dir = lock_path.parent().unwrap_or(&p.src);
         let what = format!("npm {}", shown(&p.src, dir));
         let lock = bounded_read(lock_path)?;
@@ -253,7 +262,12 @@ pub(crate) fn plan(p: &Paths, tools: &Tools) -> Result<Vec<Fetch>, String> {
             home: home.clone(),
         });
     }
-    Ok(out)
+    // Only a fetch reads through the checkout as the builder account: a checkout whose
+    // lockfiles are all fetched already needs no fetch and is not refused.
+    match survey.escape {
+        Some(why) if !out.is_empty() => Err(why),
+        _ => Ok(out),
+    }
 }
 
 /// Why a fetch did not succeed, from its run and the end of its log.
@@ -588,6 +602,14 @@ mod tests {
             err,
             "crates/evil/Cargo.toml is a symlink out of the checkout"
         );
+        // A lockfile fetched already needs no fetch, and nothing is read through the link.
+        let fresh = hgl_ai_seatbelt::fetch_stamp(
+            &f.paths.cargo_home,
+            &fs::read(f.paths.src.join("Cargo.lock")).unwrap(),
+        );
+        write_stamp(&fresh, "cargo").unwrap();
+        assert!(plan(&f.paths, &tools()).unwrap().is_empty());
+        fs::remove_file(fresh).unwrap();
         // A link inside the checkout, and one to nothing, are fine.
         fs::remove_file(member.join("Cargo.toml")).unwrap();
         std::os::unix::fs::symlink("../../Cargo.toml", member.join("Cargo.toml")).unwrap();
