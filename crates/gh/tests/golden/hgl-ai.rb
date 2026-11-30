@@ -5,20 +5,15 @@
 class HglAi < Formula
   desc "Coordination tooling for a mixed fleet of coding agents"
   homepage "https://github.com/hhenson/hgl-ai"
+  url "https://github.com/hhenson/hgl-ai/releases/download/2026.11.1/hgl-ai-2026.11.1-aarch64-apple-darwin.tar.gz"
   version "2026.11.1"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   license "MIT"
 
   depends_on "git"
 
   on_macos do
-    on_arm do
-      url "https://github.com/hhenson/hgl-ai/releases/download/2026.11.1/hgl-ai-2026.11.1-aarch64-apple-darwin.tar.gz"
-      sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    end
-    on_intel do
-      url "https://github.com/hhenson/hgl-ai/releases/download/2026.11.1/hgl-ai-2026.11.1-x86_64-apple-darwin.tar.gz"
-      sha256 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    end
+    depends_on arch: :arm64
   end
 
   on_linux do

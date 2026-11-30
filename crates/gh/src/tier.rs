@@ -450,6 +450,59 @@ async fn assess<G: exec::Gh>(
     Ok(Some((assessment, current, raw)))
 }
 
+impl Pull {
+    fn matches_ready(&self, raw: &Value, assessed: &Self, ready: &PrInfo, full: &str) -> bool {
+        self.head == assessed.head
+            && self.base == assessed.base
+            && self.head.branch == ready.branch
+            && self.base.branch == "main"
+            && self.base.repo.full_name.eq_ignore_ascii_case(full)
+            && raw["number"].as_u64() == Some(ready.row.number)
+            && raw["state"].as_str() == Some("open")
+            && raw["draft"].as_bool() == Some(false)
+    }
+}
+
+/// Use the same minimum, manual raises and registered task as Ready labeling,
+/// including when the label has not yet caught up with a new head.
+pub(crate) async fn for_routing<G: exec::Gh>(
+    gh: &G,
+    s: &Settings,
+    ready: &PrInfo,
+    task: u64,
+) -> Result<Option<Assessment>> {
+    let repo = &ready.row.repo;
+    let number = ready.row.number;
+    let full = s.full(repo);
+    let main = crate::gate::main_head(gh, s, repo).await?;
+    let Some((mut assessment, assessed, _)) = assess(
+        gh,
+        s,
+        repo,
+        number,
+        &ready.row.head,
+        Some(&main),
+        Some(task),
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    if crate::gate::main_head(gh, s, repo).await? != main {
+        return Ok(None);
+    }
+    let raw = exec::get(gh, &format!("repos/{full}/pulls/{number}")).await?;
+    let current: Pull = decode("Ready pull request", &raw)?;
+    if !current.matches_ready(&raw, &assessed, ready, &full) {
+        return Ok(None);
+    }
+    assessment.tier = assessment
+        .tier
+        .max(highest_tier(&current.labels).unwrap_or(0));
+    assessment.risk_high |= has_label(&current.labels, "risk-high");
+    Ok(Some(assessment))
+}
+
 /// Apply the minimum for a Ready head under the coordinator's lease. `false` leaves
 /// the Ready pending for the next round's snapshot.
 pub(crate) async fn label_ready<G: exec::Gh>(
@@ -486,15 +539,7 @@ pub(crate) async fn label_ready<G: exec::Gh>(
             }
             let raw = exec::get(gh, &pull_path).await?;
             let pr: Pull = decode("Ready pull request", &raw)?;
-            if pr.head != assessed.head
-                || pr.base != assessed.base
-                || pr.head.branch != ready.branch
-                || pr.base.branch != "main"
-                || !pr.base.repo.full_name.eq_ignore_ascii_case(&full)
-                || raw["number"].as_u64() != Some(number)
-                || raw["state"].as_str() != Some("open")
-                || raw["draft"].as_bool() != Some(false)
-            {
+            if !pr.matches_ready(&raw, &assessed, ready, &full) {
                 return Ok(false);
             }
             let minimum = if has_label(&pr.labels, "risk-high") {

@@ -20,7 +20,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     let (r1, r2, w1) = (seat("r1"), seat("r2"), seat("w1"));
     let pool = ReviewPool {
         seats: vec![r1.clone(), r2.clone()],
-        manual: false,
+        ..Default::default()
     };
     s.review_pools.insert("alpha".into(), pool.clone());
     s.review_pools.insert("hgl_core".into(), pool);

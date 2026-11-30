@@ -5,20 +5,15 @@
 class HglAi < Formula
   desc "Coordination tooling for a mixed fleet of coding agents"
   homepage "https://github.com/{{repo}}"
+  url "{{url:aarch64-apple-darwin}}"
   version "{{version}}"
+  sha256 "{{sha256:aarch64-apple-darwin}}"
   license "MIT"
 
   depends_on "git"
 
   on_macos do
-    on_arm do
-      url "{{url:aarch64-apple-darwin}}"
-      sha256 "{{sha256:aarch64-apple-darwin}}"
-    end
-    on_intel do
-      url "{{url:x86_64-apple-darwin}}"
-      sha256 "{{sha256:x86_64-apple-darwin}}"
-    end
+    depends_on arch: :arm64
   end
 
   on_linux do

@@ -562,13 +562,13 @@ impl Facts<'_> {
         Some(handoff)
     }
 
-    fn plan(&self, n: &Note) -> Action {
+    async fn plan(&self, gh: &impl Gh, n: &Note) -> Result<Action> {
         let (Some(mut key), Some(head)) = (n.task(), n.head.as_deref()) else {
-            return self.forward();
+            return Ok(self.forward());
         };
         if n.kind == Kind::Receipt {
             let Ok(repo) = state::receipt_repo(&self.settings.owner, &key.repo) else {
-                return self.forward();
+                return Ok(self.forward());
             };
             if repo != key.repo {
                 key.repo = repo.to_owned();
@@ -580,7 +580,7 @@ impl Facts<'_> {
             .get(&key.repo)
             .filter(|p| p.automatic(&key.repo, &self.settings.spec_repos))
         else {
-            return self.forward();
+            return Ok(self.forward());
         };
         let mut matching = self.pulls.iter().filter(|p| {
             p.current_head(&key.repo, head)
@@ -591,34 +591,48 @@ impl Facts<'_> {
                 }
         });
         let Some(pull) = matching.next() else {
-            return self.superseded(n, &key, head);
+            return Ok(self.superseded(n, &key, head));
         };
         if matching.next().is_some() {
-            return self.forward();
+            return Ok(self.forward());
         }
         let pr = pull.number();
         let authors = pull.authors(&self.trees);
         if authors.is_empty() {
-            return self.forward();
+            return Ok(self.forward());
         }
         let current = pull.current_seats(&self.trees);
         let key = TaskKey { issue: pr, ..key };
         let empty = PullHistory::default();
         let past = self.history.pulls.get(&key).unwrap_or(&empty);
 
-        match n.kind {
+        Ok(match n.kind {
             Kind::Ready if current.as_slice() == std::slice::from_ref(&n.sender) => {
                 if let Some(handoff) = Self::escalation(pull, past) {
-                    return self.handoff(handoff);
+                    return Ok(self.handoff(handoff));
                 }
                 if past.reviews.keys().any(|(sha, _)| sha == head) {
-                    return Action::AlreadyRouted;
+                    return Ok(Action::AlreadyRouted);
                 }
-                self.pick_reviewer(pull, &pool.seats, &authors, past)
+                let seats = if pool.has_tiers() {
+                    match crate::tier::for_routing(gh, self.settings, pull.pr, pull.issue).await {
+                        Ok(Some(tier)) if tier.risk_high => {
+                            return Ok(self.handoff(past.handoff(pr, head, ReadyReason::RiskHigh)));
+                        }
+                        Ok(Some(tier)) => pool.seats_for(tier.tier),
+                        Err(Error::RateLimited(_)) => {
+                            return Err(Error::RateLimited("reading the review pool tier".into()));
+                        }
+                        _ => return Ok(self.forward()),
+                    }
+                } else {
+                    &pool.seats
+                };
+                self.pick_reviewer(pull, seats, &authors, past)
             }
             Kind::Receipt => {
                 let Some(receipt) = state::routed_receipt(&self.settings.owner, n) else {
-                    return self.forward();
+                    return Ok(self.forward());
                 };
                 if state::reviewer_family_matches(&self.hosts, &receipt) != Some(true)
                     || !past.reviews.contains_key(&(receipt.head, n.sender.clone()))
@@ -628,7 +642,7 @@ impl Facts<'_> {
                         .iter()
                         .any(|t| pull.matches_tree(t) && t.seat == n.sender)
                 {
-                    return self.forward();
+                    return Ok(self.forward());
                 }
                 match receipt.verdict {
                     Verdict::Clean => Action::Candidate { pr },
@@ -648,7 +662,7 @@ impl Facts<'_> {
                 }
             }
             _ => self.forward(),
-        }
+        })
     }
 
     /// A note naming exactly one routed pull request whose head has moved on. A receipt
@@ -1054,7 +1068,7 @@ async fn run<G: Gh>(
                 Some(item) => {
                     if matches!(pending.action, Action::Review { .. }) {
                         let facts = Facts::load(bus, settings, infos).await?;
-                        let action = facts.plan(&item.note);
+                        let action = facts.plan(gh, &item.note).await?;
                         if let Some(pr) =
                             prepare_review(bus, settings, lease, &item.note, &action).await?
                         {
@@ -1119,11 +1133,10 @@ async fn run<G: Gh>(
                 to: item.note.sender.clone(),
                 diagnostic: error.to_string(),
             }
+        } else if let Some(facts) = &facts {
+            facts.plan(gh, &item.note).await?
         } else {
-            facts.as_ref().map_or_else(
-                || Action::forward(&settings.controller),
-                |facts| facts.plan(&item.note),
-            )
+            Action::forward(&settings.controller)
         };
         if let Some(pr) = prepare_review(bus, settings, lease, &item.note, &action).await? {
             c.waiting.insert(item.seq, pr);
@@ -1571,6 +1584,7 @@ async fn comment<G: Gh>(
 
 #[cfg(test)]
 mod tests {
+    mod tiers;
     use super::*;
     use hgl_ai_config::ReviewPool;
     use hgl_ai_proto::ReviewReceipt;
@@ -1581,7 +1595,7 @@ mod tests {
         let mut g = Github::default();
         let pool = ReviewPool {
             seats: vec![Seat::new("r1").unwrap()],
-            manual: false,
+            ..Default::default()
         };
         g.review_pools.insert("hgl-compiler".into(), pool.clone());
         for repo in ["hgl_spec", "hgl_core", "custom-spec"] {
@@ -1623,7 +1637,7 @@ mod tests {
             "hgl-compiler".into(),
             ReviewPool {
                 seats: vec![Seat::new("r1").unwrap()],
-                manual: false,
+                ..Default::default()
             },
         );
         let reviewer = Seat::new("r1").unwrap();
@@ -1679,7 +1693,7 @@ mod tests {
             "alpha".into(),
             ReviewPool {
                 seats: vec![Seat::new("r1").unwrap()],
-                manual: false,
+                ..Default::default()
             },
         );
         let fixture = crate::testutil::json("receipt.json");
@@ -1753,13 +1767,13 @@ mod tests {
         use hgl_ai_proto::{Runtime, SeatRecord, utc_now_stamp};
         let seat = |s| Seat::new(s).unwrap();
         settings.repos = vec!["alpha".into()];
-        settings.review_pools.insert(
-            "alpha".into(),
-            ReviewPool {
+        settings
+            .review_pools
+            .entry("alpha".into())
+            .or_insert_with(|| ReviewPool {
                 seats: vec![seat("r1"), seat("r2")],
-                manual: false,
-            },
-        );
+                ..Default::default()
+            });
         let nodes: Vec<_> = pulls
             .iter()
             .map(|(number, head, branch)| {
@@ -1887,8 +1901,9 @@ mod tests {
         assert_eq!(forwarded.head, item.note.head);
     }
 
-    #[test]
-    fn reviewer_cap_counts_distinct_prs_and_keeps_the_prior_reviewer() {
+    #[tokio::test]
+    async fn reviewer_cap_counts_distinct_prs_and_keeps_the_prior_reviewer() {
+        let gh = crate::exec::fake::FakeGh::default();
         let (old, head) = ("a".repeat(40), "b".repeat(40));
         let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
         let mut f = facts(
@@ -1919,7 +1934,7 @@ mod tests {
             .insert((old.clone(), r1.clone()), 3);
         f.history.keep_current(&f.pulls);
         assert_eq!(f.history.load(&r1, "alpha", 7), 1);
-        assert!(matches!(f.plan(&n), Action::Review { to, .. } if to == r1));
+        assert!(matches!(f.plan(&gh, &n).await.unwrap(), Action::Review { to, .. } if to == r1));
 
         // The second PR still has a review on its previous head.
         f.history
@@ -1929,7 +1944,7 @@ mod tests {
             .older_pending
             .insert(r1.clone());
         assert!(matches!(
-            f.plan(&n),
+            f.plan(&gh, &n).await.unwrap(),
             Action::Forward {
                 ready: Some(ReadyHandoff {
                     pr: 7,
@@ -1940,7 +1955,7 @@ mod tests {
             }
         ));
         f.history.pulls.remove(&key(7));
-        assert!(matches!(f.plan(&n), Action::Review { to, .. } if to == r2));
+        assert!(matches!(f.plan(&gh, &n).await.unwrap(), Action::Review { to, .. } if to == r2));
 
         // The receipt releases only the matching request at the matching head.
         let first = f.history.pulls.get_mut(&key(8)).unwrap();
@@ -2088,8 +2103,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn third_round_counts_distinct_heads_with_matching_receipts() {
+    #[tokio::test]
+    async fn third_round_counts_distinct_heads_with_matching_receipts() {
+        let gh = crate::exec::fake::FakeGh::default();
         let [first, second, current] = ["a".repeat(40), "b".repeat(40), "c".repeat(40)];
         let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
         let mut f = facts(
@@ -2149,14 +2165,17 @@ mod tests {
                 &f.hosts,
             );
             if i < 6 {
-                assert!(matches!(f.plan(&n), Action::Review { .. }), "event {i}");
+                assert!(
+                    matches!(f.plan(&gh, &n).await.unwrap(), Action::Review { .. }),
+                    "event {i}"
+                );
             }
         }
         f.history.keep_current(&f.pulls);
         let Action::Forward {
             to,
             ready: Some(handoff),
-        } = f.plan(&n)
+        } = f.plan(&gh, &n).await.unwrap()
         else {
             panic!("the third round must go to the controller");
         };
@@ -2176,8 +2195,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn risk_high_ready_is_forwarded_at_the_matching_head() {
+    #[tokio::test]
+    async fn risk_high_ready_is_forwarded_at_the_matching_head() {
+        let gh = crate::exec::fake::FakeGh::default();
         let head = "a".repeat(40);
         let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
         let mut flagged;
@@ -2191,18 +2211,19 @@ mod tests {
         flagged.risk_high = true;
         f.pulls[0].pr = &flagged;
         assert!(
-            matches!(f.plan(&ready(980, &head)), Action::Forward { to, .. } if to == f.settings.controller)
+            matches!(f.plan(&gh, &ready(980, &head)).await.unwrap(), Action::Forward { to, .. } if to == f.settings.controller)
         );
         assert!(matches!(
-            f.plan(&ready(980, &"b".repeat(40))),
+            f.plan(&gh, &ready(980, &"b".repeat(40))).await.unwrap(),
             Action::Superseded { pr: 7, .. }
         ));
     }
 
     /// hgl-ai#219 r6: a seat holding the tree of an old pull request sends a `ready` for
     /// another task whose pull request the batch does not have yet.
-    #[test]
-    fn superseded_ready_must_name_the_pull_requests_task() {
+    #[tokio::test]
+    async fn superseded_ready_must_name_the_pull_requests_task() {
+        let gh = crate::exec::fake::FakeGh::default();
         let (old, new) = ("a".repeat(40), "b".repeat(40));
         let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
         let f = facts(
@@ -2212,13 +2233,13 @@ mod tests {
             &[(980, "codex/q980-fix"), (999, "codex/q999-next")],
         );
         assert!(matches!(
-            f.plan(&ready(999, &"c".repeat(40))),
+            f.plan(&gh, &ready(999, &"c".repeat(40))).await.unwrap(),
             Action::Forward { to, .. } if to.as_str() == "controller"
         ));
         // The task, or the pull request's number, named: superseded on its branch.
         for issue in [980, 7] {
             assert!(matches!(
-                f.plan(&ready(issue, &old)),
+                f.plan(&gh, &ready(issue, &old)).await.unwrap(),
                 Action::Superseded { pr: 7, branch: Some(b) } if b == "codex/q980-fix"
             ));
         }
@@ -2235,8 +2256,9 @@ mod tests {
         assert_eq!(forwarded_from(None), None);
     }
 
-    #[test]
-    fn retarget_picks_the_review_still_out_at_the_previous_head() {
+    #[tokio::test]
+    async fn retarget_picks_the_review_still_out_at_the_previous_head() {
+        let gh = crate::exec::fake::FakeGh::default();
         let (old, new) = ("a".repeat(40), "b".repeat(40));
         let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
         let mut f = facts(
@@ -2260,7 +2282,7 @@ mod tests {
             f.history.pulls[&key].outstanding,
             Some((r1.clone(), old.clone()))
         );
-        match f.plan(&ready(980, &new)) {
+        match f.plan(&gh, &ready(980, &new)).await.unwrap() {
             Action::Review {
                 pr: 7,
                 to,

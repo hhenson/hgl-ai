@@ -4,8 +4,8 @@ Status: proposed; implemented. The contract between the crates of this repositor
 
 ## 1. One binary
 
-`hgl-ai` is one Rust binary for Linux (x86_64, aarch64; static musl) and
-macOS (arm64, x86_64). It replaces the Python package, the MCP server and the
+`hgl-ai` ships one Rust binary for Linux (x86_64, aarch64; static musl) and
+macOS (Apple Silicon). It replaces the Python package, the MCP server and the
 shell scripts of the earlier file queue. It shells out to `git`, `gh`,
 `nats-server`, `systemctl`/`launchctl`, `tmux` and the agent CLIs; it links
 no GitHub or git library.
@@ -155,7 +155,10 @@ queue_priority = ["hgl-compiler"]      # optional: these repositories first in t
 # spec_repos = ["another-spec"]
 
 [github.review_pools.hgl-compiler]      # set this pool on the coordinator and sending hosts
-seats = ["r1", "r2"]
+seats = ["r1", "r2"]                    # fallback for omitted tiers
+# tier1 = ["r1"]                       # balanced reviewer seats
+# tier2 = ["r1"]
+# tier3 = ["r2"]                       # frontier reviewer seats
 
 # Defining [github.gate] (including any [github.gate.<repo>] table) replaces the
 # entire default gate map; include every repository whose defaults you need.
@@ -385,7 +388,7 @@ for the current UTC month. Set the workspace version in `Cargo.toml` and run
 `cargo update --workspace` to refresh `Cargo.lock` in the release PR.
 
 The owner tags the release with the exact workspace version, such as `2026.11.1`.
-GitHub Actions builds the four targets, attaches their archives and SHA-256
+GitHub Actions builds the three targets, attaches their archives and SHA-256
 checksums, and opens a PR on `hhenson/homebrew-hgraph` for `Formula/hgl-ai.rb`.
 Manual dispatch verifies the packages and formula as a dry run.
 
