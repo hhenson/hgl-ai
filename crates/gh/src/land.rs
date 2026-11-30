@@ -131,6 +131,7 @@ async fn wait_for_table(
     number: u64,
     head: &str,
     opts: &gate::Opts,
+    require_hosted_checks: bool,
     deadline: Instant,
 ) -> Result<Option<Outcome>> {
     let mut shown = String::new();
@@ -142,6 +143,7 @@ async fn wait_for_table(
             number,
             head,
             opts.triaged,
+            require_hosted_checks,
             chrono::Utc::now(),
         ) {
             TableWord::Ask(_) => return Ok(None),
@@ -487,8 +489,19 @@ async fn land_locked<G: Gh>(
         };
         if !table_read {
             table_read = true;
-            if let Some(outcome) =
-                wait_for_table(bus, repo, number, head, &o.gate, deadline).await?
+            // The table has no build verdicts. Let the gate check the exact pair and
+            // request missing builds when hosted checks can become advisory.
+            let require_hosted_checks = !s.gate_rules(repo).hosted_advisory_after_builds();
+            if let Some(outcome) = wait_for_table(
+                bus,
+                repo,
+                number,
+                head,
+                &gate_opts,
+                require_hosted_checks,
+                deadline,
+            )
+            .await?
             {
                 let after = Vec::new();
                 return Ok((Landing { outcome, after }, String::new()));

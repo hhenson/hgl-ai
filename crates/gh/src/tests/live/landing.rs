@@ -510,6 +510,111 @@ async fn a_landing_is_recorded() {
 }
 
 #[tokio::test]
+async fn delegated_landing_uses_advisory_gate_when_the_table_reports_failed_checks() {
+    use crate::gate::{Kind, Opts};
+    use hgl_ai_config::github::HostedChecks;
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let repo = "alpha";
+    let mut s = settings();
+    s.repos = vec![repo.into()];
+    s.pins.clear();
+    s.gates.entry(repo.into()).or_default().verdicts = vec!["linux".into()];
+    let (_, rev) = hgl_ai_build::store::recipe_put(&b, LAND_RECIPE, None)
+        .await
+        .unwrap();
+    let key = hgl_ai_proto::build::verdict_key(repo, 7, "linux", HEAD, LAND_MAIN, rev);
+    let now = hgl_ai_proto::utc_now_stamp();
+    b.state_put(
+        state::KEY_PRS,
+        &format!("# read {now}\n{repo}\t7\t{HEAD}\topen\tclean\t0\tfail\t{now}"),
+    )
+    .await
+    .unwrap();
+    let opts = land::LandOpts {
+        gate: Opts {
+            pinned_main: Some(LAND_MAIN.as_bytes().try_into().unwrap()),
+            ..Opts::default()
+        },
+        ..land::LandOpts::default()
+    };
+    let gh = || {
+        let gh = landing_gh(|gh| gh);
+        put_first(
+            &gh,
+            FakeGh::default().on(
+                &format!("commits/{HEAD}/check-runs"),
+                r#"{"check_runs":[{"id":82,"name":"images","status":"completed","conclusion":"failure"}]}"#,
+            ),
+        );
+        gh
+    };
+
+    b.verdict_put(&key, &format!("{HEAD} {LAND_MAIN} pass"))
+        .await
+        .unwrap();
+    let strict = gh();
+    let wait = land::land(&strict, &s, &b, repo, 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(wait.outcome.kind(), Kind::Wait);
+    assert!(
+        wait.outcome
+            .line
+            .contains("the table reports a check failed")
+    );
+    assert_eq!(posts(&strict, "merge-async"), 0);
+
+    s.gates.get_mut(repo).unwrap().hosted = HostedChecks::Advisory;
+    let mut no_verdicts = s.clone();
+    no_verdicts.gates.get_mut(repo).unwrap().verdicts.clear();
+    let no_verdicts_gh = gh();
+    let wait = land::land(&no_verdicts_gh, &no_verdicts, &b, repo, 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(wait.outcome.kind(), Kind::Wait);
+    assert!(
+        wait.outcome
+            .line
+            .contains("the table reports a check failed")
+    );
+    assert_eq!(posts(&no_verdicts_gh, "merge-async"), 0);
+
+    b.verdict_put(&key, &format!("{HEAD} {} pass", "a".repeat(40)))
+        .await
+        .unwrap();
+    let stale = gh();
+    let wait = land::land(&stale, &s, &b, repo, 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(wait.outcome.kind(), Kind::Wait);
+    assert!(wait.outcome.line.contains("no-local-build-verdict (linux)"));
+    assert_eq!(posts(&stale, "merge-async"), 0);
+
+    b.verdict_put(&key, &format!("{HEAD} {LAND_MAIN} pass"))
+        .await
+        .unwrap();
+    let advisory = gh();
+    let landed = land::land(&advisory, &s, &b, repo, 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        landed.outcome.kind(),
+        Kind::Merged,
+        "{}",
+        landed.outcome.line
+    );
+    assert!(landed.outcome.line.contains("hosted checks advisory"));
+    assert!(landed.outcome.line.contains("`images` (`failure`)"));
+    assert_eq!(posts(&advisory, "merge-async"), 1);
+    assert!(advisory.calls().iter().any(|call| {
+        call.contains("issues/7/comments -f body") && call.contains("hosted checks advisory")
+    }));
+}
+
+#[tokio::test]
 async fn advisory_hosted_checks_are_reported_after_an_interrupted_landing() {
     use hgl_ai_config::github::HostedChecks;
     use serde_json::json;

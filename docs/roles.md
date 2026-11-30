@@ -162,6 +162,8 @@ In practice:
   checks may still be running when the path relaxation applies.
   With `[github.gate.<repo>] hosted = "advisory"` and at least one local verdict configured,
   the gate waits for every local verdict to pass for the exact head on current `main`.
+  A cached hosted failure in `HGL_STATE/prs` lets `gh land` reach the gate to check or
+  request those verdicts.
   It lists non-passing or missing hosted checks with states and GitHub links in the gate
   output and the landed note. hgl-ai uses advisory mode in the built-in gate map.
   Repositories without local verdicts enforce hosted checks in either mode.
