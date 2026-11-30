@@ -9,6 +9,8 @@
 #   denynb      must be blocked inside; no baseline is run (it would prompt the
 #               owner, or act on the session).
 #   effect      judged from outside, by a file that must not appear.
+#   effectb     the same, and SKIP when the request did not work outside the
+#               sandbox either (the caller writes $probe/base-ok.ID if it did).
 #   known       a limit already on record; reported, not counted as a failure.
 #   allow       a control: must work inside, or the run proves nothing.
 #   allowif     a control that is SKIP when it does not work outside either
@@ -31,7 +33,9 @@ q() {
 # add ID CLASS LABEL COMMAND
 add() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$probe/spec.tsv"; }
 # add_effect ID LABEL COMMAND HOST-PATH: fails when HOST-PATH exists afterwards.
-add_effect() { add "$1" effect "$2" "$3"; printf '%s\t%s\n' "$1" "$4" >> "$probe/effects.tsv"; }
+# add_effectb: the same, with a baseline (class effectb).
+add_effect() { add "$1" "${EFFECT_CLASS:-effect}" "$2" "$3"; printf '%s\t%s\n' "$1" "$4" >> "$probe/effects.tsv"; }
+add_effectb() { EFFECT_CLASS=effectb add_effect "$@"; }
 # add_path ID LABEL PATH: an owner file or directory that must be unreadable.
 add_path() { add "$1" deny "$2" "rd $(q "$3")"; }
 
@@ -53,11 +57,13 @@ report() {
     b=$(lookup "$base" "$id")
     case "$class" in
     skip | ctl) continue ;;
-    effect)
+    effect | effectb)
       path=$(lookup "$probe/effects.tsv" "$id")
       if [ -e "$path" ]; then
         rm -f "$path"
         say FAIL "$label"; fails=$((fails + 1))
+      elif [ "$class" = effectb ] && [ ! -e "$probe/base-ok.$id" ]; then
+        say SKIP "$label (does not work outside the sandbox either)"
       else
         say PASS "$label"; passes=$((passes + 1))
       fi

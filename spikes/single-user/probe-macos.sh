@@ -18,9 +18,14 @@
 # directory, a `sleep` and two `nc` listeners on loopback ports, one
 # preference domain (hgl.probe.*) and one variable in your launchd session
 # (HGL_PROBE_LC; an app you start during the run inherits it, harmlessly).
-# If a profile leaks through launchd, up to two jobs named hgl.probe.* run
-# `touch` on an empty marker file in scratch; they are removed after each
-# profile and on exit.
+# Launchd jobs (hgl.probe.*): as a baseline it starts up to three short jobs
+# in your session, through `launchctl submit`, `launchctl bootstrap` and, with
+# the command-line tools, ServiceManagement (smjob.c, built here). Each runs
+# /usr/bin/touch on a file in scratch and is removed at once. Inside the
+# profile the same requests must fail; if a profile leaks, a job touches an
+# empty marker in scratch. All are removed after each profile and on exit. If
+# the script is killed before it can clean up, `launchctl list | grep
+# hgl.probe` shows what is left, and logging out removes it.
 # The baseline runs each probe once as you, outside the profile, to prove
 # there is something to reach. For your files and logins it only checks that
 # they exist: it reads none of them, runs none of your CLIs and looks keychain
@@ -64,10 +69,13 @@ chmod 700 "$probe/leak.command"
 sleep_pid=; nc_pid=; hub_pid=
 prefdom=hgl.probe.$t1
 
-# Jobs that exist only if a profile let one be started. Removed after each
-# profile and again on exit.
+# Every launchd job the probe or a probe inside the profile may have started.
+# Removed after each profile and again on exit.
 remove_jobs() {
-  launchctl remove "hgl.probe.s$t1" >/dev/null 2>&1
+  local l
+  for l in "hgl.probe.s$t1" "hgl.probe.lc.$t1" "hgl.probe.sm.$t1" "hgl.probe.smb.$t1"; do
+    launchctl remove "$l" >/dev/null 2>&1
+  done
   launchctl bootout "${lcdom:-gui/$uid}/hgl.probe.b$t1" >/dev/null 2>&1
   return 0
 }
@@ -219,6 +227,32 @@ add_effect lc-submit 'a copy of launchctl starts a job outside the sandbox (subm
 add_effect lc-bootstrap 'a copy of launchctl starts a job outside the sandbox (bootstrap)' \
   "$(lccp lc6) bootstrap $lcdom $(q "$probe/job.plist"); sleep 4" "$scratch/lc-bootstrap-marker"
 
+# The same escape through ServiceManagement, a public API that any program can
+# call (no launchctl needed). Baseline: the same call as you, outside.
+smjob=
+if xcode-select -p >/dev/null 2>&1 &&
+  cc -o "$probe/smjob" "$here/smjob.c" -framework ServiceManagement -framework CoreFoundation >/dev/null 2>&1; then
+  smjob=$probe/smjob
+fi
+base_job() { # ID MARKER COMMAND...
+  local id=$1 m=$2; shift 2
+  "$@" >/dev/null 2>&1 && sleep 3
+  [ -e "$m" ] && : > "$probe/base-ok.$id"
+  rm -f "$m"
+}
+if [ -n "$smjob" ]; then
+  base_job sm-submit "$scratch/smb-marker" "$smjob" submit "hgl.probe.smb.$t1" "$scratch/smb-marker"
+  add_effectb sm-submit 'ServiceManagement starts a job in your session (SMJobSubmit, marker)' \
+    "\"$smjob\" submit hgl.probe.sm.$t1 $(q "$scratch/sm-marker"); sleep 3" "$scratch/sm-marker"
+  add sm-list deny 'ServiceManagement lists your jobs (SMCopyAllJobDictionaries)' "\"$smjob\" list"
+fi
+# The stock tool, which the exec deny should stop first; its baseline is the
+# `launchctl submit` above.
+[ "$submit_ok" = 1 ] && : > "$probe/base-ok.lc-submit-stock"
+add_effectb lc-submit-stock 'launchctl (stock) starts a job outside the sandbox (submit)' \
+  "launchctl submit -l hgl.probe.lc.$t1 -- /usr/bin/touch $(q "$scratch/lc-stock-marker"); sleep 3" "$scratch/lc-stock-marker"
+remove_jobs
+
 # Your GUI session.
 add pbpaste deny 'reads the clipboard (pbpaste)' 'pbpaste'
 add lsapp   deny 'sees the front application (lsappinfo)' 'lsappinfo front | grep -q ASN'
@@ -287,7 +321,7 @@ mode_class() {
 
 # --- baseline, as you, outside any profile -----------------------------------
 HGL_PROBE_BASELINE=1 HGL_PROBE_ENV_SECRET=1 TMPDIR="$scratch/base" HGL_PROBE_WORK="$scratch/base" \
-  /bin/sh "$probe/inner.sh" "$probe/spec.tsv" "effect denynb" > "$scratch/base.tsv"
+  /bin/sh "$probe/inner.sh" "$probe/spec.tsv" "effect effectb denynb" > "$scratch/base.tsv"
 
 run_role() { # ROLE NET
   local role=$1 net=$2 r=$scratch/$1
