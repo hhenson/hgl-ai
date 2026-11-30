@@ -685,8 +685,9 @@ environment or its credential file. The file locations for subscription
 logins are `~/.claude/.credentials.json`, `~/.codex/auth.json`, and
 `~/.gemini/antigravity-cli/antigravity-oauth-token`. Doctor checks `gh`
 for the configured bot token, a GitHub token in the environment, or an inline
-token for the active github.com account in `gh/hosts.yml`.
-A keyring-only login reports `not signed in` when there is no file or
+token for the active github.com account in `gh/hosts.yml`. Operator commands such
+as `hgl-ai gh land` let `gh` use its normal login, including the OS keyring.
+An unattended seat runtime reports `not signed in` when there is no file or
 environment credential. On such a Mac, leave that runtime out of the seat's
 primary and fallback bindings. Unattended CLIs run without a controlling terminal
 and read a finite pipe. Browser helpers are disabled. Before an agy turn or

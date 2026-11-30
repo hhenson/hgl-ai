@@ -7,7 +7,7 @@ use std::time::Duration;
 use hgl_ai_bridge::{Bridge, Deps, IssueTitle, Options, RunState, Statvfs};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::Config;
-use hgl_ai_gh::exec::{self, Gh, GhCli};
+use hgl_ai_gh::exec::{self, Gh, GhCli, GhLaunch};
 use hgl_ai_proto::Seat;
 use hgl_ai_tree::{Git, Trees};
 use tokio::sync::watch;
@@ -114,7 +114,7 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
     let bus = Bus::connect(&cfg).await?;
     let trees = Trees::new(&cfg, Git::default())?;
     let deps = Deps {
-        closed: Arc::new(super::tree::GhClosed::new(&cfg)),
+        closed: Arc::new(super::tree::GhClosed::new(&cfg, GhLaunch::Unattended)),
         title: Arc::new(GhTitle::new(&cfg)),
         disk: Arc::new(Statvfs),
     };
