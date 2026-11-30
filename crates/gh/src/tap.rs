@@ -497,7 +497,8 @@ mod tests {
         .unwrap();
         let got = render_formula(TEMPLATE, "hhenson/hgl-ai", "v0.1.0", &sums()).unwrap();
         assert_eq!(got, golden);
-        assert!(got.contains("bin.install \"hgl-ai\"") && !got.contains("depends_on"));
+        assert!(got.contains("bin.install \"hgl-ai\""));
+        assert!(got.contains("depends_on \"git\""));
         assert_eq!(this_repository(), "hhenson/hgl-ai");
     }
 
