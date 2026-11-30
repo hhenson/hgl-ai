@@ -145,6 +145,11 @@ updated installed helper so the lander checks its own lease. Recovery
 requires the recorded host identity, a missing local PID, and the lease's
 observed revision. Older leases without an installation identity expire normally.
 
+Before applying the ruleset, merge a `CODEOWNERS` file on the PR base branch
+with a catch-all `* @<owner>` entry naming the single owner. On a test PR,
+verify that a non-owner approval cannot satisfy code-owner review and that the
+lander’s exact-head owner approval can.
+
 After deploying the landing binary, the owner applies the following JSON with
 `POST /repos/{owner}/hgl-ai/rulesets`. Verify that all three GitHub Actions
 checks are required on `main` before retiring `merge_by_admin`. Keep
