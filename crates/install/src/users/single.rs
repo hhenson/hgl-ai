@@ -53,11 +53,16 @@ fn direct_streams() -> Vec<String> {
         KV_VERDICTS,
         KV_PRECHECK,
     ];
-    [STREAM_NOTES, STREAM_OWNER, STREAM_USAGE]
-        .map(String::from)
-        .into_iter()
-        .chain(buckets.map(kv))
-        .collect()
+    [
+        STREAM_NOTES,
+        STREAM_OWNER,
+        STREAM_USAGE,
+        hgl_ai_proto::STREAM_ROUTING,
+    ]
+    .map(String::from)
+    .into_iter()
+    .chain(buckets.map(kv))
+    .collect()
 }
 
 pub fn permissions(role: Role) -> Option<Permissions> {
@@ -132,7 +137,11 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         KV_VERDICTS,
     ];
     // The usage history (PROTO-24) is read by every role through short-lived consumers.
-    let mut streams: Vec<String> = vec![STREAM_NOTES.to_string(), STREAM_USAGE.to_string()];
+    let mut streams: Vec<String> = vec![
+        STREAM_NOTES.to_string(),
+        STREAM_USAGE.to_string(),
+        hgl_ai_proto::STREAM_ROUTING.to_string(),
+    ];
     streams.extend(buckets.iter().map(|b| kv(b)));
     if role == Role::Console {
         streams.push(STREAM_OWNER.to_string());
@@ -149,6 +158,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     // `doctor` lists the consumers on the telemetry streams (durables the viewer made).
     allow.extend(viewer_audit_buckets().map(|b| format!("$JS.API.CONSUMER.LIST.{}", kv(b))));
     allow.extend(pull_from(STREAM_NOTES));
+    allow.extend(pull_from(hgl_ai_proto::STREAM_ROUTING));
     allow.push(format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_USAGE}.*"));
     // The owner's subjects; denied to every client but the console.
     let owner = vec![
@@ -174,6 +184,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                 allow.push(format!("$KV.{KV_VERDICTS}.>"));
             }
             if role == Role::Coord {
+                allow.push(format!("{}.>", hgl_ai_proto::ROUTING_PREFIX));
                 allow.push(format!("$KV.{KV_METRICS}.>"));
                 allow.push(format!("$KV.{KV_PRECHECK}.counter.>"));
             }

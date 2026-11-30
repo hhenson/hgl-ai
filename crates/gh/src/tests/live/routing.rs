@@ -279,6 +279,22 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
             .unwrap()
             .contains("The retry loses a checkpoint.")
     );
+    let events = b
+        .history(
+            hgl_ai_proto::STREAM_ROUTING,
+            "hgl.routing.event.alpha.7",
+            chrono::DateTime::UNIX_EPOCH,
+            100,
+        )
+        .await
+        .unwrap();
+    let before: Vec<hgl_ai_proto::routing::RoutingEvent> = events
+        .iter()
+        .map(|e| serde_json::from_slice(&e.payload).unwrap())
+        .filter(|e: &hgl_ai_proto::routing::RoutingEvent| e.trigger == sequence)
+        .collect();
+    assert_eq!(before.len(), 1, "decision precedes the failed comment");
+    assert_eq!(before[0].to.as_deref(), Some("w1"));
     let checkpoint = b.state_get("coord.routing").await.unwrap().unwrap().value;
     let mut moved = tree(&w2, first.seq + 10);
     moved.task.issue = 981; // The new tree matches by branch, using its own task key.
@@ -300,6 +316,23 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
     crate::routing::round(&recovered, &s, &b, &read(HEAD))
         .await
         .unwrap();
+    let events = b
+        .history(
+            hgl_ai_proto::STREAM_ROUTING,
+            "hgl.routing.event.alpha.7",
+            chrono::DateTime::UNIX_EPOCH,
+            100,
+        )
+        .await
+        .unwrap();
+    let after: Vec<hgl_ai_proto::routing::RoutingEvent> = events
+        .iter()
+        .map(|e| serde_json::from_slice(&e.payload).unwrap())
+        .filter(|e: &hgl_ai_proto::routing::RoutingEvent| e.trigger == sequence)
+        .collect();
+    assert_eq!(after.len(), 2, "replan creates one linked decision");
+    assert_eq!(after[1].supersedes.as_deref(), Some(before[0].id.as_str()));
+    assert_eq!(after[1].to.as_deref(), Some("w2"));
     let notes = b
         .read_notes(
             &[w1.clone(), w2.clone(), s.controller.clone()],

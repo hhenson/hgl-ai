@@ -177,6 +177,18 @@ in numeric order.
 | `build` | any → `builder-<label>` | Build `repo` at `head` (optionally merged onto `base`); the body is the job JSON (`docs/build.md`). The builder answers with a `receipt`. |
 | `tick` | console → controller | A status report is due (`[console] status_every`). |
 
+The coordinator records routing decisions in `HGL_ROUTING`, on
+`hgl.routing.event.<repo>.<number>`, before their effects. The record contains
+`id`, `at`, `task`, source note sequence `trigger`, `rule`, `action`, `to`,
+`reason`, `candidates`, `state`, and `by`. A changed decision for the same source
+references the previous record in `supersedes`. The routing lease serializes the
+read, decision and publish; retained records prevent replay after the JetStream
+deduplication window. Only the coordinator role publishes; seats, builders and
+the console can read. `hgl-ai route list [--exceptions] [--repo R]` shows up to
+the most recent 10,000 records; `hgl-ai route show ID` searches retained records.
+Both support `--json`. Source bodies, titles and branches are not copied into
+events. The existing controller digest remains unchanged.
+
 For repositories with an automatic `[github.review_pools.<repo>]` on the sender and
 the coordinator, `note send --to controller` routes `ready` and structured review
 receipts through the coordinator. The coordinator validates against the current PR

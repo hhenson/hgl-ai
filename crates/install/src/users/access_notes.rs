@@ -7,6 +7,14 @@ pub(super) fn rows() -> Vec<Row> {
     // Columns: seat, coord, builder, console, slack, screen, screen-rules, precheck-rules.
     vec![
         row(Target::AccountInfo, [R, R, R, R, R, R, No, No]),
+        row(
+            subj(format!("{}.>", hgl_ai_proto::ROUTING_PREFIX)),
+            [No, W, No, No, No, No, No, No],
+        ),
+        row(
+            Target::Stream(hgl_ai_proto::STREAM_ROUTING.into()),
+            [R, R, R, R, No, No, No, No],
+        ),
         // Notes: seats, the coordinator and builders send them; the console its `tick`.
         row(
             subj(format!("{SUBJECT_PREFIX}.*")),

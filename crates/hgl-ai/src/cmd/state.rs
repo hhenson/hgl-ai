@@ -161,6 +161,7 @@ pub async fn init(ctx: &Ctx) -> anyhow::Result<i32> {
     }
     let names = [
         STREAM_NOTES,
+        hgl_ai_proto::STREAM_ROUTING,
         STREAM_OWNER,
         STREAM_USAGE,
         KV_STATE,

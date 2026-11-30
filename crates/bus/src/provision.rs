@@ -48,6 +48,20 @@ impl Bus {
             })
             .await
             .map_err(|e| nats(&format!("provisioning stream {STREAM_NOTES}"), e))?;
+        self.js
+            .create_or_update_stream(stream::Config {
+                name: hgl_ai_proto::STREAM_ROUTING.into(),
+                description: Some("hgl-ai routing decisions".into()),
+                subjects: vec![format!("{}.>", hgl_ai_proto::ROUTING_PREFIX)],
+                retention: stream::RetentionPolicy::Limits,
+                discard: stream::DiscardPolicy::Old,
+                storage: stream::StorageType::File,
+                duplicate_window: NOTES_DUPLICATE_WINDOW,
+                max_message_size: (MAX_VALUE_BYTES + (64 << 10)) as i32,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| nats("provisioning stream HGL_ROUTING", e))?;
         self.provision_screen_inbox(screen_controller).await?;
         self.js
             .create_or_update_stream(stream::Config {
