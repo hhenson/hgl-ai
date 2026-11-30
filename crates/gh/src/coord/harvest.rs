@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use hgl_ai_bus::{Bus, NOTES_DUPLICATE_WINDOW, NOTES_MAX_AGE};
+use hgl_ai_bus::{Bus, NOTES_MAX_AGE};
 use hgl_ai_config::parse_duration;
 use hgl_ai_proto::{Kind, Note, Seat};
 use serde::{Deserialize, Serialize};
@@ -39,8 +39,12 @@ impl Cursor {
              Group equivalent findings by failure, associate covered findings with existing rule IDs, \
              and count findings and distinct PRs without double-counting reposts. Propose a new trial \
              rule for a failure on two distinct PRs or one P1, keeping the list at 30 rules or fewer. \
+             Propose a mechanical form first whenever the diff, path, file shape, a parser or metadata \
+             can match the finding. Use judgement only when the finding requires reading. Install a \
+             mechanical rule once its check is implemented.\n\
              Store rule changes only on the hub via the owner-held writer and the rule revision read \
-             for the harvest. Report counts only on hgl-ai#203, and send the controller a done note."
+             for the harvest. Report counts only on hgl-ai#203, including the number and share of findings \
+             that were mechanised. Send the controller a done note."
         );
         let mut note = Note::new(
             s.coord_seat.clone(),
@@ -125,9 +129,8 @@ async fn schedule(b: &Bus, s: &Settings, now: DateTime<Utc>, lock: &LandLock) ->
     };
     let note = cursor.note(s)?;
     let id = cursor.id();
-    // Protect a retry after the deduplication window with the retained assignment.
+    // The hub's duplicate window runs on a different clock. Always check retained notes on retry.
     let published = retry
-        && age(cursor.through) >= NOTES_DUPLICATE_WINDOW
         && b.retained_note(Some(&note.recipient), 1, &id)
             .await?
             .is_some();
@@ -204,7 +207,16 @@ mod tests {
                 .contains("(2026-11-29T12:00:00+00:00, 2026-11-30T12:00:00+00:00]")
         );
         assert!(note.body.contains("distinct PRs"));
+        assert!(note.body.contains("Propose a mechanical form first"));
+        assert!(
+            note.body
+                .contains("Use judgement only when the finding requires reading")
+        );
         assert!(note.body.contains("Report counts only"));
+        assert!(
+            note.body
+                .contains("the number and share of findings that were mechanised")
+        );
         round(&a, &s, now + TimeDelta::hours(23)).await.unwrap();
         assert_eq!(assignments(&a).await.len(), 1);
         a.state_put(PERIOD_KEY, "3d").await.unwrap();
@@ -225,6 +237,7 @@ mod tests {
         for sent in [false, true] {
             let Some(h) = hub() else { return };
             let b = bus(&h).await;
+            let url = b.url().to_owned();
             let s = settings_for_harvest();
             let cursor = Cursor {
                 since: time() - TimeDelta::days(1),
@@ -235,10 +248,17 @@ mod tests {
             if sent {
                 let note = cursor.note(&s).unwrap();
                 b.send_with_id(&note, &cursor.id()).await.unwrap();
+                // A retry must use retained history even when its local clock lags.
+                // Refuse any new publish so JetStream deduplication cannot mask one.
+                let js = async_nats::jetstream::new(async_nats::connect(&url).await.unwrap());
+                let stream = js.get_stream(hgl_ai_proto::STREAM_NOTES).await.unwrap();
+                let mut config = stream.cached_info().config.clone();
+                config.sealed = true;
+                js.update_stream(&config).await.unwrap();
             }
             drop(b);
-            let restarted = bus(&h).await;
-            round(&restarted, &s, time() + TimeDelta::days(2))
+            let restarted = Bus::connect_url(&url, None).await.unwrap();
+            round(&restarted, &s, time() - TimeDelta::minutes(5))
                 .await
                 .unwrap();
             assert_eq!(assignments(&restarted).await, [cursor.note(&s).unwrap()]);

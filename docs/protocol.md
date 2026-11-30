@@ -735,9 +735,10 @@ The `HGL_STATE/precheck.harvest.period` setting accepts a positive duration
 and defaults to `1d`. Under `HGL_LOCKS/lock.precheck.harvest`, the coordinator
 reserves the next window in `HGL_STATE/precheck.harvest.cursor` before sending
 its `assign` to `architect` for `hgl-ai#203`. A retry uses the same message ID
-and checks retained notes after the duplicate window. If the reservation is
-older than note retention, the next assignment expands the window from the
-same start. The coordinator defers assignments during `hold` or `drain`.
+and checks retained notes before resending, regardless of coordinator time.
+If the reservation is older than note retention, the next assignment expands
+the window from the same start. The coordinator defers assignments during
+`hold` or `drain`.
 
 `HGL_STATE/precheck.judgement.<digest>` holds one shadow result per repository,
 PR, base, head, Ready revision, rule revision, seat binding and validation version.

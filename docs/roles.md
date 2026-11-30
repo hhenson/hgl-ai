@@ -202,7 +202,12 @@ Deleting the setting restores the daily cadence.
 
 Harvest sendbacks, posted review receipts, bot inline findings and ledger
 escapes. Count occurrences and distinct PRs per failure. A new trial rule
-needs two PRs or one P1. Keep rule text on the hub and post counts on #203.
+needs two PRs or one P1. Propose a mechanical form first whenever the diff,
+path, file shape, a parser or metadata can match the finding. Use judgement
+only when the finding requires reading. Install mechanical rules once their
+checks exist. Keep rule text on the hub and post counts on #203, including the
+number and share of findings that were mechanised.
+[Owner ruling on #209](https://github.com/hhenson/hgl-ai/issues/209#issuecomment-7281279027).
 
 `hgl-ai precheck report` reads the hub ledger for landed PRs. The date filter
 uses the UTC landing date. Upkeep uses all recorded evidence. A reported
