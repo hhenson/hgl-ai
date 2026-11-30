@@ -31,7 +31,11 @@ enum Command {
     /// Provision the stream and buckets on the hub (idempotent).
     Init,
     /// Check configuration, hub, agent CLIs, skills, services and disk.
-    Doctor,
+    Doctor {
+        /// Check the Linux Podman builder as hgl_build.
+        #[arg(long, value_parser = ["podman"])]
+        builder_runtime: Option<String>,
+    },
     /// Manage this host's seats.
     Seat(cmd::seat::Args),
     /// Start or attach an interactive agent session for a seat.
@@ -134,7 +138,9 @@ fn dispatch(
         Command::Server(a) => Box::pin(cmd::server::run(ctx, a)),
         Command::Client(a) => Box::pin(cmd::client::run(ctx, a)),
         Command::Init => Box::pin(cmd::state::init(ctx)),
-        Command::Doctor => Box::pin(cmd::doctor::run(ctx)),
+        Command::Doctor { builder_runtime } => {
+            Box::pin(cmd::doctor::run(ctx, builder_runtime.is_some()))
+        }
         Command::Seat(a) => Box::pin(cmd::seat::run(ctx, a)),
         Command::Agent(a) => Box::pin(cmd::agent::run(ctx, a)),
         Command::Bridge(a) => Box::pin(cmd::bridge::run(ctx, a, notify_socket)),

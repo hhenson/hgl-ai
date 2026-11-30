@@ -374,6 +374,9 @@ pub struct BuilderRecord {
     pub platform: Platform,
     #[serde(default)]
     pub arch: String,
+    /// Pinned OCI manifest of a container builder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
     pub executor: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
@@ -381,7 +384,7 @@ pub struct BuilderRecord {
     /// Why it is not reachable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// `active`, `draining` or `retired`.
+    /// `active`, `comparison` (explicit label only), `draining` or `retired`.
     pub state: String,
     pub slots: u32,
     pub busy: u32,

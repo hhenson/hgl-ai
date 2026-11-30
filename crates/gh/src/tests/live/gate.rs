@@ -228,6 +228,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
         inbox: hgl_ai_proto::build::builder_inbox("parked").unwrap(),
         platform,
         arch: String::new(),
+        image_digest: None,
         executor: "local".into(),
         proxy: None,
         reachable: true,
