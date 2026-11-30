@@ -46,6 +46,7 @@ fn hgl(config: &Path, args: &[&str]) -> Command {
         .env("GH_TOKEN", "fixture")
         .env_remove("HGL_AI_SEAT")
         .env_remove("HGL_AI_CONFIG")
+        .env_remove("HGL_AI_HUB_CREDENTIAL")
         .env("CODEX_HOME", config.with_extension("codex-home"))
         .env("HGL_AI_USAGE_CLAUDE", config.with_extension("claude-usage"))
         .env("HGL_AI_USAGE_AGY", config.with_extension("agy-usage"))
@@ -1299,7 +1300,9 @@ fn startup_drains_live_backlog_before_dispatch() {
     // Exceed JetStream's default max_ack_pending as well as the bridge channel.
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let bus = hgl_ai_bus::Bus::connect(&cfg).await.unwrap();
+        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
+            .await
+            .unwrap();
         let mut old = bus
             .inbox_with(
                 &Seat::new("r1").unwrap(),

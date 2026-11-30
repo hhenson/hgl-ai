@@ -119,6 +119,8 @@ pub enum Prep {
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {
+    /// Cache lease assigned by the builder, before recipe environment overrides.
+    pub cargo_slot: Option<PathBuf>,
     pub name: String,
     pub script: String,
     /// Relative to the checkout.

@@ -8,15 +8,33 @@ use hgl_ai_proto::Seat;
 use serde::{Deserialize, Serialize};
 
 /// Seats considered by the read-only implementation assignment picker.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ImplementorPool {
     pub seats: Vec<Seat>,
     pub exclude: Vec<Seat>,
+    /// A seat is free below this many active tasks. Zero disables recommendations.
+    pub max_active: usize,
+    /// Include tasks whose pull request is waiting on review.
+    pub count_in_review: bool,
     pub prefer_balanced: bool,
     /// Additional model slugs treated as balanced or frontier by the picker.
     pub balanced_models: Vec<String>,
     pub frontier_models: Vec<String>,
+}
+
+impl Default for ImplementorPool {
+    fn default() -> Self {
+        Self {
+            seats: Vec::new(),
+            exclude: Vec::new(),
+            max_active: 2,
+            count_in_review: false,
+            prefer_balanced: false,
+            balanced_models: Vec::new(),
+            frontier_models: Vec::new(),
+        }
+    }
 }
 
 impl ImplementorPool {
@@ -477,6 +495,21 @@ pub fn validate_pins(pins: &[Pin]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implementor_pool_load_settings_default_and_round_trip() {
+        let old: ImplementorPool = toml::from_str(r#"seats = ["w1"]"#).unwrap();
+        assert_eq!(old.max_active, 2);
+        assert!(!old.count_in_review);
+        let explicit: ImplementorPool =
+            toml::from_str("max_active = 3\ncount_in_review = true").unwrap();
+        assert_eq!(explicit.max_active, 3);
+        assert!(explicit.count_in_review);
+        assert_eq!(
+            toml::from_str::<ImplementorPool>(&toml::to_string(&explicit).unwrap()).unwrap(),
+            explicit
+        );
+    }
 
     #[test]
     fn reviewer_pool_tier_overrides_round_trip_and_fall_back_only_when_omitted() {

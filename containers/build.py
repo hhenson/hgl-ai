@@ -47,6 +47,8 @@ def main():
     lock = tomllib.loads(lock_text)
     if not re.fullmatch(r"[^@]+@sha256:[0-9a-f]{64}", lock["base"]):
         parser.error("base must be pinned by digest")
+    if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", lock["ubuntu_snapshot"]):
+        parser.error("ubuntu_snapshot must be a UTC snapshot timestamp")
     machine = platform.machine()
     arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine)
     target = f"{platform.system().lower()}/{arch}"
@@ -54,7 +56,8 @@ def main():
         parser.error(f"unsupported native platform {target}")
     assets = lock["assets"][arch]
     toolchain_args = {
-        "BASE": lock["base"], "APT_PACKAGES": package_args(lock["apt"]),
+        "BASE": lock["base"], "UBUNTU_SNAPSHOT": lock["ubuntu_snapshot"],
+        "APT_PACKAGES": package_args(lock["apt"]),
         "BUILD_PACKAGES": package_args(lock["build_apt"]),
         "RUST_TOOLCHAINS": " ".join(lock["rust"]), "NATS": lock["nats"],
         "NATS_SHA256": assets["nats_sha256"],

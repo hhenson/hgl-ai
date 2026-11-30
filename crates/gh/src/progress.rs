@@ -20,6 +20,7 @@ use crate::{Result, state};
 /// wrapper's pins follow; it runs after the landing lock is released.
 pub const LANDED_LOG: &str = "landed.log";
 pub const MAIN: &str = "main";
+pub const CONFIG: &str = "repository configuration";
 pub const NOTES: &str = "notes";
 pub const COMMENT: &str = "comment";
 pub const PINS: &str = "pins";
@@ -76,6 +77,9 @@ pub struct Progress {
     /// first line stay (r5's finding 14 on #257).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_body: Option<String>,
+    /// The active revisions imported before the notifications were prepared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_revisions: Vec<(String, u64)>,
     /// Bounded report of advisory hosted checks from the gate at merge time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosted_advisory: Option<String>,
@@ -102,6 +106,7 @@ impl Progress {
             pins: false,
             notes_at: None,
             landed_body: None,
+            config_revisions: Vec::new(),
             hosted_advisory: None,
             task: None,
             updated_at: hgl_ai_proto::utc_now_stamp(),
@@ -163,6 +168,11 @@ impl Progress {
     }
 
     pub fn has(&self, step: &str) -> bool {
+        // An older record can already have notified its seats or only owe pins.
+        if step == CONFIG && (self.landed_body.is_some() || (self.has(NOTES) && self.has(COMMENT)))
+        {
+            return true;
+        }
         self.done.iter().any(|d| d == step)
     }
 

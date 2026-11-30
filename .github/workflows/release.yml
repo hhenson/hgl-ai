@@ -62,7 +62,7 @@ jobs:
           # GitHub's arm64 Linux runner (free for public repositories): a
           # native build, so the musl C toolchain of the image serves `ring`.
           - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
+            os: ubuntu-26.04-arm
           - target: aarch64-apple-darwin
             os: macos-26
     runs-on: ${{ matrix.os }}

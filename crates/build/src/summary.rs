@@ -415,6 +415,7 @@ mod tests {
     pub(crate) fn sample() -> Summary {
         Summary {
             checkout_sha: None,
+            tree: None,
             v: BUILD_VERSION,
             id: "20261127-083000-3fa9c1".into(),
             repo: "demo".into(),

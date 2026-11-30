@@ -514,6 +514,7 @@ pub(crate) fn left_of(p: Option<&Progress>, steps: AfterSteps, wrapper: &str) ->
     let mut all = vec![
         (progress::LANDED_LOG, state::KEY_LANDED.to_string()),
         (progress::MAIN, state::KEY_MAIN.to_string()),
+        (progress::CONFIG, "repository configuration".into()),
     ];
     if steps.notes {
         all.push((progress::NOTES, "the landed notes".into()));

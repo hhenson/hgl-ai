@@ -616,7 +616,10 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
             Os::MacOs => {
                 let plist = service::system_unit_path(os, s).display().to_string();
                 // A loaded daemon keeps its old plist, and `bootstrap` refuses it.
-                if service::system_state(sys, s) != service::State::NotInstalled {
+                if matches!(
+                    service::system_state(sys, s),
+                    service::State::Running | service::State::Stopped
+                ) {
                     root.step(
                         &format!("unload {} to load its new plist", s.label()),
                         Cmd::new("launchctl").args(["bootout", &format!("system/{}", s.label())]),
@@ -823,6 +826,7 @@ pub fn status(
         let text = match st {
             service::State::Running => "running",
             service::State::Stopped => "stopped",
+            service::State::Unloaded => "installed, not loaded",
             service::State::NotInstalled => "not installed",
         };
         up &= st == service::State::Running
@@ -855,6 +859,7 @@ pub fn status(
 }
 
 /// Start or stop (`verb`) the server side's services: root steps, each confirmed.
+/// On macOS `stop` unloads each daemon, so `start` loads an installed one first.
 pub fn control(sys: &dyn System, verb: &str, print_only: bool) -> Result<Option<String>> {
     let mut root = Root {
         sys,
@@ -871,7 +876,10 @@ pub fn control(sys: &dyn System, verb: &str, print_only: bool) -> Result<Option<
         svcs.reverse();
     }
     for s in svcs {
-        if service::system_state(sys, s) == service::State::NotInstalled {
+        let state = service::system_state(sys, s);
+        if state == service::State::NotInstalled
+            || (state == service::State::Unloaded && verb == "stop")
+        {
             continue;
         }
         let cmd = match sys.env().os {
@@ -880,6 +888,17 @@ pub fn control(sys: &dyn System, verb: &str, print_only: bool) -> Result<Option<
                 Cmd::new("launchctl").args(["bootout", &format!("system/{}", s.label())])
             }
             Os::MacOs => {
+                if state == service::State::Unloaded {
+                    let plist = service::system_unit_path(Os::MacOs, s);
+                    root.step(
+                        &format!("load {}", s.short()),
+                        Cmd::new("launchctl").args([
+                            "bootstrap",
+                            "system",
+                            &plist.display().to_string(),
+                        ]),
+                    )?;
+                }
                 Cmd::new("launchctl").args(["kickstart", &format!("system/{}", s.label())])
             }
         };
@@ -961,6 +980,10 @@ pub fn uninstall(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+    use std::rc::Rc;
+
     use super::*;
     use crate::Output;
     use crate::sys::fake::Fake;
@@ -1858,6 +1881,187 @@ mod tests {
         }
     }
 
+    /// The system domain of a scripted `launchctl`, answering as the real one does:
+    /// 113 for a job it has not loaded, 3 for a `bootout` of one, 5 for a second
+    /// `bootstrap` (hgl-ai#450).
+    #[derive(Default)]
+    struct Launchd {
+        loaded: BTreeSet<String>,
+        /// The next command of this verb fails.
+        fail: Option<&'static str>,
+        /// Another process loads the job just before the next `bootstrap`.
+        race: bool,
+    }
+
+    const HUB: &str = "io.github.hhenson.hgl-ai.hub";
+    const COORD: &str = "io.github.hhenson.hgl-ai.coord";
+    const CONSOLE: &str = "io.github.hhenson.hgl-ai.console";
+
+    /// A host with the hub, coordinator and console plists installed and loaded, and no
+    /// Slack daemon.
+    fn launchd(d: &Path) -> (Fake, Rc<RefCell<Launchd>>) {
+        let f = Fake::new(d, Os::MacOs);
+        for s in [Service::Hub, Service::Coord, Service::Console] {
+            f.present
+                .borrow_mut()
+                .insert(service::system_unit_path(Os::MacOs, s));
+        }
+        let state = Rc::new(RefCell::new(Launchd {
+            loaded: [HUB, COORD, CONSOLE].map(String::from).into(),
+            ..Default::default()
+        }));
+        let shared = state.clone();
+        f.on(move |c| {
+            let mut l = shared.borrow_mut();
+            let mut a: Vec<&str> = c.args.iter().map(String::as_str).collect();
+            if c.program == "sudo" {
+                assert_eq!(a.remove(0), "launchctl", "{c}");
+            } else if c.program != "launchctl" {
+                return Output::failure(1, "");
+            }
+            let label = |t: &str| t.strip_prefix("system/").unwrap().to_string();
+            if l.fail == Some(a[0]) {
+                l.fail = None;
+                return Output::failure(1, "interrupted");
+            }
+            match a.as_slice() {
+                ["print", t] if l.loaded.contains(&label(t)) => Output::success("state = running"),
+                ["print", _] => Output::failure(113, "Could not find service"),
+                ["bootout", t] if l.loaded.remove(&label(t)) => Output::success(""),
+                ["bootout", _] => Output::failure(3, "No such process"),
+                ["bootstrap", "system", plist] => {
+                    let name = Path::new(plist).file_stem().unwrap().to_str().unwrap();
+                    if std::mem::take(&mut l.race) {
+                        l.loaded.insert(name.to_string());
+                    }
+                    if l.loaded.insert(name.to_string()) {
+                        Output::success("")
+                    } else {
+                        Output::failure(5, "Bootstrap failed: 5: Input/output error")
+                    }
+                }
+                ["kickstart", t] if l.loaded.contains(&label(t)) => Output::success(""),
+                ["kickstart", _] => Output::failure(113, "Could not find service"),
+                _ => panic!("unexpected {c}"),
+            }
+        });
+        (f, state)
+    }
+
+    /// The root commands `control` ran since the last call, without `sudo launchctl`.
+    fn ran(f: &Fake, verb: &str) -> (Result<Option<String>>, Vec<String>) {
+        f.cmds.borrow_mut().clear();
+        let result = control(f, verb, false);
+        let runs = f
+            .runs()
+            .iter()
+            .map(|r| r.strip_prefix("sudo launchctl ").unwrap().to_string())
+            .collect();
+        (result, runs)
+    }
+
+    fn load(label: &str) -> String {
+        format!("bootstrap system /Library/LaunchDaemons/{label}.plist")
+    }
+
+    fn kick(label: &str) -> String {
+        format!("kickstart system/{label}")
+    }
+
+    fn up(f: &Fake) -> (bool, String) {
+        f.said.borrow_mut().clear();
+        let su = hgl_ai_config::ServerUser {
+            name: "_hgl-ai".into(),
+            home: "/Library/hgl-ai".into(),
+            console_url: None,
+            slack: false,
+            client_user: None,
+        };
+        (status(f, &su, None), f.output())
+    }
+
+    /// hgl-ai#450: `stop` boots the daemons out, so `start` must load them again.
+    #[test]
+    fn macos_start_loads_the_daemons_stop_unloaded() {
+        let d = tempfile::tempdir().unwrap();
+        let (f, l) = launchd(d.path());
+        let (result, runs) = ran(&f, "stop");
+        result.unwrap();
+        assert_eq!(
+            runs,
+            [CONSOLE, COORD, HUB].map(|s| format!("bootout system/{s}"))
+        );
+        let (ok, said) = up(&f);
+        assert!(!ok, "{said}");
+        for s in ["hub", "coord", "console"] {
+            assert!(
+                said.contains(&format!("{s} (system, as _hgl-ai): installed, not loaded")),
+                "{said}"
+            );
+        }
+        assert!(
+            said.contains("slack (system, as _hgl-ai): not installed"),
+            "{said}"
+        );
+        // Nothing is left to unload.
+        let (result, runs) = ran(&f, "stop");
+        result.unwrap();
+        assert!(runs.is_empty(), "{runs:?}");
+        // The printed steps load before they start, and run nothing.
+        f.cmds.borrow_mut().clear();
+        let script = control(&f, "start", true).unwrap().unwrap();
+        let at = |s: String| script.find(&format!("sudo launchctl {s}")).expect(&script);
+        assert!(at(load(HUB)) < at(kick(HUB)), "{script}");
+        assert!(f.runs().is_empty());
+        // Hub first; the absent Slack daemon is left alone.
+        let (result, runs) = ran(&f, "start");
+        result.unwrap();
+        assert_eq!(
+            runs,
+            [HUB, COORD, CONSOLE]
+                .into_iter()
+                .flat_map(|s| [load(s), kick(s)])
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(l.borrow().loaded.len(), 3);
+        assert!(up(&f).0);
+        // Loaded daemons are only kickstarted.
+        let (result, runs) = ran(&f, "start");
+        result.unwrap();
+        assert_eq!(runs, [HUB, COORD, CONSOLE].map(kick));
+        // One unloaded among loaded ones.
+        l.borrow_mut().loaded.remove(COORD);
+        let (result, runs) = ran(&f, "start");
+        result.unwrap();
+        assert_eq!(runs, [kick(HUB), load(COORD), kick(COORD), kick(CONSOLE)]);
+    }
+
+    /// A `start` that failed part way, or lost a race to load a daemon, reports it; the
+    /// next one finishes without loading anything twice.
+    #[test]
+    fn macos_start_resumes_after_a_failed_step() {
+        let d = tempfile::tempdir().unwrap();
+        let (f, l) = launchd(d.path());
+        for (fail, race) in [
+            (Some("bootstrap"), false),
+            (Some("kickstart"), false),
+            (None, true),
+        ] {
+            ran(&f, "stop").0.unwrap();
+            l.borrow_mut().fail = fail;
+            l.borrow_mut().race = race;
+            let (result, runs) = ran(&f, "start");
+            assert!(result.is_err(), "{fail:?} {race}: {runs:?}");
+            assert_eq!(runs.first(), Some(&load(HUB)));
+            assert!(!up(&f).0);
+            let loaded = l.borrow().loaded.contains(HUB);
+            let (result, runs) = ran(&f, "start");
+            result.unwrap();
+            assert_eq!(runs.contains(&load(HUB)), !loaded, "{runs:?}");
+            assert!(up(&f).0);
+        }
+    }
+
     #[test]
     fn macos_launch_daemons() {
         let d = tempfile::tempdir().unwrap();
@@ -1910,8 +2114,15 @@ mod tests {
         let mut o = opts(true);
         o.user = "_hgl-ai".into();
         o.home = PathBuf::from("/Library/hgl-ai");
-        for loaded in [true, false] {
+        // An unloaded daemon with its plist installed (after `server stop`) has
+        // nothing to unload either (hgl-ai#450).
+        for (loaded, present) in [(true, true), (false, true), (false, false)] {
             let f = fake(d.path(), Os::MacOs, true);
+            if present {
+                f.present
+                    .borrow_mut()
+                    .insert(service::system_unit_path(Os::MacOs, Service::Hub));
+            }
             if !loaded {
                 f.on(|c| match c.args.first().map(String::as_str) {
                     Some("print") => Output::failure(113, "Could not find service"),
