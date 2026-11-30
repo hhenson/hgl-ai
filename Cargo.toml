@@ -9,11 +9,15 @@ rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/hhenson/hgl-ai"
 
+[workspace.lints.clippy]
+large_futures = "deny"
+
 [workspace.dependencies]
 hgl-ai-proto = { path = "crates/proto" }
 hgl-ai-config = { path = "crates/config" }
 hgl-ai-bus = { path = "crates/bus" }
 hgl-ai-cap = { path = "crates/cap" }
+hgl-ai-seatbelt = { path = "crates/seatbelt" }
 hgl-ai-tree = { path = "crates/tree" }
 hgl-ai-bridge = { path = "crates/bridge" }
 hgl-ai-install = { path = "crates/install" }
@@ -42,6 +46,7 @@ chrono-tz = { version = "=0.10.4", features = ["serde"] }
 regex = "1"
 jiff = "1"
 tempfile = "3"
+rustix = { version = "1", features = ["fs"] }
 base64 = "0.22"
 libc = "0.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }

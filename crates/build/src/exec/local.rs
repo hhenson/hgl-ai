@@ -21,6 +21,7 @@ pub struct Local {
     root: PathBuf,
     sdk: BTreeMap<String, String>,
     git: Git,
+    require_seatbelt: bool,
 }
 
 impl Local {
@@ -30,16 +31,203 @@ impl Local {
             root,
             sdk,
             git,
+            require_seatbelt: false,
         }
+    }
+
+    pub fn require_seatbelt(mut self, required: bool) -> Self {
+        self.require_seatbelt = required;
+        self
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    fn profiled_step(
+        &self,
+        ws: &Workspace,
+        step: &StepSpec,
+        log: &Path,
+        cancel: &Cancel,
+        cap: CapSpec,
+    ) -> std::io::Result<StepRun> {
+        use hgl_ai_seatbelt::{Launch, Mode, Network, Role, service_home};
+        let home = service_home()?;
+        // Only the supervisor knows the grant roots. A recipe's cwd and env may
+        // select paths inside them but must never widen the profile.
+        let work = Path::new(ws.job.as_ref().unwrap_or(&ws.src));
+        let scratch = if ws.job.is_some() {
+            work
+        } else {
+            Path::new(&ws.tmp)
+        };
+        let cache = home.join(".cache/hgl-ai/seatbelt-builder");
+        std::fs::create_dir_all(&cache)?;
+        let mut run = Launch::new(
+            Role::BuilderStep,
+            Network::Local,
+            Mode::MultiUser,
+            work,
+            &cache,
+            scratch,
+            None,
+        )?;
+        self.grant_step_paths(ws, step.cargo_slot.as_deref(), |path, write| {
+            run.grant(path, write).map(drop)
+        })?;
+        run.toolchain(&home)?;
+        run.set_env("CARGO_HOME", cache.join("cargo"));
+        run.set_env("npm_config_cache", cache.join("npm"));
+        // Recipe variables reach only env inside the sandbox, never the launcher
+        // or dynamic loader. Drop the daemon's credentials before starting sh.
+        let mut cmd = run.command("/usr/bin/env")?;
+        step_environment(&mut cmd, step, &run.env)?;
+        let src = Path::new(&ws.src).canonicalize()?;
+        let cwd = src.join(&step.cwd).canonicalize()?;
+        if !cwd.starts_with(&src) || !src.starts_with(work.canonicalize()?) {
+            return Err(std::io::Error::other("step cwd outside checkout"));
+        }
+        cmd.current_dir(cwd);
+        let mut result = run_capped(&cmd, cap, log, cancel);
+        if result.exit != Some(0)
+            && result.error.is_none()
+            && result.limit.is_none()
+            && !result.stopped
+        {
+            result.error = Some(step_diagnostic(log));
+        }
+        Ok(result)
+    }
+
+    fn grant_step_paths(
+        &self,
+        ws: &Workspace,
+        cargo_slot: Option<&Path>,
+        mut grant: impl FnMut(&Path, bool) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        if ws.job.is_none() {
+            std::fs::create_dir_all(&ws.build)?;
+            grant(Path::new(&ws.build), true)?;
+        }
+        if let Some(clone) = &ws.clone {
+            grant(Path::new(clone), false)?;
+        }
+        if let Some(slot) = cargo_slot {
+            if slot.parent() != Some(self.cargo_cache_dir().as_path()) {
+                return Err(std::io::Error::other("unexpected Cargo lease directory"));
+            }
+            std::fs::create_dir_all(slot)?;
+            grant(slot, true)?;
+        }
+        for sdk in self.sdk.keys().filter_map(|k| self.sdk(k)) {
+            if Path::new(&sdk).try_exists()? {
+                grant(Path::new(&sdk), false)?;
+            }
+        }
+        Ok(())
+    }
+
     fn cargo_cache_dir(&self) -> PathBuf {
         self.root.join("cargo-cache").join(self.platform.as_str())
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MacStepMode {
+    MultiUser,
+    Inherited,
+    ConsoleUser,
+}
+
+impl MacStepMode {
+    fn select(
+        needs_profile: bool,
+        foreground: bool,
+        is_console_developer: impl FnOnce() -> std::io::Result<bool>,
+    ) -> std::io::Result<Self> {
+        if !needs_profile {
+            return Ok(Self::Inherited);
+        }
+        if foreground && is_console_developer()? {
+            return Ok(Self::ConsoleUser);
+        }
+        Ok(Self::MultiUser)
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::MultiUser => "multi-user builder-step profile",
+            Self::Inherited => "inherited Seatbelt profile",
+            Self::ConsoleUser => "unconfined console-user foreground build",
+        }
+    }
+}
+
+/// Recipe variables are passed after env -i, never to sandbox-exec or its loader.
+fn step_environment(
+    cmd: &mut Command,
+    step: &StepSpec,
+    paths: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> std::io::Result<()> {
+    cmd.arg("-i");
+    for name in ["PATH", "LANG", "LC_ALL", "DEVELOPER_DIR"] {
+        if let Some(val) = std::env::var_os(name) {
+            let mut pair = std::ffi::OsString::from(format!("{name}="));
+            pair.push(val);
+            cmd.arg(pair);
+        }
+    }
+    for (key, value) in &step.env {
+        if key.is_empty() || key.starts_with('-') || key.contains('=') {
+            return Err(std::io::Error::other("invalid recipe environment name"));
+        }
+        cmd.arg(format!("{key}={value}"));
+    }
+    for (key, val) in paths {
+        let mut pair = key.clone();
+        pair.push("=");
+        pair.push(val);
+        cmd.arg(pair);
+    }
+    cmd.args(["/bin/sh", "-c", &step.script]);
+    Ok(())
+}
+
+fn inherited_step(step: &StepSpec, cwd: &Path, tmp: &Path) -> std::io::Result<Command> {
+    let mut paths = ["HOME", "CARGO_HOME", "RUSTUP_HOME"]
+        .into_iter()
+        .filter_map(|key| std::env::var_os(key).map(|val| (key.into(), val)))
+        .collect::<Vec<_>>();
+    paths.push(("TMPDIR".into(), tmp.as_os_str().to_owned()));
+    let mut cmd = Command::new("/usr/bin/env");
+    step_environment(&mut cmd, step, &paths)?;
+    cmd.current_dir(cwd);
+    Ok(cmd)
+}
+
+/// Pin the root and each directory before enumerating or opening an artifact.
+fn artifact_directory(ws: &Workspace, dir: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    let roots = [&ws.src, &ws.build, &ws.tmp];
+    let (root, rel) = if let Some(job) = &ws.job {
+        dir.strip_prefix(job).ok().map(|rel| (job, rel))
+    } else {
+        roots
+            .into_iter()
+            .filter(|r| !r.is_empty())
+            .find_map(|root| dir.strip_prefix(root).ok().map(|rel| (root, rel)))
+    }
+    .ok_or_else(|| std::io::Error::other("artifact directory outside workspace"))?;
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut fd = open(root.as_str(), flags, Mode::empty())?;
+    for part in rel.components() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(std::io::Error::other("invalid artifact path"));
+        };
+        fd = openat(&fd, name, flags, Mode::empty())?;
+    }
+    Ok(fd)
 }
 
 impl HostOps for Local {
@@ -66,6 +254,35 @@ impl HostOps for Local {
                 .map_err(|e| HostError::Failed(format!("removing {path}: {e}"))),
         }
     }
+}
+
+/// Keep the command's own final diagnostic within the summary's output budget.
+fn step_diagnostic(log: &Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let tail = || -> std::io::Result<String> {
+        let mut file = std::fs::File::open(log)?;
+        let len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(4096)))?;
+        let mut bytes = Vec::new();
+        file.take(4096).read_to_end(&mut bytes)?;
+        let text = String::from_utf8_lossy(&bytes);
+        // A partial first line could begin in the middle of a secret.
+        let complete = if len > 4096 {
+            text.split_once('\n').map_or("", |(_, rest)| rest)
+        } else {
+            &text
+        };
+        let line = complete
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("see step log");
+        Ok(hgl_ai_proto::redact::single_line(line.trim(), 384))
+    };
+    format!(
+        "Seatbelt builder-step: {}",
+        tail().unwrap_or_else(|_| "see step log".into())
+    )
 }
 
 /// User and system time of reaped children so far.
@@ -194,7 +411,38 @@ impl Executor for Local {
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
             .with_address_limit(step.address_limit);
-        run_capped(&cmd, spec, log, cancel)
+        if self.platform != Platform::Macos {
+            return run_capped(&cmd, spec, log, cancel);
+        }
+
+        let foreground = ws.job.is_none() && !self.require_seatbelt;
+        hgl_ai_seatbelt::needs_profile(self.require_seatbelt)
+            .and_then(|needs_profile| {
+                MacStepMode::select(
+                    needs_profile,
+                    foreground,
+                    hgl_ai_seatbelt::is_console_developer,
+                )
+            })
+            .and_then(|mode| {
+                tracing::info!(mode = mode.label(), "macOS local build step");
+                match mode {
+                    MacStepMode::MultiUser => self.profiled_step(ws, step, log, cancel, spec),
+                    MacStepMode::Inherited => {
+                        let cmd = inherited_step(
+                            step,
+                            &Path::new(&ws.src).join(&step.cwd),
+                            Path::new(&ws.tmp),
+                        )?;
+                        Ok(run_capped(&cmd, spec, log, cancel))
+                    }
+                    MacStepMode::ConsoleUser => Ok(run_capped(&cmd, spec, log, cancel)),
+                }
+            })
+            .unwrap_or_else(|e| StepRun {
+                error: Some(format!("Seatbelt builder-step: {e}")),
+                ..Default::default()
+            })
     }
 
     fn collect(
@@ -220,31 +468,60 @@ impl Executor for Local {
                 (Some(d), Some(f)) => (d.to_path_buf(), f.to_string_lossy().into_owned()),
                 _ => continue,
             };
-            let Ok(rd) = std::fs::read_dir(&dir) else {
+            let Ok(directory) = artifact_directory(ws, &dir) else {
                 continue;
             };
-            let mut names: Vec<_> = rd
+            let Ok(entries) = rustix::fs::Dir::read_from(&directory) else {
+                continue;
+            };
+            let mut names: Vec<_> = entries
                 .flatten()
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| wildcard(&pat, n))
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_str().ok()?;
+                    (name != "." && name != ".." && wildcard(&pat, name)).then(|| name.to_owned())
+                })
                 .collect();
             names.sort();
             for n in names {
                 if out.len() >= ARTIFACT_FILES || cancel.is_cancelled() {
                     return out;
                 }
-                let from = dir.join(&n);
-                let len = std::fs::metadata(&from).map(|m| m.len()).unwrap_or(0);
-                if total + len > ARTIFACT_LIMIT {
+                use rustix::fs::{Mode, OFlags, openat};
+                use std::io::Read as _;
+                let Ok(fd) = openat(
+                    &directory,
+                    n.as_str(),
+                    OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) else {
+                    continue;
+                };
+                let file = std::fs::File::from(fd);
+                let Ok(meta) = file.metadata() else { continue };
+                let budget = ARTIFACT_LIMIT - total;
+                if !meta.is_file() || meta.len() > budget {
                     continue;
                 }
                 if std::fs::create_dir_all(dest).is_err() {
                     return out;
                 }
+                // Publish only a complete regular file. Replacing a destination name
+                // atomically also avoids following a pre-existing destination symlink.
+                let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dest) else {
+                    continue;
+                };
+                let Ok(bytes) = std::io::copy(&mut file.take(budget + 1), &mut tmp) else {
+                    continue;
+                };
                 let to = dest.join(&n);
-                if std::fs::copy(&from, &to).is_ok() {
-                    total += len;
+                use std::os::unix::fs::PermissionsExt;
+                let permissions =
+                    std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777);
+                if bytes <= budget
+                    && tmp.as_file().set_permissions(permissions).is_ok()
+                    && tmp.persist(&to).is_ok()
+                {
+                    total += bytes;
                     out.push(to);
                 }
             }
@@ -379,4 +656,125 @@ pub fn free_gb(p: &Path) -> Option<u64> {
     #[allow(clippy::unnecessary_cast)]
     let bytes = (s.f_bavail as u64).saturating_mul(s.f_frsize as u64);
     Some(bytes / 1_000_000_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn console_foreground_keeps_host_execution_and_service_steps_require_the_profile() {
+        assert_eq!(
+            MacStepMode::select(true, true, || Ok(true)).unwrap(),
+            MacStepMode::ConsoleUser
+        );
+        assert_eq!(
+            MacStepMode::select(true, true, || Ok(false)).unwrap(),
+            MacStepMode::MultiUser
+        );
+        assert_eq!(
+            MacStepMode::select(true, false, || panic!("daemon job")).unwrap(),
+            MacStepMode::MultiUser
+        );
+        assert_eq!(
+            MacStepMode::select(false, true, || panic!(
+                "confined seat cannot stat the console"
+            ))
+            .unwrap(),
+            MacStepMode::Inherited
+        );
+        assert!(
+            MacStepMode::select(true, true, || Err(std::io::Error::other(
+                "unknown console owner"
+            )))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn confined_steps_drop_credentials_and_preserve_explicit_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let tmp = cwd.join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let step = StepSpec {
+            name: "env".into(),
+            cwd: ".".into(),
+            env: vec![
+                ("RECIPE_VAR".into(), "kept".into()),
+                ("TMPDIR".into(), "wrong".into()),
+            ],
+            script: r#"set -e
+test -z "${HGL_AI_HUB_CREDENTIAL+x}"
+test -z "${CODEX_HOME+x}"
+test "$RECIPE_VAR" = kept
+test -n "$HOME"
+test "$TMPDIR" = "$PWD/tmp"
+touch "$TMPDIR/proof""#
+                .into(),
+            mem_bytes: 1 << 30,
+            time: Duration::from_secs(10),
+            address_limit: true,
+            cargo_slot: None,
+        };
+        let mut cmd = inherited_step(&step, &cwd, &tmp).unwrap();
+        cmd.env("HGL_AI_HUB_CREDENTIAL", "fixture")
+            .env("CODEX_HOME", "fixture");
+        assert!(cmd.status().unwrap().success());
+        assert!(tmp.join("proof").is_file());
+    }
+
+    #[test]
+    fn foreground_grants_create_the_build_dir_and_skip_absent_sdk_prefixes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let sdk = fixture.path().join("installed");
+        std::fs::create_dir(&sdk).unwrap();
+        let build = fixture.path().join("build");
+        let ws = Workspace {
+            src: fixture.path().display().to_string(),
+            build: build.display().to_string(),
+            tmp: fixture.path().display().to_string(),
+            job: None,
+            clone: None,
+            base_sha: None,
+        };
+        let local = Local::new(
+            fixture.path().into(),
+            BTreeMap::from([
+                (
+                    "absent".into(),
+                    fixture.path().join("absent").display().to_string(),
+                ),
+                ("installed".into(), sdk.display().to_string()),
+            ]),
+            Git::default(),
+        );
+        let mut grants = Vec::new();
+        local
+            .grant_step_paths(&ws, None, |p, write| {
+                assert!(p.is_dir());
+                grants.push((p.to_owned(), write));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(grants, [(build, true), (sdk, false)]);
+    }
+
+    #[test]
+    fn builder_step_reason_bounds_and_redacts_the_command_error() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let secret = format!("ghp_{}", "a".repeat(36));
+        std::fs::write(
+            log.path(),
+            format!(
+                "{}\ntool denied {secret}\x1b {}",
+                "x".repeat(5100),
+                "z".repeat(800)
+            ),
+        )
+        .unwrap();
+        let message = step_diagnostic(log.path());
+        assert!(message.starts_with("Seatbelt builder-step: tool denied [redacted]"));
+        assert!(!message.contains(&secret) && !message.contains('\x1b'));
+        assert!(message.len() < 420);
+    }
 }

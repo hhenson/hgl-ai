@@ -162,6 +162,8 @@ queue_priority = ["hgl-compiler"]      # optional: these repositories first in t
 # [github.implementor_pool] (place after the other github keys)
 # seats = ["worker-a", "worker-b"]     # explicit allowlist, in fallback order
 # exclude = ["worker-b"]               # optional; exclusions always win
+# max_active = 2                       # free below this many active tasks; 0 disables picking
+# count_in_review = false              # whether a task waiting on review counts
 # prefer_balanced = true               # default false
 # balanced_models = ["gpt-6.1-terra"] # optional extra active model slugs
 # frontier_models = []                 # optional extra active model slugs
@@ -397,12 +399,19 @@ use. `client install` copies it to each installed CLI:
 
 ## 8. Release
 
+The lander imports a changed `release.toml` from the merge commit to
+`HGL_BUILD/release.<repo>`. An admin can also run
+`hgl-ai gh release import REPO FILE`. Run `hgl-ai gh bump REPO[:NAME] --dry-run`
+to inspect the selected release and active revision.
+
 Fetch tags with `git fetch --tags origin`, then run
 `python3 ci/next-release-version.py` to get the next `YEAR.MONTH.COUNT` version
 for the current UTC month. Set the workspace version in `Cargo.toml` and run
-`cargo update --workspace` to refresh `Cargo.lock` in the release PR.
+`cargo update --workspace` to refresh `Cargo.lock`. Update the `hgl_ai` pin in
+`containers/versions.toml` in the same PR.
 
-The owner tags the release with the exact workspace version, such as `2026.11.1`.
+After the release PR merges, the owner tags the merged commit with its exact
+workspace version, such as `2026.11.1`.
 GitHub Actions builds the three targets, attaches their archives and SHA-256
 checksums, and opens a PR on `hhenson/homebrew-hgraph` for `Formula/hgl-ai.rb`.
 Manual dispatch verifies the packages and formula as a dry run.

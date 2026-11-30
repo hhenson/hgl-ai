@@ -4,7 +4,7 @@ Status: the console is implemented. Slack question and conversation parity is in
 
 The controller runs headless, like every other seat. The owner talks to it through a
 web console served beside the hub: status reports, questions, conversations, and
-live telemetry. Slack also carries questions, conversations and status digests.
+live telemetry. Slack also carries questions, conversations, status digests and alerts.
 GitHub stays the record (PROTO-1).
 
 ## 1. Interactions
@@ -156,6 +156,22 @@ note reaches `[github] controller_inbox_overdue` (default `"20m"`), it posts an 
 status report. Reports repeat at most hourly, with one clear once no note is overdue.
 The console shows the reports and the Slack status digest includes them when enabled.
 On the hub, `hgl-ai doctor` shows the latest check. The check does not pull or acknowledge notes.
+
+### Slack alerts (#42)
+
+`#hgl-alerts` receives console notifications (OWN-9) through a Slack incoming
+webhook, apart from the Slack adapter and its `[slack]` settings:
+
+```toml
+[[console.notify]]
+kind = "slack"
+webhook_file = "<path to the file holding the webhook URL>"
+```
+
+The webhook chooses the channel. Each post is the notification's title and a console
+link, for a `p1` question or, when there is no `status_channel`, the hourly `p2` batch.
+Replies there have no owner effect. The webhook URL is a secret in a mode-0600 file;
+on unix a file open to group or others is refused.
 
 ## 3. Telemetry
 

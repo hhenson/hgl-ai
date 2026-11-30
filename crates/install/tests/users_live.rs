@@ -86,6 +86,7 @@ impl Hub {
         let mut creds = std::collections::BTreeMap::new();
         for (name, role) in [
             ("build-1", Role::Seat),
+            ("hub-lander", Role::Lander),
             ("hub-coord", Role::Coord),
             ("lab1-builder", Role::Builder),
             ("console", Role::Console),
@@ -293,6 +294,42 @@ impl Hub {
             async_nats::ConnectOptions::new().custom_inbox_prefix(hgl_ai_proto::VIEWER_INBOX),
         )
         .await
+    }
+}
+
+#[tokio::test]
+async fn active_configuration_writes_require_the_lander_or_admin() {
+    for accounts in [false, true] {
+        let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
+            return;
+        };
+        let admin = hub.bus("hub-admin").await;
+        admin.provision().await.unwrap();
+        let lander = hub.bus("hub-lander").await;
+        let seat = hub.bus("build-1").await;
+        for key in ["recipe.alpha", "release.alpha"] {
+            let first = lander.build_update(key, b"initial", 0).await.unwrap();
+            let second = lander.build_update(key, b"updated", first).await.unwrap();
+            assert!(matches!(
+                lander.build_update(key, b"stale", first).await,
+                Err(hgl_ai_bus::BusError::Conflict { .. })
+            ));
+            assert!(seat.build_update(key, b"seat", second).await.is_err());
+            assert_eq!(
+                admin.build_get(key).await.unwrap().unwrap().value,
+                b"updated"
+            );
+        }
+        assert!(
+            lander
+                .build_put("review-recipe.alpha", b"unreviewed")
+                .await
+                .is_err()
+        );
+        admin
+            .build_put("review-recipe.alpha", b"review")
+            .await
+            .unwrap();
     }
 }
 
