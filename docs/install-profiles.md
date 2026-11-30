@@ -4,9 +4,10 @@ Status: proposed; implemented.
 
 Add these profiles to the [solo install](install.md) as needed.
 
-Install `hgl-ai` with `brew install hhenson/hgraph/hgl-ai`. Until the first
-release's tap PR is merged, use the Cargo fallback wherever these profiles
-show the Homebrew command:
+On Apple Silicon Macs and Linux on x86_64 or arm64, install `hgl-ai` with
+`brew install hhenson/hgraph/hgl-ai`. Until the first release's tap PR is
+merged, use the Cargo fallback wherever these profiles show the Homebrew
+command:
 
 ```sh
 cargo install --locked --git https://github.com/hhenson/hgl-ai hgl-ai
