@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Transaction } from "./diff";
 import { Store } from "./store";
 import { TABLES } from "./tables";
@@ -204,6 +204,25 @@ describe("Store", () => {
 });
 
 describe("timestamps", () => {
+  it("shows relative grid times with local and UTC values on hover", async () => {
+    const { columnDefs } = await import("./Grid");
+    const table = TABLES.find((t) => t.id === "landings")!;
+    const stamp = columnDefs(table, [], "Asia/Dubai").find((c) => c.field === "when")!;
+    const format = stamp.valueFormatter;
+    if (typeof format !== "function") throw new Error("missing stamp formatter");
+    const tooltip = stamp.tooltipValueGetter!;
+    const cell = { value: "20261128T095950Z" };
+    const clock = vi.spyOn(Date, "now").mockReturnValue(NOW);
+    try {
+      expect(format(cell as Parameters<typeof format>[0])).toBe("just now");
+      clock.mockReturnValue(NOW + 60_000);
+      expect(format(cell as Parameters<typeof format>[0])).toBe("1m ago");
+      expect(tooltip(cell as Parameters<typeof tooltip>[0])).toBe("2026-11-28 13:59 +04:00 (2026-11-28T09:59:50.000Z)");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("sort to the second, and a tie by the log's order", async () => {
     const { byStamp } = await import("./Grid");
     // Two landings in one minute: the later second is the newer.

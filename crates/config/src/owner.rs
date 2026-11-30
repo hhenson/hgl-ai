@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,10 @@ pub struct OwnerTimeZone(Tz);
 impl OwnerTimeZone {
     pub fn name(self) -> &'static str {
         self.0.name()
+    }
+
+    pub fn date(self, at: DateTime<Utc>) -> NaiveDate {
+        at.with_timezone(&self.0).date_naive()
     }
 
     pub fn format(self, at: DateTime<Utc>) -> String {

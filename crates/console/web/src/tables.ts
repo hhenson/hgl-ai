@@ -28,8 +28,8 @@ export function emptyRaw(): Raw {
 }
 
 /** How a column is shown, filtered and sorted. A `stamp` holds the compact UTC stamp
- *  (`20261127T041100Z`, which sorts to the second) and shows the owner's local time,
- *  with the UTC instant in its tooltip. */
+ *  (`20261127T041100Z`, which sorts to the second) and shows relative time,
+ *  with the owner's local time and UTC instant in its tooltip. */
 export type Kind = "text" | "long" | "code" | "num" | "rank" | "age" | "stamp";
 
 export interface Column {

@@ -10,8 +10,11 @@ use axum::http::{HeaderMap, StatusCode, header};
 
 use axum::response::{Html, IntoResponse, Redirect, Response};
 
+use chrono::NaiveDate;
 use hgl_ai_config::OwnerTimeZone;
-use hgl_ai_owner::{self as owner, Body, Choice, Priority, Thread, ThreadKind, ThreadState};
+use hgl_ai_owner::{
+    self as owner, Answer, Body, Choice, Message, Priority, Thread, ThreadKind, ThreadState,
+};
 use serde::Deserialize;
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
 
@@ -241,11 +244,29 @@ pub struct Search {
     until: String,
 }
 
-fn day_stamp(d: &str) -> Option<String> {
+fn search_date(d: &str) -> Option<NaiveDate> {
     let d = d.trim();
-    (d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-')
-        .then(|| d.replace('-', ""))
-        .filter(|s| s.chars().all(|c| c.is_ascii_digit()))
+    let b = d.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()
+}
+
+fn in_dates(
+    stamp: &str,
+    since: Option<NaiveDate>,
+    until: Option<NaiveDate>,
+    timezone: OwnerTimeZone,
+) -> bool {
+    if since.is_none() && until.is_none() {
+        return true;
+    }
+    hgl_ai_proto::parse_stamp(stamp).is_some_and(|at| {
+        // Project each UTC instant to its local date. Some zones skip midnight or an entire date.
+        let day = timezone.date(at);
+        since.is_none_or(|from| day >= from) && until.is_none_or(|to| day <= to)
+    })
 }
 
 pub async fn conversations(
@@ -292,8 +313,9 @@ pub async fn conversations(
     if let Some(b) = app.hub() {
         match owner::list(b).await {
             Ok(v) => {
-                let since = day_stamp(&f.since);
-                let until = day_stamp(&f.until);
+                let since = search_date(&f.since);
+                let until = search_date(&f.until);
+                let timezone = app.cfg.owner.timezone;
                 let hits: Vec<&Thread> = v
                     .iter()
                     .filter(|t| {
@@ -307,16 +329,7 @@ pub async fn conversations(
                             })
                     })
                     .filter(|t| f.state.is_empty() || t.state.as_str() == f.state)
-                    .filter(|t| {
-                        since
-                            .as_deref()
-                            .is_none_or(|d| t.created_at.get(..8).is_some_and(|c| c >= d))
-                    })
-                    .filter(|t| {
-                        until
-                            .as_deref()
-                            .is_none_or(|d| t.created_at.get(..8).is_some_and(|c| c <= d))
-                    })
+                    .filter(|t| in_dates(&t.created_at, since, until, timezone))
                     .collect();
                 let _ = write!(
                     body,
@@ -389,6 +402,32 @@ pub async fn start(State(app): AppState, h: HeaderMap, Form(f): Form<StartForm>)
     }
 }
 
+fn signed_answer(t: &Thread, a: &Answer, timezone: OwnerTimeZone) -> String {
+    let who = a.handle.as_deref().unwrap_or(&a.user);
+    format!(
+        "{} [{}, {}]",
+        esc(&t.answer_content(a)),
+        esc(who),
+        time(&a.at, timezone)
+    )
+}
+
+fn message_body(t: &Thread, m: &Message, timezone: OwnerTimeZone) -> String {
+    if let Some(a) = &t.answer
+        && m.sender == hgl_ai_proto::OWNER
+        && m.at == a.at
+        && m.body
+            .strip_prefix("Answer: ")
+            .is_some_and(|body| body == t.answer_text(a))
+    {
+        return format!(
+            "<div class=\"text\">Answer: {}</div>",
+            signed_answer(t, a, timezone)
+        );
+    }
+    text_block(&m.body)
+}
+
 pub async fn thread(State(app): AppState, h: HeaderMap, Path(id): Path<String>) -> Response {
     let s = match viewer(&app, &h) {
         Ok(s) => s,
@@ -449,13 +488,10 @@ pub async fn thread(State(app): AppState, h: HeaderMap, Path(id): Path<String>) 
         body.push_str("</dl>");
     }
     if let Some(a) = &t.answer {
-        let who = a.handle.as_deref().unwrap_or(&a.user);
         let _ = write!(
             body,
-            "<h2>Answer</h2><p>{} [{}, {}]</p>",
-            esc(&t.answer_content(a)),
-            esc(who),
-            time(&a.at, app.cfg.owner.timezone)
+            "<h2>Answer</h2><p>{}</p>",
+            signed_answer(&t, a, app.cfg.owner.timezone)
         );
     }
     if !t.messages.is_empty() {
@@ -472,7 +508,7 @@ pub async fn thread(State(app): AppState, h: HeaderMap, Path(id): Path<String>) 
                 esc(m.author()),
                 time(&m.at, app.cfg.owner.timezone),
                 m.source(),
-                text_block(&m.body)
+                message_body(&t, m, app.cfg.owner.timezone)
             );
         }
         body.push_str("</ol>");
@@ -941,9 +977,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dates() {
-        assert_eq!(day_stamp("2026-11-27").as_deref(), Some("20261127"));
-        assert_eq!(day_stamp("2026-1-27"), None);
-        assert_eq!(day_stamp("abcd-ef-gh"), None);
+    fn conversation_date_bounds_use_owner_dates() {
+        let dubai = serde_json::from_str("\"Asia/Dubai\"").unwrap();
+        let nov = search_date("2026-11-30");
+        let dec = search_date("2026-12-01");
+        assert_eq!(dec, NaiveDate::from_ymd_opt(2026, 12, 1));
+        assert_eq!(search_date("2026-1-27"), None);
+        assert_eq!(search_date("2026-02-30"), None);
+        assert_eq!(search_date("abcd-ef-gh"), None);
+        let midnight = "20261130T200000Z";
+        assert!(in_dates(midnight, dec, None, dubai));
+        assert!(!in_dates(midnight, None, nov, dubai));
+        assert!(in_dates(midnight, dec, dec, dubai));
+        assert!(in_dates("20261130T195959Z", None, nov, dubai));
+        assert!(!in_dates("20261201T200000Z", dec, dec, dubai));
+
+        let apia = serde_json::from_str("\"Pacific/Apia\"").unwrap();
+        let skipped = search_date("2011-12-30");
+        assert!(!in_dates("20111230T095959Z", skipped, skipped, apia));
+        assert!(!in_dates("20111230T100000Z", skipped, skipped, apia));
+    }
+
+    #[test]
+    fn answer_message_renders_local_signature_and_escapes_content() {
+        let dubai = serde_json::from_str("\"Asia/Dubai\"").unwrap();
+        let at = "20261130T220000Z";
+        let stored = "Answer: other: <script> [HPH, 30 Nov 22:00]";
+        let t: Thread = serde_json::from_value(serde_json::json!({
+            "id": "q-00000001", "kind": "question", "title": "Question", "state": "answered",
+            "seat": "controller", "created_at": at, "updated_at": at, "seq": 2,
+            "answer": { "choice": "other", "text": "<script>", "user": "github:owner", "handle": "HPH", "at": at },
+            "messages": [{ "sender": "owner", "user": "github:owner", "handle": "HPH", "at": at, "body": stored }],
+        }))
+        .unwrap();
+        let m = &t.messages[0];
+        let html = message_body(&t, m, dubai);
+        assert!(html.contains("Answer: other: &lt;script&gt; [HPH, "));
+        assert!(html.contains("title=\"2026-11-30T22:00:00Z\">2026-12-01 02:00 +04:00</time>"));
+        assert!(!html.contains("30 Nov 22:00"));
+        assert_eq!(m.body, stored);
+
+        let mut reply = m.clone();
+        reply.body = "Answer: <strong>some other text</strong>".into();
+        assert_eq!(message_body(&t, &reply, dubai), text_block(&reply.body));
     }
 }
