@@ -249,11 +249,22 @@ reports a recorded startup error and its fix. After upgrading an existing Slack
 install, rerun `hgl-ai server install --slack --keep-token --print-root-steps` and
 apply the reviewed root steps to refresh hub permissions and restart the services.
 
-For hourly digests, invite the same app to private `#hgl-status` and set
-`status_channel = "C12345679"` under `[slack]`. Run the steps printed by
-`hgl-ai server install --slack --keep-token --print-root-steps` to apply the hub
-permissions and restart the console and adapter. The provisioned app scopes and
-tokens already cover the status channel.
+For hourly status digests, invite the Q&A bot to a separate private channel
+such as `#hgl-status`. Add its ID to the server user's existing `[slack]`
+section.
+
+```toml
+status_channel = "C12345679"
+```
+
+Apply the steps printed by `hgl-ai server install --slack --keep-token --print-root-steps`
+to refresh hub permissions and restart the console and adapter. Both channels
+use the same app scopes and tokens. Run `hgl-ai doctor` as the server user to
+check whether `status_channel` is set. Leaving it unset disables hourly digests.
+
+The console's Status page and telemetry's Status reports tab render report
+Markdown. Slack displays reports in native Markdown blocks and links each
+preview to the full report in the console.
 
 ### Upgrading an install from before hgl-ai#63
 

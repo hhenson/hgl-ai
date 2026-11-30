@@ -16,6 +16,7 @@ chrono.workspace = true
 futures.workspace = true
 hex.workspace = true
 libc.workspace = true
+pulldown-cmark-escape = "=0.11.0"
 reqwest = { workspace = true, features = ["json", "query"] }
 rustls.workspace = true
 serde.workspace = true

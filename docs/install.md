@@ -58,7 +58,7 @@ needed to keep server-side credentials from agents.
   to the lander, separate from agents.
 - [Console](install-profiles.md#console-hub-host), [Slack](install-profiles.md#slack-qa-and-status)
   and [notifications](install-profiles.md#console-hub-host): add owner access,
-  Q&A and ntfy or other notifications.
+  Q&A, hourly Slack status digests and ntfy or other notifications.
 
 Keep the owner's voice separate from agent traffic on both the hub and GitHub.
 The hub's role boundaries have a current enforcement limit: users in one account
