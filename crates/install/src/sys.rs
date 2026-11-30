@@ -191,6 +191,14 @@ impl Output {
     }
 }
 
+/// Holds the macOS client installation lock until dropped.
+#[must_use]
+pub enum ClientInstallLock {
+    Directory(std::fs::File),
+    #[cfg(test)]
+    Fixture(tokio::sync::OwnedSemaphorePermit),
+}
+
 /// Host access. Reads and `query` are side-effect free; everything else changes the host.
 pub trait System {
     fn env(&self) -> &Env;
@@ -249,8 +257,10 @@ pub trait System {
         options.open(p).is_ok()
     }
     /// Same directory inode locked by the macOS multi-user installer script.
-    fn macos_client_install_lock(&self) -> io::Result<std::fs::File> {
-        lock_directory(Path::new("/Library/LaunchDaemons"))
+    fn macos_client_install_lock(&self) -> io::Result<ClientInstallLock> {
+        let directory = std::fs::File::open("/Library/LaunchDaemons")?;
+        directory.try_lock()?;
+        Ok(ClientInstallLock::Directory(directory))
     }
     /// The numeric owner of `p`.
     fn owner_uid(&self, p: &Path) -> io::Result<u32> {
@@ -265,12 +275,6 @@ pub trait System {
             Ok(0)
         }
     }
-}
-
-fn lock_directory(path: &Path) -> io::Result<std::fs::File> {
-    let dir = std::fs::File::open(path)?;
-    dir.try_lock()?;
-    Ok(dir)
 }
 
 /// The host itself.
@@ -760,6 +764,7 @@ pub(crate) mod fake {
     pub struct Fake {
         pub env: Env,
         pub root: PathBuf,
+        install_lock: std::sync::Arc<tokio::sync::Semaphore>,
         pub tools: RefCell<BTreeMap<String, PathBuf>>,
         /// Every command, with `true` for `run` and `false` for `query`.
         pub cmds: RefCell<Vec<(bool, Cmd)>>,
@@ -782,6 +787,7 @@ pub(crate) mod fake {
             Fake {
                 env: env(&home, os),
                 root: root.to_path_buf(),
+                install_lock: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
                 tools: RefCell::new(BTreeMap::new()),
                 cmds: RefCell::new(Vec::new()),
                 said: RefCell::new(Vec::new()),
@@ -827,8 +833,13 @@ pub(crate) mod fake {
     }
 
     impl System for Fake {
-        fn macos_client_install_lock(&self) -> io::Result<std::fs::File> {
-            lock_directory(&self.root)
+        fn macos_client_install_lock(&self) -> io::Result<ClientInstallLock> {
+            let permit = self
+                .install_lock
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+            Ok(ClientInstallLock::Fixture(permit))
         }
         fn env(&self) -> &Env {
             &self.env

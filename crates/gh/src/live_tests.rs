@@ -51,6 +51,32 @@ pub(super) fn hub() -> Option<Hub> {
     Some(h)
 }
 
+fn hub_with_auth(auth: &hgl_ai_install::nats::Auth<'_>) -> Option<Hub> {
+    use hgl_ai_install::nats::render_conf;
+    let bin = on_path("nats-server")?;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("store")).unwrap();
+    let conf = dir.path().join("nats.conf");
+    let rendered = render_conf("127.0.0.1", 0, &dir.path().join("store"), auth);
+    std::fs::write(&conf, rendered.replace("port: 0\n", "port: -1\n")).unwrap();
+    let child = Command::new(bin)
+        .arg("-c")
+        .arg(conf)
+        .arg("--ports_file_dir")
+        .arg(dir.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut h = Hub {
+        child,
+        _dir: dir,
+        url: String::new(),
+    };
+    h.url = hub_url(&h);
+    Some(h)
+}
+
 fn spawn_hub(bin: &std::path::Path, dir: &std::path::Path, port: &str) -> Child {
     Command::new(bin)
         .args(["-js", "-a", "127.0.0.1", "-p", port])

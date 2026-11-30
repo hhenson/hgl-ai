@@ -1051,7 +1051,7 @@ impl<G: Gh> Job<'_, G> {
         let seq = self.item.seq;
         let id = routed_id(seq);
         self.lease.confirm("routing").await?;
-        let ack = self.bus.send_with_id(&note, &id).await?;
+        let ack = self.bus.send_routed(self.item, &note, &id).await?;
         let sent = if ack.duplicate {
             // The publish acknowledgement alone does not identify which note won.
             self.bus
