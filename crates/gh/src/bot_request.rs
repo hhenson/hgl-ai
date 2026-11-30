@@ -74,13 +74,46 @@ pub async fn verify_owner<G: Gh>(gh: &G, s: &Settings) -> Result<()> {
 }
 
 fn validate(s: &Settings, repo: &str, pr: u64, head: &str) -> Result<()> {
-    hgl_ai_proto::check_head(head)?;
+    hgl_ai_proto::check_head(head).map_err(|_| invalid("bot request needs a full commit SHA"))?;
     if !s.repos.iter().any(|r| r == repo) || pr == 0 {
         return Err(invalid(
             "repository is not in the fleet or PR number is zero",
         ));
     }
     Ok(())
+}
+
+/// Queue an exact-head request for the owner worker before routing or parking a Ready.
+/// The same key is also the worker's recovery record if posting is interrupted.
+pub(crate) async fn enqueue(
+    bus: &Bus,
+    s: &Settings,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<()> {
+    validate(s, repo, pr, head)?;
+    let intent = Intent {
+        repo: repo.into(),
+        pr,
+        head: head.into(),
+    };
+    let value = serde_json::to_string(&intent).expect("bot request intent encodes");
+    match bus.state_create(&intent_key(repo, pr, head), &value).await {
+        Ok(_) | Err(hgl_ai_bus::BusError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn still_open<G: Gh>(gh: &G, s: &Settings, repo: &str, pr: u64, head: &str) -> Result<bool> {
+    let pull = gate::fetch_pr(gh, s, repo, pr).await?;
+    Ok(!pull.merged && pull.state == "open" && !pull.draft && pull.head == head)
+}
+
+fn refused(repo: &str, pr: u64) -> Request {
+    Request::Refused(format!(
+        "{repo}#{pr} is closed, merged, a draft, or its head moved"
+    ))
 }
 
 pub async fn check<G: Gh>(
@@ -117,11 +150,8 @@ pub async fn check<G: Gh>(
     if view.clean_on(head) || view.findings_on(head) || view.running_on(head) {
         return Ok(Request::Already);
     }
-    let pull = gate::fetch_pr(gh, s, repo, pr).await?;
-    if pull.merged || pull.state != "open" || pull.draft || pull.head != head {
-        return Ok(Request::Refused(format!(
-            "{repo}#{pr} is closed, merged, a draft, or its head moved"
-        )));
+    if !still_open(gh, s, repo, pr, head).await? {
+        return Ok(refused(repo, pr));
     }
     Ok(Request::Needed)
 }
@@ -166,9 +196,13 @@ pub async fn request<G: Gh>(
             Request::Recorded(created) => (created, Request::Already),
             Request::Needed => {
                 lock.confirm("bot review request intent").await?;
-                let intent = Intent { repo: repo.into(), pr, head: head.into() };
-                let encoded = serde_json::to_string(&intent).map_err(|e| invalid(format!("encoding bot request intent: {e}")))?;
-                crate::store::put_latest(bus, &intent_key(repo, pr, head), &encoded).await?;
+                enqueue(bus, s, repo, pr, head).await?;
+                check_hold(bus).await?;
+                if !still_open(gh, s, repo, pr, head).await? {
+                    lock.confirm("obsolete bot request intent removal").await?;
+                    bus.state_del(&intent_key(repo, pr, head)).await?;
+                    return Ok(refused(repo, pr));
+                }
                 check_hold(bus).await?;
                 lock.confirm("bot review request").await?;
                 let posted = exec::write(gh, "POST", &format!("repos/{}/issues/{pr}/comments", s.full(repo)), &[("body", &body(head))]).await?;

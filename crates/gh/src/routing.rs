@@ -23,29 +23,36 @@ const MAX_OUTSTANDING_PRS: usize = 2;
 
 /// Keep the ordinary sender command usable on both routed and controller-managed repos.
 pub fn redirect(g: &Github, note: &mut Note) -> Result<()> {
-    if note.recipient.as_str() != g.controller {
+    let to_controller = note.recipient.as_str() == g.controller;
+    if !to_controller && note.recipient.as_str() != g.coord_seat {
         return Ok(());
     }
+    state::check_receipt_format(&g.owner, note)?;
     let mut routed = note.clone();
     if routed.kind == Kind::Receipt {
-        let Some(receipt) = state::parse_receipt(&routed.body) else {
+        let Some(receipt) = state::bound_receipt(&g.owner, &routed, true) else {
+            if state::parse_receipt(&routed.body).is_some() {
+                return Err(invalid(
+                    "review receipt has invalid or mismatched task, reviewer, head, main or model",
+                ));
+            }
             return Ok(());
         };
-        routed.repo.get_or_insert_with(|| receipt.repo.clone());
-        if routed.issue == 0 {
-            routed.issue = receipt.pr;
-        }
-        if !state::matches_receipt(&routed, &receipt, false) {
-            return Ok(());
-        }
+        routed.repo = Some(receipt.repo);
+        routed.issue = receipt.pr;
     } else if routed.kind != Kind::Ready {
         return Ok(());
     }
-    if !routed
-        .repo
-        .as_deref()
-        .is_some_and(|repo| g.routes_notes(repo))
+    if !to_controller
+        || !routed
+            .repo
+            .as_deref()
+            .is_some_and(|repo| g.routes_notes(repo))
     {
+        if routed.kind == Kind::Receipt {
+            check_note(&routed)?;
+            *note = routed;
+        }
         return Ok(());
     }
     let seat = Seat::new(&g.coord_seat)?;
@@ -161,10 +168,10 @@ impl History {
             return;
         }
         let receipt = if n.kind == Kind::Receipt {
-            let Some(receipt) = state::parse_receipt(&n.body).filter(|r| {
-                state::matches_receipt(n, r, n.recipient == settings.controller)
-                    && state::reviewer_family_matches(hosts, r) == Some(true)
-            }) else {
+            let Some(receipt) =
+                state::bound_receipt(&settings.owner, n, n.recipient == settings.controller)
+                    .filter(|r| state::reviewer_family_matches(hosts, r) == Some(true))
+            else {
                 return;
             };
             Some(receipt)
@@ -367,6 +374,10 @@ enum Action {
     Forward {
         to: Seat,
     },
+    RejectReceipt {
+        to: Seat,
+        diagnostic: String,
+    },
     Review {
         pr: u64,
         to: Seat,
@@ -425,9 +436,17 @@ impl Facts<'_> {
     }
 
     fn plan(&self, n: &Note) -> Action {
-        let (Some(key), Some(head)) = (n.task(), n.head.as_deref()) else {
+        let (Some(mut key), Some(head)) = (n.task(), n.head.as_deref()) else {
             return self.forward();
         };
+        if n.kind == Kind::Receipt {
+            let Ok(repo) = state::receipt_repo(&self.settings.owner, &key.repo) else {
+                return self.forward();
+            };
+            if repo != key.repo {
+                key.repo = repo.to_owned();
+            }
+        }
         let Some(pool) = self
             .settings
             .review_pools
@@ -471,7 +490,7 @@ impl Facts<'_> {
                 self.pick_reviewer(pull, &pool.seats, &authors, past)
             }
             Kind::Receipt => {
-                let Some(receipt) = state::routed_receipt(n) else {
+                let Some(receipt) = state::routed_receipt(&self.settings.owner, n) else {
                     return self.forward();
                 };
                 if state::reviewer_family_matches(&self.hosts, &receipt) != Some(true)
@@ -513,7 +532,7 @@ impl Facts<'_> {
     fn superseded(&self, n: &Note, key: &TaskKey, head: &str) -> Action {
         let receipt = match n.kind {
             Kind::Ready => None,
-            Kind::Receipt => match state::routed_receipt(n) {
+            Kind::Receipt => match state::routed_receipt(&self.settings.owner, n) {
                 Some(r) => Some(r),
                 None => return self.forward(),
             },
@@ -667,6 +686,7 @@ impl Pending {
                 item.note.sender
             )),
             Action::Forward { .. }
+            | Action::RejectReceipt { .. }
             | Action::Sendback { .. }
             | Action::Superseded { .. }
             | Action::AlreadyRouted => None,
@@ -680,7 +700,9 @@ impl Pending {
 
     fn recipient(&self) -> Option<&Seat> {
         match &self.action {
-            Action::Forward { to } | Action::Review { to, .. } => Some(to),
+            Action::Forward { to }
+            | Action::RejectReceipt { to, .. }
+            | Action::Review { to, .. } => Some(to),
             // Either the implementor got the sendback or the controller got the receipt.
             // A superseded note is dropped or, if GitHub says it is current, forwarded.
             Action::Sendback { .. }
@@ -862,7 +884,9 @@ async fn run<G: Gh>(
                     if matches!(pending.action, Action::Review { .. }) {
                         let facts = Facts::load(bus, settings, infos).await?;
                         let action = facts.plan(&item.note);
-                        if let Some(pr) = checks::screen_pr(bus, &action).await? {
+                        if let Some(pr) =
+                            prepare_review(bus, settings, lease, &item.note, &action).await?
+                        {
                             c.waiting.insert(seq, pr);
                             c.finish(seq, None);
                             c.save(bus, lease, &mut revision).await?;
@@ -917,13 +941,22 @@ async fn run<G: Gh>(
         Some(Facts::load(bus, settings, infos).await?)
     };
     for item in notes {
-        let action = facts.as_ref().map_or_else(
-            || Action::Forward {
-                to: settings.controller.clone(),
-            },
-            |facts| facts.plan(&item.note),
-        );
-        if let Some(pr) = checks::screen_pr(bus, &action).await? {
+        let action = if !item.note.sender.is_reserved()
+            && let Err(error) = state::check_receipt_format(&settings.owner, &item.note)
+        {
+            Action::RejectReceipt {
+                to: item.note.sender.clone(),
+                diagnostic: error.to_string(),
+            }
+        } else {
+            facts.as_ref().map_or_else(
+                || Action::Forward {
+                    to: settings.controller.clone(),
+                },
+                |facts| facts.plan(&item.note),
+            )
+        };
+        if let Some(pr) = prepare_review(bus, settings, lease, &item.note, &action).await? {
             c.waiting.insert(item.seq, pr);
             c.finish(item.seq, None);
             c.save(bus, lease, &mut revision).await?;
@@ -970,6 +1003,25 @@ async fn run<G: Gh>(
     .await
 }
 
+/// Start the owner bot round even when pre-checks park the Ready to await it.
+async fn prepare_review(
+    bus: &Bus,
+    settings: &Settings,
+    lease: &LandLock,
+    note: &Note,
+    action: &Action,
+) -> Result<Option<u64>> {
+    let Action::Review { pr, .. } = action else {
+        return Ok(None);
+    };
+    let (Some(repo), Some(head)) = (note.repo.as_deref(), note.head.as_deref()) else {
+        return Err(invalid("routed review needs a repository and head"));
+    };
+    lease.confirm("queueing bot review request").await?;
+    crate::bot_request::enqueue(bus, settings, repo, *pr, head).await?;
+    Ok(bus.precheck_rules_get().await?.map(|_| *pr))
+}
+
 fn review_note(action: &Action, n: &Note, url: &str) -> Note {
     let Action::Review {
         pr,
@@ -1011,10 +1063,24 @@ async fn execute<G: Gh>(
 ) -> Result<(Option<String>, Option<StreamNote>)> {
     let n = &item.note;
     let repo = n.repo.as_deref().unwrap_or("");
+    let repo = if n.kind == Kind::Receipt {
+        state::receipt_repo(&s.owner, repo).unwrap_or_default()
+    } else {
+        repo
+    };
     let head = n.head.as_deref().unwrap_or("");
     let mut line = pending.line.clone();
     let note = match &pending.action {
         Action::Forward { to } => forward(to, item),
+        Action::RejectReceipt { to, diagnostic } => Note::new(
+            s.coord_seat.clone(),
+            to.clone(),
+            Kind::Note,
+            format!(
+                "[coord] Review receipt rejected at note sequence {}. {diagnostic}",
+                item.seq
+            ),
+        ),
         action @ Action::Review { url, .. } => review_note(action, n, url),
         Action::Sendback {
             pr,
@@ -1045,7 +1111,9 @@ async fn execute<G: Gh>(
             let Some(owner) = state::current_implementor(&trees, repo, issue) else {
                 return deliver(bus, lease, item.seq, None, forward(fallback, item)).await;
             };
-            let receipt = state::routed_receipt(n).expect("sendback comes from a review receipt");
+            let Some(receipt) = state::routed_receipt(&s.owner, n) else {
+                return deliver(bus, lease, item.seq, None, forward(fallback, item)).await;
+            };
             let findings = format!(
                 "Review findings from {} ({} {}).\n\n{}\n\nLimitations: {}",
                 receipt.reviewer,
@@ -1063,6 +1131,7 @@ async fn execute<G: Gh>(
                 head,
             );
             let mut sendback = routed_note(&owner.seat, n, Kind::Sendback, owner.task.issue, body);
+            sendback.repo = Some(repo.to_owned());
             sendback.branch = Some(branch.to_string());
             let posting = if check_note(&sendback).is_ok() {
                 comment(gh, s, lease, item, *pr, branch, &sendback.body).await?
@@ -1212,11 +1281,7 @@ async fn comment<G: Gh>(
     branch: &str,
     body: &str,
 ) -> Result<Posting> {
-    let repo = item
-        .note
-        .repo
-        .as_deref()
-        .expect("sendback has a repository");
+    let repo = state::receipt_repo(&s.owner, item.note.repo.as_deref().unwrap_or(""))?;
     let head = item.note.head.as_deref().expect("sendback has a head");
     let path = format!("repos/{}/issues/{pr}/comments", s.full(repo));
     let marker = format!("<!-- hgl-ai coordinator sendback {head} {} -->", item.seq);
@@ -1354,7 +1419,10 @@ mod tests {
             note.issue = issue;
             redirect(&g, &mut note).unwrap();
             assert_eq!(note.recipient.as_str(), g.coord_seat);
-            assert_eq!(state::routed_receipt(&note), Some(receipt.clone()));
+            assert_eq!(
+                state::routed_receipt(&g.owner, &note),
+                Some(receipt.clone())
+            );
         }
 
         let mut ready = Note::new(reviewer, Seat::new("controller").unwrap(), Kind::Ready, "x");
@@ -1366,6 +1434,76 @@ mod tests {
         check_note(&ready).unwrap();
         assert!(redirect(&g, &mut ready).is_err());
         assert_eq!(ready.recipient.as_str(), "controller");
+    }
+
+    #[test]
+    fn redirect_normalizes_qualified_receipts_and_diagnoses_invalid_fields() {
+        let mut g = Github::default();
+        g.repos.push("alpha".into());
+        g.review_pools.insert(
+            "alpha".into(),
+            ReviewPool {
+                seats: vec![Seat::new("r1").unwrap()],
+                manual: false,
+            },
+        );
+        let fixture = crate::testutil::json("receipt.json");
+        let make = |repo: &str, family: &str, envelope: Option<&str>| {
+            let mut body = fixture.clone();
+            body["repo"] = repo.into();
+            body["family"] = family.into();
+            let mut note = Note::new(
+                Seat::new("r1").unwrap(),
+                Seat::new(&g.controller).unwrap(),
+                Kind::Receipt,
+                format!("```json\n{body}\n```"),
+            );
+            note.repo = envelope.map(str::to_owned);
+            note.head = fixture["head"].as_str().map(str::to_owned);
+            note
+        };
+        let qualified = format!("{}/alpha", g.owner.to_ascii_uppercase());
+        for (body, envelope) in [
+            ("alpha", None),
+            (&qualified, Some("alpha")),
+            ("alpha", Some(qualified.as_str())),
+        ] {
+            let mut note = make(body, "Claude", envelope);
+            redirect(&g, &mut note).unwrap();
+            assert_eq!(note.recipient.as_str(), g.coord_seat);
+            assert_eq!(note.repo.as_deref(), Some("alpha"));
+            assert_eq!(
+                state::routed_receipt(&g.owner, &note).unwrap().family,
+                Family::Claude
+            );
+        }
+        for (repo, family, envelope, expected) in [
+            (
+                "secret-owner/alpha",
+                "claude",
+                Some("alpha"),
+                "owner does not match",
+            ),
+            (
+                "alpha",
+                "claude",
+                Some("secret-owner/alpha"),
+                "owner does not match",
+            ),
+            (
+                "alpha",
+                "secret-family\n",
+                None,
+                "family must be claude, gpt or gemini",
+            ),
+        ] {
+            let mut note = make(repo, family, envelope);
+            let original = note.clone();
+            let error = redirect(&g, &mut note).unwrap_err().to_string();
+            assert!(error.contains(expected));
+            assert!(!error.contains("secret"));
+            assert_eq!(note, original);
+        }
     }
 
     /// Facts for repository `alpha` with pool r1 (claude), r2 (gemini) and one batch of

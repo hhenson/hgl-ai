@@ -100,7 +100,8 @@ impl<G: Gh> Service<'_, G> {
                 if source.is_some_and(|c| c.receipt_seq != note.seq) {
                     return Ok(found);
                 }
-                if let Some(value) = state::routed_batch_receipt(&note.note, draft)
+                if let Some(value) =
+                    state::routed_batch_receipt(&self.settings.owner, &note.note, draft)
                     && matches(&value, self.repo, batch, tip, members, trees, &hosts)
                 {
                     found = Some(Receipt {

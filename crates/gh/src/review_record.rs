@@ -175,10 +175,10 @@ async fn review_notes(
     while let (notes, Some(last)) = bus.read_page(&seats, from, 1000).await? {
         for item in notes {
             let note = &item.note;
-            if note.issue == pr
-                && note.repo.as_deref() == Some(repo)
-                && before(&note.created_at, merged_at).is_some()
-                && let Some(receipt) = state::routed_receipt(note)
+            if before(&note.created_at, merged_at).is_some()
+                && let Some(receipt) = state::routed_receipt(&s.owner, note)
+                && receipt.pr == pr
+                && receipt.repo == repo
             {
                 let controller = note.sender == s.controller;
                 let family = state::reviewer_family_matches(&hosts, &receipt);
