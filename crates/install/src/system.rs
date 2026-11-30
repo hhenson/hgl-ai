@@ -149,10 +149,16 @@ impl Root<'_> {
     /// Show `cmd`, then run it with `sudo` once confirmed (or only print it). The line
     /// is quoted for a POSIX shell: the script runs as it reads.
     fn step(&mut self, why: &str, cmd: Cmd) -> Result<()> {
+        self.attempt(why, cmd)?
+    }
+
+    /// [`Self::step`] for a caller that goes on after a failed command: that failure
+    /// is the inner result; the outer error is a step not confirmed.
+    fn attempt(&mut self, why: &str, cmd: Cmd) -> Result<Result<()>> {
         let line = format!("sudo {cmd}");
         if self.print_only {
             self.script.push(format!("# {why}\n{line}"));
-            return Ok(());
+            return Ok(Ok(()));
         }
         self.sys.say(&format!("root step: {why}\n  {line}"));
         if !self.sys.confirm("Run it?") {
@@ -165,7 +171,7 @@ impl Root<'_> {
             .arg(cmd.program.clone())
             .args(cmd.args.iter().cloned())
             .terminal();
-        crate::run_ok(self.sys, &sudo).map(drop)
+        Ok(crate::run_ok(self.sys, &sudo).map(drop))
     }
 
     /// Show `from | to`, then run that pipeline with `sh` once confirmed (or only print
@@ -907,7 +913,9 @@ pub fn control(sys: &dyn System, verb: &str, print_only: bool) -> Result<Option<
     Ok(print_only.then(|| root.script.join("\n")))
 }
 
-/// Remove the server side's services; with `purge`, its user and home too.
+/// Remove the server side's services; with `purge`, its user and home too. On macOS
+/// only a loaded daemon is booted out, and every installed plist is removed even if
+/// that fails; a daemon still loaded is then an error, and nothing is purged.
 pub fn uninstall(
     sys: &dyn System,
     su: &hgl_ai_config::ServerUser,
@@ -920,6 +928,7 @@ pub fn uninstall(
         print_only,
         script: Vec::new(),
     };
+    let mut still_loaded = Vec::new();
     for s in [
         Service::Slack,
         Service::Console,
@@ -927,11 +936,11 @@ pub fn uninstall(
         Service::Hub,
     ] {
         let path = service::system_unit_path(os, s).display().to_string();
-        if s == Service::Slack && !sys.exists(Path::new(&path)) {
-            continue;
-        }
         match os {
             Os::Linux => {
+                if s == Service::Slack && !sys.exists(Path::new(&path)) {
+                    continue;
+                }
                 root.step(
                     &format!("stop {}", s.unit()),
                     Cmd::new("systemctl").args(["disable", "--now", &s.unit()]),
@@ -942,16 +951,46 @@ pub fn uninstall(
                 )?;
             }
             Os::MacOs => {
-                root.step(
-                    &format!("stop {}", s.label()),
-                    Cmd::new("launchctl").args(["bootout", &format!("system/{}", s.label())]),
-                )?;
+                let state = service::system_state(sys, s);
+                if state == service::State::NotInstalled {
+                    continue;
+                }
+                // `bootout` fails for a job launchd has not loaded.
+                let bootout = (state != service::State::Unloaded)
+                    .then(|| {
+                        root.attempt(
+                            &format!("stop {}", s.label()),
+                            Cmd::new("launchctl")
+                                .args(["bootout", &format!("system/{}", s.label())]),
+                        )
+                    })
+                    .transpose()?;
                 root.step(
                     &format!("remove {path}"),
                     Cmd::new("rm").args(["-f", &path]),
                 )?;
+                // Ask again unless this run unloaded it: a failed `bootout` of a job
+                // gone meanwhile is no failure, and another process may have loaded one.
+                if !print_only
+                    && !matches!(bootout, Some(Ok(())))
+                    && matches!(
+                        service::system_state(sys, s),
+                        service::State::Running | service::State::Stopped
+                    )
+                {
+                    let why = bootout
+                        .and_then(Result::err)
+                        .map_or_else(|| "loaded since it was checked".into(), |e| e.to_string());
+                    still_loaded.push(format!("{}: {why}", s.label()));
+                }
             }
         }
+    }
+    if !still_loaded.is_empty() {
+        return Err(other(format!(
+            "still loaded, though the plists are removed (nothing purged; run `hgl-ai server uninstall` again):\n  {}",
+            still_loaded.join("\n  ")
+        )));
     }
     if os == Os::Linux {
         root.step(
@@ -1889,6 +1928,8 @@ mod tests {
         loaded: BTreeSet<String>,
         /// The next command of this verb fails.
         fail: Option<&'static str>,
+        /// Another process unloads the job just before the next `bootout`.
+        gone: bool,
         /// Another process loads the job just before the next `bootstrap`.
         race: bool,
     }
@@ -1911,14 +1952,29 @@ mod tests {
             ..Default::default()
         }));
         let shared = state.clone();
+        let present = f.present.clone();
         f.on(move |c| {
-            let mut l = shared.borrow_mut();
             let mut a: Vec<&str> = c.args.iter().map(String::as_str).collect();
             if c.program == "sudo" {
-                assert_eq!(a.remove(0), "launchctl", "{c}");
+                match a.remove(0) {
+                    "launchctl" => {}
+                    "rm" => {
+                        let mut l = shared.borrow_mut();
+                        if l.fail == Some("rm") {
+                            l.fail = None;
+                            return Output::failure(1, "interrupted");
+                        }
+                        if a[0] == "-f" {
+                            present.borrow_mut().remove(Path::new(a[1]));
+                        }
+                        return Output::success("");
+                    }
+                    _ => return Output::success(""),
+                }
             } else if c.program != "launchctl" {
                 return Output::failure(1, "");
             }
+            let mut l = shared.borrow_mut();
             let label = |t: &str| t.strip_prefix("system/").unwrap().to_string();
             if l.fail == Some(a[0]) {
                 l.fail = None;
@@ -1927,8 +1983,16 @@ mod tests {
             match a.as_slice() {
                 ["print", t] if l.loaded.contains(&label(t)) => Output::success("state = running"),
                 ["print", _] => Output::failure(113, "Could not find service"),
-                ["bootout", t] if l.loaded.remove(&label(t)) => Output::success(""),
-                ["bootout", _] => Output::failure(3, "No such process"),
+                ["bootout", t] => {
+                    if std::mem::take(&mut l.gone) {
+                        l.loaded.remove(&label(t));
+                    }
+                    if l.loaded.remove(&label(t)) {
+                        Output::success("")
+                    } else {
+                        Output::failure(3, "No such process")
+                    }
+                }
                 ["bootstrap", "system", plist] => {
                     let name = Path::new(plist).file_stem().unwrap().to_str().unwrap();
                     if std::mem::take(&mut l.race) {
@@ -2060,6 +2124,166 @@ mod tests {
             assert_eq!(runs.contains(&load(HUB)), !loaded, "{runs:?}");
             assert!(up(&f).0);
         }
+    }
+
+    /// The root commands `uninstall` ran, without `sudo`.
+    fn removed(f: &Fake, purge: bool) -> (Result<Option<String>>, Vec<String>) {
+        let su = hgl_ai_config::ServerUser {
+            name: "_hgl-ai".into(),
+            home: "/Library/hgl-ai".into(),
+            console_url: None,
+            slack: false,
+            client_user: None,
+        };
+        f.cmds.borrow_mut().clear();
+        let result = uninstall(f, &su, purge, false);
+        let runs = f
+            .runs()
+            .iter()
+            .map(|r| r.strip_prefix("sudo ").unwrap().to_string())
+            .collect();
+        (result, runs)
+    }
+
+    fn out(label: &str) -> String {
+        format!("launchctl bootout system/{label}")
+    }
+
+    fn rm(label: &str) -> String {
+        format!("rm -f /Library/LaunchDaemons/{label}.plist")
+    }
+
+    const PURGE: [&str; 2] = ["rm -rf /Library/hgl-ai", "sysadminctl -deleteUser _hgl-ai"];
+
+    /// hgl-ai#461: one loaded, one unloaded and one absent daemon, besides the hub.
+    #[test]
+    fn macos_uninstall_boots_out_only_loaded_daemons() {
+        let d = tempfile::tempdir().unwrap();
+        let (f, l) = launchd(d.path());
+        l.borrow_mut().loaded.remove(COORD);
+        // The printed steps leave the unloaded daemon alone too, and run nothing.
+        let su = hgl_ai_config::ServerUser {
+            name: "_hgl-ai".into(),
+            home: "/Library/hgl-ai".into(),
+            console_url: None,
+            slack: false,
+            client_user: None,
+        };
+        let script = uninstall(&f, &su, false, true).unwrap().unwrap();
+        assert!(f.runs().is_empty());
+        assert!(
+            script.contains(&out(HUB)) && script.contains(&rm(COORD)),
+            "{script}"
+        );
+        assert!(
+            !script.contains(&out(COORD)) && !script.contains("slack"),
+            "{script}"
+        );
+        let (result, runs) = removed(&f, true);
+        result.unwrap();
+        let mut want = vec![out(CONSOLE), rm(CONSOLE), rm(COORD), out(HUB), rm(HUB)];
+        want.extend(PURGE.map(String::from));
+        assert_eq!(runs, want);
+        assert!(f.present.borrow().is_empty() && l.borrow().loaded.is_empty());
+        // A second run finds nothing to remove.
+        let (result, runs) = removed(&f, false);
+        result.unwrap();
+        assert!(runs.is_empty(), "{runs:?}");
+    }
+
+    /// A failed `bootout` still removes every plist, then is reported and purges
+    /// nothing; the next run unloads the job that was left.
+    #[test]
+    fn macos_uninstall_reports_a_failed_bootout_after_removing_the_plists() {
+        let d = tempfile::tempdir().unwrap();
+        let (f, l) = launchd(d.path());
+        l.borrow_mut().fail = Some("bootout");
+        let (result, runs) = removed(&f, true);
+        let why = result.unwrap_err().to_string();
+        assert!(
+            why.contains(CONSOLE) && why.contains("nothing purged"),
+            "{why}"
+        );
+        assert!(!why.contains(HUB) && !why.contains(COORD), "{why}");
+        assert_eq!(
+            runs,
+            [CONSOLE, COORD, HUB]
+                .into_iter()
+                .flat_map(|s| [out(s), rm(s)])
+                .collect::<Vec<_>>()
+        );
+        assert!(f.present.borrow().is_empty());
+        assert_eq!(l.borrow().loaded, BTreeSet::from([CONSOLE.to_string()]));
+        let (result, runs) = removed(&f, true);
+        result.unwrap();
+        let mut want = vec![out(CONSOLE), rm(CONSOLE)];
+        want.extend(PURGE.map(String::from));
+        assert_eq!(runs, want);
+        assert!(l.borrow().loaded.is_empty());
+    }
+
+    /// Another process changes a job between the check and the step: gone is no
+    /// failure, loaded again is one.
+    #[test]
+    fn macos_uninstall_checks_a_job_changed_under_it() {
+        let d = tempfile::tempdir().unwrap();
+        let (f, l) = launchd(d.path());
+        l.borrow_mut().gone = true;
+        removed(&f, false).0.unwrap();
+        assert!(f.present.borrow().is_empty() && l.borrow().loaded.is_empty());
+
+        let (f, l) = launchd(d.path());
+        l.borrow_mut().loaded.remove(COORD);
+        // Loaded while the owner reads the `rm` step.
+        let state = l.clone();
+        let answer = f.respond.replace(Box::new(|_| Output::success("")));
+        f.on(move |c| {
+            if c.args
+                .last()
+                .is_some_and(|a| a.ends_with(&format!("{COORD}.plist")))
+            {
+                state.borrow_mut().loaded.insert(COORD.into());
+            }
+            answer(c)
+        });
+        let why = removed(&f, true).0.unwrap_err().to_string();
+        assert!(why.contains(&format!("{COORD}: loaded since")), "{why}");
+        assert!(
+            !f.runs().iter().any(|r| r.contains("-rf")),
+            "{:?}",
+            f.runs()
+        );
+    }
+
+    /// A run stopped between unloading a daemon and removing its plist is finished by
+    /// the next one, which unloads nothing twice.
+    #[test]
+    fn macos_uninstall_resumes_after_a_failed_removal() {
+        let d = tempfile::tempdir().unwrap();
+        let (f, l) = launchd(d.path());
+        l.borrow_mut().fail = Some("rm");
+        let (result, runs) = removed(&f, false);
+        assert!(result.is_err());
+        assert_eq!(runs, [out(CONSOLE), rm(CONSOLE)]);
+        let (result, runs) = removed(&f, false);
+        result.unwrap();
+        assert_eq!(
+            runs,
+            [rm(CONSOLE), out(COORD), rm(COORD), out(HUB), rm(HUB)]
+        );
+        assert!(f.present.borrow().is_empty() && l.borrow().loaded.is_empty());
+    }
+
+    /// A step not confirmed still stops everything after it.
+    #[test]
+    fn macos_uninstall_stops_at_a_declined_step() {
+        let d = tempfile::tempdir().unwrap();
+        let (f, _) = launchd(d.path());
+        f.confirms.set(false);
+        let (result, runs) = removed(&f, true);
+        assert!(result.unwrap_err().to_string().contains("stopped before"));
+        assert!(runs.is_empty(), "{runs:?}");
+        assert_eq!(f.present.borrow().len(), 3);
     }
 
     #[test]

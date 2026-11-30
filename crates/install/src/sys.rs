@@ -751,7 +751,7 @@ pub(crate) mod fake {
         /// The answer to every confirmation.
         pub confirms: std::cell::Cell<bool>,
         /// Paths outside the fake's root that exist (installed system units).
-        pub present: RefCell<std::collections::BTreeSet<PathBuf>>,
+        pub present: std::rc::Rc<RefCell<std::collections::BTreeSet<PathBuf>>>,
         /// Paths outside the fake's root this process may read.
         pub readable: RefCell<std::collections::BTreeSet<PathBuf>>,
         /// The answers to `read_secret`, in order; none left is no terminal.
@@ -772,7 +772,7 @@ pub(crate) mod fake {
                 respond: RefCell::new(Box::new(|_| Output::success(""))),
                 ports_open: std::cell::Cell::new(true),
                 confirms: std::cell::Cell::new(true),
-                present: RefCell::new(std::collections::BTreeSet::new()),
+                present: Default::default(),
                 readable: RefCell::new(std::collections::BTreeSet::new()),
                 secrets: RefCell::new(std::collections::VecDeque::new()),
             }
