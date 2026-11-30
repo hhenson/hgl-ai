@@ -1085,7 +1085,7 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
             ));
         };
         let mut body = format!(
-            "{first}\n\nMerge {ahead} into the branch at {} and resolve conflicts only; send Ready at the resulting head (merge only).\n",
+            "{first}\n\nMerge {ahead} into the branch at {} and resolve conflicts only. Send Ready at the resulting head with (merge only) on its first line.\nCurrent main {main}.\n",
             car.head
         );
         if let Some((_, paths)) = conflict

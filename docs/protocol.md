@@ -197,10 +197,11 @@ receipts through the coordinator. The coordinator validates against the current 
 round and forwards exceptions with the original sender, kind and head. It sends the
 controller a digest of routine routes and clean landing candidates after each round.
 A Ready with `(merge only)` on its first line can return to the prior reviewer
-after a clean receipt. Its new head must have exactly two parents, the reviewed
-head first and current main or the train's requested predecessor second. The
-coordinator queues the bot round at the new head and requests review of the
-merge and its resolution.
+after a clean receipt and a matching Ready comment from a configured GitHub
+author. Its new head must have exactly two parents, the reviewed head first and
+current main or the train's requested predecessor second. The coordinator
+queues the bot round at the new head and requests review of the merge and its
+resolution.
 A forwarded Ready opens with the reason the controller must arrange review, the
 round number and prior reviewer when known. The original body follows, or its
 stream sequence if the body will not fit. The digest records the same handoff.

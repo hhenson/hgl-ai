@@ -111,6 +111,15 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
             &main,
         )
     };
+    let mirror = |head: &str, author: &str| {
+        json!([{
+            "id": 7,
+            "body": ready("w1", head).body,
+            "user": {"login": author},
+            "created_at": "2026-11-30T18:00:00Z",
+        }])
+        .to_string()
+    };
 
     let foreign = "c".repeat(40);
     let no_gh = FakeGh::default();
@@ -177,6 +186,21 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
         bus.routing_last(stale_seq).await.unwrap().unwrap().rule,
         "ready-merge-only-stale"
     );
+    let untrusted = "5".repeat(40);
+    let untrusted_seq = bus.send(&ready("w1", &untrusted)).await.unwrap().seq;
+    let github = gh(&untrusted, &previous)
+        .on(
+            "pulls/7",
+            &fixture("pr-open.json").replace(HEAD, &untrusted),
+        )
+        .on("issues/7/comments", &mirror(&untrusted, "stranger"));
+    crate::routing::round(&github, &settings, &bus, &infos(&untrusted))
+        .await
+        .unwrap();
+    assert_eq!(
+        bus.routing_last(untrusted_seq).await.unwrap().unwrap().rule,
+        "ready-merge-only-stale"
+    );
     assert!(bus.state_keys("botreq.").await.unwrap().is_empty());
 
     let head = "1".repeat(40);
@@ -195,7 +219,11 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
 
     let midway = gh(&head, &previous)
         .once("pulls/7", &live_pr)
-        .fail("pulls/7", "gh: read interrupted (HTTP 502)");
+        .fail("pulls/7", "gh: read interrupted (HTTP 502)")
+        .on(
+            "issues/7/comments",
+            &mirror(&head, &settings.note_authors[0]),
+        );
     assert!(
         crate::routing::round(&midway, &settings, &bus, &current_infos)
             .await
@@ -212,7 +240,10 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
     );
 
     let restarted = self::bus(&hub).await;
-    let github = gh(&head, &previous).on("pulls/7", &live_pr);
+    let github = gh(&head, &previous).on("pulls/7", &live_pr).on(
+        "issues/7/comments",
+        &mirror(&head, &settings.note_authors[0]),
+    );
     let (first, second) = tokio::join!(
         crate::routing::round(&github, &settings, &bus, &current_infos),
         crate::routing::round(&github, &settings, &restarted, &current_infos)
@@ -295,7 +326,10 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
                 .replace(HEAD, &predecessor)
                 .replace("\"number\": 7", "\"number\": 8"),
         );
-    let github = commit(github, &author_merge, &previous, &predecessor);
+    let github = commit(github, &author_merge, &previous, &predecessor).on(
+        "issues/7/comments",
+        &mirror(&author_merge, &settings.note_authors[0]),
+    );
     let seq = bus.send(&ready("w1", &author_merge)).await.unwrap().seq;
     crate::routing::round(&github, &settings, &bus, &infos(&author_merge))
         .await

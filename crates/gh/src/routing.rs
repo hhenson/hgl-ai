@@ -1385,9 +1385,14 @@ fn review_note(action: &Action, n: &Note, url: &str) -> Note {
 }
 
 fn marked_merge_only(note: &Note) -> bool {
-    let Some((line, head)) = note.body.lines().next().zip(note.head.as_deref()) else {
-        return false;
-    };
+    note.body
+        .lines()
+        .next()
+        .zip(note.head.as_deref())
+        .is_some_and(|(line, head)| marks_merge_only(line, head))
+}
+
+fn marks_merge_only(line: &str, head: &str) -> bool {
     line.rsplit_once(" (")
         .is_some_and(|(header, suffix)| {
             matches!(suffix, "merge only)" | "merge-only)")
@@ -1465,6 +1470,7 @@ async fn merge_review_current(
             })
         })
         && merge_review_main(gh, s, repo).await? == *main
+        && checks::merge_ready_mirrored(gh, s, repo, *pr, &current.head).await?
         && (merge_base == main
             || (s.train_allowed(repo)
                 && crate::train::requested_merge_base(
@@ -1536,9 +1542,14 @@ async fn execute_merge_review(
                 "superseded", None, "pull request, main, or participant changed").await?;
             return Ok(changed());
         }
+        let (rule, action, target) = if already_requested || *existing_review {
+            ("ready-merge-only-bot", "bot_request", None)
+        } else {
+            ("ready-merge-only-review", "review", Some(to.as_str()))
+        };
         events::record(
-            bus, lease, settings, item, repo, *pr, "ready-merge-only-review",
-            "review", Some(to.as_str()), "one merge of the requested base after the prior clean review",
+            bus, lease, settings, item, repo, *pr, rule,
+            action, target, "one merge of the requested base after the prior clean review",
         ).await?;
         lease.confirm("queueing bot review request").await?;
         crate::bot_request::enqueue(bus, settings, repo, *pr, head).await?;
