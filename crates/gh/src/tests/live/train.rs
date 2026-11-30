@@ -3141,6 +3141,7 @@ async fn author_merge_keeps_position_only_after_new_ready() {
     let pr=serde_json::json!({"number":2,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
     let gh = FakeGh::default().on("pulls/2", &pr);
     let mut info = PrInfo {
+        risk_high: false,
         row: Row {
             repo: "alpha".into(),
             number: 2,
