@@ -83,6 +83,9 @@
   (global-name "com.apple.cfprefsd.agent")
   (global-name "com.apple.trustd")
   (global-name "com.apple.trustd.agent")
+  ; Apple's curl (LibreSSL) asks it for roots missing from /etc/ssl/cert.pem;
+  ; without it https://example.com fails verification (hgl-ai#404 check 5.4).
+  (global-name "com.apple.TrustEvaluationAgent")
   (global-name "com.apple.SystemConfiguration.configd")
   (global-name "com.apple.SystemConfiguration.DNSConfiguration")
   (global-name "com.apple.FSEvents"))
