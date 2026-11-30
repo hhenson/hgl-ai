@@ -6,6 +6,23 @@ use serde::{Deserialize, Serialize};
 /// Version 2 carries only structured decision previews.
 pub const VERSION: u32 = 2;
 
+// At these window limits the digest fits in one Slack message (50 blocks).
+pub const REPORTS: usize = 6;
+/// Slack counts the text of every native Markdown block against one message limit.
+pub const MARKDOWN_LIMIT: usize = 12_000;
+pub const DECISIONS: usize = 6;
+pub const QUESTIONS: usize = 8;
+
+/// Redact before clipping so a preview cannot expose the prefix of a credential.
+pub fn preview(text: &str, limit: usize) -> String {
+    let mut text = hgl_ai_proto::redact::redact(text);
+    if let Some((end, _)) = text.char_indices().nth(limit) {
+        text.truncate(end);
+        text.push('…');
+    }
+    text
+}
+
 pub fn subject(team: &str, channel: &str) -> String {
     format!("{SLACK_DIGEST_PREFIX}.{team}.{channel}")
 }

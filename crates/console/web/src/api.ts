@@ -30,3 +30,12 @@ async function get<T>(path: string): Promise<T> {
 export const getSession = () => get<Session>("/api/session");
 /** Held in memory only (TanStack Query's cache), never in storage. */
 export const getViewer = () => get<Viewer>("/api/viewer");
+
+export interface StatusReport {
+  seq: string;
+  at: string | null;
+  sender: string;
+  body: string;
+}
+
+export const getReports = () => get<StatusReport[]>("/api/reports");

@@ -25,10 +25,11 @@ Open decisions are issues in this repository.
   lands one change at a time against the current `main`, and updates `main`
   and `landed.log`.
   On hgl-ai, the controller lands only through the delegated lander's exact-head
-  approval with `gh land` and `landing_via_sudo` (see `docs/install.md`).
-  `gated_main` requires the single code owner’s approval, dismisses stale reviews,
+  approval with `gh land` and `landing_via_sudo` (see
+  [auto-land setup](install-profiles.md#auto-land-owner-setup)).
+  `gated_main` requires the single code owner's approval, dismisses stale reviews,
   requires approval of the last push and requires `lint`, `test (ubuntu-latest)`
-  and `web`. The lander supplies the owner’s exact-head approval. With no bypass
+  and `web`. The lander supplies the owner's exact-head approval. With no bypass
   actors, an owner-authored or owner-last-pushed PR cannot obtain that approval;
   agents author and push PRs.
   Strict up-to-date checks, admin merges and bypasses are disabled (HPH,

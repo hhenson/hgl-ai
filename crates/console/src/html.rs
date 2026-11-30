@@ -7,18 +7,9 @@ use hgl_ai_config::OwnerTimeZone;
 
 /// Escape text for HTML element content and quoted attribute values.
 pub fn esc(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => o.push_str("&amp;"),
-            '<' => o.push_str("&lt;"),
-            '>' => o.push_str("&gt;"),
-            '"' => o.push_str("&quot;"),
-            '\'' => o.push_str("&#39;"),
-            c => o.push(c),
-        }
-    }
-    o
+    let mut output = String::with_capacity(s.len());
+    pulldown_cmark_escape::escape_html(&mut output, s).expect("writing to a string");
+    output
 }
 
 /// A local time with its UTC instant in the tooltip and machine-readable attribute.
@@ -36,6 +27,25 @@ pub fn time(stamp: &str, timezone: OwnerTimeZone) -> String {
 /// Text that keeps its line breaks (Markdown is shown as written).
 pub fn text_block(s: &str) -> String {
     format!("<div class=\"text\">{}</div>", esc(s.trim_end()))
+}
+
+/// Status reports for the server-rendered page.
+pub fn status_reports(rows: &[(u64, hgl_ai_owner::Status)], timezone: OwnerTimeZone) -> String {
+    if rows.is_empty() {
+        return "<p>No status report in the last 30 days.</p>".into();
+    }
+    let mut body = String::new();
+    for (seq, status) in rows {
+        let at = hgl_ai_proto::parse_stamp(&status.at)
+            .map_or_else(|| "Unknown time".into(), |_| time(&status.at, timezone));
+        let _ = write!(
+            body,
+            "<article id=\"status-{seq}\" class=\"report\"><h2>{at} from {}</h2>{}</article>",
+            esc(status.sender.as_str()),
+            crate::status_markdown::to_html(&status.body),
+        );
+    }
+    body
 }
 
 pub struct Nav<'a> {
@@ -106,6 +116,23 @@ pub fn csrf(token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_fragment_formats_body_and_keeps_hostile_markup_in_text() {
+        let row = hgl_ai_owner::Status {
+            v: hgl_ai_owner::EVENT_VERSION,
+            at: "20261127T041100Z".into(),
+            sender: hgl_ai_proto::Seat::new("controller").unwrap(),
+            body: "## Ready\n\n<b>literal</b> and **bold**".into(),
+            review_checkpoint: None,
+        };
+        let dubai = serde_json::from_str("\"Asia/Dubai\"").unwrap();
+        let fragment = status_reports(&[(7, row)], dubai);
+        assert!(fragment.contains("id=\"status-7\""));
+        assert!(fragment.contains("title=\"2026-11-27T04:11:00Z\">2026-11-27 08:11 +04:00</time>"));
+        assert!(fragment.contains("<h2>Ready</h2>"));
+        assert!(fragment.contains("&lt;b&gt;literal&lt;/b&gt; and <strong>bold</strong>"));
+    }
 
     #[test]
     fn escaping_and_times() {

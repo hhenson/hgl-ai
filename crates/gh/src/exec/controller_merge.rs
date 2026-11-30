@@ -67,7 +67,9 @@ impl MergeRequest {
 }
 
 fn credential_error() -> Error {
-    Error::Auth("merge needs the merge token (see install.md)".into())
+    Error::Auth(
+        "merge needs the merge token (see docs/install-profiles.md#auto-land-owner-setup)".into(),
+    )
 }
 
 fn read_token(configured: Option<&str>) -> Result<String> {
@@ -320,13 +322,9 @@ esac
         assert_eq!(gh.git_read_token(), Some("bot-example"));
         assert_eq!(gh.git_write_token().unwrap(), Some("bot-example"));
         gh.merge_token_file = None;
-        assert!(
-            run(&gh)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("merge needs the")
-        );
+        assert!(run(&gh).await.unwrap_err().to_string().contains(
+            "merge needs the merge token (see docs/install-profiles.md#auto-land-owner-setup)"
+        ));
         assert!(exec::get(&gh, "user").await.is_ok());
     }
 

@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::{Bus, BusError};
-use hgl_ai_owner::digest::{self, Decision, Digest, Question, Report};
+use hgl_ai_owner::digest::{
+    self, DECISIONS, Decision, Digest, QUESTIONS, Question, REPORTS, Report, preview,
+};
 use hgl_ai_owner::{self as owner, Body, EVENT_VERSION, Event, Priority, Status, Thread, event};
 use hgl_ai_proto::{CONSOLE_PREFIX, OWNER_PREFIX, SLACK_OWNER_FILTER, check_handle, parse_stamp};
 use serde::Deserialize;
@@ -13,10 +15,7 @@ use serde::Deserialize;
 use crate::App;
 use crate::service::{P2_BATCH, next_tick, p2_sent};
 
-const REPORTS: usize = 6;
 const INBOX_REPORTS: usize = 2;
-const DECISIONS: usize = 6;
-const QUESTIONS: usize = 8;
 
 // Legacy digests can checkpoint the window. Their unsanitized content has no role here.
 #[derive(Deserialize)]
@@ -152,7 +151,7 @@ pub(crate) async fn round(
                     queue.push_back(Report {
                         seq: message.seq,
                         at: status.at,
-                        body: preview(&status.body, 800),
+                        body: preview(&status.body, digest::MARKDOWN_LIMIT - 1),
                     });
                     report_count += 1;
                 }
@@ -197,7 +196,10 @@ pub(crate) async fn round(
         {
             open_count += 1;
             if open.len() < QUESTIONS {
-                open.push(Question { id, title });
+                open.push(Question {
+                    id,
+                    title: preview(&title, 200),
+                });
             }
         }
     }
@@ -279,11 +281,4 @@ fn decision_preview(thread: &Thread) -> Option<Decision> {
         thread: thread.id.clone(),
         preview: preview(&line.replace(['\n', '\r'], " "), 360),
     })
-}
-
-fn preview(text: &str, limit: usize) -> String {
-    match text.char_indices().nth(limit) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.into(),
-    }
 }

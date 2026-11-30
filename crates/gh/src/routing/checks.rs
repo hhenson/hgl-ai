@@ -599,6 +599,17 @@ impl<G: Gh> Job<'_, G> {
                 return Ok(true);
             }
         }
+        if infos.iter().any(|p| {
+            p.row.repo == repo
+                && p.row.number == pr
+                && p.row.head == head
+                && !p.row.draft
+                && p.base == "main"
+                && p.risk_high
+        }) {
+            deliver(bus, lease, seq, None, forward(&s.controller, item)).await?;
+            return Ok(true);
+        }
         let stamp = ready_digest(id, ready);
         let main = self.main().await?;
         let rules = precheck::Rules::optional(bus).await?;
@@ -731,6 +742,16 @@ impl<G: Gh> Job<'_, G> {
         if bus.precheck_rules_get().await?.map_or(0, |(_, rev)| rev) != version {
             return Ok(false);
         }
+        let facts = Facts::load(bus, s, infos).await?;
+        if let Some(past) = facts.history.pulls.get(&TaskKey {
+            repo: repo.into(),
+            issue: pr,
+        }) && facts.pulls.iter().any(|pull| {
+            pull.number() == pr && pull.current_head(repo, head) && Facts::escalates(pull, past)
+        }) {
+            deliver(bus, lease, seq, None, forward(&s.controller, item)).await?;
+            return Ok(true);
+        }
         if (!state.findings.is_empty() || bot_findings) && book.rounds.len() < 2 {
             observation.sendback = true;
             observation.sent = state.findings.keys().cloned().collect();
@@ -747,7 +768,6 @@ impl<G: Gh> Job<'_, G> {
             self.save(&book, &mut revision).await?;
             return self.sendback(&path, &mut book, &mut revision).await;
         }
-        let facts = Facts::load(bus, s, infos).await?;
         let action = facts.plan(&item.note);
         if matches!(action, Action::AlreadyRouted) {
             return Ok(true);

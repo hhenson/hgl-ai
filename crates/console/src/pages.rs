@@ -153,23 +153,11 @@ pub async fn status(State(app): AppState, h: HeaderMap) -> Response {
     let mut body = String::new();
     let mut banner = None;
     if let Some(b) = app.hub() {
-        let since = chrono::Utc::now() - chrono::Duration::days(30);
         let (reports, decisions) =
-            tokio::join!(owner::statuses(b, since, 50), owner::decisions_tail(b, 25));
+            tokio::join!(crate::recent_reports(b), owner::decisions_tail(b, 25));
         match reports {
-            Ok(v) if v.is_empty() => body.push_str("<p>No status report in the last 30 days.</p>"),
-            Ok(v) => {
-                for (seq, st) in v {
-                    let _ = write!(
-                        body,
-                        "<article id=\"status-{seq}\" class=\"report\"><h2>{} from {}</h2>{}</article>",
-                        time(&st.at, app.cfg.owner.timezone),
-                        esc(st.sender.as_str()),
-                        text_block(&st.body)
-                    );
-                }
-            }
-            Err(e) => banner = Some(format!("Reading the status reports: {e}")),
+            Ok(rows) => body.push_str(&crate::html::status_reports(&rows, app.cfg.owner.timezone)),
+            Err(_) => banner = Some("Could not read the status reports.".into()),
         }
         match decisions {
             Ok(lines) if !lines.is_empty() => {

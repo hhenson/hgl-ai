@@ -1,6 +1,4 @@
-//! The page's JSON API (docs/owner.md §3): who is signed in, and the hub credential the
-//! page reads the telemetry with. Everything else the page shows it reads from the hub
-//! itself, over WebSocket.
+//! Authenticated session, viewer credential and status reports for the telemetry page.
 
 use std::sync::Arc;
 
@@ -129,5 +127,38 @@ pub async fn viewer(State(app): AppState, h: HeaderMap) -> Response {
                 "the viewer credential cannot be read",
             )
         }
+    }
+}
+
+/// `GET /api/reports` serves redacted Markdown and the public fields the tab displays.
+pub async fn reports(State(app): AppState, h: HeaderMap) -> Response {
+    if let Err(r) = session(&app, &h) {
+        return r;
+    }
+    let unavailable = || {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Could not read the status reports.",
+        )
+    };
+    let Some(bus) = app.hub() else {
+        return unavailable();
+    };
+    match crate::recent_reports(bus).await {
+        Ok(rows) => Json(
+            rows.into_iter()
+                .map(|(seq, status)| {
+                    let at = hgl_ai_proto::parse_stamp(&status.at).map(|_| status.at);
+                    json!({
+                        "seq": seq.to_string(),
+                        "at": at,
+                        "sender": status.sender,
+                        "body": hgl_ai_proto::redact::redact(&status.body)
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        Err(_) => unavailable(),
     }
 }

@@ -61,7 +61,7 @@ async fn the_page_and_its_files_are_the_consoles_own() {
     let r = anon.get("/telemetry").await;
     assert_eq!(r.status(), 303);
     assert_eq!(header(&r, "location"), "/signin");
-    for p in ["/api/session", "/api/viewer"] {
+    for p in ["/api/session", "/api/viewer", "/api/reports"] {
         let r = anon.get(p).await;
         assert_eq!(r.status(), 401, "{p}");
         let v: Value = r.json().await.unwrap();
