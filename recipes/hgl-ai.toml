@@ -59,3 +59,13 @@ address_limit = false
 time = "15m"
 parser = "lines"
 needs = ["tool:node", "tool:npm"]
+
+[[step]]
+name = "bridge-integration"
+run = "cargo test --locked -p hgl-ai-bridge --lib the_portable_listing_finds_a_group_and_a_lock_holder -- --ignored"
+platforms = ["linux", "macos"]
+paths = ["crates/bridge/**", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "10m"
+parser = "cargo"
+needs = ["tool:cargo"]
