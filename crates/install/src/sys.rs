@@ -76,6 +76,13 @@ impl Cmd {
         self.cwd = Some(d.into());
         self
     }
+    /// Close a pipe on stdin (agy treats /dev/null as interactive) and
+    /// disable browser helpers for unattended probes.
+    pub fn without_browser(self) -> Self {
+        self.secret(Vec::new())
+            .env("BROWSER", hgl_ai_usage::auth::NO_BROWSER)
+            .env("GH_BROWSER", hgl_ai_usage::auth::NO_BROWSER)
+    }
     pub fn timeout(mut self, t: Duration) -> Self {
         self.timeout = Some(t);
         self
@@ -704,6 +711,7 @@ pub(crate) mod fake {
 
     pub fn env(home: &Path, os: Os) -> Env {
         Env {
+            probe_credentials: hgl_ai_usage::auth::ProbeCredentials::new(Some(home), |_| None),
             home: home.to_path_buf(),
             config_path: home.join(".config/hgl-ai/config.toml"),
             xdg_config_home: home.join(".config"),

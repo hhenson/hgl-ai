@@ -11,6 +11,7 @@
 //! skips its runtime or keeps the raw lines; it never fails the collection. No token is
 //! read into a kept value: the account files are parsed into the id fields alone.
 
+pub mod auth;
 pub mod parse;
 
 use std::path::{Path, PathBuf};
@@ -39,6 +40,7 @@ const MAX_FILE_BYTES: u64 = 64 << 20;
 /// Where the sources are; [`Sources::from_env`] gives the agent user's.
 #[derive(Debug, Clone)]
 pub struct Sources {
+    pub credentials: auth::ProbeCredentials,
     pub claude: PathBuf,
     pub agy: PathBuf,
     pub codex_home: Option<PathBuf>,
@@ -55,6 +57,7 @@ impl Sources {
         let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
         let home = var("HOME").map(PathBuf::from);
         Sources {
+            credentials: auth::ProbeCredentials::new(home.as_deref(), |k| std::env::var_os(k)),
             claude: var("HGL_AI_USAGE_CLAUDE").map_or_else(|| "claude".into(), PathBuf::from),
             agy: var("HGL_AI_USAGE_AGY").map_or_else(|| "agy".into(), PathBuf::from),
             codex_home: var("CODEX_HOME")
@@ -92,6 +95,13 @@ pub async fn collect(src: &Sources, runtimes: &[Runtime], host: &str) -> Vec<Col
     [c, x, a].into_iter().flatten().collect()
 }
 
+fn require_credential(src: &Sources, rt: Runtime) -> Result<(), String> {
+    src.credentials
+        .present(rt)
+        .then_some(())
+        .ok_or_else(|| "not signed in".into())
+}
+
 /// Collect one runtime, returning its skip reason if it cannot supply an observation.
 pub async fn collect_runtime(
     src: &Sources,
@@ -107,6 +117,7 @@ pub async fn collect_runtime(
 
 /// Resolve the signed-in account even when its usage source cannot supply an observation.
 pub async fn fingerprint(src: &Sources, runtime: Runtime) -> Result<String, String> {
+    require_credential(src, runtime)?;
     let id = match runtime {
         Runtime::Claude => return Ok(claude_account(src).await?.account),
         Runtime::Codex => {
@@ -153,6 +164,7 @@ pub struct ClaudeAccount {
 }
 
 pub async fn claude_account(src: &Sources) -> Result<ClaudeAccount, String> {
+    require_credential(src, Runtime::Claude)?;
     let login = parse::claude_login(&run(&src.claude, &["auth", "status"], src.timeout).await?)?;
     Ok(ClaudeAccount {
         account: account_fingerprint(&login.id),
@@ -166,6 +178,7 @@ pub async fn collect_claude(
     host: &str,
     login: ClaudeAccount,
 ) -> Result<UsageRecord, String> {
+    require_credential(src, Runtime::Claude)?;
     let text = run(&src.claude, &["-p", "/usage"], src.timeout).await?;
     let now = Utc::now();
     Ok(record(
@@ -180,6 +193,7 @@ pub async fn collect_claude(
 }
 
 async fn agy(src: &Sources, host: &str) -> Result<UsageRecord, String> {
+    require_credential(src, Runtime::Agy)?;
     // Request structured results. cli_output supplies the closed stdin pipe
     // agy needs to return an auth error without starting interactive OAuth.
     let (success, bytes) = cli_output(
@@ -229,6 +243,7 @@ fn agy_login(home: &Path) -> Result<String, String> {
 }
 
 async fn codex(src: &Sources, host: &str) -> Result<UsageRecord, String> {
+    require_credential(src, Runtime::Codex)?;
     let home = src.codex_home.clone().ok_or("no codex home")?;
     let host = host.to_string();
     blocking(move || {
@@ -352,6 +367,8 @@ async fn cli_output(
     const LIMIT: u64 = 128 * 1024;
     let mut cmd = tokio::process::Command::new(prog);
     cmd.args(args)
+        .env("BROWSER", auth::NO_BROWSER)
+        .env("GH_BROWSER", auth::NO_BROWSER)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

@@ -1,0 +1,129 @@
+//! Read-only credential preflight for unattended CLI probes. Never start a CLI
+//! or request access to a keyring to discover whether a login exists.
+use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::Read as _;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+
+use hgl_ai_proto::Runtime;
+use serde_json::Value;
+
+pub const NO_BROWSER: &str = "/usr/bin/false";
+
+#[derive(Clone, Debug)]
+pub struct ProbeCredentials {
+    claude: Option<PathBuf>,
+    codex: Option<PathBuf>,
+    agy: Option<PathBuf>,
+    gh: Option<PathBuf>,
+    claude_env: bool,
+    codex_env: bool,
+    gemini_env: bool,
+    gh_env: bool,
+}
+
+impl ProbeCredentials {
+    /// Capture paths and presence flags only. Check files afresh at each probe.
+    pub fn new(home: Option<&Path>, var: impl Fn(&str) -> Option<OsString>) -> Self {
+        let dir = |key: &str| var(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let has = |key: &str| var(key).is_some_and(|v| !v.is_empty());
+        Self {
+            claude: dir("CLAUDE_CONFIG_DIR").or_else(|| home.map(|h| h.join(".claude"))),
+            codex: dir("CODEX_HOME").or_else(|| home.map(|h| h.join(".codex"))),
+            agy: home.map(|h| h.join(".gemini/antigravity-cli")),
+            gh: dir("GH_CONFIG_DIR")
+                .or_else(|| dir("XDG_CONFIG_HOME").map(|d| d.join("gh")))
+                .or_else(|| home.map(|h| h.join(".config/gh"))),
+            claude_env: has("CLAUDE_CODE_OAUTH_TOKEN")
+                || has("ANTHROPIC_API_KEY")
+                || has("ANTHROPIC_AUTH_TOKEN"),
+            codex_env: has("OPENAI_API_KEY"),
+            gemini_env: has("GEMINI_API_KEY"),
+            gh_env: has("GH_TOKEN") || has("GITHUB_TOKEN"),
+        }
+    }
+
+    pub fn present(&self, rt: Runtime) -> bool {
+        match rt {
+            Runtime::Claude => {
+                self.claude_env
+                    || self.claude.as_ref().is_some_and(|dir| {
+                        let v = json(&dir.join(".credentials.json"));
+                        token(&v["claudeAiOauth"]["accessToken"])
+                            || token(&v["claudeAiOauth"]["refreshToken"])
+                    })
+            }
+            Runtime::Codex => {
+                self.codex_env
+                    || self.codex.as_ref().is_some_and(|dir| {
+                        let v = json(&dir.join("auth.json"));
+                        token(&v["OPENAI_API_KEY"])
+                            || token(&v["tokens"]["access_token"])
+                            || token(&v["tokens"]["refresh_token"])
+                    })
+            }
+            Runtime::Agy => self.agy.as_ref().is_some_and(|dir| {
+                read(&dir.join("antigravity-oauth-token"))
+                    .is_some_and(|b| b.iter().any(|c| !c.is_ascii_whitespace()))
+                    || (self.gemini_env
+                        && json(&dir.join("settings.json"))["modelProvider"] == "gemini")
+            }),
+        }
+    }
+
+    pub fn github(&self) -> bool {
+        if self.gh_env {
+            return true;
+        }
+        let Some(bytes) = self
+            .gh
+            .as_ref()
+            .and_then(|dir| read(&dir.join("hosts.yml")))
+        else {
+            return false;
+        };
+        let Ok(hosts) = serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(&bytes) else {
+            return false;
+        };
+        let host = &hosts["github.com"];
+        // gh can retain inactive accounts and keyring-backed usernames. Only
+        // the host-wide token or the active user's inline token authorizes a probe.
+        let inline = |v: &serde_yaml_ng::Value| {
+            v["oauth_token"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        inline(host)
+            || host["user"]
+                .as_str()
+                .is_some_and(|user| inline(&host["users"][user]))
+    }
+}
+
+fn token(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
+fn json(path: &Path) -> Value {
+    read(path)
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn read(path: &Path) -> Option<Vec<u8>> {
+    const LIMIT: u64 = 256 * 1024;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NONBLOCK);
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= LIMIT).then_some(bytes)
+}

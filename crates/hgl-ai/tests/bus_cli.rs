@@ -756,11 +756,24 @@ fn usage_collect_show_label() {
         codex.join("sessions/2026/11/27/rollout-2026-11-27T21-00-34-a.jsonl"),
     )
     .unwrap();
-    let agy_home = root.join("agy");
+    std::fs::create_dir_all(root.join(".claude")).unwrap();
+    std::fs::write(
+        root.join(".claude/.credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"fixture"}}"#,
+    )
+    .unwrap();
+    let agy_home = root.join(".gemini/antigravity-cli");
     std::fs::create_dir_all(agy_home.join("log")).unwrap();
+    let credential = agy_home.join("antigravity-oauth-token");
+    std::fs::write(&credential, "fixture").unwrap();
     std::fs::copy(fx.join("agy-cli.log"), agy_home.join("log/cli-1.log")).unwrap();
     let run = |args: &[&str]| {
         hub.cmd(args)
+            .env("HOME", &root)
+            .env_remove("GEMINI_API_KEY")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env("BROWSER", "unexpected")
+            .env("GH_BROWSER", "unexpected")
             .env("HGL_AI_USAGE_CLAUDE", &claude)
             .env("HGL_AI_USAGE_AGY", &agy)
             .env("CODEX_HOME", &codex)
@@ -837,7 +850,7 @@ fn usage_collect_show_label() {
     // A previous turn left a sign-in log. The current credential has expired.
     let marker = root.join("browser-opened");
     std::fs::write(&agy, format!(r#"#!/bin/sh
-if [ ! -p /dev/stdin ] || read -r line; then touch '{}'; exit 1; fi
+if [ "$BROWSER:$GH_BROWSER" != /usr/bin/false:/usr/bin/false ] || [ ! -p /dev/stdin ] || read -r line; then touch '{}'; exit 1; fi
 case "$*" in
   '-p /usage --output-format json')
     echo '{{"status":"ERROR","error":"authentication failed or timed out","response":"private callback URL"}}'
@@ -850,6 +863,17 @@ esac
     assert!(signed_out.status.success() && signed_out.stdout.is_empty());
     assert_eq!(
         String::from_utf8(signed_out.stderr).unwrap().trim(),
+        "agy skipped: not signed in"
+    );
+    assert!(!marker.exists());
+    // A previous sign-in log survives logout. Missing credentials must skip the
+    // CLI itself, even when a buggy executable ignores browser settings.
+    std::fs::remove_file(&credential).unwrap();
+    std::fs::write(&agy, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    let missing = run(&["usage", "collect", "--runtime", "agy", "--dry-run"]);
+    assert!(missing.status.success() && missing.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(missing.stderr).unwrap().trim(),
         "agy skipped: not signed in"
     );
     assert!(!marker.exists());

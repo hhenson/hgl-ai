@@ -2,6 +2,9 @@ use super::*;
 
 /// Signed in, per the CLI's own status command; `None` when it cannot tell.
 pub fn signed_in(sys: &dyn System, rt: Runtime, bin: &Path) -> Option<bool> {
+    if !sys.env().probe_credentials.present(rt) {
+        return Some(false);
+    }
     let b = bin.display().to_string();
     let cmd = match rt {
         Runtime::Claude => Cmd::new(b).args(["auth", "status", "--json"]),
@@ -9,7 +12,7 @@ pub fn signed_in(sys: &dyn System, rt: Runtime, bin: &Path) -> Option<bool> {
         // No status command: listing models needs a session but no model turn.
         Runtime::Agy => Cmd::new(b).arg("models"),
     };
-    let o = sys.query(&cmd.timeout(PROBE)).ok()?;
+    let o = sys.query(&cmd.without_browser().timeout(PROBE)).ok()?;
     if o.timed_out || o.code.is_none() {
         return None;
     }
@@ -45,18 +48,9 @@ const NO_SESSION: &str = "00000000-0000-0000-0000-000000000000";
 /// directory under `work_root` writable, writes there; a CLI without profiles ignores the
 /// overrides and runs read-only. `codex config`: the configuration (`config.toml` and the
 /// overrides) loads under `--strict-config`, which every turn passes.
-pub(super) fn codex_checks(
-    sys: &dyn System,
-    bin: &Path,
-    work_root: &Path,
-    used: bool,
-) -> Vec<Check> {
+pub(super) fn codex_checks(sys: &dyn System, bin: &Path, work_root: &Path) -> Vec<Check> {
     let bad = |name: &str, detail: String, fix: &str| {
-        if used {
-            Check::fail(name, format!("{detail}; a seat uses it"), fix)
-        } else {
-            Check::warn(name, detail, fix)
-        }
+        Check::fail(name, format!("{detail}; a seat uses it"), fix)
     };
     let unknown = |name: &str, detail: String| Check::new(name, Level::Warn, detail, None);
     let b = bin.display().to_string();
@@ -74,6 +68,7 @@ pub(super) fn codex_checks(
         Err(e) => unknown(name, format!("no probe directory {}: {e}", dir.display())),
         Ok(()) => {
             let cmd = Cmd::new(b.clone())
+                .without_browser()
                 .args(["sandbox", "-P", CODEX_PROFILE, "-C"])
                 .arg(dir.display().to_string())
                 .args(overrides.iter().cloned())
@@ -106,6 +101,7 @@ pub(super) fn codex_checks(
 
     let name = "codex config";
     let cmd = Cmd::new(b)
+        .without_browser()
         .args(["exec", "resume", "--strict-config"])
         .args(overrides)
         .args(["--skip-git-repo-check", NO_SESSION, "-"])

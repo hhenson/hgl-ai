@@ -55,7 +55,22 @@ fn sources(dir: &Path) -> Sources {
         agy_home.join("log/cli-20261127_214126.log"),
     )
     .unwrap();
+    std::fs::create_dir_all(dir.join(".claude")).unwrap();
+    std::fs::write(
+        dir.join(".claude/.credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"fixture"}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".gemini/antigravity-cli")).unwrap();
+    std::fs::write(
+        dir.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+        "fixture",
+    )
+    .unwrap();
     Sources {
+        credentials: auth::ProbeCredentials::new(Some(dir), |k| {
+            (k == "CODEX_HOME").then(|| codex.clone().into_os_string())
+        }),
         claude: fake_cli(dir, "claude", Some("claude-auth.json"), "claude-usage.txt"),
         agy: fake_cli(dir, "agy", None, "agy-usage.json"),
         codex_home: Some(codex),
@@ -157,7 +172,7 @@ async fn a_failing_source_skips_its_runtime_only() {
     assert_eq!(only.len(), 1);
     std::fs::remove_file(dir.path().join("codex/auth.json")).unwrap();
     match &collect(&src, &[Runtime::Codex], "build-1").await[0] {
-        Collected::Skipped { why, .. } => assert!(why.contains("auth.json"), "{why}"),
+        Collected::Skipped { why, .. } => assert_eq!(why, "not signed in"),
         other => panic!("{other:?}"),
     }
 }

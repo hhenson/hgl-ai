@@ -8,7 +8,7 @@ async fn quota_refusal_naks_fails_over_and_tells_the_controller() {
     std::fs::create_dir(home).unwrap();
     std::fs::write(
         home.join("auth.json"),
-        r#"{"tokens":{"account_id":"codex-account"}}"#,
+        r#"{"tokens":{"account_id":"codex-account","access_token":"fixture"}}"#,
     )
     .unwrap();
     h.script(
@@ -127,7 +127,7 @@ async fn usage_runs_periodically_and_only_for_the_finished_turns_runtime() {
     std::fs::create_dir_all(home.join("sessions")).unwrap();
     std::fs::write(
         home.join("auth.json"),
-        r#"{"tokens":{"account_id":"codex-account"}}"#,
+        r#"{"tokens":{"account_id":"codex-account","access_token":"fixture"}}"#,
     )
     .unwrap();
     h.script(

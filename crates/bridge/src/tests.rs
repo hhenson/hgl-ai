@@ -100,10 +100,23 @@ fn harness() -> H {
     opts.in_progress_every = Duration::from_millis(100);
     opts.heartbeat_every = Duration::from_millis(100);
     opts.report_every = Duration::from_secs(3600);
+    std::fs::create_dir_all(root.join(".gemini/antigravity-cli")).unwrap();
+    std::fs::write(
+        root.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+        "fixture",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join(".claude")).unwrap();
+    std::fs::write(
+        root.join(".claude/.credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"fixture"}}"#,
+    )
+    .unwrap();
     opts.usage_sources = hgl_ai_usage::Sources {
+        credentials: hgl_ai_usage::auth::ProbeCredentials::new(Some(&root), |_| None),
         claude: bin.join("claude-usage"),
         agy: bin.join("agy-usage"),
-        codex_home: Some(root.join("codex-home")),
+        codex_home: Some(root.join(".codex")),
         agy_home: Some(root.join("agy-home")),
         timeout: Duration::from_secs(10),
     };

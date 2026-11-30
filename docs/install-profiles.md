@@ -652,6 +652,18 @@ Each CLI must be signed in once by its user (`claude`, `codex login`, `agy`).
 whether it applies the turns' permission profile (`codex profile`) and loads its
 `config.toml` under `--strict-config` (`codex config`).
 
+Doctor and usage probes run only for configured seat runtimes, including
+fallbacks. Before starting a CLI they check for a credential in the role's
+environment or its credential file. The file locations for subscription
+logins are `~/.claude/.credentials.json`, `~/.codex/auth.json`, and
+`~/.gemini/antigravity-cli/antigravity-oauth-token`. Doctor checks `gh`
+for the configured bot token, a GitHub token in the environment, or an inline
+token for the active github.com account in `gh/hosts.yml`.
+A keyring-only login reports `not signed in` when there is no file or
+environment credential. On such a Mac, leave that runtime out of the seat's
+primary and fallback bindings. Probe processes receive a closed stdin pipe
+and both `BROWSER` and `GH_BROWSER` set to `/usr/bin/false`.
+
 ## Proxy builders
 
 A Windows host is built from a Linux or macOS host over ssh (`docs/build.md` §2a); it
