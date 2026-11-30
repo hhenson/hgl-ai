@@ -240,11 +240,7 @@ reports a recorded startup error and its fix. After upgrading an existing Slack
 install, rerun `hgl-ai server install --slack --keep-token --print-root-steps` and
 apply the reviewed root steps to refresh hub permissions and restart the services.
 
-For hourly digests, invite the same app to private `#hgl-status` and set
-`status_channel = "C12345679"` under `[slack]`. Run the steps printed by
-`hgl-ai server install --slack --keep-token --print-root-steps` to apply the hub
-permissions and restart the console and adapter. The provisioned app scopes and
-tokens already cover the status channel.
+For hourly digests, follow the [Slack status channel setup](install-profiles.md#slack-status-channel).
 
 ### Upgrading an install from before hgl-ai#63
 

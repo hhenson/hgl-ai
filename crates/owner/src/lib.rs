@@ -10,6 +10,7 @@
 pub mod digest;
 pub mod event;
 pub mod model;
+pub mod status_markdown;
 
 use std::time::Duration;
 
@@ -181,8 +182,8 @@ pub async fn statuses(
         .iter()
         .filter_map(|m| match serde_json::from_slice::<Status>(&m.payload) {
             Ok(s) => Some((m.seq, s)),
-            Err(e) => {
-                tracing::warn!(seq = m.seq, "skipping an unreadable status report: {e}");
+            Err(_) => {
+                tracing::warn!(seq = m.seq, "skipping an unreadable status report");
                 None
             }
         })

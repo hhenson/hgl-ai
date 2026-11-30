@@ -40,6 +40,25 @@ pub fn text_block(s: &str) -> String {
     format!("<div class=\"text\">{}</div>", esc(s.trim_end()))
 }
 
+/// The authenticated Reports tab and the Status page use this same HTML fragment.
+pub fn status_reports(rows: &[(u64, hgl_ai_owner::Status)]) -> String {
+    if rows.is_empty() {
+        return "<p>No status report in the last 30 days.</p>".into();
+    }
+    let mut body = String::new();
+    for (seq, status) in rows {
+        let at = hgl_ai_proto::parse_stamp(&status.at)
+            .map_or_else(|| "Unknown time".into(), |_| time(&status.at));
+        let _ = write!(
+            body,
+            "<article id=\"status-{seq}\" class=\"report\"><h2>{at} from {}</h2>{}</article>",
+            esc(status.sender.as_str()),
+            hgl_ai_owner::status_markdown::to_html(&status.body),
+        );
+    }
+    body
+}
+
 pub struct Nav<'a> {
     pub user: &'a str,
     pub csrf: &'a str,
@@ -108,6 +127,21 @@ pub fn csrf(token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_fragment_formats_body_and_keeps_hostile_markup_in_text() {
+        let row = hgl_ai_owner::Status {
+            v: hgl_ai_owner::EVENT_VERSION,
+            at: "20261127T041100Z".into(),
+            sender: hgl_ai_proto::Seat::new("controller").unwrap(),
+            body: "## Ready\n\n<b>literal</b> and **bold**".into(),
+            review_checkpoint: None,
+        };
+        let fragment = status_reports(&[(7, row)]);
+        assert!(fragment.contains("id=\"status-7\""));
+        assert!(fragment.contains("<h2>Ready</h2>"));
+        assert!(fragment.contains("&lt;b&gt;literal&lt;/b&gt; and <strong>bold</strong>"));
+    }
 
     #[test]
     fn escaping_and_times() {

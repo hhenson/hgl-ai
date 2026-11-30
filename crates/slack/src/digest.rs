@@ -5,8 +5,9 @@ use chrono::{DateTime, Utc};
 use hgl_ai_bus::{Feed, StreamMsg};
 use hgl_ai_owner::check_id;
 use hgl_ai_owner::digest::{self, Digest};
+use hgl_ai_owner::status_markdown::{slack_escape, slack_preview};
 use hgl_ai_proto::{SLACK_STATUS_FEED, parse_stamp};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{Adapter, Backoff, Marker, Post, interaction, pause};
 
@@ -74,10 +75,16 @@ fn render(batch: &Digest, through: DateTime<Utc>, console: &str) -> (String, Vec
     let mut blocks = Vec::new();
     section(&mut text, &mut blocks, &title);
 
-    for report in &batch.reports {
+    for report in batch.reports.iter().take(digest::REPORTS) {
         let at = parse_stamp(&report.at).unwrap_or(through);
-        let report_text = format!("{} UTC\n{}", at.format("%d %b %H:%M"), report.body);
-        section(&mut text, &mut blocks, &report_text);
+        let heading = format!("{} UTC\n", at.format("%d %b %H:%M"));
+        // Persisted v2 batches can predate redaction. Bound both representations on read.
+        let source = digest::preview(&report.body, 800);
+        text.push_str(&format!("\n\n{heading}{}", slack_escape(&source)));
+        let formatted = slack_preview(&source, 3000 - heading.len());
+        blocks.push(json!({ "type": "section", "text": {
+            "type": "mrkdwn", "text": format!("{heading}{formatted}"), "verbatim": true
+        }}));
         blocks.push(interaction::console_link(&format!(
             "{console}/#status-{}",
             report.seq
@@ -92,8 +99,12 @@ fn render(batch: &Digest, through: DateTime<Utc>, console: &str) -> (String, Vec
     }
     if !batch.decisions.is_empty() {
         section(&mut text, &mut blocks, "Decisions");
-        for decision in &batch.decisions {
-            section(&mut text, &mut blocks, &decision.preview);
+        for decision in batch.decisions.iter().take(digest::DECISIONS) {
+            section(
+                &mut text,
+                &mut blocks,
+                &digest::preview(&decision.preview, 360),
+            );
             if check_id(&decision.thread).is_ok() {
                 blocks.push(interaction::console_link(&format!(
                     "{console}/t/{}",
@@ -114,8 +125,12 @@ fn render(batch: &Digest, through: DateTime<Utc>, console: &str) -> (String, Vec
     }
     if !batch.questions.is_empty() {
         section(&mut text, &mut blocks, "Open p2 questions");
-        for question in &batch.questions {
-            section(&mut text, &mut blocks, &question.title);
+        for question in batch.questions.iter().take(digest::QUESTIONS) {
+            section(
+                &mut text,
+                &mut blocks,
+                &digest::preview(&question.title, 200),
+            );
             if check_id(&question.id).is_ok() {
                 blocks.push(interaction::console_link(&format!(
                     "{console}/t/{}",
@@ -140,6 +155,43 @@ fn section(text: &mut String, blocks: &mut Vec<Value>, part: &str) {
     if !text.is_empty() {
         text.push_str("\n\n");
     }
-    text.push_str(part);
+    text.push_str(&slack_escape(part));
     blocks.extend(interaction::text_blocks(part));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formatted_digest_bounds_escaped_reports_and_links_to_the_full_text() {
+        let body = format!(
+            "## Landed\n\n**ready** <!channel>\n\ntoken=synthetic-secret\n\n{}",
+            "&".repeat(900)
+        );
+        let batch: Digest = serde_json::from_value(json!({
+            "v": digest::VERSION, "through": 0,
+            "reports": [{"at": "", "seq": 23, "body": body}],
+            "questions": [], "decisions": [], "more_questions": 0, "more_decisions": 0, "more_reports": 0
+        })).unwrap();
+        let (text, blocks) = render(&batch, DateTime::UNIX_EPOCH, "https://console.example");
+        let report = &blocks[1]["text"];
+        assert_eq!(report["type"], "mrkdwn");
+        assert_eq!(report["verbatim"], true);
+        let formatted = report["text"].as_str().unwrap();
+        assert!(formatted.contains("*Landed*\n\n*ready* &lt;!channel&gt;"));
+        assert!(formatted.ends_with('…'));
+        assert!(formatted.chars().count() <= 3000);
+        assert!(
+            blocks[2]["text"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("https://console.example/#status-23|")
+        );
+        for output in [formatted, &text] {
+            assert!(output.contains("[redacted]"));
+            assert!(!output.contains("synthetic-secret"));
+            assert!(!output.contains("<!channel>"));
+        }
+    }
 }

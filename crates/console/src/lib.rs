@@ -200,6 +200,13 @@ async fn telemetry(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
     }
 }
 
+async fn recent_reports(
+    bus: &hgl_ai_bus::Bus,
+) -> hgl_ai_owner::Result<Vec<(u64, hgl_ai_owner::Status)>> {
+    let since = chrono::Utc::now() - chrono::Duration::days(30);
+    hgl_ai_owner::statuses(bus, since, 50).await
+}
+
 /// Every route of the console.
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
@@ -216,6 +223,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/telemetry", get(telemetry))
         .route("/app/{*file}", get(web_file))
         .route("/api/session", get(api::session_info))
+        .route("/api/reports", get(api::reports))
         .route("/api/viewer", get(api::viewer))
         .route("/signin", get(pages::signin))
         .route("/auth/github", get(pages::github_start))
