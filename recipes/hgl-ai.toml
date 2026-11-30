@@ -62,6 +62,16 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "gh-gate-integration"
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib live_tests::gate::gate_builds_write_verdicts_and_a_moved_main_is_built_again -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/gh/**", "crates/build/**", "crates/cap/**", "crates/bridge/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
 name = "web"
 # The console's telemetry page: npm ci, types, vitest, the build; and the checked-in
 # web/dist must be what the sources build to (the binary embeds it).

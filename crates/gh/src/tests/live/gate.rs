@@ -3,6 +3,7 @@ use super::*;
 /// hgl-ai#6: the gate asks a builder for the local build verdict of the head merged onto
 /// the `main` it saw, and reads the key of exactly that pair; a `main` that has moved is
 /// another key, asked again; a build that fails or does not merge says so.
+#[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gate_builds_write_verdicts_and_a_moved_main_is_built_again() {
     use crate::builds::VerdictState;
