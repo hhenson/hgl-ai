@@ -18,8 +18,12 @@
   (global-name-regex #"^com\.apple\.CoreServices\.coreservicesd"))
 
 ; No keychain: credentials are files or environment values.
+; com.apple.SecurityServer is not denied here: codex's TLS stack needs it
+; (hgl-ai#404 check 6.2), and role-seat.sb allows it. Keychain items stay out
+; of reach because the client opens keychain files itself, and the file rules
+; below deny them (checked: the login keychain item is not found, and
+; show-keychain-info gives EPERM, with SecurityServer allowed).
 (deny mach-lookup
-  (global-name "com.apple.SecurityServer")
   (global-name "com.apple.securityd.xpc")
   (global-name "com.apple.secd")
   (global-name "com.apple.security.agent")

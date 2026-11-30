@@ -14,3 +14,7 @@
   (subpath (param "WORK"))
   (subpath (param "CACHE"))
   (subpath (param "CLI_STATE")))
+; securityd: TLS through Security.framework's legacy path (codex) fails
+; without it ("workspace routing discovery failed"). Keychain files stay
+; denied in deny-last.sb.
+(allow mach-lookup (global-name "com.apple.SecurityServer"))
