@@ -169,6 +169,7 @@ pub enum Operation {
     Retire,
     RebuildLeave,
     ExternalLeave,
+    ExcludedLeave,
     Moved,
 }
 
@@ -177,9 +178,15 @@ pub struct Left {
     pub pr: u64,
     pub why: String,
     pub at: String,
-    /// A departed built car must return to its original head before readmission.
+    /// Original head recorded by an earlier train; its new history must be checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_head: Option<String>,
+    /// Head that contained train merges when this car departed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contaminated_head: Option<String>,
+    /// Predecessors included in that head; a predecessor already on main is safe.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contaminated_ahead: Vec<String>,
 }
 
 impl Left {
@@ -187,14 +194,25 @@ impl Left {
         let built = car.head != car.own
             || car.ahead.is_some()
             || car.merge.is_some()
-            || car.rebuild
             || car.unproven
             || !car.tool_merges.is_empty();
+        let mut ahead = car
+            .tool_merges
+            .iter()
+            .map(|m| m.ahead.clone())
+            .collect::<Vec<_>>();
+        if let Some(sha) = &car.ahead
+            && !ahead.contains(sha)
+        {
+            ahead.push(sha.clone());
+        }
         Self {
             pr: car.pr,
             why: why.into(),
             at,
-            restore_head: built.then(|| car.own.clone()),
+            restore_head: None,
+            contaminated_head: built.then(|| car.head.clone()),
+            contaminated_ahead: if built { ahead } else { Vec::new() },
         }
     }
 }
@@ -377,6 +395,20 @@ pub async fn write(bus: &Bus, repo: &str, lock: &LandLock, snapshot: &mut Snapsh
 /// Adapter for the gate's admission verdict; its implementation must evaluate the
 /// exact candidate head against the proposed main and reject permanent blocks.
 pub trait Admission: Sync {
+    fn readmission_safe(
+        &self,
+        left: &[Left],
+        candidate: &crate::candidates::Candidate,
+        _main: &str,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send {
+        let safe = !left.iter().any(|l| {
+            l.pr == candidate.number
+                && (l.restore_head.is_some()
+                    || l.contaminated_head.is_some()
+                    || !l.contaminated_ahead.is_empty())
+        });
+        async move { Ok(safe) }
+    }
     fn approved(
         &self,
         candidate: &crate::candidates::Candidate,
@@ -436,6 +468,22 @@ fn admits(outcome: &crate::gate::Outcome) -> bool {
 }
 
 impl<G: crate::exec::Gh> Admission for GateAdapter<'_, G> {
+    async fn readmission_safe(
+        &self,
+        left: &[Left],
+        candidate: &crate::candidates::Candidate,
+        main: &str,
+    ) -> Result<bool> {
+        history::readmission_safe(
+            self.url,
+            &candidate.head,
+            main,
+            left,
+            candidate.number,
+            self.gh.git_read_token(),
+        )
+        .await
+    }
     async fn approved(&self, candidate: &crate::candidates::Candidate, base: &str) -> Result<bool> {
         if !matches!(
             crate::tier::auto_land_block(
@@ -599,13 +647,7 @@ pub(crate) async fn requested_merge_base(
 fn ready_after_departure(left: &[Left], candidate: &crate::candidates::Candidate) -> bool {
     left.iter()
         .filter(|left| left.pr == candidate.number)
-        .all(|left| {
-            crate::table::parse_time(&left.at).is_some_and(|at| candidate.ready_at > at)
-                && left
-                    .restore_head
-                    .as_deref()
-                    .is_none_or(|head| head == candidate.head)
-        })
+        .all(|left| crate::table::parse_time(&left.at).is_some_and(|at| candidate.ready_at > at))
 }
 
 async fn same_repo_pr<G: crate::exec::Gh>(
@@ -664,6 +706,13 @@ pub async fn admit<G: crate::exec::Gh, A: Admission>(
             continue;
         }
         let main = crate::gate::main_head(gh, settings, repo).await?;
+        if !matches!(
+            gate.readmission_safe(&snapshot.train.left, candidate, &main)
+                .await,
+            Ok(true)
+        ) {
+            continue;
+        }
         let prior = snapshot.train.cars.last();
         let Some(base) = proposed_main(gh, settings, repo, prior, &main).await? else {
             break;
@@ -686,10 +735,12 @@ pub async fn admit<G: crate::exec::Gh, A: Admission>(
         if dry_run {
             dry_run_tail = Some(&candidate.head);
         } else {
-            snapshot
-                .train
-                .left
-                .retain(|left| left.pr != candidate.number || left.restore_head.is_none());
+            snapshot.train.left.retain(|left| {
+                left.pr != candidate.number
+                    || (left.restore_head.is_none()
+                        && left.contaminated_head.is_none()
+                        && left.contaminated_ahead.is_empty())
+            });
             snapshot.train.cars.push(Car {
                 pr: candidate.number,
                 own: candidate.head.clone(),
@@ -1993,6 +2044,7 @@ async fn leave_without_comment(
     let reason = match op {
         Operation::RebuildLeave => "unsafe rebuild",
         Operation::ExternalLeave => "external sendback or block",
+        Operation::ExcludedLeave => "automatic landing excluded",
         _ => return Err(Error::Invalid("invalid departure".into())),
     };
     if snapshot.train.pending.is_none() {
@@ -2035,7 +2087,20 @@ async fn leave_without_comment(
         ));
     }
     lock.confirm("train rebuild departure note").await?;
-    bus.send(&pending.notes[0]).await?;
+    let note = &pending.notes[0];
+    if op != Operation::ExcludedLeave
+        || bus
+            .retained_note(Some(&settings.controller), 1, &note.msg_id())
+            .await?
+            .is_none()
+    {
+        lock.confirm("train rebuild departure note").await?;
+        bus.send(note).await?;
+    }
+    #[cfg(test)]
+    if op == Operation::ExcludedLeave {
+        crate::progress::fault(bus, "train-excluded-after-note").await?;
+    }
     check_removal(bus, repo, car.pr, lock).await?;
     snapshot.train.cars.remove(index);
     for following in &mut snapshot.train.cars[index..] {
@@ -2459,7 +2524,7 @@ pub async fn resume<G: crate::exec::Gh>(
         Operation::Merge => unreachable!("merge settled above"),
         Operation::Reset => !open || (pr.head != pending.from && pr.head != pending.to),
         Operation::Review => !open || pr.head != pending.to,
-        Operation::RebuildLeave | Operation::ExternalLeave => false,
+        Operation::RebuildLeave | Operation::ExternalLeave | Operation::ExcludedLeave => false,
         Operation::Moved => {
             !open
                 || pr.head != pending.to
@@ -2560,7 +2625,7 @@ pub async fn resume<G: crate::exec::Gh>(
             .await?
         }
         Operation::Review => request_review(gh, settings, bus, repo, lock, snapshot, index).await?,
-        Operation::RebuildLeave | Operation::ExternalLeave => {
+        Operation::RebuildLeave | Operation::ExternalLeave | Operation::ExcludedLeave => {
             leave_without_comment(settings, bus, repo, lock, snapshot, index, pending.op).await?
         }
         Operation::Moved => retire_moved(gh, settings, bus, repo, lock, snapshot, index).await?,
@@ -2674,6 +2739,20 @@ impl From<Vec<String>> for Pass {
     }
 }
 
+async fn excluded_can_reset<G: crate::exec::Gh>(gh: &G, car: &Car, url: &str) -> Result<bool> {
+    if car.head == car.own || car.unproven {
+        return Ok(false);
+    }
+    history::reset_proven_with_token(
+        url,
+        &car.own,
+        &car.head,
+        &car.tool_merges,
+        gh.git_read_token(),
+    )
+    .await
+}
+
 /// Advance existing cars from front to back. Returns after a durable action so the
 /// next invocation first reconciles its read-back. It never lands a car.
 #[allow(clippy::too_many_arguments)]
@@ -2778,24 +2857,12 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             Ok(Some(_)) => {
                 if !dry_run {
                     check_removal(bus, repo, car.pr, lock).await?;
-                    let can_reset = if car.head != car.own && !car.unproven {
-                        match history::reset_proven_with_token(
-                            url,
-                            &car.own,
-                            &car.head,
-                            &car.tool_merges,
-                            gh.git_read_token(),
-                        )
-                        .await
-                        {
-                            Ok(proven) => proven,
-                            Err(_) => {
-                                lines.push(format!("#{}: waiting for reset provenance", car.pr));
-                                break;
-                            }
+                    let can_reset = match excluded_can_reset(gh, &car, url).await {
+                        Ok(proven) => proven,
+                        Err(_) => {
+                            lines.push(format!("#{}: waiting for reset provenance", car.pr));
+                            break;
                         }
-                    } else {
-                        false
                     };
                     if can_reset {
                         snapshot.train.cars[index].rebuild = true;
@@ -2804,16 +2871,16 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                         lines.push(format!("#{}: restoring excluded car", car.pr));
                         break;
                     }
-                    snapshot.train.cars.remove(index);
-                    let departure =
-                        Left::from_car(&car, "automatic landing excluded", car.ready_at.clone());
-                    if departure.restore_head.is_some() {
-                        snapshot.train.left.push(departure);
-                    }
-                    for following in &mut snapshot.train.cars[index..] {
-                        following.rebuild = true;
-                    }
-                    write(bus, repo, lock, snapshot).await?;
+                    leave_without_comment(
+                        settings,
+                        bus,
+                        repo,
+                        lock,
+                        snapshot,
+                        index,
+                        Operation::ExcludedLeave,
+                    )
+                    .await?;
                 }
                 lines.push(format!("#{}: automatic landing excluded", car.pr));
                 break;
@@ -3232,10 +3299,12 @@ async fn step_pass<G: crate::exec::Gh>(
             }
             match gate.auto_land_block(&car).await {
                 Ok(Some(_)) => {
-                    lines.push(format!(
-                        "#{}: would leave (automatic landing excluded)",
-                        car.pr
-                    ));
+                    let action = match excluded_can_reset(gh, &car, url).await {
+                        Ok(true) => "would restore excluded car",
+                        Ok(false) => "would leave (automatic landing excluded)",
+                        Err(_) => "waiting for reset provenance",
+                    };
+                    lines.push(format!("#{}: {action}", car.pr));
                     stopped_at = Some(index);
                     break;
                 }
@@ -3352,6 +3421,12 @@ async fn step_pass<G: crate::exec::Gh>(
                 continue;
             };
             if pr.state != "open" || pr.draft || pr.merged || pr.head != candidate.head {
+                continue;
+            }
+            if !matches!(
+                gate.readmission_safe(&departures, &candidate, &main).await,
+                Ok(true)
+            ) {
                 continue;
             }
             if !gate
@@ -3596,7 +3671,15 @@ pub async fn status<G: crate::exec::Gh>(
             hgl_ai_proto::check_head(head)
                 .map_err(|_| Error::Invalid("invalid stored train head".into()))?;
             lines.push(format!(
-                "#{}: controller intervention required; original head {} and a new Ready are required before reentry",
+                "#{}: waiting for a new Ready with safe history (original head {})",
+                left.pr, head
+            ));
+        }
+        if let Some(head) = &left.contaminated_head {
+            hgl_ai_proto::check_head(head)
+                .map_err(|_| Error::Invalid("invalid stored train head".into()))?;
+            lines.push(format!(
+                "#{}: waiting for a new Ready with safe history (departed at {})",
                 left.pr, head
             ));
         }
@@ -4052,6 +4135,8 @@ mod tests {
             why: "gate blocked".into(),
             at: "20261129T010000Z".into(),
             restore_head: None,
+            contaminated_head: None,
+            contaminated_ahead: vec![],
         }];
         assert!(!ready_after_departure(&left, &candidate));
         candidate.ready_at = crate::table::parse_time("20261129T010001Z").unwrap();
