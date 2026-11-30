@@ -2581,6 +2581,7 @@ mod tests {
             model: String::new(),
             effort: None,
             turn: Some(hgl_ai_proto::SeatTurn {
+                through: None,
                 task: None,
                 review: false,
                 started_at: String::new(),

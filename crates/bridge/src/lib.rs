@@ -296,6 +296,7 @@ impl TurnMark {
     pub(crate) fn new(
         seat: &Arc<SeatRt>,
         target: &Target,
+        through: Option<u64>,
         beat: &Arc<tokio::sync::Notify>,
     ) -> TurnMark {
         let id = MARKS.fetch_add(1, Ordering::Relaxed);
@@ -304,6 +305,7 @@ impl TurnMark {
             Target::Tree { task, review } => (Some(task.clone()), *review),
         };
         let turn = SeatTurn {
+            through,
             task,
             review,
             started_at: hgl_ai_proto::utc_now_stamp(),
@@ -498,7 +500,7 @@ impl<B: BusApi> Bridge<B> {
         mut control: watch::Receiver<RunState>,
     ) -> Result<()> {
         let seats = self.select(only)?;
-        if seats.is_empty() {
+        if seats.is_empty() && !self.cfg.node_policy().main_node {
             return Err(BridgeError::Invalid(
                 "no seats to serve; add one with `hgl-ai seat add`".into(),
             ));
@@ -530,10 +532,12 @@ impl<B: BusApi> Bridge<B> {
         let mut services = tokio::task::JoinSet::new();
         let (probes_stop, probes_stopped) = watch::channel(false);
         let mut probes_control = control.clone();
+        let mut probes_lost = self.power_lost.subscribe();
         services.spawn(async move {
-            let _ = probes_control
-                .wait_for(|state| *state != RunState::Serving)
-                .await;
+            tokio::select! {
+                _ = probes_control.wait_for(|state| *state != RunState::Serving) => {},
+                _ = probes_lost.wait_for(|v| *v) => {},
+            }
             probes_stop.send_replace(true);
         });
         let (usage, refusal_tasks) = self.start_usage(&mut services, probes_stopped.clone());

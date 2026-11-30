@@ -54,7 +54,7 @@ impl Bus {
         let mut hosts: Vec<HostRecord> =
             list_json_where(self, store, |k| !build::is_builder_key(k)).await?;
         let now = chrono::Utc::now().timestamp();
-        for entry in self.power_entries().await? {
+        for entry in Box::pin(self.power_entries()).await? {
             if entry.presence.released {
                 continue;
             }
@@ -62,7 +62,7 @@ impl Bus {
                 hosts.push(h);
             }
         }
-        for node in self.main_nodes().await? {
+        for node in Box::pin(self.main_nodes()).await? {
             if node.last_seen().is_some() && !hosts.iter().any(|h| h.host == node.host) {
                 hosts.push(node.record());
             }

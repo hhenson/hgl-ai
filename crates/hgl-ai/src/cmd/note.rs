@@ -171,11 +171,7 @@ async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
     let bus = Bus::connect(&cfg).await?;
     if matches!(note.kind, Kind::Assign | Kind::Review) {
         let hosts = bus.hosts().await?;
-        let serving =
-            |h: &&hgl_ai_proto::HostRecord| h.seats.iter().any(|s| s.seat == note.recipient);
-        if hosts.iter().filter(serving).any(|h| !h.power.awake())
-            && !hosts.iter().filter(serving).any(|h| h.power.awake())
-        {
+        if hgl_ai_proto::HostRecord::sleeping_seat(&hosts, &note.recipient) {
             bail!("seat {} is asleep; select an awake host", note.recipient);
         }
     }

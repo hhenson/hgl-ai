@@ -14,7 +14,7 @@ pub(crate) async fn keys(
     store: &kv::Store,
     keep: impl Fn(&str) -> bool,
 ) -> Result<Vec<String>> {
-    filtered_keys(bus, store, ">", keep).await
+    Box::pin(filtered_keys(bus, store, ">", keep)).await
 }
 
 pub(crate) async fn filtered_keys(

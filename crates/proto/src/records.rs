@@ -109,6 +109,9 @@ pub struct SeatRecord {
 /// A seat's running turn, as its host advertises it (§9).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatTurn {
+    /// Last inbox sequence admitted to this turn. Sleep recovery leaves later work queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<u64>,
     /// The task whose tree it runs in; absent for the seat's inbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<TaskKey>,
@@ -146,6 +149,12 @@ pub struct HostRecord {
 }
 
 impl HostRecord {
+    /// A durable reservation can coexist briefly with a legacy advertisement.
+    pub fn sleeping_seat(hosts: &[Self], seat: &Seat) -> bool {
+        hosts
+            .iter()
+            .any(|h| !h.power.awake() && h.seats.iter().any(|s| &s.seat == seat))
+    }
     pub fn key(&self) -> String {
         self.bridge.as_ref().map_or_else(
             || self.host.clone(),

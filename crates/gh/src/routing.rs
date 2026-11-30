@@ -705,10 +705,12 @@ impl Facts<'_> {
     }
 
     fn eligible(&self, pull: &Pull<'_>, seat: &Seat, authors: &[Family]) -> bool {
+        if HostRecord::sleeping_seat(&self.hosts, seat) {
+            return false;
+        }
         let mut records = self
             .hosts
             .iter()
-            .filter(|h| h.power.awake())
             .flat_map(|h| &h.seats)
             .filter(|s| &s.seat == seat)
             .peekable();

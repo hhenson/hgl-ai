@@ -705,7 +705,8 @@ OS hook leaves scheduling of already-running processes on wake to the OS (#414).
 At expiry the coordinator freezes the worklist by revision, releases only matching
 acquisitions and notifies the controller for each displaced tree. The controller
 reassigns through the existing task path, which starts at the pushed branch.
-Redelivery of an older task note is fenced by its seat’s end sequence. The
+The seat’s end sequence fences the displaced turn’s admitted deliveries and
+leaves later inbox notes queued. The
 returning bridge salvages the displaced tree generation under its seat lock.
 Each interrupted build is reissued with its original id, head and base to another
 builder of its platform, or receives a final `not-run` summary. Durable build

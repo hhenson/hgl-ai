@@ -188,7 +188,7 @@ impl Bus {
         let store = self.store(&self.hosts, KV_HOSTS).await?;
         let mut records: Vec<BuilderRecord> = list_json_where(self, store, is_builder_key).await?;
         let now = chrono::Utc::now().timestamp();
-        for entry in self.power_entries().await? {
+        for entry in Box::pin(self.power_entries()).await? {
             if entry.presence.released {
                 continue;
             }

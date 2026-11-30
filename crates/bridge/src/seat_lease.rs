@@ -13,6 +13,7 @@ impl<B: BusApi> Bridge<B> {
         let key = seat_lock_key(seat.name());
         let holder = holder::holder(&self.cfg.host, &self.host_id, "bridge");
         let mut told: Option<String> = None;
+        let mut lost = self.power_lost.subscribe();
         loop {
             if *self.power_lost.borrow()
                 || *control.borrow() != RunState::Serving
@@ -23,6 +24,11 @@ impl<B: BusApi> Bridge<B> {
             let mut retry = self.opts.seat_retry;
             let why = match FileLock::try_exclusive(path) {
                 Ok(Some(l)) => match async {
+                    // A returning machine salvages even if another host now holds
+                    // the seat. Check again after acquisition in case recovery just won.
+                    if self.cfg.power.can_sleep {
+                        self.salvage_power(seat.name()).await?;
+                    }
                     let lease = self.acquire_seat_lease(&key, &holder).await?;
                     if self.cfg.power.can_sleep
                         && let Err(e) = self.salvage_power(seat.name()).await
@@ -81,6 +87,7 @@ impl<B: BusApi> Bridge<B> {
             }
             tokio::select! {
                 _ = tokio::time::sleep(retry) => {}
+                _ = lost.wait_for(|v| *v) => return None,
                 _ = control.wait_for(|state| *state != RunState::Serving) => return None,
             }
         }

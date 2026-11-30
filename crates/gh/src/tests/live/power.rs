@@ -94,6 +94,14 @@ async fn power_expiry_restarts_after_freeze_and_release_and_fences_old_worker() 
         "path":"opaque","created_at":"start","seq":1}),
     )
     .unwrap();
+    let request = Note::new(
+        settings.controller.clone(),
+        tree.seat.clone(),
+        Kind::Note,
+        "first turn",
+    );
+    let first = b.send(&request).await.unwrap().seq;
+    assert_eq!(Some(first), tree.seq);
     b.tree_put(&tree).await.unwrap();
     b.power_event("first", p.clone(), PowerEvent::Heartbeat)
         .await
@@ -108,6 +116,11 @@ async fn power_expiry_restarts_after_freeze_and_release_and_fences_old_worker() 
         .await
         .unwrap();
     assert!(b.lock_acquire("seat.w1", "other").await.is_err());
+    let queued = b
+        .send_with_id(&request, "queued-during-sleep")
+        .await
+        .unwrap()
+        .seq;
     // Crash between snapshot and lease release. The competing coordinator that
     // observed the old heartbeat cannot commit that same decision.
     old.presence.power = old.effective(at);
@@ -157,8 +170,9 @@ async fn power_expiry_restarts_after_freeze_and_release_and_fences_old_worker() 
             .unwrap()
             .unwrap()
             .seq,
-        notes[0].seq
+        queued, // The exclusive cutoff keeps this delivery, sent before the notice.
     );
+    assert!(queued < notes[0].seq);
     assert_eq!(
         b.power_salvage("mobile", "machine", &tree.seat)
             .await

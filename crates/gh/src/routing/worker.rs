@@ -31,12 +31,14 @@ pub fn pick(
         Tier::Balanced
     });
     let eligible = |seat: &&Seat| {
-        if pool.exclude.contains(seat) || trees.iter().any(|t| &t.seat == *seat) {
+        if HostRecord::sleeping_seat(hosts, seat)
+            || pool.exclude.contains(seat)
+            || trees.iter().any(|t| &t.seat == *seat)
+        {
             return false;
         }
         let mut records = hosts
             .iter()
-            .filter(|h| h.power.awake())
             .flat_map(|h| &h.seats)
             .filter(|s| &s.seat == *seat);
         let Some(record) = records.next() else {
@@ -49,7 +51,6 @@ pub fn pick(
         candidates.iter().copied().find(|seat| {
             hosts
                 .iter()
-                .filter(|h| h.power.awake())
                 .flat_map(|h| &h.seats)
                 .find(|s| &s.seat == *seat)
                 .is_some_and(|s| {

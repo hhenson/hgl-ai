@@ -424,3 +424,82 @@ fn short_sleep_keeps_a_running_turn_and_delivers_queued_work_once() {
     stop_bridge(daemon, &logs);
     assert!(rt.block_on(bus.power_entries()).unwrap().is_empty());
 }
+
+#[test]
+fn late_wake_stops_the_bridge_and_salvages_the_running_tree_before_restart() {
+    use hgl_ai_bus::power::PowerEvent;
+    let d = Scratch::new("late-wake");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let g = git(&d.0);
+    let (bare, _) = remote(&g, &d.0, "demo");
+    let (a, _, cfg) = deploy_paths(
+        &d.0,
+        &hub,
+        "echo 'private edit' > private.txt\nwhile [ ! -e proceed ]; do sleep 0.1; done\ngit push origin HEAD:refs/heads/displaced",
+    );
+    let mut conf = Config::load(&cfg).unwrap();
+    conf.power.can_sleep = true;
+    conf.save(&cfg).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let bus = rt
+        .block_on(hgl_ai_bus::Bus::connect_url(
+            &hub.url,
+            Some(hub.token.clone()),
+        ))
+        .unwrap();
+    rt.block_on(bus.provision_with(hgl_ai_bus::ProvisionOptions {
+        locks_max_age: Duration::from_secs(12),
+    }))
+    .unwrap();
+    let logs = || log(&a);
+    let mut daemon = start_bridge(&d.0, &a, &cfg);
+    send_w1(&cfg, "assign", "17", "[codex] Assign: demo#17 Sleep");
+    let task = conf.work_root().unwrap().join("w1/demo-17");
+    until("old turn made a private edit", 30, &logs, || {
+        task.join("src/private.txt").is_file()
+    });
+    rt.block_on(async {
+        let entry = bus.power_entries().await.unwrap().pop().unwrap();
+        let id = entry.key.strip_prefix("power.").unwrap();
+        let sleep = bus
+            .power_event(id, entry.presence.clone(), PowerEvent::Sleep)
+            .await
+            .unwrap();
+        let s = hgl_ai_gh::Settings::from_config(&conf).unwrap();
+        hgl_ai_gh::power::reconcile(&bus, &s, sleep.grace_until().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            bus.power_event(id, entry.presence, PowerEvent::Wake)
+                .await
+                .is_err()
+        );
+        let _replacement = bus.lock_acquire("seat.w1", "new owner").await.unwrap();
+    });
+    until(
+        "bridge exits for restart after stopping its turn",
+        25,
+        &logs,
+        || daemon.0.try_wait().unwrap().is_some_and(|s| !s.success()),
+    );
+    assert!(!task.exists(), "{}", logs());
+    let saved: Vec<_> = std::fs::read_dir(conf.work_root().unwrap().join("salvage"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "patch"))
+        .collect();
+    assert_eq!(saved.len(), 1);
+    assert!(
+        std::fs::read_to_string(&saved[0])
+            .unwrap()
+            .contains("private edit")
+    );
+    assert_eq!(
+        g.run(&bare, ["branch", "--list", "displaced"])
+            .unwrap()
+            .trim(),
+        ""
+    );
+    assert_eq!(lines(&a.join("calls")), 1);
+}

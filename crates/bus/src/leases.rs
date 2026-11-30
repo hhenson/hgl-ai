@@ -21,7 +21,7 @@ impl Bus {
     pub async fn lock_acquire(&self, name: &str, holder: &str) -> Result<Lease> {
         check_kv_key(name)?;
         let store = self.store(&self.locks, KV_LOCKS).await?;
-        self.check_reservation(name).await?;
+        Box::pin(self.check_reservation(name)).await?;
         let record = LockRecord {
             holder: holder.to_string(),
             acquired_at: utc_now_stamp(),
@@ -33,7 +33,7 @@ impl Bus {
         let identity = stream_identity(store, &self.url).await?;
         match store.create(name, value.clone()).await {
             Ok(revision) => {
-                self.admit_lease(Lease {
+                Box::pin(self.admit_lease(Lease {
                     store: store.clone(),
                     url: self.url.clone(),
                     name: name.to_string(),
@@ -41,7 +41,7 @@ impl Bus {
                     value,
                     revision,
                     identity: same_identity(store, &self.url, name, identity).await?,
-                })
+                }))
                 .await
             }
             Err(e) if e.kind() == kv::CreateErrorKind::AlreadyExists => {
@@ -83,7 +83,7 @@ impl Bus {
         if held.as_ref().map(|r| r.holder.as_str()) != Some(stale) {
             return Err(held_by(&held));
         }
-        self.check_reservation(name).await?;
+        Box::pin(self.check_reservation(name)).await?;
         let record = LockRecord {
             holder: holder.to_string(),
             acquired_at: utc_now_stamp(),
@@ -95,7 +95,7 @@ impl Bus {
         let identity = stream_identity(store, &self.url).await?;
         match store.update(name, value.clone(), entry.revision).await {
             Ok(revision) => {
-                self.admit_lease(Lease {
+                Box::pin(self.admit_lease(Lease {
                     store: store.clone(),
                     url: self.url.clone(),
                     name: name.to_string(),
@@ -103,7 +103,7 @@ impl Bus {
                     value,
                     revision,
                     identity: same_identity(store, &self.url, name, identity).await?,
-                })
+                }))
                 .await
             }
             Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {

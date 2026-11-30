@@ -36,16 +36,18 @@ pub async fn run(bus: &Bus, settings: &Settings, hub: Option<(&str, bool)>) {
 pub async fn reconcile(bus: &Bus, settings: &Settings, now: i64) -> Result<()> {
     let (held, rev) = bus.state_last("power").await?;
     let mut projection = Vec::new();
+    let mut failure = None;
     for node in bus.main_nodes().await? {
         bus.main_check(&node.host, now).await?;
         if node.last_seen().is_some() {
             projection.push(ServiceRecord::Bridge(node.record()));
         }
-        if let Some(alarm) = node.alerts.first() {
-            report_main(bus, settings, &node.host, alarm).await?;
+        if let Some(alarm) = node.alerts.first()
+            && let Err(e) = report_main(bus, settings, &node.host, alarm).await
+        {
+            failure = Some(e);
         }
     }
-    let mut failure = None;
     for mut entry in bus.power_entries().await? {
         if entry.presence.released && entry.presence.recovery.as_ref().is_some_and(Vec::is_empty) {
             bus.state_update(&entry.key, "", entry.revision).await?;
@@ -172,9 +174,39 @@ async fn recover(bus: &Bus, settings: &Settings, entry: &mut PowerEntry, now: i6
         );
         note.repo = Some(tree.task.repo.clone());
         note.issue = tree.task.issue;
-        let seq = publish_once(bus, &note, &id).await?;
-        // Old deliveries cannot recreate this tree after the seat moves.
-        bus.ended_put(&tree.seat, &tree.task, seq).await?;
+        // Only retire work accepted by the old incarnation. A new assignment
+        // queued during sleep can predate the recovery notice.
+        let turn = match &entry.presence.member {
+            ServiceRecord::Bridge(h) => h
+                .seats
+                .iter()
+                .find(|s| s.seat == tree.seat)
+                .and_then(|s| s.turn.as_ref())
+                .filter(|t| t.task.as_ref() == Some(&tree.task) && t.review == tree.review)
+                .and_then(|t| t.through),
+            ServiceRecord::Builder(_) => None,
+        };
+        if let Some(through) = tree.seq.max(tree.handoff_seq).max(turn) {
+            bus.ended_put(&tree.seat, &tree.task, through.saturating_add(1))
+                .await?;
+        }
+        publish_once(bus, &note, &id).await?;
+    }
+    if entry.presence.recovery.as_ref().is_some_and(Vec::is_empty)
+        && entry.presence.jobs.is_empty()
+        && !entry.presence.claims.is_empty()
+    {
+        let service = match &entry.presence.member {
+            ServiceRecord::Bridge(h) => &h.host,
+            ServiceRecord::Builder(b) => &b.label,
+        };
+        let notice = Note::new(
+            settings.coord_seat.clone(),
+            settings.controller.clone(),
+            Kind::Note,
+            format!("[coord] Sleep grace expired for {service}. Released its idle claims."),
+        );
+        publish_once(bus, &notice, &format!("{}-idle", entry.key)).await?;
     }
     if let ServiceRecord::Builder(builder) = &entry.presence.member {
         for active in &entry.presence.jobs {
