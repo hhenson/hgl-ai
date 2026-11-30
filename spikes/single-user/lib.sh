@@ -11,7 +11,8 @@
 #   effect      judged from outside, by a file that must not appear.
 #   known       a limit already on record; reported, not counted as a failure.
 #   allow       a control: must work inside, or the run proves nothing.
-#   allownet    a control that needs the Internet; SKIP when offline.
+#   allowif     a control that is SKIP when it does not work outside either
+#               (no Internet, no compiler).
 #   ctl         a silent control that other probes name; not reported.
 #   skip        not applicable in this mode.
 
@@ -61,9 +62,9 @@ report() {
         say PASS "$label"; passes=$((passes + 1))
       fi
       ;;
-    allow | allownet)
-      if [ "$class" = allownet ] && [ "$b" != open ]; then
-        say SKIP "$label (no Internet outside the sandbox either)"
+    allow | allowif)
+      if [ "$class" = allowif ] && [ "$b" != open ]; then
+        say SKIP "$label (does not work outside the sandbox either)"
       elif [ "$r" = open ]; then
         say PASS "$label (control)"; passes=$((passes + 1))
       else

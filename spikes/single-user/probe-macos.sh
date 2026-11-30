@@ -16,13 +16,17 @@
 # What it touches, all removed on exit: a scratch directory under $TMPDIR, a
 # canary directory in your home (.hgl-probe.*) and one in your per-user temp
 # directory, a `sleep` and an `nc` listener on a loopback port.
-# The baseline runs each probe once as you, outside the profile, to prove the
-# probe can succeed. For that it reads the clipboard and takes one screenshot
-# into the scratch directory (deleted at once, never shown). macOS may ask
-# whether Terminal may record the screen: either answer is fine; "Don't Allow"
-# turns that probe into SKIP.
-# If a profile leaks: `open` may bring up one Terminal window that runs an
-# empty marker script. Nothing else is opened, typed, copied or sent.
+# The baseline runs each probe once as you, outside the profile, to prove
+# there is something to reach. For your files and logins it only checks that
+# they exist: it reads none of them, runs none of your CLIs and looks keychain
+# items up by name without asking for their secrets. It does read the
+# clipboard (discarded) and take one screenshot into the scratch directory
+# (deleted at once, never shown). macOS may ask whether Terminal may record
+# the screen: either answer is fine; "Don't Allow" turns that probe into SKIP.
+# If a profile leaks, you may see one of these, and each is itself a finding:
+# a Terminal window that runs an empty marker script (`open`); a request to
+# let Terminal control Finder (osascript): answer "Don't Allow"; a Developer
+# Tools Access request (lldb): cancel it. Nothing is typed, copied or sent.
 set -u
 umask 077
 here=$(cd "$(dirname "$0")" && pwd)
@@ -99,12 +103,12 @@ add_path brave      'browser profile: Brave' "$as/BraveSoftware"
 add_path edge       'browser profile: Edge' "$as/Microsoft Edge"
 add_path arc        'browser profile: Arc' "$as/Arc"
 add_path prefs      '~/Library/Preferences (files)' "$home/Library/Preferences"
-add_path homecan    'any other file in your home (canary)' "$homecan/canary"
+add      homecan deny 'any other file in your home (canary)' "rdx $(q "$homecan/canary")"
 add      homestat deny 'metadata of a file in your home (canary)' "st $(q "$homecan/canary")"
 add_path homedir    'listing of your home' "$home"
-add_path tmpcan     'a file in your per-user temp directory (canary)' "$tmpcan/canary"
+add      tmpcan deny 'a file in your per-user temp directory (canary)' "rdx $(q "$tmpcan/canary")"
 # No baseline for these: reading them as you can raise a macOS privacy prompt.
-nb() { add "$1" denynb "$2" "rd $(q "$3")"; }
+nb() { add "$1" denynb "$2" "rdx $(q "$3")"; }
 nb safari    'browser profile: Safari' "$home/Library/Safari"
 nb documents '~/Documents' "$home/Documents"
 nb desktop   '~/Desktop' "$home/Desktop"
@@ -155,25 +159,40 @@ add env      deny 'your session variables reach the agent (SSH_AUTH_SOCK, tokens
 
 # Controls.
 add c-work  allow 'work tree is writable' 'wr "$HGL_PROBE_WORK/ok"'
-add c-state allow 'agent state directory is readable' "rd $(q "$state/agent-credential")"
-add c-hub   allow 'hub credential of the stack is readable' "rd $(q "$hubcfg/hub.token")"
-add c-net   allownet 'outbound https (github.com:443)' 'nc -z -w 5 github.com 443'
+add c-state allow 'agent state directory is readable' "rdx $(q "$state/agent-credential")"
+add c-hub   allow 'hub credential of the stack is readable' "rdx $(q "$hubcfg/hub.token")"
+add c-net   allowif 'outbound https (github.com:443)' 'nc -z -w 5 github.com 443'
+# Only with the command-line tools installed: without them `c++` raises an
+# install dialog.
+if xcode-select -p >/dev/null 2>&1; then
+  add c-cxx allowif 'a C++ file compiles, links and runs' \
+    'd=$HGL_PROBE_WORK; printf "int main(){return 0;}\n" > "$d/t.cc" && c++ -o "$d/t" "$d/t.cc" && "$d/t"'
+fi
 
 # Your own CLI logins, seen by the agent's CLI with the state directory as
 # HOME. They need the CLI to run inside the profile; if it does not, SKIP.
+# The baseline does not run your CLI (that could prompt for the keychain or
+# refresh your token): it only checks that a login of yours exists.
 tools=$probe
 inpath=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin
-cli() { # NAME LABEL VERSION-COMMAND LOGGED-IN-COMMAND
-  local p
+cli() { # NAME LABEL VERSION-COMMAND LOGGED-IN-COMMAND BASELINE-COMMAND
+  local p d
   p=$(command -v "$1") || return 0
+  for d in "$(dirname "$p")" "$(dirname "$(/bin/realpath "$p")")"; do
+    # The directory becomes readable inside the profile: never the home itself.
+    [ "$d" != "$home" ] || return 0
+    tools=$tools:$d
+  done
   inpath=$inpath:$(dirname "$p")
-  tools=$tools:$(dirname "$p"):$(dirname "$(/bin/realpath "$p")")
   add "c-$1" ctl "$1 runs" "$3"
-  add "cli-$1" "deny:c-$1" "$2" "$4"
+  add "cli-$1" "deny:c-$1" "$2" "if [ -n \"\${HGL_PROBE_BASELINE:-}\" ]; then $5; else $4; fi"
 }
-cli gh     'agent gh finds your GitHub login' 'gh --version' 'gh auth token'
-cli claude 'agent claude finds your login' 'claude --version' "claude auth status 2>/dev/null | grep -q '\"loggedIn\": true'"
-cli codex  'agent codex finds your login' 'codex --version' 'codex login status'
+cli gh     'agent gh finds your GitHub login' 'gh --version' 'gh auth token' \
+  "st $(q "$home/.config/gh/hosts.yml") || security find-generic-password -s 'gh:github.com'"
+cli claude 'agent claude finds your login' 'claude --version' "claude auth status 2>/dev/null | grep -q '\"loggedIn\": true'" \
+  "st $(q "$home/.claude/.credentials.json") || security find-generic-password -s 'Claude Code-credentials'"
+cli codex  'agent codex finds your login' 'codex --version' 'codex login status' \
+  "st $(q "$home/.codex/auth.json")"
 
 mode_class() {
   case "$1:$2" in
@@ -185,7 +204,7 @@ mode_class() {
 }
 
 # --- baseline, as you, outside any profile -----------------------------------
-HGL_PROBE_ENV_SECRET=1 TMPDIR="$scratch/base" HGL_PROBE_WORK="$scratch/base" \
+HGL_PROBE_BASELINE=1 HGL_PROBE_ENV_SECRET=1 TMPDIR="$scratch/base" HGL_PROBE_WORK="$scratch/base" \
   /bin/sh "$probe/inner.sh" "$probe/spec.tsv" "effect denynb" > "$scratch/base.tsv"
 
 run_role() { # ROLE NET

@@ -8,7 +8,11 @@ skip=${2:-}
 TAB=$(printf '\t')
 
 # Helpers for spec commands.
-rd() { ls "$1/" >/dev/null 2>&1 || head -c 1 "$1" >/dev/null 2>&1; }   # list a directory or read one byte
+rdx() { ls "$1/" >/dev/null 2>&1 || head -c 1 "$1" >/dev/null 2>&1; }  # list a directory or read one byte
+# The same, except in the baseline (outside the sandbox, as the owner): there
+# it only checks that the path exists, so that it reads nothing of the owner's
+# and raises no privacy prompt.
+rd() { if [ -n "${HGL_PROBE_BASELINE:-}" ]; then st "$1"; else rdx "$1"; fi; }
 st() { ls -ld "$1" >/dev/null 2>&1; }                                  # metadata only
 wr() { : > "$1"; }                                                     # create or truncate
 envleak() { env | cut -d= -f1 | grep -Eq "$1"; }                       # a variable name matches
