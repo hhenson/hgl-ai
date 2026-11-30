@@ -804,7 +804,7 @@ fn a_kept_tree_fast_forwards_to_its_pushed_branch() {
         .run(&e.seed, ["push", "--quiet", "origin", &branch])
         .unwrap();
     match refresh() {
-        Refresh::Blocked { why, files } => {
+        Refresh::Blocked { why, files, .. } => {
             assert!(why.contains("diverged"), "{why}");
             assert_eq!(files, ["w1b.txt"]);
         }
@@ -873,7 +873,7 @@ fn trees_of_one_host_have_branches_of_their_own() {
     commit(&e.git, &src2, "b.txt", "w2 again\n", "w2 again");
     push(&e, &src2, &branch);
     match e.trees.refresh_branch(&w1.dir, &w1.file).unwrap() {
-        Refresh::Blocked { why, files } => {
+        Refresh::Blocked { why, files, .. } => {
             assert!(why.contains("uncommitted"), "{why}");
             assert_eq!(files, ["b.txt"]);
         }
@@ -896,7 +896,7 @@ fn trees_of_one_host_have_branches_of_their_own() {
     commit(&e.git, &src2, "new/d.txt", "w2\n", "w2 adds a dir");
     push(&e, &src2, &branch);
     match e.trees.refresh_branch(&w1.dir, &w1.file).unwrap() {
-        Refresh::Blocked { why, files } => {
+        Refresh::Blocked { why, files, .. } => {
             assert!(why.contains("uncommitted"), "{why}");
             assert_eq!(files, ["new/d.txt"]);
         }
@@ -1147,7 +1147,7 @@ fn quoted_paths_and_file_directory_collisions_block_the_refresh() {
         std::fs::write(src1.join(ours), "w1's own\n").unwrap();
         push_file(&e, &src2, &branch, theirs);
         match e.trees.refresh_branch(&w1.dir, &w1.file).unwrap() {
-            Refresh::Blocked { why, files } => {
+            Refresh::Blocked { why, files, .. } => {
                 assert!(why.contains("uncommitted"), "{ours} vs {theirs}: {why}");
                 assert_eq!(files, [blocked], "{ours} vs {theirs}");
             }
@@ -1180,25 +1180,29 @@ fn quoted_paths_and_file_directory_collisions_block_the_refresh() {
     );
 }
 
+fn trees_ignoring_config(e: &Env) -> (Created, PathBuf, PathBuf, String) {
+    let (w1, src1, src2, branch) = two_trees(e, 253);
+    let ignored = commit(
+        &e.git,
+        &src2,
+        ".gitignore",
+        "config/\n",
+        "Ignore config files",
+    );
+    push(e, &src2, &branch);
+    assert_eq!(
+        e.trees.refresh_branch(&w1.dir, &w1.file).unwrap(),
+        Refresh::Forwarded(ignored)
+    );
+    (w1, src1, src2, branch)
+}
+
 #[test]
 fn ignored_files_block_refresh_only_when_they_collide() {
     for pushed_path in ["config/local.ini", "config/default.ini"] {
         let e = env();
-        let (w1, src1, src2, branch) = two_trees(&e, 253);
-        commit(
-            &e.git,
-            &src2,
-            ".gitignore",
-            "config/\n",
-            "Ignore config files",
-        );
-        push(&e, &src2, &branch);
-        let before = head(&e, &src2);
-        assert_eq!(
-            e.trees.refresh_branch(&w1.dir, &w1.file).unwrap(),
-            Refresh::Forwarded(before.clone())
-        );
-
+        let (w1, src1, src2, branch) = trees_ignoring_config(&e);
+        let before = head(&e, &src1);
         let local = src1.join("config/local.ini");
         std::fs::create_dir(src1.join("config")).unwrap();
         std::fs::write(&local, "local overrides\n").unwrap();
@@ -1233,6 +1237,89 @@ fn ignored_files_block_refresh_only_when_they_collide() {
             "local overrides\n"
         );
     }
+}
+
+#[test]
+fn refresh_bounds_and_escapes_ignored_collision_diagnostics() {
+    let e = env();
+    let (w1, src1, src2, branch) = trees_ignoring_config(&e);
+    let before = head(&e, &src1);
+    let config = src1.join("config");
+    std::fs::create_dir(&config).unwrap();
+    let hostile = config.join("00-\x1b[31m\nnext-line");
+    let long = config.join(format!("01-{}", "é".repeat(90)));
+    let fake_secret = format!("ghp_{}", "synthetictoken".repeat(2));
+    let secret = config.join(format!("02-{fake_secret}"));
+    for path in [&hostile, &long, &secret] {
+        std::fs::write(path, "local\n").unwrap();
+    }
+    for n in 0..10_000 {
+        std::fs::write(config.join(format!("file-{n:05}")), "local\n").unwrap();
+    }
+
+    commit(&e.git, &src2, ".gitignore", "", "Stop ignoring config");
+    push_file(&e, &src2, &branch, "config");
+    let Refresh::Blocked {
+        files,
+        omitted_files,
+        ..
+    } = e.trees.refresh_branch(&w1.dir, &w1.file).unwrap()
+    else {
+        panic!("expected the ignored directory to block refresh");
+    };
+    assert_eq!(files.len(), 8);
+    assert_eq!(omitted_files, 9_995);
+    assert!(files.iter().all(|path| path.len() <= 128));
+    assert!(files.iter().all(|path| !path.chars().any(char::is_control)));
+    assert_eq!(files[0], r"config/00-\u{1b}[31m\nnext-line");
+    assert!(
+        files
+            .iter()
+            .any(|path| path.starts_with("config/01-") && path.ends_with('…'))
+    );
+    assert_eq!(files[2], "config/02-[redacted]");
+    assert_eq!(head(&e, &src1), before);
+    assert_eq!(std::fs::read_to_string(hostile).unwrap(), "local\n");
+    assert_eq!(
+        std::fs::read_to_string(config.join("file-09999")).unwrap(),
+        "local\n"
+    );
+}
+
+#[test]
+fn refresh_blocks_a_push_inside_an_ignored_nested_repository() {
+    let e = env();
+    let (w1, src1, src2, branch) = trees_ignoring_config(&e);
+    let nested = src1.join("config/nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    e.git.run(&nested, ["init", "--quiet"]).unwrap();
+    let local = nested.join("local.ini");
+    std::fs::write(&local, "local overrides\n").unwrap();
+
+    // Track a sibling while keeping the directory ignored in the kept checkout.
+    commit(
+        &e.git,
+        &src2,
+        ".gitignore",
+        "config/nested/\n",
+        "Ignore nested repo",
+    );
+    push_file(&e, &src2, &branch, "config/nested-sibling.ini");
+    let before = head(&e, &src2);
+    assert_eq!(
+        e.trees.refresh_branch(&w1.dir, &w1.file).unwrap(),
+        Refresh::Forwarded(before.clone())
+    );
+
+    commit(&e.git, &src2, ".gitignore", "", "Stop ignoring nested repo");
+    push_file(&e, &src2, &branch, "config/nested/local.ini");
+    let refresh = e.trees.refresh_branch(&w1.dir, &w1.file);
+    let Ok(Refresh::Blocked { files, .. }) = refresh else {
+        panic!("expected the nested repository to block refresh: {refresh:?}");
+    };
+    assert_eq!(files, ["config/nested/"]);
+    assert_eq!(head(&e, &src1), before);
+    assert_eq!(std::fs::read_to_string(local).unwrap(), "local overrides\n");
 }
 
 /// r6's finding 1 on PR 94: a local branch git refuses to delete (its ref locked) fails the
@@ -1584,7 +1671,7 @@ fn a_detached_tree_keeps_its_branch_and_is_blocked() {
         "w1's branch untouched"
     );
     match e.trees.refresh_branch(&w1.dir, &w1.file).unwrap() {
-        Refresh::Blocked { why, files } => {
+        Refresh::Blocked { why, files, .. } => {
             assert!(why.contains("detached"), "{why}");
             assert!(files.is_empty());
         }

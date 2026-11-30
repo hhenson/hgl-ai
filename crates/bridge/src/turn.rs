@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{Kind, Note, Role, TaskClass, TaskKey, TreeRecord};
 use hgl_ai_tree::{Create, Refresh, TASK_FILE};
 use tokio::sync::watch;
@@ -797,21 +798,30 @@ impl<B: BusApi> Bridge<B> {
                         Ok(Ok(Refresh::Forwarded(head))) => {
                             tracing::info!(seat = %name, %task, %head, "fast-forwarded to the pushed branch");
                         }
-                        Ok(Ok(Refresh::Blocked { why, files })) => {
+                        Ok(Ok(Refresh::Blocked {
+                            why,
+                            files,
+                            omitted_files,
+                        })) => {
+                            let mut paths = if files.is_empty() {
+                                "no file changed on both sides".to_string()
+                            } else {
+                                files.join(", ")
+                            };
+                            if omitted_files > 0 {
+                                paths.push_str(&format!(", and {omitted_files} more"));
+                            }
                             return Outcome::Blocked(format!(
-                                "{} cannot be brought to its pushed branch: {why} ({})",
-                                dir.display(),
-                                if files.is_empty() {
-                                    "no file changed on both sides".to_string()
-                                } else {
-                                    files.join(", ")
-                                }
+                                "the checkout cannot be brought to its pushed branch: {why} ({paths})"
                             ));
                         }
                         Ok(Err(e)) => {
-                            return Outcome::PrepFailed(format!("fetching the branch: {e}"));
+                            return Outcome::PrepFailed(format!(
+                                "refreshing the branch: {}",
+                                single_line(&e.to_string(), 512)
+                            ));
                         }
-                        Err(e) => return Outcome::PrepFailed(e.to_string()),
+                        Err(e) => return Outcome::PrepFailed(single_line(&e.to_string(), 512)),
                     }
                 }
                 (dir, held, Some(file), start)

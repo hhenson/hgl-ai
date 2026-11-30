@@ -10,7 +10,7 @@ pub mod layout;
 pub mod slug;
 pub mod stale;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::future::Future;
 #[cfg(unix)]
@@ -18,6 +18,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use hgl_ai_config::{Config, Github};
+use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{Seat, TaskKey, TreeRecord};
 use serde::{Deserialize, Serialize};
 
@@ -149,8 +150,12 @@ pub enum Refresh {
     Current,
     /// Fast-forwarded to this pushed commit.
     Forwarded(String),
-    /// Cannot be brought to the pushed branch without losing work: why, and the files.
-    Blocked { why: String, files: Vec<String> },
+    /// Cannot advance safely. File labels are bounded, escaped and redacted for display.
+    Blocked {
+        why: String,
+        files: Vec<String>,
+        omitted_files: usize,
+    },
 }
 
 impl TaskFile {
@@ -1360,12 +1365,17 @@ impl Trees {
         let on = self.git.output(&src, ["symbolic-ref", "--quiet", "HEAD"])?;
         let on = on.stdout.trim();
         if !on.strip_prefix("refs/heads/").is_some_and(|b| b == local) {
+            let local = refresh_label(local);
             return Ok(Refresh::Blocked {
                 why: match on.strip_prefix("refs/heads/") {
-                    Some(b) => format!("HEAD is on branch {b}, not the tree's own {local}"),
+                    Some(b) => format!(
+                        "HEAD is on branch {}, not the tree's own {local}",
+                        refresh_label(b)
+                    ),
                     None => format!("HEAD is detached, not on the tree's own branch {local}"),
                 },
                 files: Vec::new(),
+                omitted_files: 0,
             });
         }
         let tracking = format!("refs/remotes/origin/{branch}");
@@ -1419,9 +1429,15 @@ impl Trees {
                 .trim()
                 .to_string();
             let (ours, theirs) = (changed(&base, &head)?, changed(&base, pushed)?);
+            let (files, omitted_files) = colliding(ours.iter().map(Vec::as_slice), &theirs);
             return Ok(Refresh::Blocked {
-                why: format!("branch {local} has diverged from origin/{branch}"),
-                files: colliding(&ours, &theirs),
+                why: format!(
+                    "branch {} has diverged from origin/{}",
+                    refresh_label(local),
+                    refresh_label(branch)
+                ),
+                files,
+                omitted_files,
             });
         }
         // With -uall, --ignored lists individual files in ignored directories, so a
@@ -1438,16 +1454,18 @@ impl Trees {
             ],
             &[],
         )?;
-        let dirty: Vec<Vec<u8>> = nul_paths(&status)
+        let dirty = nul_paths(&status)
             .filter_map(|e| e.get(3..))
-            .filter(|p| !p.is_empty())
-            .map(<[u8]>::to_vec)
-            .collect();
-        let files = colliding(&dirty, &theirs);
+            .filter(|p| !p.is_empty());
+        let (files, omitted_files) = colliding(dirty, &theirs);
         if !files.is_empty() {
             return Ok(Refresh::Blocked {
-                why: format!("uncommitted changes in files the pushed origin/{branch} changes"),
+                why: format!(
+                    "uncommitted changes in files the pushed origin/{} changes",
+                    refresh_label(branch)
+                ),
                 files,
+                omitted_files,
             });
         }
         self.git.run(
@@ -1657,23 +1675,30 @@ fn nul_paths(out: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// Whether two repository paths are one path, or one is a directory holding the other:
 /// either way a checkout of one runs into the other.
 fn collides(a: &[u8], b: &[u8]) -> bool {
+    // Status can represent an embedded Git repository as a single directory entry.
+    let a = a.strip_suffix(b"/").unwrap_or(a);
+    let b = b.strip_suffix(b"/").unwrap_or(b);
     let under = |a: &[u8], b: &[u8]| a.len() > b.len() && a.starts_with(b) && a[b.len()] == b'/';
     a == b || under(a, b) || under(b, a)
 }
 
-/// The paths of `ours` that collide with a path of `theirs`, in order, once each.
-fn colliding(ours: &[Vec<u8>], theirs: &[Vec<u8>]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for p in ours
-        .iter()
-        .filter(|p| theirs.iter().any(|t| collides(p, t)))
-    {
-        let p = String::from_utf8_lossy(p).into_owned();
-        if !out.contains(&p) {
-            out.push(p);
+fn refresh_label(text: &str) -> String {
+    single_line(text, 128)
+}
+
+/// A sample of distinct colliding paths in Git's order, and the number omitted.
+fn colliding<'a>(ours: impl Iterator<Item = &'a [u8]>, theirs: &[Vec<u8>]) -> (Vec<String>, usize) {
+    const MAX_FILES: usize = 8;
+    let mut seen = HashSet::new();
+    let mut files = Vec::new();
+    for path in ours {
+        if theirs.iter().any(|p| collides(path, p)) && seen.insert(path) && files.len() < MAX_FILES
+        {
+            files.push(refresh_label(&String::from_utf8_lossy(path)));
         }
     }
-    out
+    let omitted = seen.len() - files.len();
+    (files, omitted)
 }
 
 fn git_dir(src: &Path) -> Option<PathBuf> {

@@ -5,9 +5,9 @@ use crate::exec::Gh;
 use crate::{Result, Settings, exec, gate, invalid};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::precheck::{Kind, Rule, RuleList, Status, StoredRules};
-use regex::Regex;
 use serde::Serialize;
-use std::sync::LazyLock;
+
+pub use hgl_ai_proto::redact::{redact, redact_patch};
 
 #[derive(Debug, Serialize)]
 pub struct Finding {
@@ -551,43 +551,6 @@ fn added_lines(diff: &str) -> impl Iterator<Item = (&str, &str)> {
         }
         line.strip_prefix('+').map(|text| (path, text))
     })
-}
-
-// The model sees only bounded JSON. Drop private-key blocks across diff lines and mask
-// known credential shapes and local home paths in both the inputs and the report.
-static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
-        r"|(?i:\b(?:github_pat_|gh[pousr]_|sk-(?:proj-|ant-)?|AIza)[A-Za-z0-9_-]{12,})",
-        r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bS[UAON][A-Z2-7]{54,56}\b",
-        r#"|(?i:\b(?:password|passwd|api[_-]?key|(?:access[_-]?)?token|secret|seed)["']?[ \t]*[:=][ \t]*)"#,
-        r#"(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,'";]+)"#,
-        r"|(?i:\bBearer[ \t]+[A-Za-z0-9._~+/=-]{12,})",
-        r#"|(?i:(?:/(?:home|Users)/|[A-Z]:\\Users\\)[^\s"'<>]+)"#,
-        r"|(?i:\b(?:https?|nats|tls)://[^\s/:@]+:[^\s/@]+@)"
-    ))
-    .expect("credential patterns")
-});
-
-pub fn redact(s: &str) -> String {
-    SENSITIVE.replace_all(s, "[redacted]").into_owned()
-}
-
-pub fn redact_patch(patch: &str) -> String {
-    SENSITIVE
-        .replace_all(patch, |capture: &regex::Captures<'_>| {
-            let mut replacement = String::from("[redacted]");
-            // Preserve the diff row markers and line count when a secret spans rows.
-            for row in capture[0].split('\n').skip(1) {
-                replacement.push('\n');
-                if let Some(marker @ (' ' | '+' | '-')) = row.chars().next() {
-                    replacement.push(marker);
-                }
-                replacement.push_str("[redacted]");
-            }
-            replacement
-        })
-        .into_owned()
 }
 
 pub(crate) fn sensitive(text: &str) -> bool {
