@@ -497,32 +497,20 @@ mod integration {
     use super::*;
     use std::os::unix::process::CommandExt as _;
 
-    fn sleeper() -> std::process::Child {
-        std::process::Command::new("sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()
-            .unwrap()
-    }
+    /// `/bin/sh -c SCRIPT ARGS...`, the arguments as `$0`, `$1`, ...
+    const SCRIPT: &str = "echo ready; read x";
+    const ARGS: [&str; 2] = ["hgl ai (probe)", ""];
 
-    /// Leave `pid` a zombie: exited, not reaped.
-    fn exit_unreaped(pid: u32) {
-        // SAFETY: kill only sends a signal; a zeroed siginfo_t is valid and waitid only
-        // writes it, and WNOWAIT leaves the child to be reaped later.
-        unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGKILL);
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT);
-        }
-    }
-
-    /// A shell that has run (printed `ready`) and waits on its stdin: its memory is
-    /// resident when this returns. A child sampled right after exec can have none.
+    /// A shell that has printed `ready` and waits on its stdin. Only then is it a settled
+    /// process: right after exec (when `spawn` returns) Linux can show no resident memory
+    /// and an empty argument list, as the kernel fills them in after the exec point.
     fn ready_child() -> std::process::Child {
         use std::io::BufRead as _;
         use std::process::Stdio;
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "echo ready; read x"])
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(SCRIPT)
+            .args(ARGS)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .process_group(0)
@@ -534,6 +522,17 @@ mod integration {
             .unwrap();
         assert_eq!(line, "ready\n");
         child
+    }
+
+    /// Leave `pid` a zombie: exited, not reaped.
+    fn exit_unreaped(pid: u32) {
+        // SAFETY: kill only sends a signal; a zeroed siginfo_t is valid and waitid only
+        // writes it, and WNOWAIT leaves the child to be reaped later.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT);
+        }
     }
 
     #[test]
@@ -553,15 +552,28 @@ mod integration {
 
     #[test]
     fn a_handle_reads_and_signals_its_own_process_only() {
-        let mut child = sleeper();
+        let mut child = ready_child();
         let pid = child.id();
         let h = Process::open(pid).unwrap();
         let id = h.identity().unwrap();
-        assert_eq!(id.exe.file_name().and_then(|n| n.to_str()), Some("sleep"));
-        assert_eq!(id.args[1..], ["30"]);
-        assert!(get(pid).is_some_and(|p| !p.zombie), "still running");
+        // The shell binary, resolved (macOS's /bin/sh execs bash or dash; Linux's is a
+        // link to dash or bash).
+        let name = id
+            .exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        assert!(
+            id.exe.is_absolute() && id.exe.is_file() && ["sh", "bash", "dash"].contains(&name),
+            "{id:?}"
+        );
+        // Spaces, parentheses and an empty argument survive.
+        let mut want = vec!["-c", SCRIPT];
+        want.extend(ARGS);
+        assert_eq!(id.args[1..], want);
         h.signal(libc::SIGSTOP).unwrap();
         h.signal(libc::SIGCONT).unwrap();
+        assert!(get(pid).is_some_and(|p| !p.zombie), "still running");
         // Gone: the handle reaches nothing, though `kill(pid)` would reach whatever
         // process gets the pid next.
         exit_unreaped(pid);
@@ -572,26 +584,12 @@ mod integration {
         assert!(Process::open(pid).is_err());
     }
 
-    #[test]
-    fn arguments_keep_spaces_and_parentheses() {
-        let mut sh = std::process::Command::new("sh")
-            .args(["-c", "sleep 30; :", "hgl ai (probe)", ""])
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let id = Process::open(sh.id()).unwrap().identity().unwrap();
-        assert_eq!(id.args[1..], ["-c", "sleep 30; :", "hgl ai (probe)", ""]);
-        // SAFETY: killpg only sends a signal, to the group the shell leads.
-        unsafe { libc::killpg(sh.id() as libc::pid_t, libc::SIGKILL) };
-        sh.wait().unwrap();
-    }
-
     /// The pid moved to another process between the lookup and the signal: that process
     /// gets nothing (macOS: a token of the pid's previous holder).
     #[cfg(target_os = "macos")]
     #[test]
     fn a_reused_pid_is_not_signalled() {
-        let mut child = sleeper();
+        let mut child = ready_child();
         let pid = child.id();
         let now = Process::open(pid).unwrap();
         let before = Process {
