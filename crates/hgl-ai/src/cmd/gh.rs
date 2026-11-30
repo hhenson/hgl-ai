@@ -128,6 +128,28 @@ enum TrainCmd {
     Status { repo: String },
     /// Remove a car and mark following cars for rebuild.
     Drop { repo: String, pr: u64 },
+    /// Show or edit the preferred order.
+    Order {
+        repo: String,
+        #[command(subcommand)]
+        cmd: OrderCmd,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum OrderCmd {
+    Show,
+    Set {
+        prs: Vec<u64>,
+    },
+    Move {
+        pr: u64,
+        #[arg(long)]
+        before: u64,
+    },
+    Remove {
+        pr: u64,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -545,6 +567,58 @@ fn train_error(e: hgl_ai_gh::Error) -> anyhow::Error {
     }
 }
 
+/// One train pass per opted-in repository. Each pass can hand off only its front.
+async fn coordinator_train_round(
+    ctx: &Ctx,
+    cfg: &hgl_ai_config::Config,
+    s: &Settings,
+    gh: &GhCli,
+    bus: &Bus,
+) {
+    let builds = match gate_builds(cfg) {
+        Ok(builds) => builds,
+        Err(_) => {
+            tracing::warn!("train builds unavailable");
+            return;
+        }
+    };
+    let mut settings = s.clone();
+    if !cfg.github.landing_via_sudo {
+        match crossing::landing_host_id(cfg) {
+            Ok(id) => settings.landing_host_id = Some(id),
+            Err(_) => {
+                tracing::warn!("train landing identity unavailable");
+                return;
+            }
+        }
+    }
+    for repo in &settings.repos {
+        if !settings.train_allowed(repo) {
+            continue;
+        }
+        let url = cfg.github.clone_url_for(repo);
+        match hgl_ai_gh::train::step(gh, &settings, bus, repo, &url, false, Some(&builds)).await {
+            Ok(pass) => {
+                if let Some(front) = pass.front {
+                    match Box::pin(crossing::run(
+                        ctx,
+                        cfg,
+                        &settings,
+                        gh,
+                        crossing::Operation::TrainFront(front),
+                    ))
+                    .await
+                    {
+                        Ok(EXIT_OK) => {}
+                        _ => tracing::warn!("train front landing deferred for {repo}"),
+                    }
+                }
+            }
+            Err(_) => tracing::warn!("train pass deferred for {repo}"),
+        }
+    }
+}
+
 fn batch_error(e: hgl_ai_gh::Error) -> anyhow::Error {
     use hgl_ai_gh::Error;
     match e {
@@ -927,7 +1001,9 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 let bus = Bus::connect(&cfg).await?;
                 let judgement = super::precheck::judgement::Coordinator::new(&cfg)?;
                 let round =
-                    coord::run_with_judgement(&gh, &s, Some(&bus), &o, &mut out, &judgement);
+                    coord::run_with_hook(&gh, &s, Some(&bus), &o, &mut out, &judgement, || {
+                        coordinator_train_round(ctx, &cfg, &s, &gh, &bus)
+                    });
                 if once {
                     round.await.map_err(lift)?;
                     judgement.shadow_pass(&gh, &bus, &s).await?;
@@ -1075,6 +1151,30 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     println!(
                         "{} {repo}#{pr}; following cars require rebuild",
                         if dry_run { "would drop" } else { "dropped" }
+                    );
+                }
+                Some(TrainCmd::Order { repo, cmd }) => {
+                    use hgl_ai_gh::train::{OrderEdit, edit_order, preferred_order};
+                    let order = match cmd {
+                        OrderCmd::Show => preferred_order(&bus, &repo).await?,
+                        _ if dry_run => anyhow::bail!("order edits do not support dry-run"),
+                        OrderCmd::Set { prs } => {
+                            edit_order(&bus, &repo, OrderEdit::Set(prs)).await?
+                        }
+                        OrderCmd::Move { pr, before } => {
+                            edit_order(&bus, &repo, OrderEdit::Move { pr, before }).await?
+                        }
+                        OrderCmd::Remove { pr } => {
+                            edit_order(&bus, &repo, OrderEdit::Remove(pr)).await?
+                        }
+                    };
+                    println!(
+                        "{}",
+                        order
+                            .iter()
+                            .map(u64::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" ")
                     );
                 }
             }
@@ -1377,6 +1477,33 @@ mod tests {
             ));
         }
         assert!(Root::try_parse_from(["test", "train", "status", "alpha", "--dry-run"]).is_ok());
+    }
+
+    #[test]
+    fn train_order_commands_parse_owner_syntax() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Root {
+            #[command(flatten)]
+            args: Args,
+        }
+        for args in [
+            vec!["test", "train", "order", "alpha", "show"],
+            vec!["test", "train", "order", "alpha", "set", "3", "7"],
+            vec![
+                "test", "train", "order", "alpha", "move", "7", "--before", "3",
+            ],
+            vec!["test", "train", "order", "alpha", "remove", "7"],
+        ] {
+            let parsed = Root::try_parse_from(args).unwrap();
+            assert!(matches!(
+                *parsed.args.cmd,
+                Cmd::Train {
+                    cmd: Some(TrainCmd::Order { .. }),
+                    ..
+                }
+            ));
+        }
     }
 
     #[test]

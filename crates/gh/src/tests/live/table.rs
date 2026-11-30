@@ -1,5 +1,68 @@
 use super::*;
 
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn coordinator_runs_train_hook_once_and_never_under_hold() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+    let gh = FakeGh::default()
+        .on("auth status", "")
+        .on("query Backlog", &fixture("backlog-batch.json"))
+        .on("query Intake", &empty_intake(3).to_string())
+        .on("graphql", &fixture("coord-batch.json"));
+    let opts = CoordOpts {
+        once: true,
+        dry_run: false,
+        interval: coord::MIN_INTERVAL,
+    };
+    let calls = AtomicUsize::new(0);
+    coord::run_with_hook(&gh, &s, Some(&b), &opts, &mut Vec::new(), &(), || async {
+        calls.fetch_add(1, Ordering::SeqCst);
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    b.state_put(state::KEY_HOLD, "2100-01-01T00:00:00Z")
+        .await
+        .unwrap();
+    coord::run_with_hook(&gh, &s, Some(&b), &opts, &mut Vec::new(), &(), || async {
+        calls.fetch_add(1, Ordering::SeqCst);
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn invalid_train_order_does_not_stop_coordinator_table() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+    s.gates.entry("alpha".into()).or_default().train = true;
+    b.state_put("train.order.alpha", "invalid").await.unwrap();
+    let gh = FakeGh::default()
+        .on("auth status", "")
+        .on("query Backlog", &fixture("backlog-batch.json"))
+        .on("query Intake", &empty_intake(3).to_string())
+        .on("graphql", &fixture("coord-batch.json"));
+    let opts = CoordOpts {
+        once: true,
+        dry_run: false,
+        interval: coord::MIN_INTERVAL,
+    };
+    coord::run(&gh, &s, Some(&b), &opts, &mut Vec::new())
+        .await
+        .unwrap();
+    let value = b.state_get(state::KEY_PRS).await.unwrap().unwrap().value;
+    assert_eq!(Table::parse(&value).rows.len(), 6);
+    assert!(!value.contains("# train\talpha"));
+}
+
 #[tokio::test]
 async fn poll_counts_conflicts_across_open_pr_pages() {
     use serde_json::json;

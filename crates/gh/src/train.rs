@@ -191,6 +191,134 @@ fn key(repo: &str) -> Result<String> {
     Ok(format!("train.{repo}"))
 }
 
+/// The owner-maintained order is also used by the interim landing driver.
+pub async fn preferred_order(bus: &Bus, repo: &str) -> Result<Vec<u64>> {
+    hgl_ai_proto::build::check_repo(repo)?;
+    let Some(entry) = bus.state_get(&format!("train.order.{repo}")).await? else {
+        return Ok(Vec::new());
+    };
+    parse_order(&entry.value)
+}
+
+fn parse_order(value: &str) -> Result<Vec<u64>> {
+    let mut order = Vec::new();
+    for word in value.split_whitespace() {
+        let number = word
+            .parse::<u64>()
+            .map_err(|_| Error::Invalid("invalid train order".into()))?;
+        if number == 0 || order.contains(&number) {
+            return Err(Error::Invalid("invalid train order".into()));
+        }
+        order.push(number);
+    }
+    Ok(order)
+}
+
+pub enum OrderEdit {
+    Set(Vec<u64>),
+    Move { pr: u64, before: u64 },
+    Remove(u64),
+}
+
+/// Edits share the train's lease and use CAS so stale writers cannot overwrite an edit.
+pub async fn edit_order(bus: &Bus, repo: &str, edit: OrderEdit) -> Result<Vec<u64>> {
+    hgl_ai_proto::build::check_repo(repo)?;
+    let lock = LandLock::acquire(bus, repo, "train order", std::time::Duration::ZERO).await?;
+    let result = async {
+        let key = format!("train.order.{repo}");
+        let entry = bus.state_get(&key).await?;
+        let mut order = match &entry {
+            Some(e) => parse_order(&e.value)?,
+            None => Vec::new(),
+        };
+        match edit {
+            OrderEdit::Set(numbers) => order = numbers,
+            OrderEdit::Remove(pr) => order.retain(|n| *n != pr),
+            OrderEdit::Move { pr, before } => {
+                if pr == before || !order.contains(&pr) || !order.contains(&before) {
+                    return Err(Error::Invalid(
+                        "both PRs must be distinct and in the order".into(),
+                    ));
+                }
+                order.retain(|n| *n != pr);
+                let index = order
+                    .iter()
+                    .position(|n| *n == before)
+                    .expect("checked above");
+                order.insert(index, pr);
+            }
+        }
+        let value = order
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        parse_order(&value)?;
+        lock.confirm("train order write").await?;
+        // A nonempty whitespace value represents an empty order without deleting the key.
+        bus.state_update(
+            &key,
+            if value.is_empty() { " " } else { &value },
+            entry.map_or(0, |e| e.revision),
+        )
+        .await?;
+        Ok(order)
+    }
+    .await;
+    lock.release().await;
+    result
+}
+
+/// Prune only PRs positively observed closed, using the revision read under the train lease.
+pub(crate) async fn prune_order<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+) -> Result<Vec<u64>> {
+    if lock.name() != hgl_ai_proto::land_lock_key(repo) {
+        return Err(Error::Invalid("wrong landing lock for train order".into()));
+    }
+    let key = format!("train.order.{repo}");
+    let Some(entry) = bus.state_get(&key).await? else {
+        return Ok(Vec::new());
+    };
+    let order = parse_order(&entry.value)?;
+    let mut open = Vec::new();
+    for number in &order {
+        let pr = crate::gate::fetch_pr(gh, settings, repo, *number).await?;
+        if pr.state == "open" && !pr.merged {
+            open.push(*number);
+        }
+    }
+    if open != order {
+        let value = open
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        lock.confirm("train order pruning").await?;
+        bus.state_update(
+            &key,
+            if value.is_empty() { " " } else { &value },
+            entry.revision,
+        )
+        .await?;
+    }
+    Ok(open)
+}
+
+pub(crate) fn prioritize(candidates: &mut [crate::candidates::Candidate], order: &[u64]) {
+    // Stable sort preserves Ready order for unlisted candidates.
+    candidates.sort_by_key(|candidate| {
+        order
+            .iter()
+            .position(|n| *n == candidate.number)
+            .unwrap_or(usize::MAX)
+    });
+}
+
 pub async fn read(bus: &Bus, repo: &str) -> Result<Snapshot> {
     let Some(entry) = bus.state_get(&key(repo)?).await? else {
         return Ok(Snapshot {
@@ -2907,7 +3035,8 @@ async fn step_pass<G: crate::exec::Gh>(
             return Ok(vec![format!("#{}: would resume front landing", car.pr)].into());
         }
         let main = gate::main_head(gh, settings, repo).await?;
-        let (infos, ready) = ready_candidates(gh, settings, repo).await?;
+        let (infos, mut ready) = ready_candidates(gh, settings, repo).await?;
+        prioritize(&mut ready, &preferred_order(bus, repo).await?);
         let departures = snapshot.train.left.clone();
         let existing = snapshot
             .train
@@ -3186,7 +3315,11 @@ async fn step_pass<G: crate::exec::Gh>(
                 Front::new(repo, car, main, snapshot.revision).pass(false, "resume front landing")
             );
         }
-        let (infos, ready) = ready_candidates(gh, settings, repo).await?;
+        let (infos, mut ready) = ready_candidates(gh, settings, repo).await?;
+        prioritize(
+            &mut ready,
+            &prune_order(gh, settings, bus, repo, &lock).await?,
+        );
         let revision = snapshot.revision;
         let mut pass = step_existing(
             gh,
@@ -3361,6 +3494,26 @@ pub async fn status<G: crate::exec::Gh>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferred_ready_candidates_keep_unlisted_ready_order() {
+        let candidate = |number| crate::candidates::Candidate {
+            repo: "demo".into(),
+            number,
+            head: "a".repeat(40),
+            note: crate::bot::NoteState::Ready,
+            ready_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            url: String::new(),
+        };
+        let mut ready = vec![candidate(1), candidate(2), candidate(3), candidate(4)];
+        prioritize(&mut ready, &[4, 9, 2]);
+        assert_eq!(
+            ready.iter().map(|c| c.number).collect::<Vec<_>>(),
+            [4, 2, 1, 3]
+        );
+        assert!(parse_order("4 9 4").is_err());
+        assert!(parse_order("4 bad").is_err());
+    }
 
     fn pending_for_table(result: Option<&str>, refused: bool, expired: bool) -> Pending {
         let at = if expired {

@@ -125,8 +125,59 @@ async fn publish(
         None => (Vec::new(), 0),
     };
     let queue = alerts::stage(b, s, pending, &table::alerts(&prev, infos), revision).await?;
-    b.state_update(state::KEY_PRS, &t.render(), revision)
-        .await?;
+    let mut rendered = t.render();
+    for repo in s.repos.iter().filter(|repo| s.train_allowed(repo)) {
+        let order = match crate::train::preferred_order(b, repo).await {
+            Ok(order) => order,
+            Err(Error::Invalid(_)) => {
+                tracing::warn!("invalid preferred train order for {repo}");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let train = match crate::train::read(b, repo).await {
+            Ok(train) => train,
+            Err(Error::Invalid(_)) => {
+                tracing::warn!("invalid train state for {repo}");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        for (position, number) in order.into_iter().enumerate() {
+            let car = train.train.cars.iter().find(|car| car.pr == number);
+            let info = infos
+                .iter()
+                .find(|info| info.row.repo == *repo && info.row.number == number);
+            let current = car.zip(info).is_some_and(|(car, info)| {
+                car.head == info.row.head
+                    && info.ready_at.is_some()
+                    && matches!(
+                        info.note,
+                        Some(crate::bot::NoteState::Ready | crate::bot::NoteState::Approved)
+                    )
+            });
+            let status = if car.is_some_and(|car| car.asked.is_some()) {
+                "conflict"
+            } else if current {
+                "ready"
+            } else if info.is_some_and(|info| {
+                info.ready_at.is_some()
+                    && matches!(
+                        info.note,
+                        Some(crate::bot::NoteState::Ready | crate::bot::NoteState::Approved)
+                    )
+            }) {
+                "waiting-review"
+            } else {
+                "author-working"
+            };
+            rendered.push_str(&format!(
+                "# train\t{repo}\t{number}\t{}\t{status}\n",
+                position + 1
+            ));
+        }
+    }
+    b.state_update(state::KEY_PRS, &rendered, revision).await?;
     queue.drain(b, s).await
 }
 
@@ -286,6 +337,23 @@ pub async fn run_with_judgement<G: Gh>(
     out: &mut impl Write,
     judgement: &impl routing::Judgement,
 ) -> Result<()> {
+    run_with_hook(gh, s, bus, o, out, judgement, || async {}).await
+}
+
+/// Invoke the supplied train driver after each successful, unheld coordinator round.
+pub async fn run_with_hook<G: Gh, F, Fut>(
+    gh: &G,
+    s: &Settings,
+    bus: Option<&Bus>,
+    o: &CoordOpts,
+    out: &mut impl Write,
+    judgement: &impl routing::Judgement,
+    mut train: F,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let bus = if o.dry_run { None } else { bus };
     if let Err(auth) = exec::check_auth(gh).await {
         if let Err(e) = retry_alerts(bus, s).await {
@@ -469,6 +537,13 @@ pub async fn run_with_judgement<G: Gh>(
                         Err(e) => tracing::warn!("routing review notes: {e}"),
                         Ok(()) => {}
                     }
+                }
+                if bus.is_some()
+                    && !hold
+                        .as_deref()
+                        .is_some_and(|h| table::hold_active(h, Utc::now()))
+                {
+                    train().await;
                 }
             }
             Err(Error::RateLimited(m)) => {

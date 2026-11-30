@@ -2,6 +2,75 @@ use super::*;
 use crate::train;
 use hgl_ai_proto::build::{BuilderRecord, Platform, builder_inbox};
 
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn train_step_admits_listed_ready_before_unlisted_and_skips_nonready() {
+    use serde_json::json;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    parked_builder(&r).await;
+    let mut s = without_receipts(settings(), &["demo"]);
+    s.repos = vec!["demo".into()];
+    let rules = s.gates.get_mut("demo").unwrap();
+    rules.train = true;
+    rules.verdicts = vec![r.name.into()];
+    r.b.state_put("train.order.demo", "8 9").await.unwrap();
+    let node = |number: u64, author: &str| {
+        json!({
+            "number": number, "headRefOid": r.head, "baseRefName": "main",
+            "late": {"nodes": [{"author":{"login":author}, "body":format!("[codex] Ready: demo#{number} at {}", r.head), "createdAt":format!("2026-11-29T00:00:0{}Z", number - 7)}]}
+        })
+    };
+    let batch = json!({"data":{"rateLimit":{"remaining":4900}, "r0":{"pullRequests":{"nodes":[node(7,"octo"),node(8,"octo"),node(9,"foreign")]}}}}).to_string();
+    let pr = |number| {
+        json!({"number":number,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":r.head,"ref":"feature","repo":{"full_name":s.full("demo")}},"base":{"ref":"main"},"draft":false}).to_string()
+    };
+    let comments = fixture("comments-clean.json").replace(HEAD, &r.head);
+    let gh = FakeGh::default()
+        .on(
+            "pullRequest(number:",
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+        )
+        .on("api graphql", &batch)
+        .on("pulls/7", &pr(7))
+        .on("pulls/8", &pr(8))
+        .on("pulls/9", &pr(9))
+        .on(
+            "git/ref/heads/main",
+            &json!({"object":{"sha":r.m1}}).to_string(),
+        )
+        .on("issues/7/comments?", &comments)
+        .on("issues/8/comments?", &comments)
+        .on("compare/", r#"{"ahead_by":0}"#)
+        .on("/check-runs?", r#"{"check_runs":[]}"#)
+        .on("/status?", r#"{"statuses":[]}"#);
+    let origin = r.seed.parent().unwrap().join("origin.git");
+    let pass = train::step(
+        &gh,
+        &s,
+        &r.b,
+        "demo",
+        origin.to_str().unwrap(),
+        false,
+        Some(&controller_builds()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pass.lines, ["#8: entered train", "#7: entered train"]);
+    assert_eq!(
+        train::read(&r.b, "demo")
+            .await
+            .unwrap()
+            .train
+            .cars
+            .iter()
+            .map(|c| c.pr)
+            .collect::<Vec<_>>(),
+        [8, 7]
+    );
+}
+
 pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
     let builder = BuilderRecord {
         label: "parked".into(),
@@ -1896,6 +1965,172 @@ async fn admission_appends_and_refuses_intervening_push() {
     assert_eq!(
         snap.train.cars.iter().map(|c| c.pr).collect::<Vec<_>>(),
         [1, 2]
+    );
+    lock.release().await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn preferred_order_survives_restart_and_concurrent_edits() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    b.state_put("train.order.alpha", "4 2 7").await.unwrap();
+    assert_eq!(
+        train::preferred_order(&b, "alpha").await.unwrap(),
+        [4, 2, 7]
+    );
+    let held = LandLock::acquire(&b, "alpha", "other process", Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(
+        train::edit_order(&b, "alpha", train::OrderEdit::Remove(2))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        train::preferred_order(&b, "alpha").await.unwrap(),
+        [4, 2, 7]
+    );
+    held.release().await;
+    train::edit_order(&b, "alpha", train::OrderEdit::Move { pr: 7, before: 4 })
+        .await
+        .unwrap();
+    let restarted = bus(&h).await;
+    assert_eq!(
+        train::preferred_order(&restarted, "alpha").await.unwrap(),
+        [7, 4, 2]
+    );
+    train::edit_order(&restarted, "alpha", train::OrderEdit::Remove(4))
+        .await
+        .unwrap();
+    assert_eq!(train::preferred_order(&b, "alpha").await.unwrap(), [7, 2]);
+    let (first, second) = tokio::join!(
+        train::edit_order(&b, "alpha", train::OrderEdit::Set(vec![1])),
+        train::edit_order(&restarted, "alpha", train::OrderEdit::Set(vec![2])),
+    );
+    assert!(first.is_ok() || second.is_ok());
+    let after = train::preferred_order(&b, "alpha").await.unwrap();
+    assert!(after == [1] || after == [2]);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn preferred_order_prunes_only_confirmed_closed_prs() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    b.state_put("train.order.alpha", "1 2").await.unwrap();
+    let pr = |number, state: &str| {
+        serde_json::json!({"number":number,"state":state,"merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":"a".repeat(40),"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
+    };
+    let gh = FakeGh::default()
+        .on("pulls/1", &pr(1, "closed"))
+        .on("pulls/2", &pr(2, "open"));
+    let lock = LandLock::acquire(&b, "alpha", "prune", Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        train::prune_order(&gh, &s, &b, "alpha", &lock)
+            .await
+            .unwrap(),
+        [2]
+    );
+    lock.release().await;
+    assert_eq!(
+        train::preferred_order(&bus(&h).await, "alpha")
+            .await
+            .unwrap(),
+        [2]
+    );
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn preferred_ready_admission_skips_waiting_and_appends_late_ready() {
+    use crate::{bot::NoteState, candidates::Candidate};
+    struct Gate(bool);
+    impl train::Admission for Gate {
+        async fn approved(&self, c: &Candidate, _: &str) -> crate::Result<bool> {
+            Ok(c.number != 2 || self.0)
+        }
+    }
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let head = "a".repeat(40);
+    let candidate = |number| Candidate {
+        repo: "alpha".into(),
+        number,
+        head: head.clone(),
+        note: NoteState::Ready,
+        ready_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+        url: String::new(),
+    };
+    b.state_put("train.order.alpha", "2 4 9").await.unwrap();
+    let pr = |number| {
+        serde_json::json!({"number":number,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
+    };
+    let gh = FakeGh::default()
+        .on("pulls/2", &pr(2))
+        .on("pulls/3", &pr(3))
+        .on("pulls/4", &pr(4))
+        .on(
+            "git/ref/heads/main",
+            &serde_json::json!({"object":{"sha":"b".repeat(40)}}).to_string(),
+        );
+    let lock = LandLock::acquire(&b, "alpha", "order test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&b, "alpha").await.unwrap();
+    let mut candidates = vec![candidate(3), candidate(4), candidate(2)];
+    train::prioritize(
+        &mut candidates,
+        &train::preferred_order(&b, "alpha").await.unwrap(),
+    );
+    assert_eq!(
+        train::admit(
+            &gh,
+            &s,
+            &b,
+            "alpha",
+            &lock,
+            &mut snapshot,
+            &candidates,
+            &Gate(false),
+            false
+        )
+        .await
+        .unwrap(),
+        [4, 3]
+    );
+    lock.release().await;
+    let lock = LandLock::acquire(&b, "alpha", "restart", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&b, "alpha").await.unwrap();
+    train::prioritize(
+        &mut candidates,
+        &train::preferred_order(&b, "alpha").await.unwrap(),
+    );
+    assert_eq!(
+        train::admit(
+            &gh,
+            &s,
+            &b,
+            "alpha",
+            &lock,
+            &mut snapshot,
+            &candidates,
+            &Gate(true),
+            false
+        )
+        .await
+        .unwrap(),
+        [2]
+    );
+    assert_eq!(
+        snapshot.train.cars.iter().map(|c| c.pr).collect::<Vec<_>>(),
+        [4, 3, 2]
     );
     lock.release().await;
 }
