@@ -1,0 +1,377 @@
+# User guide
+
+For the owner and operators. For the architecture, read [how it works](how-it-works.md).
+
+## What hgl-ai is
+
+`hgl-ai` runs a team of coding agents (Claude Code, Codex, Antigravity) on one or
+more machines.
+
+- You set priorities, answer questions and cut releases.
+- Agents triage, implement, review and land changes.
+- GitHub is the record: issues, pull requests, reviews and merges.
+- A hub on one machine passes messages ("notes") between agents.
+- One program, `hgl-ai`, does everything: install, run, report.
+
+A **seat** is one agent position, such as `w1` or `r1`. It has a role and a model.
+
+## Install
+
+### What you need
+
+| Need | Notes |
+| --- | --- |
+| A hub host | Always on and reachable. Linux is the simplest. |
+| Client hosts | Where agents work and builds run. The hub host can be one. |
+| A private network | A tailnet, WireGuard or an SSH forward between hosts. |
+| Two GitHub identities | Yours, and a separate bot account for agents. |
+| `git` 2.43 or newer, `gh` | On every client. Sign `gh` in as the bot where agents run. |
+| Agent CLIs | `claude`, `codex` or `agy`, signed in by the user that runs the seats. |
+| `tmux` | Only for an interactive seat. |
+
+### Get the program
+
+```sh
+brew install hhenson/hgraph/hgl-ai
+```
+
+The package is for Apple Silicon Macs and Linux (x86_64, arm64). It needs the
+formula to be merged in the tap. At the time of writing that pull request
+(homebrew-hgraph#16) is still open. Until it merges, build from source with Rust
+1.89 or newer:
+
+```sh
+cargo install --locked --git https://github.com/hhenson/hgl-ai hgl-ai
+```
+
+On a Mac client, the program must also live where the service accounts can run
+it, not under your home directory.
+
+### Choose a shape
+
+| Shape | Good for | Read |
+| --- | --- | --- |
+| Solo: one Linux machine, one user | Trying it out. Agents can read everything you can. | [install.md](install.md#solo) |
+| Guarded server | Unattended agents; hub secrets kept from them. | [profiles](install-profiles.md#guarded-server-one-host) |
+| Several hosts and builders | More capacity or more platforms. | [profiles](install-profiles.md#multi-host-and-builders-clients) |
+
+The steps below are for the last two.
+
+### 1. Server, on the hub host
+
+```sh
+hgl-ai server install --listen <tailnet-address>
+```
+
+- This installs the hub and the coordinator, and the console once it is
+  [set up](#console).
+- They run as their own OS user (`hgl-ai`; `_hgl-ai` on a Mac).
+- Run it as yourself. It shows each root step and asks before running it.
+  `--print-root-steps` prints them instead.
+- It asks for the coordinator's GitHub token. See [credentials](install.md#credentials).
+- It prints the client command to use next.
+- Preview with `--dry-run`.
+
+A hub on a Mac works, but that machine must not sleep. Warnings and sleep handling
+are planned (#413, #414).
+
+### 2. One hub credential per client host
+
+The hub host already has one. For each other host, on the hub:
+
+```sh
+sudo -u hgl-ai env HOME=/var/lib/hgl-ai hgl-ai server user add build-1 --role seat
+```
+
+On a Mac hub, use `_hgl-ai` and `/Library/hgl-ai`. Copy the credential file it
+names to that host by a secret manager or by hand. Keep it mode 0600.
+A builder gets its own `--role builder` credential.
+
+### 3. Client, on each host
+
+Run this as yourself. `--host` is a short label, not a network name. On the hub
+host the credential is already at `~/.config/hgl-ai/hub.token`.
+
+**Linux**
+
+```sh
+hgl-ai client install --hub nats://<hub>:4222 --token-file <credential> --host build-1
+```
+
+This writes `config.toml`, installs the skill into each agent CLI, and starts the
+bridge and builder services. Add `--no-builder` for no builder, and `--linger` so
+services survive logout. A builder whose verdicts gate merges needs its own OS
+user ([Linux setup](install-profiles.md#linux-seat-host-and-builder)).
+
+**macOS**
+
+```sh
+hgl-ai client install --hub nats://<hub>:4222 --host mac-1 \
+  --token-file <seat-credential> --builder-token-file <builder-credential> \
+  --print-root-steps
+```
+
+Review the script, then run it, or repeat without `--print-root-steps` and
+confirm. Add `--no-builder` (and drop the builder credential) for seats only.
+Then, in the new seat account, sign in the agent CLIs, and `gh` as the bot:
+[macOS setup](install-profiles.md#macos-seat-host-and-builder).
+
+### Multi-user or single-user Mac
+
+| | Multi-user (available) | Single-user (planned, #412) |
+| --- | --- | --- |
+| Who runs agents | Separate non-admin accounts: seats and builder | Your own login |
+| Admin rights to install | Yes (`sudo`) | No |
+| Agent sign-ins | Separate, made once in each account | Separate, kept apart from your own |
+| Your keychain, SSH keys, `gh` login | Out of reach by account separation | To be held back by a sandbox |
+| Runs without you logged in | Yes | No |
+
+Both modes are meant to stay. Today `client install` on a Mac sets up
+multi-user. Seatbelt sandboxing of Mac seats and builds is planned (#411).
+Until then, account separation alone does not stop a process from opening things
+on the logged-in user's screen (#404).
+
+### 4. Seats
+
+On a multi-user Mac, run `seat` and `agent` commands in the seat account's shell,
+not your own ([how to open it](install-profiles.md#macos-seat-host-and-builder)).
+Your own login has a different `config.toml`, or none.
+
+```sh
+hgl-ai seat add controller --role controller --runtime codex --tier frontier --effort high --headless
+hgl-ai seat add w1 --role implementor --runtime codex --tier frontier --effort high
+hgl-ai seat add r1 --role reviewer --runtime claude --tier frontier --effort xhigh
+```
+
+- Roles: `controller`, `triage`, `architect`, `implementor`, `reviewer`. A
+  documentation role is planned (#420).
+- Give reviewers a different model family from implementors. Review needs it.
+- The bridge serves a new seat after a restart. On Linux, rerun `client install`;
+  it replaces the bridge without cutting running turns. On a Mac, see
+  [the restart command](install-profiles.md#macos-seat-host-and-builder).
+- Without `--headless` the controller is interactive:
+  `hgl-ai agent start controller`, then `hgl-ai agent attach controller`.
+  A headless controller wakes on notes, your answers and a timer.
+
+### 5. Point it at your repositories
+
+Set `[github] owner` and `repos` in `config.toml` for the hub's server user and
+for each client. On a multi-user Mac, each service account has its own file. The
+defaults name this fleet. See [configuration](design.md#3-configuration).
+
+Services read the file when they start, so restart them after editing it:
+
+| Where | Restart |
+| --- | --- |
+| Hub, Linux | `sudo systemctl restart hgl-ai-coord.service`, and `hgl-ai-console` and `hgl-ai-slack` if installed |
+| Hub, Mac | `sudo launchctl kickstart -k system/io.github.hhenson.hgl-ai.coord`, and `.console` and `.slack` if installed |
+| Client, Linux | Rerun `hgl-ai client install` |
+| Client, Mac | `sudo launchctl kickstart -k system/io.github.hhenson.hgl-ai.bridge`, and `.builder` if installed |
+
+On a Mac, `kickstart -k` stops running turns and builds, so pick a quiet moment.
+A `--same-user` hub uses user services instead
+([solo](install.md#solo)).
+
+Import each repository's build recipe on the hub. Only the hub's admin may do it:
+
+```sh
+hgl-ai build recipe import recipes/<repo>.toml
+```
+
+Run it as the server user with the admin hub credential
+(`HGL_AI_HUB_CREDENTIAL`). See [recipes](build.md#1-recipes).
+
+### 6. Check
+
+```sh
+hgl-ai doctor
+```
+
+Run it on every host. On a multi-user Mac, run it in the seat account's and the
+builder account's shells. See [doctor](#doctor).
+
+### Optional parts
+
+#### Console
+
+A private web page for status, questions, conversations and telemetry. It needs
+a stable HTTPS name and at least one sign-in provider (GitHub, Apple or Google),
+then passkeys. Follow [console setup](install-profiles.md#console-hub-host).
+
+#### Slack
+
+Private channels beside the console. Follow
+[Slack setup](install-profiles.md#slack-qa-design-and-status).
+
+#### Notifications
+
+Phone push (ntfy), Slack webhook or email for urgent questions. See
+[console setup](install-profiles.md#console-hub-host), step 6.
+
+#### Auto-land
+
+Lets the controller merge through a locked-down helper that holds your merge
+token. Agents never see the token. Follow
+[auto-land setup](install-profiles.md#auto-land-owner-setup). Without it, you
+approve and merge in GitHub.
+
+## Daily use
+
+Run the commands below on a client host. On a multi-user Mac, run them in the seat
+account's shell.
+
+### Console
+
+| Page | What you do there |
+| --- | --- |
+| Status | Read the latest reports. |
+| Questions | Answer what agents ask. Open ones first, by priority. |
+| Conversations | Start a topic or reply to one. |
+| Telemetry | Watch hosts and seats, tasks, pull requests, queue, backlog, landings, builds, usage. |
+
+Telemetry is read-only. Details: [owner channel](owner.md#3-telemetry).
+
+### Slack
+
+| Channel | Use |
+| --- | --- |
+| `#hgl-qa` | One message per question. Answer with its buttons, or reply in the thread. Mention the app to start a conversation. |
+| `#hgl-design` | Mention `@HGL AI` to start a design talk with the architect. Needs a seat named `architect`. Close it with the Close button. |
+| `#hgl-status` | Hourly digest from the bot. Replies there do nothing. |
+
+An answer or a close in Slack counts the same as one in the console. Formal
+approvals stay in the console. An alerts-only channel is planned (#42).
+
+### Questions and answers
+
+1. An agent asks. A question has a priority, context, options and a suggestion.
+2. `p1` blocks work now and notifies you at once. `p2` blocks soon and is batched
+   hourly. `p3` can wait and sends no notification of its own.
+3. You accept the suggestion, pick another option, reject, or write your own.
+4. The answer goes back to the agent that asked.
+5. If it decides something, the controller quotes your words on the GitHub issue,
+   with your handle and the date. Until then it is not a rule.
+
+You can also comment on GitHub. A comment with no agent tag is yours, and it
+decides.
+
+```sh
+hgl-ai thread list --open
+hgl-ai thread show <id>
+```
+
+### Status reports
+
+The controller posts a report every two hours and after notable events: what
+landed, what is in flight, what is blocked, and backlog changes. If the
+controller stops reading its inbox, the coordinator posts a warning report.
+
+```sh
+hgl-ai status list
+hgl-ai decision tail     # the controller's recent judgements and your rulings
+```
+
+### Hosts and builders
+
+```sh
+hgl-ai hosts             # live bridges: seats, models, running turn, free disk
+hgl-ai builder list      # builders: platform, state, busy slots, tool versions
+hgl-ai usage show        # subscription limits and reset times
+hgl-ai tree list --stale # old or closed task directories
+hgl-ai build list --failed
+```
+
+A host missing from `hosts` has no running bridge, or cannot reach the hub.
+
+Take a builder out of service with `hgl-ai builder drain <label>`; bring it back
+with `hgl-ai builder resume <label>`. To stop the whole fleet taking new work,
+ask the controller to set `drain` mode.
+
+### Doctor
+
+`hgl-ai doctor` checks configuration, hub, agent sign-ins, skills, services,
+credentials and disk. Each line is `ok`, `warn` or `FAIL`, usually with a fix.
+It exits non-zero when anything fails.
+
+Run it after an install, an upgrade, or any odd behaviour. On a system install,
+also run it as the server user.
+
+## The work cycle
+
+```mermaid
+flowchart LR
+    I[Issue] --> T[Triage] --> A[Assign] --> W[Implement] --> R[Ready]
+    R --> V[Review] --> L[Land] --> D[Deploy]
+    V -- findings --> W
+```
+
+| Step | Who | What you see |
+| --- | --- | --- |
+| Issue | You or an agent | A GitHub issue. |
+| Triage | Triage seat | Labels. `codex`: ready to take. `needs-owner`: waiting for you. `codex-blocked`: waiting for something else. `codex-priority`: goes first. |
+| Assignment | Triage or controller | A task class (simple, standard, complex) picks the seat. `codex-claimed` on the issue. |
+| Implementation | Implementor | A `codex/` branch and a pull request. |
+| Ready | Implementor | A `Ready` comment with the exact commit, and `codex-ready`. |
+| Review | Review bot, then a reviewer | A `tier-N` label and review comments. Findings come back as `Sent back`. |
+| Landing | Controller and the gate | The merge and a `Landed` comment. Wrapper pins are updated where needed. The task's directory is removed. |
+| Deploy | Controller | For `hgl-ai` itself only. See below. |
+
+What you decide: priorities, `needs-owner` questions, and release tags. On
+`hgl-ai`, the label `risk-high` on an issue or pull request demands the
+strictest review. Anyone may add it; only your removal clears it.
+
+If an agent cannot go on, you see a `Blocked` comment saying why. More:
+[how a seat works an issue](work.md).
+
+### Deploy
+
+A landed change to `hgl-ai` is not live yet. The controller installs the new
+program from the merge commit, keeps the old one, restarts services host by host
+(hub last) and runs `doctor` on each. A failed `doctor` restores the old program.
+Nothing deploys itself.
+
+## Releases
+
+Versions are `YEAR.MONTH.COUNT`, for example `2026.11.1`.
+
+1. A pull request sets the version ([how to get the next one](design.md#8-release)).
+2. After it lands, you push the tag. Tagging is your only step:
+
+```sh
+git fetch origin main
+git tag YEAR.MONTH.COUNT origin/main && git push origin YEAR.MONTH.COUNT
+```
+
+3. GitHub Actions builds, publishes the release and opens the Homebrew formula
+   pull request in the tap. Merge that for `brew` to see the version.
+
+Never run `gh release create` by hand. If a run fails, see
+[cut a release](install.md#cut-a-release).
+
+## Common problems
+
+| Problem | Likely cause | Fix |
+| --- | --- | --- |
+| `brew install` finds no `hgl-ai` | Formula not merged in the tap | Use `cargo install` above. |
+| Mac client install refuses the program's location | It is under your home directory | Install it in a shared directory, then rerun. |
+| Mac client reinstall fails at `launchctl bootstrap` | Reported in #372 (open) | Preview with `--print-root-steps`; see the issue. |
+| Command exits 10 | Hub unreachable | Check the network and hub service (`hgl-ai server status`). Retry. |
+| New seat does nothing | Bridge not restarted | Restart the bridge, see [Seats](#4-seats). |
+| `FAIL cli ...` | CLI missing or not signed in | `claude auth login`, `codex login`, or run `agy` once, as the seat user. |
+| A Mac CLI shows "not signed in" but works for you | Sign-in is only in a keychain | Give that account a file or environment sign-in, or do not use that runtime there. |
+| `warn skill ... outdated` | Program upgraded | Rerun `hgl-ai client install`. |
+| `FAIL codex profile` or `codex config` | Codex CLI cannot apply the turn's permissions | Update the CLI or fix its `config.toml`. |
+| Services stop at logout (Linux) | Lingering off | `loginctl enable-linger`. |
+| Assigned work does not start | Low disk, `drain` mode, or no such seat live | Check `hgl-ai hosts` and `hgl-ai state get mode`. The bridge tells the controller about low disk and drain. |
+| `blocked` note naming a task directory | Its branch diverged or has conflicting local changes | Sort out the named files; the notes are retried. |
+| `[bridge] Dead letter:` | A note failed five times | Fix the stated cause, then send it again. |
+| Seat switched model | Quota used up; fallback binding | `hgl-ai usage show`. It returns after the cooldown (1 h by default). |
+| Build reports `not-run` | Missing recipe, tool or SDK | Add the tool, set `[builder.sdk]`, or import the recipe. |
+| Landing exits 3 | A gate is not met yet, or `PARTIAL` | Read the message. Retry; for `PARTIAL`, run the same command to finish. |
+| Console refuses sign-in | You are not in `[console] users` | Add yourself, restart the console. |
+| Slack silent | Scopes, tokens or channel | Run `doctor` as the server user; see [Slack setup](install-profiles.md#slack-qa-design-and-status). |
+
+Known limits are open issues, for example local Linux builds failing on a
+read-only Cargo cache (#405) and a landing refused because the branch is behind
+(#324). The [roadmap](https://github.com/hhenson/hgl-ai/issues/422) lists what is
+coming.
