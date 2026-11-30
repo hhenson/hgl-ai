@@ -63,7 +63,7 @@ hgl-ai gh tap release VERSION           the Homebrew bottle flow
 
 Run `screen` commands with the owner's `screen-rules` NKey through
 `HGL_AI_HUB_CREDENTIAL`. Add and retire each record the change in
-`decisions.log`. See docs/install.md, Hub users, for the rule fields.
+`decisions.log`. See docs/install-profiles.md, Hub users, for the rule fields.
 
 Every `gh` command takes `--dry-run`. `--json` gives machine output. Exit 3: a
 gate is not met, or `PARTIAL` (merged, a step after it not done: run the same
