@@ -262,6 +262,15 @@ bridge records the class with the task and names it in the prompt (PROTO-21). A 
 to a seat for a higher class in one step, `hgl-ai gh sendback REPO PR HEAD --class C --to
 SEAT` (ROLE-15); no `assign` follows.
 
+Triage and the controller use `hgl-ai gh pick-worker REPO ISSUE` before an
+implementation assignment. Configure `[github.implementor_pool]` with an allowlist,
+exclusions and optional `prefer_balanced`. When enabled, routine issues prefer a
+balanced model and complex, tier-3 or risk-high issues prefer frontier. Otherwise pool order
+decides; if the preferred tier is unavailable, pool order is the fallback. Model
+tiers are matched to `[models]` by family and active model slug. The command reads
+live seats and registered trees, but reserves nothing: recheck availability before
+sending the assignment. An empty pool chooses none.
+
 When ROLE-11 requires a receipt, its reviewer is never of the author's family.
 A change a GPT model wrote needs a Neon or Carbon receipt in that case.
 

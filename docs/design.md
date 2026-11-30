@@ -151,6 +151,11 @@ queue_priority = ["hgl-compiler"]      # optional: these repositories first in t
 # note_authors = ["<fleet login>"]     # logins whose Ready/Approved/Sent back/Blocked/Landed comments
                                        # count; `owner` always does, nobody else (default: owner only)
 
+# [github.implementor_pool] (place after the other github keys)
+# seats = ["worker-a", "worker-b"]     # explicit allowlist, in fallback order
+# exclude = ["worker-b"]               # optional; exclusions always win
+# prefer_balanced = true               # default false
+
 # hgl_spec and hgl_core always go to the controller. List additional spec repos here.
 # spec_repos = ["another-spec"]
 

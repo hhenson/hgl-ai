@@ -16,7 +16,7 @@ pub use console::{
     AppleOAuth, Console, GithubOAuth, GoogleOAuth, Identity, Ids, LinkedEntry, Member, Notify,
     Person, SmtpTls, Unresolved, User,
 };
-pub use github::{Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
+pub use github::{ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -261,6 +261,9 @@ pub struct Github {
     /// (within `codex-priority`, then within `codex`); the rest follow.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queue_priority: Vec<String>,
+    /// Explicit allowlist and preferences for the read-only worker picker.
+    #[serde(default, skip_serializing_if = "ImplementorPool::is_default")]
+    pub implementor_pool: ImplementorPool,
     /// GraphQL allowance at or below which the coordinator writes `hold`.
     #[serde(
         default = "github::hold_below",
@@ -419,6 +422,7 @@ impl Default for Github {
             coord_seat: github::coord_seat(),
             coord_interval: github::coord_interval(),
             queue_priority: Vec::new(),
+            implementor_pool: ImplementorPool::default(),
             hold_below: github::hold_below(),
             spec_repos: Vec::new(),
             review_pools: BTreeMap::new(),

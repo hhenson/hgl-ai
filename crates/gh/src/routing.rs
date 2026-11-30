@@ -8,6 +8,7 @@ use hgl_ai_proto::{Family, HostRecord, Kind, Note, Role, Seat, TaskKey, TreeReco
 use serde::{Deserialize, Serialize};
 
 mod checks;
+pub mod worker;
 use crate::bot::{self, Comment, NoteState};
 use crate::exec::{self, Gh};
 use crate::lock::LandLock;
