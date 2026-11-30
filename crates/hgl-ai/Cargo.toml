@@ -10,6 +10,9 @@ license.workspace = true
 name = "hgl-ai"
 path = "src/main.rs"
 
+[features]
+integration-tests = []
+
 [dependencies]
 hgl-ai-proto.workspace = true
 hgl-ai-config.workspace = true

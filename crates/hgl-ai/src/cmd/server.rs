@@ -112,7 +112,11 @@ struct InstallArgs {
     console_listen: Option<String>,
     /// A console user: EMAIL=HANDLE, or a bare EMAIL with no handle yet (repeatable;
     /// needs --console-url).
-    #[arg(long = "console-user", value_name = "EMAIL=HANDLE")]
+    #[arg(
+        long = "console-user",
+        value_name = "EMAIL=HANDLE",
+        requires = "console_url"
+    )]
     console_users: Vec<String>,
     /// Enable lingering (`loginctl enable-linger`) so services survive logout.
     #[arg(long)]

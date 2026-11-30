@@ -516,7 +516,7 @@ fn systemctl(args: &[&str]) -> Cmd {
 /// `systemctl --user` for a query. Without `XDG_RUNTIME_DIR` and
 /// `DBUS_SESSION_BUS_ADDRESS` (a plain `sudo -u NAME`) it cannot find the user's manager:
 /// point it at `<runtime_root>/<uid>` when that exists.
-fn user_systemctl(sys: &dyn System, args: &[&str]) -> Cmd {
+pub(crate) fn user_systemctl(sys: &dyn System, args: &[&str]) -> Cmd {
     let cmd = systemctl(args);
     let dir = sys
         .env()
