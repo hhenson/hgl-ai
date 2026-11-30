@@ -2315,19 +2315,27 @@ async fn merge_step<G: Gh>(
     }
     let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
     let target = exec::MergeRequest::new(&s.full(repo), number, head)?;
-    let (submission, approval_id) =
-        match merge::approved_request(gh, &target, main, bus, lock).await {
-            Ok(a) => a,
-            // Stopped before it was sent: a fresh intent has no request in, and goes; one found
-            // there is kept as it was.
-            Err(Error::Held { until, .. }) => {
-                if begun.fresh {
-                    change(&Change::Delete).await?;
-                }
-                return held(&until);
+    let (submission, approval_id) = match merge::approved_request(
+        gh,
+        &target,
+        main,
+        bus,
+        lock,
+        (opts.by == Lander::Coordinator).then_some((s, repo)),
+    )
+    .await
+    {
+        Ok(a) => a,
+        // Stopped before it was sent: a fresh intent has no request in, and goes; one found
+        // there is kept as it was.
+        Err(Error::Held { until, .. }) => {
+            if begun.fresh {
+                change(&Change::Delete).await?;
             }
-            Err(e) => return Err(e),
-        };
+            return held(&until);
+        }
+        Err(e) => return Err(e),
+    };
     let merge::Submission { asked, mut failure } = submission;
     let first = match &asked {
         merge::Asked::Done(m) => m.clone(),

@@ -208,6 +208,18 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
         assert_eq!(posts(&changed, "merge-async"), 0);
         assert!(!crate::intent::record_exists(&b, "alpha", 7).await.unwrap());
     }
+    // The label can also change after the first check, while approval is prepared.
+    let changed_late = github(
+        FakeGh::default()
+            .once("issues/7/labels?per_page=100", "[]")
+            .on("issues/7/labels?per_page=100", r#"[{"name":"hold"}]"#),
+        &open,
+    );
+    let _ = land_front(&changed_late, &s, &owner, &target)
+        .await
+        .unwrap();
+    assert_eq!(posts(&changed_late, "merge-async"), 0);
+    assert!(!crate::intent::record_exists(&b, "alpha", 7).await.unwrap());
 
     // The receiving process checks queue identity under its own lease.
     let lock = LandLock::acquire(&b, "alpha", "competing turn", Duration::ZERO)
@@ -413,6 +425,8 @@ async fn front_polls_queued_merges_and_retires_the_intent() {
                 .once("api repos/hhenson/alpha/pulls/7", &open)
                 .once("api repos/hhenson/alpha/pulls/7", &open)
                 .once("api repos/hhenson/alpha/pulls/7", &open)
+                .once("api repos/hhenson/alpha/pulls/7", &open)
+                .once("api repos/hhenson/alpha/pulls/7", &open)
                 .once("api repos/hhenson/alpha/pulls/7", &open);
             &merged
         } else {
@@ -575,6 +589,8 @@ async fn interrupted_front_requests_the_new_recipe_once_and_lands() {
         FakeGh::default()
             .on("merge-async --input", MERGED_ASYNC)
             .on("-X POST", "{}")
+            .once("api repos/hhenson/alpha/pulls/7", &open)
+            .once("api repos/hhenson/alpha/pulls/7", &open)
             .once("api repos/hhenson/alpha/pulls/7", &open)
             .once("api repos/hhenson/alpha/pulls/7", &open)
             .once("api repos/hhenson/alpha/pulls/7", &open)
