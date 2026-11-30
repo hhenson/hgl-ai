@@ -19,7 +19,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::cache::{Cache, Lease};
 use crate::driver::{self, Meta, Options};
-use crate::exec::{Cancel, Checkout, Executor, Prep, Probe, Workspace, ssh};
+use crate::exec::{Cancel, CargoPaths, Checkout, Executor, Prep, Probe, Workspace, ssh};
 use crate::store;
 
 /// Added to a gate build's step time limits to bound its `running` verdict.
@@ -919,10 +919,6 @@ async fn run_job(
                 }
             }
         }
-        let mut env = driver::build_env(&job.id, &ws);
-        if let Some(lease) = &lease {
-            env.push(("CARGO_BUILD_BUILD_DIR".into(), lease.path.clone()));
-        }
         let opts = Options {
             only: job.steps.clone(),
             keep_going: job.keep_going,
@@ -933,7 +929,10 @@ async fn run_job(
             } else {
                 driver::Trigger::Full
             },
-            env,
+            env: driver::build_env(&job.id, &ws),
+            cargo: lease
+                .as_ref()
+                .map(|lease| CargoPaths::BuilderLease((&lease.path).into())),
             log_dir: log_dir.clone(),
         };
         let (ex, w, recipe, m, c) = (

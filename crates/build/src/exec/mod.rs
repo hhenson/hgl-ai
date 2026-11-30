@@ -119,8 +119,8 @@ pub enum Prep {
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {
-    /// Cache lease assigned by the builder, before recipe environment overrides.
-    pub cargo_slot: Option<PathBuf>,
+    /// Cargo paths assigned by the supervisor.
+    pub cargo: Option<CargoPaths>,
     pub name: String,
     pub script: String,
     /// Relative to the checkout.
@@ -130,6 +130,30 @@ pub struct StepSpec {
     pub time: Duration,
     /// A per-process address-space limit where the cap uses one (off for sanitizers).
     pub address_limit: bool,
+}
+
+/// Writable Cargo paths come from the task or the builder's cache lease.
+#[derive(Debug, Clone)]
+pub enum CargoPaths {
+    Task { home: PathBuf, build: PathBuf },
+    BuilderLease(PathBuf),
+}
+
+impl CargoPaths {
+    pub(crate) fn environment(&self) -> Vec<(String, String)> {
+        match self {
+            Self::Task { home, build } => vec![
+                ("CARGO_HOME".into(), home.display().to_string()),
+                (
+                    "CARGO_BUILD_BUILD_DIR".into(),
+                    build.join("intermediates").display().to_string(),
+                ),
+            ],
+            Self::BuilderLease(slot) => {
+                vec![("CARGO_BUILD_BUILD_DIR".into(), slot.display().to_string())]
+            }
+        }
+    }
 }
 
 /// How a step ended.
