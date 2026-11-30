@@ -8,6 +8,7 @@ use hgl_ai_proto::{Family, HostRecord, Kind, Note, Role, Seat, TaskKey, TreeReco
 use serde::{Deserialize, Serialize};
 
 mod checks;
+mod events;
 mod watchdog;
 pub mod worker;
 use crate::bot::{self, Comment, NoteState};
@@ -1557,15 +1558,21 @@ async fn execute<G: Gh>(
                 || crate::precheck::sensitive(branch)
                 || !automatic(s, repo)
             {
-                return deliver(bus, lease, item.seq, None, forward(fallback, item)).await;
+                let note = forward(fallback, item);
+                record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
+                return deliver(bus, lease, item.seq, None, note).await;
             }
             let trees = bus.trees().await?;
             let issue = state::pr_task(&trees, repo, branch, *pr);
             let Some(owner) = state::current_implementor(&trees, repo, issue) else {
-                return deliver(bus, lease, item.seq, None, forward(fallback, item)).await;
+                let note = forward(fallback, item);
+                record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
+                return deliver(bus, lease, item.seq, None, note).await;
             };
             let Some(receipt) = state::routed_receipt(&s.owner, n) else {
-                return deliver(bus, lease, item.seq, None, forward(fallback, item)).await;
+                let note = forward(fallback, item);
+                record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
+                return deliver(bus, lease, item.seq, None, note).await;
             };
             let findings = format!(
                 "Review findings from {} ({} {}).\n\n{}\n\nLimitations: {}",
@@ -1587,13 +1594,26 @@ async fn execute<G: Gh>(
             sendback.repo = Some(repo.to_owned());
             sendback.branch = Some(branch.to_string());
             let posting = if check_note(&sendback).is_ok() {
-                comment(gh, s, lease, item, *pr, branch, &sendback.body).await?
+                comment(gh, s, bus, lease, item, *pr, branch, &sendback).await?
             } else {
                 Posting::Refused
             };
             match posting {
                 // The push answers the findings: the receipt is superseded, as above.
                 Posting::Moved(to) => {
+                    events::record(
+                        bus,
+                        lease,
+                        s,
+                        item,
+                        repo,
+                        *pr,
+                        "receipt-superseded",
+                        "superseded",
+                        None,
+                        "head changed",
+                    )
+                    .await?;
                     return Ok((Some(superseded_line(n, *pr, &to)), None));
                 }
                 Posting::Posted => {
@@ -1623,18 +1643,144 @@ async fn execute<G: Gh>(
             if automatic(s, repo) {
                 let current = crate::gate::fetch_pr(gh, s, repo, *pr).await?;
                 if moved_on(&current, head, branch.as_deref()) {
+                    events::record(
+                        bus,
+                        lease,
+                        s,
+                        item,
+                        repo,
+                        *pr,
+                        "superseded",
+                        "superseded",
+                        None,
+                        "head changed",
+                    )
+                    .await?;
                     return Ok((Some(superseded_line(n, *pr, &current.head)), None));
                 }
             }
             let note = forward_ready(&s.controller, item, None);
+            record_note(bus, lease, s, item, *pr, &note, "superseded-forward").await?;
             return deliver(bus, lease, item.seq, pending.delivered_line(&note), note).await;
         }
-        Action::Candidate { .. } | Action::AlreadyRouted => return Ok((line, None)),
+        Action::Candidate { pr } => {
+            events::record(
+                bus,
+                lease,
+                s,
+                item,
+                repo,
+                *pr,
+                "receipt-clean",
+                "candidate",
+                None,
+                "clean receipt",
+            )
+            .await?;
+            return Ok((line, None));
+        }
+        Action::AlreadyRouted => return Ok((line, None)),
     };
     if note.kind == Kind::Ready {
         line = pending.delivered_line(&note);
     }
+    let (pr, rule) = match &pending.action {
+        Action::Review { pr, .. } => (*pr, "ready-review"),
+        Action::Forward { ready: Some(r), .. } => (r.pr, "ready-escalation"),
+        Action::RejectReceipt { .. } => (n.issue, "receipt-rejected"),
+        Action::Sendback { pr, .. } if note.kind == Kind::Sendback => (*pr, "receipt-findings"),
+        Action::Sendback { pr, .. } => (*pr, "receipt-forward"),
+        _ => (n.issue, "forward"),
+    };
+    if let Action::Forward {
+        ready: Some(handoff),
+        ..
+    } = &pending.action
+    {
+        record_handoff(bus, lease, s, item, handoff, &note).await?;
+    } else {
+        record_note(bus, lease, s, item, pr, &note, rule).await?;
+    }
     deliver(bus, lease, item.seq, line, note).await
+}
+
+async fn record_handoff(
+    bus: &Bus,
+    lease: &LandLock,
+    s: &Settings,
+    item: &StreamNote,
+    handoff: &ReadyHandoff,
+    note: &Note,
+) -> Result<()> {
+    let rule = match handoff.reason {
+        ReadyReason::RiskHigh => "ready-risk-high",
+        ReadyReason::ReviewedTwice => "ready-reviewed-twice",
+        ReadyReason::AtCapacity => "ready-at-capacity",
+        ReadyReason::PriorReviewerFull => "ready-prior-reviewer-full",
+        ReadyReason::NoReviewer => "ready-no-reviewer",
+        ReadyReason::NoAutomaticRoute => "ready-no-automatic-route",
+        ReadyReason::PrecheckSnapshotChanged => "ready-precheck-snapshot-changed",
+    };
+    let repo = item.note.repo.as_deref().unwrap_or("");
+    events::record(
+        bus,
+        lease,
+        s,
+        item,
+        repo,
+        handoff.pr,
+        rule,
+        "escalate",
+        Some(note.recipient.as_str()),
+        &handoff.detail(),
+    )
+    .await
+}
+
+async fn record_note(
+    bus: &Bus,
+    lease: &LandLock,
+    s: &Settings,
+    item: &StreamNote,
+    pr: u64,
+    note: &Note,
+    rule: &str,
+) -> Result<()> {
+    let raw = item.note.repo.as_deref().unwrap_or("");
+    let repo = if item.note.kind == Kind::Receipt {
+        state::receipt_repo(&s.owner, raw).unwrap_or_default()
+    } else {
+        raw
+    };
+    let action = match rule {
+        "receipt-rejected" => "rejected_receipt",
+        "ready-escalation" => "escalate",
+        "ready-review" => "review",
+        "receipt-findings" | "precheck-sendback" => "sendback",
+        _ => "forward",
+    };
+    let reason = match rule {
+        "ready-review" => "eligible reviewer selected by preference and load",
+        "receipt-findings" => "first review findings",
+        "receipt-rejected" => "receipt format or identity did not match",
+        "precheck-sendback" => "active pre-check findings",
+        "receipt-forward" => "sendback could not be routed automatically",
+        "superseded-forward" => "supersession could not be confirmed",
+        _ => "controller handles this note",
+    };
+    events::record(
+        bus,
+        lease,
+        s,
+        item,
+        repo,
+        pr,
+        rule,
+        action,
+        Some(note.recipient.as_str()),
+        reason,
+    )
+    .await
 }
 
 fn ready_identity(note: &Note) -> Option<(Option<&str>, &str)> {
@@ -1791,20 +1937,22 @@ fn routed_note(to: &Seat, source: &Note, kind: Kind, issue: u64, body: String) -
     note
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn comment<G: Gh>(
     gh: &G,
     s: &Settings,
+    bus: &Bus,
     lease: &LandLock,
     item: &StreamNote,
     pr: u64,
     branch: &str,
-    body: &str,
+    note: &Note,
 ) -> Result<Posting> {
     let repo = state::receipt_repo(&s.owner, item.note.repo.as_deref().unwrap_or(""))?;
     let head = item.note.head.as_deref().expect("sendback has a head");
     let path = format!("repos/{}/issues/{pr}/comments", s.full(repo));
     let marker = format!("<!-- hgl-ai coordinator sendback {head} {} -->", item.seq);
-    let posted = format!("{body}\n{marker}\n");
+    let posted = format!("{}\n{marker}\n", note.body);
     if posted.len() > 65_536 {
         return Ok(Posting::Refused);
     }
@@ -1837,6 +1985,7 @@ async fn comment<G: Gh>(
     {
         return Ok(Posting::Refused);
     }
+    record_note(bus, lease, s, item, pr, note, "receipt-findings").await?;
     if already_posted {
         return Ok(Posting::Posted);
     }

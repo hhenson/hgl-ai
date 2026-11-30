@@ -268,7 +268,12 @@ async fn jetstream_of(cfg: &Config) -> Result<async_nats::jetstream::Context, St
 }
 
 /// Every stream `doctor` looks for, and every bucket.
-const STREAMS: [&str; 3] = [STREAM_NOTES, STREAM_OWNER, STREAM_USAGE];
+const STREAMS: [&str; 4] = [
+    STREAM_NOTES,
+    STREAM_OWNER,
+    STREAM_USAGE,
+    hgl_ai_proto::STREAM_ROUTING,
+];
 const BUCKETS: [&str; 15] = [
     KV_STATE,
     KV_HOSTS,

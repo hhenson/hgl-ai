@@ -336,6 +336,46 @@ impl Bus {
             .await
     }
 
+    /// Publish a bounded routing decision with an idempotent message id.
+    pub async fn publish_routing(
+        &self,
+        subject: &str,
+        payload: &[u8],
+        id: &str,
+    ) -> Result<SendReceipt> {
+        let parts: Vec<_> = subject.split('.').collect();
+        if parts.len() != 5
+            || parts[..3] != ["hgl", "routing", "event"]
+            || parts[3].is_empty()
+            || !parts[3]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-=".contains(&b))
+            || parts[4].parse::<u64>().is_err()
+            || payload.len() > crate::MAX_VALUE_BYTES
+        {
+            return Err(BusError::Nats("invalid routing event".into()));
+        }
+        let ack = self
+            .guarded(subject, async {
+                self.js
+                    .send_publish(
+                        subject.to_string(),
+                        Publish::build()
+                            .payload(payload.to_vec().into())
+                            .message_id(id),
+                    )
+                    .await
+                    .map_err(|e| publish_error(subject, e))?
+                    .await
+                    .map_err(|e| publish_error(subject, e))
+            })
+            .await?;
+        Ok(SendReceipt {
+            seq: ack.sequence,
+            duplicate: ack.duplicate,
+        })
+    }
+
     /// Publish an owner event once on a subject unique to its source reply or action.
     /// Returns false if the subject has already been used, even after the dedup window.
     pub async fn publish_slack_event(&self, subject: &str, payload: &[u8]) -> Result<bool> {
@@ -448,6 +488,65 @@ impl Bus {
     ) -> Result<Vec<StreamMsg>> {
         self.history_filtered(stream, vec![filter.into()], since, max)
             .await
+    }
+
+    /// Find a retained routing event by ID, irrespective of its age.
+    pub async fn routing_find(
+        &self,
+        id: &str,
+    ) -> Result<Option<hgl_ai_proto::routing::RoutingEvent>> {
+        let mut found = None;
+        self.scan_history(
+            hgl_ai_proto::STREAM_ROUTING,
+            vec![format!("{}.>", hgl_ai_proto::ROUTING_PREFIX)],
+            chrono::DateTime::UNIX_EPOCH,
+            |message| {
+                if let Ok(event) =
+                    serde_json::from_slice::<hgl_ai_proto::routing::RoutingEvent>(&message.payload)
+                    && event.id == id
+                {
+                    found = Some(event);
+                    return false;
+                }
+                true
+            },
+        )
+        .await?;
+        Ok(found)
+    }
+
+    /// Find the last decision for a source note, including across replanned tasks.
+    pub async fn routing_last(
+        &self,
+        trigger: u64,
+    ) -> Result<Option<hgl_ai_proto::routing::RoutingEvent>> {
+        let notes = self
+            .js
+            .get_stream_no_info(STREAM_NOTES)
+            .await
+            .map_err(|e| nats("opening the notes stream", e))?;
+        let since = self
+            .stream_raw(STREAM_NOTES, &notes, trigger, None)
+            .await?
+            .map(|message| raw_time(&message))
+            .unwrap_or(chrono::DateTime::UNIX_EPOCH);
+        let mut last = None;
+        self.scan_history(
+            hgl_ai_proto::STREAM_ROUTING,
+            vec![format!("{}.>", hgl_ai_proto::ROUTING_PREFIX)],
+            since,
+            |message| {
+                if let Ok(event) =
+                    serde_json::from_slice::<hgl_ai_proto::routing::RoutingEvent>(&message.payload)
+                    && event.trigger == trigger
+                {
+                    last = Some(event);
+                }
+                true
+            },
+        )
+        .await?;
+        Ok(last)
     }
 
     /// Read a stream's history across subject filters, in stream sequence order.
