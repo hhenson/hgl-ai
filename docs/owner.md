@@ -26,7 +26,8 @@ GitHub stays the record (PROTO-1).
   as an `answer` note; follow-ups stay in the same thread. A question is open until
   answered or withdrawn.
 - **OWN-3 — Conversations.** The owner starts a thread with a short description and
-  a message; the controller replies in it. Either side may continue it. Threads are
+  a message. The controller replies to ordinary conversations and the architect
+  replies to design conversations. Either side may continue it. Threads are
   found by description, issue, state and date.
 - **OWN-4 — Decisions reach the record.** An answer or a conversation message that
   decides something is posted by the controller, once, on the owning issue, quoting
@@ -96,7 +97,7 @@ GitHub stays the record (PROTO-1).
 HPH, 2026-11-28: "Slack is a first class communication channel, so if I close a conversation in the slack channel it is the same as if i close it in the web ui."
 HPH, 2026-11-28: "I should also be able to see an switch between the channels"
 
-The adapter posts each question and conversation in the private `#hgl-qa` channel,
+The adapter posts each question and controller conversation in the private `#hgl-qa` channel,
 including threads already in `HGL_OWNER` on first activation. Console messages and
 agent follow-ups appear in the Slack thread. The root shows the thread ID and
 clips long posts at Slack's limits.
@@ -114,7 +115,7 @@ same `HGL_OWNER` events drive both surfaces. Answering, closing or withdrawing
 edits the Slack root with the new state and removes its buttons.
 
 Socket Mode accepts actions only from the configured owner account, workspace
-and private channel. It stores the event with the configured owner handle before
+and configured private Q&A or design channel. It stores the event with the configured owner handle before
 acknowledging Slack. The subject keys each event by its Slack message or action
 timestamp. Native Slack replies stay in their original thread.
 
@@ -123,6 +124,15 @@ Posts and state edits carry the source event ID. After a lost response the
 adapter waits before checking Slack for its own matching message. Recovery
 uses Slack's visible message history. The initial replay is paced and retries
 honour Slack's rate limits.
+
+### Slack design conversations (#363)
+
+Mention `@HGL AI` in private `#hgl-design` to open a conversation with the
+`architect` seat. Put the topic on the first line and the opening message below
+it, or use a single line for both. Continue in the Slack thread or follow the
+bot’s link to the same conversation in the console. The Close button on the
+bot’s reply closes it on both surfaces. Formal approvals stay in the console,
+and decisions belong on the owning GitHub issue (OWN-4).
 
 ### Slack status (#42)
 
