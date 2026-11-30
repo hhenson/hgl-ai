@@ -98,6 +98,7 @@ impl<B: BusApi> Bridge<B> {
             seats,
             memcap_gb: self.cfg.limits.memcap_gb,
             work_root_free_gb: self.free_gb().unwrap_or(0),
+            min_free_gb: Some(self.cfg.limits.min_free_gb),
             updated_at: hgl_ai_proto::utc_now_stamp(),
             accounts_capable: true,
         };

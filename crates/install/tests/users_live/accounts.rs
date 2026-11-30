@@ -781,6 +781,7 @@ async fn doctor_boundary_fails_on_one_account_and_passes_on_accounts() {
             seats: Vec::new(),
             memcap_gb: 1,
             work_root_free_gb: 1,
+            min_free_gb: None,
             updated_at: hgl_ai_proto::utc_now_stamp(),
             bridge: None,
             accounts_capable,

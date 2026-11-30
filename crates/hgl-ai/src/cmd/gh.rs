@@ -586,6 +586,7 @@ async fn run_coordinator(
     once: bool,
     interval: Option<Duration>,
 ) -> anyhow::Result<i32> {
+    use hgl_ai_gh::disk_watch;
     use hgl_ai_gh::tasks::inbox_watch;
 
     let cfg = ctx.load_config()?;
@@ -593,7 +594,11 @@ async fn run_coordinator(
     let controller = cfg.controller()?;
     let sender = Seat::new(cfg.github.coord_seat.clone())?;
     let threshold = cfg.controller_inbox_overdue();
+    let min_free_gb = cfg.limits.min_free_gb;
     if once {
+        if let Err(e) = disk_watch::check(&bus, &sender, min_free_gb).await {
+            tracing::warn!("disk watch: {e}");
+        }
         let checked = inbox_watch::check(&bus, &controller, &sender, threshold).await;
         let args = Args {
             cmd: Box::new(Cmd::Coord { cmd: mode }),
@@ -619,6 +624,7 @@ async fn run_coordinator(
     tokio::select! {
         r = github => r,
         () = inbox_watch::run(&bus, &controller, &sender, threshold) => Ok(EXIT_OK),
+        () = disk_watch::run(&bus, &sender, min_free_gb) => Ok(EXIT_OK),
     }
 }
 

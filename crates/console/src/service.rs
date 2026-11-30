@@ -64,6 +64,33 @@ pub fn on_new_question(app: &App, t: &Thread) -> Option<Notification> {
     }
 }
 
+/// What to tell the owner about a status report: the coordinator's `low` and `critical`
+/// disk reports (hgl-ai#538) go to the notification channels (`#hgl-alerts`) at once.
+pub fn on_status(app: &App, payload: &[u8]) -> Option<Notification> {
+    let level = owner::disk_alert(payload)?;
+    let s: owner::Status = serde_json::from_slice(payload).ok()?;
+    if s.sender.as_str() != app.cfg.github.coord_seat {
+        return None;
+    }
+    let priority = match level {
+        owner::DiskAlert::Critical => NPriority::Urgent,
+        owner::DiskAlert::Low => NPriority::High,
+        owner::DiskAlert::Clear => return None,
+    };
+    // The title stops at the first sentence: bounded, one line.
+    let first = s.body.split(". ").next().unwrap_or_default();
+    let title: String = first
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    Some(Notification {
+        title,
+        priority,
+        link: format!("{}/", app.auth.origin()),
+    })
+}
+
 /// The hourly notification of the `p2` questions that came in, if any.
 pub fn p2_batch(app: &App) -> Option<Notification> {
     let pending = app.pending_p2.lock().expect("pending").clone();
@@ -251,7 +278,13 @@ pub async fn fold_batch(
                 }
                 m.ack().await?;
             }
-            Ok(Applied::Status) => m.ack().await?,
+            Ok(Applied::Status) => {
+                // At most once: the report itself stays in the console.
+                if let Some(n) = on_status(app, &m.payload) {
+                    notify(app, n).await;
+                }
+                m.ack().await?;
+            }
             Ok(Applied::Skipped(why)) => {
                 tracing::warn!(seq = m.seq, subject = %m.subject, "not folded: {why}");
                 m.ack().await?;
@@ -1242,6 +1275,42 @@ pub(crate) mod tests {
         on_new_question(&up, &q("q-00000003", Priority::P2));
         assert!(p2_round(&up, None).await);
         assert!(p2_batch(&up).is_none());
+    }
+
+    #[test]
+    fn disk_reports_from_the_coordinator_notify() {
+        let d = tempfile::tempdir().unwrap();
+        let a = app(d.path());
+        let coord = Seat::new(a.cfg.github.coord_seat.clone()).unwrap();
+        let report = |sender: &Seat, level: &str, body: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "v": 1, "sender": sender, "at": "20261130T120000Z", "body": body,
+                "disk_alert": level,
+            }))
+            .unwrap()
+        };
+        let n = on_status(
+            &a,
+            &report(&coord, "critical", "Disk critical on hub: 150 GB free under work_root, below min_free_gb 200; more. Largest trees: x."),
+        )
+        .unwrap();
+        assert_eq!(
+            n.title,
+            "Disk critical on hub: 150 GB free under work_root, below min_free_gb 200; more"
+        );
+        assert!(matches!(n.priority, NPriority::Urgent));
+        assert_eq!(n.link, "https://console.example.com/");
+        let n = on_status(&a, &report(&coord, "low", "Disk low\u{1b} on hub")).unwrap();
+        assert!(matches!(n.priority, NPriority::High));
+        assert!(!n.title.contains('\u{1b}'));
+        assert!(on_status(&a, &report(&coord, "clear", "Disk clear on hub")).is_none());
+        // Only the coordinator's reports, and only marked ones.
+        assert!(on_status(&a, &report(&a.controller, "critical", "Disk critical")).is_none());
+        let plain = serde_json::to_vec(&serde_json::json!({
+            "v": 1, "sender": coord, "at": "20261130T120000Z", "body": "Disk critical",
+        }))
+        .unwrap();
+        assert!(on_status(&a, &plain).is_none());
     }
 
     #[test]
