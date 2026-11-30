@@ -177,6 +177,26 @@ pub struct Left {
     pub pr: u64,
     pub why: String,
     pub at: String,
+    /// A departed built car must return to its original head before readmission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_head: Option<String>,
+}
+
+impl Left {
+    fn from_car(car: &Car, why: &str, at: String) -> Self {
+        let built = car.head != car.own
+            || car.ahead.is_some()
+            || car.merge.is_some()
+            || car.rebuild
+            || car.unproven
+            || !car.tool_merges.is_empty();
+        Self {
+            pr: car.pr,
+            why: why.into(),
+            at,
+            restore_head: built.then(|| car.own.clone()),
+        }
+    }
 }
 
 /// The state and the exact revision from which it was read.
@@ -520,7 +540,13 @@ async fn position_is_current<G: crate::exec::Gh>(
 fn ready_after_departure(left: &[Left], candidate: &crate::candidates::Candidate) -> bool {
     left.iter()
         .filter(|left| left.pr == candidate.number)
-        .all(|left| crate::table::parse_time(&left.at).is_some_and(|at| candidate.ready_at > at))
+        .all(|left| {
+            crate::table::parse_time(&left.at).is_some_and(|at| candidate.ready_at > at)
+                && left
+                    .restore_head
+                    .as_deref()
+                    .is_none_or(|head| head == candidate.head)
+        })
 }
 
 async fn same_repo_pr<G: crate::exec::Gh>(
@@ -601,6 +627,10 @@ pub async fn admit<G: crate::exec::Gh, A: Admission>(
         if dry_run {
             dry_run_tail = Some(&candidate.head);
         } else {
+            snapshot
+                .train
+                .left
+                .retain(|left| left.pr != candidate.number || left.restore_head.is_none());
             snapshot.train.cars.push(Car {
                 pr: candidate.number,
                 own: candidate.head.clone(),
@@ -1574,11 +1604,11 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
     for following in &mut snapshot.train.cars[index..] {
         following.rebuild = true;
     }
-    snapshot.train.left.push(Left {
-        pr: car.pr,
-        why: "gate blocked".into(),
-        at: hgl_ai_proto::utc_now_stamp(),
-    });
+    snapshot.train.left.push(Left::from_car(
+        &car,
+        "gate blocked",
+        hgl_ai_proto::utc_now_stamp(),
+    ));
     snapshot.train.pending = None;
     write(bus, repo, lock, snapshot).await?;
     Ok(())
@@ -1703,11 +1733,11 @@ pub async fn retire_inactive<G: crate::exec::Gh>(
             following.rebuild = true;
         }
     }
-    snapshot.train.left.push(Left {
-        pr: car.pr,
-        why: state.to_string(),
-        at: hgl_ai_proto::utc_now_stamp(),
-    });
+    let mut departure = Left::from_car(&car, state, hgl_ai_proto::utc_now_stamp());
+    if state == "merged" {
+        departure.restore_head = None;
+    }
+    snapshot.train.left.push(departure);
     snapshot.train.pending = None;
     write(bus, repo, lock, snapshot).await?;
     Ok(())
@@ -1782,11 +1812,10 @@ async fn leave_without_comment(
     for following in &mut snapshot.train.cars[index..] {
         following.rebuild = true;
     }
-    snapshot.train.left.push(Left {
-        pr: car.pr,
-        why: reason.into(),
-        at: hgl_ai_proto::utc_now_stamp(),
-    });
+    snapshot
+        .train
+        .left
+        .push(Left::from_car(&car, reason, hgl_ai_proto::utc_now_stamp()));
     snapshot.train.pending = None;
     write(bus, repo, lock, snapshot).await?;
     Ok(())
@@ -1891,11 +1920,10 @@ pub async fn retire_moved<G: crate::exec::Gh>(
     for following in &mut snapshot.train.cars[index..] {
         following.rebuild = true;
     }
-    snapshot.train.left.push(Left {
-        pr: car.pr,
-        why: "head changed".into(),
-        at: car.ready_at,
-    });
+    snapshot
+        .train
+        .left
+        .push(Left::from_car(&car, "head changed", car.ready_at.clone()));
     snapshot.train.pending = None;
     write(bus, repo, lock, snapshot).await?;
     Ok(())
@@ -2082,11 +2110,11 @@ async fn finish_merge_departure<G: crate::exec::Gh>(
             following.rebuild = true;
         }
     }
-    snapshot.train.left.push(Left {
-        pr: car.pr,
-        why: reason,
-        at: car.ready_at,
-    });
+    let mut departure = Left::from_car(&car, &reason, car.ready_at.clone());
+    if reason == "merged" {
+        departure.restore_head = None;
+    }
+    snapshot.train.left.push(departure);
     snapshot.train.pending = None;
     write(bus, repo, lock, snapshot).await
 }
@@ -2514,7 +2542,38 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             Ok(Some(_)) => {
                 if !dry_run {
                     check_removal(bus, repo, car.pr, lock).await?;
+                    let can_reset = if car.head != car.own && !car.unproven {
+                        match history::reset_proven_with_token(
+                            url,
+                            &car.own,
+                            &car.head,
+                            &car.tool_merges,
+                            gh.git_read_token(),
+                        )
+                        .await
+                        {
+                            Ok(proven) => proven,
+                            Err(_) => {
+                                lines.push(format!("#{}: waiting for reset provenance", car.pr));
+                                break;
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if can_reset {
+                        snapshot.train.cars[index].rebuild = true;
+                        write(bus, repo, lock, snapshot).await?;
+                        rebuild_reset(gh, settings, bus, repo, lock, snapshot, index, url).await?;
+                        lines.push(format!("#{}: restoring excluded car", car.pr));
+                        break;
+                    }
                     snapshot.train.cars.remove(index);
+                    let departure =
+                        Left::from_car(&car, "automatic landing excluded", car.ready_at.clone());
+                    if departure.restore_head.is_some() {
+                        snapshot.train.left.push(departure);
+                    }
                     for following in &mut snapshot.train.cars[index..] {
                         following.rebuild = true;
                     }
@@ -3217,15 +3276,15 @@ pub async fn drop_car<G: crate::exec::Gh>(
         };
         check_removal(bus, repo, pr, &lock).await?;
         {
-            snapshot.train.cars.remove(index);
+            let removed = snapshot.train.cars.remove(index);
             for car in &mut snapshot.train.cars[index..] {
                 car.rebuild = true;
             }
-            snapshot.train.left.push(Left {
-                pr,
-                why: "dropped".into(),
-                at: hgl_ai_proto::utc_now_stamp(),
-            });
+            snapshot.train.left.push(Left::from_car(
+                &removed,
+                "dropped",
+                hgl_ai_proto::utc_now_stamp(),
+            ));
             write(bus, repo, &lock, &mut snapshot).await?;
         }
         Ok(true)
@@ -3246,6 +3305,16 @@ pub async fn status<G: crate::exec::Gh>(
     let mut lines = Vec::new();
     if let Some(pending) = snapshot.train.pending {
         lines.push(format!("pending {:?} for #{}", pending.op, pending.pr));
+    }
+    for left in &snapshot.train.left {
+        if let Some(head) = &left.restore_head {
+            hgl_ai_proto::check_head(head)
+                .map_err(|_| Error::Invalid("invalid stored train head".into()))?;
+            lines.push(format!(
+                "#{}: controller intervention required; original head {} and a new Ready are required before reentry",
+                left.pr, head
+            ));
+        }
     }
     let opts = crate::land::LandOpts {
         gate: crate::gate::Opts {
@@ -3697,6 +3766,7 @@ mod tests {
             pr: 7,
             why: "gate blocked".into(),
             at: "20261129T010000Z".into(),
+            restore_head: None,
         }];
         assert!(!ready_after_departure(&left, &candidate));
         candidate.ready_at = crate::table::parse_time("20261129T010001Z").unwrap();
