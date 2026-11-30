@@ -1683,8 +1683,22 @@ time = "2m"
             .unwrap()
             .awake()
     );
-    // `second` passes only if it runs once, after one full run of `first`.
-    assert_eq!(r.receipt(&j.id).await.status, BuildStatus::Pass);
+    // Both steps ran, in order, and passed; `second` passes only if it runs
+    // once, after one full run of `first`.
+    let receipt = r.receipt(&j.id).await;
+    assert_eq!(receipt.status, BuildStatus::Pass);
+    let steps: Vec<_> = receipt
+        .steps
+        .iter()
+        .map(|s| (s.name.as_str(), s.status))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("first", hgl_ai_proto::build::StepStatus::Pass),
+            ("second", hgl_ai_proto::build::StepStatus::Pass)
+        ]
+    );
     assert_eq!(r.bus.lock_get("builder.lab1").await.unwrap(), Some(lease));
     r.stop().await;
 }
