@@ -2414,12 +2414,18 @@ async fn excluded_built_car_requires_fresh_ready_and_safe_history() {
         snapshot.train.left[0].contaminated_head.as_deref(),
         Some(built.as_str())
     );
-    assert_eq!(snapshot.train.left[0].contaminated_ahead, [ahead.clone()]);
+    assert_eq!(
+        snapshot.train.left[0].contaminated_ahead.as_slice(),
+        std::slice::from_ref(&ahead)
+    );
     assert!(
         crate::table::parse_time(&snapshot.train.left[0].at).unwrap()
             > crate::table::parse_time("20261129T000000Z").unwrap()
     );
-    let (notes, _) = b.read_page(&[s.controller.clone()], 1, 100).await.unwrap();
+    let (notes, _) = b
+        .read_page(std::slice::from_ref(&s.controller), 1, 100)
+        .await
+        .unwrap();
     assert_eq!(
         notes
             .iter()
@@ -2631,7 +2637,10 @@ async fn excluded_car_leaves_and_followers_rebuild() {
             .await
             .unwrap()
     );
-    let (notes, _) = b.read_page(&[s.controller.clone()], 1, 100).await.unwrap();
+    let (notes, _) = b
+        .read_page(std::slice::from_ref(&s.controller), 1, 100)
+        .await
+        .unwrap();
     assert_eq!(
         notes
             .iter()
