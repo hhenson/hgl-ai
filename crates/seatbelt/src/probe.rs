@@ -122,19 +122,39 @@ fn pid_visible(pid: i32) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+#[link(name = "sandbox")]
+unsafe extern "C" {
+    fn sandbox_check(
+        pid: libc::pid_t,
+        op: *const libc::c_char,
+        kind: libc::c_int,
+        ...
+    ) -> libc::c_int;
+}
+
+/// Query the kernel before trying operations an enclosing profile may deny.
+#[cfg(target_os = "macos")]
+pub fn is_confined() -> io::Result<bool> {
+    // SAFETY: a null operation and no filter query membership for our own PID.
+    match unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) } {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(io::Error::other("cannot determine Seatbelt confinement")),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_confined() -> io::Result<bool> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Seatbelt requires macOS",
+    ))
+}
+
+#[cfg(target_os = "macos")]
 pub fn observe(canary: &Path, keychain: &Path, peer: i32, uid: u32) -> io::Result<()> {
     use std::ffi::{CStr, CString};
     use std::os::unix::ffi::OsStrExt;
-    #[link(name = "sandbox")]
-    unsafe extern "C" {
-        fn sandbox_check(
-            pid: libc::pid_t,
-            op: *const libc::c_char,
-            kind: libc::c_int,
-            ...
-        ) -> libc::c_int;
-    }
-
     fn denies_path(path: &Path) -> io::Result<bool> {
         let path = CString::new(path.as_os_str().as_bytes())?;
         // SAFETY: F_PATH requires one live NUL-terminated path.
@@ -158,15 +178,9 @@ pub fn observe(canary: &Path, keychain: &Path, peer: i32, uid: u32) -> io::Resul
             ) == 1
         }
     }
-    fn policy(op: Option<&CStr>) -> bool {
-        // SAFETY: a null operation checks sandbox membership. lsopen has no filter.
-        unsafe {
-            sandbox_check(
-                libc::getpid(),
-                op.map_or(std::ptr::null(), CStr::as_ptr),
-                if op.is_none() { 0 } else { 0x40000000 },
-            ) == 1
-        }
+    fn denies_lsopen() -> bool {
+        // SAFETY: lsopen takes no filter argument.
+        unsafe { sandbox_check(libc::getpid(), c"lsopen".as_ptr(), 0x40000000) == 1 }
     }
     fn rejected(cmd: &mut Command, diagnostics: &[&str]) -> io::Result<bool> {
         let out = cmd.env("LC_ALL", "C").stdin(Stdio::null()).output()?;
@@ -186,10 +200,10 @@ pub fn observe(canary: &Path, keychain: &Path, peer: i32, uid: u32) -> io::Resul
     ];
     let uid = uid.to_string();
     let checks = [
-        policy(None),
+        is_confined()?,
         denies_path(canary)?
             && fs::File::open(canary).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied),
-        policy(Some(c"lsopen")) && denies_service(c"com.apple.coreservices.launchservicesd"),
+        denies_lsopen() && denies_service(c"com.apple.coreservices.launchservicesd"),
         denies_path(keychain)?
             && denies_service(c"com.apple.secd")
             && denies_service(c"com.apple.securityd.xpc")

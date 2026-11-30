@@ -43,9 +43,7 @@ pub(crate) fn seat(
         work,
         Some(&state),
     )?;
-    if runtime == Runtime::Agy {
-        run.link_home(".gemini", &state)?;
-    } else {
+    if runtime != Runtime::Agy {
         run.set_env(key, state.canonicalize()?);
     }
     run.toolchain(&home)?;
@@ -73,17 +71,17 @@ pub(crate) fn seat(
         let git = run.grant(&git, false)?;
         run.set_env("GIT_CONFIG_GLOBAL", git);
     }
-    // Resolve ~ paths in the installed fleet configuration from the temporary HOME.
-    // The links confer no file access beyond the profile's explicit grants.
-    let mut linked = std::collections::BTreeSet::new();
-    for path in [cfg.work_root(), cfg.data_dir()].into_iter().flatten() {
-        if let Ok(rel) = path.strip_prefix(&home)
-            && let Some(first) = rel.components().next()
-            && linked.insert(first.as_os_str().to_owned())
-        {
-            let first = Path::new(first.as_os_str());
-            run.link_home(first, &home.join(first))?;
-        }
-    }
+    let github_token = cfg
+        .github
+        .token_file
+        .as_deref()
+        .map(hgl_ai_config::expand)
+        .transpose()
+        .map_err(io::Error::other)?;
+    let home_paths = [cfg.work_root(), cfg.data_dir()]
+        .into_iter()
+        .flatten()
+        .chain((runtime == Runtime::Agy).then_some(state));
+    run.map_seat_home(&home, home_paths, github_token.as_deref())?;
     Ok(run)
 }

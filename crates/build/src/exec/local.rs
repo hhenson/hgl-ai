@@ -130,6 +130,22 @@ impl Local {
     }
 }
 
+/// A foreground step inherits the calling seat's confinement. Daemon jobs
+/// always need the builder-step policy, including its narrower access.
+fn needs_step_profile(
+    platform: Platform,
+    daemon_job: bool,
+    is_confined: impl FnOnce() -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
+    if platform != Platform::Macos {
+        return Ok(false);
+    }
+    if daemon_job {
+        return Ok(true);
+    }
+    Ok(!is_confined()?)
+}
+
 impl HostOps for Local {
     fn lock_clone(&self, clone: &str) -> Result<super::CloneGuard, HostError> {
         // A file beside the clone: across processes (a builder and `build shell`).
@@ -311,15 +327,22 @@ impl Executor for Local {
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
             .with_address_limit(step.address_limit);
-        if self.platform == Platform::Macos {
-            return self
-                .profiled_step(ws, step, log, cancel, spec)
-                .unwrap_or_else(|e| StepRun {
-                    error: Some(format!("Seatbelt builder-step: {e}")),
-                    ..Default::default()
-                });
-        }
-        run_capped(&cmd, spec, log, cancel)
+        needs_step_profile(
+            self.platform,
+            ws.job.is_some(),
+            hgl_ai_seatbelt::probe::is_confined,
+        )
+        .and_then(|required| {
+            if required {
+                self.profiled_step(ws, step, log, cancel, spec)
+            } else {
+                Ok(run_capped(&cmd, spec, log, cancel))
+            }
+        })
+        .unwrap_or_else(|e| StepRun {
+            error: Some(format!("Seatbelt builder-step: {e}")),
+            ..Default::default()
+        })
     }
 
     fn collect(
@@ -509,6 +532,24 @@ pub fn free_gb(p: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn confined_foreground_steps_inherit_the_profile_and_unknown_membership_fails_closed() {
+        let mac = Platform::Macos;
+        assert!(!needs_step_profile(mac, false, || Ok(true)).unwrap());
+        assert!(needs_step_profile(mac, false, || Ok(false)).unwrap());
+        assert!(needs_step_profile(mac, false, || Err(std::io::Error::other("unknown"))).is_err());
+        assert!(
+            needs_step_profile(mac, true, || panic!(
+                "daemon job must apply its own profile"
+            ))
+            .unwrap()
+        );
+        assert!(
+            !needs_step_profile(Platform::Linux, false, || panic!("Linux has no Seatbelt"))
+                .unwrap()
+        );
+    }
+
     #[test]
     fn builder_step_reason_bounds_and_redacts_the_command_error() {
         let log = tempfile::NamedTempFile::new().unwrap();

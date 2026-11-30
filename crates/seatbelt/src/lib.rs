@@ -274,6 +274,36 @@ impl Launch {
         Ok(())
     }
 
+    /// Maintain home-relative fleet paths under the per-run HOME. The GitHub
+    /// token gets an exact file rule; linking its first component grants
+    /// no additional access to adjacent service-account files.
+    pub fn map_seat_home(
+        &mut self,
+        home: &Path,
+        paths: impl IntoIterator<Item = PathBuf>,
+        github_token: Option<&Path>,
+    ) -> io::Result<()> {
+        if let Some(token) = github_token {
+            let real = token.canonicalize()?;
+            if !real.is_file() {
+                return Err(io::Error::other("GitHub token must be a regular file"));
+            }
+            self.params
+                .push(("GITHUB_TOKEN_FILE".into(), real.into_os_string()));
+            self.profile.push_str("(allow file-read* (literal (param \"GITHUB_TOKEN_FILE\")))\n(allow file-read-metadata (path-ancestors (param \"GITHUB_TOKEN_FILE\")))\n");
+        }
+        let mut linked = std::collections::BTreeSet::new();
+        for path in paths.into_iter().chain(github_token.map(Path::to_owned)) {
+            if let Ok(rel) = path.strip_prefix(home)
+                && let Some(std::path::Component::Normal(first)) = rel.components().next()
+                && linked.insert(first.to_owned())
+            {
+                self.link_home(first, &home.join(first))?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_env(&mut self, key: &str, val: impl AsRef<OsStr>) {
         self.env.push((key.into(), val.as_ref().to_owned()));
     }
@@ -407,6 +437,47 @@ mod tests {
         );
         run.final_rules.clear();
         assert!(run.with_launcher(&canary, OsStr::new("cli")).is_err());
+    }
+
+    #[test]
+    fn seat_maps_home_relative_github_token_with_an_exact_read_only_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("service");
+        let config = home.join(".config/hgl-ai");
+        fs::create_dir_all(&config).unwrap();
+        let token = config.join("github.token");
+        fs::write(&token, b"fixture only").unwrap();
+        let mut seat = fixture(dir.path(), Role::Seat, Mode::MultiUser);
+        seat.map_seat_home(&home, [config.clone()], Some(&token))
+            .unwrap();
+        let cli_home = Path::new(&seat.env.iter().find(|(k, _)| k == "HOME").unwrap().1);
+        assert_eq!(
+            cli_home
+                .join(".config/hgl-ai/github.token")
+                .canonicalize()
+                .unwrap(),
+            token.canonicalize().unwrap()
+        );
+        assert_eq!(
+            seat.params
+                .iter()
+                .find(|(k, _)| k == "GITHUB_TOKEN_FILE")
+                .unwrap()
+                .1,
+            token.canonicalize().unwrap().as_os_str()
+        );
+        assert_eq!(
+            seat.profile
+                .lines()
+                .filter(|l| l.contains("GITHUB_TOKEN_FILE"))
+                .collect::<Vec<_>>(),
+            [
+                r#"(allow file-read* (literal (param "GITHUB_TOKEN_FILE")))"#,
+                r#"(allow file-read-metadata (path-ancestors (param "GITHUB_TOKEN_FILE")))"#,
+            ]
+        );
+        let mut other = fixture(dir.path(), Role::Seat, Mode::MultiUser);
+        assert!(other.map_seat_home(&home, [], Some(&config)).is_err());
     }
 
     #[test]
