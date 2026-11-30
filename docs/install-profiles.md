@@ -523,7 +523,8 @@ directly to Keychain Services. Remove the file to disable automatic unlock.
 Restart the bridge after changing credentials. In the role shell, doctor
 reports the sign-in checks the current bridge PID made at startup and flags
 a login keychain missing from its search list. Background probes use only
-runtimes assigned to seats. A signed-out `agy` returns a JSON status.
+runtimes assigned to seats. They give `agy` an empty stdin pipe and request
+JSON output so it can report an expired login without opening a browser.
 
 Doctor checks each live daemon's UID against the console login and the hub,
 coordinator, console and Slack service accounts. It also checks admin group

@@ -180,8 +180,8 @@ pub async fn collect_claude(
 }
 
 async fn agy(src: &Sources, host: &str) -> Result<UsageRecord, String> {
-    // Text print mode starts browser OAuth on a cache miss. Machine-readable
-    // print mode returns an error envelope instead, including on token expiry.
+    // Request structured results. cli_output supplies the closed stdin pipe
+    // agy needs to return an auth error without starting interactive OAuth.
     let (success, bytes) = cli_output(
         &src.agy,
         &["-p", "/usage", "--output-format", "json"],
@@ -352,7 +352,7 @@ async fn cli_output(
     const LIMIT: u64 = 128 * 1024;
     let mut cmd = tokio::process::Command::new(prog);
     cmd.args(args)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
@@ -366,6 +366,9 @@ async fn cli_output(
             "could not start CLI"
         }
     })?;
+    // agy treats /dev/null (a character device) as interactive even in JSON
+    // mode. Close the pipe writer before waiting or reading any output.
+    drop(child.stdin.take());
     tokio::time::timeout(timeout, async {
         let mut bytes = Vec::new();
         child

@@ -837,6 +837,7 @@ fn usage_collect_show_label() {
     // A previous turn left a sign-in log. The current credential has expired.
     let marker = root.join("browser-opened");
     std::fs::write(&agy, format!(r#"#!/bin/sh
+if [ ! -p /dev/stdin ] || read -r line; then touch '{}'; exit 1; fi
 case "$*" in
   '-p /usage --output-format json')
     echo '{{"status":"ERROR","error":"authentication failed or timed out","response":"private callback URL"}}'
@@ -844,7 +845,7 @@ case "$*" in
     exit 1 ;;
   *) touch '{}'; exit 1 ;;
 esac
-"#, marker.display())).unwrap();
+"#, marker.display(), marker.display())).unwrap();
     let signed_out = run(&["usage", "collect", "--runtime", "agy", "--dry-run"]);
     assert!(signed_out.status.success() && signed_out.stdout.is_empty());
     assert_eq!(
