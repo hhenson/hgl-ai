@@ -1424,9 +1424,18 @@ impl Trees {
                 files: colliding(&ours, &theirs),
             });
         }
+        // With -uall, --ignored lists individual files in ignored directories, so a
+        // pushed sibling of an ignored file can still be checked out.
         let status = self.git.run_bytes_env(
             src,
-            ["status", "--porcelain", "--no-renames", "-uall", "-z"],
+            [
+                "status",
+                "--porcelain",
+                "--no-renames",
+                "--ignored",
+                "-uall",
+                "-z",
+            ],
             &[],
         )?;
         let dirty: Vec<Vec<u8>> = nul_paths(&status)
@@ -1441,8 +1450,16 @@ impl Trees {
                 files,
             });
         }
-        self.git
-            .run(src, ["merge", "--ff-only", "--quiet", pushed])?;
+        self.git.run(
+            src,
+            [
+                "merge",
+                "--ff-only",
+                "--no-overwrite-ignore",
+                "--quiet",
+                pushed,
+            ],
+        )?;
         Ok(Refresh::Forwarded(pushed.to_string()))
     }
 

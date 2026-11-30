@@ -1180,6 +1180,61 @@ fn quoted_paths_and_file_directory_collisions_block_the_refresh() {
     );
 }
 
+#[test]
+fn ignored_files_block_refresh_only_when_they_collide() {
+    for pushed_path in ["config/local.ini", "config/default.ini"] {
+        let e = env();
+        let (w1, src1, src2, branch) = two_trees(&e, 253);
+        commit(
+            &e.git,
+            &src2,
+            ".gitignore",
+            "config/\n",
+            "Ignore config files",
+        );
+        push(&e, &src2, &branch);
+        let before = head(&e, &src2);
+        assert_eq!(
+            e.trees.refresh_branch(&w1.dir, &w1.file).unwrap(),
+            Refresh::Forwarded(before.clone())
+        );
+
+        let local = src1.join("config/local.ini");
+        std::fs::create_dir(src1.join("config")).unwrap();
+        std::fs::write(&local, "local overrides\n").unwrap();
+        assert_eq!(status(&e, &src1), "", "local config is ignored");
+
+        commit(
+            &e.git,
+            &src2,
+            ".gitignore",
+            "",
+            "Stop ignoring config files",
+        );
+        push_file(&e, &src2, &branch, pushed_path);
+        let refreshed = e.trees.refresh_branch(&w1.dir, &w1.file).unwrap();
+        if pushed_path == "config/local.ini" {
+            let Refresh::Blocked { files, .. } = refreshed else {
+                panic!("{refreshed:?}");
+            };
+            assert_eq!(files, ["config/local.ini"]);
+            assert_eq!(head(&e, &src1), before);
+        } else {
+            let pushed = head(&e, &src2);
+            assert_eq!(refreshed, Refresh::Forwarded(pushed.clone()));
+            assert_eq!(head(&e, &src1), pushed);
+            assert_eq!(
+                std::fs::read_to_string(src1.join(pushed_path)).unwrap(),
+                "w2\n"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&local).unwrap(),
+            "local overrides\n"
+        );
+    }
+}
+
 /// r6's finding 1 on PR 94: a local branch git refuses to delete (its ref locked) fails the
 /// removal and keeps the tree's record, so the owed removal deletes it once it can.
 #[test]
