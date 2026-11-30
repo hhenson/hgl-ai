@@ -399,6 +399,11 @@ use. `client install` copies it to each installed CLI:
 
 ## 8. Release
 
+The lander imports a changed `release.toml` from the merge commit to
+`HGL_BUILD/release.<repo>`. An admin can also run
+`hgl-ai gh release import REPO FILE`. Run `hgl-ai gh bump REPO[:NAME] --dry-run`
+to inspect the selected release and active revision.
+
 Fetch tags with `git fetch --tags origin`, then run
 `python3 ci/next-release-version.py` to get the next `YEAR.MONTH.COUNT` version
 for the current UTC month. Set the workspace version in `Cargo.toml` and run
