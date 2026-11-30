@@ -12,6 +12,10 @@ use crate::exec::{self, Gh};
 use crate::lock::{LandLock, holder};
 use crate::{Result, Settings, invalid, short};
 
+mod config;
+pub(crate) use config::Config;
+pub use config::{config_key, import_config, plan};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     pub id: u64,

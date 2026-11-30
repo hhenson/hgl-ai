@@ -374,6 +374,8 @@ pub fn system_state(sys: &dyn System, s: Service) -> State {
                         State::Stopped
                     }
                 }
+                // `print` knows only loaded jobs.
+                _ if sys.exists(&system_unit_path(Os::MacOs, s)) => State::Unloaded,
                 _ => State::NotInstalled,
             }
         }
@@ -759,6 +761,10 @@ fn loaded(sys: &dyn System, target: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     NotInstalled,
+    /// A macOS launch daemon whose plist is installed but which launchd has not
+    /// loaded (after `bootout`): `kickstart` needs `bootstrap` first. Only
+    /// [`system_state`] reports it.
+    Unloaded,
     Running,
     Stopped,
 }

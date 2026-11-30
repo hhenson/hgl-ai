@@ -203,6 +203,7 @@ pub async fn verdict_put(
             builder: Some(s.host.clone()),
             recipe: Some(recipe),
             until: Some(until),
+            tree: None,
             reason: None,
         },
         None => match VerdictValue::of(s) {

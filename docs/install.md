@@ -51,6 +51,13 @@ needed to keep server-side credentials from agents.
    describe starting the interactive controller. You approve and merge in GitHub;
    solo does not set up the delegated lander.
 
+   Compiled GitHub fleet defaults are being retired. Before upgrading, set the
+   keys reported by `hgl-ai doctor` explicitly on every host, including service
+   accounts. [The HGL example](../examples/hgl-github.toml) records the current
+   fleet gates, pin mappings and tier-three paths; merge it with each host's
+   existing settings, preserving intentional overrides. Set `spec_repos` before
+   removing the built-in owner-merged repositories. Restart services after changes.
+
 ## Profiles and boundaries
 
 - [Guarded server](install-profiles.md#guarded-server-one-host): run hub services
@@ -85,7 +92,7 @@ by hand, never in tracked files. Hub credentials are NKeys unless stated otherwi
 | Hub builder | Separate builder user where verdicts gate merges | Runs builds and writes local verdicts. |
 | Hub console, viewer and Slack | Server user; viewer credential also supplied to the console page | Owner channel, read-only telemetry and Slack adapter respectively. |
 | Hub screen | Client user running the screen bridge | Screen intake; agents under that user can read this credential. |
-| Hub lander | Lander user, dedicated `seat` role | Reads recipes, builder registrations, receipts and verdicts; writes queued build summaries, publishes to builder inboxes, and maintains landing leases and records. |
+| Hub lander | Dedicated `lander` role | Seat permissions plus writes to active build recipes and release configuration. |
 | Hub screen-rules and precheck-rules | Owner's OS account | Separate seeds to write screen and pre-check rules; register only public keys with the hub. |
 | Hub precheck | Bridge user's OS account | Separate NKey for the judgement mailbox. The worker uses the bridge user's saved CLI logins. |
 | Console sign-in secrets | Server user | Optional GitHub OAuth client secret, Apple signing key or Google OAuth secret; at least one provider for console sign-in, followed by passkeys. These are not repository tokens. |
@@ -107,13 +114,18 @@ Set the `TAP_TOKEN` Actions secret on `hgl-ai` to a fine-grained personal access
 token scoped to `hhenson/homebrew-hgraph` only, with **Contents** and
 **Pull requests** read/write.
 
-Once the version change lands, fetch `origin/main` and replace `YEAR.MONTH.COUNT`
-with its Cargo workspace version. The owner's release step is tag-only. Never
-run `gh release create` by hand.
+1. Fetch tags with `git fetch --tags origin` and run
+   `python3 ci/next-release-version.py` for the next `YEAR.MONTH.COUNT`.
+   Set that version in `Cargo.toml`, run `cargo update --workspace` to refresh
+   `Cargo.lock`, and update `hgl_ai` in `containers/versions.toml`. Open a
+   version bump PR with those changes.
+2. After the PR merges, fetch `origin/main`. The owner tags the commit that
+   merged the bump, using its exact workspace version. Replace `MERGED_COMMIT`
+   and `YEAR.MONTH.COUNT` below. Never run `gh release create` by hand.
 
 ```sh
 git fetch origin main
-git tag YEAR.MONTH.COUNT origin/main && git push origin YEAR.MONTH.COUNT
+git tag YEAR.MONTH.COUNT MERGED_COMMIT && git push origin YEAR.MONTH.COUNT
 ```
 
 The [Release workflow](../.github/workflows/release.yml) builds the Linux x86_64
@@ -122,7 +134,11 @@ the Homebrew formula. On a tag push it uploads the verified files to a draft,
 publishes the release, and opens the formula PR in the tap. A manual
 `workflow_dispatch` builds and verifies without publishing.
 
-After fixing a failure, use **Re-run failed jobs** in the original tagged run,
-or run `gh run rerun RUN_ID --failed`. If someone already published an empty
-release, delete the release with `gh release delete TAG --yes` from this
-repository, keeping the tag. Then re-run the failed jobs.
+If the tag points to the wrong commit, the owner recreates it at the commit
+that merged the version bump.
+
+After fixing a failure for a correctly tagged commit, use **Re-run failed jobs**
+in the original tagged run, or run `gh run rerun RUN_ID --failed`. If someone
+already published an empty release, delete the release with
+`gh release delete TAG --yes` from this repository, keeping the tag. Then re-run
+the failed jobs.

@@ -133,8 +133,9 @@ fn conf_list(items: &[String]) -> String {
     format!("[{}]", quoted.join(", "))
 }
 
-/// The roles with an account of their own: the access table's columns.
-pub const ACCOUNT_ROLES: [Role; 9] = [
+/// The roles with an account of their own, in access-table order. The lander
+/// inherits the seat column except for its dedicated configuration writes.
+pub const ACCOUNT_ROLES: [Role; 10] = [
     Role::Seat,
     Role::Coord,
     Role::Builder,
@@ -144,6 +145,7 @@ pub const ACCOUNT_ROLES: [Role; 9] = [
     Role::ScreenRules,
     Role::PrecheckRules,
     Role::Precheck,
+    Role::Lander,
 ];
 
 /// What a role may do with a [`Target`].
@@ -191,15 +193,19 @@ pub enum Target {
     Canary(String),
 }
 
-/// One row: a target and each role's access to it, in [`ACCOUNT_ROLES`] order.
+/// One row: a target and each role's access to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub target: Target,
-    pub access: [Access; ACCOUNT_ROLES.len()],
+    pub access: [Access; ACCOUNT_ROLES.len() - 1],
+    lander: Access,
 }
 
 impl Row {
     pub fn of(&self, role: Role) -> Access {
+        if role == Role::Lander {
+            return self.lander;
+        }
         ACCOUNT_ROLES
             .iter()
             .position(|r| *r == role)
@@ -210,8 +216,9 @@ impl Row {
 /// The roles a host's hub credential (`hub.token`) has, which `doctor` runs as: each reads
 /// the canary (`hub boundary`). The screen roles are services' own, with exact rights
 /// (hgl-ai#184), and no host's.
-pub const DOCTOR_ROLES: [Role; 5] = [
+pub const DOCTOR_ROLES: [Role; 6] = [
     Role::Seat,
+    Role::Lander,
     Role::Coord,
     Role::Builder,
     Role::Console,
@@ -233,8 +240,12 @@ fn subj(s: String) -> Target {
     Target::Subjects(s)
 }
 
-fn row(target: Target, access: [Access; ACCOUNT_ROLES.len()]) -> Row {
-    Row { target, access }
+fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 1]) -> Row {
+    Row {
+        target,
+        lander: access[0],
+        access,
+    }
 }
 
 /// The access map of hgl-ai#141: role → reads and writes. Stream create, update, delete
@@ -566,6 +577,7 @@ mod tests {
         for (n, r) in [
             ("hub", Role::Seat),
             ("lab2", Role::Seat),
+            ("hub-lander", Role::Lander),
             ("hub-coord", Role::Coord),
             ("lab1-builder", Role::Builder),
             ("console", Role::Console),
@@ -746,6 +758,15 @@ mod tests {
                 "hgl.usage.>",
             ]
         );
+        let mut lander = writes(Role::Seat);
+        lander.splice(
+            0..0,
+            [
+                "$KV.HGL_BUILD.recipe.>".into(),
+                "$KV.HGL_BUILD.release.>".into(),
+            ],
+        );
+        assert_eq!(writes(Role::Lander), lander);
         let mut coord = writes(Role::Seat);
         coord.insert(4, "$KV.HGL_METRICS.>".into());
         coord.insert(5, "$KV.HGL_PRECHECK.counter.>".into());
@@ -983,7 +1004,7 @@ mod tests {
             crate::nats::render_conf("127.0.0.1", 4222, Path::new("/s"), auth)
         };
         let users = audit(&conf(&crate::nats::Auth::Users(&reg)), &reg).unwrap();
-        assert_eq!(users.layout, Layout::OneAccount { users: 11 });
+        assert_eq!(users.layout, Layout::OneAccount { users: 12 });
         let token = audit(&conf(&crate::nats::Auth::Token("t")), &reg).unwrap();
         assert_eq!(token.layout, Layout::Token);
         let text = conf(&crate::nats::Auth::Accounts(&reg));
@@ -995,12 +1016,19 @@ mod tests {
         with_viewer.issue("viewer", Role::Viewer, false).unwrap();
         assert!(audit(&text, &with_viewer).unwrap().problems.is_empty());
 
-        let seat_only = exports()
+        let (service, roles) = exports()
             .into_iter()
-            .find(|(_, roles)| roles == &[Role::Seat, Role::Coord, Role::Builder])
-            .unwrap()
-            .0
-            .subject;
+            .find(|(service, _)| service.subject == "$KV.HGL_BUILD.run.>")
+            .unwrap();
+        let seat_only = service.subject;
+        let accounts = format!(
+            "accounts: [{}]",
+            roles
+                .iter()
+                .map(|role| role.account())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         let seat_line = text
             .lines()
             .find(|l| l.contains(&format!("\"{seat_only}\"")) && l.contains("service:"))
@@ -1033,17 +1061,11 @@ mod tests {
                 format!("HUB exports {seat_only} to SLACK, beyond the access table"),
             ),
             (
-                text.replace(
-                    &seat_line,
-                    &seat_line.replace(", accounts: [SEAT, COORD, BUILDER]", ""),
-                ),
+                text.replace(&seat_line, &seat_line.replace(&format!(", {accounts}"), "")),
                 format!("HUB exports {seat_only} to every account"),
             ),
             (
-                text.replace(
-                    &seat_line,
-                    &seat_line.replace("accounts: [SEAT, COORD, BUILDER]", "accounts: []"),
-                ),
+                text.replace(&seat_line, &seat_line.replace(&accounts, "accounts: []")),
                 format!("HUB exports {seat_only} to every account"),
             ),
             (

@@ -111,7 +111,7 @@ struct InstallArgs {
     #[arg(long, value_name = "ADDR:PORT")]
     console_listen: Option<String>,
     /// Who may sign in to the console: a GitHub login or an Apple email (repeatable).
-    #[arg(long = "console-user", value_name = "NAME")]
+    #[arg(long = "console-user", value_name = "NAME", requires = "console_url")]
     console_users: Vec<String>,
     /// Enable lingering (`loginctl enable-linger`) so services survive logout.
     #[arg(long)]

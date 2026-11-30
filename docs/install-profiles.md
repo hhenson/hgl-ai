@@ -82,7 +82,9 @@ The server user's step of `server install`:
 
 `server start|stop|status` manage the services (`start`, `stop` as root steps);
 `server uninstall` removes them, keeping the server user's home and JetStream store
-unless `--purge`, which also removes the user.
+unless `--purge`, which also removes the user. On macOS `stop` unloads each daemon
+(`launchctl bootout`); `status` then reports it `installed, not loaded`, and `start`
+loads it (`bootstrap`) before `kickstart`.
 
 For the coordinator token and its permissions, see the [credential table](install.md#credentials).
 
@@ -101,9 +103,12 @@ the Ready head, timestamp and failure reason. The coordinator retries on later r
    `/usr/local/bin/hgl-ai` and `packaging/hgl-approve-and-merge` at
    `/usr/local/libexec/hgl-approve-and-merge`, root-owned, mode 0755.
    Keep both installation paths and the helper's PATH writable only by root.
-2. Give the lander a dedicated hub user with the `seat` role. It reads recipes,
-   builder registrations, receipts and verdicts, writes queued `HGL_BUILD/run.*`
-   summaries, publishes to builder inboxes, and maintains landing leases and records.
+2. Give the lander a dedicated hub user with the `lander` role. This role adds
+   writes to active `HGL_BUILD/recipe.*` and `HGL_BUILD/release.*` to the
+   existing landing permissions. Register it with
+   `hgl-ai server user add LANDER_LABEL --role lander` on the hub and install
+   its credential for the helper. Refresh the hub configuration before
+   upgrading an existing landing helper.
    Install its trusted fleet
    configuration at `/etc/hgl-ai/landing.toml`, root-owned and readable by
    the lander. Use the same repository, gate, tier and review settings as the

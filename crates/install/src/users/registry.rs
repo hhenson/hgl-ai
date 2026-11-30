@@ -7,6 +7,8 @@ pub enum Role {
     /// A client host: its bridge, agents and command line. Notes to seats, agent traffic
     /// for the owner, the shared buckets; never the owner's subjects.
     Seat,
+    /// The delegated landing service: a seat's rights and active repository configuration writes.
+    Lander,
     /// The coordinator service: a seat's rights and `HGL_METRICS`.
     Coord,
     /// A builder service (`builder run`, docs/build.md BUILD-15): a seat's rights and the
@@ -36,8 +38,9 @@ pub enum Role {
 }
 
 impl Role {
-    pub const ALL: [Role; 11] = [
+    pub const ALL: [Role; 12] = [
         Role::Seat,
+        Role::Lander,
         Role::Coord,
         Role::Builder,
         Role::Console,
@@ -53,6 +56,7 @@ impl Role {
     pub fn as_str(self) -> &'static str {
         match self {
             Role::Seat => "seat",
+            Role::Lander => "lander",
             Role::Coord => "coord",
             Role::Builder => "builder",
             Role::Console => "console",
@@ -81,7 +85,7 @@ impl FromStr for Role {
             .find(|r| r.as_str() == s)
             .ok_or_else(|| {
                 format!(
-                    "unknown hub role {s:?}: seat, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck or admin"
+                    "unknown hub role {s:?}: seat, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck or admin"
                 )
             })
     }
