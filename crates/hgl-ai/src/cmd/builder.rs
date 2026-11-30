@@ -92,17 +92,18 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     hgl_ai_bus::read_credential(&cfg.token_file()?)?.is_some_and(|c| c.is_token())
                 }
             };
-            let verdicts =
-                token || hgl_ai_build::store::may_write_verdicts(&bus, &cfg.host).await?;
-            if !verdicts {
-                tracing::warn!(
-                    "no builder hub user ([builder] credential): gate builds are reported not run"
-                );
+            let verdict_write_denial = if token {
+                None
+            } else {
+                hgl_ai_build::store::verdict_write_denial(&bus, &cfg.host).await?
+            };
+            if let Some(reason) = &verdict_write_denial {
+                tracing::warn!("gate builds will be reported not run: {reason}");
             }
             let lanes = service::lanes(&cfg, service::ssh_program())?;
             let github = cfg.github.clone();
             let bus = Arc::new(bus);
-            let pr_ended = if verdicts {
+            let pr_ended = if verdict_write_denial.is_none() {
                 pr_ended(&cfg, bus.clone()).await
             } else {
                 None
@@ -111,7 +112,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 clone_url: Arc::new(move |r: &str| github.clone_url_for(r)),
                 toolchains: cfg.builder.toolchains.clone(),
                 heartbeat: service::HEARTBEAT,
-                verdicts,
+                verdict_write_denial,
                 pr_ended,
             };
             let (tx, rx) = watch::channel(false);

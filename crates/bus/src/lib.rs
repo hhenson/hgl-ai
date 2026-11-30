@@ -326,6 +326,17 @@ mod provision;
 mod state;
 mod verdicts;
 
+// These native subjects are tried before the imported account routes. Keep the
+// violations for guarded() even when their warning is suppressed.
+fn expected_precheck_probe_denial(message: &str) -> bool {
+    [
+        format!("\"$JS.API.DIRECT.GET.KV_{KV_PRECHECK}.$KV.{KV_PRECHECK}.rules\""),
+        format!("\"$KV.{KV_PRECHECK}.rules\""),
+    ]
+    .iter()
+    .any(|subject| message.contains(subject))
+}
+
 impl Bus {
     async fn open(url: &str, cred: Option<Credential>, name: String) -> Result<Bus> {
         let denied: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -346,6 +357,7 @@ impl Bus {
                         && m.to_ascii_lowercase().contains("permissions violation")
                     {
                         if !m.contains(&quoted_probe)
+                            && !expected_precheck_probe_denial(m)
                             && !m.contains(
                                 "JS.HUB.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.rule._ids",
                             )
@@ -719,10 +731,16 @@ impl Bus {
         bucket: &str,
     ) -> Result<&'a kv::Store> {
         cell.get_or_try_init(|| async {
-            self.js
-                .get_key_value(bucket)
-                .await
-                .map_err(|e| missing(&format!("bucket {bucket}"), e))
+            self.guarded(
+                &self.api_subject(&format!("STREAM.INFO.KV_{bucket}")),
+                async {
+                    self.js
+                        .get_key_value(bucket)
+                        .await
+                        .map_err(|e| missing(&format!("bucket {bucket}"), e))
+                },
+            )
+            .await
         })
         .await
     }
@@ -1084,6 +1102,24 @@ fn publish_error(subject: &str, e: jetstream::context::PublishError) -> BusError
 mod tests {
     use super::*;
     use hgl_ai_proto::Kind;
+
+    #[test]
+    fn only_native_precheck_probe_denials_are_quiet() {
+        for subject in [
+            "$JS.API.DIRECT.GET.KV_HGL_PRECHECK.$KV.HGL_PRECHECK.rules",
+            "$KV.HGL_PRECHECK.rules",
+        ] {
+            assert!(expected_precheck_probe_denial(&format!(
+                "Permissions Violation for Publish to \"{subject}\""
+            )));
+            assert!(!expected_precheck_probe_denial(&format!(
+                "Permissions Violation for Publish to \"{subject}.other\""
+            )));
+        }
+        assert!(!expected_precheck_probe_denial(
+            "Permissions Violation for Publish to \"JS.HUB.API.$KV.HGL_PRECHECK.rules\""
+        ));
+    }
 
     fn note(to: &str) -> Note {
         Note::new(

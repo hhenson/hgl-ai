@@ -1226,7 +1226,10 @@ async fn f7_r3_a_rename_from_an_unrelated_path_refuses_branch_reuse() {
     }]});
     let gh = FakeGh::default()
         .on("hgl-compiler/git/ref/heads/main", &git_ref(&pin))
-        .fail("contents/hgl-compiler?ref=main", "gh: Not Found (HTTP 404)")
+        .fail(
+            &format!("contents/hgl-compiler?ref={main}"),
+            "gh: Not Found (HTTP 404)",
+        )
         .on("pulls?state=open", "[]")
         .on("hgl-project/git/ref/heads/main", &git_ref(&main))
         .on("git/ref/heads/codex/", &git_ref(&tip))

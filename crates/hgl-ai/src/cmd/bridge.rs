@@ -245,6 +245,97 @@ impl IssueTitle for GhTitle {
         let gh = self.gh.as_ref().map_err(Clone::clone)?;
         self.rt.block_on(issue_title(gh, &self.owner, repo, issue))
     }
+
+    fn branch_merged(&self, repo: &str, branch: &str) -> std::result::Result<bool, String> {
+        let gh = self.gh.as_ref().map_err(Clone::clone)?;
+        self.rt
+            .block_on(merged_branch(gh, &self.owner, repo, branch))
+    }
+
+    fn open_branch_head(
+        &self,
+        repo: &str,
+        branch: &str,
+    ) -> std::result::Result<Option<String>, String> {
+        let gh = self.gh.as_ref().map_err(Clone::clone)?;
+        self.rt
+            .block_on(branch_pr_head(gh, &self.owner, repo, branch, "open"))
+    }
+}
+
+/// Check the exact head branch against merged PRs, failing closed on malformed output.
+pub async fn merged_branch<G: Gh>(
+    gh: &G,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+) -> std::result::Result<bool, String> {
+    Ok(branch_pr_head(gh, owner, repo, branch, "merged")
+        .await?
+        .is_some())
+}
+
+async fn branch_pr_head<G: Gh>(
+    gh: &G,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+    state: &str,
+) -> std::result::Result<Option<String>, String> {
+    let slug = format!("{owner}/{repo}");
+    let args = [
+        "pr",
+        "list",
+        "--repo",
+        &slug,
+        "--head",
+        branch,
+        "--state",
+        state,
+        "--limit",
+        "100",
+        "--json",
+        "headRefName,headRefOid,headRepository,headRepositoryOwner",
+    ];
+    let out = exec::text(gh, args.map(String::from).to_vec())
+        .await
+        .map_err(|_| "PR lookup failed".to_string())?;
+    let pulls: Vec<serde_json::Value> =
+        serde_json::from_str(&out).map_err(|_| "invalid PR response".to_string())?;
+    // A truncated response cannot prove absence.
+    if pulls.len() >= 100 {
+        return Err("too many matching PRs".into());
+    }
+    let mut found = None;
+    for pull in pulls {
+        let name = pull
+            .get("headRefName")
+            .and_then(|v| v.as_str())
+            .ok_or("invalid PR response")?;
+        let source_owner = pull
+            .pointer("/headRepositoryOwner/login")
+            .and_then(|v| v.as_str())
+            .ok_or("invalid PR response")?;
+        let source_repo = pull
+            .pointer("/headRepository/name")
+            .and_then(|v| v.as_str())
+            .ok_or("invalid PR response")?;
+        let head = pull
+            .get("headRefOid")
+            .and_then(|v| v.as_str())
+            .ok_or("invalid PR response")?;
+        if name == branch
+            && source_owner.eq_ignore_ascii_case(owner)
+            && source_repo.eq_ignore_ascii_case(repo)
+        {
+            hgl_ai_proto::check_head(head).map_err(|_| "invalid PR response")?;
+            if found.is_some() && state != "merged" {
+                return Err("multiple matching PRs".into());
+            }
+            found = Some(head.to_string());
+        }
+    }
+    Ok(found)
 }
 
 /// `gh issue view ISSUE --repo OWNER/REPO --json title`: the title, else why not.
@@ -319,6 +410,85 @@ mod tests {
             token: Some("t0k".into()),
             ..GhCli::default()
         }
+    }
+
+    #[tokio::test]
+    async fn merged_branch_lookup_fails_closed_and_redacts_errors() {
+        let d = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            d.path(),
+            r#"echo '[{"headRefName":"codex/q328-old","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRepository":{"name":"r"},"headRepositoryOwner":{"login":"o"}}]'"#,
+        );
+        assert!(
+            merged_branch(&gh, "o", "r", "codex/q328-old")
+                .await
+                .unwrap()
+        );
+        let args = std::fs::read_to_string(d.path().join("args")).unwrap();
+        assert!(args.contains("--state\nmerged\n"));
+        let gh = fake_gh(d.path(), "echo secret-token >&2; exit 1");
+        assert!(
+            !merged_branch(&gh, "o", "r", "codex/q328-old")
+                .await
+                .unwrap_err()
+                .contains("secret-token")
+        );
+        let gh = fake_gh(d.path(), "echo invalid");
+        assert!(
+            merged_branch(&gh, "o", "r", "codex/q328-old")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn reused_branch_with_multiple_merged_prs_is_merged() {
+        let d = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            d.path(),
+            r#"echo '[{"headRefName":"codex/q328-old","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRepository":{"name":"r"},"headRepositoryOwner":{"login":"o"}},{"headRefName":"codex/q328-old","headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","headRepository":{"name":"r"},"headRepositoryOwner":{"login":"o"}}]'"#,
+        );
+        assert!(
+            merged_branch(&gh, "o", "r", "codex/q328-old")
+                .await
+                .unwrap()
+        );
+        assert!(
+            branch_pr_head(&gh, "o", "r", "codex/q328-old", "open")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn open_branch_head_requires_exact_branch_and_source_repository() {
+        let d = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            d.path(),
+            r#"echo '[{"headRefName":"codex/q231-new","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRepository":{"name":"r"},"headRepositoryOwner":{"login":"foreign"}}]'"#,
+        );
+        assert_eq!(
+            branch_pr_head(&gh, "o", "r", "codex/q231-new", "open")
+                .await
+                .unwrap(),
+            None
+        );
+        let gh = fake_gh(
+            d.path(),
+            r#"echo '[{"headRefName":"codex/q231-new","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRepository":{"name":"r"},"headRepositoryOwner":{"login":"o"}}]'"#,
+        );
+        assert_eq!(
+            branch_pr_head(&gh, "o", "r", "codex/q231-new", "open")
+                .await
+                .unwrap(),
+            Some("a".repeat(40))
+        );
+        assert_eq!(
+            branch_pr_head(&gh, "o", "r", "codex/q231-other", "open")
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

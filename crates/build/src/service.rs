@@ -188,9 +188,8 @@ pub struct Settings {
     pub clone_url: Arc<dyn Fn(&str) -> String + Send + Sync>,
     pub toolchains: Vec<String>,
     pub heartbeat: Duration,
-    /// This service's hub user may write the local build verdicts (a `builder` user, or
-    /// a hub with one shared token); else gate builds are not run (BUILD-15).
-    pub verdicts: bool,
+    /// Why the startup probe was denied. Gate builds stop before the recipe (BUILD-15).
+    pub verdict_write_denial: Option<String>,
     /// Asks GitHub whether a pull request is merged or closed, so its verdict keys may go;
     /// `None`: they go only by age.
     pub pr_ended: Option<store::PrEnded>,
@@ -435,7 +434,9 @@ async fn lane_loop(
                         *lane.probe.lock().unwrap_or_else(|e| e.into_inner()) = p;
                     }
                 }
-                if settings.verdicts && beat.is_multiple_of(VERDICT_SWEEP_EVERY) {
+                if settings.verdict_write_denial.is_none()
+                    && beat.is_multiple_of(VERDICT_SWEEP_EVERY)
+                {
                     let now = chrono::Utc::now().timestamp();
                     let age = VERDICT_KEEP_DAYS * 86_400;
                     match store::verdicts_sweep(&bus, now, age, settings.pr_ended.as_ref()).await {
@@ -528,7 +529,7 @@ async fn lane_loop(
                 // `landed` or `closed`: a hint, never proof (notes are not authenticated,
                 // hgl-ai#16). Cleanup requires GitHub to confirm the pull request ended.
                 if d.note.kind.ends_task()
-                    && settings.verdicts
+                    && settings.verdict_write_denial.is_none()
                     && let (Some(ended), Some(repo)) = (&settings.pr_ended, d.note.repo.as_deref())
                     && d.note.issue > 0
                 {
@@ -599,7 +600,17 @@ async fn lane_loop(
                 // Acknowledged only once the result is published; until then the job
                 // stays ours (kept alive), and a crash redelivers it.
                 let published = match &out {
-                    Some(s) => finish(&bus, &lane, &job, s, &cancel, settings.verdicts).await,
+                    Some(s) => {
+                        finish(
+                            &bus,
+                            &lane,
+                            &job,
+                            s,
+                            &cancel,
+                            settings.verdict_write_denial.is_none(),
+                        )
+                        .await
+                    }
                     None => false,
                 };
                 keep.abort();
@@ -760,12 +771,10 @@ async fn run_job(
     let log_dir = lane.logs.join(&job.id);
     let mut s0 = driver::start(&meta, lane.exec.as_ref(), &log_dir, BuildStatus::Running);
     let _ = store::run_put(bus, &s0).await;
-    if job.verdict.is_some() && !settings.verdicts {
-        return Some(driver::not_run(
-            s0,
-            "a gate build needs a builder hub user: this builder connects as a seat \
-             ([builder] credential, docs/install.md)",
-        ));
+    if job.verdict.is_some()
+        && let Some(reason) = &settings.verdict_write_denial
+    {
+        return Some(driver::not_run(s0, reason));
     }
     let stored = match store::recipe_get(bus, &job.repo, job.recipe_rev).await {
         Ok(Some(r)) => r,

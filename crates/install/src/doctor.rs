@@ -932,10 +932,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             },
         });
     }
-    out.push(match tool("git") {
-        Some(p) => Check::ok("git", p.display().to_string()),
-        None => Check::fail("git", "not on PATH", "install git"),
-    });
+    out.push(git_check(sys, cfg.is_some() && !no_client));
     // `gh` is the client's (and, with a token, the coordinator's).
     if builder_only || (client_user.is_some() && token_file.is_none()) {
         return out;
@@ -974,6 +971,63 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         out.push(github_tier_labels(sys, &gh, &cfg.github.owner, token));
     }
     out
+}
+
+// Task trees use `git show-ref --exists` (2.43.0) to distinguish missing refs
+// from lookup failures. `merge-tree --write-tree` (2.38.0) and
+// `merge --no-overwrite-ignore` (1.7.9) already work at this floor.
+const MIN_TASK_GIT: (u32, u32, u32) = (2, 43, 0);
+
+fn git_check(sys: &dyn System, seat_host: bool) -> Check {
+    let git = if seat_host && let Some(path) = service::recorded_path(sys, Service::Bridge) {
+        sys.which_on(&path, "git")
+    } else {
+        sys.which("git")
+    };
+    let Some(git) = git else {
+        return Check::fail("git", "not on PATH", "install git");
+    };
+    if !seat_host {
+        return Check::ok("git", git.display().to_string());
+    }
+
+    let (major, minor, patch) = MIN_TASK_GIT;
+    let fix = format!("install Git {major}.{minor}.{patch} or newer on the bridge's PATH");
+    let cmd = Cmd::new(git.display().to_string())
+        .arg("--version")
+        .timeout(PROBE);
+    let output = match sys.query(&cmd) {
+        Ok(o) if o.ok() => o,
+        Ok(o) if o.timed_out => return Check::fail("git", "`git --version` timed out", fix),
+        _ => return Check::fail("git", "`git --version` failed", fix),
+    };
+    let Some((major, minor, patch)) = git_version(&output.stdout) else {
+        return Check::fail(
+            "git",
+            "could not read the version from `git --version`",
+            fix,
+        );
+    };
+    let installed = format!("Git {major}.{minor}.{patch}");
+    if (major, minor, patch) < MIN_TASK_GIT {
+        Check::fail("git", format!("{installed} is too old for task trees"), fix)
+    } else {
+        Check::ok("git", installed)
+    }
+}
+
+fn git_version(stdout: &str) -> Option<(u32, u32, u32)> {
+    // Use only the numeric version. Git distributions can append vendor text.
+    let version = stdout
+        .strip_prefix("git version ")?
+        .split_whitespace()
+        .next()?;
+    let mut parts = version.split(['-', '+']).next()?.split('.');
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
 }
 
 fn github_tier_labels(sys: &dyn System, gh: &Path, owner: &str, token: String) -> Check {
@@ -1129,6 +1183,90 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn seat_git_checks_version_on_bridge_path() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = healthy(d.path());
+        f.env.path_var = "/usr/bin:/bin".into();
+        let dir = d.path().join("git-bin");
+        let git = f.tool_at("git", &dir);
+        std::fs::write(
+            service::unit_path(&f.env, Service::Bridge),
+            format!(
+                "[Service]\nEnvironment=\"PATH={dir}:/usr/bin:/bin\"\n",
+                dir = dir.display()
+            ),
+        )
+        .unwrap();
+        let hub = FakeHub::up();
+        for (output, level, detail) in [
+            (
+                Output::success("git version 2.42.10\n"),
+                Level::Fail,
+                "2.42.10",
+            ),
+            (Output::success("git version 2.43.0\n"), Level::Ok, "2.43.0"),
+            (
+                Output::success("git version 2.50.1 (Apple Git-155)\n"),
+                Level::Ok,
+                "2.50.1",
+            ),
+            (
+                Output::success("git version 2.43.0.windows.1\n"),
+                Level::Ok,
+                "2.43.0",
+            ),
+            (
+                Output::success("git version 2.43.0-unexpected-secret\n"),
+                Level::Ok,
+                "2.43.0",
+            ),
+            (
+                Output::success("unexpected-secret\n"),
+                Level::Fail,
+                "could not read",
+            ),
+            (
+                Output::failure(1, "unexpected-secret"),
+                Level::Fail,
+                "failed",
+            ),
+            (
+                Output {
+                    timed_out: true,
+                    ..Output::default()
+                },
+                Level::Fail,
+                "timed out",
+            ),
+        ] {
+            let git = git.clone();
+            f.on(move |c| {
+                if c.program == git.to_str().unwrap() {
+                    assert_eq!(c.args, ["--version"]);
+                    assert!(c.cwd.is_none());
+                    assert!(c.timeout.is_some());
+                    return output.clone();
+                }
+                Output::success("")
+            });
+            let checks = run(&f, &hub).await;
+            let check = check(&checks, "git").unwrap();
+            assert_eq!(check.level, level, "{check:?}");
+            assert!(check.detail.contains(detail), "{check:?}");
+            assert!(!check.line().contains("unexpected-secret"), "{check:?}");
+            if level == Level::Fail {
+                assert!(check.fix.as_deref().unwrap().contains("Git 2.43.0"));
+            }
+        }
+        f.tools.borrow_mut().remove("git");
+        let checks = run(&f, &hub).await;
+        assert_eq!(
+            check(&checks, "git").unwrap(),
+            &Check::fail("git", "not on PATH", "install git")
+        );
+    }
+
     /// A host where everything is in order, then broken one piece at a time.
     fn healthy(d: &Path) -> Fake {
         let f = Fake::new(d, Os::Linux);
@@ -1166,6 +1304,7 @@ mod tests {
             match (c.program.as_str(), a.as_slice()) {
                 (_, ["auth", "status", "--json"]) => Output::success(r#"{"loggedIn": true}"#),
                 (_, ["sandbox", ..] | ["exec", "resume", ..]) => codex_ok(&a),
+                ("/usr/bin/git", ["--version"]) => Output::success("git version 2.43.0\n"),
                 ("id", _) => Output::success("1000\n"),
                 ("loginctl", _) => Output::success("yes\n"),
                 ("systemctl", [_, "is-active", _]) => Output::success("active\n"),
@@ -1660,6 +1799,7 @@ mod tests {
             match (c.program.as_str(), a.as_slice()) {
                 (_, ["auth", "status", "--json"]) => Output::success(r#"{"loggedIn": true}"#),
                 (_, ["sandbox", ..] | ["exec", "resume", ..]) => codex_ok(&a),
+                ("/usr/bin/git", ["--version"]) => Output::success("git version 2.43.0\n"),
                 ("id", _) => Output::success("1000\n"),
                 ("loginctl", _) => Output::success("yes\n"),
                 ("systemctl", [_, "is-active", _]) => Output::success("active\n"),
@@ -1945,6 +2085,7 @@ mod tests {
                 match (c.program.as_str(), a.as_slice()) {
                     (_, ["auth", "status", "--json"]) => Output::success(r#"{"loggedIn": true}"#),
                     (_, ["sandbox", ..] | ["exec", "resume", ..]) => codex_ok(&a),
+                    ("/usr/bin/git", ["--version"]) => Output::success("git version 2.43.0\n"),
                     ("id", ["-un"]) => Output::success("agents\n"),
                     ("id", _) => Output::success("1001\n"),
                     ("loginctl", _) => Output::success("yes\n"),
@@ -2073,6 +2214,7 @@ mod tests {
             match (c.program.as_str(), a.as_slice()) {
                 (_, ["auth", "status", "--json"]) => Output::success(r#"{"loggedIn": true}"#),
                 (_, ["sandbox", ..] | ["exec", "resume", ..]) => codex_ok(&a),
+                ("/usr/bin/git", ["--version"]) => Output::success("git version 2.43.0\n"),
                 ("id", _) => Output::success("1000\n"),
                 ("loginctl", _) => Output::success("yes\n"),
                 ("systemctl", ["--user", "is-active", _]) if session => Output::success("active\n"),

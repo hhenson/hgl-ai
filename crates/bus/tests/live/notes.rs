@@ -110,6 +110,10 @@ async fn fetch_returns_at_the_first_note_and_respects_max(layout: Layout) {
             .await
             .unwrap();
     }
+    within(20, "w3 has three pending notes", async || {
+        stream.consumer_info("inbox-w3").await.unwrap().num_pending >= 3
+    })
+    .await;
     let got = inbox.fetch(2, LONG).await.unwrap();
     assert_eq!(
         got.iter().map(|d| d.note.body.as_str()).collect::<Vec<_>>(),

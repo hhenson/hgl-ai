@@ -1,3 +1,7 @@
+use async_nats::jetstream::context::{
+    CreateKeyValueError, UpdateKeyValueError, UpdateKeyValueErrorKind,
+};
+
 use super::*;
 
 impl Bus {
@@ -16,6 +20,17 @@ impl Bus {
         &self,
         opts: ProvisionOptions,
         screen_controller: Option<&Seat>,
+    ) -> Result<()> {
+        self.provision_reporting(opts, screen_controller, |_| {})
+            .await
+    }
+
+    /// Report each newly provisioned role-accessible bucket, even if a later step fails.
+    pub async fn provision_reporting(
+        &self,
+        opts: ProvisionOptions,
+        screen_controller: Option<&Seat>,
+        mut created: impl FnMut(&'static str),
     ) -> Result<()> {
         self.js
             .create_or_update_stream(stream::Config {
@@ -158,18 +173,23 @@ impl Bus {
             build::BUCKET,
         ];
         for (bucket, description, storage, history, max_age) in buckets {
-            self.js
-                .create_or_update_key_value(kv::Config {
-                    bucket: bucket.to_string(),
-                    description: description.to_string(),
-                    storage,
-                    history,
-                    max_age,
-                    max_value_size: MAX_VALUE_BYTES as i32,
-                    ..Default::default()
-                })
-                .await
-                .map_err(|e| nats(&format!("provisioning bucket {bucket}"), e))?;
+            let config = kv::Config {
+                bucket: bucket.to_string(),
+                description: description.to_string(),
+                storage,
+                history,
+                max_age,
+                max_value_size: MAX_VALUE_BYTES as i32,
+                ..Default::default()
+            };
+            let update = self.js.update_key_value(config.clone()).await.map(drop);
+            if create_missing_bucket(bucket, update, async {
+                self.js.create_key_value(config).await.map(drop)
+            })
+            .await?
+            {
+                created(bucket);
+            }
         }
         self.provision_canary().await?;
         Ok(())
@@ -248,5 +268,51 @@ impl Bus {
         self.configure_inbox(&Seat::screen(), InboxOptions::default(), controller)
             .await
             .map(drop)
+    }
+}
+
+/// JetStream's update distinguishes a missing bucket from a failed update.
+async fn create_missing_bucket(
+    bucket: &str,
+    update: std::result::Result<(), UpdateKeyValueError>,
+    create: impl Future<Output = std::result::Result<(), CreateKeyValueError>>,
+) -> Result<bool> {
+    match update {
+        Ok(()) => Ok(false),
+        Err(e) if e.kind() == UpdateKeyValueErrorKind::NotFound => {
+            create
+                .await
+                .map_err(|e| nats(&format!("creating bucket {bucket}"), e))?;
+            Ok(true)
+        }
+        Err(e) => Err(nats(&format!("updating bucket {bucket}"), e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_a_missing_bucket_is_created_and_reported() {
+        let missing = Err(UpdateKeyValueErrorKind::NotFound.into());
+        assert!(
+            create_missing_bucket(KV_VERDICTS, missing, async { Ok(()) })
+                .await
+                .unwrap()
+        );
+
+        let unexpected = || async { panic!("only a missing bucket may be created") };
+        assert!(
+            !create_missing_bucket(KV_VERDICTS, Ok(()), unexpected())
+                .await
+                .unwrap()
+        );
+        let timed_out = Err(UpdateKeyValueErrorKind::TimedOut.into());
+        assert!(
+            create_missing_bucket(KV_VERDICTS, timed_out, unexpected())
+                .await
+                .is_err()
+        );
     }
 }
