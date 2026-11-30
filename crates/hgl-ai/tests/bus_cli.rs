@@ -149,6 +149,38 @@ impl Hub {
         c.wait_with_output().unwrap()
     }
 
+    fn install_landing_gh(&self, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut cfg = hgl_ai_config::Config::load(&self.config).unwrap();
+        let token = self.dir.0.join("test-token");
+        std::fs::write(&token, "fixture").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        cfg.github.token_file = Some(token.display().to_string());
+        cfg.github.merge_token_file = cfg.github.token_file.clone();
+        cfg.save(&self.config).unwrap();
+        let gh = self.dir.0.join("gh");
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn start_landing_helper(&self, head: &str, main: &str, operation: &serde_json::Value) -> Child {
+        let mut child = self
+            .cmd(&["gh", "approve-and-merge", "hgl-ai", "7", head, main])
+            .env("PATH", &self.dir.0)
+            .env_remove("RUST_MIN_STACK")
+            .stdout(Stdio::piped())
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(
+            child.stdin.take().unwrap(),
+            &serde_json::json!({"operation":operation,"json":false}),
+        )
+        .unwrap();
+        child
+    }
+
     fn token(&self) -> String {
         std::fs::read_to_string(self.dir.0.join("hub.token"))
             .unwrap()
@@ -1095,27 +1127,36 @@ async fn nats_for(hub: &Hub, credential: &str) -> async_nats::jetstream::Context
     )
 }
 
+fn landing_operation(head: &str, timeout: u64, once: bool) -> serde_json::Value {
+    let gate = serde_json::json!({"repo":"hgl-ai","pr":7,"head":head,"triaged":false,
+            "hygiene_read":false,"no_update":false,"dry_run":false,"seats":[],"no_comment":true});
+    if once {
+        serde_json::json!({"Once":gate})
+    } else {
+        serde_json::json!({"Land":{"gate":gate,"timeout":{"secs":timeout,"nanos":0},
+                "interval":{"secs":60,"nanos":0},"no_pins":true}})
+    }
+}
+
 #[tokio::test]
 async fn terminated_landing_helper_releases_its_lease_before_exit() {
-    use std::os::unix::fs::PermissionsExt;
     let Some(hub) = Hub::start("helper-stop") else {
         return;
     };
     ok(&hub.run(&["init"]));
     let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
-    let token = hub.dir.0.join("test-token");
-    std::fs::write(&token, "fixture").unwrap();
-    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
-    cfg.github.token_file = Some(token.display().to_string());
-    cfg.github.merge_token_file = cfg.github.token_file.clone();
     cfg.github.repos = vec!["hgl-ai".into()];
     cfg.github.gate.entry("hgl-ai".into()).or_default().train = true;
     cfg.save(&hub.config).unwrap();
-    let gh = hub.dir.0.join("gh");
     // A slow GitHub read gives the helper work in flight under the lock. The stub
     // also exits if a hard kill reparents it.
-    std::fs::write(&gh, "#!/bin/sh\n[ \"$1\" = auth ] && exit 0\nparent=$PPID\nwhile kill -0 \"$parent\" 2>/dev/null; do /bin/sleep 0.1; done\n").unwrap();
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    hub.install_landing_gh(
+        r#"#!/bin/sh
+[ "$1" = auth ] && exit 0
+parent=$PPID
+while kill -0 "$parent" 2>/dev/null; do /bin/sleep 0.1; done
+"#,
+    );
     let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
     let key = "lock.land.hgl-ai";
 
@@ -1127,31 +1168,8 @@ async fn terminated_landing_helper_releases_its_lease_before_exit() {
         .await
         .unwrap();
     let front = serde_json::json!({"TrainFront":{"repo":"hgl-ai","pr":7,"head":head,"main":main,"revision":revision}});
-    let land = |timeout| {
-        serde_json::json!({"Land":{
-            "gate":{"repo":"hgl-ai","pr":7,"head":head,"triaged":false,"hygiene_read":false,"no_update":false,"dry_run":false,"seats":[],"no_comment":true},
-            "timeout":{"secs":timeout,"nanos":0},"interval":{"secs":60,"nanos":0},"no_pins":true
-        }})
-    };
-    let helper = |operation: &serde_json::Value| {
-        let mut child = hub
-            .cmd(&["gh", "approve-and-merge", "hgl-ai", "7", &head, &main])
-            .env("PATH", &hub.dir.0)
-            .env_remove("RUST_MIN_STACK")
-            .stdout(Stdio::piped())
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let body = serde_json::json!({"operation":operation,"json":false});
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(body.to_string().as_bytes())
-            .unwrap();
-        child
-    };
+    let land = |timeout| landing_operation(&head, timeout, false);
+    let helper = |operation: &serde_json::Value| hub.start_landing_helper(&head, &main, operation);
     bus.state_put("hold", "test hold").await.unwrap();
     for (op, report) in [
         (land(120), "hold active (test hold) HOLD"),
@@ -1223,5 +1241,73 @@ async fn terminated_landing_helper_releases_its_lease_before_exit() {
             );
         }
         assert!(bus.lock_get(key).await.unwrap().is_none());
+    }
+}
+
+/// Enter gate::fill in the real binary. The PR head changes after the gate reads
+/// main, so the tier check must return WAIT and release the acquired lease.
+#[tokio::test]
+async fn landing_commands_reach_the_gate_on_the_default_stack() {
+    let Some(hub) = Hub::start("helper-gate") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let mut pr: serde_json::Value =
+        serde_json::from_str(include_str!("../../gh/tests/fixtures/pr-open.json")).unwrap();
+    let head = pr["head"]["sha"].as_str().unwrap().to_owned();
+    let main = pr["base"]["sha"].as_str().unwrap().to_owned();
+    pr["head"]["repo"]["full_name"] = "hhenson/hgl-ai".into();
+    pr["base"]["repo"] = serde_json::json!({"full_name":"hhenson/hgl-ai"});
+    pr["changed_files"] = 1.into();
+    pr["labels"] = serde_json::json!([]);
+    let dir = &hub.dir.0;
+    std::fs::write(dir.join("pr"), pr.to_string()).unwrap();
+    pr["head"]["sha"] = "3".repeat(40).into();
+    std::fs::write(dir.join("moved"), pr.to_string()).unwrap();
+    std::fs::write(
+        dir.join("main"),
+        serde_json::json!({"object":{"sha":main}}).to_string(),
+    )
+    .unwrap();
+    hub.install_landing_gh(
+        r#"#!/bin/sh
+cd "${0%/*}" || exit 1
+case "$*" in
+    auth*) exit 0 ;;
+    *git/ref/heads/main) : > main-read; exec /bin/cat main ;;
+    *pulls/7) if [ -f main-read ]; then exec /bin/cat moved; else exec /bin/cat pr; fi ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
+    for command in ["Land", "Once", "direct"] {
+        let output = match command {
+            "direct" => hub
+                .cmd(&["gh", "land", "hgl-ai", "7", &head, "--timeout", "0s"])
+                .env("PATH", dir)
+                .env_remove("RUST_MIN_STACK")
+                .output()
+                .unwrap(),
+            _ => hub
+                .start_landing_helper(
+                    &head,
+                    &main,
+                    &landing_operation(&head, 10, command == "Once"),
+                )
+                .wait_with_output()
+                .unwrap(),
+        };
+        assert_eq!(output.status.code(), Some(3), "{command}: {}", err(&output));
+        assert!(
+            err(&output).contains("moved while checking the tier WAIT"),
+            "{command}: {}",
+            err(&output)
+        );
+        assert!(
+            bus.lock_get("lock.land.hgl-ai").await.unwrap().is_none(),
+            "{command}"
+        );
+        std::fs::remove_file(dir.join("main-read")).unwrap();
     }
 }

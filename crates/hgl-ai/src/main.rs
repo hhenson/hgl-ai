@@ -112,32 +112,7 @@ async fn run(cli: Cli, notify_socket: Option<std::ffi::OsString>) {
         config_path: cli.config,
         json: cli.json,
     };
-    let res = match cli.command {
-        Command::Server(a) => cmd::server::run(&ctx, a).await,
-        Command::Client(a) => cmd::client::run(&ctx, a).await,
-        Command::Init => cmd::state::init(&ctx).await,
-        Command::Doctor => cmd::doctor::run(&ctx).await,
-        Command::Seat(a) => cmd::seat::run(&ctx, a).await,
-        Command::Agent(a) => cmd::agent::run(&ctx, a).await,
-        Command::Bridge(a) => cmd::bridge::run(&ctx, a, notify_socket).await,
-        Command::Note(a) => cmd::note::run(&ctx, a).await,
-        Command::State(a) => cmd::state::run(&ctx, a).await,
-        Command::Hosts => cmd::state::hosts(&ctx).await,
-        Command::Tree(a) => cmd::tree::run(&ctx, a).await,
-        Command::Cap(a) => cmd::cap::run(&ctx, a).await,
-        Command::Gh(a) => cmd::gh::run(&ctx, a).await,
-        Command::Ask(a) => cmd::owner::ask(&ctx, *a).await,
-        Command::Thread(a) => cmd::owner::thread(&ctx, a).await,
-        Command::Status(a) => cmd::owner::status(&ctx, a).await,
-        Command::Decision(a) => cmd::owner::decision(&ctx, a).await,
-        Command::Screen(a) => cmd::screen::run(&ctx, a).await,
-        Command::Console(a) => cmd::console::run(&ctx, a).await,
-        Command::Slack(a) => cmd::slack::run(&ctx, a).await,
-        Command::Usage(a) => cmd::usage::run(&ctx, a).await,
-        Command::Build(a) => cmd::build::run(&ctx, a).await,
-        Command::Precheck(a) => cmd::precheck::run(&ctx, a).await,
-        Command::Builder(a) => cmd::builder::run(&ctx, a).await,
-    };
+    let res = dispatch(&ctx, cli.command, notify_socket).await;
     let code = match res {
         Ok(code) => code,
         Err(e) => {
@@ -146,6 +121,41 @@ async fn run(cli: Cli, notify_socket: Option<std::ffi::OsString>) {
         }
     };
     std::process::exit(code);
+}
+
+// Box each command before polling it. A single async match would carry
+// the largest command future on the main thread throughout every command.
+fn dispatch(
+    ctx: &cmd::Ctx,
+    command: Command,
+    notify_socket: Option<std::ffi::OsString>,
+) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<i32>> + '_>> {
+    match command {
+        Command::Server(a) => Box::pin(cmd::server::run(ctx, a)),
+        Command::Client(a) => Box::pin(cmd::client::run(ctx, a)),
+        Command::Init => Box::pin(cmd::state::init(ctx)),
+        Command::Doctor => Box::pin(cmd::doctor::run(ctx)),
+        Command::Seat(a) => Box::pin(cmd::seat::run(ctx, a)),
+        Command::Agent(a) => Box::pin(cmd::agent::run(ctx, a)),
+        Command::Bridge(a) => Box::pin(cmd::bridge::run(ctx, a, notify_socket)),
+        Command::Note(a) => Box::pin(cmd::note::run(ctx, a)),
+        Command::State(a) => Box::pin(cmd::state::run(ctx, a)),
+        Command::Hosts => Box::pin(cmd::state::hosts(ctx)),
+        Command::Tree(a) => Box::pin(cmd::tree::run(ctx, a)),
+        Command::Cap(a) => Box::pin(cmd::cap::run(ctx, a)),
+        Command::Gh(a) => cmd::gh::run(ctx, a),
+        Command::Ask(a) => Box::pin(cmd::owner::ask(ctx, *a)),
+        Command::Thread(a) => Box::pin(cmd::owner::thread(ctx, a)),
+        Command::Status(a) => Box::pin(cmd::owner::status(ctx, a)),
+        Command::Decision(a) => Box::pin(cmd::owner::decision(ctx, a)),
+        Command::Screen(a) => Box::pin(cmd::screen::run(ctx, a)),
+        Command::Console(a) => Box::pin(cmd::console::run(ctx, a)),
+        Command::Slack(a) => Box::pin(cmd::slack::run(ctx, a)),
+        Command::Usage(a) => Box::pin(cmd::usage::run(ctx, a)),
+        Command::Build(a) => Box::pin(cmd::build::run(ctx, a)),
+        Command::Precheck(a) => Box::pin(cmd::precheck::run(ctx, a)),
+        Command::Builder(a) => Box::pin(cmd::builder::run(ctx, a)),
+    }
 }
 
 #[cfg(test)]

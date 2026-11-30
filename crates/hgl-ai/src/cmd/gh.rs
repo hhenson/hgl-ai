@@ -58,6 +58,7 @@ enum Cmd {
     Land(LandArgs),
     /// Release a landing lease after proving its process is gone on this installation.
     ReleaseStaleLand {
+        #[arg(value_parser = crate::cmd::repo_arg)]
         repo: String,
         #[arg(long)]
         dry_run: bool,
@@ -526,20 +527,36 @@ fn batch_error(e: hgl_ai_gh::Error) -> anyhow::Error {
     }
 }
 
-pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
+pub fn run(
+    ctx: &Ctx,
+    args: Args,
+) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<i32>> + '_>> {
+    // Landing helpers never poll the coordinator watchdog or the general command
+    // dispatcher. Each has a large frame even when its other arms are inactive.
+    match *args.cmd {
+        Cmd::Coord {
+            cmd:
+                mode @ CoordCmd::Run {
+                    once,
+                    dry_run: false,
+                    interval,
+                },
+        } => Box::pin(run_coordinator(ctx, mode, once, interval)),
+        cmd @ (Cmd::Land(_) | Cmd::MergeIfClean(_) | Cmd::ApproveAndMerge { .. }) => {
+            Box::pin(run_landing(ctx, cmd))
+        }
+        _ => Box::pin(run_github(ctx, args)),
+    }
+}
+
+async fn run_coordinator(
+    ctx: &Ctx,
+    mode: CoordCmd,
+    once: bool,
+    interval: Option<Duration>,
+) -> anyhow::Result<i32> {
     use hgl_ai_gh::tasks::inbox_watch;
 
-    let Cmd::Coord {
-        cmd:
-            mode @ CoordCmd::Run {
-                once,
-                dry_run: false,
-                interval,
-            },
-    } = *args.cmd
-    else {
-        return run_github(ctx, args).await;
-    };
     let cfg = ctx.load_config()?;
     let bus = Bus::connect(&cfg).await?;
     let controller = cfg.controller()?;
@@ -547,7 +564,10 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let threshold = cfg.controller_inbox_overdue();
     if once {
         let checked = inbox_watch::check(&bus, &controller, &sender, threshold).await;
-        let result = run_github(ctx, args).await?;
+        let args = Args {
+            cmd: Box::new(Cmd::Coord { cmd: mode }),
+        };
+        let result = Box::pin(run_github(ctx, args)).await?;
         checked.map_err(lift)?;
         return Ok(result);
     }
@@ -560,7 +580,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let args = Args {
                 cmd: Box::new(Cmd::Coord { cmd: mode }),
             };
-            let _ = run_github(ctx, args).await;
+            let _ = Box::pin(run_github(ctx, args)).await;
             tracing::warn!("GitHub coordinator round stopped. Check GitHub access.");
             tokio::time::sleep(retry).await;
         }
@@ -568,6 +588,57 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     tokio::select! {
         r = github => r,
         () = inbox_watch::run(&bus, &controller, &sender, threshold) => Ok(EXIT_OK),
+    }
+}
+
+async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {
+    let cfg = ctx.load_config()?;
+    let mut s = Settings::from_config(&cfg)?;
+    let takes_lock = match &cmd {
+        Cmd::Land(a) => !a.gate.dry_run && !cfg.github.landing_via_sudo,
+        Cmd::MergeIfClean(g) => !g.dry_run && !cfg.github.landing_via_sudo,
+        Cmd::ApproveAndMerge { .. } => true,
+        _ => unreachable!("landing command"),
+    };
+    if takes_lock {
+        s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
+    }
+    // Preflight precedes GitHub authentication on the landing path.
+    let gh = configured_gh(&cfg)?;
+    match cmd {
+        Cmd::MergeIfClean(a) => {
+            Box::pin(crossing::run(
+                ctx,
+                &cfg,
+                &s,
+                &gh,
+                crossing::Operation::Once(a),
+            ))
+            .await
+        }
+        Cmd::Land(a) => {
+            Box::pin(crossing::run(
+                ctx,
+                &cfg,
+                &s,
+                &gh,
+                crossing::Operation::Land(a),
+            ))
+            .await
+        }
+        Cmd::ApproveAndMerge {
+            repo,
+            pr,
+            head,
+            main,
+        } => match Box::pin(crossing::receive(&cfg, &s, &gh, &repo, pr, &head, &main)).await {
+            Ok(code) => Ok(code),
+            Err(e) => {
+                eprintln!("{}", land::status_line(&e.to_string()));
+                Ok(super::exit_code_for(&e))
+            }
+        },
+        _ => unreachable!("landing command"),
     }
 }
 
@@ -592,39 +663,22 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         );
     }
     let cfg = ctx.load_config()?;
-    let mut s = Settings::from_config(&cfg)?;
+    let s = Settings::from_config(&cfg)?;
     if let Cmd::ReleaseStaleLand { repo, dry_run } = args.cmd.as_ref() {
         return crossing::release_stale(ctx, &cfg, repo, *dry_run).await;
     }
     if let Cmd::ReleaseStaleLocal { dry_run } = args.cmd.as_ref() {
         return crossing::release_local(ctx, &cfg, "hgl-ai", *dry_run).await;
     }
-    let takes_lock = match args.cmd.as_ref() {
-        Cmd::Land(a) => !a.gate.dry_run && !cfg.github.landing_via_sudo,
-        Cmd::MergeIfClean(g) => !g.dry_run && !cfg.github.landing_via_sudo,
-        Cmd::Train {
-            dry_run: false,
-            cmd: None,
-            ..
-        } => !cfg.github.landing_via_sudo,
-        Cmd::ApproveAndMerge { .. } => true,
-        _ => false,
-    };
-    if takes_lock {
-        s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
-    }
     let gh = if matches!(args.cmd.as_ref(), Cmd::Bot { .. }) {
         GhCli::default()
     } else if matches!(
         *args.cmd,
-        Cmd::Coord { .. } | Cmd::Train { .. } | Cmd::ApproveAndMerge { .. } | Cmd::Batch { .. }
+        Cmd::Coord { .. } | Cmd::Train { .. } | Cmd::Batch { .. }
     ) {
         // The coordinator can deliver durable alerts even when GitHub auth fails.
         configured_gh(&cfg)?
-    } else if matches!(
-        *args.cmd,
-        Cmd::Land(_) | Cmd::MergeIfClean(_) | Cmd::Pins { .. }
-    ) {
+    } else if matches!(*args.cmd, Cmd::Pins { .. }) {
         // A landing's preflight (the hold, another lander's merged landing) comes before any
         // GitHub call, `gh auth status` included; refused credentials surface at the first
         // call after it.
@@ -790,10 +844,6 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::ReleaseStaleLand { .. } | Cmd::ReleaseStaleLocal { .. } => {
             unreachable!("handled before GitHub auth")
         }
-        Cmd::MergeIfClean(a) => {
-            crossing::run(ctx, &cfg, &s, &gh, crossing::Operation::Once(a)).await
-        }
-        Cmd::Land(a) => crossing::run(ctx, &cfg, &s, &gh, crossing::Operation::Land(a)).await,
         Cmd::Batch { dry_run, cmd } => {
             let me = std::env::var("HGL_AI_SEAT").ok();
             if !dry_run && me.as_deref() != Some(s.controller.as_str()) {
@@ -847,18 +897,9 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             }
             Ok(EXIT_OK)
         }
-        Cmd::ApproveAndMerge {
-            repo,
-            pr,
-            head,
-            main,
-        } => match crossing::receive(&cfg, &s, &gh, &repo, pr, &head, &main).await {
-            Ok(code) => Ok(code),
-            Err(e) => {
-                eprintln!("{}", land::status_line(&e.to_string()));
-                Ok(super::exit_code_for(&e))
-            }
-        },
+        Cmd::Land(_) | Cmd::MergeIfClean(_) | Cmd::ApproveAndMerge { .. } => {
+            unreachable!("dispatched as landing commands")
+        }
         Cmd::Train { repo, dry_run, cmd } => {
             if repo.is_some() && cmd.is_some() {
                 anyhow::bail!("give a repository or train subcommand, not both");
@@ -869,6 +910,7 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     let repo = repo
                         .ok_or_else(|| anyhow::anyhow!("give a repository or train subcommand"))?;
                     let url = cfg.github.clone_url_for(&repo);
+                    let mut s = s;
                     let pass = if dry_run {
                         hgl_ai_gh::train::step(
                             &ReadOnly(gh.clone()),
@@ -881,6 +923,9 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         )
                         .await
                     } else {
+                        if !cfg.github.landing_via_sudo {
+                            s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
+                        }
                         let builds = gate_builds(&cfg)?;
                         hgl_ai_gh::train::step(&gh, &s, &bus, &repo, &url, false, Some(&builds))
                             .await
@@ -893,13 +938,13 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         println!("{line}");
                     }
                     if let Some(front) = pass.front {
-                        return crossing::run(
+                        return Box::pin(crossing::run(
                             ctx,
                             &cfg,
                             &s,
                             &gh,
                             crossing::Operation::TrainFront(front),
-                        )
+                        ))
                         .await;
                     }
                 }
