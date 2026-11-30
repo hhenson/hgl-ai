@@ -2,6 +2,7 @@ use serde_json::json;
 
 use super::*;
 use crate::exec::fake::FakeGh;
+use crate::release::{Config, Entry};
 use crate::testutil::settings;
 
 const CONFIG: &str = include_str!("../../../../release.toml");
@@ -48,10 +49,17 @@ fn github(gh: FakeGh) -> FakeGh {
     )
 }
 
-fn opts(release: &Release) -> PlanOpts<'_> {
+fn sources(entry: &Entry) -> &Release {
+    let Entry::Sources(release) = entry else {
+        panic!("expected explicit version sources")
+    };
+    release
+}
+
+fn opts(entry: &Entry) -> PlanOpts<'_> {
     PlanOpts {
         repo: "hgl-ai",
-        release,
+        release: sources(entry),
         revision: 42,
         today: NaiveDate::from_ymd_opt(2126, 11, 30).unwrap(),
         part: None,
@@ -61,7 +69,7 @@ fn opts(release: &Release) -> PlanOpts<'_> {
 
 #[tokio::test]
 async fn plan_uses_all_version_sources_at_one_main_and_all_tag_pages() {
-    let file = ReleaseFile::parse(CONFIG, "hgl-ai").unwrap();
+    let file = Config::parse("hgl-ai", CONFIG).unwrap();
     let release = file.select("hgl-ai", None).unwrap();
     let gh = ReadOnly(github(
         FakeGh::default().on("git/ref/heads/main", &main_ref(MAIN)),
@@ -105,7 +113,7 @@ async fn plan_uses_all_version_sources_at_one_main_and_all_tag_pages() {
 
 #[tokio::test]
 async fn plan_refuses_main_that_advanced_during_the_read() {
-    let file = ReleaseFile::parse(CONFIG, "hgl-ai").unwrap();
+    let file = Config::parse("hgl-ai", CONFIG).unwrap();
     let gh = ReadOnly(github(
         FakeGh::default()
             .once("git/ref/heads/main", &main_ref(MAIN))
@@ -119,7 +127,7 @@ async fn plan_refuses_main_that_advanced_during_the_read() {
 
 #[tokio::test]
 async fn plan_refuses_an_out_of_sync_pin() {
-    let config = ReleaseFile::parse(CONFIG, "hgl-ai").unwrap();
+    let config = Config::parse("hgl-ai", CONFIG).unwrap();
     let gh = ReadOnly(github(
         FakeGh::default()
             .once(
@@ -142,7 +150,7 @@ async fn plan_refuses_an_out_of_sync_pin() {
 #[tokio::test]
 async fn plan_suppresses_remote_diagnostics_and_malformed_refs() {
     let secret = "ghp_abcdefghijklmnopqrstuvwxyz";
-    let file = ReleaseFile::parse(CONFIG, "hgl-ai").unwrap();
+    let file = Config::parse("hgl-ai", CONFIG).unwrap();
     let release = file.select("hgl-ai", None).unwrap();
     for gh in [
         FakeGh::default().fail(
@@ -181,8 +189,8 @@ workflows = ["Publish plugin"]
 timeout = "1h"
 "#;
     let text = format!("{CONFIG}{other}");
-    let file = ReleaseFile::parse(&text, "hgl-ai").unwrap();
-    let cfg = &file.select("hgl-ai", Some("plugin")).unwrap().version;
+    let file = Config::parse("hgl-ai", &text).unwrap();
+    let cfg = &sources(file.select("hgl-ai", Some("plugin")).unwrap()).version;
     let today = opts(file.select("hgl-ai", None).unwrap()).today;
     assert_eq!(
         cfg.next(
@@ -216,7 +224,7 @@ timeout = "1h"
         ),
         CONFIG.replace("Release", r"Release\nspoofed"),
     ] {
-        let error = ReleaseFile::parse(&text, "hgl-ai").unwrap_err();
+        let error = Config::parse("hgl-ai", &text).unwrap_err();
         assert!(!error.to_string().contains(secret));
     }
     assert!(parse_selector(&format!("hgl-ai:{secret}")).is_err());

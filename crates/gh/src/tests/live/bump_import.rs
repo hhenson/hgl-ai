@@ -1,6 +1,6 @@
 use hgl_ai_bus::BusError;
 
-use crate::bump;
+use crate::release::{import_config, load};
 
 use super::{bus, hub};
 
@@ -13,23 +13,25 @@ async fn concurrent_import_and_restart_keep_one_revision() {
     let first = bus(&hub).await;
     let second = bus(&hub).await;
     let (a, b) = tokio::join!(
-        bump::import(&first, "hgl-ai", CONFIG),
-        bump::import(&second, "HGL-AI", CONFIG)
+        import_config(&first, "hgl-ai", CONFIG, false),
+        import_config(&second, "HGL-AI", CONFIG, false)
     );
-    let revision = a.unwrap();
-    assert_eq!(revision, b.unwrap());
+    let revision = a.unwrap().unwrap();
+    assert_eq!(Some(revision), b.unwrap());
     assert_eq!(first.build_history(KEY).await.unwrap().len(), 1);
     drop(first);
     drop(second);
 
     let restarted = bus(&hub).await;
-    assert_eq!(bump::load(&restarted, "hgl-ai").await.unwrap().1, revision);
+    assert_eq!(load(&restarted, "hgl-ai").await.unwrap().1, revision);
     assert_eq!(
-        bump::import(&restarted, "hgl-ai", CONFIG).await.unwrap(),
-        revision
+        import_config(&restarted, "hgl-ai", CONFIG, false)
+            .await
+            .unwrap(),
+        Some(revision)
     );
     assert!(
-        bump::import(&restarted, "hgl-ai", "broken TOML")
+        import_config(&restarted, "hgl-ai", "broken TOML", false)
             .await
             .is_err()
     );
@@ -41,7 +43,10 @@ async fn release_storage_refuses_one_of_two_writes_at_the_same_revision() {
     let Some(hub) = hub() else { return };
     let first = bus(&hub).await;
     let second = bus(&hub).await;
-    let old = bump::import(&first, "hgl-ai", CONFIG).await.unwrap();
+    let old = import_config(&first, "hgl-ai", CONFIG, false)
+        .await
+        .unwrap()
+        .unwrap();
     let text_a = CONFIG.replace("110m", "90m");
     let text_b = CONFIG.replace("110m", "100m");
     let (a, b) = tokio::join!(

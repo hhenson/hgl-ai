@@ -7,15 +7,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Result, invalid};
 
-pub const MAX_CONFIG_BYTES: usize = 64 << 10;
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReleaseFile {
-    #[serde(rename = "release")]
-    releases: Vec<Release>,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Release {
@@ -29,6 +20,8 @@ pub struct Release {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VersionConfig {
+    // Also understood by landers that import adapter-only configurations.
+    pub source: Option<String>,
     pub scheme: Scheme,
     pub tag: String,
     pub sources: Vec<Source>,
@@ -113,55 +106,22 @@ pub enum TapFlow {
     Bottle,
 }
 
-impl ReleaseFile {
-    pub fn parse(text: &str, repo: &str) -> Result<Self> {
-        check_repo(repo)?;
-        if text.len() > MAX_CONFIG_BYTES {
-            return Err(invalid("release.toml exceeds 64 KiB"));
-        }
-        let file: Self = toml::from_str(text).map_err(|error: toml::de::Error| {
-            // The usual TOML error includes source text. Report only the line.
-            let line = error.span().map_or(1, |span| {
-                1 + text.as_bytes()[..span.start.min(text.len())]
-                    .iter()
-                    .filter(|&&b| b == b'\n')
-                    .count()
-            });
-            invalid(format!("invalid release.toml at line {line}"))
-        })?;
-        unique(
-            file.releases.iter().map(|r| r.name(repo)),
-            component,
-            "release names",
-        )?;
-        if file.releases.is_empty() {
-            return Err(invalid("release.toml must define at least one release"));
-        }
-        for release in &file.releases {
-            release.validate()?;
-        }
-        Ok(file)
-    }
-
-    pub fn select(&self, repo: &str, name: Option<&str>) -> Result<&Release> {
-        self.releases
-            .iter()
-            .find(|r| r.name(repo) == name.unwrap_or(repo))
-            .ok_or_else(|| invalid("no matching release in release.toml; specify REPO:NAME"))
-    }
-}
-
 impl Release {
     pub fn name<'a>(&'a self, repo: &'a str) -> &'a str {
         self.name.as_deref().unwrap_or(repo)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         let v = &self.version;
         if v.tag.matches("{version}").count() != 1 || !component(&v.tag.replace("{version}", "1")) {
             return Err(invalid(
                 "release tag must be a tag name with one {version} placeholder",
             ));
+        }
+        if let Some(primary) = &v.source
+            && v.sources.first().is_none_or(|s| s.kind() != primary)
+        {
+            return Err(invalid("source must match the first version source"));
         }
         if v.sources.is_empty() {
             return Err(invalid("release version must declare at least one source"));
@@ -205,6 +165,15 @@ impl Release {
 }
 
 impl Source {
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::CargoWorkspace { .. } => "cargo-workspace",
+            Self::CargoLock { .. } => "cargo-lock",
+            Self::TomlKey { .. } => "toml-key",
+            Self::File { .. } => "file",
+        }
+    }
+
     pub fn path(&self) -> &str {
         match self {
             Self::CargoWorkspace { path }
@@ -240,6 +209,13 @@ impl Trigger {
 }
 
 impl Target {
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::GithubRelease { .. } => "github-release",
+            Self::HomebrewTap { .. } => "homebrew-tap",
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::GithubRelease { name, .. } | Self::HomebrewTap { name, .. } => name,

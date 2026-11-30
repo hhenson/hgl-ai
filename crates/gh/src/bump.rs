@@ -1,4 +1,4 @@
-//! Import a repository's release configuration and plan a bump using read-only GitHub calls.
+//! Plan a bump from an imported release configuration using read-only GitHub calls.
 
 mod config;
 mod version;
@@ -7,17 +7,17 @@ use std::fmt::{self, Write as _};
 
 use base64::Engine as _;
 use chrono::NaiveDate;
-use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::repo_key;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::exec::{Gh, ReadOnly};
 use crate::{Result, Settings, invalid, redacted_gh_error};
 
-pub use config::{MAX_CONFIG_BYTES, ReleaseFile};
+pub use config::Release;
+pub(crate) use config::check_repo;
 pub use version::Part;
 
-use config::{Release, Scheme, Source, Target, Trigger, TriggerKind, check_repo, component};
+use config::{Scheme, Source, Target, Trigger, TriggerKind, component};
 
 pub fn parse_selector(selector: &str) -> Result<(String, Option<String>)> {
     let (repo, name) = match selector.split_once(':') {
@@ -27,42 +27,6 @@ pub fn parse_selector(selector: &str) -> Result<(String, Option<String>)> {
     };
     check_repo(repo)?;
     Ok((repo_key(repo), name))
-}
-
-fn key(repo: &str) -> Result<String> {
-    check_repo(repo)?;
-    Ok(format!("release.{}", repo_key(repo)))
-}
-
-/// Validate before publishing a single revision. Replaying the same import keeps its revision.
-pub async fn import(bus: &Bus, repo: &str, text: &str) -> Result<u64> {
-    let key = key(repo)?;
-    ReleaseFile::parse(text, &repo_key(repo))?;
-    let before = bus.build_get(&key).await?;
-    let bytes = text.as_bytes();
-    if let Some(entry) = &before
-        && entry.value == bytes
-    {
-        return Ok(entry.revision);
-    }
-    let expected = before.map_or(0, |entry| entry.revision);
-    match bus.build_update(&key, bytes, expected).await {
-        Err(conflict @ BusError::Conflict { .. }) => match bus.build_get(&key).await? {
-            Some(entry) if entry.value == bytes => Ok(entry.revision),
-            _ => Err(conflict.into()),
-        },
-        result => Ok(result?),
-    }
-}
-
-pub async fn load(bus: &Bus, repo: &str) -> Result<(ReleaseFile, u64)> {
-    let entry = bus
-        .build_get(&key(repo)?)
-        .await?
-        .ok_or_else(|| invalid("no imported release configuration; use gh release import"))?;
-    let text = std::str::from_utf8(&entry.value)
-        .map_err(|_| invalid("release configuration is not UTF-8"))?;
-    Ok((ReleaseFile::parse(text, &repo_key(repo))?, entry.revision))
 }
 
 #[derive(Debug, Serialize)]

@@ -1,6 +1,7 @@
 [[release]]
 
 [release.version]
+source = "cargo-workspace"
 scheme = "year.month.count"
 tag = "{version}"
 sources = [
@@ -9,7 +10,7 @@ sources = [
     "hgl-ai", "hgl-ai-bridge", "hgl-ai-build", "hgl-ai-bus", "hgl-ai-cap",
     "hgl-ai-config", "hgl-ai-console", "hgl-ai-gh", "hgl-ai-install",
     "hgl-ai-notify", "hgl-ai-owner", "hgl-ai-proto", "hgl-ai-slack",
-    "hgl-ai-tree", "hgl-ai-usage",
+    "hgl-ai-seatbelt", "hgl-ai-tree", "hgl-ai-usage",
   ] },
   { kind = "toml-key", path = "containers/versions.toml", key = "hgl_ai" },
 ]

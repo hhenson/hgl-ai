@@ -109,8 +109,8 @@ it as described in [From a single token](install-profiles.md#from-a-single-token
 
 ## Cut a release
 
-To preview the next release, a hub admin imports the repository's checked-in
-configuration. Run the preview from the checkout or pass `REPO[:NAME]`.
+The lander imports changes to the repository's checked-in release.toml. An
+admin can also import it explicitly. Preview from the checkout or pass `REPO[:NAME]`.
 
 ```sh
 hgl-ai gh release import hgl-ai release.toml
