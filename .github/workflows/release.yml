@@ -182,18 +182,21 @@ jobs:
             fi
           }
           find_release() {
-            gh api --paginate "$api/releases?per_page=100" |
-              jq -s --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] | first // empty'
+            # A draft can have a pending tag that REST lookups by tag omit.
+            gh api graphql -f owner="${GITHUB_REPOSITORY%/*}" -f repo="${GITHUB_REPOSITORY#*/}" -f tag="$tag" \
+              -f query='query($owner: String!, $repo: String!, $tag: String!) {
+                repository(owner: $owner, name: $repo) { release(tagName: $tag) { databaseId isDraft } }
+              }' --jq '.data.repository.release // empty'
           }
           check_tag
           release=$(find_release)
           if [[ -z $release ]]; then
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-              --title "hgl-ai $VERSION" --generate-notes
+              --target "$RELEASE_COMMIT" --title "hgl-ai $VERSION" --generate-notes
             release=$(find_release)
           fi
-          id=$(jq -er .id <<< "$release")
-          draft=$(jq -r .draft <<< "$release")
+          id=$(jq -er .databaseId <<< "$release")
+          draft=$(jq -r .isDraft <<< "$release")
           assets=$(gh api "$api/releases/$id/assets")
           for file in hgl-ai-"$VERSION"-*.tar.gz hgl-ai-"$VERSION"-*.tar.gz.sha256; do
             want=$(sha256sum "$file")
