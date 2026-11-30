@@ -362,7 +362,15 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const durable = json(state("power"));
   if (Array.isArray(durable)) {
     for (const member of durable) {
-      if (member?.bridge && !(member.bridge.main_node && !member.bridge.bridge && [...records.values()].some((h) => h.host === member.bridge.host))) records.set(`bridge.${member.bridge.host}.${member.bridge.bridge?.id}`, member.bridge);
+      const h = member?.bridge;
+      if (h) {
+        const peers = h.main_node && !h.bridge ? [...records].filter(([, other]) => other.host === h.host) : [];
+        if (peers.length) {
+          for (const [key, other] of peers) records.set(key, { ...other, main_node: true, portable: other.portable || h.portable });
+        } else {
+          records.set(h.bridge ? `bridge.${h.host}.${h.bridge.id}` : h.host, h);
+        }
+      }
       if (member?.builder) records.set(`builder.${member.builder.label}`, member.builder);
     }
   }

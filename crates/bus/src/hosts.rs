@@ -63,8 +63,17 @@ impl Bus {
             }
         }
         for node in Box::pin(self.main_nodes()).await? {
-            if node.last_seen().is_some() && !hosts.iter().any(|h| h.host == node.host) {
-                hosts.push(node.record());
+            if node.last_seen().is_none() {
+                continue;
+            }
+            let monitor = node.record();
+            if hosts.iter().any(|h| h.host == node.host) {
+                for h in hosts.iter_mut().filter(|h| h.host == node.host) {
+                    h.policy.main_node = true;
+                    h.policy.portable |= monitor.policy.portable;
+                }
+            } else {
+                hosts.push(monitor);
             }
         }
         hosts.sort_by(|a, b| a.host.cmp(&b.host));

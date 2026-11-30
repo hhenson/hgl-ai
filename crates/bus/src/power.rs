@@ -281,6 +281,18 @@ impl Bus {
     /// Dark-wake heartbeats cannot clear an explicit sleeping mark. The first
     /// heartbeat after an unannounced gap confirms every previous acquisition.
     pub async fn power_event(&self, id: &str, next: Presence, event: PowerEvent) -> Result<Power> {
+        // The coordinator can declare this machine a main node from a separate
+        // server configuration before a worker using its own config connects.
+        let host = match &next.member {
+            ServiceRecord::Bridge(h) => h.host.as_str(),
+            ServiceRecord::Builder(b) => b.proxy.as_deref().unwrap_or(&b.label),
+        };
+        Seat::new(host).map_err(|_| BusError::Nats("invalid power host label".into()))?;
+        if self.state_exists(&format!("mainnode.{host}")).await? {
+            return Err(BusError::LeaseLost {
+                name: "main node cannot declare sleep capability".into(),
+            });
+        }
         let key = format!("power.{id}");
         for _ in 0..APPEND_ATTEMPTS {
             let now = chrono::Utc::now().timestamp();

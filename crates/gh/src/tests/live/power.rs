@@ -324,6 +324,31 @@ async fn main_node_sleep_and_missed_heartbeat_alert_once_without_parking() {
     );
     let mut host = b.hosts().await.unwrap().pop().unwrap();
     assert!(host.policy.main_node && host.power.awake() && host.policy.portable);
+    let mut separate = host.clone();
+    separate.policy = Default::default();
+    b.host_put(&separate).await.unwrap();
+    assert!(
+        b.hosts()
+            .await
+            .unwrap()
+            .iter()
+            .all(|h| h.policy.main_node && h.policy.portable)
+    );
+    let mut second = worker();
+    let ServiceRecord::Bridge(h) = &mut second else {
+        unreachable!()
+    };
+    h.host.clone_from(&host.host);
+    let other = b.lock_acquire("seat.w1", "separate client").await.unwrap();
+    assert!(
+        b.power_event(
+            "misconfigured",
+            record(second, &other),
+            PowerEvent::Heartbeat
+        )
+        .await
+        .is_err()
+    );
     host.policy.can_sleep = true;
     assert!(b.host_put(&host).await.is_err());
     let invalid = record(ServiceRecord::Bridge(host), &seat);
