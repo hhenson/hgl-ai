@@ -67,6 +67,9 @@ pub(super) fn installing_owner(sys: &dyn System, s: Service) -> Option<String> {
         .filter(|u| account_name(u))
 }
 
+const HOME_FIX: &str =
+    r#"as the owner, run `chmod 700 "$HOME"` and check any ACLs granting access"#;
+
 pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -> Vec<Check> {
     let mut out = Vec::new();
     let mut gui_users = std::collections::BTreeSet::new();
@@ -76,16 +79,32 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
     let console_uid = console.as_deref().and_then(|u| uid(sys, u));
     gui_users.extend(console_uid);
     let mut roles = Vec::new();
+    let mut protected_homes = std::collections::BTreeSet::new();
     let fix = "run macOS client install as the owner with --print-root-steps";
     for s in [Service::Bridge, Service::Builder] {
         let label = s.label();
         let plist = service::system_unit_path(crate::Os::MacOs, s);
         let owner = installing_owner(sys, s);
         gui_users.extend(owner.as_deref().and_then(|u| uid(sys, u)));
-        let Some(job) = query(
+        let job = query(
             sys,
             Cmd::new("launchctl").args(["print", &format!("system/{label}")]),
-        ) else {
+        );
+        if job.is_some()
+            || sys.exists(&plist)
+            || service::daemon_property(sys, s, "UserName").is_some()
+        {
+            // Hand-installed or stopped jobs may have no installer marker.
+            // Still check the console login's home without assuming it installed the job.
+            protected_homes.extend(
+                owner
+                    .as_ref()
+                    .or(console.as_ref())
+                    .filter(|u| uid(sys, u).is_some_and(|id| id != 0))
+                    .cloned(),
+            );
+        }
+        let Some(job) = job else {
             if sys.exists(&plist) {
                 out.push(Check::fail(
                     format!("{} account", s.short()),
@@ -135,11 +154,9 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
                 out.push(
                     match sys.query(&cmd.timeout(PROBE)).ok().and_then(|o| o.code) {
                         Some(0) => Check::ok(name, "cannot read or traverse the owner's home"),
-                        Some(42) => Check::fail(
-                            name,
-                            "can read or traverse the owner's home",
-                            "restrict the owner home's permissions and ACLs",
-                        ),
+                        Some(42) => {
+                            Check::fail(name, "can read or traverse the owner's home", HOME_FIX)
+                        }
                         _ if me == Some(owner.as_str()) || me == Some(user.as_str()) => {
                             Check::fail(
                                 name,
@@ -155,6 +172,24 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
                     },
                 );
             }
+        }
+    }
+    for user in protected_homes {
+        if let Some(home) = crate::system::home_of(sys, &user)
+            && let Some(mode) = query(
+                sys,
+                Cmd::new("stat")
+                    .args(["-f", "%Lp"])
+                    .arg(home.display().to_string()),
+            )
+            .and_then(|m| u32::from_str_radix(&m, 8).ok())
+            && mode & 0o077 != 0
+        {
+            out.push(Check::warn(
+                "home permissions",
+                format!("{user}'s home has mode {mode:o}; other users may reach .aws or .cargo"),
+                HOME_FIX,
+            ));
         }
     }
     if roles.len() == 2 && roles[0] == roles[1] {
@@ -205,7 +240,9 @@ mod tests {
                 let label = service.label();
                 let home = d.path().join("private");
                 std::fs::create_dir_all(&home).unwrap();
-                std::fs::write(home.join("private-fixture"), b"private").unwrap();
+                for dir in [".aws", ".cargo"] {
+                    std::fs::create_dir_all(home.join(dir)).unwrap();
+                }
                 // The test process stands in for the service user. Exercise the
                 // same permission predicate against an accessible/restricted home.
                 use std::os::unix::fs::PermissionsExt as _;
@@ -272,6 +309,20 @@ mod tests {
                 });
                 let checks = checks(&f, None, Some("owner"));
                 std::fs::set_permissions(clean, std::fs::Permissions::from_mode(0o700)).unwrap();
+                if readable {
+                    let home_check = checks
+                        .iter()
+                        .find(|c| c.name.ends_with("access to owner home"))
+                        .unwrap();
+                    assert_eq!(home_check.level, Level::Fail);
+                    assert!(
+                        home_check
+                            .fix
+                            .as_deref()
+                            .unwrap()
+                            .contains(r#"chmod 700 "$HOME""#)
+                    );
+                }
                 assert_eq!(
                     any_fail(&checks),
                     unsafe_account || readable || login,

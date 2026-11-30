@@ -638,33 +638,58 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         let system = |s: Service| system_units || (!client(s) && su.is_some());
         for (s, install) in svcs {
             let name = format!("service {}", s.short());
+            // launchctl print only knows loaded jobs. A daemon plist can still
+            // be installed when bootstrap failed, and leftover GUI plists can
+            // outlive migration.
+            if env.os == crate::Os::MacOs && client(s) {
+                let state = service::system_state(sys, s);
+                let account = service::system_account(sys, s);
+                let plist = service::system_unit_path(env.os, s);
+                if state != State::NotInstalled || account.is_some() || sys.exists(&plist) {
+                    let user = account.as_ref().map(|(user, _)| user.as_str());
+                    let expected = match s {
+                        Service::Builder => c.builder.user.as_deref(),
+                        _ => None,
+                    };
+                    out.push(if expected.is_some() && expected != user {
+                        Check::fail(
+                            name,
+                            "system service user differs from the configured account",
+                            "correct the LaunchDaemon UserName",
+                        )
+                    } else {
+                        let detail =
+                            user.map_or_else(|| "system".into(), |u| format!("system, user {u}"));
+                        match state {
+                            State::Running => Check::ok(name, format!("running ({detail})")),
+                            State::Stopped => Check::fail(
+                                name,
+                                format!("installed, not running ({detail})"),
+                                service::system_log_hint(env.os, s),
+                            ),
+                            State::NotInstalled => Check::fail(
+                                name,
+                                format!("installed, not loaded ({detail})"),
+                                format!(
+                                    "run `sudo launchctl bootstrap system {}`",
+                                    plist.display()
+                                ),
+                            ),
+                        }
+                    });
+                    if service::system_log_unsafe(sys, s).is_some() {
+                        out.push(Check::fail(
+                            format!("service {} log", s.short()),
+                            "daemon log is outside the root-owned log directory",
+                            "rerun the macOS client installer as the owner",
+                        ));
+                    }
+                    continue;
+                }
+            }
             if s == Service::Builder
                 && let Some(user) = c.builder.user.as_deref()
             {
-                if env.os == crate::Os::MacOs {
-                    let state = service::system_state(sys, s);
-                    if state != State::NotInstalled {
-                        let account = service::system_account(sys, s);
-                        out.push(
-                            if account.as_ref().is_none_or(|(actual, _)| actual != user) {
-                                Check::fail(
-                                    name,
-                                    format!("system service user does not match {user}"),
-                                    "correct the LaunchDaemon UserName",
-                                )
-                            } else if state == State::Running {
-                                Check::ok(name, format!("running (system, user {user})"))
-                            } else {
-                                Check::fail(
-                                    name,
-                                    format!("not running (system, user {user})"),
-                                    format!("check the builder service as {user}"),
-                                )
-                            },
-                        );
-                        continue;
-                    }
-                }
                 // Query the system manager once, including its configured service user.
                 let result = match env.os {
                     crate::Os::Linux => sys
@@ -757,8 +782,9 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 service::state(sys, s)
             };
             let use_system = system(s)
-                || ((s == Service::Builder && c.builder.user.is_none()
-                    || s == Service::Bridge && env.os == crate::Os::MacOs)
+                || (s == Service::Builder
+                    && c.builder.user.is_none()
+                    && env.os == crate::Os::Linux
                     && local == State::NotInstalled
                     && service::system_state(sys, s) != State::NotInstalled);
             let st = if use_system {
@@ -1561,6 +1587,55 @@ mod tests {
                 cs.iter().any(|c| c.name == "lingering" && c.level == level),
                 "{cs:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn macos_bridge_reports_running_or_unloaded_daemon_over_old_login_plist() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = healthy(d.path());
+        f.env.os = Os::MacOs;
+        let svc = Service::Bridge;
+        f.write(&service::unit_path(&f.env, svc), b"old agent", 0o644)
+            .unwrap();
+        for (loaded, level, detail) in [
+            (true, Level::Ok, "running (system, user agents)"),
+            (
+                false,
+                Level::Fail,
+                "installed, not loaded (system, user agents)",
+            ),
+        ] {
+            f.on(move |cmd| {
+                let args: Vec<_> = cmd.args.iter().map(String::as_str).collect();
+                match (cmd.program.as_str(), args.as_slice()) {
+                    ("stat", ["-f", "%Su", "/dev/console"]) => Output::success("owner"),
+                    ("id", ["-u", "owner"]) => Output::success("501"),
+                    ("dscl", [".", "-read", "/Users/owner", "NFSHomeDirectory"]) => {
+                        Output::success("NFSHomeDirectory: /Users/owner")
+                    }
+                    ("stat", ["-f", "%Lp", "/Users/owner"]) => Output::success("755"),
+                    ("id", ["-un"]) => Output::success("agents"),
+                    ("plutil", ["-extract", "UserName", .., p])
+                        if p.ends_with("hgl-ai.bridge.plist") =>
+                    {
+                        Output::success("agents")
+                    }
+                    ("launchctl", ["print", t])
+                        if *t == format!("system/{}", svc.label()) && loaded =>
+                    {
+                        Output::success("state = running")
+                    }
+                    _ => Output::failure(113, ""),
+                }
+            });
+            let checks = run(&f, &FakeHub::up()).await;
+            let bridge = check(&checks, "service bridge").unwrap();
+            assert_eq!(bridge.level, level);
+            assert_eq!(bridge.detail, detail);
+            let home = check(&checks, "home permissions").unwrap();
+            assert!(home.detail.contains("755"));
+            assert!(home.fix.as_deref().unwrap().contains("chmod 700"));
         }
     }
 

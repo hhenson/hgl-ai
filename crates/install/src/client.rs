@@ -332,8 +332,12 @@ mod tests {
         for (job, role) in [(Service::Bridge, "seat"), (Service::Builder, "builder")] {
             let d = tempfile::tempdir().unwrap();
             let f = Fake::new(d.path(), Os::MacOs);
+            f.tool_at("agy", &f.env.home.join(".local/bin"));
             f.tool("codex");
-            let o = opts();
+            let o = ClientOpts {
+                work_root: Some("~/custom/work".into()),
+                ..opts()
+            };
             let source = f.env.expand(&o.token_file);
             let dest = f.env.client_token_path();
             let seed = nkeys::KeyPair::new_user().seed().unwrap();
@@ -358,6 +362,14 @@ mod tests {
             assert_eq!(
                 skill::skill_path(&f.env, Runtime::Codex).exists(),
                 job == Service::Bridge
+            );
+            assert_eq!(
+                skill::skill_path(&f.env, Runtime::Agy).exists(),
+                job == Service::Bridge
+            );
+            assert!(
+                f.env.home.join("custom/work").is_dir(),
+                "work_root must exist before bootstrap"
             );
             assert!(!f.output().contains(&seed));
             let cfg = load_config(&f, &f.env).unwrap().unwrap();

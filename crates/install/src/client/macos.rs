@@ -144,6 +144,9 @@ impl<'a> Account<'a> {
             ],
             log: None,
         };
+        let log =
+            service::system_log_path(crate::Os::MacOs, self.service).expect("macOS daemon log");
+        writeln!(script, "job_log {} {}", self.name, log.display()).unwrap();
         writeln!(
             script,
             "daemon {} <<'HGL_PLIST'\n{}HGL_PLIST",
@@ -295,12 +298,7 @@ pub fn install(
     if let Some(b) = &builder {
         b.configure(&mut script, sys, exe, o, builder_token, None)?;
     }
-    writeln!(
-        script,
-        "sudo install -d -o root -g wheel -m 0755 {}",
-        service::DAEMON_LOG_DIR
-    )
-    .unwrap();
+    writeln!(script, "log_directory {}", service::DAEMON_LOG_DIR).unwrap();
     for account in std::iter::once(&bridge).chain(builder.iter()) {
         account.daemon(&mut script, exe, &owner);
     }
@@ -462,6 +460,18 @@ mod tests {
                 .exists()
         );
         fs::remove_file(fixture.join("admin")).unwrap();
+        let missing_logs = script
+            .lines()
+            .filter(|line| !line.starts_with("job_log _"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(run(&missing_logs).status.success());
+        assert_eq!(
+            fs::read_to_string(fixture.join(format!("system.{}", Service::Bridge.label())))
+                .unwrap()
+                .trim(),
+            "last exit code = 78"
+        );
         fs::write(fixture.join("interrupt"), "").unwrap();
         let interrupted = run(&script);
         assert!(!interrupted.status.success());
@@ -472,8 +482,26 @@ mod tests {
             "{interrupted:?}"
         );
         fs::remove_file(fixture.join("interrupt")).unwrap();
+        let log_dir = fixture.join("Library/Logs/hgl-ai");
+        let bridge_log = log_dir.join("bridge.log");
+        fs::write(&bridge_log, "previous output").unwrap();
+        let builder_log = log_dir.join("builder.log");
+        fs::remove_file(&builder_log).unwrap();
+        // A planted link must never make the privileged setup change its target.
+        let protected = fixture.join("private-data");
+        fs::write(&protected, "private").unwrap();
+        let original_mode = fs::metadata(&protected).unwrap().permissions();
+        std::os::unix::fs::symlink(&protected, &builder_log).unwrap();
+        assert!(!run(&script).status.success());
+        assert_eq!(fs::read_to_string(&protected).unwrap(), "private");
+        assert_eq!(
+            fs::metadata(&protected).unwrap().permissions(),
+            original_mode
+        );
+        fs::remove_file(&builder_log).unwrap();
         let result = run(&script);
         assert!(result.status.success(), "{result:?}");
+        assert_eq!(fs::read_to_string(&bridge_log).unwrap(), "previous output");
         assert_eq!(fs::read_dir(&agents).unwrap().count(), 0);
         assert_eq!(
             fs::read_to_string(fixture.join("created")).unwrap(),
@@ -490,16 +518,36 @@ mod tests {
                 "<string>{}</string>\n    <string>run</string>",
                 s.short()
             )));
-            assert!(fixture.join(format!("system.{}", s.label())).exists());
+            assert_eq!(
+                fs::read_to_string(fixture.join(format!("system.{}", s.label())))
+                    .unwrap()
+                    .trim(),
+                "state = running"
+            );
             assert!(!fixture.join(format!("gui.{}", s.label())).exists());
             assert_eq!(
                 fs::read_to_string(fixture.join(format!("input.{user}"))).unwrap(),
                 credential
             );
         }
+        fs::write(fixture.join("log-owner.bridge.log"), "owner").unwrap();
         opts.builder = false;
         let result = run(&printed(&opts));
         assert!(result.status.success(), "{result:?}");
+        assert!(fs::read(&bridge_log).unwrap().is_empty());
+        let archived = fs::read_dir(log_dir)
+            .unwrap()
+            .flatten()
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("bridge.log.previous.")
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(archived.path()).unwrap(),
+            "previous output"
+        );
         assert!(
             !fixture
                 .join(format!("system.{}", Service::Builder.label()))

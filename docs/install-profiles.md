@@ -405,8 +405,9 @@ credential. Both jobs run at boot from `/Library/LaunchDaemons`.
 Provision a seat-role and a builder-role credential on the hub. Copy them
 privately to the owner on the Mac. Install hgl-ai and the agent CLIs where the
 role users can execute them (Homebrew or the role user's own `~/.local/bin`).
-Restrict the owner's home permissions and ACLs so neither role can list or
-traverse it. From the owner's terminal, review the script:
+From the owner's login, `chmod 700 "$HOME"` prevents other users from reaching
+credential directories such as `~/.aws` and `~/.cargo`. Check any ACLs that
+still grant access. From that login, review the script:
 
 ```sh
 hgl-ai client install --hub nats://<hub>:4222 --host <label> \
@@ -416,9 +417,10 @@ hgl-ai client install --hub nats://<hub>:4222 --host <label> \
 
 Run the reviewed script as the same owner, or repeat the command without
 `--print-root-steps` and confirm. It removes the owner's bridge and builder
-LaunchAgents, unloads their jobs, verifies UIDs and admin membership, and
-configures each role as that user. It then loads root-owned plists with explicit
-`UserName` and private `HOME`. Existing accounts may use `/Users/NAME`.
+LaunchAgents, unloads their jobs, verifies UIDs and admin membership,
+creates each role's configured work directory as that user, and prepares each
+job's log file (owned by its role, mode 0600) in a root-owned directory.
+It then loads root-owned plists with explicit `UserName` and private `HOME`. Existing accounts may use `/Users/NAME`.
 New role homes are `/Library/NAME`, mode 0700. A reinstall can reuse the
 builder's installed credential. For a seats-only host use `--no-builder` in
 place of both builder flags. This also retires an installed builder daemon.
@@ -432,6 +434,15 @@ sudo -u _hgl-bot /usr/bin/env -i HOME=/Library/_hgl-bot USER=_hgl-bot LOGNAME=_h
   PATH=/Library/_hgl-bot/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin \
   /bin/sh
 cd "$HOME"
+```
+
+For seats using `agy`, run the macOS CLI installer in this bridge-account
+shell. It installs `$HOME/.local/bin/agy`. Verify it there with
+`"$HOME/.local/bin/agy" --version`. [Google Antigravity CLI installation](https://antigravity.google/docs/getting-started?tab=cli)
+
+Sign in to the runtimes the seats use in the same shell.
+
+```sh
 claude auth login
 codex login
 agy
@@ -439,13 +450,15 @@ gh auth login
 gh api user --jq .login
 ```
 
-Sign in to each runtime the seats use. For `gh`, select the fleet bot in the
-browser and verify the last command prints its exact login. Keep the owner's
+For `gh`, select the fleet bot in the browser and verify the last command
+prints its exact login. Keep the owner's
 Keychain, SSH keys and GitHub credentials in the owner's account. Configure
 the desired seats (including seats from the former login) with `hgl-ai seat add`
 in the bridge shell. Configure builder SDKs and private-repository access
-separately in the builder account. Run `hgl-ai doctor` in each role's shell.
-Return to the owner and restart the bridge after changing its seats:
+separately in the builder account. After installing a new CLI, rerun the
+client install as the owner to install its hgl-ai skill and restart the jobs.
+Run `hgl-ai doctor` in each role's shell. For seat changes alone, restart the
+bridge as the owner:
 
 ```sh
 sudo launchctl kickstart -k system/io.github.hhenson.hgl-ai.bridge

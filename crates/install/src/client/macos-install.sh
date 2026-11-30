@@ -52,7 +52,7 @@ account() {
     [ ! -L "$home" ] && [ "$(stat -f %u "$home")" = "$uid" ] || fail "unexpected home owner for $name"
     sudo -u "$name" chmod 0700 "$home"
     sudo -u "$name" /bin/sh -c '[ ! -r "$1" ] && [ ! -x "$1" ]' sh "$owner_home" ||
-        fail "protect the owner home from $name (permissions and ACLs)"
+        fail 'as the owner, run chmod 700 "$HOME" and check its ACLs'
 }
 
 loaded() {
@@ -82,6 +82,32 @@ retire_agents() {
         rm -f "$owner_home/Library/LaunchAgents/$label.plist"
         unload "gui/$(id -u)/$label"
     done
+}
+
+# launchd opens stdout/stderr for the job's UserName. Only root may
+# replace entries here. Preserve existing output across reinstall.
+log_directory() {
+    [ ! -L "$1" ] || fail "unexpected log directory symlink"
+    sudo install -d -o root -g wheel -m 0755 "$1"
+    sudo chmod -N "$1"
+}
+
+job_log() {
+    role=$1 log=$2
+    [ ! -L "$log" ] || fail "unexpected log symlink"
+    if [ -e "$log" ]; then
+        [ -f "$log" ] && [ "$(stat -f %l "$log")" = 1 ] || fail "expected a single-link regular log file"
+        sudo chmod -N "$log"
+        sudo chmod 0600 "$log"
+        old_uid=$(stat -f %u "$log")
+        new_uid=$(id -u "$role")
+        if [ "$old_uid" = "$new_uid" ]; then return; fi
+        # The previous account may still have this inode open. Preserve its
+        # output but give the new account a fresh file.
+        previous=$(sudo mktemp "$log.previous.XXXXXX")
+        sudo mv -f "$log" "$previous"
+    fi
+    sudo install -o "$role" -m 0600 /dev/null "$log"
 }
 
 daemon() {

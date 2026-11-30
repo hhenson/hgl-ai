@@ -3,7 +3,7 @@
 id() {
     case "$1:${2:-}" in
         -un:) echo owner ;;
-        -u:) echo 501 ;;
+        -u:|-u:owner) echo 501 ;;
         -u:_bot) [ -f "$fixture/user._bot" ] && echo 520 ;;
         -u:_build) [ -f "$fixture/user._build" ] && echo 521 ;;
         -Gn:*) if [ -e "$fixture/admin" ]; then echo "staff admin"; else echo staff; fi ;;
@@ -21,7 +21,13 @@ dscl() {
     else echo "NFSHomeDirectory: $fixture/Library/${3##*/}"
     fi
 }
-stat() { if [ "$3" = /dev/console ]; then echo 501; else id -u "${3##*/}"; fi; }
+stat() {
+    if [ "$2" = %l ]; then perl -e 'print((lstat($ARGV[0]))[3])' "$3"
+    elif [ "${3%.log}" != "$3" ]; then id -u "$(cat "$fixture/log-owner.${3##*/}")"
+    elif [ "$3" = /dev/console ]; then echo 501
+    else id -u "${3##*/}"
+    fi
+}
 plutil() {
     case "$2" in
         EnvironmentVariables.HGL_AI_CLIENT_OWNER) echo owner ;;
@@ -39,8 +45,18 @@ launchctl() {
             [ "$2" = system ] && [ -s "$3" ]
             key=${3##*/}; key=${key%.plist}
             [ ! -e "$fixture/system.$key" ] || return 5
+            log=$fixture/Library/Logs/hgl-ai/${key##*.}.log
+            role=$(plutil -extract UserName raw -o - "$3")
+            # launchctl can load the job successfully even when launchd cannot
+            # open its output and the job exits EX_CONFIG.
+            if ! { [ -f "$log" ] && [ ! -L "$log" ] &&
+                [ "$(cat "$fixture/log-owner.${key##*.}.log")" = "$role" ] &&
+                perl -e 'exit(((stat($ARGV[0]))[2] & 0777) != 0600)' "$log"; }; then
+                echo 'last exit code = 78' > "$fixture/system.$key"
+                return 0
+            fi
             if [ "${key##*.}" = builder ] && [ -e "$fixture/interrupt" ]; then return 5; fi
-            touch "$fixture/system.$key" ;;
+            echo "state = running" > "$fixture/system.$key" ;;
         *) return 1 ;;
     esac
 }
@@ -59,9 +75,16 @@ sudo() {
                     cat > "$fixture/input.$role" ;;
                 *) return 1 ;;
             esac ;;
+        chmod) if [ "$2" != -N ]; then "$@"; fi ;;
         install)
             for last in "$@"; do :; done
-            mkdir -p "$last" ;;
+            if [ "$2" = -d ]; then
+                mkdir -p "$last"
+            else
+                [ "$2" = -o ] && [ "$4" = -m ] && [ "$6" = /dev/null ] || return 1
+                install -m "$5" /dev/null "$last"
+                echo "$3" > "$fixture/log-owner.${last##*/}"
+            fi ;;
         *) "$@" ;;
     esac
 }
