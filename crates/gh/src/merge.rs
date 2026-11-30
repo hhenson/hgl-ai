@@ -454,6 +454,7 @@ pub(crate) async fn approved_request<G: Gh>(
     main: &str,
     bus: Option<&hgl_ai_bus::Bus>,
     lock: Option<&crate::lock::LandLock>,
+    automatic: Option<(&crate::Settings, &str)>,
 ) -> Result<(Submission, Option<u64>)> {
     let approval_id = match owner_review(gh, request).await? {
         OwnerReview::ChangesRequested => {
@@ -494,6 +495,39 @@ pub(crate) async fn approved_request<G: Gh>(
         }
     };
     confirm_target(gh, request, main, bus, lock, approval_id).await?;
+    if let Some((settings, repo)) = automatic {
+        let checked = crate::guard::Checked::new(gh, crate::guard::Guard::new(bus, lock));
+        let eligible = async {
+            if current_main(&checked, &request.full).await? != main {
+                return Ok(false);
+            }
+            let clear = crate::tier::auto_land_block(
+                &checked,
+                settings,
+                repo,
+                request.number,
+                &request.head,
+            )
+            .await?
+            .is_none();
+            Ok::<_, Error>(clear && current_main(&checked, &request.full).await? == main)
+        }
+        .await;
+        if !matches!(eligible, Ok(true)) {
+            if let Err(e) = eligible
+                && crate::guard::not_github(&e)
+            {
+                return Err(e);
+            }
+            return Ok((
+                Submission::new(Asked::Done(Merge::Refused {
+                    why: "automatic landing labels or target changed".into(),
+                    stop: None,
+                })),
+                approval_id,
+            ));
+        }
+    }
     let asked = submit(gh, request).await?;
     Ok((asked, approval_id))
 }
@@ -523,7 +557,7 @@ pub(crate) async fn approve_and_merge<G: Gh>(
     deadline: Instant,
     every: Duration,
 ) -> Result<Merge> {
-    let (asked, id) = approved_request(gh, target, main, bus, lock).await?;
+    let (asked, id) = approved_request(gh, target, main, bus, lock, None).await?;
     let result = match asked.asked {
         Asked::Done(m) => m,
         Asked::Accepted { uuid, last } => {

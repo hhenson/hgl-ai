@@ -50,25 +50,29 @@ fn front_github(
     comments: &str,
 ) -> FakeGh {
     let main_json = json!({"object":{"sha":main}}).to_string();
-    gh.approved_landing("hhenson/alpha", head, main, open)
-        .on("git/ref/heads/main", &main_json)
-        .on(
-            "pullRequest(number:",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
-        )
-        .on(
-            "api graphql",
-            r#"{"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"nodes":[]}}}}"#,
-        )
-        .on("pulls/7/files", &fixture("pr-files.json"))
-        .on("application/vnd.github.v3.diff", &fixture("pr.diff"))
-        .on("pulls/7/reviews", "[]")
-        .on("pulls/7", pr)
-        .on("pulls/8", &open.replace("\"number\": 7", "\"number\": 8"))
-        .on("/comments?", comments)
-        .on("compare/", r#"{"ahead_by":0,"files":[]}"#)
-        .on("check-runs", r#"{"check_runs":[]}"#)
-        .on("/status?per_page", r#"{"statuses":[]}"#)
+    auto_land_fixture(
+        gh.approved_landing("hhenson/alpha", head, main, open)
+            .on("git/ref/heads/main", &main_json)
+            .on(
+                "pullRequest(number:",
+                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+            )
+            .on(
+                "api graphql",
+                r#"{"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"nodes":[]}}}}"#,
+            )
+            .on("pulls/7/files", &fixture("pr-files.json"))
+            .on("application/vnd.github.v3.diff", &fixture("pr.diff"))
+            .on("pulls/7/reviews", "[]")
+            .on("pulls/7", pr)
+            .on("pulls/8", &open.replace("\"number\": 7", "\"number\": 8"))
+            .on("/comments?", comments)
+            .on("compare/", r#"{"ahead_by":0,"files":[]}"#)
+            .on("check-runs", r#"{"check_runs":[]}"#)
+            .on("/status?per_page", r#"{"statuses":[]}"#),
+        "hhenson/alpha",
+        main,
+    )
 }
 
 #[tokio::test]
@@ -187,6 +191,35 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
     );
     let target = pass(&plan, false).await.front.unwrap();
     assert_eq!((target.pr, &target.head, &target.main), (7, &head, &main));
+
+    // A label added after admission must be checked again before the merge request.
+    for label in ["risk-high", "hold", "needs-native-check"] {
+        let changed = github(
+            FakeGh::default().on(
+                "issues/7/labels?per_page=100",
+                &json!([{"name":label}]).to_string(),
+            ),
+            &open,
+        );
+        assert_eq!(
+            land_front(&changed, &s, &owner, &target).await.unwrap(),
+            GateKind::Wait
+        );
+        assert_eq!(posts(&changed, "merge-async"), 0);
+        assert!(!crate::intent::record_exists(&b, "alpha", 7).await.unwrap());
+    }
+    // The label can also change after the first check, while approval is prepared.
+    let changed_late = github(
+        FakeGh::default()
+            .once("issues/7/labels?per_page=100", "[]")
+            .on("issues/7/labels?per_page=100", r#"[{"name":"hold"}]"#),
+        &open,
+    );
+    let _ = land_front(&changed_late, &s, &owner, &target)
+        .await
+        .unwrap();
+    assert_eq!(posts(&changed_late, "merge-async"), 0);
+    assert!(!crate::intent::record_exists(&b, "alpha", 7).await.unwrap());
 
     // The receiving process checks queue identity under its own lease.
     let lock = LandLock::acquire(&b, "alpha", "competing turn", Duration::ZERO)
@@ -386,8 +419,13 @@ async fn front_polls_queued_merges_and_retires_the_intent() {
             .on(poll, reply)
             .on("-X POST", "{}");
         let readback = if expected == GateKind::Merged {
-            // Two open entry reads before the PUT. The next PR read confirms the merge.
+            // Two entry reads and two label-guard reads precede the PUT.
             gh = gh
+                .once("api repos/hhenson/alpha/pulls/7", &open)
+                .once("api repos/hhenson/alpha/pulls/7", &open)
+                .once("api repos/hhenson/alpha/pulls/7", &open)
+                .once("api repos/hhenson/alpha/pulls/7", &open)
+                .once("api repos/hhenson/alpha/pulls/7", &open)
                 .once("api repos/hhenson/alpha/pulls/7", &open)
                 .once("api repos/hhenson/alpha/pulls/7", &open);
             &merged
@@ -401,9 +439,11 @@ async fn front_polls_queued_merges_and_retires_the_intent() {
             .unwrap();
         assert_eq!(
             gh.calls().iter().filter(|c| c.ends_with(poll)).count(),
-            ticks
+            ticks,
+            "{:?}",
+            gh.calls()
         );
-        assert_eq!(posts(&gh, "merge-async"), 1);
+        assert_eq!(posts(&gh, "merge-async"), 1, "{:?}", gh.calls());
         assert_eq!(result, expected);
         assert_eq!(
             crate::intent::record_exists(&b, "alpha", 7).await.unwrap(),
@@ -550,12 +590,19 @@ async fn interrupted_front_requests_the_new_recipe_once_and_lands() {
             .on("merge-async --input", MERGED_ASYNC)
             .on("-X POST", "{}")
             .once("api repos/hhenson/alpha/pulls/7", &open)
+            .once("api repos/hhenson/alpha/pulls/7", &open)
+            .once("api repos/hhenson/alpha/pulls/7", &open)
+            .once("api repos/hhenson/alpha/pulls/7", &open)
+            .once("api repos/hhenson/alpha/pulls/7", &open)
+            .once("api repos/hhenson/alpha/pulls/7", &open)
             .once("api repos/hhenson/alpha/pulls/7", &open),
         &merged,
     );
     assert_eq!(
         land(&gh, &step().await.front.unwrap()).await,
-        GateKind::Merged
+        GateKind::Merged,
+        "{:?}",
+        gh.calls()
     );
     assert_eq!(posts(&gh, "merge-async"), 1);
     assert!(

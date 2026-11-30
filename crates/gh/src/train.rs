@@ -414,6 +414,19 @@ fn admits(outcome: &crate::gate::Outcome) -> bool {
 
 impl<G: crate::exec::Gh> Admission for GateAdapter<'_, G> {
     async fn approved(&self, candidate: &crate::candidates::Candidate, base: &str) -> Result<bool> {
+        if !matches!(
+            crate::tier::auto_land_block(
+                self.gh,
+                self.settings,
+                self.repo,
+                candidate.number,
+                &candidate.head
+            )
+            .await,
+            Ok(None)
+        ) {
+            return Ok(false);
+        }
         let outcome = self
             .evaluate(candidate.number, &candidate.head, base)
             .await?;
@@ -422,6 +435,9 @@ impl<G: crate::exec::Gh> Admission for GateAdapter<'_, G> {
 }
 
 impl<G: crate::exec::Gh> Inspect for GateAdapter<'_, G> {
+    async fn auto_land_block(&self, car: &Car) -> Result<Option<String>> {
+        crate::tier::auto_land_block(self.gh, self.settings, self.repo, car.pr, &car.head).await
+    }
     async fn inspect(&self, car: &Car, base: &str) -> Result<CarGate> {
         use crate::gate::Kind;
         let outcome = self.evaluate(car.pr, &car.head, base).await?;
@@ -2536,6 +2552,12 @@ impl CarGate {
 }
 
 pub trait Inspect: Sync {
+    fn auto_land_block(
+        &self,
+        _car: &Car,
+    ) -> impl std::future::Future<Output = Result<Option<String>>> + Send {
+        async { Ok(None) }
+    }
     fn inspect(
         &self,
         car: &Car,
@@ -2709,6 +2731,28 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                 lines.push(format!("#{}: left after branch change", car.pr));
             }
             break;
+        }
+        match inspector.auto_land_block(&car).await {
+            Ok(Some(_)) => {
+                if !dry_run {
+                    check_removal(bus, repo, car.pr, lock).await?;
+                    snapshot.train.cars.remove(index);
+                    for following in &mut snapshot.train.cars[index..] {
+                        following.rebuild = true;
+                    }
+                    write(bus, repo, lock, snapshot).await?;
+                }
+                lines.push(format!("#{}: automatic landing excluded", car.pr));
+                break;
+            }
+            Err(_) => {
+                lines.push(format!(
+                    "#{}: waiting for automatic landing label check",
+                    car.pr
+                ));
+                break;
+            }
+            Ok(None) => {}
         }
         let blocked = infos
             .iter()
@@ -3112,6 +3156,25 @@ async fn step_pass<G: crate::exec::Gh>(
                 ));
                 stopped_at = Some(index);
                 break;
+            }
+            match gate.auto_land_block(&car).await {
+                Ok(Some(_)) => {
+                    lines.push(format!(
+                        "#{}: would leave (automatic landing excluded)",
+                        car.pr
+                    ));
+                    stopped_at = Some(index);
+                    break;
+                }
+                Err(_) => {
+                    lines.push(format!(
+                        "#{}: waiting for automatic landing label check",
+                        car.pr
+                    ));
+                    stopped_at = Some(index);
+                    break;
+                }
+                Ok(None) => {}
             }
             let blocked = infos
                 .iter()

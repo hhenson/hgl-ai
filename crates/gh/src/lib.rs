@@ -340,6 +340,14 @@ impl Settings {
             && self.gates.get(repo).is_some_and(|g| g.coordinator_lands)
     }
 
+    pub(crate) fn auto_land_block_labels(&self, repo: &str) -> Vec<String> {
+        self.gates
+            .get(&self.repo_name(repo))
+            .cloned()
+            .unwrap_or_default()
+            .auto_land_block_labels
+    }
+
     /// Whether the train is allowed to operate on this configured repository.
     pub fn train_allowed(&self, repo: &str) -> bool {
         self.repos.iter().any(|r| r == repo)
