@@ -151,6 +151,61 @@ fn daemon_sign_in(sys: &dyn System, pid: u32, cfg: &Config) -> Vec<Check> {
         .collect()
 }
 
+fn profile_check(
+    sys: &dyn System,
+    service: Service,
+    job: &str,
+    me: Option<&str>,
+    user: &str,
+    console: u32,
+) -> Check {
+    let role = if service == Service::Bridge {
+        "seat"
+    } else {
+        "builder-step"
+    };
+    let name = format!("Seatbelt {role}");
+    let fix =
+        "reinstall the macOS client daemons and rerun doctor with access to both role accounts";
+    // launchctl print describes the loaded job. A newly written plist alone says
+    // nothing about the executable already serving work.
+    let args = job
+        .lines()
+        .map(str::trim)
+        .skip_while(|l| *l != "arguments = {")
+        .skip(1)
+        .take_while(|l| *l != "}");
+    if !args.into_iter().any(|l| l == "--require-seatbelt") {
+        return Check::fail(
+            name,
+            "running daemon lacks the required Seatbelt startup check",
+            fix,
+        );
+    }
+    let Some(exe) = job
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("program = "))
+        .filter(|p| Path::new(p).is_absolute())
+    else {
+        return Check::fail(name, "cannot identify the loaded daemon executable", fix);
+    };
+    let cmd = if me == Some(user) {
+        Cmd::new(exe)
+    } else {
+        Cmd::new("sudo").args(["-n", "-H", "-u", user, "--", exe])
+    }
+    .args(["seatbelt-probe", role, &console.to_string()]);
+    let expected = format!("Seatbelt {role} verified");
+    match sys.query(&cmd.timeout(PROBE)) {
+        Ok(o) if o.ok() && o.stdout.trim() == expected => Check::ok(name, expected),
+        _ => Check::fail(
+            name,
+            "could not verify all confinement probes as the daemon user",
+            fix,
+        ),
+    }
+}
+
 pub(super) fn installing_owner(sys: &dyn System, s: Service) -> Option<String> {
     service::daemon_property(sys, s, &format!("EnvironmentVariables.{OWNER_KEY}"))
         .filter(|u| account_name(u))
@@ -225,6 +280,14 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
         match identity(sys, s, &job, expected, owner_uid, console_uid) {
             Err(reason) => out.push(Check::fail(name, reason, fix)),
             Ok((user, pid)) => {
+                out.push(profile_check(
+                    sys,
+                    s,
+                    &job,
+                    me,
+                    &user,
+                    console_uid.expect("identity verified console UID"),
+                ));
                 if s == Service::Bridge
                     && me == Some(user.as_str())
                     && let Some(cfg) = cfg
@@ -323,6 +386,38 @@ mod tests {
     use super::*;
     use crate::sys::fake::{Fake, dscl_user};
     use crate::{Os, Output};
+
+    #[test]
+    fn doctor_requires_the_loaded_profile_and_positive_probe_output() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::MacOs);
+        let job = "program = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}";
+        for text in [
+            "",
+            "canary failed",
+            "Seatbelt builder-step verified",
+            "Seatbelt seat verified",
+        ] {
+            f.on(move |_| Output::success(text));
+            assert_eq!(
+                profile_check(&f, Service::Bridge, job, Some("agents"), "agents", 501).level
+                    == Level::Ok,
+                text == "Seatbelt seat verified"
+            );
+        }
+        assert_eq!(
+            profile_check(
+                &f,
+                Service::Bridge,
+                "program = /bin/hgl-ai",
+                Some("agents"),
+                "agents",
+                501
+            )
+            .level,
+            Level::Fail
+        );
+    }
 
     #[test]
     fn doctor_accepts_sign_in_only_from_the_running_bridge_pid() {
@@ -552,7 +647,9 @@ fallback = [{ runtime = "codex", tier = "fast" }]
                         ("launchctl", ["print", target])
                             if *target == format!("system/{label}") =>
                         {
-                            Output::success("state = running\npid = 41")
+                            Output::success(
+                                "state = running\npid = 41\nprogram = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}",
+                            )
                         }
                         ("launchctl", ["print", target])
                             if login && *target == format!("gui/501/{label}") =>
@@ -578,6 +675,20 @@ fallback = [{ runtime = "codex", tier = "fast" }]
                         ("id", ["-u", "console"]) => Output::success("510"),
                         ("id", ["-u", "agents"]) => Output::success("520"),
                         ("id", ["-Gn", _]) => Output::success(groups),
+                        (
+                            "sudo",
+                            [
+                                "-n",
+                                "-H",
+                                "-u",
+                                "agents",
+                                "--",
+                                _,
+                                "seatbelt-probe",
+                                role,
+                                "501",
+                            ],
+                        ) => Output::success(format!("Seatbelt {role} verified")),
                         ("ps", ["-o", "uid=", "-p", "41"]) => Output::success(live),
                         ("dscl", [".", "-read", record, "NFSHomeDirectory"])
                             if *record == dscl_user("owner") =>

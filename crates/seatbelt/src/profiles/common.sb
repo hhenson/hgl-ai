@@ -1,0 +1,92 @@
+; Part 1 of 4. Deny by default; allow what any build step or seat needs.
+; Parameters: TMP (per-run scratch), DARWIN_TMP and DARWIN_CACHE (getconf
+; DARWIN_USER_TEMP_DIR and DARWIN_USER_CACHE_DIR, as real paths).
+(version 1)
+(deny default)
+
+; Processes: children inherit this sandbox and cannot leave it.
+(allow process-fork)
+(allow process-exec*)
+(allow signal (target same-sandbox))
+(allow process-info* (target same-sandbox))
+(allow process-info-pidinfo (target self))
+(allow sysctl-read)
+(allow ipc-posix-sem)
+(allow ipc-posix-shm*)
+(allow pseudo-tty)
+
+; Path lookups need metadata on every ancestor of an allowed tree. Only the
+; ancestors are allowed (path-ancestors), so a step cannot stat paths outside
+; the allowed trees (hgl-ai#404 check 2.4). Role parts add their own trees.
+(allow file-read-metadata
+  (literal "/var")
+  (literal "/tmp")
+  (literal "/etc")
+  (path-ancestors "/Library/Developer")
+  (path-ancestors "/Applications/Xcode.app")
+  (path-ancestors "/opt/homebrew")
+  (path-ancestors "/private/var/db/timezone")
+  (path-ancestors "/private/var/run/resolv.conf")
+  (path-ancestors (param "TMP"))
+  (path-ancestors (param "DARWIN_TMP"))
+  (path-ancestors (param "DARWIN_CACHE")))
+
+; The system, the toolchains and their configuration: read only.
+(allow file-read*
+  (literal "/")
+  (subpath "/System")
+  (subpath "/usr")
+  (subpath "/bin")
+  (subpath "/sbin")
+  (subpath "/Library/Developer")
+  (subpath "/Library/Apple")
+  (subpath "/Library/Frameworks")
+  (subpath "/Library/Preferences/com.apple.dt.Xcode.plist")
+  (subpath "/Applications/Xcode.app")
+  (subpath "/opt/homebrew")
+  (subpath "/private/etc")
+  (subpath "/private/var/db/timezone")
+  (subpath "/private/var/db/xcode_select_link")
+  (subpath "/private/var/select")
+  (literal "/private/var/run/resolv.conf")
+  (literal "/dev"))
+
+; Devices.
+(allow file-read* file-write* file-ioctl
+  (literal "/dev/null")
+  (literal "/dev/zero")
+  (literal "/dev/random")
+  (literal "/dev/urandom")
+  (literal "/dev/tty")
+  (literal "/dev/ptmx")
+  (literal "/dev/dtracehelper")
+  (subpath "/dev/fd")
+  (regex #"^/dev/ttys[0-9]+$"))
+
+; Scratch. /private/tmp is shared with every user, so it is not allowed.
+(allow file-read* file-write*
+  (subpath (param "TMP"))
+  (subpath (param "DARWIN_TMP"))
+  (subpath (param "DARWIN_CACHE")))
+
+; Mach services: name lookup, logging, preferences, trust evaluation for TLS,
+; DNS configuration. Nothing from LaunchServices, the window server or the
+; keychain.
+(allow mach-lookup
+  (global-name "com.apple.system.opendirectoryd.libinfo")
+  (global-name "com.apple.system.notification_center")
+  (global-name "com.apple.system.logger")
+  (global-name "com.apple.logd")
+  (global-name "com.apple.diagnosticd")
+  (global-name "com.apple.bsd.dirhelper")
+  (global-name "com.apple.cfprefsd.daemon")
+  (global-name "com.apple.cfprefsd.agent")
+  (global-name "com.apple.trustd")
+  (global-name "com.apple.trustd.agent")
+  ; Apple's curl (LibreSSL) asks it for roots missing from /etc/ssl/cert.pem;
+  ; without it https://example.com fails verification (hgl-ai#404 check 5.4).
+  (global-name "com.apple.TrustEvaluationAgent")
+  (global-name "com.apple.SystemConfiguration.configd")
+  (global-name "com.apple.SystemConfiguration.DNSConfiguration")
+  (global-name "com.apple.FSEvents"))
+(allow user-preference-read)

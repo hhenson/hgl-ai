@@ -92,6 +92,11 @@ The first body line names runtime and action: `[codex] Ready: hgl-compiler#980 a
 
 ## Rules
 
+- Standing principles (all roles; hgl-ai `docs/roles.md`). HPH, 2026-11-30 (hgl-ai#466):
+  "we should always work on improving consistency and tooling to reduce errrors". Flag a
+  recurring error or manual step; its fix is a gate, check or automation, not a note or
+  workaround. Stay generic by design: HGL's needs drive features, nothing is hard-coded
+  to them.
 - `ready`, `review`, `receipt`, `sendback`, `approved` carry the exact
   40-character head (`git rev-parse HEAD`). A new commit voids every verdict.
 - `ready` notes and receipts name your model family and model.

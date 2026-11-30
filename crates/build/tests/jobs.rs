@@ -542,7 +542,7 @@ async fn review_import_runs_at_its_revision_and_cannot_replace_gate_checks() {
     let (_, active) = store::recipe_put(&r.bus, active_recipe, None)
         .await
         .unwrap();
-    let review_recipe = proposed.replace("true", "git rev-parse HEAD; exit 17");
+    let review_recipe = proposed.replace("true", "git rev-parse HEAD HEAD^{tree}; exit 17");
     // Concurrent imports to the same review key must each remain addressable.
     let (failing, passing) = tokio::join!(
         store::recipe_import(&r.bus, &review_recipe, None, true),
@@ -603,8 +603,15 @@ async fn review_import_runs_at_its_revision_and_cannot_replace_gate_checks() {
         .join(&pinned.id)
         .join("new-step.log");
     let checkout = std::fs::read_to_string(log).unwrap();
-    assert_eq!(s.checkout_sha.as_deref(), Some(checkout.trim()));
-    assert_ne!(checkout.trim(), head);
+    let (commit, tree) = checkout.trim().split_once('\n').unwrap();
+    assert_eq!(s.checkout_sha.as_deref(), Some(commit));
+    assert_ne!(commit, head);
+    assert_eq!(s.tree.as_deref(), Some(tree));
+    assert_ne!(tree, git(&seed, &["rev-parse", "HEAD^{tree}"]));
+    assert_ne!(
+        tree,
+        git(&seed, &["rev-parse", &format!("{base}^{{tree}}")])
+    );
     assert_eq!(s.steps.len(), 1);
     assert_eq!(s.steps[0].name, "new-step");
     assert_eq!(s.steps[0].exit, Some(17));
@@ -619,15 +626,12 @@ async fn review_import_runs_at_its_revision_and_cannot_replace_gate_checks() {
     assert_eq!(s.status, BuildStatus::Fail);
     assert_eq!(s.steps[0].name, "required");
     assert_eq!(s.steps[0].exit, Some(7));
-    assert!(
-        r.bus
-            .verdict_get(&key)
-            .await
-            .unwrap()
-            .unwrap()
-            .value
-            .contains(" fail ")
-    );
+    assert_eq!(s.tree.as_deref(), Some(tree));
+    let stored = r.bus.verdict_get(&key).await.unwrap().unwrap().value;
+    assert_eq!(r.bus.state_get(&key).await.unwrap().unwrap().value, stored);
+    let verdict = hgl_ai_proto::build::VerdictValue::parse(&stored).unwrap();
+    assert_eq!(verdict.word, hgl_ai_proto::build::VerdictWord::Fail);
+    assert_eq!(verdict.tree.as_deref(), Some(tree));
     r.stop().await;
 }
 
@@ -649,11 +653,13 @@ async fn a_gate_build_writes_its_own_platforms_verdict() {
     let s = r.receipt(&ok.id).await;
     assert_eq!(s.status, BuildStatus::Pass);
     assert_eq!(s.base_sha.as_deref(), Some(r.heads[0].as_str()));
+    let tree = git(&r.root.join("seed"), &["rev-parse", "HEAD^{tree}"]);
+    assert_eq!(s.tree.as_ref(), Some(&tree));
     let (_, v) = verdict(&r, &r.heads[1], &r.heads[0]).await;
     assert_eq!(
         v.clone().unwrap(),
         format!(
-            "{} {} pass {} lab1 r{}",
+            "{} {} pass {} lab1 r{} tree={tree}",
             r.heads[1],
             r.heads[0],
             ok.id,

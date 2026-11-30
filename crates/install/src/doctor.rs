@@ -130,6 +130,9 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 ),
             ));
             out.push(Check::ok("owner timezone", c.owner.timezone.name()));
+            if let Ok(text) = sys.read_to_string(&env.config_path) {
+                out.push(github_defaults_check(&text, &c));
+            }
             Some(c)
         }
         Ok(None) if managed_client.is_some() => None,
@@ -672,7 +675,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                                 format!("installed, not running ({detail})"),
                                 service::system_log_hint(env.os, s),
                             ),
-                            State::NotInstalled => Check::fail(
+                            State::Unloaded | State::NotInstalled => Check::fail(
                                 name,
                                 format!("installed, not loaded ({detail})"),
                                 format!(
@@ -827,6 +830,14 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                     },
                 ),
                 State::Stopped => Check::fail(name, "installed, not running", hint),
+                State::Unloaded => Check::fail(
+                    name,
+                    "installed, not loaded",
+                    format!(
+                        "`sudo launchctl bootstrap system {}`",
+                        service::system_unit_path(env.os, s).display()
+                    ),
+                ),
                 State::NotInstalled if s == Service::Coord => {
                     Check::new(name, Level::Warn, "not installed on this hub host", None)
                 }
@@ -911,7 +922,8 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 ),
             }
         });
-        if sys.exists(&wr)
+        if sys.env().os != crate::Os::MacOs
+            && sys.exists(&wr)
             && let Some(bin) = &signed_in_codex
             && sys.env().probe_credentials.present(Runtime::Codex)
         {
@@ -1032,6 +1044,34 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         out.push(github_tier_labels(sys, &gh, &cfg.github.owner, token));
     }
     out
+}
+
+// Inspect presence, not values: an explicitly configured empty map disables defaults.
+fn github_defaults_check(text: &str, cfg: &Config) -> Check {
+    let parsed = text.parse::<toml::Value>().ok();
+    let github = parsed.as_ref().and_then(|v| v.get("github"));
+    let mut missing: Vec<&str> = ["owner", "repos", "wrapper", "gate", "pins", "pin_branch"]
+        .into_iter()
+        .filter(|key| github.and_then(|g| g.get(key)).is_none())
+        .collect();
+    if (cfg.github.repos.iter().any(|r| r == "hgl-ai") || cfg.github.gate.contains_key("hgl-ai"))
+        && github
+            .and_then(|g| g.get("gate"))
+            .and_then(|g| g.get("hgl-ai"))
+            .and_then(|g| g.get("tier3_paths"))
+            .is_none()
+    {
+        missing.push("gate.hgl-ai.tier3_paths");
+    }
+    if missing.is_empty() {
+        Check::ok("github defaults", "migration settings are explicit")
+    } else {
+        Check::warn(
+            "github defaults",
+            format!("compiled defaults in use: {}", missing.join(", ")),
+            "set these [github] keys explicitly; see examples/hgl-github.toml for the HGL fleet",
+        )
+    }
 }
 
 // Task trees use `git show-ref --exists` (2.43.0) to distinguish missing refs
@@ -1207,6 +1247,27 @@ fn hub_version_check(version: &str) -> Check {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn github_defaults_warns_for_omissions_and_accepts_explicit_settings() {
+        use super::*;
+        let minimal = "host = \"example\"\n";
+        let cfg: Config = toml::from_str(minimal).unwrap();
+        let check = github_defaults_check(minimal, &cfg);
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.detail.contains("owner") && check.detail.contains("pins"));
+
+        let example = format!(
+            "{minimal}{}",
+            include_str!("../../../examples/hgl-github.toml")
+        );
+        let cfg: Config = toml::from_str(&example).unwrap();
+        assert_eq!(github_defaults_check(&example, &cfg).level, Level::Ok);
+
+        let missing_tier = example.replace("tier3_paths = [", "other_paths = [");
+        let check = github_defaults_check(&missing_tier, &cfg);
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.detail.contains("gate.hgl-ai.tier3_paths"));
+    }
     use std::path::PathBuf;
 
     use super::*;
@@ -1354,6 +1415,8 @@ mod tests {
         )
         .unwrap();
         let mut cfg = Config::new("build-1");
+        cfg.github.gate.get_mut("hgl-ai").unwrap().tier3_paths =
+            Some(hgl_ai_config::github::default_tier3_paths("hgl-ai"));
         cfg.seats = toml::from_str::<Config>(
             "host = \"x\"\n[[seat]]\nname = \"w1\"\nrole = \"implementor\"\nruntime = \"codex\"\ntier = \"frontier\"\nfallback = [{runtime=\"claude\", tier=\"frontier\"}]\n",
         )
@@ -1671,6 +1734,36 @@ mod tests {
             assert!(home.detail.contains("755"));
             assert!(home.fix.as_deref().unwrap().contains("chmod 700"));
         }
+    }
+
+    /// An unloaded server daemon needs `bootstrap`; `kickstart` fails on it (hgl-ai#450).
+    #[tokio::test]
+    async fn macos_unloaded_server_daemon_is_installed_not_missing() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = healthy(d.path());
+        f.env.os = Os::MacOs;
+        let mut cfg = Config::new("hub");
+        cfg.server_user = Some(hgl_ai_config::ServerUser {
+            name: "_hgl-ai".into(),
+            home: "/Library/hgl-ai".into(),
+            console_url: None,
+            slack: false,
+            client_user: None,
+        });
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let plist = service::system_unit_path(Os::MacOs, Service::Hub);
+        f.present.borrow_mut().insert(plist.clone());
+        f.on(|cmd| match cmd.program.as_str() {
+            "id" => Output::success("501\n"),
+            "df" => Output::success(DF),
+            _ => Output::failure(113, ""),
+        });
+        let checks = run(&f, &FakeHub::up()).await;
+        let hub = check(&checks, "service hub").unwrap();
+        assert_eq!(hub.level, Level::Fail);
+        assert_eq!(hub.detail, "installed, not loaded");
+        let fix = format!("`sudo launchctl bootstrap system {}`", plist.display());
+        assert_eq!(hub.fix.as_deref(), Some(fix.as_str()));
     }
 
     #[tokio::test]

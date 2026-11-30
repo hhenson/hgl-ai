@@ -946,7 +946,7 @@ impl<B: BusApi> Bridge<B> {
             cwd: &cwd,
             writable: &writable,
         };
-        let mut spec = adapter::command(&program, &input);
+        let mut spec = adapter::command_with_policy(&program, &input, cfg!(target_os = "macos"));
         let env: [(&str, OsString); 5] = [
             ("TMPDIR", dir.join("tmp").into()),
             ("CARGO_TARGET_DIR", dir.join("build").into()),
@@ -974,10 +974,29 @@ impl<B: BusApi> Bridge<B> {
         let before = if added_author { clean_head(&cwd) } else { None };
         // Running from here: the task is valid, its tree ready and its lock ours (hgl-ai#173).
         let _running = crate::TurnMark::new(&job.seat, &job.target, &self.beat_now);
+        let sandbox = match crate::seatbelt::seat(
+            &self.cfg,
+            &self.opts,
+            r.runtime,
+            &dir,
+            writable.get(1),
+            false,
+        ) {
+            Ok(sandbox) => sandbox,
+            Err(e) => {
+                // A missing agent cannot acquire a program grant. Keep the same
+                // terminal outcome as a direct spawn instead of retrying setup.
+                return match proc::missing_program(&spec) {
+                    Some(why) => Outcome::CannotStart(why),
+                    None => Outcome::PrepFailed(format!("Seatbelt seat: {e}")),
+                };
+            }
+        };
         let run = proc::run_agent(
             r.runtime,
             &self.opts.usage_sources.credentials,
             &spec,
+            proc::AgentLaunch::Seat(sandbox.as_ref()),
             limits,
             job.stop.clone(),
             Some(&held),
@@ -1126,7 +1145,15 @@ impl<B: BusApi> Bridge<B> {
                     .find(|l| !l.trim().is_empty())
                     .unwrap_or("")
                     .to_string();
-                Outcome::Failed(format!("exit {code}: {err} {tail}").trim().to_string())
+                let message = format!("exit {code}: {err} {tail}");
+                if sandbox.is_some() {
+                    Outcome::Failed(format!(
+                        "Seatbelt seat: {}",
+                        single_line(message.trim(), 512)
+                    ))
+                } else {
+                    Outcome::Failed(message.trim().to_string())
+                }
             }
         }
     }
