@@ -8,6 +8,18 @@ current rules are in `docs/protocol.md`, `docs/roles.md` and `docs/design.md`.
 Building and testing is deterministic work: a tool runs it, an agent only writes and
 repairs the instructions and reads the summary.
 
+## Rust test stacks
+
+Cargo sets `RUST_MIN_STACK` to 2 MiB in `.cargo/config.toml`. Scripted and live
+test threads get the same stack under `cargo test`, the workspace runner, the
+build recipe and CI. The merge train conflict test also sets its thread size
+explicitly so it keeps the 2 MiB regression check from #423 even if the harness
+stack changes.
+
+Every workspace crate inherits `clippy::large_futures = "deny"`. Clippy checks
+awaited futures against the 32 KiB threshold in `clippy.toml`. Box a large
+future at its await or move its bulky state onto the heap.
+
 ## 1. Recipes
 
 - **BUILD-1 — A recipe per repository.** A recipe names the steps that build and test a
