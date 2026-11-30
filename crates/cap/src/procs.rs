@@ -5,8 +5,8 @@
 //! works there and lists what the profile lets the caller see. Other systems get an
 //! empty table.
 //!
-//! [`Process`] is a handle bound to one process, not to its pid: a pidfd on Linux, an
-//! audit token (pid and pid version) on macOS. What it reads and the signals it sends
+//! [`Process`] is a handle bound to one process, not to its pid: a pidfd on Linux, the
+//! pid version and unique id on macOS (signals go through an audit token). What it reads and the signals it sends
 //! reach that process only, never a later one that got the same pid.
 
 use std::ffi::OsString;
@@ -341,64 +341,61 @@ mod imp {
     /// `audit_token_t`: `val[5]` is the pid, `val[7]` the pid version, which a reused pid
     /// does not share.
     #[repr(C)]
-    #[derive(Clone, Copy, PartialEq, Eq)]
     struct AuditToken {
         val: [u32; 8],
     }
 
-    const TASK_AUDIT_TOKEN: libc::task_flavor_t = 15;
+    /// `PROC_PIDUNIQIDENTIFIERINFO` and its `struct proc_uniqidentifierinfo`, from xnu's
+    /// `bsd/sys/proc_info.h` (not in the SDK headers). It answers inside a Seatbelt profile
+    /// for the caller's own children, where `task_name_for_pid` is refused.
+    const PROC_PIDUNIQIDENTIFIERINFO: c_int = 17;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct UniqIdentifierInfo {
+        uuid: [u8; 16],
+        uniqueid: u64,
+        puniqueid: u64,
+        idversion: i32,
+        orig_ppidversion: i32,
+        reserve2: u64,
+        reserve3: u64,
+    }
 
     unsafe extern "C" {
-        /// This task's port (`mach_task_self()` is a macro over it).
-        static mach_task_self_: libc::mach_port_t;
-        fn task_name_for_pid(
-            target: libc::mach_port_t,
-            pid: c_int,
-            name: *mut libc::mach_port_t,
-        ) -> libc::kern_return_t;
-        fn mach_port_deallocate(
-            task: libc::mach_port_t,
-            name: libc::mach_port_t,
-        ) -> libc::kern_return_t;
-        /// libproc; returns 0 or an errno value.
+        /// libproc; returns 0 or an errno value. The kernel signals the process with the
+        /// token's pid only while that pid's version is the token's.
         fn proc_signal_with_audittoken(token: *mut AuditToken, sig: c_int) -> c_int;
     }
 
-    /// The audit token of the process at `pid` now.
-    fn token(pid: u32) -> io::Result<AuditToken> {
+    /// The pid version and the 64-bit unique id of the process at `pid` now.
+    fn generation(pid: u32) -> io::Result<(i32, u64)> {
         let p = c_int::try_from(pid).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
-        let gone = || io::Error::from_raw_os_error(libc::ESRCH);
-        let mut name: libc::mach_port_t = 0;
-        // SAFETY: mach_task_self_ is this task's port; `name` receives a send right.
-        let kr = unsafe { task_name_for_pid(mach_task_self_, p, &mut name) };
-        if kr != 0 {
-            return Err(gone());
-        }
-        let mut t = AuditToken { val: [0; 8] };
-        let mut count: libc::mach_msg_type_number_t = 8;
-        // SAFETY: `t` has room for `count` naturals; the right is released after.
-        let kr = unsafe {
-            let kr = libc::task_info(name, TASK_AUDIT_TOKEN, (&raw mut t).cast(), &mut count);
-            mach_port_deallocate(mach_task_self_, name);
-            kr
-        };
-        if kr != 0 || t.val[5] != pid {
-            return Err(gone());
-        }
-        Ok(t)
+        let u: UniqIdentifierInfo = pidinfo(p, PROC_PIDUNIQIDENTIFIERINFO, 0)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ESRCH))?;
+        Ok((u.idversion, u.uniqueid))
     }
 
-    /// An audit token.
-    pub struct Handle(AuditToken);
+    /// A process's pid version and unique id.
+    pub struct Handle {
+        pid: u32,
+        idversion: i32,
+        uniqueid: u64,
+    }
 
     impl Handle {
         pub fn open(pid: u32) -> io::Result<Handle> {
-            token(pid).map(Handle)
+            let (idversion, uniqueid) = generation(pid)?;
+            Ok(Handle {
+                pid,
+                idversion,
+                uniqueid,
+            })
         }
 
-        /// The pid still belongs to the process the token names.
+        /// The pid still belongs to this process.
         pub fn still(&self, pid: u32) -> io::Result<()> {
-            if token(pid)? == self.0 {
+            if pid == self.pid && generation(pid)? == (self.idversion, self.uniqueid) {
                 Ok(())
             } else {
                 Err(io::Error::from_raw_os_error(libc::ESRCH))
@@ -406,8 +403,10 @@ mod imp {
         }
 
         pub fn signal(&self, sig: c_int) -> io::Result<()> {
-            let mut t = self.0;
-            // SAFETY: t is a valid token; the kernel checks its pid version.
+            let mut t = AuditToken { val: [0; 8] };
+            t.val[5] = self.pid;
+            t.val[7] = self.idversion as u32;
+            // SAFETY: t is a plain token; the kernel checks its pid version.
             match unsafe { proc_signal_with_audittoken(&mut t, sig) } {
                 0 => Ok(()),
                 e => Err(io::Error::from_raw_os_error(e)),
@@ -417,9 +416,11 @@ mod imp {
         /// The handle a process would hold that had this pid before (a reused pid).
         #[cfg(all(test, feature = "integration-tests"))]
         pub fn older(&self) -> Handle {
-            let mut t = self.0;
-            t.val[7] = t.val[7].wrapping_sub(1);
-            Handle(t)
+            Handle {
+                pid: self.pid,
+                idversion: self.idversion.wrapping_sub(1),
+                uniqueid: self.uniqueid.wrapping_sub(1),
+            }
         }
     }
 }
