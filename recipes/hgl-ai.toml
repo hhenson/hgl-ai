@@ -89,3 +89,13 @@ memcap_gb = 64
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "gh-bot-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test bus_cli bot_run_uses_the_owners_keyring_login -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/gh/**", "crates/usage/**", "crates/config/**", "crates/bus/**", "crates/proto/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]

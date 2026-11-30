@@ -1,7 +1,7 @@
 //! `hgl-ai tree list [--stale] [--local]` and `hgl-ai tree remove SEAT REPO ISSUE
 //! [--review]` (docs/protocol.md §5).
 
-use hgl_ai_gh::exec::{Gh, GhCli};
+use hgl_ai_gh::exec::{Gh, GhCli, GhLaunch};
 use std::sync::Arc;
 
 use anyhow::bail;
@@ -73,7 +73,7 @@ async fn list(ctx: &Ctx, a: ListArgs) -> anyhow::Result<i32> {
     };
     let now = chrono::Utc::now();
     let rows: Vec<(TreeRecord, Option<String>)> = if a.stale {
-        let closed = GhClosed::new(&cfg);
+        let closed = GhClosed::new(&cfg, GhLaunch::Operator);
         let after = cfg.stale_after();
         let s = tokio::task::spawn_blocking(move || stale::stale(&records, now, after, &closed))
             .await?;
@@ -196,9 +196,9 @@ pub struct GhClosed {
 }
 
 impl GhClosed {
-    pub fn new(cfg: &Config) -> Self {
+    pub fn new(cfg: &Config, launch: GhLaunch) -> Self {
         GhClosed {
-            gh: super::gh::configured_gh(cfg).ok(),
+            gh: super::gh::configured_gh(cfg, launch).ok(),
             rt: tokio::runtime::Handle::current(),
             owner: cfg.github.owner.clone(),
         }
