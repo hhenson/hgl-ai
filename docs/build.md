@@ -74,8 +74,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   see `HGL_SDK_NAME`); `tool:NAME` by a command on `PATH`; `step:NAME` by that earlier step
   passing. A missing SDK or tool is *not run*, not a failure.
 - Steps see `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR` (CMake trees go there),
-  `CARGO_TARGET_DIR` and `TMPDIR` inside the build workspace. Cached jobs also set
-  `CARGO_BUILD_BUILD_DIR`. Values in `env` expand `$VAR` from these variables.
+  `CARGO_TARGET_DIR` and `TMPDIR` inside the build workspace. Local task runs set
+  `CARGO_BUILD_BUILD_DIR` inside the task, and cached builder jobs set it to their cache
+  slot. Values in `env` expand `$VAR` from these variables.
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the
   `.xml` ones (else the log). `lines` takes `patterns = { error = [...], warning = [...] }`
   with named groups `file`, `line`, `col`, `code`, `message`.

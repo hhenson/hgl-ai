@@ -11,7 +11,7 @@ use hgl_ai_proto::build::{
 };
 use hgl_ai_proto::utc_now_stamp;
 
-use crate::exec::{Cancel, Executor, StepSpec, Workspace, expand_vars};
+use crate::exec::{Cancel, CargoPaths, Executor, StepSpec, Workspace, expand_vars};
 use crate::parse::{self, Reports};
 use crate::recipe::{Need, Recipe, sdk_var};
 use crate::selection;
@@ -47,6 +47,8 @@ pub struct Options {
     pub trigger: Trigger,
     /// Environment of every step, before the recipe's (the caller's build variables).
     pub env: Vec<(String, String)>,
+    /// Cargo paths selected by the caller, independently of the recipe environment.
+    pub cargo: Option<CargoPaths>,
     /// Where the step logs and artifacts go (a local directory).
     pub log_dir: PathBuf,
 }
@@ -198,6 +200,10 @@ pub fn drive(
     }
     let mut collect = Collect::default();
     let mut stop_rest: Option<String> = None;
+    let mut build_env = opts.env.clone();
+    if let Some(cargo) = &opts.cargo {
+        build_env.extend(cargo.environment());
+    }
     for (step, selection) in selection::plan(exec, ws, plan, &opts.trigger) {
         let mut st = StepSummary::new(&step.name, StepStatus::Running);
         if cancel.is_cancelled() {
@@ -219,7 +225,7 @@ pub fn drive(
             continue;
         }
         // Needs.
-        let mut env = opts.env.clone();
+        let mut env = build_env.clone();
         for n in exec.sdk_names() {
             if let Some(p) = exec.sdk(&n) {
                 env.push((sdk_var(&n), p));
@@ -286,11 +292,7 @@ pub fn drive(
         progress(&s);
         s.steps.pop();
         let spec = StepSpec {
-            cargo_slot: opts
-                .env
-                .iter()
-                .find(|(k, _)| k == "CARGO_BUILD_BUILD_DIR")
-                .map(|(_, v)| v.into()),
+            cargo: opts.cargo.clone(),
             name: step.name.clone(),
             script: step
                 .run_for(platform)
