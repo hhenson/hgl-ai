@@ -163,6 +163,7 @@ impl Lane {
             } else {
                 String::new()
             },
+            image_digest: self.exec.image_digest().map(str::to_owned),
             executor: self.exec.kind().to_string(),
             proxy: self.proxy.clone(),
             reachable: self.reachable(),
@@ -171,7 +172,12 @@ impl Lane {
             } else {
                 self.conn.as_ref().and_then(|c| c.reason())
             },
-            state: self.gate().as_str().to_string(),
+            // Older clients also select only active lanes for unlabelled builds.
+            state: match self.gate() {
+                Gate::Active if self.exec.image_digest().is_some() => "comparison",
+                gate => gate.as_str(),
+            }
+            .to_string(),
             slots: self.slots,
             busy: self.busy(),
             free_gb: probe.free_gb,
@@ -1209,16 +1215,24 @@ where
     let host_id = hgl_ai_bridge::holder::host_id(&data_dir);
     let mut out = Vec::new();
     if cfg.builder.local {
-        let exec = crate::exec::local::Local::new(
-            root.clone(),
-            cfg.builder.sdk.clone(),
-            hgl_ai_tree::Git::default(),
-        );
+        let exec: Arc<dyn Executor> = if let Some(digest) = &cfg.builder.image_digest {
+            Arc::new(ssh::ShellExecutor::container(
+                data_dir.join("locks"),
+                digest.clone(),
+                cfg.builder.sdk.clone(),
+            ))
+        } else {
+            Arc::new(crate::exec::local::Local::new(
+                root.clone(),
+                cfg.builder.sdk.clone(),
+                hgl_ai_tree::Git::default(),
+            ))
+        };
         out.push(Arc::new(
             Lane::new(
                 cfg.host.clone(),
                 builder_inbox(&cfg.host).map_err(|e| err(&e))?,
-                Arc::new(exec),
+                exec,
                 cfg.builder.concurrency,
                 logs.join(&cfg.host),
             )

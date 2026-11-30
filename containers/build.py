@@ -77,6 +77,16 @@ def main():
             command = ["podman", "run", "--rm", "--read-only", "--network=none",
                        "-i", image, "python3", "-c", verifier, role, skill]
             subprocess.run(command, input=lock_text, text=True, check=True)
+            if role == "builder":
+                digest = subprocess.check_output(
+                    ["podman", "image", "inspect", "--format", "{{.Digest}}", image], text=True
+                ).strip()
+                test = ["podman", "run", "--rm", "--read-only", "--network=none", "--user=0:0",
+                        "--security-opt=no-new-privileges", "--cap-drop=all",
+                        "--cap-add=setuid,setgid,kill", "-v", "/etc/hgl-builder", "-v", "/work",
+                        "-v", "/var/lib/hgl-builder", "-i", image, "python3", "-", digest]
+                with (HERE / "test-builder.py").open() as source:
+                    subprocess.run(test, stdin=source, check=True, timeout=300)
             if role == "toolchain":
                 # Exercise the same verifier with a stale lock against this image.
                 wrong = re.sub(r'^nats = ".*"$', 'nats = "0.0.0"', lock_text, flags=re.M)
