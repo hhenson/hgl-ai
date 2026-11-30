@@ -1617,9 +1617,11 @@ async fn fill<G: Gh>(
                 .unwrap_or_default();
             let mut out = Vec::new();
             for name in &s.gate_rules(repo).verdicts {
-                let st =
-                    crate::builds::verdict_state_with(bus, requests, repo, n, name, &head, main)
-                        .await?;
+                // Keep the two-bucket verdict read off the merge train's call stack.
+                let st = Box::pin(crate::builds::verdict_state_with(
+                    bus, requests, repo, n, name, &head, main,
+                ))
+                .await?;
                 out.push((name.clone(), st));
             }
             f.verdicts = Some(out);
