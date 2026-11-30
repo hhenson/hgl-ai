@@ -65,15 +65,15 @@ impl<'a> Account<'a> {
         )
     }
 
-    fn configure(
+    fn plan_configuration(
         &self,
-        script: &mut String,
+        preflight: &mut String,
         sys: &dyn System,
         exe: &str,
         o: &ClientOpts,
         token: Option<&str>,
         builder: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let home = path_arg(&self.home)?;
         let dir = self.home.join(".config/hgl-ai");
         let dest = dir.join("hub.token");
@@ -87,23 +87,22 @@ impl<'a> Account<'a> {
             path_arg(&dest)?
         };
         let path = self.path(exe);
-        let mut cmd = Cmd::new("sudo")
+        let as_role = Cmd::new("sudo")
             .args(["-u", self.name, "/usr/bin/env", "-i"])
             .arg(format!("HOME={home}"))
             .arg(format!("USER={}", self.name))
             .arg(format!("LOGNAME={}", self.name))
-            .arg(format!("PATH={path}"))
-            .args([
-                exe,
-                "client",
-                "configure-daemon",
-                "--hub",
-                &o.hub,
-                "--host",
-                &o.host,
-                "--token-file",
-                token_path,
-            ]);
+            .arg(format!("PATH={path}"));
+        let mut cmd = Cmd::new(exe).args([
+            "client",
+            "configure-daemon",
+            "--hub",
+            &o.hub,
+            "--host",
+            &o.host,
+            "--token-file",
+            token_path,
+        ]);
         if self.service == Service::Builder {
             cmd = cmd.arg("--builder");
         } else {
@@ -114,18 +113,35 @@ impl<'a> Account<'a> {
                 cmd = cmd.args(["--work-root", path_arg(Path::new(work))?]);
             }
         }
-        if let Some(source) = source {
-            // Open the credential as the owner. Only the role user writes in its home.
+        // Supplied files are opened by the owner, installed copies by the role.
+        // Authenticate both before creating accounts or replacing either service.
+        let input = if let Some(source) = source {
+            let path = shell_quote(path_arg(&source)?);
             writeln!(
-                script,
-                "(cd / && {cmd}) < {}",
-                shell_quote(path_arg(&source)?)
+                preflight,
+                "[ -f {path} ] && [ -r {path} ] || fail 'cannot read supplied {} credential'",
+                self.service.short()
             )
             .unwrap();
+            writeln!(preflight, "{cmd} --check-credential < {path}").unwrap();
+            path
         } else {
-            writeln!(script, "(cd / && {cmd}) < /dev/null").unwrap();
-        }
-        Ok(())
+            let flag = if self.service == Service::Builder {
+                "--builder-token-file"
+            } else {
+                "--token-file"
+            };
+            let name = self.name;
+            let path = shell_quote(path_arg(&dest)?);
+            writeln!(preflight, "id -u {name} >/dev/null 2>&1 && sudo -u {name} test -f {path} && sudo -u {name} test -r {path} || fail 'supply {flag} for the {}'", self.service.short()).unwrap();
+            writeln!(
+                preflight,
+                "(cd / && {as_role} {cmd} --check-credential) < /dev/null"
+            )
+            .unwrap();
+            "/dev/null".into()
+        };
+        Ok(format!("(cd / && {as_role} {cmd}) < {input}\n"))
     }
 
     fn daemon(&self, script: &mut String, exe: &str, owner: &str) {
@@ -148,9 +164,6 @@ impl<'a> Account<'a> {
             ],
             log: None,
         };
-        let log =
-            service::system_log_path(crate::Os::MacOs, self.service).expect("macOS daemon log");
-        writeln!(script, "job_log {} {}", self.name, log.display()).unwrap();
         writeln!(
             script,
             "daemon {} <<'HGL_PLIST'\n{}HGL_PLIST",
@@ -251,35 +264,57 @@ pub fn install(
         )
         .unwrap();
     }
-    script.push_str("retire_agents\n");
-    for account in std::iter::once(&bridge).chain(builder.iter()) {
+    let accounts = || std::iter::once(&bridge).chain(builder.iter());
+    script.push_str("for_accounts() {\n");
+    for account in accounts() {
         writeln!(
             script,
-            "account {} {}",
+            "  \"$1\" {} {}",
             account.name,
             shell_quote(path_arg(&account.home)?)
         )
         .unwrap();
     }
+    script.push_str("}\nfor_accounts check_account\n");
+    let separate = builder
+        .as_ref()
+        .map(|b| format!("separate_accounts {} {}\n", bridge.name, b.name))
+        .unwrap_or_default();
+    script.push_str(&separate);
+    writeln!(script, "check_log_directory {}", service::DAEMON_LOG_DIR).unwrap();
+    let mut logs = format!("log_directory {}\n", service::DAEMON_LOG_DIR);
+    for account in accounts() {
+        let log =
+            service::system_log_path(crate::Os::MacOs, account.service).expect("macOS daemon log");
+        writeln!(script, "check_log {}", log.display()).unwrap();
+        writeln!(logs, "job_log {} {}", account.name, log.display()).unwrap();
+    }
+    for s in [Service::Bridge, Service::Builder] {
+        let label = s.label();
+        writeln!(
+            script,
+            "loaded gui/\"$(id -u)\"/{label} || :\nloaded system/{label} || :"
+        )
+        .unwrap();
+    }
+
+    let mut configure = bridge.plan_configuration(
+        &mut script,
+        sys,
+        exe,
+        o,
+        Some(&o.token_file),
+        builder.as_ref().map(|b| b.name),
+    )?;
     if let Some(b) = &builder {
-        writeln!(
-            script,
-            "[ \"$(id -u {})\" != \"$(id -u {})\" ] || fail 'use separate seat and builder UIDs'",
-            bridge.name, b.name
-        )
-        .unwrap();
+        configure.push_str(&b.plan_configuration(&mut script, sys, exe, o, builder_token, None)?);
     }
-    if let Some(b) = &builder
-        && builder_token.is_none()
-    {
-        let token = b.home.join(".config/hgl-ai/hub.token");
-        let check = Cmd::new("sudo").args(["-u", b.name, "test", "-r", path_arg(&token)?]);
-        writeln!(
-            script,
-            "{check} || fail 'supply --builder-token-file for a new builder, or use --no-builder'"
-        )
-        .unwrap();
-    }
+    script.push_str("for_accounts create_account\n");
+    script.push_str(&separate);
+    script.push_str("for_accounts prepare_home\n");
+    script.push_str(&configure);
+    script.push_str(&logs);
+    script.push_str("retire_agents\n");
     for s in [Service::Bridge, Service::Builder] {
         writeln!(script, "unload system/{}", s.label()).unwrap();
     }
@@ -291,19 +326,7 @@ pub fn install(
         )
         .unwrap();
     }
-    bridge.configure(
-        &mut script,
-        sys,
-        exe,
-        o,
-        Some(&o.token_file),
-        builder.as_ref().map(|b| b.name),
-    )?;
-    if let Some(b) = &builder {
-        b.configure(&mut script, sys, exe, o, builder_token, None)?;
-    }
-    writeln!(script, "log_directory {}", service::DAEMON_LOG_DIR).unwrap();
-    for account in std::iter::once(&bridge).chain(builder.iter()) {
+    for account in accounts() {
         account.daemon(&mut script, exe, &owner);
     }
     apply(sys, script, print_only, Some(&o.hub))
@@ -443,9 +466,9 @@ mod tests {
         opts.token_file = seat_file.display().to_string();
         fs::write(seat_file, "private seat fixture").unwrap();
         fs::write(f.env.home.join("builder.cred"), "private builder fixture").unwrap();
-        let printed = |o: &ClientOpts| {
+        let printed = |o: &ClientOpts, token: Option<&str>| {
             f.said.borrow_mut().clear();
-            install(&f, o, Some("_bot"), Some("~/builder.cred"), true).unwrap();
+            install(&f, o, Some("_bot"), token, true).unwrap();
             assert!(f.runs().is_empty());
             let script = f.output();
             assert!(
@@ -455,6 +478,10 @@ mod tests {
             // Redirect system paths into the fixture. The shell still executes the
             // emitted account checks, redirections, lock, plist writes and migration.
             script
+                .replace(
+                    "/usr/local/bin/hgl-ai client configure-daemon",
+                    "fixture_configure",
+                )
                 .replace("/Library/", &format!("{}/Library/", fixture.display()))
                 .replace(
                     &format!("$owner_home{}/Library/", fixture.display()),
@@ -470,13 +497,40 @@ mod tests {
                 )
         };
         let run = |script: &str| Command::new("sh").args(["-c", script]).output().unwrap();
-        let script = printed(&opts);
+        let script = printed(&opts, Some("~/builder.cred"));
         assert_eq!(fs::read_dir(&agents).unwrap().count(), 2);
         let lock = fs::File::open(fixture.join("Library/LaunchDaemons")).unwrap();
         lock.try_lock().unwrap();
         assert!(!run(&script).status.success());
         assert_eq!(fs::read_dir(&agents).unwrap().count(), 2);
         drop(lock);
+        let assert_agents_intact = || {
+            for service in [Service::Bridge, Service::Builder] {
+                let label = service.label();
+                assert_eq!(
+                    fs::read(agents.join(format!("{label}.plist"))).unwrap(),
+                    b"old"
+                );
+                assert_eq!(
+                    fs::read(fixture.join(format!("gui.{label}"))).unwrap(),
+                    b"loaded"
+                );
+            }
+        };
+        let refused = run(&printed(&opts, None));
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("--builder-token-file"));
+        assert_agents_intact();
+        assert!(!fixture.join("created").exists());
+        let builder_file = f.env.home.join("builder.cred");
+        fs::write(&builder_file, "wrong role").unwrap();
+        assert!(!run(&script).status.success());
+        assert_agents_intact();
+        assert!(!fixture.join("created").exists());
+        fs::write(builder_file, "private builder fixture").unwrap();
+
+        // An unsafe existing builder must be found before creating the bridge account.
+        fs::write(fixture.join("user._build"), "").unwrap();
         fs::write(fixture.join("admin"), "").unwrap();
         assert!(!run(&script).status.success());
         assert!(
@@ -484,7 +538,16 @@ mod tests {
                 .join(format!("system.{}", Service::Bridge.label()))
                 .exists()
         );
+        assert_agents_intact();
+        assert!(!fixture.join("created").exists());
         fs::remove_file(fixture.join("admin")).unwrap();
+        let builder_home = fixture.join("Library/_build");
+        fs::write(&builder_home, "unexpected file").unwrap();
+        assert!(!run(&script).status.success());
+        assert_agents_intact();
+        assert!(!fixture.join("created").exists());
+        fs::remove_file(builder_home).unwrap();
+        fs::remove_file(fixture.join("user._build")).unwrap();
         for server in [
             Service::Hub,
             Service::Coord,
@@ -499,6 +562,7 @@ mod tests {
                 String::from_utf8_lossy(&denied.stderr)
                     .contains(&format!("_bot runs the {} service", server.short()))
             );
+            assert_agents_intact();
             assert!(!fixture.join("input._bot").exists());
             fs::remove_file(plist).unwrap();
         }
@@ -580,9 +644,11 @@ mod tests {
                 credential
             );
         }
+        let reused = run(&printed(&opts, None));
+        assert!(reused.status.success(), "{reused:?}");
         fs::write(fixture.join("log-owner.bridge.log"), "owner").unwrap();
         opts.builder = false;
-        let result = run(&printed(&opts));
+        let result = run(&printed(&opts, Some("~/builder.cred")));
         assert!(result.status.success(), "{result:?}");
         assert!(fs::read(&bridge_log).unwrap().is_empty());
         let archived = fs::read_dir(log_dir)

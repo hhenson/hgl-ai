@@ -61,19 +61,40 @@ launchctl() {
         *) return 1 ;;
     esac
 }
+fixture_configure() (
+    expected='private seat fixture'
+    check=false
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --token-file) file=$2; shift ;;
+            --builder) expected='private builder fixture' ;;
+            --check-credential) check=true ;;
+        esac
+        shift
+    done
+    if [ "$file" = - ]; then input=$(cat); else input=$(cat "$file"); fi
+    [ "$input" = "$expected" ] || exit 1
+    if ! "$check"; then
+        private_dir=$fixture/Library/$role/.config/hgl-ai
+        mkdir -p "$private_dir"
+        printf %s "$input" > "$private_dir/hub.token"
+        printf %s "$input" > "$fixture/input.$role"
+    fi
+)
 sudo() {
     case "$1" in
         -u)
             role=$2; shift 2
             case "$1" in
                 /bin/sh) test "$role" != owner ;; # owner home access probe
-                chmod) "$@" ;;
+                chmod|test) "$@" ;;
                 /usr/bin/env)
                     case " $* " in
-                        *" HOME=$fixture/Library/$role "*" client configure-daemon "*) ;;
+                        *" HOME=$fixture/Library/$role "*" fixture_configure "*) ;;
                         *) return 1 ;;
                     esac
-                    cat > "$fixture/input.$role" ;;
+                    while [ "$1" != fixture_configure ]; do shift; done
+                    "$@" ;;
                 *) return 1 ;;
             esac ;;
         chmod) if [ "$2" != -N ]; then "$@"; fi ;;

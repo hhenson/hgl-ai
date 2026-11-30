@@ -61,6 +61,53 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ClientOpts) -> Result
     configure(sys, hub, o, None).await
 }
 
+fn daemon_credential(
+    sys: &dyn System,
+    file: &str,
+    service: Service,
+) -> Result<(String, hgl_ai_bus::Credential)> {
+    // Read only once: the installer can pass an owner-opened file on stdin.
+    let text = if file == "-" {
+        use std::io::Read as _;
+        let mut text = String::new();
+        std::io::stdin()
+            .take(16385)
+            .read_to_string(&mut text)
+            .map_err(|_| other("could not read daemon credential from stdin"))?;
+        if text.len() > 16384 {
+            return Err(other("daemon credential too large"));
+        }
+        text
+    } else {
+        let token_src = absolute(sys.env().expand(file));
+        sys.read_to_string(&token_src).map_err(io_at(&token_src))?
+    };
+    let cred = hgl_ai_bus::parse_credential(&text).ok().flatten();
+    let role = if service == Service::Builder {
+        "builder"
+    } else {
+        "seat"
+    };
+    let cred = cred
+        .filter(|c| c.role().is_none_or(|r| r == role))
+        .ok_or_else(|| other(format!("the daemon requires a {role}-role credential")))?;
+    if let hgl_ai_bus::Credential::Token(t) = &cred {
+        token::validate(t)?;
+    }
+    Ok((text, cred))
+}
+
+/// Check the same credential the daemon will install without writing in either home.
+pub async fn check_daemon_credential(
+    sys: &dyn System,
+    o: &ClientOpts,
+    service: Service,
+) -> Result<()> {
+    let (_, cred) = daemon_credential(sys, &o.token_file, service)?;
+    hgl_ai_bus::Bus::connect_with(&o.hub, Some(cred)).await?;
+    Ok(())
+}
+
 /// Configure the role user's files without installing a login service.
 pub async fn configure(
     sys: &dyn System,
@@ -94,35 +141,8 @@ pub async fn configure(
     }
     cfg.validate()?;
 
-    let token_src = absolute(env.expand(&o.token_file));
     let cred = if let Some(service) = daemon {
-        // Read only once: the installer can pass an owner-opened file on stdin.
-        let text = if o.token_file == "-" {
-            use std::io::Read as _;
-            let mut text = String::new();
-            std::io::stdin()
-                .take(16385)
-                .read_to_string(&mut text)
-                .map_err(|_| other("could not read daemon credential from stdin"))?;
-            if text.len() > 16384 {
-                return Err(other("daemon credential too large"));
-            }
-            text
-        } else {
-            sys.read_to_string(&token_src).map_err(io_at(&token_src))?
-        };
-        let cred = hgl_ai_bus::parse_credential(&text).ok().flatten();
-        let role = if service == Service::Builder {
-            "builder"
-        } else {
-            "seat"
-        };
-        let cred = cred
-            .filter(|c| c.role().is_none_or(|r| r == role))
-            .ok_or_else(|| other(format!("the daemon requires a {role}-role credential")))?;
-        if let hgl_ai_bus::Credential::Token(t) = &cred {
-            token::validate(t)?;
-        }
+        let (text, cred) = daemon_credential(sys, &o.token_file, service)?;
         sys.write(&token_dst, text.as_bytes(), token::MODE)
             .map_err(io_at(&token_dst))?;
         if service == Service::Builder {
@@ -130,6 +150,7 @@ pub async fn configure(
         }
         cred
     } else {
+        let token_src = absolute(env.expand(&o.token_file));
         let cred = token::read_credential(sys, &token_src)?
             .ok_or_else(|| other(format!("no credential at {}", token_src.display())))?;
         if let Some(r @ ("console" | "builder")) = cred.role() {

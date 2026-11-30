@@ -20,14 +20,17 @@ verify_daemon() {
     fi
 }
 
-# sysadminctl may report an error with exit status zero. Check the resulting
-# directory identity, numeric UID and effective groups before using the account.
-account() {
+check_home_owner() {
+    expected_uid=$(id -u "$1")
+    [ -d "$2" ] && [ ! -L "$2" ] && [ "$(stat -f %u "$2")" = "$expected_uid" ] ||
+        fail "unexpected home owner or type for $1"
+}
+check_account() {
     name=$1 home=$2
     if ! id -u "$name" >/dev/null 2>&1; then
         [ "$home" = "/Library/$name" ] && [ ! -e "$home" ] && [ ! -L "$home" ] ||
             fail "unexpected home for new account $name"
-        sudo sysadminctl -addUser "$name" -roleAccount -home "$home" -shell /usr/bin/false
+        return
     fi
     uid=$(id -u "$name")
     console_uid=$(stat -f %u /dev/console)
@@ -45,14 +48,38 @@ account() {
     done
     registered=$(dscl . -read "/Users/$name" NFSHomeDirectory)
     [ "$registered" = "NFSHomeDirectory: $home" ] || fail "home changed for $name"
-    if [ ! -e "$home" ]; then
+    if [ -e "$home" ]; then
+        check_home_owner "$name" "$home"
+    else
         [ "$home" = "/Library/$name" ] && [ ! -L "$home" ] || fail "missing role home"
-        sudo install -d -o "$name" -m 0700 "$home"
     fi
-    [ ! -L "$home" ] && [ "$(stat -f %u "$home")" = "$uid" ] || fail "unexpected home owner for $name"
-    sudo -u "$name" chmod 0700 "$home"
     sudo -u "$name" /bin/sh -c '[ ! -r "$1" ] && [ ! -x "$1" ]' sh "$owner_home" ||
         fail 'as the owner, run chmod 700 "$HOME" and check its ACLs'
+}
+
+separate_accounts() {
+    if first=$(id -u "$1" 2>/dev/null) && second=$(id -u "$2" 2>/dev/null); then
+        [ "$first" != "$second" ] || fail 'use separate seat and builder UIDs'
+    fi
+}
+
+create_account() {
+    name=$1 home=$2
+    if ! id -u "$name" >/dev/null 2>&1; then
+        sudo sysadminctl -addUser "$name" -roleAccount -home "$home" -shell /usr/bin/false
+        # sysadminctl may report errors with exit status zero.
+        id -u "$name" >/dev/null || fail "could not create $name"
+        check_account "$name" "$home"
+    fi
+}
+
+prepare_home() {
+    name=$1 home=$2
+    if [ ! -e "$home" ] && [ ! -L "$home" ]; then
+        sudo install -d -o "$name" -m 0700 "$home"
+    fi
+    check_home_owner "$name" "$home"
+    sudo -u "$name" chmod 0700 "$home"
 }
 
 loaded() {
@@ -79,24 +106,35 @@ retire_agents() {
     for svc in bridge builder; do
         label=io.github.hhenson.hgl-ai.$svc
         # Remove the login item as its owner, even if the GUI session is offline.
-        rm -f "$owner_home/Library/LaunchAgents/$label.plist"
         unload "gui/$(id -u)/$label"
+        rm -f "$owner_home/Library/LaunchAgents/$label.plist"
     done
 }
 
 # launchd opens stdout/stderr for the job's UserName. Only root may
 # replace entries here. Preserve existing output across reinstall.
+check_log_directory() {
+    [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -d "$1" ]; } || fail "unexpected log directory"
+}
+
 log_directory() {
-    [ ! -L "$1" ] || fail "unexpected log directory symlink"
+    check_log_directory "$1"
     sudo install -d -o root -g wheel -m 0755 "$1"
     sudo chmod -N "$1"
 }
 
-job_log() {
-    role=$1 log=$2
+check_log() {
+    log=$1
     [ ! -L "$log" ] || fail "unexpected log symlink"
     if [ -e "$log" ]; then
         [ -f "$log" ] && [ "$(stat -f %l "$log")" = 1 ] || fail "expected a single-link regular log file"
+    fi
+}
+
+job_log() {
+    role=$1 log=$2
+    check_log "$log"
+    if [ -e "$log" ]; then
         sudo chmod -N "$log"
         sudo chmod 0600 "$log"
         old_uid=$(stat -f %u "$log")

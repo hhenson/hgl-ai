@@ -26,6 +26,8 @@ enum Sub {
         args: InstallArgs,
         #[arg(long)]
         builder: bool,
+        #[arg(long)]
+        check_credential: bool,
     },
     /// Remove the bridge service and the skills; keep config.toml and the token unless --purge.
     Uninstall {
@@ -79,7 +81,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let real = real_system(ctx)?;
     let dry = DryRun::new(&real);
     let pick = |d: bool| -> &dyn System { if d { &dry } else { &real } };
-    let (a, daemon) = match args.cmd {
+    let (a, daemon, check_credential) = match args.cmd {
         Sub::Uninstall { purge, dry_run } => {
             if real.env().os == Os::MacOs
                 && [Service::Bridge, Service::Builder]
@@ -92,14 +94,19 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             }
             return Ok(EXIT_OK);
         }
-        Sub::Install(a) => (a, None),
-        Sub::ConfigureDaemon { args, builder } => (
+        Sub::Install(a) => (a, None, false),
+        Sub::ConfigureDaemon {
+            args,
+            builder,
+            check_credential,
+        } => (
             args,
             Some(if builder {
                 Service::Builder
             } else {
                 Service::Bridge
             }),
+            check_credential,
         ),
     };
 
@@ -112,6 +119,12 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         builder: !a.no_builder,
         builder_user: a.builder_user,
     };
+    if let Some(service) = daemon.filter(|_| check_credential) {
+        client::check_daemon_credential(&real, &o, service)
+            .await
+            .map_err(lift)?;
+        return Ok(EXIT_OK);
+    }
     if real.env().os == Os::MacOs && daemon.is_none() {
         client::macos::install(
             &real,
