@@ -523,6 +523,114 @@ async fn verdict(r: &Rig, head: &str, main: &str) -> (String, Option<String>) {
     (key, v)
 }
 
+/// A proposed recipe removes the required check and claims success. Only an exact
+/// admin import can select the new step. The gate still judges the active recipe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_import_runs_at_its_revision_and_cannot_replace_gate_checks() {
+    let Some(r) = Rig::start().await else { return };
+    let seed = r.root.join("seed");
+    git(&seed, &["checkout", "-qb", "proposed", &r.heads[0]]);
+    std::fs::create_dir(seed.join("recipes")).unwrap();
+    let proposed = "repo='demo'\n[[step]]\nname='new-step'\nrun='true'\n";
+    std::fs::write(seed.join("recipes/demo.toml"), proposed).unwrap();
+    git(&seed, &["add", "recipes"]);
+    git(&seed, &["commit", "-qm", "propose new step"]);
+    git(&seed, &["push", "-q", "origin", "proposed"]);
+    let head = git(&seed, &["rev-parse", "HEAD"]);
+    let base = &r.heads[1];
+    let active_recipe = "repo='demo'\n[[step]]\nname='required'\nrun='exit 7'\n";
+    let (_, active) = store::recipe_put(&r.bus, active_recipe, None)
+        .await
+        .unwrap();
+    let review_recipe = proposed.replace("true", "git rev-parse HEAD; exit 17");
+    // Concurrent imports to the same review key must each remain addressable.
+    let (failing, passing) = tokio::join!(
+        store::recipe_import(&r.bus, &review_recipe, None, true),
+        store::recipe_import(&r.bus, proposed, None, true)
+    );
+    let (_, review) = failing.unwrap();
+    let (_, other) = passing.unwrap();
+    assert_ne!(review, other);
+    assert_eq!(
+        store::recipe_get(&r.bus, "demo", Some(other))
+            .await
+            .unwrap()
+            .unwrap()
+            .text,
+        proposed
+    );
+    // A seat-writable run key can hold recipe-shaped bytes but cannot authorize them.
+    let untrusted = r
+        .bus
+        .build_put("run.untrusted", proposed.as_bytes())
+        .await
+        .unwrap();
+    assert!(
+        store::recipe_get(&r.bus, "demo", Some(untrusted))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(recipe_rev(&r).await, active);
+    let mut job = r.job(&hgl_ai_proto::build::new_build_id(), &head);
+    job.issue = 7;
+    job.base = Some(base.clone());
+    job.steps = Some(vec!["new-step".into()]);
+    send_pr(&r, &job).await;
+    let unavailable = r.receipt(&job.id).await;
+    assert_eq!(unavailable.status, BuildStatus::NotRun);
+    assert!(
+        unavailable
+            .reason
+            .unwrap()
+            .contains("not in the imported recipe")
+    );
+
+    let mut pinned = r.job(&hgl_ai_proto::build::new_build_id(), &head);
+    pinned.issue = 7;
+    pinned.base = job.base;
+    pinned.steps = job.steps;
+    pinned.recipe_rev = Some(review);
+    send_pr(&r, &pinned).await;
+    let s = r.receipt(&pinned.id).await;
+    assert_eq!(s.status, BuildStatus::Fail);
+    assert_eq!(s.recipe_rev, Some(review));
+    assert_eq!(s.head.as_deref(), Some(head.as_str()));
+    assert_eq!(s.base_sha.as_ref(), Some(base));
+    let log = r
+        .root
+        .join("work/builder/logs/lab1")
+        .join(&pinned.id)
+        .join("new-step.log");
+    let checkout = std::fs::read_to_string(log).unwrap();
+    assert_eq!(s.checkout_sha.as_deref(), Some(checkout.trim()));
+    assert_ne!(checkout.trim(), head);
+    assert_eq!(s.steps.len(), 1);
+    assert_eq!(s.steps[0].name, "new-step");
+    assert_eq!(s.steps[0].exit, Some(17));
+    let (key, legacy) = verdict(&r, &head, base).await;
+    assert!(legacy.is_none() && r.bus.verdict_get(&key).await.unwrap().is_none());
+
+    let mut gate = gate_job(&r, &hgl_ai_proto::build::new_build_id(), &head, mine());
+    gate.base = Some(base.clone());
+    send_pr(&r, &gate).await;
+    let s = r.receipt(&gate.id).await;
+    assert_eq!(s.recipe_rev, Some(active));
+    assert_eq!(s.status, BuildStatus::Fail);
+    assert_eq!(s.steps[0].name, "required");
+    assert_eq!(s.steps[0].exit, Some(7));
+    assert!(
+        r.bus
+            .verdict_get(&key)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .contains(" fail ")
+    );
+    r.stop().await;
+}
+
 /// hgl-ai#6: a builder writes only its own platform's verdict, in the key of the head, the
 /// main it merged onto and the recipe it ran; a verdict for another platform is refused
 /// before anything runs.
