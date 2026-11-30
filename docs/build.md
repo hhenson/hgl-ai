@@ -8,6 +8,18 @@ current rules are in `docs/protocol.md`, `docs/roles.md` and `docs/design.md`.
 Building and testing is deterministic work: a tool runs it, an agent only writes and
 repairs the instructions and reads the summary.
 
+## Rust test stacks
+
+Cargo sets `RUST_MIN_STACK` to 2 MiB in `.cargo/config.toml`. Scripted and live
+test threads get the same stack under `cargo test`, the workspace runner, the
+build recipe and CI. The merge train conflict test also sets its thread size
+explicitly so it keeps the 2 MiB regression check from #423 even if the harness
+stack changes.
+
+Every workspace crate inherits `clippy::large_futures = "deny"`. Clippy checks
+awaited futures against the 32 KiB threshold in `clippy.toml`. Box a large
+future at its await or move its bulky state onto the heap.
+
 ## 1. Recipes
 
 - **BUILD-1 — A recipe per repository.** A recipe names the steps that build and test a
@@ -70,10 +82,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 - Stored as written (comments kept) in `HGL_BUILD/recipe.<repo>`, history 64:
   `recipe show [--rev N]`, `recipe history`. `recipes/` in this repository holds the
   first ones. A repository's recipe is a file in its own `recipes/` directory (the drafts
-  for others start in this repository's), changed by pull request. Every builder runs
-  recipes, so on the hub only the admin user writes `HGL_BUILD/recipe.*`: `hgl-ai build
-  recipe import FILE`, run as the server user. Seats and builders read recipes and keep
-  `run.*`; no seat writes recipes while seats share their host's credential (hgl-ai#16).
+  for others start in this repository's), changed by pull request. The dedicated
+  lander imports changed `recipes/<repo>.toml` from the merge commit when its
+  content is still on main. The landed note gives the active revision. Admins
+  can import explicitly with `hgl-ai build recipe import FILE`. Seats and builders
+  read recipes and keep `run.*`.
 
 - **BUILD-3 — Who writes them.** The build agent (`docs/roles.md` ROLE-8, proposed)
   proposes recipe changes as pull requests, provisions toolchains and SDKs on hosts, and
@@ -99,6 +112,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `status.json` and `summary.json`; `hgl-ai build log ID STEP --bytes A-B` prints a range.
   On the build host it also finds retained logs in other task directories under the
   configured work root. Use `--log-dir` for logs saved elsewhere.
+  The JSON summary and build receipt include `tree`, the 40-hex root tree ID of
+  `checkout_sha` after any merge and before the steps run. For dirty local builds,
+  it identifies the committed tree. Older summaries and runs without a checkout
+  may omit it.
   Shared summaries omit host-local log paths; local status files retain them.
   Exit status 0 pass, 1 fail, 3 not run. Build ids are `YYYYMMDD-HHMMSS-xxxxxx` (UTC).
   To review a proposed step before changing the gate, an admin inspects its commands
@@ -174,7 +191,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `HGL_STATE` (`docs/protocol.md` §8): the key of exactly what it judges, the head, the `main` commit and the recipe revision.
     It writes `running` once checked out, bounded by `until` (its steps' time limits and
     15 minutes). Then it writes `pass`, `fail` (the failing step) or `not-run` (why), with
-    the build id, its label and `r<rev>`, before the final `run.<id>`. The gate and
+    the build id, its label and `r<rev>`, before the final `run.<id>`. On `pass` and
+    `fail`, `tree=<40 hex>` follows the recipe revision when the builder recorded it. The gate and
     `build gate` prefer a final verdict in the new bucket, then a final legacy verdict.
     Otherwise they use the newest matching non-final copy by the hub's write time.
     Provision the new bucket and updated hub permissions before deploying these readers
@@ -291,7 +309,11 @@ OCI manifest digest for each image. It checks the installed versions offline
 as the role user on a read-only root, including a deliberately wrong NATS pin.
 
 `containers/versions.toml` lists supported native platforms, the Ubuntu
-base digest, package versions, Rust toolchains and CLI pins. The static
+base digest, dated Ubuntu snapshot, package versions, Rust toolchains and CLI pins.
+APT verifies package sources with Ubuntu archive keys. A quick snapshot probe
+precedes bounded attempts against Azure, archive and ports mirrors. Mirrors may
+have different contents, but every attempt uses the same exact package pins.
+The static
 `hgl-ai` binary is built from this checkout with Cargo.lock. Update its
 version in the image lock when the workspace version changes.
 

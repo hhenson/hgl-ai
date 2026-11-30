@@ -1,0 +1,751 @@
+//! Assemble the #404 Seatbelt fragments in memory. Profile text never comes
+//! from the checkout. All variable paths are sandbox-exec parameters.
+pub mod probe;
+
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use tempfile::TempDir;
+
+macro_rules! part {
+    ($part:literal) => {
+        include_str!(concat!("profiles/", $part, ".sb"))
+    };
+}
+
+pub const EXEC: &str = "/usr/bin/sandbox-exec";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Seat,
+    BuilderStep,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    MultiUser,
+    SingleUser,
+}
+
+#[derive(Clone, Copy)]
+pub enum Network {
+    Seat(u16),
+    Local,
+    Proxy(u16),
+}
+
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Seat => "seat",
+            Self::BuilderStep => "builder-step",
+        }
+    }
+}
+
+pub fn service_home() -> io::Result<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| io::Error::other("service HOME is missing"))
+}
+
+/// Root at the login window is never an interactive console login.
+fn console_owner() -> io::Result<Option<u32>> {
+    use std::os::unix::fs::MetadataExt;
+    let console = fs::metadata("/dev/console")?.uid();
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    classify_console_user(unsafe { libc::geteuid() }, console)
+}
+
+fn classify_console_user(effective_uid: u32, console_uid: u32) -> io::Result<Option<u32>> {
+    if effective_uid == 0 {
+        return Err(io::Error::other(
+            "macOS build and seat roles cannot run as root",
+        ));
+    }
+    Ok((effective_uid == console_uid).then_some(effective_uid))
+}
+
+/// A configured service account remains a service account even if someone
+/// logs it in at the console. A developer machine may have neither daemon.
+pub fn is_console_developer() -> io::Result<bool> {
+    eligible_console_user(console_owner()?, |role| {
+        let plist = format!("/Library/LaunchDaemons/io.github.hhenson.hgl-ai.{role}.plist");
+        match fs::symlink_metadata(&plist) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            metadata => {
+                metadata?;
+            }
+        }
+        let account = Command::new("/usr/bin/plutil")
+            .args(["-extract", "UserName", "raw", "-o", "-", &plist])
+            .output()?;
+        let name = std::str::from_utf8(&account.stdout).unwrap_or("").trim();
+        if !account.status.success() || name.is_empty() || name.starts_with('-') {
+            return Err(io::Error::other("cannot determine macOS daemon account"));
+        }
+        let id = Command::new("/usr/bin/id").args(["-u", name]).output()?;
+        if id.status.success()
+            && let Some(uid) = std::str::from_utf8(&id.stdout)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+        {
+            return Ok(Some(uid));
+        }
+        Err(io::Error::other("cannot determine macOS daemon UID"))
+    })
+}
+
+fn eligible_console_user(
+    console_owner: Option<u32>,
+    mut role_uid: impl FnMut(&str) -> io::Result<Option<u32>>,
+) -> io::Result<bool> {
+    let Some(uid) = console_owner else {
+        return Ok(false);
+    };
+    for role in ["bridge", "builder"] {
+        if role_uid(role)? == Some(uid) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn escape_ere(path: &str) -> String {
+    let mut literal = String::new();
+    for c in path.chars() {
+        if r"[]\.^$*+?(){}|".contains(c) {
+            literal.push('\\');
+        }
+        literal.push(c);
+    }
+    literal
+}
+
+/// Installed role supervisors apply a fresh profile for every child. Foreground
+/// tools and test services can inherit a sandbox confirmed by the kernel.
+pub fn needs_profile(required: bool) -> io::Result<bool> {
+    profile_policy(cfg!(target_os = "macos"), required, probe::is_confined)
+}
+
+fn profile_policy(
+    macos: bool,
+    required: bool,
+    confined: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    if !macos || required {
+        return Ok(macos);
+    }
+    Ok(!confined()?)
+}
+
+fn darwin_dir(key: &str) -> io::Result<PathBuf> {
+    let out = Command::new("/usr/bin/getconf").arg(key).output()?;
+    let path = std::str::from_utf8(&out.stdout)
+        .ok()
+        .map(str::trim_end)
+        .map(Path::new);
+    path.filter(|p| out.status.success() && p.is_absolute() && p.is_dir())
+        .ok_or_else(|| io::Error::other("getconf did not return a Darwin directory"))?
+        .canonicalize()
+}
+
+/// Resolve the supervisor's parent, but never follow a writable grant itself
+/// to a different tree between launches.
+fn writable_root(path: &Path) -> io::Result<PathBuf> {
+    let invalid = || io::Error::other("expected a real Seatbelt grant directory");
+    let parent = path.parent().ok_or_else(invalid)?.canonicalize()?;
+    let pinned = parent.join(path.file_name().ok_or_else(invalid)?);
+    if !fs::symlink_metadata(&pinned)?.is_dir() {
+        return Err(invalid());
+    }
+    Ok(pinned)
+}
+
+/// Retain the unique scratch directory until the child has exited.
+pub struct Launch {
+    _scratch: TempDir,
+    home_dir: fs::File,
+    profile: String,
+    final_rules: String,
+    params: Vec<(String, OsString)>,
+    pub env: Vec<(OsString, OsString)>,
+}
+
+impl Launch {
+    pub fn new(
+        role: Role,
+        network: Network,
+        mode: Mode,
+        work: &Path,
+        cache: &Path,
+        scratch_parent: &Path,
+        cli_state: Option<&Path>,
+    ) -> io::Result<Self> {
+        if mode == Mode::MultiUser && console_owner()?.is_some() {
+            return Err(io::Error::other(
+                "multi-user Seatbelt requires a dedicated service account",
+            ));
+        }
+        Self::prepare(
+            role,
+            network,
+            mode,
+            work,
+            cache,
+            scratch_parent,
+            cli_state,
+            &darwin_dir("DARWIN_USER_TEMP_DIR")?,
+            &darwin_dir("DARWIN_USER_CACHE_DIR")?,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        role: Role,
+        network: Network,
+        mode: Mode,
+        work: &Path,
+        cache: &Path,
+        scratch_parent: &Path,
+        cli_state: Option<&Path>,
+        darwin_tmp: &Path,
+        darwin_cache: &Path,
+    ) -> io::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::OpenOptionsExt;
+        let work = writable_root(work)?;
+        let cache = writable_root(cache)?;
+        let parent = writable_root(scratch_parent)?;
+        let dir = tempfile::Builder::new()
+            .prefix("seatbelt-")
+            .tempdir_in(parent)?;
+        let tmp = dir.path().to_path_buf();
+        let home = tmp.join("home");
+        // Hold the directory while initializing it. A concurrent rename inside
+        // a shared checkout must not redirect supervisor writes elsewhere.
+        let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let tmp_dir = fs::File::options()
+            .read(true)
+            .custom_flags(flags)
+            .open(&tmp)?;
+        // SAFETY: tmp_dir stays open and "home" is a single, terminated name.
+        if unsafe { libc::mkdirat(tmp_dir.as_raw_fd(), c"home".as_ptr(), 0o700) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = unsafe { libc::openat(tmp_dir.as_raw_fd(), c"home".as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat just returned this owned directory descriptor.
+        let home_dir = unsafe { fs::File::from_raw_fd(fd) };
+        let mut launch = Self {
+            _scratch: dir,
+            home_dir,
+            profile: format!(
+                "{}\n{}\n",
+                part!("common"),
+                match role {
+                    Role::Seat => part!("role-seat"),
+                    Role::BuilderStep => part!("role-builder-step"),
+                }
+            ),
+            final_rules: format!(
+                "{}\n{}",
+                match network {
+                    Network::Seat(_) => part!("net-seat"),
+                    Network::Local => part!("net-local"),
+                    Network::Proxy(_) => part!("net-proxy"),
+                },
+                part!("deny-last")
+            ),
+            params: Vec::new(),
+            env: Vec::new(),
+        };
+        if mode == Mode::SingleUser {
+            launch.final_rules.push_str(part!("single-user"));
+            if role == Role::Seat {
+                launch.final_rules.push_str(part!("single-user-seat"));
+            }
+        }
+        let state = cli_state
+            .map(writable_root)
+            .transpose()?
+            .unwrap_or_else(|| home.clone());
+        let real_tmp = darwin_tmp.canonicalize()?;
+        let os_dirs = mode == Mode::MultiUser;
+        for (key, path) in [
+            ("WORK", work),
+            ("CACHE", cache),
+            ("TMP", tmp.clone()),
+            (
+                "DARWIN_TMP",
+                if os_dirs {
+                    real_tmp.clone()
+                } else {
+                    tmp.clone()
+                },
+            ),
+            (
+                "DARWIN_CACHE",
+                if os_dirs {
+                    darwin_cache.canonicalize()?
+                } else {
+                    tmp.clone()
+                },
+            ),
+            ("CLI_STATE", state),
+            ("HUB_CONFIG", home.clone()),
+        ] {
+            launch.params.push((key.into(), path.into_os_string()));
+        }
+        if mode == Mode::SingleUser {
+            launch
+                .params
+                .push(("USER_DARWIN_TMP".into(), real_tmp.clone().into_os_string()));
+            let real = real_tmp;
+            let utf8 = real
+                .to_str()
+                .ok_or_else(|| io::Error::other("non-UTF8 Darwin temp path"))?;
+            launch
+                .params
+                .push(("USER_DARWIN_TMP_RE".into(), escape_ere(utf8).into()));
+        }
+        let hub = if let Network::Seat(port) = network {
+            port
+        } else {
+            4222
+        };
+        let proxy = if let Network::Proxy(port) = network {
+            port
+        } else {
+            3128
+        };
+        launch
+            .params
+            .push(("HUB_PORT".into(), hub.to_string().into()));
+        launch
+            .params
+            .push(("PROXY_PORT".into(), proxy.to_string().into()));
+        launch.set_env("HOME", &home);
+        launch.set_env("TMPDIR", &tmp);
+        launch.set_env("CLAUDE_CODE_TMPDIR", &tmp);
+        Ok(launch)
+    }
+
+    fn link_home(&self, relative: &Path, target: &Path) -> io::Result<()> {
+        use rustix::fs::{Mode, OFlags, mkdirat, openat, symlinkat};
+        use std::path::Component;
+        let mut parent = self.home_dir.try_clone()?;
+        let mut parts = relative.components().peekable();
+        while let Some(part) = parts.next() {
+            let Component::Normal(name) = part else {
+                return Err(io::Error::other("invalid temporary home path"));
+            };
+            if parts.peek().is_none() {
+                return Ok(symlinkat(target, &parent, name)?);
+            }
+            match mkdirat(&parent, name, Mode::RWXU) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => (),
+                Err(e) => return Err(e.into()),
+            }
+            parent = openat(
+                &parent,
+                name,
+                OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?
+            .into();
+        }
+        Err(io::Error::other("empty temporary home path"))
+    }
+
+    /// Preserve home-relative paths while keeping their XDG parents private to this run.
+    pub fn map_seat_home(
+        &mut self,
+        home: &Path,
+        paths: impl IntoIterator<Item = PathBuf>,
+        github_token: Option<&Path>,
+    ) -> io::Result<()> {
+        for path in paths {
+            if let Ok(rel) = path.strip_prefix(home) {
+                self.link_home(rel, &path.canonicalize()?)?;
+            }
+        }
+        if let Some(token) = github_token {
+            let real = token.canonicalize()?;
+            if !real.is_file() {
+                return Err(io::Error::other("GitHub token must be a regular file"));
+            }
+            if let Ok(rel) = token.strip_prefix(home) {
+                self.link_home(rel, &real)?;
+            }
+            if token != real {
+                // An absolute configured alias is opened verbatim by the seat.
+                self.read_alias(token);
+            }
+            self.params
+                .push(("GITHUB_TOKEN_FILE".into(), real.into_os_string()));
+            self.profile.push_str("(allow file-read* (literal (param \"GITHUB_TOKEN_FILE\")))\n(allow file-read-metadata (path-ancestors (param \"GITHUB_TOKEN_FILE\")))\n");
+        }
+        Ok(())
+    }
+
+    fn read_alias(&mut self, alias: &Path) {
+        let key = format!("ALIAS{}", self.params.len());
+        self.params.push((key.clone(), alias.as_os_str().into()));
+        self.profile.push_str(&format!("(allow file-read-metadata (literal (param \"{key}\")) (path-ancestors (param \"{key}\")))\n"));
+    }
+
+    pub fn grant_program(&mut self, program: &Path) -> io::Result<PathBuf> {
+        let path = if program.file_name() == Some(program.as_os_str()) {
+            std::env::var_os("PATH")
+                .and_then(|paths| {
+                    std::env::split_paths(&paths)
+                        .filter(|dir| dir.is_absolute())
+                        .map(|dir| dir.join(program))
+                        .find(|p| p.is_file())
+                })
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "runtime executable not found")
+                })?
+        } else {
+            if !program.is_absolute() {
+                return Err(io::Error::other(
+                    "runtime executable must be on PATH or absolute",
+                ));
+            }
+            program.to_owned()
+        };
+        let real = path.canonicalize()?;
+        if !real.is_file() {
+            return Err(io::Error::other("expected a runtime executable"));
+        }
+        if real != path {
+            self.read_alias(&path);
+        }
+        self.grant(&real, false)
+    }
+
+    pub fn set_env(&mut self, key: &str, val: impl AsRef<OsStr>) {
+        self.env.push((key.into(), val.as_ref().to_owned()));
+    }
+
+    /// Extra tool, credential or checkout paths supplied by the supervisor.
+    pub fn grant(&mut self, path: &Path, writable: bool) -> io::Result<PathBuf> {
+        let name = format!("ROOT{}", self.params.len());
+        let path = if writable {
+            writable_root(path)?
+        } else {
+            path.canonicalize()?
+        };
+        self.params
+            .push((name.clone(), path.clone().into_os_string()));
+        let ops = if writable {
+            "file-read* file-write*"
+        } else {
+            "file-read*"
+        };
+        self.profile.push_str(&format!("(allow {ops} (subpath (param \"{name}\")))\n(allow file-read-metadata (path-ancestors (param \"{name}\")))\n"));
+        Ok(path)
+    }
+
+    /// Read-only installed tools; do not grant the account's Cargo home (tokens).
+    pub fn toolchain(&mut self, home: &Path) -> io::Result<()> {
+        self.grant(&std::env::current_exe()?, false)?;
+        let rustup = std::env::var_os("RUSTUP_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".rustup"));
+        if rustup.is_dir() {
+            let path = self.grant(&rustup, false)?;
+            self.set_env("RUSTUP_HOME", path);
+        }
+        let cargo = std::env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".cargo"));
+        for path in [
+            cargo.join("bin"),
+            home.join(".local/bin"),
+            home.join(".local/share/claude/versions"),
+        ] {
+            if path.is_dir() {
+                self.grant(&path, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn command(&self, program: impl AsRef<OsStr>) -> io::Result<Command> {
+        self.with_launcher(Path::new(EXEC), program.as_ref())
+    }
+
+    fn with_launcher(&self, launcher: &Path, program: &OsStr) -> io::Result<Command> {
+        if !launcher.is_file() || self.profile.is_empty() || self.final_rules.is_empty() {
+            return Err(io::Error::other("missing Seatbelt launcher or profile"));
+        }
+        let mut cmd = Command::new(launcher);
+        for (key, value) in &self.params {
+            let mut def = OsString::from(format!("{key}="));
+            def.push(value);
+            cmd.arg("-D").arg(def);
+        }
+        cmd.arg("-p")
+            .arg(format!("{}\n{}", self.profile, self.final_rules))
+            .arg(program);
+        cmd.envs(self.env.iter().cloned());
+        Ok(cmd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    fn fixture(root: &Path, role: Role, mode: Mode) -> Launch {
+        Launch::prepare(
+            role,
+            if role == Role::Seat {
+                Network::Seat(5123)
+            } else {
+                Network::Local
+            },
+            mode,
+            root,
+            root,
+            root,
+            None,
+            root,
+            root,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn only_a_non_root_console_owner_is_a_login_user() {
+        assert_eq!(classify_console_user(501, 501).unwrap(), Some(501));
+        assert_eq!(classify_console_user(502, 501).unwrap(), None);
+        assert_eq!(classify_console_user(502, 0).unwrap(), None);
+        assert!(classify_console_user(0, 0).is_err());
+        assert!(classify_console_user(0, 501).is_err());
+    }
+
+    #[test]
+    fn console_login_does_not_exempt_either_registered_service_account() {
+        let roles = |role: &str| Ok(Some(if role == "bridge" { 502 } else { 503 }));
+        for uid in [502, 503] {
+            assert!(!eligible_console_user(Some(uid), roles).unwrap());
+        }
+        assert!(eligible_console_user(Some(501), roles).unwrap());
+        assert!(eligible_console_user(Some(501), |_| Ok(None)).unwrap());
+        assert!(!eligible_console_user(None, |_| panic!("not the console user")).unwrap());
+        assert!(
+            eligible_console_user(Some(501), |_| Err(io::Error::other("unreadable role"))).is_err()
+        );
+    }
+
+    #[test]
+    fn installed_jobs_apply_a_role_and_nested_harnesses_only_inherit_confirmed_confinement() {
+        assert!(
+            profile_policy(true, true, || panic!(
+                "installed daemon must apply its role"
+            ))
+            .unwrap()
+        );
+        assert!(profile_policy(true, false, || Ok(false)).unwrap());
+        assert!(!profile_policy(true, false, || Ok(true)).unwrap());
+        assert!(profile_policy(true, false, || Err(io::Error::other("unknown"))).is_err());
+        assert!(!profile_policy(false, false, || panic!("no Seatbelt")).unwrap());
+    }
+
+    #[test]
+    fn shared_prefix_grants_only_the_runtime_and_supervisor_executables() {
+        let root = tempfile::tempdir().unwrap();
+        let mut run = fixture(root.path(), Role::Seat, Mode::MultiUser);
+        let bin = root.path().join("custom-cli");
+        fs::write(&bin, []).unwrap();
+        run.grant_program(&bin).unwrap();
+        run.toolchain(root.path()).unwrap();
+        for file in [bin, std::env::current_exe().unwrap()] {
+            assert!(
+                run.params
+                    .iter()
+                    .any(|(k, v)| k.starts_with("ROOT") && *v == file.canonicalize().unwrap())
+            );
+        }
+        assert!(run.grant_program(root.path()).is_err());
+    }
+
+    #[test]
+    fn launcher_binds_real_paths_and_places_process_denials_last() {
+        let tmp = tempfile::tempdir().unwrap();
+        let alias = tmp.path().join("work alias");
+        symlink(tmp.path(), &alias).unwrap();
+        let canary = tmp.path().join("quoted \"tool\" (path)");
+        fs::write(&canary, b"").unwrap();
+        fs::create_dir(tmp.path().join("work")).unwrap();
+        let run = &mut fixture(&alias.join("work"), Role::Seat, Mode::MultiUser);
+        assert!(run.grant(&alias, true).is_err());
+        run.grant(&canary, false).unwrap();
+        let cmd = run.with_launcher(&canary, OsStr::new("cli")).unwrap();
+        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+        let profile = args[args.len() - 2];
+        assert_eq!(args.last(), Some(&"cli"));
+        assert!(
+            args.contains(
+                &format!(
+                    "WORK={}",
+                    tmp.path().join("work").canonicalize().unwrap().display()
+                )
+                .as_str()
+            )
+        );
+        assert!(args.contains(&"HUB_PORT=5123"));
+        assert!(
+            args.iter()
+                .filter(|s| s.starts_with("ROOT"))
+                .any(|p| p.ends_with("quoted \"tool\" (path)"))
+        );
+        assert!(!profile.contains("quoted"));
+        assert!(profile.trim_end().ends_with(
+            "(deny process-info*)\n(allow process-info* (target same-sandbox))\n(allow process-info-listpids)"
+        ));
+        assert!(!profile.contains("(deny process-info-pidinfo)"));
+        assert!(
+            run.with_launcher(&alias.join("absent"), OsStr::new("cli"))
+                .is_err()
+        );
+        run.final_rules.clear();
+        assert!(run.with_launcher(&canary, OsStr::new("cli")).is_err());
+    }
+
+    #[test]
+    fn seat_maps_home_relative_github_token_with_an_exact_read_only_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        fs::create_dir(&work).unwrap();
+        let home = dir.path().join("service");
+        let config = home.join(".config/hgl-ai");
+        fs::create_dir_all(&config).unwrap();
+        let token = config.join("github.token");
+        let real = home.join("credential-file");
+        fs::write(&real, b"fixture only").unwrap();
+        symlink(&real, &token).unwrap();
+        let mut seat = fixture(&work, Role::Seat, Mode::MultiUser);
+        seat.map_seat_home(&home, [], Some(&token)).unwrap();
+        let cli_home = Path::new(&seat.env.iter().find(|(k, _)| k == "HOME").unwrap().1);
+        assert!(!cli_home.join(".config").is_symlink());
+        fs::create_dir(cli_home.join(".config/other")).unwrap();
+        assert!(!home.join(".config/other").exists());
+        assert_eq!(
+            fs::read_link(cli_home.join(".config/hgl-ai/github.token")).unwrap(),
+            real.canonicalize().unwrap()
+        );
+        assert_eq!(
+            cli_home
+                .join(".config/hgl-ai/github.token")
+                .canonicalize()
+                .unwrap(),
+            token.canonicalize().unwrap()
+        );
+        assert_eq!(
+            seat.params
+                .iter()
+                .find(|(k, _)| k == "GITHUB_TOKEN_FILE")
+                .unwrap()
+                .1,
+            token.canonicalize().unwrap().as_os_str()
+        );
+        assert_eq!(
+            seat.profile
+                .lines()
+                .filter(|l| l.contains("GITHUB_TOKEN_FILE"))
+                .collect::<Vec<_>>(),
+            [
+                r#"(allow file-read* (literal (param "GITHUB_TOKEN_FILE")))"#,
+                r#"(allow file-read-metadata (path-ancestors (param "GITHUB_TOKEN_FILE")))"#,
+            ]
+        );
+        let mut other = fixture(&work, Role::Seat, Mode::MultiUser);
+        assert!(other.map_seat_home(&home, [], Some(&config)).is_err());
+    }
+
+    #[test]
+    fn ere_preserves_hyphens_and_escapes_only_posix_metacharacters() {
+        assert_eq!(
+            escape_ere("/a-b/#&~/.x[0](1)+$"),
+            r"/a-b/#&~/\.x\[0\]\(1\)\+\$"
+        );
+    }
+
+    #[test]
+    fn simultaneous_runs_have_distinct_homes_and_single_user_is_explicit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let multi = fixture(tmp.path(), Role::BuilderStep, Mode::MultiUser);
+        let single = fixture(tmp.path(), Role::Seat, Mode::SingleUser);
+        let env_home = |run: &Launch| -> PathBuf {
+            run.env
+                .iter()
+                .find(|(k, _)| k == "HOME")
+                .unwrap()
+                .1
+                .clone()
+                .into()
+        };
+        let first = env_home(&multi);
+        let second = env_home(&single);
+        assert_ne!(first, second);
+        assert!(first.is_dir() && second.is_dir());
+        assert!(single.final_rules.contains("(deny process-info-pidinfo)"));
+        drop(multi);
+        assert!(!first.exists() && second.is_dir());
+    }
+
+    #[test]
+    fn doctor_rejects_every_missing_or_permitted_observation() {
+        let good: Vec<_> = probe::OBSERVATIONS
+            .iter()
+            .map(|check| format!("{check} ok"))
+            .collect();
+        assert!(probe::verify(good.join("\n").as_bytes()).is_ok());
+        for (i, name) in probe::OBSERVATIONS.iter().enumerate() {
+            let mut bad = good.clone();
+            bad[i] = format!("{name} failed: private fixture");
+            assert_eq!(
+                probe::verify(bad.join("\n").as_bytes())
+                    .unwrap_err()
+                    .to_string(),
+                format!("Seatbelt probe failed: {name}")
+            );
+            bad.remove(i);
+            assert!(probe::verify(bad.join("\n").as_bytes()).is_err());
+        }
+        assert!(probe::verify(b"").is_err());
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn fake_launcher_refusal_never_executes_payload() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let run = fixture(tmp.path(), Role::BuilderStep, Mode::MultiUser);
+        let launcher = tmp.path().join("launcher");
+        let marker = tmp.path().join("ran");
+        fs::write(&launcher, "#!/bin/sh\nwhile [ \"$1\" = -D ]; do shift 2; done\n[ \"$1\" = -p ] || exit 2\nshift 2\n[ \"$REFUSE\" != yes ] || exit 71\nexec \"$@\"\n").unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        for refuse in [true, false] {
+            let status = run
+                .with_launcher(&launcher, OsStr::new("/usr/bin/touch"))
+                .unwrap()
+                .arg(&marker)
+                .env("REFUSE", if refuse { "yes" } else { "no" })
+                .status()
+                .unwrap();
+            assert_eq!(status.success(), !refuse);
+            assert_eq!(marker.exists(), !refuse);
+        }
+    }
+}

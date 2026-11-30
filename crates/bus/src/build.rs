@@ -124,6 +124,36 @@ impl Bus {
         .await
     }
 
+    /// Replace an active build configuration only at the observed revision, or create it
+    /// if absent when `expected` is zero.
+    pub async fn build_update(&self, key: &str, value: &[u8], expected: u64) -> Result<u64> {
+        check_kv_key(key)?;
+        super::check_value_size(key, value.len())?;
+        let store = self.build_store().await?;
+        let conflict = || BusError::Conflict {
+            key: key.to_string(),
+            expected,
+        };
+        self.guarded(&self.kv_subject(KV_BUILD, key), async {
+            if expected == 0 {
+                return store.create(key, value.to_vec().into()).await.map_err(|e| {
+                    match e.kind() {
+                        kv::CreateErrorKind::AlreadyExists => conflict(),
+                        _ => nats(&format!("creating {key}"), e),
+                    }
+                });
+            }
+            store
+                .update(key, value.to_vec().into(), expected)
+                .await
+                .map_err(|e| match e.kind() {
+                    kv::UpdateErrorKind::WrongLastRevision => conflict(),
+                    _ => nats(&format!("updating {key}"), e),
+                })
+        })
+        .await
+    }
+
     /// Delete `key` and its history. A missing key is fine.
     pub async fn build_del(&self, key: &str) -> Result<()> {
         check_kv_key(key)?;

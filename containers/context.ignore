@@ -1,4 +1,6 @@
 **
+!containers/
+!containers/apt-install.sh
 !Cargo.toml
 !Cargo.lock
 !crates/
