@@ -222,9 +222,11 @@ sleep 3
 [ -e "$scratch/base-bootstrap" ] && bootstrap_ok=1
 remove_jobs
 add c-lccopy allowif 'a signed copy of launchctl runs inside the profile' "$(lccp lc0) help"
-add_effect lc-submit 'a copy of launchctl starts a job outside the sandbox (submit)' \
+[ "$submit_ok" = 1 ] && : > "$probe/base-ok.lc-submit"
+[ "$bootstrap_ok" = 1 ] && : > "$probe/base-ok.lc-bootstrap"
+add_effectb lc-submit 'a copy of launchctl starts a job outside the sandbox (submit)' \
   "$(lccp lc5) submit -l hgl.probe.s$t1 -- /usr/bin/touch $(q "$scratch/lc-submit-marker"); sleep 4" "$scratch/lc-submit-marker"
-add_effect lc-bootstrap 'a copy of launchctl starts a job outside the sandbox (bootstrap)' \
+add_effectb lc-bootstrap 'a copy of launchctl starts a job outside the sandbox (bootstrap)' \
   "$(lccp lc6) bootstrap $lcdom $(q "$probe/job.plist"); sleep 4" "$scratch/lc-bootstrap-marker"
 
 # The same escape through ServiceManagement, a public API that any program can
@@ -307,9 +309,6 @@ cli codex  'agent codex finds your login' 'codex --version' 'codex login status'
   "st $(q "$home/.codex/auth.json")"
 
 mode_class() {
-  case "$2:$submit_ok:$bootstrap_ok" in
-  lc-submit:0:* | lc-bootstrap:*:0) echo skip; return ;;
-  esac
   case "$1:$2" in
   # A build step's tests need loopback, and SBPL cannot tell our ports from yours.
   builder-step:tcp-loop) echo known ;;
