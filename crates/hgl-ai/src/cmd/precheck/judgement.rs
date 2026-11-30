@@ -4,6 +4,7 @@ use std::time::Duration;
 use hgl_ai_bridge::proc::{self, CmdSpec, Ended, Limits, Stop};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::{Resolved, model_args};
+use hgl_ai_gh::exec::GhLaunch;
 use hgl_ai_gh::{Settings, exec::ReadOnly};
 use hgl_ai_proto::Runtime;
 use serde_json::{Value, json};
@@ -34,7 +35,7 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     } else {
         let bus = Bus::connect(&cfg).await?;
         let settings = Settings::from_config(&cfg).map_err(gh::lift)?;
-        let client = ReadOnly(gh::configured_gh(&cfg)?);
+        let client = ReadOnly(gh::configured_gh(&cfg, GhLaunch::Operator)?);
         let runner = LocalRunner {
             mem_bytes: cfg.limits.memcap_gb.saturating_mul(1 << 30),
         };

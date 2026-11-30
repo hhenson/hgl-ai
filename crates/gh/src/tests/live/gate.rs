@@ -1,4 +1,5 @@
 use super::*;
+use hgl_ai_proto::build::VerdictValue;
 
 /// hgl-ai#6: the gate asks a builder for the local build verdict of the head merged onto
 /// the `main` it saw, and reads the key of exactly that pair; a `main` that has moved is
@@ -18,14 +19,16 @@ async fn gate_builds_write_verdicts_and_a_moved_main_is_built_again() {
         panic!("{first:?}")
     };
     assert!(v.starts_with(&format!("{head} {m1} pass ")), "{v}");
-    assert!(v.ends_with(&format!(" lab1 r{}", r.rev().await)), "{v}");
+    let verdict = VerdictValue::parse(v).unwrap();
+    assert_eq!(verdict.builder.as_deref(), Some("lab1"));
+    assert_eq!(verdict.recipe, Some(r.rev().await));
+    let tree = git(&r.seed, &["rev-parse", &format!("{head}^{{tree}}")]);
+    assert_eq!(verdict.tree.as_ref(), Some(&tree));
     let k1 = r.key(&head, &m1).await;
     assert_eq!(&b.state_get(&k1).await.unwrap().unwrap().value, v);
-    let id = hgl_ai_proto::build::VerdictValue::parse(v)
-        .unwrap()
-        .id
-        .unwrap();
+    let id = verdict.id.unwrap();
     let run = hgl_ai_build::store::run_get(b, &id).await.unwrap().unwrap();
+    assert_eq!(run.tree.as_ref(), Some(&tree));
     assert_eq!(
         run.base_sha.as_deref(),
         Some(m1.as_str()),
@@ -92,7 +95,7 @@ async fn gate_builds_write_verdicts_and_a_moved_main_is_built_again() {
 async fn gate_path_skips_pass_but_missing_requirements_block() {
     use crate::builds::VerdictState;
     use hgl_ai_build::{store, summary};
-    use hgl_ai_proto::build::{BuildStatus, StepSelection, StepStatus, VerdictValue};
+    use hgl_ai_proto::build::{BuildStatus, StepSelection, StepStatus};
     let Some(r) = GateRig::start(true).await else {
         return;
     };
@@ -202,8 +205,12 @@ async fn a_recipe_update_asks_again() {
     let VerdictState::Pass(new) = judged(&r.b, &builds, r.name, &r.head, &r.m1).await else {
         panic!("no pass under the new recipe")
     };
-    assert!(old.ends_with(&format!(" r{r1}")) && new.ends_with(&format!(" r{r2}")));
-    assert_ne!(old, new);
+    let old = VerdictValue::parse(&old).unwrap();
+    let new = VerdictValue::parse(&new).unwrap();
+    assert_eq!(old.recipe, Some(r1));
+    assert_eq!(new.recipe, Some(r2));
+    assert!(old.tree.is_some());
+    assert_eq!(old.tree, new.tree);
     r.stop().await;
 }
 
@@ -224,6 +231,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
         inbox: hgl_ai_proto::build::builder_inbox("parked").unwrap(),
         platform,
         arch: String::new(),
+        image_digest: None,
         executor: "local".into(),
         proxy: None,
         reachable: true,

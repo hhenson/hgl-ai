@@ -1099,6 +1099,7 @@ fn explicit_review_step_runs_despite_unrelated_pr_paths() {
     assert!(o.status.success(), "{}", text(&o));
     let s: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(s["checkout_sha"], head);
+    assert_eq!(s["tree"], git(&src, &["rev-parse", "HEAD^{tree}"]));
     assert_eq!(s["recipe_rev"], rev);
     assert_eq!(s["steps"][0]["name"], "new-step");
     assert_eq!(s["steps"][0]["status"], "pass");

@@ -9,6 +9,9 @@ rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/hhenson/hgl-ai"
 
+[workspace.lints.clippy]
+large_futures = "deny"
+
 [workspace.dependencies]
 hgl-ai-proto = { path = "crates/proto" }
 hgl-ai-config = { path = "crates/config" }

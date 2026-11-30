@@ -374,6 +374,8 @@ pub fn system_state(sys: &dyn System, s: Service) -> State {
                         State::Stopped
                     }
                 }
+                // `print` knows only loaded jobs.
+                _ if sys.exists(&system_unit_path(Os::MacOs, s)) => State::Unloaded,
                 _ => State::NotInstalled,
             }
         }
@@ -516,7 +518,7 @@ fn systemctl(args: &[&str]) -> Cmd {
 /// `systemctl --user` for a query. Without `XDG_RUNTIME_DIR` and
 /// `DBUS_SESSION_BUS_ADDRESS` (a plain `sudo -u NAME`) it cannot find the user's manager:
 /// point it at `<runtime_root>/<uid>` when that exists.
-fn user_systemctl(sys: &dyn System, args: &[&str]) -> Cmd {
+pub(crate) fn user_systemctl(sys: &dyn System, args: &[&str]) -> Cmd {
     let cmd = systemctl(args);
     let dir = sys
         .env()
@@ -759,6 +761,10 @@ fn loaded(sys: &dyn System, target: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     NotInstalled,
+    /// A macOS launch daemon whose plist is installed but which launchd has not
+    /// loaded (after `bootout`): `kickstart` needs `bootstrap` first. Only
+    /// [`system_state`] reports it.
+    Unloaded,
     Running,
     Stopped,
 }

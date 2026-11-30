@@ -149,7 +149,7 @@ impl Hub {
         c.wait_with_output().unwrap()
     }
 
-    fn install_landing_gh(&self, script: &str) {
+    fn install_configured_gh(&self, script: &str) {
         use std::os::unix::fs::PermissionsExt;
         let mut cfg = hgl_ai_config::Config::load(&self.config).unwrap();
         let token = self.dir.0.join("test-token");
@@ -1225,7 +1225,7 @@ async fn terminated_landing_helper_releases_its_lease_before_exit() {
     cfg.save(&hub.config).unwrap();
     // A slow GitHub read gives the helper work in flight under the lock. The stub
     // also exits if a hard kill reparents it.
-    hub.install_landing_gh(
+    hub.install_configured_gh(
         r#"#!/bin/sh
 [ "$1" = auth ] && exit 0
 parent=$PPID
@@ -1319,6 +1319,57 @@ while kill -0 "$parent" 2>/dev/null; do /bin/sleep 0.1; done
     }
 }
 
+#[cfg(feature = "integration-tests")]
+#[test]
+fn bot_run_uses_the_owners_keyring_login() {
+    let Some(hub) = Hub::start("bot-keyring") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let dir = &hub.dir.0;
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.github.owner = "operator".into();
+    cfg.github.repos = vec!["alpha".into()];
+    cfg.save(&hub.config).unwrap();
+    std::fs::write(
+        dir.join("hosts.yml"),
+        "github.com:\n  user: operator\n  users:\n    operator: {}\n",
+    )
+    .unwrap();
+
+    let pull = include_str!("../../gh/tests/fixtures/pr-open.json");
+    std::fs::write(dir.join("pull.json"), pull).unwrap();
+    let pr: serde_json::Value = serde_json::from_str(pull).unwrap();
+    let head = pr["head"]["sha"].as_str().unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    let table = format!("# read {now}\nalpha\t7\t{head}\topen\tnone\t0\tpending\t{now}\n");
+    ok(&hub.run_stdin(&["state", "put", "prs", "-"], &table));
+    hub.install_configured_gh(
+        r#"#!/bin/sh
+test -z "$GH_TOKEN" || exit 1
+case "$*" in
+    'api user') echo '{"login":"operator"}' ;;
+    'api --include repos/operator/alpha/issues/7/comments?per_page=100') echo '[]' ;;
+    'api --include repos/operator/alpha/pulls/7/reviews?per_page=100') echo '[]' ;;
+    'api repos/operator/alpha/pulls/7') exec /bin/cat "$GH_CONFIG_DIR/pull.json" ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    let output = hub
+        .cmd(&["gh", "bot", "run", "--once", "--dry-run"])
+        .env("PATH", dir)
+        .env("GH_CONFIG_DIR", dir)
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok(&output).trim(),
+        format!("would request bot review of alpha#7 at {head}")
+    );
+}
+
 /// Enter gate::fill in the real binary. The PR head changes after the gate reads
 /// main, so the tier check must return WAIT and release the acquired lease.
 #[tokio::test]
@@ -1344,7 +1395,7 @@ async fn landing_commands_reach_the_gate_on_the_default_stack() {
         serde_json::json!({"object":{"sha":main}}).to_string(),
     )
     .unwrap();
-    hub.install_landing_gh(
+    hub.install_configured_gh(
         r#"#!/bin/sh
 cd "${0%/*}" || exit 1
 case "$*" in

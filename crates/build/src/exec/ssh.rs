@@ -308,6 +308,7 @@ fn run_with_timeout(
     mut cmd: Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
+    output_limit: u64,
 ) -> std::io::Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
     cmd.stdin(if stdin.is_some() {
         Stdio::piped()
@@ -323,8 +324,8 @@ fn run_with_timeout(
             let _ = w.write_all(&data);
         });
     }
-    let out = child.stdout.take().map(reader);
-    let err = child.stderr.take().map(reader);
+    let out = child.stdout.take().map(|pipe| reader(pipe, output_limit));
+    let err = child.stderr.take().map(|pipe| reader(pipe, output_limit));
     let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(s) = child.try_wait()? {
@@ -341,15 +342,21 @@ fn run_with_timeout(
         h.and_then(|r| r.recv_timeout(Duration::from_secs(5)).ok())
             .unwrap_or_default()
     };
-    Ok((status, collect(out), collect(err)))
+    let (out, err) = (collect(out), collect(err));
+    if out.len() as u64 > output_limit || err.len() as u64 > output_limit {
+        return Err(std::io::Error::other("executor output exceeds limit"));
+    }
+    Ok((status, out, err))
 }
 
 /// Read a pipe to its end on a thread of its own; the result arrives on the channel.
-fn reader(mut r: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<Vec<u8>> {
+fn reader(mut r: impl Read + Send + 'static, limit: u64) -> std::sync::mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut b = Vec::new();
-        let _ = r.read_to_end(&mut b);
+        let mut input = (&mut r).take(limit.saturating_add(1));
+        let _ = input.read_to_end(&mut b);
+        let _ = std::io::copy(&mut r, &mut std::io::sink());
         let _ = tx.send(b);
     });
     rx
@@ -538,7 +545,7 @@ impl Conn {
     ) -> std::io::Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
         let mut c = self.command(false);
         c.arg(cmdline);
-        run_with_timeout(c, stdin, timeout)
+        run_with_timeout(c, stdin, timeout, u64::MAX)
     }
 
     fn control(&self, op: &str) -> bool {
@@ -548,7 +555,7 @@ impl Conn {
             .args(["-O", op])
             .arg(&self.alias);
         matches!(
-            run_with_timeout(c, None, Duration::from_secs(10)),
+            run_with_timeout(c, None, Duration::from_secs(10), u64::MAX),
             Ok((Some(0), _, _))
         )
     }
@@ -834,12 +841,12 @@ pub async fn supervise(
 }
 
 /// A remote host built over ssh.
-pub struct Ssh {
+pub struct ShellExecutor {
+    target: Target,
     platform: Platform,
     dialect: Dialect,
     work_dir: String,
     sdk: BTreeMap<String, String>,
-    conn: Arc<Conn>,
     kick: Arc<tokio::sync::Notify>,
     /// Remote step shells whose session dropped: killed at the next cleanup.
     orphans: Mutex<Vec<u32>>,
@@ -847,20 +854,28 @@ pub struct Ssh {
     artifact_limit: u64,
 }
 
-impl Ssh {
+pub use ShellExecutor as Ssh;
+
+/// Both targets keep every workspace operation on the far side of the credential boundary.
+enum Target {
+    Ssh(Arc<Conn>),
+    Container { locks: PathBuf, digest: String },
+}
+
+impl ShellExecutor {
     pub fn new(
         platform: Platform,
         dialect: Dialect,
         work_dir: &str,
         sdk: BTreeMap<String, String>,
         conn: Arc<Conn>,
-    ) -> Ssh {
-        Ssh {
+    ) -> Self {
+        Self {
             platform,
             dialect,
             work_dir: work_dir.trim_end_matches(['/', '\\']).to_string(),
             sdk,
-            conn,
+            target: Target::Ssh(conn),
             kick: Arc::new(tokio::sync::Notify::new()),
             orphans: Mutex::new(Vec::new()),
             artifact_limit: ARTIFACT_LIMIT,
@@ -873,8 +888,42 @@ impl Ssh {
         self
     }
 
+    /// The SSH connection supplied to the public constructor.
     pub fn conn(&self) -> &Arc<Conn> {
-        &self.conn
+        match &self.target {
+            Target::Ssh(conn) => conn,
+            Target::Container { .. } => unreachable!("container constructor exposes only Executor"),
+        }
+    }
+
+    pub(crate) fn container(
+        locks: PathBuf,
+        digest: String,
+        sdk: BTreeMap<String, String>,
+    ) -> impl Executor {
+        Self {
+            platform: Platform::Linux,
+            dialect: Dialect::Posix,
+            work_dir: "/work/builder".into(),
+            sdk,
+            target: Target::Container { locks, digest },
+            kick: Arc::new(tokio::sync::Notify::new()),
+            orphans: Mutex::new(Vec::new()),
+            artifact_limit: ARTIFACT_LIMIT,
+        }
+    }
+
+    fn command(&self, tty: bool) -> Command {
+        match &self.target {
+            Target::Ssh(conn) => conn.command(tty),
+            Target::Container { .. } => {
+                // Only arguments cross this boundary. Recipe environment assignments and
+                // cwd take effect after setpriv, including when CapCommand rebuilds argv.
+                let mut cmd = Command::new("/usr/local/bin/hgl-builder-step");
+                cmd.args(["/bin/sh", "-c"]);
+                cmd
+            }
+        }
     }
 
     /// Notified when a command sees the connection drop, for [`supervise`].
@@ -893,25 +942,44 @@ impl Ssh {
     }
 
     fn exec_line(&self, cmdline: &str, timeout: Duration) -> Result<Out, HostError> {
-        let g = self.conn.generation();
-        let (status, out, err) = self
-            .conn
+        let Target::Ssh(conn) = &self.target else {
+            let mut cmd = self.command(false);
+            cmd.arg(cmdline);
+            let (code, out, err) = run_with_timeout(cmd, None, timeout, 4 << 20)
+                .map_err(|e| HostError::Failed(format!("starting container command: {e}")))?;
+            let code =
+                code.ok_or_else(|| HostError::Failed("container command timed out".into()))?;
+            // A workspace's Git config, hooks and helpers can write arbitrary
+            // diagnostics. Preserve the stderr indicator used for path filters.
+            return Ok(Out {
+                ok: code == 0,
+                code: Some(code),
+                stdout: String::from_utf8_lossy(&out).into_owned(),
+                stderr: if err.is_empty() {
+                    String::new()
+                } else {
+                    format!("container command diagnostic (exit {code})")
+                },
+            });
+        };
+        let g = conn.generation();
+        let (status, out, err) = conn
             .run(cmdline, None, timeout)
             .map_err(|e| HostError::Failed(format!("running ssh: {e}")))?;
         match status {
             // A command that never ended: the connection, unless the remote answers.
-            None if !self.conn.answers() => {
+            None if !conn.answers() => {
                 let why = format!("no answer within {timeout:?}");
-                self.conn.mark_down(why.clone());
+                conn.mark_down(why.clone());
                 self.kick.notify_one();
                 Err(HostError::Unreachable(why))
             }
             None => Err(HostError::Failed(format!(
                 "a remote command took longer than {timeout:?}"
             ))),
-            Some(SSH_FAILED) if self.conn.lost_since(g) => {
+            Some(SSH_FAILED) if conn.lost_since(g) => {
                 let why = last_line(&err);
-                self.conn.mark_down(why.clone());
+                conn.mark_down(why.clone());
                 self.kick.notify_one();
                 Err(HostError::Unreachable(why))
             }
@@ -925,12 +993,11 @@ impl Ssh {
     }
 
     fn reachable(&self) -> Result<(), HostError> {
-        if self.conn.is_reachable() {
-            Ok(())
-        } else {
-            Err(HostError::Unreachable(
-                self.conn.reason().unwrap_or_else(|| "unreachable".into()),
-            ))
+        match &self.target {
+            Target::Ssh(c) if !c.is_reachable() => Err(HostError::Unreachable(
+                c.reason().unwrap_or_else(|| "unreachable".into()),
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -961,7 +1028,7 @@ impl Ssh {
         cancel: &Cancel,
     ) -> Option<u64> {
         let cmdline = self.dialect.command(&self.dialect.cat(from)).ok()?;
-        let mut c = self.conn.command(false);
+        let mut c = self.command(false);
         c.arg(&cmdline)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1045,10 +1112,10 @@ impl HostOps for Ssh {
     /// and its `build shell`s, in their own processes, take turns on the remote clone.
     fn lock_clone(&self, clone: &str) -> Result<super::CloneGuard, HostError> {
         let repo = clone.rsplit(['/', '\\']).next().unwrap_or(clone);
-        let path = self
-            .conn
-            .dir
-            .join(format!("{}.clone.{repo}.lock", self.conn.label));
+        let path = match &self.target {
+            Target::Ssh(conn) => conn.dir.join(format!("{}.clone.{repo}.lock", conn.label)),
+            Target::Container { locks, .. } => locks.join(format!("clone.{repo}.lock")),
+        };
         let l = crate::lock::FileLock::lock(&path)
             .map_err(|e| HostError::Failed(format!("locking {}: {e}", path.display())))?;
         Ok(Box::new(l))
@@ -1083,7 +1150,17 @@ impl HostOps for Ssh {
 
 impl Executor for Ssh {
     fn kind(&self) -> &'static str {
-        "ssh"
+        match self.target {
+            Target::Ssh(_) => "ssh",
+            Target::Container { .. } => "container",
+        }
+    }
+
+    fn image_digest(&self) -> Option<&str> {
+        match &self.target {
+            Target::Container { digest, .. } => Some(digest),
+            _ => None,
+        }
     }
 
     fn platform(&self) -> Platform {
@@ -1112,6 +1189,20 @@ impl Executor for Ssh {
     }
 
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
+        let Target::Ssh(conn) = &self.target else {
+            // The outer cap and its log belong to the daemon. The shell that
+            // sets recipe variables and changes directory runs as the step user.
+            let mut cmd = self.command(false);
+            cmd.arg(r#"cd "$1" && shift && exec /usr/bin/env -- "$@""#)
+                .arg("step")
+                .arg(Path::new(&ws.src).join(&step.cwd))
+                .args(step.env.iter().map(|(k, v)| format!("{k}={v}")))
+                .args(["/bin/sh", "-c", &step.script]);
+            let cap = hgl_ai_cap::CapSpec::new(step.mem_bytes)
+                .with_time(step.time)
+                .with_address_limit(step.address_limit);
+            return super::local::run_capped(&cmd, cap, log, cancel);
+        };
         let started = Instant::now();
         let mut r = StepRun::default();
         if let Err(HostError::Unreachable(_)) = self.reachable() {
@@ -1141,12 +1232,12 @@ impl Executor for Ssh {
                 return r;
             }
         };
-        let mut c = self.conn.command(false);
+        let mut c = self.command(false);
         c.arg(&cmdline)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let generation = self.conn.generation();
+        let generation = conn.generation();
         let mut child = match c.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -1242,9 +1333,9 @@ impl Executor for Ssh {
         }
         // Ask at once whether the session dropped, before the remote can come back.
         let dropped =
-            killing.is_none() && status == Some(SSH_FAILED) && self.conn.lost_since(generation);
+            killing.is_none() && status == Some(SSH_FAILED) && conn.lost_since(generation);
         if dropped {
-            self.conn.mark_down("the connection dropped during a step");
+            conn.mark_down("the connection dropped during a step");
             self.kick.notify_one();
         }
         // The readers end with the session; a session that dropped may leave the remote
@@ -1309,12 +1400,16 @@ impl Executor for Ssh {
                 };
                 let budget = self.artifact_limit - total;
                 if size > budget || std::fs::create_dir_all(dest).is_err() {
-                    tracing::warn!(
-                        "artifact {f} ({size} bytes) is over the {budget} bytes left; skipped"
-                    );
+                    tracing::warn!("skipped artifact exceeding budget or unavailable destination");
                     continue;
                 }
                 let name = f.rsplit(['/', '\\']).next().unwrap_or(f).to_string();
+                if !matches!(
+                    Path::new(&name).components().collect::<Vec<_>>().as_slice(),
+                    [std::path::Component::Normal(_)]
+                ) {
+                    continue;
+                }
                 let to = dest.join(&name);
                 match self.fetch(f, &to, budget, ARTIFACT_TIMEOUT, cancel) {
                     Some(n) => {
@@ -1401,7 +1496,7 @@ impl Executor for Ssh {
     }
 
     fn shell(&self, ws: &Workspace, env: &[(String, String)]) -> std::io::Result<i32> {
-        let mut c = self.conn.command(true);
+        let mut c = self.command(true);
         c.arg(self.dialect.interactive(&ws.src, env));
         Ok(c.status()?.code().unwrap_or(1))
     }

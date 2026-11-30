@@ -696,6 +696,7 @@ pub fn status(sys: &dyn System) -> Result<bool> {
         let text = match st {
             State::Running => "running",
             State::Stopped => "stopped",
+            State::Unloaded => "installed, not loaded",
             State::NotInstalled => "not installed",
         };
         up &= st == State::Running || (s != Service::Hub && st == State::NotInstalled);

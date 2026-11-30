@@ -1,0 +1,5 @@
+#!/bin/sh
+# Recipe arguments and environment assignments follow the UID change.
+exec /usr/bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
+    /usr/bin/env -i HOME=/work/home USER=ubuntu LOGNAME=ubuntu \
+    PATH=/usr/local/bin:/usr/bin:/bin RUSTUP_HOME=/opt/rustup GIT_TERMINAL_PROMPT=0 "$@"

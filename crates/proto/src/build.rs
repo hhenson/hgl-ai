@@ -260,6 +260,9 @@ pub struct Summary {
     /// The prepared checkout, including any local merge made by a builder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout_sha: Option<String>,
+    /// Root tree of the prepared checkout commit, before any recipe steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
     /// The commit `base` resolved to when the checkout merged `head` onto it.
@@ -366,6 +369,9 @@ pub struct BuilderRecord {
     pub platform: Platform,
     #[serde(default)]
     pub arch: String,
+    /// Pinned OCI manifest of a container builder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
     pub executor: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
@@ -373,7 +379,7 @@ pub struct BuilderRecord {
     /// Why it is not reachable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// `active`, `draining` or `retired`.
+    /// `active`, `comparison` (explicit label only), `draining` or `retired`.
     pub state: String,
     pub slots: u32,
     pub busy: u32,
@@ -602,7 +608,7 @@ impl VerdictWord {
     }
 }
 
-/// A verdict value: `<head> <main> <word> [<build id> <builder> r<recipe>|r- [until=<UTC>]
+/// A verdict value: `<head> <main> <word> [<build id> <builder> r<recipe>|r- [until=<UTC>|tree=<id>]
 /// [<reason>]]`. `main` is the commit the head was merged onto, `-` where the build stopped
 /// before it knew one; `r<recipe>` the recipe revision it ran; `until` (on `running` only)
 /// when a builder that has not finished by then is presumed gone. Only `pass` and `fail` for
@@ -617,6 +623,8 @@ pub struct VerdictValue {
     pub recipe: Option<u64>,
     /// `YYYYMMDDTHHMMSSZ`: the bound of a `running` value.
     pub until: Option<String>,
+    /// Root tree of the prepared checkout on a judged verdict, when recorded.
+    pub tree: Option<String>,
     pub reason: Option<String>,
 }
 
@@ -657,6 +665,10 @@ impl VerdictValue {
             builder: Some(s.host.clone()),
             recipe: s.recipe_rev,
             until: None,
+            tree: match word {
+                VerdictWord::Pass | VerdictWord::Fail => s.tree.clone(),
+                _ => None,
+            },
             reason,
         })
     }
@@ -671,6 +683,12 @@ impl VerdictValue {
             }
             if let Some(u) = &self.until {
                 v.push_str(&format!(" until={u}"));
+            }
+            if self.judged()
+                && let Some(tree) = &self.tree
+                && super::check_head(tree).is_ok()
+            {
+                v.push_str(&format!(" tree={tree}"));
             }
             if let Some(r) = self.reason.as_deref().and_then(bounded_verdict_reason) {
                 v.push_str(&format!(" {r}"));
@@ -702,6 +720,15 @@ impl VerdictValue {
             until = Some(u.to_string());
             rest = more;
         }
+        let mut tree = None;
+        if matches!(word, VerdictWord::Pass | VerdictWord::Fail)
+            && let Some((tok, more)) = split_word(rest)
+            && let Some(id) = tok.strip_prefix("tree=")
+            && super::check_head(id).is_ok()
+        {
+            tree = Some(id.to_owned());
+            rest = more;
+        }
         let reason = Some(rest.trim().to_string()).filter(|r| !r.is_empty());
         Some(VerdictValue {
             head,
@@ -711,6 +738,7 @@ impl VerdictValue {
             builder,
             recipe,
             until,
+            tree,
             reason,
         })
     }
@@ -936,6 +964,7 @@ mod tests {
             builder: Some("lab1".into()),
             recipe: Some(4),
             until: None,
+            tree: None,
             reason: Some("head does not\nmerge onto main".into()),
         };
         let text = v.render();
@@ -975,6 +1004,30 @@ mod tests {
     }
 
     #[test]
+    fn judged_verdict_round_trips_the_built_tree_and_legacy_reason() {
+        let head = "1".repeat(40);
+        let main = "2".repeat(40);
+        let tree = "3".repeat(40);
+        for (word, reason) in [
+            ("pass", "skipped: integration"),
+            ("fail", "step test failed"),
+        ] {
+            let prefix = format!("{head} {main} {word} build1 builder r2");
+            for (token, expected) in [("".into(), None), (format!(" tree={tree}"), Some(&tree))] {
+                let text = format!("{prefix}{token} {reason}");
+                let value = VerdictValue::parse(&text).unwrap();
+                assert_eq!(value.tree.as_ref(), expected);
+                assert_eq!(value.reason.as_deref(), Some(reason));
+                assert_eq!(value.render(), text);
+            }
+            let malformed = format!("{prefix} tree=short {reason}");
+            let value = VerdictValue::parse(&malformed).unwrap();
+            assert!(value.tree.is_none());
+            assert_eq!(value.render(), malformed);
+        }
+    }
+
+    #[test]
     fn statuses() {
         assert_eq!(
             serde_json::to_string(&BuildStatus::NotRun).unwrap(),
@@ -996,6 +1049,7 @@ mod tests {
     fn summary_round_trip() {
         let s = Summary {
             checkout_sha: None,
+            tree: None,
             v: BUILD_VERSION,
             id: new_build_id(),
             repo: "hgl-ai".into(),
@@ -1024,6 +1078,7 @@ mod tests {
         };
         let j = serde_json::to_string(&s).unwrap();
         assert!(!j.contains("dirty"));
+        assert!(!j.contains("\"tree\""));
         assert_eq!(serde_json::from_str::<Summary>(&j).unwrap(), s);
     }
 }
