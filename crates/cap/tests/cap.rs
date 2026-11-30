@@ -209,6 +209,7 @@ fn time_limit_terms_then_kills() {
 }
 
 #[test]
+#[cfg(feature = "integration-tests")]
 fn stopper_ends_the_tree() {
     for m in methods() {
         let spec = CapSpec::new(512 * MIB).with_kill_after(Duration::from_secs(1));
