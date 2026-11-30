@@ -1180,7 +1180,7 @@ async fn terminated_landing_helper_releases_its_lease_before_exit() {
         if sig == Some(libc::SIGKILL) {
             let snapshot = bus.lock_snapshot(key).await.unwrap().unwrap();
             assert!(
-                ok(&hub.run(&["gh", "release-stale-land", "hgl-ai", "--dry-run"]))
+                ok(&hub.run(&["gh", "release-stale-land", "HGL-AI", "--dry-run"]))
                     .contains("would release")
             );
             assert!(ok(&hub.run(&recovery)).contains("released"));

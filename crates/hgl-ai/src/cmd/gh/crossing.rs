@@ -211,7 +211,7 @@ pub(super) async fn release_local(
     repo: &str,
     dry_run: bool,
 ) -> anyhow::Result<i32> {
-    let key = hgl_ai_proto::land_lock_key(repo);
+    let key = hgl_ai_proto::land_lock_key(&hgl_ai_proto::repo_key(repo));
     let bus = Bus::connect(cfg).await?;
     let status = if let Some(lease) = bus.lock_snapshot(&key).await? {
         let id = landing_host_id(cfg)?;
