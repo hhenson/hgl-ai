@@ -80,6 +80,9 @@ pub struct Progress {
     /// The active revisions imported before the notifications were prepared.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_revisions: Vec<(String, u64)>,
+    /// Bounded report of advisory hosted checks from the gate at merge time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_advisory: Option<String>,
     /// Task resolved before notifying its trees, which may disappear before a retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<u64>,
@@ -104,6 +107,7 @@ impl Progress {
             notes_at: None,
             landed_body: None,
             config_revisions: Vec::new(),
+            hosted_advisory: None,
             task: None,
             updated_at: hgl_ai_proto::utc_now_stamp(),
         }

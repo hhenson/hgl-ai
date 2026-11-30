@@ -26,7 +26,7 @@ enum Cmd {
 #[command(group = clap::ArgGroup::new("choice").required(true).args(["tier", "model"]))]
 struct AddArgs {
     name: Seat,
-    /// controller, triage, implementor or reviewer.
+    /// controller, architect, triage, implementor or reviewer.
     #[arg(long)]
     role: Role,
     /// claude, codex, agy or kimi.

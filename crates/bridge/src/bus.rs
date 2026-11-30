@@ -19,6 +19,7 @@ pub trait BusApi: Registry + Send + Sync + 'static {
     fn inbox(&self, seat: &Seat) -> impl Future<Output = Result<Self::Inbox>> + Send;
     fn send(&self, note: &Note) -> impl Future<Output = Result<()>> + Send;
     fn state_get(&self, key: &str) -> impl Future<Output = Result<Option<String>>> + Send;
+    fn precheck_rules_get(&self) -> impl Future<Output = Result<Option<(String, u64)>>> + Send;
     fn host_put(&self, rec: &HostRecord) -> impl Future<Output = Result<()>> + Send;
     fn host_del(&self, host: &str) -> impl Future<Output = Result<()>> + Send;
     fn host_del_if_unchanged(&self, rec: &HostRecord) -> impl Future<Output = Result<()>> + Send;
@@ -112,6 +113,9 @@ impl BusApi for hgl_ai_bus::Bus {
         Ok(hgl_ai_bus::Bus::state_get(self, key)
             .await?
             .map(|e| e.value))
+    }
+    async fn precheck_rules_get(&self) -> Result<Option<(String, u64)>> {
+        hgl_ai_bus::Bus::precheck_rules_get(self).await
     }
     async fn host_put(&self, rec: &HostRecord) -> Result<()> {
         hgl_ai_bus::Bus::host_put(self, rec).await

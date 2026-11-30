@@ -177,6 +177,20 @@ in numeric order.
 | `build` | any → `builder-<label>` | Build `repo` at `head` (optionally merged onto `base`); the body is the job JSON (`docs/build.md`). The builder answers with a `receipt`. |
 | `tick` | console → controller | A status report is due (`[console] status_every`). |
 
+The coordinator records routing decisions in `HGL_ROUTING`, on
+`hgl.routing.event.<repo>.<number>`, before their effects. The repository token
+is lowercased, with each dot encoded as `=2e`. Events are retained for 30 days,
+longer than the source-note retention window. The record contains
+`id`, `at`, `task`, source note sequence `trigger`, `rule`, `action`, `to`,
+`reason`, `candidates`, `state`, and `by`. A changed decision for the same source
+references the previous record in `supersedes`. The routing lease serializes the
+read, decision and publish; retained records prevent replay after the JetStream
+deduplication window. Only the coordinator role publishes; seats, builders and
+the console can read. `hgl-ai route list [--exceptions] [--repo R]` shows up to
+the most recent 10,000 records; `hgl-ai route show ID` searches retained records.
+Both support `--json`. Source bodies, titles and branches are not copied into
+events. The existing controller digest remains unchanged.
+
 For repositories with an automatic `[github.review_pools.<repo>]` on the sender and
 the coordinator, `note send --to controller` routes `ready` and structured review
 receipts through the coordinator. The coordinator validates against the current PR
@@ -434,7 +448,7 @@ alert is sent once per standing Ready while it is retained.
 | `backlog` | coordinator service | Open issues by label and the claimable queue (docs/owner.md §3). Every 15 min. |
 | `tasks` | coordinator service | The last note about each task with a worktree: rows `REPO ISSUE KIND SENDER RECIPIENT AT`, tab-separated, sorted; then `# tree HOST SEAT REPO ISSUE implement\|review CREATED KIND SENDER RECIPIENT AT` per worktree (no path; the newest note about the task that the seat sent or got, or that went to `all`; `-` with none). Read from the notes stream every 10 s; written when it changes. |
 | `decisions.log` | controller, console | The controller's decision log (OWN-8): newest 2000 lines. |
-| `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","by","sent","uuid","last_failure","retired","branch","pins","notes_at","landed_body","config_revisions","task","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, every write fenced (below), by the intent's state table only (crates/gh/src/intent.rs); deleted when every step is done. A failed request records its UUID and sanitized reason in `last_failure`. A confirmed failure retires the matching intent with `retired: true` at the same key, readable until the next attempt. |
+| `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","by","sent","uuid","last_failure","retired","branch","pins","notes_at","landed_body","config_revisions","hosted_advisory","task","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, every write fenced (below), by the intent's state table only (crates/gh/src/intent.rs); deleted when every step is done. An optional `hosted_advisory` keeps the gate's report for the landed note. A failed request records its UUID and sanitized reason in `last_failure`. A confirmed failure retires the matching intent with `retired: true` at the same key, readable until the next attempt. |
 | `landing.<repo>.batch-<n>` | `gh batch` | Review batch main, tip, member heads and tasks, draft PR, drop history and pending operation. The largest allocated number is the repository's counter. The landing lock fences writes. |
 | `landing.<repo>.e` | the landing lock | The epoch: JSON `{"holder","at","generation","locks"}`, written when the lock is taken; its sequence is the holder's fence token. Never a record; scans skip it. |
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
@@ -726,6 +740,20 @@ PRECHECK_RULES reads and writes the list. COORD writes counters. The list write 
 compare-and-set, with revision 0 for creation or recreation after deletion; the
 reason and list are committed together. PRECHECK_RULES holds no other write permission. A shared-token or
 single-account hub does not provide this isolation.
+
+At implementor turn start, the bridge reads the current revision and shows the
+`ask` for each applicable `active` rule. Trial and retired rules do not appear.
+The six original Ready items are the fallback when the rules are missing or
+unreadable. Answer the checklist items in Ready by ID.
+
+The `HGL_STATE/precheck.harvest.period` setting accepts a positive duration
+and defaults to `1d`. Under `HGL_LOCKS/lock.precheck.harvest`, the coordinator
+reserves the next window in `HGL_STATE/precheck.harvest.cursor` before sending
+its `assign` to `architect` for `hgl-ai#203`. A retry uses the same message ID
+and checks retained notes before resending, regardless of coordinator time.
+If the reservation is older than note retention, the next assignment expands
+the window from the same start. The coordinator defers assignments during
+`hold` or `drain`.
 
 `HGL_STATE/precheck.judgement.<digest>` holds one shadow result per repository,
 PR, base, head, Ready revision, rule revision, seat binding and validation version.

@@ -141,12 +141,16 @@ the gate with its own config. Delegated requests use the registered task and
 require automatic gate checks. For a landing train, enable
 `[github.gate.hgl-ai] train = true` in both configurations and give the lander
 access to the train state. The helper rechecks the queued front under the lock.
+Set `hosted = "advisory"` in explicit hgl-ai gate tables after deploying the
+updated binary to both the coordinator and lander. The gate reports non-passing
+hosted checks after every configured local verdict passes for the head on current
+`main`. Required status checks in the GitHub ruleset still apply.
 Dry runs use the agent's bot account locally.
 During setup, verify from the agent login that the token file is unreadable
 and that `sudo -l` grants only the intended landing command as this user.
 
 The helper returns the reason for a gate deferral and releases the landing
-lock. An unresolved review thread, pending check or requested build returns
+lock. An unresolved review thread, pending required check or requested build returns
 exit 3. Retry the same command after the condition clears. The new attempt
 checks the current head, main and verdict. Once GitHub accepts a merge, the
 helper polls its status within the remaining deadline and lease time.

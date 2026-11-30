@@ -854,6 +854,7 @@ impl<G: Gh> Job<'_, G> {
     ) -> Result<bool> {
         let note = forward_ready(&self.s.controller, self.item, Some(&handoff));
         let line = ready_forward_line(&note, Some(&handoff));
+        super::record_handoff(self.bus, self.lease, self.s, self.item, &handoff, &note).await?;
         deliver(self.bus, self.lease, self.item.seq, None, note).await?;
         *digest = line;
         Ok(true)
@@ -1017,6 +1018,16 @@ impl<G: Gh> Job<'_, G> {
         }
         note.sendback_class = Some(hgl_ai_proto::SendbackClass::Precheck);
         check_note(&note)?;
+        super::record_note(
+            self.bus,
+            self.lease,
+            self.s,
+            self.item,
+            self.pr,
+            &note,
+            "precheck-sendback",
+        )
+        .await?;
         if !last.posted {
             if !comments.posted(&self.s.note_authors, last.seq) {
                 self.lease.confirm("pre-check comment").await?;
@@ -1050,6 +1061,19 @@ impl<G: Gh> Job<'_, G> {
     async fn deliver_observed(&self, note: Note) -> Result<()> {
         let seq = self.item.seq;
         let id = routed_id(seq);
+        let rule = match note.kind {
+            Kind::Sendback => "precheck-sendback",
+            Kind::Review => "ready-review",
+            _ => "ready-escalation",
+        };
+        if let Some(handoff) = super::ReadyHandoff::from_header(&note, self.pr) {
+            super::record_handoff(self.bus, self.lease, self.s, self.item, &handoff, &note).await?;
+        } else {
+            super::record_note(
+                self.bus, self.lease, self.s, self.item, self.pr, &note, rule,
+            )
+            .await?;
+        }
         self.lease.confirm("routing").await?;
         let ack = self.bus.send_with_id(&note, &id).await?;
         let sent = if ack.duplicate {

@@ -75,6 +75,8 @@ enum Command {
     Decision(cmd::owner::DecisionArgs),
     /// Manage the controller screen's rules and inspect its decisions.
     Screen(cmd::screen::Args),
+    /// Inspect coordinator routing decisions.
+    Route(cmd::route::Args),
     /// The owner's web console.
     Console(cmd::console::Args),
     /// The Slack Socket Mode adapter for owner questions.
@@ -188,6 +190,7 @@ fn dispatch(
         Command::Status(a) => Box::pin(cmd::owner::status(ctx, a)),
         Command::Decision(a) => Box::pin(cmd::owner::decision(ctx, a)),
         Command::Screen(a) => Box::pin(cmd::screen::run(ctx, a)),
+        Command::Route(a) => Box::pin(cmd::route::run(ctx, a)),
         Command::Console(a) => Box::pin(cmd::console::run(ctx, a)),
         Command::Slack(a) => Box::pin(cmd::slack::run(ctx, a)),
         Command::Usage(a) => Box::pin(cmd::usage::run(ctx, a)),
@@ -200,7 +203,29 @@ fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::Cli;
-    use clap::{Parser, error::ErrorKind};
+    use clap::{CommandFactory, Parser, error::ErrorKind};
+    use hgl_ai_proto::Role;
+
+    fn help(group: &str, command: &str) -> String {
+        let mut cli = Cli::command();
+        let group = cli.find_subcommand_mut(group).unwrap();
+        let command = group.find_subcommand_mut(command).unwrap();
+        command.render_long_help().to_string()
+    }
+
+    #[test]
+    fn help_names_accepted_values() {
+        let roles: Vec<&str> = Role::ALL.iter().map(|r| r.as_str()).collect();
+        let (last, rest) = roles.split_last().unwrap();
+        let seat = help("seat", "add");
+        assert!(
+            seat.contains(&format!("{} or {last}", rest.join(", "))),
+            "{seat}"
+        );
+        let server = help("server", "install");
+        assert!(server.contains("--console-user <EMAIL=HANDLE>"), "{server}");
+        assert!(server.contains("bare EMAIL"), "{server}");
+    }
 
     #[test]
     fn verdict_text_arguments() {
