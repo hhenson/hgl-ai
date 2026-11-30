@@ -1,0 +1,8 @@
+; Part 2 of 4, builder steps (PR code). Parameters: WORK (the clone and build
+; tree), CACHE (cargo, pip and compiler caches), TOOLS (extra read-only
+; toolchain root, for example rustup and cargo homes).
+; Not readable: the builder's hub credential, any home, any token file.
+(allow file-read* (subpath (param "TOOLS")))
+(allow file-read* file-write*
+  (subpath (param "WORK"))
+  (subpath (param "CACHE")))

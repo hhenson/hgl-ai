@@ -1,0 +1,10 @@
+; Part 3 of 4, no outside network: loopback only, for tests that start their
+; own servers (nats-server). Parameters: PROXY_PORT (the egress proxy, which
+; test steps must not reach).
+; Open point: loopback reaches every service on this host, not only ours.
+(allow network-bind (local ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))
+(deny network-outbound
+  (remote ip "localhost:22")
+  (remote ip (string-append "localhost:" (param "PROXY_PORT"))))
