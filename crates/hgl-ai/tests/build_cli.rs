@@ -1418,6 +1418,15 @@ fn local_task_builds_seed_and_reuse_an_isolated_cargo_home() {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
     }
     symlink("old.crate", shared.join("registry/cache/demo/alias")).unwrap();
+    std::fs::write(shared.join("config"), "[net]\noffline = true\n").unwrap();
+    std::fs::write(
+        shared.join("config.toml"),
+        "[source.vendored]\ndirectory = 'vendor'\n",
+    )
+    .unwrap();
+    for name in ["credentials", "credentials.toml"] {
+        std::fs::write(shared.join(name), "fixture\n").unwrap();
+    }
     let task = dir.0.join("task");
     std::fs::create_dir_all(task.join("src")).unwrap();
     // Simulate interruption before the staged home was published.
@@ -1436,6 +1445,10 @@ test "$CARGO_HOME" = "$HGL_AI_TASK_DIR/cargo-home"
 test -s "$CARGO_HOME/registry/cache/demo/old.crate"
 test -s "$CARGO_HOME/registry/index/demo/.cache/old"
 test -s "$CARGO_HOME/git/db/demo/HEAD"
+grep -Fxq 'offline = true' "$CARGO_HOME/config"
+test -s "$CARGO_HOME/config.toml"
+test ! -e "$CARGO_HOME/credentials"
+test ! -e "$CARGO_HOME/credentials.toml"
 test ! -e "$CARGO_HOME/partial"
 test ! -e "$CARGO_HOME/registry/cache/demo/alias"
 test ! -e "$CARGO_HOME/registry/src"
@@ -1474,8 +1487,23 @@ run = 'printf new > "$CARGO_HOME/registry/cache/demo/$HGL_AI_BUILD_ID.crate"'
     assert!(!partial.exists());
 
     std::fs::write(local.join(archive), "local\n").unwrap();
+    // A home seeded before config carryover may have a cache and just one config file.
+    std::fs::remove_file(local.join("config.toml")).unwrap();
+    std::fs::write(local.join("config"), "[net]\noffline = true\n# task\n").unwrap();
     let o = run().wait_with_output().unwrap();
     assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(
+        std::fs::read_to_string(local.join("config")).unwrap(),
+        "[net]\noffline = true\n# task\n"
+    );
+    let config = std::fs::read_to_string(local.join("config.toml"))
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    assert_eq!(
+        config["source"]["vendored"]["directory"].as_str().unwrap(),
+        dir.0.join("vendor").to_str().unwrap()
+    );
     assert_eq!(
         std::fs::read_to_string(local.join(archive)).unwrap(),
         "local\n"

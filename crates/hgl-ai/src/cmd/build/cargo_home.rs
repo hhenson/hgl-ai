@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use hgl_ai_build::lock::FileLock;
@@ -17,6 +17,9 @@ fn seed(task: &Path, source: Option<&Path>) -> io::Result<PathBuf> {
     let home = std::path::absolute(task.join("cargo-home"))?;
     let _lock = FileLock::lock(&task.join("cargo-home.lock"))?;
     if home.is_dir() {
+        if let Some(source) = source {
+            copy_config(source, &home)?;
+        }
         return Ok(home);
     }
 
@@ -28,6 +31,7 @@ fn seed(task: &Path, source: Option<&Path>) -> io::Result<PathBuf> {
     }
     fs::create_dir(&staging)?;
     if let Some(source) = source {
+        copy_config(source, &staging)?;
         // Cargo can unpack registry sources from the archives and restore Git checkouts
         // from the bare repositories. Leave Cargo's locks and usage database behind.
         for part in ["registry/index", "registry/cache", "git/db"] {
@@ -36,6 +40,52 @@ fn seed(task: &Path, source: Option<&Path>) -> io::Result<PathBuf> {
     }
     fs::rename(staging, &home)?;
     Ok(home)
+}
+
+fn copy_config(source: &Path, dest: &Path) -> io::Result<()> {
+    // Cargo reads both spellings. Seed configuration only, leaving registry credentials behind.
+    for name in ["config", "config.toml"] {
+        let target = dest.join(name);
+        if target.exists() {
+            continue;
+        }
+        let data = match fs::read(source.join(name)) {
+            Ok(data) => data,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let data = rebase_source_paths(&data, source.parent()).unwrap_or(data);
+        let mut staged = tempfile::NamedTempFile::new_in(dest)?;
+        staged.write_all(&data)?;
+        // Existing task homes may predate configuration seeding. Publish each missing
+        // file atomically, and preserve any task-local configuration already present.
+        match staged.persist_noclobber(target) {
+            Ok(_) => {}
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.error),
+        }
+    }
+    Ok(())
+}
+
+/// Cargo resolves directory sources relative to the parent of the config directory.
+fn rebase_source_paths(data: &[u8], base: Option<&Path>) -> Option<Vec<u8>> {
+    let base = base?;
+    let mut config: toml::Table = std::str::from_utf8(data).ok()?.parse().ok()?;
+    let sources = config.get_mut("source")?.as_table_mut()?;
+    let mut changed = false;
+    for source in sources.values_mut().filter_map(toml::Value::as_table_mut) {
+        for setting in ["directory", "local-registry"] {
+            if let Some(toml::Value::String(path)) = source.get_mut(setting)
+                && Path::new(path).is_relative()
+                && let Some(absolute) = base.join(&*path).to_str()
+            {
+                *path = absolute.to_owned();
+                changed = true;
+            }
+        }
+    }
+    changed.then(|| toml::to_string(&config).ok().map(String::into_bytes))?
 }
 
 fn copy_cache(source: &Path, dest: &Path) -> io::Result<()> {
