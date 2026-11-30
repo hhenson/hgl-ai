@@ -18,6 +18,7 @@ pub mod lock;
 pub mod proc;
 pub mod prompt;
 mod screen;
+mod seatbelt;
 mod service;
 mod turn;
 mod usage;
@@ -111,6 +112,11 @@ pub struct Options {
     pub max_line: usize,
     /// Turn logs kept per task directory.
     pub keep_logs: usize,
+    /// Installed service jobs always apply their own role profile.
+    pub require_seatbelt: bool,
+    #[cfg(test)]
+    scripted_cli_root: Option<PathBuf>,
+    pub config_path: Option<PathBuf>,
     pub bins: BTreeMap<Runtime, PathBuf>,
     /// How turns are capped; `None` detects it (`hgl_ai_cap::Method::detect`).
     pub cap_method: Option<CapMethod>,
@@ -141,6 +147,10 @@ impl Options {
             kill_grace: Duration::from_secs(10),
             max_line: 16 << 20,
             keep_logs: 10,
+            require_seatbelt: false,
+            #[cfg(test)]
+            scripted_cli_root: None,
+            config_path: Config::default_path().ok(),
             bins: Runtime::ALL
                 .iter()
                 .map(|r| (*r, PathBuf::from(r.as_str())))

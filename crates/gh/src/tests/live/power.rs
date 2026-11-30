@@ -451,6 +451,29 @@ async fn main_node_alerts_rearm_after_the_sleep_reporter_exits_or_expires() {
 }
 
 #[tokio::test]
+async fn run_revision_zero_refuses_an_intervening_delete_while_configuration_can_be_recreated() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let key = "run.trimmed";
+    assert_eq!(b.build_revision(key).await.unwrap(), 0);
+    b.build_put(key, b"{}").await.unwrap();
+    b.build_del(key).await.unwrap();
+    assert!(matches!(
+        b.build_update_revision(key, b"expired", 0).await,
+        Err(hgl_ai_bus::BusError::Conflict { .. })
+    ));
+    let deleted_revision = b.build_revision(key).await.unwrap();
+    assert_ne!(deleted_revision, 0);
+    b.build_update_revision(key, b"current", deleted_revision)
+        .await
+        .unwrap();
+    let key = "config.demo";
+    b.build_update(key, b"first", 0).await.unwrap();
+    b.build_del(key).await.unwrap();
+    b.build_update(key, b"second", 0).await.unwrap();
+}
+
+#[tokio::test]
 async fn moved_gate_build_fences_pending_writes_and_follows_two_hops() {
     use crate::builds::{Requests, VerdictState, verdict_state_with};
     use hgl_ai_proto::build::{run_key, verdict_key};
@@ -559,7 +582,7 @@ async fn moved_gate_build_fences_pending_writes_and_follows_two_hops() {
 
     run.status = BuildStatus::Pass;
     assert!(matches!(
-        b.build_update(&key, &serde_json::to_vec(&run).unwrap(), revision)
+        b.build_update_revision(&key, &serde_json::to_vec(&run).unwrap(), revision)
             .await,
         Err(hgl_ai_bus::BusError::Conflict { .. })
     ));

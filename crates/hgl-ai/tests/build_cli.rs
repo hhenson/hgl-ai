@@ -147,6 +147,7 @@ impl Hub {
             .env_remove("HGL_AI_TASK_DIR")
             .env_remove("HGL_AI_TURN")
             .env_remove("HGL_AI_CONFIG")
+            .env_remove("HGL_AI_HUB_CREDENTIAL")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .stdin(Stdio::null());
@@ -492,6 +493,7 @@ fn builder_runs_a_remote_build_through_the_hub() {
         .env("HGL_AI_TASK_DIR", &requester_task)
         .env_remove("HGL_AI_SEAT")
         .env_remove("HGL_AI_CONFIG")
+        .env_remove("HGL_AI_HUB_CREDENTIAL")
         .env_remove("HGL_AI_TURN")
         .output()
         .unwrap();
@@ -1103,6 +1105,7 @@ fn explicit_review_step_runs_despite_unrelated_pr_paths() {
     assert!(o.status.success(), "{}", text(&o));
     let s: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(s["checkout_sha"], head);
+    assert_eq!(s["tree"], git(&src, &["rev-parse", "HEAD^{tree}"]));
     assert_eq!(s["recipe_rev"], rev);
     assert_eq!(s["steps"][0]["name"], "new-step");
     assert_eq!(s["steps"][0]["status"], "pass");
@@ -1411,11 +1414,26 @@ fn local_run_isolates_environment_without_a_task() {
         r#"repo = "demo"
 [[step]]
 name = "env"
-run = '''printf '%s\n%s\n' "$TMPDIR" "$CARGO_TARGET_DIR"'''
+run = '''
+if [ "${HGL_TEST_EXPECT_CONSOLE_DENIED:-0}" = 1 ]; then test ! -e /dev/console || exit 1; fi
+printf '%s\n%s\n' "$TMPDIR" "$CARGO_TARGET_DIR"'''
 "#,
     )
     .unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai"));
+    #[cfg(target_os = "macos")]
+    if !hgl_ai_seatbelt::probe::is_confined().unwrap() {
+        // Reproduce the seat's denial before starting the real foreground CLI.
+        // A second multi-user launcher would fail its console identity check.
+        cmd = Command::new(hgl_ai_seatbelt::EXEC);
+        cmd.args([
+            "-p",
+            r#"(version 1)(allow default)(deny file-read-metadata (literal "/dev/console"))"#,
+        ])
+        .arg(env!("CARGO_BIN_EXE_hgl-ai"))
+        .env("HGL_TEST_EXPECT_CONSOLE_DENIED", "1");
+    }
+    let o = cmd
         .args(["--json", "build", "run", "demo", "--recipe"])
         .arg(&recipe)
         .arg("--dir")

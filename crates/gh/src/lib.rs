@@ -43,6 +43,7 @@ pub mod power;
 pub mod precheck;
 pub use intent::progress;
 pub mod release;
+mod repo_config;
 pub mod review_record;
 pub mod routing;
 pub mod state;
@@ -82,6 +83,8 @@ pub enum Error {
     Auth(String),
     #[error("GitHub response exceeds the size limit")]
     ResponseTooLarge,
+    #[error("GitHub resource not found (HTTP 404)")]
+    BoundedReadNotFound,
     #[error("unexpected GitHub response from {what}: {msg}")]
     Response { what: String, msg: String },
     #[error("{0}")]

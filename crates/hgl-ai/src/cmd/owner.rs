@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
 use hgl_ai_bus::{Bus, MAX_NOTE_BYTES};
+use hgl_ai_gh::exec::GhLaunch;
 use hgl_ai_owner::{self as owner, Ask, Priority, QOption, ThreadKind};
 use hgl_ai_proto::Seat;
 
@@ -244,7 +245,7 @@ pub async fn status(ctx: &Ctx, a: StatusArgs) -> anyhow::Result<i32> {
             let seq = if from == cfg.controller()? && !cfg.github.repos.is_empty() {
                 let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
                 hgl_ai_gh::review_record::post_status(&bus, &settings, &from, &body, || {
-                    super::gh::configured_gh(&cfg).ok()
+                    super::gh::configured_gh(&cfg, GhLaunch::Operator).ok()
                 })
                 .await?
             } else {

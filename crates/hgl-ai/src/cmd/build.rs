@@ -15,6 +15,7 @@ use hgl_ai_build::recipe::{Recipe, sdk_var};
 use hgl_ai_build::{store, summary};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::Config;
+use hgl_ai_gh::exec::GhLaunch;
 use hgl_ai_proto::Seat;
 use hgl_ai_proto::build::{
     BUILD_VERSION, BuildJob, BuildStatus, Platform, StepStatus, Summary, check_build_id,
@@ -249,7 +250,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             }
             let (cfg, bus) = connect(ctx).await?;
             let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
-            let gh = super::gh::configured_gh(&cfg)?;
+            let gh = super::gh::configured_gh(&cfg, GhLaunch::Unattended)?;
             hgl_ai_gh::buildwatch::run(&gh, &settings, &bus, after.as_deref())
                 .await
                 .map_err(super::gh::lift)?;
@@ -955,7 +956,7 @@ async fn gate(
     use hgl_ai_gh::gate::VerdictState;
     let (cfg, bus) = connect(ctx).await?;
     let s = hgl_ai_gh::Settings::from_config(&cfg)?;
-    let gh = super::gh::gh_client(&cfg).await?;
+    let gh = super::gh::gh_client(&cfg, GhLaunch::Operator).await?;
     let builds = super::gh::gate_builds(&cfg)?;
     // A lost build (its builder gone, past its bound) is asked again on a live builder by
     // each round, as `gh land` does.
@@ -1288,6 +1289,7 @@ fn executor_for(cfg: &Config, platform: Platform) -> anyhow::Result<(Arc<dyn Exe
             "this host has no {platform} builder (no [[builder.remote]] with platform = \"{platform}\")"
         );
     };
+    ssh::supported(platform)?;
     let label = r.label(&cfg.host);
     let dialect =
         ssh::Dialect::parse(&r.shell).ok_or_else(|| anyhow::anyhow!("shell {:?}", r.shell))?;

@@ -135,24 +135,52 @@ impl Bus {
             .map_or(0, |e| e.revision))
     }
 
-    /// Commit a build summary against the revision read before its handoff check.
-    pub async fn build_update(&self, key: &str, value: &[u8], revision: u64) -> Result<u64> {
+    /// Replace an active build configuration only at the observed revision, or create it
+    /// if absent when `expected` is zero.
+    pub async fn build_update(&self, key: &str, value: &[u8], expected: u64) -> Result<u64> {
+        self.write_build_entry(key, value, (expected != 0).then_some(expected))
+            .await
+    }
+
+    /// Replace a run at its exact revision. Zero requires a key with no history,
+    /// so an intervening write and delete also fences a displaced builder.
+    pub async fn build_update_revision(
+        &self,
+        key: &str,
+        value: &[u8],
+        revision: u64,
+    ) -> Result<u64> {
+        self.write_build_entry(key, value, Some(revision)).await
+    }
+
+    async fn write_build_entry(
+        &self,
+        key: &str,
+        value: &[u8],
+        revision: Option<u64>,
+    ) -> Result<u64> {
         check_kv_key(key)?;
         super::check_value_size(key, value.len())?;
         let store = self.build_store().await?;
+        let conflict = || BusError::Conflict {
+            key: key.to_string(),
+            expected: revision.unwrap_or(0),
+        };
         self.guarded(&self.kv_subject(KV_BUILD, key), async {
-            store
-                .update(key, value.to_vec().into(), revision)
-                .await
-                .map_err(|e| {
-                    if e.kind() == kv::UpdateErrorKind::WrongLastRevision {
-                        BusError::Conflict {
-                            key: key.into(),
-                            expected: revision,
-                        }
-                    } else {
-                        nats("updating build summary", e)
+            let Some(expected) = revision else {
+                return store.create(key, value.to_vec().into()).await.map_err(|e| {
+                    match e.kind() {
+                        kv::CreateErrorKind::AlreadyExists => conflict(),
+                        _ => nats(&format!("creating {key}"), e),
                     }
+                });
+            };
+            store
+                .update(key, value.to_vec().into(), expected)
+                .await
+                .map_err(|e| match e.kind() {
+                    kv::UpdateErrorKind::WrongLastRevision => conflict(),
+                    _ => nats(&format!("updating {key}"), e),
                 })
         })
         .await

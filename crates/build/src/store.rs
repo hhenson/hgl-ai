@@ -169,7 +169,7 @@ pub async fn run_put_claimed(
         if !crate::request::owns_delivery(bus, job, &s.host, seq).await? {
             return Ok(false);
         }
-        match bus.build_update(&key, &value, revision).await {
+        match bus.build_update_revision(&key, &value, revision).await {
             Ok(_) => {
                 if s.status.is_final() {
                     trim(bus, RUN_RETENTION).await?;
@@ -198,6 +198,7 @@ pub async fn effective_verdict(bus: &Bus, text: &str) -> Result<Option<VerdictVa
         v.word = VerdictWord::Running;
         v.builder = None;
         v.delivery = None;
+        v.tree = None;
         v.until = None;
         v.reason = None;
     }
@@ -284,6 +285,7 @@ async fn verdict_put_for(
             recipe: Some(recipe),
             delivery,
             until: Some(until),
+            tree: None,
             reason: None,
         },
         None => match VerdictValue::of(s) {

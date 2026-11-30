@@ -1,25 +1,131 @@
 //! Read-only implementation seat recommendation. This does not reserve the seat.
 
-use hgl_ai_config::{Config, ImplementorPool};
-use hgl_ai_proto::{HostRecord, Role, Seat, Tier, TreeRecord};
-use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{Result, Settings, exec::Gh, invalid};
+use hgl_ai_config::{Config, ImplementorPool};
+use hgl_ai_proto::{HostRecord, Role, Seat, SeatRecord, TaskKey, Tier, TreeRecord};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::bot::{self, Comment};
+use crate::exec::{self, Gh};
+use crate::{Result, Settings, invalid, redacted_gh_error, state};
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Recommendation {
     pub seat: Option<Seat>,
     pub reason: &'static str,
+    pub candidates: Vec<Candidate>,
 }
 
-/// Pick in pool order, preferring a tier only when enabled. Duplicate live records fail closed.
-pub fn pick(
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Candidate {
+    pub seat: Seat,
+    pub excluded_by: Option<Exclusion>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Exclusion {
+    ConfiguredExclusion,
+    Sleeping,
+    NoLiveRecord,
+    DuplicateLiveRecords,
+    WrongRole,
+    InTurn,
+    TaskLimit,
+}
+
+struct Availability<'a> {
+    seat: &'a Seat,
+    record: std::result::Result<&'a SeatRecord, Exclusion>,
+    tasks: BTreeMap<&'a TaskKey, Option<&'a str>>,
+}
+
+fn inspect<'a>(
+    pool: &'a ImplementorPool,
+    hosts: &'a [HostRecord],
+    trees: &'a [TreeRecord],
+) -> Vec<Availability<'a>> {
+    pool.seats
+        .iter()
+        .map(|seat| {
+            let record = live_implementor(seat, pool, hosts);
+            let tasks = if record.is_ok() {
+                assigned_tasks(seat, trees)
+            } else {
+                BTreeMap::new()
+            };
+            Availability {
+                seat,
+                record,
+                tasks,
+            }
+        })
+        .collect()
+}
+
+fn live_implementor<'a>(
+    seat: &Seat,
+    pool: &ImplementorPool,
+    hosts: &'a [HostRecord],
+) -> std::result::Result<&'a SeatRecord, Exclusion> {
+    if pool.exclude.contains(seat) {
+        return Err(Exclusion::ConfiguredExclusion);
+    }
+    if HostRecord::sleeping_seat(hosts, seat) {
+        return Err(Exclusion::Sleeping);
+    }
+    let mut records = hosts
+        .iter()
+        .flat_map(|h| &h.seats)
+        .filter(|s| &s.seat == seat);
+    let record = records.next().ok_or(Exclusion::NoLiveRecord)?;
+    if records.next().is_some() {
+        return Err(Exclusion::DuplicateLiveRecords);
+    }
+    if record.role != Role::Implementor {
+        return Err(Exclusion::WrongRole);
+    }
+    if record.turn.is_some() {
+        return Err(Exclusion::InTurn);
+    }
+    Ok(record)
+}
+
+fn assigned_tasks<'a>(
+    seat: &Seat,
+    trees: &'a [TreeRecord],
+) -> BTreeMap<&'a TaskKey, Option<&'a str>> {
+    let tasks: BTreeSet<_> = trees
+        .iter()
+        .filter(|tree| &tree.seat == seat && !tree.review)
+        .map(|tree| &tree.task)
+        .collect();
+    tasks
+        .into_iter()
+        .filter_map(|task| {
+            let current = state::current_trees(trees, &task.repo, task.issue);
+            let mut owned = current.into_iter().filter(|t| &t.seat == seat);
+            let branch = owned.next()?.branch.as_deref();
+            Some((
+                task,
+                branch.filter(|b| owned.all(|t| t.branch.as_deref() == Some(b))),
+            ))
+        })
+        .collect()
+}
+
+type Waiting<'a> = BTreeSet<(&'a str, &'a str)>;
+
+/// Pick in pool order, preferring a tier only when enabled.
+fn pick(
     labels: &[String],
-    hosts: &[HostRecord],
-    trees: &[TreeRecord],
+    availability: &[Availability<'_>],
+    waiting: &Waiting<'_>,
     cfg: &Config,
 ) -> Recommendation {
-    let pool: &ImplementorPool = &cfg.github.implementor_pool;
+    let pool = &cfg.github.implementor_pool;
     let complex = labels.iter().any(|l| {
         l.eq_ignore_ascii_case("complex")
             || l.eq_ignore_ascii_case("tier-3")
@@ -30,57 +136,169 @@ pub fn pick(
     } else {
         Tier::Balanced
     });
-    let eligible = |seat: &&Seat| {
-        if HostRecord::sleeping_seat(hosts, seat)
-            || pool.exclude.contains(seat)
-            || trees.iter().any(|t| &t.seat == *seat)
-        {
-            return false;
-        }
-        let mut records = hosts
-            .iter()
-            .flat_map(|h| &h.seats)
-            .filter(|s| &s.seat == *seat);
-        let Some(record) = records.next() else {
-            return false;
-        };
-        records.next().is_none() && record.role == Role::Implementor && record.turn.is_none()
-    };
-    let candidates: Vec<_> = pool.seats.iter().filter(eligible).collect();
+    let mut eligible = Vec::new();
+    let candidates = availability
+        .iter()
+        .map(|candidate| {
+            let excluded_by = match candidate.record {
+                Err(reason) => Some(reason),
+                Ok(record) => {
+                    let active = candidate
+                        .tasks
+                        .iter()
+                        .filter(|(task, branch)| {
+                            pool.count_in_review
+                                || branch
+                                    .is_none_or(|b| !waiting.contains(&(task.repo.as_str(), b)))
+                        })
+                        .count();
+                    if active < pool.max_active {
+                        eligible.push(record);
+                        None
+                    } else {
+                        Some(Exclusion::TaskLimit)
+                    }
+                }
+            };
+            Candidate {
+                seat: candidate.seat.clone(),
+                excluded_by,
+            }
+        })
+        .collect();
     let preferred = preference.and_then(|tier| {
-        candidates.iter().copied().find(|seat| {
-            hosts
-                .iter()
-                .flat_map(|h| &h.seats)
-                .find(|s| &s.seat == *seat)
-                .is_some_and(|s| {
-                    let aliases = match tier {
-                        Tier::Balanced => &pool.balanced_models,
-                        Tier::Frontier => &pool.frontier_models,
-                        Tier::Fast => return false,
-                    };
-                    aliases.contains(&s.model)
-                        || cfg
-                            .models
-                            .get(&s.family)
-                            .is_some_and(|models| models.get(tier) == s.model)
-                })
+        eligible.iter().copied().find(|record| {
+            let aliases = match tier {
+                Tier::Balanced => &pool.balanced_models,
+                Tier::Frontier => &pool.frontier_models,
+                Tier::Fast => return false,
+            };
+            aliases.contains(&record.model)
+                || cfg
+                    .models
+                    .get(&record.family)
+                    .is_some_and(|models| models.get(tier) == record.model)
         })
     });
-    let (seat, reason) = match (preferred, candidates.first(), preference) {
-        (Some(seat), _, Some(Tier::Balanced)) => (Some(seat.clone()), "preferred balanced tier"),
-        (Some(seat), _, Some(Tier::Frontier)) => (Some(seat.clone()), "preferred frontier tier"),
-        (_, Some(seat), Some(_)) => (
-            Some((*seat).clone()),
+    let (record, reason) = match (preferred, eligible.first().copied(), preference) {
+        (Some(record), _, Some(Tier::Balanced)) => (Some(record), "preferred balanced tier"),
+        (Some(record), _, Some(Tier::Frontier)) => (Some(record), "preferred frontier tier"),
+        (_, Some(record), Some(_)) => (
+            Some(record),
             "preferred tier unavailable; first eligible free seat",
         ),
-        (_, Some(seat), None) => (
-            Some((*seat).clone()),
+        (_, Some(record), None) => (
+            Some(record),
             "preference disabled; first eligible free seat",
         ),
         _ => (None, "no eligible free seat"),
     };
-    Recommendation { seat, reason }
+    Recommendation {
+        seat: record.map(|record| record.seat.clone()),
+        reason,
+        candidates,
+    }
+}
+
+async fn list(gh: &impl Gh, path: &str) -> Result<Vec<Value>> {
+    const ERROR: &str = "could not read pull requests or review comments for the worker picker";
+    let raw = gh
+        .read_bounded(path, true, 16 << 20)
+        .await
+        .map_err(redacted_gh_error(ERROR))?;
+    let pages = exec::parse_stream("worker picker", &raw).map_err(|_| invalid(ERROR))?;
+    if pages.is_empty() || pages.iter().any(|page| !page.is_array()) {
+        return Err(invalid(ERROR));
+    }
+    Ok(exec::flatten(pages))
+}
+
+fn matches_branch(pr: &Value, full: &str, branch: &str) -> bool {
+    pr["state"] == "open"
+        && pr["draft"] == false
+        && pr["head"]["ref"] == branch
+        && pr["head"]["repo"]["full_name"]
+            .as_str()
+            .is_some_and(|r| r.eq_ignore_ascii_case(full))
+}
+
+async fn head_still_open(
+    gh: &impl Gh,
+    full: &str,
+    number: u64,
+    branch: &str,
+    head: &str,
+) -> Result<bool> {
+    const ERROR: &str = "could not confirm the open pull request for the worker picker";
+    let raw = gh
+        .read_bounded(&format!("repos/{full}/pulls/{number}"), false, 1 << 20)
+        .await
+        .map_err(redacted_gh_error(ERROR))?;
+    let pr: Value = serde_json::from_str(&raw).map_err(|_| invalid(ERROR))?;
+    Ok(matches_branch(&pr, full, branch) && pr["head"]["sha"] == head)
+}
+
+async fn waiting_on_review<'a>(
+    gh: &impl Gh,
+    settings: &Settings,
+    pool: &ImplementorPool,
+    availability: &[Availability<'a>],
+) -> Result<Waiting<'a>> {
+    let mut waiting = Waiting::new();
+    if pool.count_in_review || pool.max_active == 0 {
+        return Ok(waiting);
+    }
+    let mut by_repo = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for candidate in availability
+        .iter()
+        .filter(|c| c.tasks.len() >= pool.max_active)
+    {
+        for (task, branch) in &candidate.tasks {
+            if let Some(branch) = branch.filter(|b| hgl_ai_proto::check_branch(b).is_ok())
+                && settings
+                    .repos
+                    .iter()
+                    .any(|repo| repo.eq_ignore_ascii_case(&task.repo))
+                && hgl_ai_proto::build::check_repo(&task.repo).is_ok()
+            {
+                by_repo.entry(&task.repo).or_default().insert(branch);
+            }
+        }
+    }
+    for (repo, branches) in by_repo {
+        let full = settings.full(repo);
+        let pulls = list(gh, &format!("repos/{full}/pulls?state=open&per_page=100")).await?;
+        for branch in branches {
+            let mut matching = pulls.iter().filter(|pr| matches_branch(pr, &full, branch));
+            let Some(pr) = matching.next() else { continue };
+            if matching.next().is_some() {
+                continue;
+            }
+            let (Some(number), Some(head)) = (pr["number"].as_u64(), pr["head"]["sha"].as_str())
+            else {
+                continue;
+            };
+            if number == 0 || hgl_ai_proto::check_head(head).is_err() {
+                continue;
+            }
+            let comments = list(
+                gh,
+                &format!("repos/{full}/issues/{number}/comments?per_page=100"),
+            )
+            .await?;
+            let trusted: Vec<_> = comments
+                .iter()
+                .map(Comment::from_rest)
+                .filter(|c| bot::is_note_author(&c.author, &settings.note_authors))
+                .collect();
+            if bot::ready_mark(&trusted, head).at.is_some()
+                && head_still_open(gh, &full, number, branch, head).await?
+            {
+                waiting.insert((repo, branch));
+            }
+        }
+    }
+    Ok(waiting)
 }
 
 #[derive(Deserialize)]
@@ -116,7 +334,10 @@ pub async fn recommend(
     }
     let labels = item.labels.into_iter().map(|l| l.name).collect::<Vec<_>>();
     let (hosts, trees) = tokio::try_join!(bus.hosts(), bus.trees())?;
-    Ok(pick(&labels, &hosts, &trees, cfg))
+    let pool = &cfg.github.implementor_pool;
+    let availability = inspect(pool, &hosts, &trees);
+    let waiting = waiting_on_review(gh, settings, pool, &availability).await?;
+    Ok(pick(&labels, &availability, &waiting, cfg))
 }
 
 #[cfg(test)]
@@ -147,8 +368,8 @@ mod tests {
     fn selected(cfg: &Config, hosts: &[HostRecord], labels: &[&str]) -> Recommendation {
         pick(
             &labels.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-            hosts,
-            &[],
+            &inspect(&cfg.github.implementor_pool, hosts, &[]),
+            &Waiting::new(),
             cfg,
         )
     }
@@ -207,20 +428,168 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tree_and_ambiguous_live_records_are_not_available() {
-        let (cfg, mut hosts) = fixtures();
-        let tree: TreeRecord = serde_json::from_value(json!({
-            "host":"test", "seat":"balanced", "task":{"repo":"demo","issue":1},
-            "review":false, "path":"unused", "branch":null, "created_at":"now"
+    fn tree(issue: u64) -> TreeRecord {
+        serde_json::from_value(json!({
+            "host":"test", "seat":"balanced", "task":{"repo":"demo","issue":issue},
+            "review":false, "path":"unused", "branch":format!("work/issue-{issue}"),
+            "created_at":"now", "seq":1
         }))
-        .unwrap();
-        assert_eq!(
-            pick(&[], &hosts, &[tree], &cfg).seat.unwrap().as_str(),
-            "frontier"
+        .unwrap()
+    }
+
+    #[test]
+    fn idle_seat_with_one_active_task_is_free_below_limit() {
+        let (mut cfg, hosts) = fixtures();
+        let first = tree(1);
+        let mut review = tree(2);
+        review.review = true;
+        let mut moved = tree(3);
+        moved.seat = Seat::new("current").unwrap();
+        moved.handoff_seq = Some(2);
+        let mut trees = vec![first.clone(), first, review, tree(3), moved];
+        let recommend = |cfg: &Config, trees: &[TreeRecord]| {
+            pick(
+                &[],
+                &inspect(&cfg.github.implementor_pool, &hosts, trees),
+                &Waiting::new(),
+                cfg,
+            )
+        };
+        assert_eq!(recommend(&cfg, &trees).seat.unwrap().as_str(), "balanced");
+        trees.push(tree(4));
+        assert_eq!(recommend(&cfg, &trees).seat.unwrap().as_str(), "frontier");
+        cfg.github.implementor_pool.max_active = 3;
+        assert_eq!(recommend(&cfg, &trees).seat.unwrap().as_str(), "balanced");
+    }
+
+    #[test]
+    fn json_explains_every_configured_candidate_in_pool_order() {
+        let (mut cfg, mut hosts) = fixtures();
+        let pool = &mut cfg.github.implementor_pool;
+        pool.max_active = 1;
+        pool.seats.push(Seat::new("offline").unwrap());
+        pool.seats.push(Seat::new("duplicate").unwrap());
+        let mut duplicate = hosts[0].seats[0].clone();
+        duplicate.seat = Seat::new("duplicate").unwrap();
+        hosts[0].seats.extend([duplicate.clone(), duplicate]);
+        hosts[0].seats[0].turn = Some(serde_json::from_value(json!({"started_at":"now"})).unwrap());
+        let trees = [tree(1)];
+        let result = pick(
+            &[],
+            &inspect(&cfg.github.implementor_pool, &hosts, &trees),
+            &Waiting::new(),
+            &cfg,
         );
-        hosts.push(hosts[0].clone());
-        assert!(selected(&cfg, &hosts, &[]).seat.is_none());
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            json!({
+                "seat": null,
+                "reason": "no eligible free seat",
+                "candidates": [
+                    {"seat":"frontier", "excluded_by":"in_turn"},
+                    {"seat":"balanced", "excluded_by":"task_limit"},
+                    {"seat":"excluded", "excluded_by":"configured_exclusion"},
+                    {"seat":"reviewer", "excluded_by":"wrong_role"},
+                    {"seat":"offline", "excluded_by":"no_live_record"},
+                    {"seat":"duplicate", "excluded_by":"duplicate_live_records"}
+                ]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn only_standing_trusted_ready_at_snapshot_head_frees_review_load() {
+        use crate::exec::fake::FakeGh;
+
+        let (mut cfg, hosts) = fixtures();
+        cfg.github.owner = "owner".into();
+        cfg.github.repos = vec!["demo".into()];
+        cfg.github.note_authors = vec!["fleet".into()];
+        let settings = Settings::from_config(&cfg).unwrap();
+        let trees = [tree(1)];
+        let head = "1".repeat(40);
+        let pushed = "2".repeat(40);
+        let pull = |sha: &str| {
+            json!({"state":"open", "draft":false, "number":7,
+            "head":{"ref":"work/issue-1", "sha":sha, "repo":{"full_name":"owner/demo"}}})
+        };
+        let ready = |login: &str| {
+            json!({"user":{"login":login},
+            "body":format!("[codex] Ready: demo#7 at {head}"), "created_at":"2026-01-01T00:00:00Z"})
+        };
+        let sendback = json!({"user":{"login":"owner"},
+            "body":"[codex] Sent back", "created_at":"2026-01-02T00:00:00Z"});
+        let pull_path = "repos/owner/demo/pulls?state=open";
+        let comments_path = "repos/owner/demo/issues/7/comments";
+
+        for (listed, current, comments, counts_review, expected, calls) in [
+            (&head, &head, json!([ready("fleet")]), false, "balanced", 3),
+            (&head, &head, json!([ready("fleet")]), true, "frontier", 0),
+            (
+                &head,
+                &head,
+                json!([ready("stranger")]),
+                false,
+                "frontier",
+                2,
+            ),
+            (
+                &head,
+                &head,
+                json!([ready("fleet"), sendback]),
+                false,
+                "frontier",
+                2,
+            ),
+            (
+                &pushed,
+                &pushed,
+                json!([ready("fleet")]),
+                false,
+                "frontier",
+                2,
+            ),
+            (
+                &head,
+                &pushed,
+                json!([ready("fleet")]),
+                false,
+                "frontier",
+                3,
+            ),
+        ] {
+            cfg.github.implementor_pool.max_active = 1;
+            cfg.github.implementor_pool.count_in_review = counts_review;
+            let pool = &cfg.github.implementor_pool;
+            let candidates = inspect(pool, &hosts, &trees);
+            let gh = FakeGh::default()
+                .on(pull_path, &json!([pull(listed)]).to_string())
+                .on(comments_path, &comments.to_string())
+                .on("repos/owner/demo/pulls/7", &pull(current).to_string());
+            let waiting = waiting_on_review(&gh, &settings, pool, &candidates)
+                .await
+                .unwrap();
+            let result = pick(&[], &candidates, &waiting, &cfg);
+            assert_eq!(result.seat.unwrap().as_str(), expected);
+            assert_eq!(gh.calls().len(), calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn review_lookup_errors_omit_response_and_diagnostics() {
+        use crate::exec::fake::FakeGh;
+
+        let gh = FakeGh::default()
+            .fail("/pulls", "\x1b[31m private error and token")
+            .on(
+                "/comments",
+                r#"{"title":"private title","body":"private body"}"#,
+            );
+        for path in ["/pulls", "/comments"] {
+            let error = list(&gh, path).await.unwrap_err().to_string();
+            assert!(error.contains("could not read pull requests or review comments"));
+            assert!(!error.contains("private"));
+        }
     }
 
     #[test]

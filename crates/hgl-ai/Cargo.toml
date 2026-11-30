@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "hgl-ai"
 path = "src/main.rs"
@@ -14,6 +17,7 @@ path = "src/main.rs"
 integration-tests = []
 
 [dependencies]
+hgl-ai-seatbelt.workspace = true
 hgl-ai-proto.workspace = true
 hgl-ai-config.workspace = true
 anyhow.workspace = true

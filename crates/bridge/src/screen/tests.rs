@@ -104,10 +104,12 @@ impl Broker {
 }
 
 fn scripted_bridge(dir: &Path, bus: Bus, fallback: bool) -> Arc<Bridge<Bus>> {
-    let script = dir.join("scripted-claude");
+    let work = dir.join("data/screen");
+    std::fs::create_dir_all(&work).unwrap();
+    let script = work.join("scripted-claude");
     let source = r#"#!/bin/sh
 [ "$BROWSER:$GH_BROWSER:$GH_PROMPT_DISABLED" = /usr/bin/false:/usr/bin/false:1 ] || exit 2
-[ -p /dev/stdin ] && ! (exec </dev/tty) 2>/dev/null || exit 2
+[ -p /dev/fd/0 ] && ! (exec </dev/tty) 2>/dev/null || exit 2
 valid=
 model=
 while [ "$#" -gt 0 ]; do
@@ -173,6 +175,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"```json\n{\"rule\"
         disk: Arc::new(Statvfs),
     };
     let mut opts = Options::from_config(&cfg);
+    opts.scripted_cli_root = Some(work);
     std::fs::create_dir_all(dir.join(".claude")).unwrap();
     std::fs::write(
         dir.join(".claude/.credentials.json"),
@@ -376,7 +379,8 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
         }
     }
 
-    let calls = std::fs::read_to_string(hub._dir.path().join("scripted-claude.calls")).unwrap();
+    let calls =
+        std::fs::read_to_string(hub._dir.path().join("data/screen/scripted-claude.calls")).unwrap();
     assert_eq!(
         calls.lines().count(),
         7,
@@ -393,7 +397,7 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
             .is_none()
     );
     assert_eq!(
-        std::fs::read_to_string(hub._dir.path().join("scripted-claude.calls")).unwrap(),
+        std::fs::read_to_string(hub._dir.path().join("data/screen/scripted-claude.calls")).unwrap(),
         calls
     );
 
@@ -558,7 +562,7 @@ async fn live_screen_recovers_a_dead_lease_and_naks_on_shutdown_or_lease_loss() 
             .await
             .unwrap()
             .seq;
-        let started = hub._dir.path().join("scripted-claude.started");
+        let started = hub._dir.path().join("data/screen/scripted-claude.started");
         tokio::time::timeout(Duration::from_secs(5), async {
             while !started.exists() {
                 assert!(!worker.is_finished());

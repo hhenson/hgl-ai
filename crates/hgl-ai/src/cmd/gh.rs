@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use hgl_ai_bus::Bus;
-use hgl_ai_gh::exec::{GhCli, ReadOnly};
+use hgl_ai_gh::exec::{GhCli, GhLaunch, ReadOnly};
 use hgl_ai_gh::gate::GateBuilds;
 use hgl_ai_gh::gate::{Kind, Opts};
 use hgl_ai_gh::land::{LandOpts, Landing};
@@ -103,6 +103,13 @@ enum Cmd {
     Release {
         #[command(subcommand)]
         cmd: ReleaseCmd,
+    },
+    /// Preview a named release from the active hub configuration.
+    Bump {
+        #[arg(value_name = "REPO[:NAME]")]
+        release: String,
+        #[arg(long)]
+        dry_run: bool,
     },
     /// The Homebrew tap.
     Tap {
@@ -384,6 +391,14 @@ enum PinsCmd {
 
 #[derive(clap::Subcommand)]
 enum ReleaseCmd {
+    /// Validate and import release.toml to the hub.
+    Import {
+        #[arg(value_parser = crate::cmd::repo_arg)]
+        repo: String,
+        file: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Hold the landing lock while every workflow run on SHA finishes; exit 0 when all are green.
     Watch {
         sha: String,
@@ -457,14 +472,21 @@ async fn dry_run_bus(cfg: &hgl_ai_config::Config, unread: &str) -> Option<Bus> {
 
 /// `gh` with the coordinator's token where configured, checked signed in: every command
 /// that uses it reads GitHub, so say so clearly when `gh` cannot.
-pub(crate) async fn gh_client(cfg: &hgl_ai_config::Config) -> anyhow::Result<GhCli> {
-    let gh = configured_gh(cfg)?;
+pub(crate) async fn gh_client(
+    cfg: &hgl_ai_config::Config,
+    launch: GhLaunch,
+) -> anyhow::Result<GhCli> {
+    let gh = configured_gh(cfg, launch)?;
     hgl_ai_gh::exec::check_auth(&gh).await.map_err(lift)?;
     Ok(gh)
 }
 
-pub(super) fn configured_gh(cfg: &hgl_ai_config::Config) -> anyhow::Result<GhCli> {
+pub(super) fn configured_gh(
+    cfg: &hgl_ai_config::Config,
+    launch: GhLaunch,
+) -> anyhow::Result<GhCli> {
     let gh = GhCli {
+        launch,
         merge_token_file: cfg.github.merge_token_file.clone(),
         ..GhCli::default()
     };
@@ -622,7 +644,12 @@ async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {
         s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
     }
     // Preflight precedes GitHub authentication on the landing path.
-    let gh = configured_gh(&cfg)?;
+    let launch = if matches!(cmd, Cmd::ApproveAndMerge { .. }) {
+        GhLaunch::Unattended
+    } else {
+        GhLaunch::Operator
+    };
+    let gh = configured_gh(&cfg, launch)?;
     match cmd {
         Cmd::MergeIfClean(a) => {
             Box::pin(crossing::run(
@@ -682,27 +709,74 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
     let cfg = ctx.load_config()?;
     let s = Settings::from_config(&cfg)?;
+    match args.cmd.as_ref() {
+        Cmd::Bump {
+            release: selection,
+            dry_run,
+        } => {
+            anyhow::ensure!(*dry_run, "use --dry-run to preview a release");
+            let (repo, name) = selection
+                .split_once(':')
+                .map_or((selection.as_str(), None), |(r, n)| (r, Some(n)));
+            let repo = s.repo_name(repo);
+            let bus = Bus::connect(&cfg).await?;
+            let plan = release::plan(&bus, &repo, name).await.map_err(lift)?;
+            if ctx.json {
+                println!("{plan}");
+            } else {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            }
+            return Ok(EXIT_OK);
+        }
+        Cmd::Release {
+            cmd:
+                ReleaseCmd::Import {
+                    repo,
+                    file,
+                    dry_run,
+                },
+        } => {
+            let repo = s.repo_name(repo);
+            let text = super::note::read_bounded(
+                std::fs::File::open(file)?,
+                "release.toml",
+                hgl_ai_bus::MAX_VALUE_BYTES,
+            )?;
+            let bus = Bus::connect(&cfg).await?;
+            let revision = release::import_config(&bus, &repo, &text, *dry_run)
+                .await
+                .map_err(lift)?;
+            let key = release::config_key(&repo);
+            if ctx.json {
+                println!("{}", serde_json::json!({"key":key,"revision":revision}));
+            } else if let Some(revision) = revision {
+                println!("{key} revision {revision}");
+            } else {
+                println!("would import {key}");
+            }
+            return Ok(EXIT_OK);
+        }
+        _ => {}
+    }
     if let Cmd::ReleaseStaleLand { repo, dry_run } = args.cmd.as_ref() {
         return crossing::release_stale(ctx, &cfg, repo, *dry_run).await;
     }
     if let Cmd::ReleaseStaleLocal { dry_run } = args.cmd.as_ref() {
         return crossing::release_local(ctx, &cfg, "hgl-ai", *dry_run).await;
     }
-    let gh = if matches!(args.cmd.as_ref(), Cmd::Bot { .. }) {
-        GhCli::default()
-    } else if matches!(
-        *args.cmd,
-        Cmd::Coord { .. } | Cmd::Train { .. } | Cmd::Batch { .. }
-    ) {
-        // The coordinator can deliver durable alerts even when GitHub auth fails.
-        configured_gh(&cfg)?
-    } else if matches!(*args.cmd, Cmd::Pins { .. }) {
-        // A landing's preflight (the hold, another lander's merged landing) comes before any
-        // GitHub call, `gh auth status` included; refused credentials surface at the first
-        // call after it.
-        configured_gh(&cfg)?
-    } else {
-        gh_client(&cfg).await?
+    let gh = match args.cmd.as_ref() {
+        // Bot requests use the owner's gh login, including when polling the queue.
+        Cmd::Bot { .. } => GhCli {
+            launch: GhLaunch::Operator,
+            ..GhCli::default()
+        },
+        // The coordinator delivers durable alerts even when GitHub auth fails.
+        Cmd::Coord { .. } => configured_gh(&cfg, GhLaunch::Unattended)?,
+        // Landing preflight precedes even `gh auth status`.
+        Cmd::Train { .. } | Cmd::Batch { .. } | Cmd::Pins { .. } => {
+            configured_gh(&cfg, GhLaunch::Operator)?
+        }
+        _ => gh_client(&cfg, GhLaunch::Operator).await?,
     };
     match *args.cmd {
         Cmd::PickWorker { repo, issue, .. } => {
@@ -1082,6 +1156,10 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 Err(NotReady(release::verdict_line(false, &sha)).into())
             }
         }
+        Cmd::Bump { .. }
+        | Cmd::Release {
+            cmd: ReleaseCmd::Import { .. },
+        } => unreachable!("handled before GitHub setup"),
         Cmd::Tap {
             cmd:
                 TapCmd::Release {

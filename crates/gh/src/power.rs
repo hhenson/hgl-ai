@@ -414,7 +414,7 @@ pub(crate) async fn prepare_handoff(
     .map_err(|_| invalid("encoding displaced run"))?;
     // A final summary committed first wins. A stale delivery that read the
     // previous revision must now fail its CAS and see the handoff on retry.
-    bus.build_update(&key, &fenced, revision).await?;
+    bus.build_update_revision(&key, &fenced, revision).await?;
     Ok(Some(movement))
 }
 

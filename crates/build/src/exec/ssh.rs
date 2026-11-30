@@ -854,6 +854,16 @@ pub struct ShellExecutor {
     artifact_limit: u64,
 }
 
+pub fn supported(platform: Platform) -> std::io::Result<()> {
+    if platform == Platform::Macos {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Seatbelt builder-step requires a native macOS builder",
+        ));
+    }
+    Ok(())
+}
+
 pub use ShellExecutor as Ssh;
 
 /// Both targets keep every workspace operation on the far side of the credential boundary.
@@ -1184,11 +1194,18 @@ impl Executor for Ssh {
     }
 
     fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep> {
+        supported(self.platform).map_err(|e| Prep::NotRun(e.to_string()))?;
         self.reachable()?;
         checkout(self, &self.work_dir, c)
     }
 
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
+        if let Err(e) = supported(self.platform) {
+            return StepRun {
+                error: Some(e.to_string()),
+                ..Default::default()
+            };
+        }
         let Target::Ssh(conn) = &self.target else {
             // The outer cap and its log belong to the daemon. The shell that
             // sets recipe variables and changes directory runs as the step user.
@@ -1496,6 +1513,7 @@ impl Executor for Ssh {
     }
 
     fn shell(&self, ws: &Workspace, env: &[(String, String)]) -> std::io::Result<i32> {
+        supported(self.platform)?;
         let mut c = self.command(true);
         c.arg(self.dialect.interactive(&ws.src, env));
         Ok(c.status()?.code().unwrap_or(1))

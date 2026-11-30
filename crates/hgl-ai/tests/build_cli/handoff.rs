@@ -263,8 +263,9 @@ async fn late_verdict_after_return_to_the_same_builder_cannot_judge_or_skip_the_
     let summary = store::parse_receipt(&reply.note, &job.id).unwrap();
     assert_eq!(summary.status, BuildStatus::Pass, "{:?}", summary.reason);
     assert_eq!(summary.steps.len(), 1);
+    let tree = git(&seed, &["rev-parse", "HEAD^{tree}"]);
     let pass = format!(
-        "{} {} pass {} lab1 r{rev}@{third}",
+        "{} {} pass {} lab1 r{rev}@{third} tree={tree}",
         job.head, job.head, job.id
     );
     assert_eq!(gate().await.unwrap(), VerdictState::Pass(pass.clone()));

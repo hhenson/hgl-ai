@@ -1,0 +1,8 @@
+; Part 3 of 4, fetch steps: loopback as in net-local.sb, and the outside world
+; only through the egress proxy on PROXY_PORT, which holds the host allowlist.
+; SBPL address filters accept only "*" or "localhost" as the host, so an
+; allowlist of registries cannot be written here.
+(allow network-bind (local ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))
+(deny network-outbound (remote tcp "localhost:22"))

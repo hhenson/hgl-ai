@@ -300,18 +300,19 @@ pub struct Bus {
     /// Woken on each violation, so a refused publish fails at once.
     denied_tick: Arc<tokio::sync::Notify>,
     scoped_api: OnceCell<&'static str>,
-    state: OnceCell<kv::Store>,
-    verdicts: OnceCell<kv::Store>,
-    hosts: OnceCell<kv::Store>,
-    trees: OnceCell<kv::Store>,
-    locks: OnceCell<kv::Store>,
-    ended: OnceCell<kv::Store>,
-    threads: OnceCell<kv::Store>,
-    metrics: OnceCell<kv::Store>,
-    console: OnceCell<kv::Store>,
-    slack: OnceCell<kv::Store>,
-    usage: OnceCell<kv::Store>,
-    build: OnceCell<kv::Store>,
+    // Allocate each store on first use. Futures that own a Bus carry all twelve cells.
+    state: OnceCell<Box<kv::Store>>,
+    verdicts: OnceCell<Box<kv::Store>>,
+    hosts: OnceCell<Box<kv::Store>>,
+    trees: OnceCell<Box<kv::Store>>,
+    locks: OnceCell<Box<kv::Store>>,
+    ended: OnceCell<Box<kv::Store>>,
+    threads: OnceCell<Box<kv::Store>>,
+    metrics: OnceCell<Box<kv::Store>>,
+    console: OnceCell<Box<kv::Store>>,
+    slack: OnceCell<Box<kv::Store>>,
+    usage: OnceCell<Box<kv::Store>>,
+    build: OnceCell<Box<kv::Store>>,
     /// The id of the server [`Bus::fence_check`] last passed on; a fenced write is made
     /// only while the connection is on it (a reconnect may land on another server).
     fence_checked: Mutex<Option<String>>,
@@ -730,7 +731,7 @@ impl Bus {
 
     async fn store<'a>(
         &self,
-        cell: &'a OnceCell<kv::Store>,
+        cell: &'a OnceCell<Box<kv::Store>>,
         bucket: &str,
     ) -> Result<&'a kv::Store> {
         cell.get_or_try_init(|| async {
@@ -740,12 +741,14 @@ impl Bus {
                     self.js
                         .get_key_value(bucket)
                         .await
+                        .map(Box::new)
                         .map_err(|e| missing(&format!("bucket {bucket}"), e))
                 },
             )
             .await
         })
         .await
+        .map(Box::as_ref)
     }
 }
 
