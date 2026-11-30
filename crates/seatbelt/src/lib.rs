@@ -53,6 +53,68 @@ pub fn service_home() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("service HOME is missing"))
 }
 
+/// Root at the login window is never an interactive console login.
+fn console_owner() -> io::Result<Option<u32>> {
+    use std::os::unix::fs::MetadataExt;
+    let console = fs::metadata("/dev/console")?.uid();
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    classify_console_user(unsafe { libc::geteuid() }, console)
+}
+
+fn classify_console_user(effective_uid: u32, console_uid: u32) -> io::Result<Option<u32>> {
+    if effective_uid == 0 {
+        return Err(io::Error::other(
+            "macOS build and seat roles cannot run as root",
+        ));
+    }
+    Ok((effective_uid == console_uid).then_some(effective_uid))
+}
+
+/// A configured service account remains a service account even if someone
+/// logs it in at the console. A developer machine may have neither daemon.
+pub fn is_console_developer() -> io::Result<bool> {
+    eligible_console_user(console_owner()?, |role| {
+        let plist = format!("/Library/LaunchDaemons/io.github.hhenson.hgl-ai.{role}.plist");
+        match fs::symlink_metadata(&plist) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            metadata => {
+                metadata?;
+            }
+        }
+        let account = Command::new("/usr/bin/plutil")
+            .args(["-extract", "UserName", "raw", "-o", "-", &plist])
+            .output()?;
+        let name = std::str::from_utf8(&account.stdout).unwrap_or("").trim();
+        if !account.status.success() || name.is_empty() || name.starts_with('-') {
+            return Err(io::Error::other("cannot determine macOS daemon account"));
+        }
+        let id = Command::new("/usr/bin/id").args(["-u", name]).output()?;
+        if id.status.success()
+            && let Some(uid) = std::str::from_utf8(&id.stdout)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+        {
+            return Ok(Some(uid));
+        }
+        Err(io::Error::other("cannot determine macOS daemon UID"))
+    })
+}
+
+fn eligible_console_user(
+    console_owner: Option<u32>,
+    mut role_uid: impl FnMut(&str) -> io::Result<Option<u32>>,
+) -> io::Result<bool> {
+    let Some(uid) = console_owner else {
+        return Ok(false);
+    };
+    for role in ["bridge", "builder"] {
+        if role_uid(role)? == Some(uid) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn escape_ere(path: &str) -> String {
     let mut literal = String::new();
     for c in path.chars() {
@@ -124,18 +186,10 @@ impl Launch {
         scratch_parent: &Path,
         cli_state: Option<&Path>,
     ) -> io::Result<Self> {
-        if mode == Mode::MultiUser {
-            use std::os::unix::fs::MetadataExt;
-            // At boot the console can belong to root. Either way the dedicated
-            // daemon UID must differ. #412 selects a separate policy for login jobs.
-            let console = fs::metadata("/dev/console")?.uid();
-            // SAFETY: geteuid takes no arguments and cannot fail.
-            let uid = unsafe { libc::geteuid() };
-            if uid == 0 || uid == console {
-                return Err(io::Error::other(
-                    "multi-user Seatbelt requires a dedicated service account",
-                ));
-            }
+        if mode == Mode::MultiUser && console_owner()?.is_some() {
+            return Err(io::Error::other(
+                "multi-user Seatbelt requires a dedicated service account",
+            ));
         }
         Self::prepare(
             role,
@@ -468,6 +522,29 @@ mod tests {
             root,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn only_a_non_root_console_owner_is_a_login_user() {
+        assert_eq!(classify_console_user(501, 501).unwrap(), Some(501));
+        assert_eq!(classify_console_user(502, 501).unwrap(), None);
+        assert_eq!(classify_console_user(502, 0).unwrap(), None);
+        assert!(classify_console_user(0, 0).is_err());
+        assert!(classify_console_user(0, 501).is_err());
+    }
+
+    #[test]
+    fn console_login_does_not_exempt_either_registered_service_account() {
+        let roles = |role: &str| Ok(Some(if role == "bridge" { 502 } else { 503 }));
+        for uid in [502, 503] {
+            assert!(!eligible_console_user(Some(uid), roles).unwrap());
+        }
+        assert!(eligible_console_user(Some(501), roles).unwrap());
+        assert!(eligible_console_user(Some(501), |_| Ok(None)).unwrap());
+        assert!(!eligible_console_user(None, |_| panic!("not the console user")).unwrap());
+        assert!(
+            eligible_console_user(Some(501), |_| Err(io::Error::other("unreadable role"))).is_err()
+        );
     }
 
     #[test]

@@ -133,6 +133,37 @@ impl Local {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MacStepMode {
+    MultiUser,
+    Inherited,
+    ConsoleUser,
+}
+
+impl MacStepMode {
+    fn select(
+        needs_profile: bool,
+        foreground: bool,
+        is_console_developer: impl FnOnce() -> std::io::Result<bool>,
+    ) -> std::io::Result<Self> {
+        if !needs_profile {
+            return Ok(Self::Inherited);
+        }
+        if foreground && is_console_developer()? {
+            return Ok(Self::ConsoleUser);
+        }
+        Ok(Self::MultiUser)
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::MultiUser => "multi-user builder-step profile",
+            Self::Inherited => "inherited Seatbelt profile",
+            Self::ConsoleUser => "unconfined console-user foreground build",
+        }
+    }
+}
+
 /// Recipe variables are passed after env -i, never to sandbox-exec or its loader.
 fn step_environment(
     cmd: &mut Command,
@@ -379,15 +410,28 @@ impl Executor for Local {
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
             .with_address_limit(step.address_limit);
+        if self.platform != Platform::Macos {
+            return run_capped(&cmd, spec, log, cancel);
+        }
+
+        let foreground = ws.job.is_none() && !self.require_seatbelt;
         hgl_ai_seatbelt::needs_profile(self.require_seatbelt)
-            .and_then(|required| {
-                if required {
-                    self.profiled_step(ws, step, log, cancel, spec)
-                } else if self.platform == Platform::Macos {
-                    let cmd = inherited_step(step, &Path::new(&ws.src).join(&step.cwd))?;
-                    Ok(run_capped(&cmd, spec, log, cancel))
-                } else {
-                    Ok(run_capped(&cmd, spec, log, cancel))
+            .and_then(|needs_profile| {
+                MacStepMode::select(
+                    needs_profile,
+                    foreground,
+                    hgl_ai_seatbelt::is_console_developer,
+                )
+            })
+            .and_then(|mode| {
+                tracing::info!(mode = mode.label(), "macOS local build step");
+                match mode {
+                    MacStepMode::MultiUser => self.profiled_step(ws, step, log, cancel, spec),
+                    MacStepMode::Inherited => {
+                        let cmd = inherited_step(step, &Path::new(&ws.src).join(&step.cwd))?;
+                        Ok(run_capped(&cmd, spec, log, cancel))
+                    }
+                    MacStepMode::ConsoleUser => Ok(run_capped(&cmd, spec, log, cancel)),
                 }
             })
             .unwrap_or_else(|e| StepRun {
@@ -612,6 +656,35 @@ pub fn free_gb(p: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn console_foreground_keeps_host_execution_and_service_steps_require_the_profile() {
+        assert_eq!(
+            MacStepMode::select(true, true, || Ok(true)).unwrap(),
+            MacStepMode::ConsoleUser
+        );
+        assert_eq!(
+            MacStepMode::select(true, true, || Ok(false)).unwrap(),
+            MacStepMode::MultiUser
+        );
+        assert_eq!(
+            MacStepMode::select(true, false, || panic!("daemon job")).unwrap(),
+            MacStepMode::MultiUser
+        );
+        assert_eq!(
+            MacStepMode::select(false, true, || panic!(
+                "confined seat cannot stat the console"
+            ))
+            .unwrap(),
+            MacStepMode::Inherited
+        );
+        assert!(
+            MacStepMode::select(true, true, || Err(std::io::Error::other(
+                "unknown console owner"
+            )))
+            .is_err()
+        );
+    }
+
     #[test]
     fn confined_steps_drop_credentials_and_preserve_explicit_environment() {
         let dir = tempfile::tempdir().unwrap();

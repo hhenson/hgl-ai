@@ -423,8 +423,11 @@ Both services keep their process watchdog outside the profile. Each child
 gets a temporary home and scratch directory. Seat turns receive their runtime's
 login environment and read-only access to the configured GitHub token file.
 A foreground build started by a confined seat inherits its profile and retains
-the recipe's resource limits. Both foreground and daemon steps start with a
-clean environment containing the recipe variables and tool paths. Prime the
+the recipe's resource limits. A confined step starts with a clean environment
+containing recipe variables and tool paths. An unconfined foreground build by
+the logged-in console owner uses the owner's normal shell environment and the
+recipe's resource limits. Other unconfined callers require the multi-user
+profile. Set `HGL_AI_LOG=info` to log the selected macOS step mode. Prime the
 builder account's `~/.cache/hgl-ai/seatbelt-builder/cargo` and `npm` caches
 for offline builds. SSH-only macOS builders require a native builder installation.
 
