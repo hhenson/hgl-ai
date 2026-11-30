@@ -112,6 +112,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `status.json` and `summary.json`; `hgl-ai build log ID STEP --bytes A-B` prints a range.
   On the build host it also finds retained logs in other task directories under the
   configured work root. Use `--log-dir` for logs saved elsewhere.
+  The JSON summary and build receipt include `tree`, the 40-hex root tree ID of
+  `checkout_sha` after any merge and before the steps run. For dirty local builds,
+  it identifies the committed tree. Older summaries and runs without a checkout
+  may omit it.
   Shared summaries omit host-local log paths; local status files retain them.
   Exit status 0 pass, 1 fail, 3 not run. Build ids are `YYYYMMDD-HHMMSS-xxxxxx` (UTC).
   To review a proposed step before changing the gate, an admin inspects its commands
@@ -187,7 +191,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `HGL_STATE` (`docs/protocol.md` §8): the key of exactly what it judges, the head, the `main` commit and the recipe revision.
     It writes `running` once checked out, bounded by `until` (its steps' time limits and
     15 minutes). Then it writes `pass`, `fail` (the failing step) or `not-run` (why), with
-    the build id, its label and `r<rev>`, before the final `run.<id>`. The gate and
+    the build id, its label and `r<rev>`, before the final `run.<id>`. On `pass` and
+    `fail`, `tree=<40 hex>` follows the recipe revision when the builder recorded it. The gate and
     `build gate` prefer a final verdict in the new bucket, then a final legacy verdict.
     Otherwise they use the newest matching non-final copy by the hub's write time.
     Provision the new bucket and updated hub permissions before deploying these readers

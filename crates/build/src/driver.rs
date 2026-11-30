@@ -55,6 +55,7 @@ pub struct Options {
 pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStatus) -> Summary {
     Summary {
         checkout_sha: None,
+        tree: None,
         v: BUILD_VERSION,
         id: meta.id.clone(),
         repo: meta.repo.clone(),
@@ -132,21 +133,36 @@ pub fn drive(
     let started = Instant::now();
     let log_dir = opts.log_dir.as_path();
     let mut s = start(meta, exec, log_dir, BuildStatus::Running);
-    s.checkout_sha = if meta.base.is_some() {
-        match exec.git(&ws.src, &["rev-parse", "--verify", "HEAD^{commit}"]) {
-            Ok(out) if out.ok && hgl_ai_proto::check_head(out.stdout.trim()).is_ok() => {
-                Some(out.stdout.trim().to_owned())
-            }
-            result => {
-                return Driven {
-                    summary: not_run(s, "could not identify the prepared checkout"),
-                    unreachable: matches!(result, Err(crate::exec::HostError::Unreachable(_))),
-                };
-            }
-        }
-    } else {
-        meta.head.clone()
-    };
+    if meta.head.is_some() || meta.base.is_some() {
+        // Read both ids from one commit before any recipe step can change the checkout.
+        let result = exec.git(
+            &ws.src,
+            &[
+                "show",
+                "-s",
+                "--no-show-signature",
+                "--format=%H %T",
+                "HEAD",
+                "--",
+            ],
+        );
+        let ids = result
+            .as_ref()
+            .ok()
+            .filter(|out| out.ok)
+            .and_then(|out| out.stdout.trim().split_once(' '))
+            .filter(|(sha, tree)| {
+                hgl_ai_proto::check_head(sha).is_ok() && hgl_ai_proto::check_head(tree).is_ok()
+            });
+        let Some((sha, tree)) = ids else {
+            return Driven {
+                summary: not_run(s, "could not identify the prepared checkout"),
+                unreachable: matches!(result, Err(crate::exec::HostError::Unreachable(_))),
+            };
+        };
+        s.checkout_sha = Some(sha.to_owned());
+        s.tree = Some(tree.to_owned());
+    }
     let platform = exec.platform();
     let plan = match recipe.plan(platform, opts.only.as_deref()) {
         Ok(p) if p.is_empty() => {
