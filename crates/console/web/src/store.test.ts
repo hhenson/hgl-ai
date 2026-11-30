@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Transaction } from "./diff";
 import { Store } from "./store";
 import { TABLES } from "./tables";
@@ -41,7 +41,7 @@ describe("Store", () => {
     ]);
     expect(seen.prs[0].add.map((r) => r.id)).toEqual(["alpha#12"]);
     expect(s.getMeta().counts).toEqual({ tasks: 1, prs: 1, queue: 0 });
-    expect(s.getMeta().notes.prs).toBe("Read 5m ago (2026-11-28 09:55 UTC).");
+    expect(s.getMeta().notes.prs.readAt).toBe(Date.UTC(2026, 10, 28, 9, 55));
 
     // One value changes: only the rows it changes move, in that table only.
     s.put("HGL_STATE", "prs", "# read 20261128T095500Z\nalpha\t12\t2222\topen\tclean\t0\tpass\tx\nalpha\t14\t4444\tdraft\tnone\t0\tnone\tx\n");
@@ -146,7 +146,7 @@ describe("Store", () => {
       merge: "0123abcd", merge_url: "https://github.com/o/alpha/commit/0123abcd",
     });
     expect(s.rows("queue")[0]).toMatchObject({ issue: "alpha #9", issue_url: "https://github.com/o/alpha/issues/9", class: "ready", title: "Nine" });
-    expect(s.getMeta().notes.queue).toContain("within each, beta first, then the other repositories; then oldest first");
+    expect(s.getMeta().notes.queue.prefix).toContain("within each, beta first, then the other repositories; then oldest first");
     expect(s.openByRepo().size).toBe(0);
     expect(s.githubOwner()).toBe("o");
   });
@@ -204,6 +204,25 @@ describe("Store", () => {
 });
 
 describe("timestamps", () => {
+  it("shows relative grid times with local and UTC values on hover", async () => {
+    const { columnDefs } = await import("./Grid");
+    const table = TABLES.find((t) => t.id === "landings")!;
+    const stamp = columnDefs(table, [], "Asia/Dubai").find((c) => c.field === "when")!;
+    const format = stamp.valueFormatter;
+    if (typeof format !== "function") throw new Error("missing stamp formatter");
+    const tooltip = stamp.tooltipValueGetter!;
+    const cell = { value: "20261128T095950Z" };
+    const clock = vi.spyOn(Date, "now").mockReturnValue(NOW);
+    try {
+      expect(format(cell as Parameters<typeof format>[0])).toBe("just now");
+      clock.mockReturnValue(NOW + 60_000);
+      expect(format(cell as Parameters<typeof format>[0])).toBe("1m ago");
+      expect(tooltip(cell as Parameters<typeof tooltip>[0])).toBe("2026-11-28 13:59 +04:00 (2026-11-28T09:59:50.000Z)");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("sort to the second, and a tie by the log's order", async () => {
     const { byStamp } = await import("./Grid");
     // Two landings in one minute: the later second is the newer.
