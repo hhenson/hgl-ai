@@ -36,8 +36,10 @@
 (deny mach-priv-task-port)
 (deny process-info-codesignature (target others))
 ; libproc lists every process of the uid, and common.sb's allowances did not
-; stop it (hgl-ai#421). Hide processes outside the sandbox; self, children and
-; the parent stay visible, which the cap watchdog needs. Both rules, in this
-; order: the allow must follow the deny.
-(deny process-info* (target others))
+; stop it (hgl-ai#421). Hide processes outside the sandbox: self and children
+; (same sandbox) stay visible, which the cap watchdog needs; the parent outside
+; does not. Unfiltered deny, then the allow: `(deny ... (target others))`
+; hides only other users' processes (pid 1), not the owner's own outside the
+; sandbox (checked on macOS 27.2, hgl-ai#404).
+(deny process-info*)
 (allow process-info* (target same-sandbox))
