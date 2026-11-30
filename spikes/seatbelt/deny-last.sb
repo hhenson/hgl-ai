@@ -40,6 +40,9 @@
 ; (same sandbox) stay visible, which the cap watchdog needs; the parent outside
 ; does not. Unfiltered deny, then the allow: `(deny ... (target others))`
 ; hides only other users' processes (pid 1), not the owner's own outside the
-; sandbox (checked on macOS 27.2, hgl-ai#404).
+; sandbox (checked on macOS 27.2, hgl-ai#404). listpids gives pid numbers
+; only, and without it proc_listallpids returns nothing, not even self: the
+; cap watchdog then sees no children (hgl-ai#421's cap tests fail).
 (deny process-info*)
 (allow process-info* (target same-sandbox))
+(allow process-info-listpids)
