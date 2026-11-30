@@ -1,6 +1,6 @@
 //! `gh land REPO PR HEAD`: one landing at a time per repository, on any host (the landing
-//! lock, a hub lease: [`crate::lock`]). The gate runs until it merges or refuses for good: it
-//! is tried again while it waits for checks, a review or an update. After the merge, still
+//! lock, a hub lease: [`crate::lock`]). Delegated attempts return the first gate deferral.
+//! Direct attempts retry while they wait for checks, a review or an update. After the merge, still
 //! under the lock: `landed.log` and `main` (docs/protocol.md §8), the `landed` notes (to the
 //! author's seat and to `all`; the bridges remove the task's worktrees on them), one GitHub
 //! comment for the note (PROTO-1). Then, without it, the wrapper's pins when the repository
@@ -72,6 +72,19 @@ impl Default for LandOpts {
     }
 }
 
+impl LandOpts {
+    /// A delegated attempt reports the first deferral. Its process deadline still
+    /// bounds active work and cleanup, independently of gate retries.
+    fn retry_deadline(&self) -> Instant {
+        let now = Instant::now();
+        if self.gate.pinned_main.is_some() {
+            now
+        } else {
+            now + self.timeout
+        }
+    }
+}
+
 /// What a landing did.
 #[derive(Debug, Clone)]
 pub struct Landing {
@@ -80,14 +93,44 @@ pub struct Landing {
     pub after: Vec<String>,
 }
 
-/// Wait on the shared table until it says the pull request can land, before any GitHub
-/// call (the shell `land-when-ready`). `Some` is a decision without GitHub: the bot's limit.
+/// A single terminal-safe diagnostic. Redact before truncation to avoid printing a
+/// prefix of a credential at the boundary.
+pub fn status_line(text: &str) -> String {
+    crate::precheck::redact(text)
+        .chars()
+        .map(|c| if c.is_ascii_graphic() { c } else { ' ' })
+        .take(512)
+        .collect()
+}
+
+/// Report a slow delegated read once, while continuing the original future.
+pub(crate) fn report_wait<F: Future>(
+    work: F,
+    delegated: bool,
+    stage: impl std::fmt::Debug,
+) -> impl Future<Output = F::Output> {
+    // Keep the fenced gate future off the caller's stack, including while it
+    // races the status timer.
+    let mut work = Box::pin(work);
+    async move {
+        if delegated {
+            tokio::select! {
+                result = &mut work => return result,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => eprintln!("landing helper waiting for {stage:?}"),
+            }
+        }
+        work.await
+    }
+}
+
+/// Consult the shared table before running the gate. A bot limit or a delegated
+/// deferral supplies the outcome directly.
 async fn wait_for_table(
     bus: &Bus,
     repo: &str,
     number: u64,
     head: &str,
-    triaged: bool,
+    opts: &gate::Opts,
     deadline: Instant,
 ) -> Result<Option<Outcome>> {
     let mut shown = String::new();
@@ -98,7 +141,7 @@ async fn wait_for_table(
             repo,
             number,
             head,
-            triaged,
+            opts.triaged,
             chrono::Utc::now(),
         ) {
             TableWord::Ask(_) => return Ok(None),
@@ -106,6 +149,14 @@ async fn wait_for_table(
                 let line =
                     format!("{repo} #{number}: the review bot reports its usage limit BOTLIMIT");
                 return Ok(Some(Outcome::new(Kind::BotLimit, line, false, head)));
+            }
+            TableWord::NotYet(why) if opts.pinned_main.is_some() => {
+                return Ok(Some(Outcome::new(
+                    Kind::Wait,
+                    format!("{repo} #{number}: the table reports {why} WAIT"),
+                    true,
+                    head,
+                )));
             }
             TableWord::NotYet(why) => {
                 if Instant::now() + TABLE_POLL >= deadline {
@@ -137,7 +188,7 @@ async fn wait_for_hold(bus: &Bus, deadline: Instant) -> Result<Option<String>> {
         if Instant::now() >= deadline {
             return Ok(Some(h.value.trim().to_string()));
         }
-        eprintln!("hold until {}: waiting", h.value.trim());
+        eprintln!("hold until {}: waiting", status_line(h.value.trim()));
         tokio::time::sleep(
             Duration::from_secs(60).min(deadline.saturating_duration_since(Instant::now())),
         )
@@ -296,8 +347,8 @@ async fn land_locked<G: Gh>(
 ) -> Result<(Landing, String)> {
     // Every GitHub call under the lock, reads included, after the lease and hold check.
     let gh = &Checked::new(gh, Guard::new(Some(bus), Some(lock)));
-    let deadline = Instant::now() + o.timeout;
-    let gate_opts = with_deadline(s, repo, o, deadline);
+    let deadline = o.retry_deadline();
+    let gate_opts = gate_options(s, repo, o);
     let mut updating_head: Option<String> = None;
     let mut table_read = false;
     let mut shown = String::new();
@@ -328,7 +379,6 @@ async fn land_locked<G: Gh>(
             Err(e) => return failed_read(seen.as_ref(), e),
         };
         if let Some(until) = hold {
-            let hold = format!("hold still active at the deadline (hold until {until})");
             if let Some(seen) = &seen {
                 let e = Error::Held {
                     until,
@@ -338,7 +388,13 @@ async fn land_locked<G: Gh>(
             }
             let outcome = Outcome::new(
                 Kind::Hold,
-                format!("{repo} #{number}: {hold} HOLD"),
+                if gate_opts.pinned_main.is_some() {
+                    format!("{repo} #{number}: hold active ({until}) HOLD")
+                } else {
+                    format!(
+                        "{repo} #{number}: hold still active at the deadline (hold until {until}) HOLD"
+                    )
+                },
                 false,
                 head,
             )
@@ -358,7 +414,12 @@ async fn land_locked<G: Gh>(
         }
         // Read point 1, each attempt: what GitHub and the hub say together. The gate decides
         // on this pull request read, the one the verdict was MERGE on.
-        let a = landing::assess(gh, s, Some(bus), repo, number, head).await;
+        let a = report_wait(
+            landing::assess(gh, s, Some(bus), repo, number, head),
+            gate_opts.pinned_main.is_some(),
+            "pull request and landing record",
+        )
+        .await;
         let verdict = resolved(bus, repo, number, o.gate.by, head, a, lock).await;
         let pr = match verdict {
             Verdict::Confirmed(m, found) => {
@@ -371,7 +432,10 @@ async fn land_locked<G: Gh>(
             // The hold began during the read: waited for at the top, the read made again.
             Verdict::Unread(Error::Held { .. }) => continue,
             Verdict::Unread(Error::RateLimited(m)) if Instant::now() + o.interval < deadline => {
-                eprintln!("{repo} #{number}: GitHub rate limit ({m}); trying again");
+                eprintln!(
+                    "{repo} #{number}: GitHub rate limit ({}); trying again",
+                    status_line(&m)
+                );
                 tokio::time::sleep(o.interval).await;
                 continue;
             }
@@ -388,7 +452,7 @@ async fn land_locked<G: Gh>(
                     break out;
                 }
                 if out.line != shown {
-                    eprintln!("{}", out.line);
+                    eprintln!("{}", status_line(&out.line));
                     shown = out.line.clone();
                 }
                 seen = out.waiting_after_merge.then_some(out);
@@ -399,7 +463,7 @@ async fn land_locked<G: Gh>(
         if !table_read {
             table_read = true;
             if let Some(outcome) =
-                wait_for_table(bus, repo, number, head, o.gate.triaged, deadline).await?
+                wait_for_table(bus, repo, number, head, &o.gate, deadline).await?
             {
                 let after = Vec::new();
                 return Ok((Landing { outcome, after }, String::new()));
@@ -419,7 +483,7 @@ async fn land_locked<G: Gh>(
             ))
         } else {
             updating_head = None;
-            gate::evaluate(
+            Box::pin(gate::evaluate(
                 gh,
                 s,
                 Some(bus),
@@ -431,7 +495,7 @@ async fn land_locked<G: Gh>(
                 true,
                 Some(lock),
                 o.builds.as_deref(),
-            )
+            ))
             .await
         };
         let out = match result {
@@ -452,17 +516,22 @@ async fn land_locked<G: Gh>(
                 continue;
             }
             Err(Error::RateLimited(m)) if Instant::now() + o.interval < deadline => {
-                eprintln!("{repo} #{number}: GitHub rate limit ({m}); trying again");
+                eprintln!(
+                    "{repo} #{number}: GitHub rate limit ({}); trying again",
+                    status_line(&m)
+                );
                 tokio::time::sleep(o.interval).await;
                 continue;
             }
             Err(e) => return Err(e),
         };
         if out.kind() == Kind::Updated && gate_opts.pinned_main.is_some() {
+            // An accepted update can already be visible. Check once without waiting.
             updating_head = Some(out.head().to_owned());
+            continue;
         }
         if out.line != shown {
-            eprintln!("{}", out.line);
+            eprintln!("{}", status_line(&out.line));
             shown = out.line.clone();
         }
         if !out.retry || Instant::now() + o.interval >= deadline {
@@ -553,15 +622,19 @@ async fn confirmed<G: Gh>(
         }
     };
     let outcome = Outcome::landed(Kind::Resumed, line, &m);
-    eprintln!("{}", outcome.line);
+    eprintln!("{}", status_line(&outcome.line));
     finish(gh, s, bus, repo, number, outcome, o, lock, Some(prog)).await
 }
 
-/// The gate's options with the landing's `deadline`, which bounds the poll of an accepted
-/// merge (with the lock's lease, taken at the merge: [`crate::merge::until`]).
-fn with_deadline(s: &Settings, repo: &str, o: &LandOpts, deadline: Instant) -> gate::Opts {
+/// An accepted merge uses the helper's absolute deadline, or the landing timeout
+/// for a direct call. The lock's lease also bounds polling ([`crate::merge::until`]).
+fn gate_options(s: &Settings, repo: &str, o: &LandOpts) -> gate::Opts {
     gate::Opts {
-        merge_until: Some(tokio::time::Instant::from_std(deadline)),
+        merge_until: Some(
+            o.gate
+                .merge_until
+                .unwrap_or_else(|| tokio::time::Instant::now() + o.timeout),
+        ),
         after: steps(s, repo, o),
         ..o.gate
     }
@@ -666,8 +739,8 @@ pub(crate) async fn merge_locked<G: Gh>(
             confirmed(gh, s, bus, repo, number, m, found, o, lock).await?
         }
         Verdict::Merge(pr) => {
-            let gate_opts = with_deadline(s, repo, o, Instant::now() + o.timeout);
-            let outcome = match gate::evaluate(
+            let gate_opts = gate_options(s, repo, o);
+            let outcome = match Box::pin(gate::evaluate(
                 gh,
                 s,
                 Some(bus),
@@ -679,7 +752,7 @@ pub(crate) async fn merge_locked<G: Gh>(
                 true,
                 Some(lock),
                 o.builds.as_deref(),
-            )
+            ))
             .await
             {
                 Ok(o) => o,
@@ -1214,11 +1287,18 @@ async fn main_of<G: Gh>(gh: &G, s: &Settings, repo: &str) -> Result<Option<Strin
             Ok(sha) => return Ok(Some(sha)),
             Err(e @ (Error::RateLimited(_) | Error::Auth(_))) => return Err(e),
             Err(e) if exec::is_not_found(&e) => {
-                eprintln!("{repo}: no main ({e}); left out of {}", state::KEY_MAIN);
+                eprintln!(
+                    "{repo}: no main ({}); left out of {}",
+                    status_line(&e.to_string()),
+                    state::KEY_MAIN
+                );
                 return Ok(None);
             }
             Err(e) if tries < MAIN_TRIES => {
-                eprintln!("{repo}: reading main: {e}; trying again in {pause:?}");
+                eprintln!(
+                    "{repo}: reading main: {}; trying again in {pause:?}",
+                    status_line(&e.to_string())
+                );
                 tokio::time::sleep(pause).await;
                 pause *= 2;
             }
@@ -1408,7 +1488,7 @@ mod tests {
         };
         assert_eq!(left_of(None, &quiet), "landed.log and main are");
         // The gate's `PARTIAL` right after the merge names the same steps.
-        let g = with_deadline(&s, "alpha", &quiet, Instant::now()).after;
+        let g = gate_options(&s, "alpha", &quiet).after;
         assert_eq!(
             gate::left_of(None, g, &s.wrapper),
             "landed.log and main are"

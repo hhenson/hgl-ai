@@ -1454,6 +1454,7 @@ dependencies = [
  "hgl-ai-build",
  "hgl-ai-bus",
  "hgl-ai-config",
+ "hgl-ai-install",
  "hgl-ai-owner",
  "hgl-ai-proto",
  "libc",
@@ -1464,6 +1465,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -3730,6 +3732,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

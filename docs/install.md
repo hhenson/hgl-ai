@@ -95,8 +95,9 @@ the Ready head, timestamp and failure reason. The coordinator retries on later r
    `/usr/local/bin/hgl-ai` and `packaging/hgl-approve-and-merge` at
    `/usr/local/libexec/hgl-approve-and-merge`, root-owned, mode 0755.
    Keep both installation paths and the helper's PATH writable only by root.
-2. Give the lander its own hub access for the controller landing lock,
-   receipts, build requests and landing records. Install its trusted fleet
+2. Give the lander a dedicated hub user with the `seat` role. It reads recipes,
+   builder registrations, receipts and verdicts, writes queued `HGL_BUILD/run.*`
+   summaries, publishes to builder inboxes, and maintains landing leases and records. Install its trusted fleet
    configuration at `/etc/hgl-ai/landing.toml`, root-owned and readable by
    the lander. Use the same repository, gate, tier and review settings as the
    controller. Set `[github] token_file` to a **fleet bot** token for ordinary
@@ -128,6 +129,23 @@ the gate with its own config. Delegated requests use the registered task and
 require automatic gate checks. Dry runs use the agent's bot account locally.
 During setup, verify from the agent login that the token file is unreadable
 and that `sudo -l` grants only the intended landing command as this user.
+
+The helper returns the reason for a gate deferral and releases the landing
+lock. An unresolved review thread, pending check or requested build returns
+exit 3. Retry the same command after the condition clears. The new attempt
+checks the current head, main and verdict. Once GitHub accepts a merge, the
+helper polls its status within the remaining deadline and lease time.
+Slow reads report their stage on stderr.
+The delegated operation has an 18-minute ceiling (or a shorter positive
+`gh land --timeout`). On timeout or SIGTERM it drains lease releases. The
+client allows another 20 seconds for startup and cleanup, then sends TERM to
+sudo and allows ten seconds before KILL.
+
+After a hard kill, run `hgl-ai gh release-stale-land hgl-ai --dry-run` from
+the landing client. Omit `--dry-run` to release. A delegated client invokes the
+updated installed helper so the lander checks its own lease. Recovery
+requires the recorded host identity, a missing local PID, and the lease's
+observed revision. Older leases without an installation identity expire normally.
 
 After deploying the landing binary, the owner applies the following JSON with
 `POST /repos/{owner}/hgl-ai/rulesets`. Verify that all three GitHub Actions

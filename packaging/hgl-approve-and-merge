@@ -1,14 +1,23 @@
 #!/bin/sh
 # Install root-owned. sudoers grants only this program as the landing user.
 set -efu
-[ "$#" = 4 ] && [ "$1" = hgl-ai ] || exit 2
-case "$2" in ''|0|*[!0-9]*) exit 2 ;; esac
-for sha in "$3" "$4"; do
-    [ "${#sha}" = 40 ] || exit 2
-    case "$sha" in *[!0-9a-f]*) exit 2 ;; esac
-done
+if [ "$#" = 3 ] && [ "$1" = release-stale ]; then
+    action=$2
+    output=$3
+    set -- gh release-stale-local
+    case "$action" in check) set -- "$@" --dry-run ;; release) ;; *) exit 2 ;; esac
+    case "$output" in json) set -- --json "$@" ;; text) ;; *) exit 2 ;; esac
+else
+    [ "$#" = 4 ] && [ "$1" = hgl-ai ] || exit 2
+    case "$2" in ''|0|*[!0-9]*) exit 2 ;; esac
+    for sha in "$3" "$4"; do
+        [ "${#sha}" = 40 ] || exit 2
+        case "$sha" in *[!0-9a-f]*) exit 2 ;; esac
+    done
+    set -- gh approve-and-merge "$@"
+fi
 cd /
 umask 077
 exec /usr/bin/env -i HOME=/var/lib/hgl-lander PATH=/usr/local/bin:/usr/bin:/bin \
     HGL_AI_SEAT=controller /usr/local/bin/hgl-ai --config /etc/hgl-ai/landing.toml \
-    gh approve-and-merge "$1" "$2" "$3" "$4"
+    "$@"

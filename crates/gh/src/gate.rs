@@ -1912,7 +1912,11 @@ async fn evaluate_with<G: Gh>(
         }
         match decide(&f, repo, asked, &rules, opts) {
             step @ (Step::Need(n) | Step::NeedApproved(n)) => {
-                match fill(gh, s, bus, repo, &mut f, n, opts.closes, requests).await {
+                if opts.pinned_main.is_some() && n == Need::Verdicts {
+                    eprintln!("landing helper checking or requesting build verdicts");
+                }
+                let read = fill(gh, s, bus, repo, &mut f, n, opts.closes, requests);
+                match crate::land::report_wait(read, opts.pinned_main.is_some(), n).await {
                     Err(Error::Held { until, .. }) if matches!(step, Step::NeedApproved(_)) => {
                         return Ok(intent::held(repo, number, &f.pr.head, &until).approve());
                     }
@@ -2025,7 +2029,7 @@ async fn evaluate_with<G: Gh>(
                     return Ok(outcome);
                 }
                 // Every outcome of the merge step is the approved gate's.
-                let r = merge_step(
+                let merging = merge_step(
                     gh,
                     s,
                     bus,
@@ -2036,6 +2040,11 @@ async fn evaluate_with<G: Gh>(
                     &line,
                     opts,
                     lock,
+                );
+                let r = crate::land::report_wait(
+                    merging,
+                    opts.pinned_main.is_some(),
+                    "GitHub approval and merge confirmation",
                 )
                 .await;
                 // Approved only about the head that passed: a verdict on another (a record
