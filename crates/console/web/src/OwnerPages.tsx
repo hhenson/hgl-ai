@@ -1,8 +1,9 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  getConversations, getDecisions, getQuestions, getThread, postOwner, type ThreadDetail, type ThreadSummary,
+  getConversations, getDecisions, getQuestions, getThread, postOwner, SessionExpired, type ThreadDetail, type ThreadSummary,
 } from "./api";
+import { useOwnerDraft } from "./OwnerDrafts";
 import { Link, navigate } from "./navigation";
 import { when } from "./parse";
 import { OwnerMarkdown, StatusReports } from "./StatusReports";
@@ -53,23 +54,23 @@ function fields(event: FormEvent<HTMLFormElement>): Record<string, string> {
   return Object.fromEntries(Array.from(new FormData(event.currentTarget), ([name, value]) => [name, String(value)]));
 }
 
-function OwnerForm({ path, csrf, children, submit, start = false }: {
-  path: string; csrf: string; children?: ReactNode; submit: string; start?: boolean;
+function OwnerForm({ path, csrf, children, submit, onSent, start = false }: {
+  path: string; csrf: string; children?: ReactNode; submit: string; onSent?: () => void; start?: boolean;
 }) {
   const client = useQueryClient();
   const mutation = useMutation({
     mutationFn: (data: Record<string, string>) => postOwner(path, csrf, data),
     retry: false,
     onSuccess: async (result) => {
+      onSent?.();
       await Promise.all(["thread", "conversations", "questions", "session", "decisions"].map(key =>
         client.invalidateQueries({ queryKey: [key] })));
       if (start && result.filed) navigate(threadPath(result.id));
     },
   });
   return <form className="owner-form" onSubmit={event => {
-    const form = event.currentTarget;
     const data = fields(event);
-    if (!mutation.isPending) mutation.mutate(data, { onSuccess: () => form.reset() });
+    if (!mutation.isPending) mutation.mutate(data);
   }}>
     <fieldset disabled={mutation.isPending}>{children}
       <button type="submit" className="btn">{submit}</button>
@@ -88,6 +89,7 @@ export function ConversationList({ filters }: { filters: string }) {
 }
 
 export function Conversations({ search, csrf }: { search: string; csrf: string }) {
+  const draft = useOwnerDraft("/api/conversations");
   const params = new URLSearchParams(search);
   if (!params.has("kind")) params.set("kind", "conversation");
   return <>
@@ -107,37 +109,40 @@ export function Conversations({ search, csrf }: { search: string; csrf: string }
     </form>
     <ConversationList filters={params.toString()} />
     <h2>Start a conversation</h2>
-    <OwnerForm path="/api/conversations" csrf={csrf} submit="Start" start>
-      <label>Short description<input name="title" required maxLength={200} /></label>
-      <label>Issue (optional)<input name="issue" maxLength={100} placeholder="repo#number" /></label>
-      <label>Message<textarea name="body" required rows={4} /></label>
+    <OwnerForm path="/api/conversations" csrf={csrf} submit="Start" start onSent={draft.clearSubmitted}>
+      <label>Short description<input {...draft.field("title")} required maxLength={200} /></label>
+      <label>Issue (optional)<input {...draft.field("issue")} maxLength={100} placeholder="repo#number" /></label>
+      <label>Message<textarea {...draft.field("body")} required rows={4} /></label>
     </OwnerForm>
   </>;
 }
 
 function AnswerForm({ detail, csrf, path }: { detail: ThreadDetail; csrf: string; path: string }) {
   const { suggested, options } = detail;
-  const [choice, setChoice] = useState(suggested ? "accept" : options.length ? "option" : "other");
-  return <OwnerForm csrf={csrf} path={path} submit="Send the answer">
-    <label>Your answer<select name="choice" value={choice} onChange={e => setChoice(e.target.value)}>
+  const draft = useOwnerDraft(path);
+  const choice = draft.field("choice", suggested ? "accept" : options.length ? "option" : "other");
+  return <OwnerForm csrf={csrf} path={path} submit="Send the answer" onSent={draft.clearSubmitted}>
+    <label>Your answer<select {...choice}>
       {suggested && <option value="accept">Accept the suggestion</option>}
       {!!options.length && <option value="option">Pick an option</option>}
       <option value="reject">Reject</option><option value="other">Answer in my own words</option>
     </select></label>
-    {choice === "option" && <label>Option<select name="option">{options.map(o => <option key={o.label} value={o.label}>{o.label}: {o.line}</option>)}</select></label>}
-    {choice === "other" && <label>Your words<textarea name="text" required rows={4} /></label>}
-    <label>Note (optional)<textarea name="note" rows={2} /></label>
+    {choice.value === "option" && <label>Option<select {...draft.field("option", options[0]?.label)}>{options.map(o => <option key={o.label} value={o.label}>{o.label}: {o.line}</option>)}</select></label>}
+    {choice.value === "other" && <label>Your words<textarea {...draft.field("text")} required rows={4} /></label>}
+    <label>Note (optional)<textarea {...draft.field("note")} rows={2} /></label>
   </OwnerForm>;
 }
 
 export function ThreadPage({ id, csrf }: { id: string; csrf: string }) {
   const query = useQuery({ queryKey: ["thread", id], queryFn: () => getThread(id), refetchInterval: refresh });
-  if (query.isError) return <p role="alert">{query.error.message}</p>;
+  const path = `/api/threads/${encodeURIComponent(id)}`;
+  const reply = useOwnerDraft(path + "/message");
+  if (query.isError && (!query.data || query.error instanceof SessionExpired)) return <p role="alert">{query.error.message}</p>;
   const d = query.data;
   if (!d) return <p role="status">Loading thread…</p>;
   const t = d.thread;
-  const path = `/api/threads/${encodeURIComponent(id)}`;
   return <>
+    {query.isError && <p role="status">Reconnecting to the thread…</p>}
     <h1>{t.title}</h1>
     <p className="meta">{[t.kind, t.priority, t.state, t.issue, t.seat].filter(Boolean).join(" · ")} · <Stamp at={t.created_at} /></p>
     {d.slack && <p><a href={d.slack}>Open in Slack</a></p>}
@@ -151,7 +156,7 @@ export function ThreadPage({ id, csrf }: { id: string; csrf: string }) {
     </li>)}</ol></>}
     {t.kind === "question" && t.state === "open" && <><h2>Answer</h2><AnswerForm detail={d} csrf={csrf} path={path + "/answer"} /></>}
     {(t.state === "open" || t.kind === "question") && <><h2>Reply</h2>
-      <OwnerForm path={path + "/message"} csrf={csrf} submit="Send"><label>Message to {t.seat}<textarea name="body" required rows={4} /></label></OwnerForm></>}
+      <OwnerForm path={path + "/message"} csrf={csrf} submit="Send" onSent={reply.clearSubmitted}><label>Message to {t.seat}<textarea {...reply.field("body")} required rows={4} /></label></OwnerForm></>}
     {t.kind === "conversation" && t.state === "open" && <OwnerForm path={path + "/close"} csrf={csrf} submit="Close the conversation" />}
   </>;
 }

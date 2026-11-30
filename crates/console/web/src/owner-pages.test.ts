@@ -3,6 +3,7 @@ import { createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
 import { postOwner, type ThreadDetail } from "./api";
+import { OwnerDrafts } from "./OwnerDrafts";
 import { ConversationList, ThreadPage } from "./OwnerPages";
 import { TABS } from "./tables";
 
@@ -16,7 +17,7 @@ const design: ThreadDetail = {
 function render(element: ReactElement, key: string[], data: unknown) {
   const client = new QueryClient();
   client.setQueryData(key, data);
-  return renderToStaticMarkup(createElement(QueryClientProvider, { client }, element));
+  return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(OwnerDrafts, { children: element })));
 }
 
 it("shows architect conversations in the monitor and renders their Slack messages safely", () => {
