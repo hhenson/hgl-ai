@@ -353,6 +353,11 @@ A hub installed before hub users keeps its shared token (`[server] auth =
 
 ## Clients (every host, the hub too)
 
+Seat hosts need Git 2.43.0 or newer on the bridge's `PATH` for the task tree's
+`git show-ref --exists` check. `hgl-ai doctor` checks the bridge service's recorded
+`PATH` when available. If the upgrade changes which directory provides Git, rerun
+`hgl-ai client install` with the updated `PATH`.
+
 ```sh
 brew install hhenson/hgraph/hgl-ai
 hgl-ai client install --hub nats://<hub>:4222 --token-file ~/hub.token --host build-1
