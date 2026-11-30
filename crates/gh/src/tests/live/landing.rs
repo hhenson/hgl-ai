@@ -3845,7 +3845,7 @@ async fn delegated_landing_returns_each_wait_and_merges_on_a_fresh_attempt() {
     .await
     .unwrap();
     let pr = tiered_pr(&s, head, main, &["tier-1"]).to_string();
-    let files = r#"{"ahead_by":0,"files":[{"filename":"docs/help.md","status":"modified","additions":1,"deletions":0}]}"#;
+    let files = r#"{"ahead_by":0,"files":[{"filename":"tests/help.rs","status":"modified","additions":1,"deletions":0}]}"#;
     let approval =
         serde_json::json!({"user":{"login":"hhenson"},"state":"APPROVED","commit_id":head,"id":12});
     let gh = FakeGh::default()

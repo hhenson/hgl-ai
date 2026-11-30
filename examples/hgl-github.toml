@@ -23,6 +23,9 @@ relax_optional = ['^test \((macos|windows)-latest\)$']
 
 [github.gate.hgl-ai]
 checks = ["lint", "test (ubuntu-latest)"]
+verdicts_skip_paths = ['^docs/', '\.md$', '^\.github/workflows/']
+relax_paths = ['^docs/', '\.md$', '^\.github/workflows/']
+relax_required = ["lint", "test (ubuntu-latest)", "web"]
 verdicts = ["macos"]
 hosted = "advisory"
 train = true
