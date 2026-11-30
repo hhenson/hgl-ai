@@ -28,7 +28,8 @@ pub(super) fn record<'a>(
         } else {
             "unknown".to_string()
         };
-        let subject = format!("{ROUTING_PREFIX}.{repo}.{number}");
+        let token = hgl_ai_proto::routing::repo_token(&repo).expect("validated repository");
+        let subject = format!("{ROUTING_PREFIX}.{token}.{number}");
         lease.confirm("routing").await?;
         let previous = bus.routing_last(item.seq).await?;
         let mut event = RoutingEvent {

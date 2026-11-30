@@ -24,13 +24,16 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let bus = Bus::connect(&ctx.load_config()?).await?;
     match args.cmd {
         Cmd::List { exceptions, repo } => {
+            let filter = match &repo {
+                Some(repo) => format!(
+                    "{ROUTING_PREFIX}.{}.>",
+                    hgl_ai_proto::routing::repo_token(repo)
+                        .map_err(|_| anyhow::anyhow!("invalid repository"))?
+                ),
+                None => format!("{ROUTING_PREFIX}.>"),
+            };
             let rows = bus
-                .history(
-                    STREAM_ROUTING,
-                    &format!("{ROUTING_PREFIX}.>"),
-                    chrono::DateTime::UNIX_EPOCH,
-                    10000,
-                )
+                .history(STREAM_ROUTING, &filter, chrono::DateTime::UNIX_EPOCH, 10000)
                 .await?;
             let mut events: Vec<RoutingEvent> = rows
                 .into_iter()

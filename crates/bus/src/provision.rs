@@ -53,6 +53,8 @@ impl Bus {
                 name: hgl_ai_proto::STREAM_ROUTING.into(),
                 description: Some("hgl-ai routing decisions".into()),
                 subjects: vec![format!("{}.>", hgl_ai_proto::ROUTING_PREFIX)],
+                // Retain decisions longer than their source notes for replay recovery.
+                max_age: Duration::from_secs(30 * 24 * 60 * 60),
                 retention: stream::RetentionPolicy::Limits,
                 discard: stream::DiscardPolicy::Old,
                 storage: stream::StorageType::File,

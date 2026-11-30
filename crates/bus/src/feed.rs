@@ -343,7 +343,14 @@ impl Bus {
         payload: &[u8],
         id: &str,
     ) -> Result<SendReceipt> {
-        if !subject.starts_with(&format!("{}.", hgl_ai_proto::ROUTING_PREFIX))
+        let parts: Vec<_> = subject.split('.').collect();
+        if parts.len() != 5
+            || parts[..3] != ["hgl", "routing", "event"]
+            || parts[3].is_empty()
+            || !parts[3]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-=".contains(&b))
+            || parts[4].parse::<u64>().is_err()
             || payload.len() > crate::MAX_VALUE_BYTES
         {
             return Err(BusError::Nats("invalid routing event".into()));
@@ -513,11 +520,21 @@ impl Bus {
         &self,
         trigger: u64,
     ) -> Result<Option<hgl_ai_proto::routing::RoutingEvent>> {
+        let notes = self
+            .js
+            .get_stream_no_info(STREAM_NOTES)
+            .await
+            .map_err(|e| nats("opening the notes stream", e))?;
+        let since = self
+            .stream_raw(STREAM_NOTES, &notes, trigger, None)
+            .await?
+            .map(|message| raw_time(&message))
+            .unwrap_or(chrono::DateTime::UNIX_EPOCH);
         let mut last = None;
         self.scan_history(
             hgl_ai_proto::STREAM_ROUTING,
             vec![format!("{}.>", hgl_ai_proto::ROUTING_PREFIX)],
-            chrono::DateTime::UNIX_EPOCH,
+            since,
             |message| {
                 if let Ok(event) =
                     serde_json::from_slice::<hgl_ai_proto::routing::RoutingEvent>(&message.payload)

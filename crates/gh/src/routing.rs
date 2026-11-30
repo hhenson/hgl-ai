@@ -1482,16 +1482,12 @@ async fn record_note(
     } else {
         raw
     };
-    let action = if rule == "receipt-rejected" {
-        "rejected_receipt"
-    } else if rule == "ready-escalation" {
-        "escalate"
-    } else {
-        match note.kind {
-            Kind::Review => "review",
-            Kind::Sendback => "sendback",
-            _ => "forward",
-        }
+    let action = match rule {
+        "receipt-rejected" => "rejected_receipt",
+        "ready-escalation" => "escalate",
+        "ready-review" => "review",
+        "receipt-findings" | "precheck-sendback" => "sendback",
+        _ => "forward",
     };
     let reason = match rule {
         "ready-review" => "eligible reviewer selected by preference and load",

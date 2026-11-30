@@ -178,7 +178,9 @@ in numeric order.
 | `tick` | console → controller | A status report is due (`[console] status_every`). |
 
 The coordinator records routing decisions in `HGL_ROUTING`, on
-`hgl.routing.event.<repo>.<number>`, before their effects. The record contains
+`hgl.routing.event.<repo>.<number>`, before their effects. The repository token
+is lowercased, with each dot encoded as `=2e`. Events are retained for 30 days,
+longer than the source-note retention window. The record contains
 `id`, `at`, `task`, source note sequence `trigger`, `rule`, `action`, `to`,
 `reason`, `candidates`, `state`, and `by`. A changed decision for the same source
 references the previous record in `supersedes`. The routing lease serializes the

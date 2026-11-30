@@ -857,3 +857,53 @@ async fn routing_recovers_retained_outputs_and_drains_a_disabled_pool() {
     );
     assert!(gh.calls().is_empty());
 }
+
+#[tokio::test]
+async fn dotted_repositories_and_forwarded_note_kinds_do_not_wedge_routing() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let gh = FakeGh::default();
+    for (repo, kind) in [
+        ("alpha.", Kind::Note),
+        ("a..b", Kind::Sendback),
+        ("foo.bar", Kind::Review),
+    ] {
+        let mut note = Note::new(
+            Seat::new("w1").unwrap(),
+            s.coord_seat.clone(),
+            kind,
+            "forward this",
+        );
+        note.repo = Some(repo.into());
+        note.issue = 7;
+        note.head = Some(HEAD.into());
+        let seq = b.send(&note).await.unwrap().seq;
+        crate::routing::round(&gh, &s, &b, &[]).await.unwrap();
+        let event = b.routing_last(seq).await.unwrap().unwrap();
+        assert_eq!(event.task.repo, repo);
+        assert_eq!(event.action, "forward");
+        let token = hgl_ai_proto::routing::repo_token(repo).unwrap();
+        let subject = format!("hgl.routing.event.{token}.7");
+        assert_eq!(
+            b.history(
+                hgl_ai_proto::STREAM_ROUTING,
+                &subject,
+                chrono::DateTime::UNIX_EPOCH,
+                10
+            )
+            .await
+            .unwrap()
+            .len(),
+            1
+        );
+    }
+    for subject in [
+        "hgl.routing.event.alpha..7",
+        "hgl.routing.event.*.7",
+        "hgl.routing.event.alpha .7",
+        "hgl.routing.event.alpha.7.extra",
+    ] {
+        assert!(b.publish_routing(subject, b"{}", "invalid").await.is_err());
+    }
+}
