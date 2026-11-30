@@ -232,6 +232,7 @@ pub(crate) async fn round(
     reports.sort_unstable_by_key(|report| report.seq);
     let batch = Digest {
         v: digest::VERSION,
+        since: Some(since.timestamp()),
         through: through.timestamp(),
         more_reports: report_count - reports.len(),
         more_decisions: decision_count - decisions.len(),

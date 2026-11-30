@@ -767,8 +767,15 @@ mod tests {
     fn bare_failure_recovers_only_safe_detail_for_a_known_request() {
         let mut p = intent(C, true);
         let bare = crate::merge::FAILED;
-        let detail = r#"asynchronous merge failed: \"l'équipe\" rejected path\\name"#.to_owned()
-            + " e\u{301}";
+        // As `failure_reason` renders it: quotes and the combining mark escaped.
+        let detail = format!(
+            "{bare}: {}",
+            hgl_ai_proto::redact::single_line("\"l'équipe\" rejected path\\name e\u{301}", 200)
+        );
+        assert_eq!(
+            detail,
+            r#"asynchronous merge failed: \"l\'équipe\" rejected path\\name e\u{301}"#
+        );
         p.record_failure(Some("u-1"), &detail);
         let mut why = bare.to_owned();
         restore_failure(&p, Some("u-2"), &mut why);
@@ -784,6 +791,9 @@ mod tests {
             "line\nbreak",
             "\u{2028}",
             "\u{202e}",
+            "e\u{301}",
+            "\u{301}",
+            "\u{feff}",
             &"x".repeat(201),
         ] {
             p.record_failure(Some("u-1"), &format!("{bare}: {unsafe_text}"));

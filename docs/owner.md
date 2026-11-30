@@ -295,6 +295,20 @@ hgl-ai decision add LINE           a controller judgement (OWN-8)
 hgl-ai decision tail [N]
 ```
 
+Set the owner’s display zone in the server and CLI configurations that need it.
+`hgl-ai doctor` reports the configured zone.
+
+```toml
+[owner]
+timezone = "Asia/Dubai"
+```
+
+The default is UTC. The console, Slack digest and the lists above use the configured
+IANA zone. Conversation date filters use local calendar dates. Telemetry grids show
+relative times with local time and UTC on hover. Slack shows the configured offset to
+every reader. Stored timestamps and `--json` output use UTC.
+`hgl-ai --json decision tail` emits one JSON string per decision line.
+
 The owner can answer in the console or in Slack, as agreed in §2. Console pages
 include status reports (newest first), questions (open first, by priority; accept,
 option, reject or other, with a note), conversations (start, reply, close; search by

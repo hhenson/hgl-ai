@@ -1,10 +1,39 @@
 // Parsers for the values the hub keeps (docs/protocol.md §8, docs/owner.md §3). Each
 // returns plain data; a line that does not parse is skipped, as the Rust side does.
 
-/** `20261127T041100Z` → `2026-11-27 04:11 UTC`; other text as it is. */
-export function when(stamp: string): string {
-  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(stamp);
-  return m ? `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]} UTC` : stamp;
+const timeFormats = new Map<string, Intl.DateTimeFormat>();
+
+/** Render an instant in the owner’s zone with a numeric offset. */
+export function ownerTime(at: number, timezone: string): string {
+  let format = timeFormats.get(timezone);
+  if (!format) {
+    try {
+      format = new Intl.DateTimeFormat("en-GB", {
+        timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
+        hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "longOffset",
+      });
+    } catch (e) {
+      // An older browser may lack a name in the server's IANA database.
+      if (e instanceof RangeError && timezone !== "UTC") return ownerTime(at, "UTC");
+      throw e;
+    }
+    timeFormats.set(timezone, format);
+  }
+  const parts = Object.fromEntries(format.formatToParts(at).map(({ type, value }) => [type, value]));
+  const offset = timezone === "UTC" ? "UTC" : parts.timeZoneName.replace(/^GMT/, "") || "+00:00";
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute} ${offset}`;
+}
+
+/** Render a compact UTC stamp, leaving legacy text as written. */
+export function when(stamp: string, timezone = "UTC"): string {
+  const at = stampMs(stamp);
+  return at === null ? stamp : ownerTime(at, timezone);
+}
+
+/** Exact UTC instant for a browser tooltip or a `<time>` element. */
+export function utcStamp(stamp: string): string | undefined {
+  const at = stampMs(stamp);
+  return at === null ? undefined : new Date(at).toISOString();
 }
 
 /** Milliseconds since the epoch of a compact stamp, or null. */

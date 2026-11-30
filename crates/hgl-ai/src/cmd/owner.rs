@@ -91,7 +91,7 @@ pub struct ThreadArgs {
 
 #[derive(clap::Subcommand)]
 enum ThreadCmd {
-    /// Threads, open questions first by priority (`id state kind priority issue title`).
+    /// Threads, open questions first by priority (`id state kind priority issue title opened`).
     List {
         /// Only open threads.
         #[arg(long)]
@@ -128,7 +128,9 @@ enum ThreadCmd {
 pub async fn thread(ctx: &Ctx, a: ThreadArgs) -> anyhow::Result<i32> {
     match a.cmd {
         ThreadCmd::List { open, kind, search } => {
-            let all = owner::by_urgency(owner::list(&connect(ctx).await?).await?);
+            let cfg = ctx.load_config()?;
+            let bus = Bus::connect(&cfg).await?;
+            let all = owner::by_urgency(owner::list(&bus).await?);
             for t in all.iter().filter(|t| {
                 (!open || t.is_open())
                     && kind.is_none_or(|k| t.kind == k)
@@ -137,7 +139,7 @@ pub async fn thread(ctx: &Ctx, a: ThreadArgs) -> anyhow::Result<i32> {
                 if ctx.json {
                     println!("{}", serde_json::to_string(t)?);
                 } else {
-                    println!("{}", t.line());
+                    println!("{}\t{}", t.line(), cfg.owner.timezone.stamp(&t.created_at));
                 }
             }
         }
@@ -221,14 +223,16 @@ pub async fn status(ctx: &Ctx, a: StatusArgs) -> anyhow::Result<i32> {
             println!("seq {seq}");
         }
         StatusCmd::List { days, max } => {
+            let cfg = ctx.load_config()?;
+            let bus = Bus::connect(&cfg).await?;
             let since = chrono::Utc::now() - chrono::Duration::days(days.max(1));
-            for (seq, s) in owner::statuses(&connect(ctx).await?, since, max).await? {
+            for (seq, s) in owner::statuses(&bus, since, max).await? {
                 if ctx.json {
                     println!("{}", serde_json::json!({"seq": seq, "status": s}));
                 } else {
                     println!(
                         "--- {} from {} (seq {seq}) ---\n{}",
-                        s.at,
+                        cfg.owner.timezone.stamp(&s.at),
                         s.sender,
                         s.body.trim_end()
                     );
@@ -275,8 +279,14 @@ pub async fn decision(ctx: &Ctx, a: DecisionArgs) -> anyhow::Result<i32> {
             owner::decision_append(&connect(ctx).await?, &stamped).await?;
         }
         DecisionCmd::Tail { n } => {
-            for l in owner::decisions_tail(&connect(ctx).await?, n).await? {
-                println!("{l}");
+            let cfg = ctx.load_config()?;
+            let bus = Bus::connect(&cfg).await?;
+            for l in owner::decisions_tail(&bus, n).await? {
+                if ctx.json {
+                    println!("{}", serde_json::to_string(&l)?);
+                } else {
+                    println!("{}", cfg.owner.timezone.line(&l));
+                }
             }
         }
     }
