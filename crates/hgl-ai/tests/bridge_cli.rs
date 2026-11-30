@@ -47,7 +47,7 @@ fn hgl(config: &Path, args: &[&str]) -> Command {
         .env_remove("HGL_AI_SEAT")
         .env_remove("HGL_AI_CONFIG")
         .env_remove("HGL_AI_HUB_CREDENTIAL")
-        .env("CODEX_HOME", config.with_extension("codex-home"))
+        .env("CODEX_HOME", codex_home(config.parent().unwrap()))
         .env("HGL_AI_USAGE_CLAUDE", config.with_extension("claude-usage"))
         .env("HGL_AI_USAGE_AGY", config.with_extension("agy-usage"))
         .stdin(Stdio::null());
@@ -76,6 +76,30 @@ fn config(dir: &Path, hub_url: &str, token_file: &Path) -> (Config, PathBuf) {
     let p = dir.join("config.toml");
     cfg.save(&p).unwrap();
     (cfg, p)
+}
+
+fn codex_home(host: &Path) -> PathBuf {
+    host.join("config.codex-home")
+}
+
+/// The confined fake agent reads its response and writes turn markers in its own CLI state.
+fn fake_codex(host: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let state = codex_home(host);
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("ok.jsonl"),
+        include_bytes!("../../bridge/fixtures/codex-ok.jsonl"),
+    )
+    .unwrap();
+    let bin = host.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    let script = format!(
+        "#!/bin/sh\nset -e\npwd >> \"$CODEX_HOME/calls\"\n{body}\ncat \"$CODEX_HOME/ok.jsonl\"\n"
+    );
+    std::fs::write(&codex, script).unwrap();
+    std::fs::set_permissions(codex, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn fake_gh(bin: &Path) {
@@ -434,32 +458,23 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
     cfg.save(&p).unwrap();
     assert!(hgl(&p, &["init"]).output().unwrap().status.success());
 
-    let codex_home = p.with_extension("codex-home");
-    std::fs::create_dir_all(codex_home.join("sessions")).unwrap();
+    let state = codex_home(&d.0);
+    std::fs::create_dir_all(state.join("sessions")).unwrap();
     std::fs::write(
-        codex_home.join("auth.json"),
+        state.join("auth.json"),
         include_str!("../../usage/fixtures/codex-auth.synthetic.json"),
     )
     .unwrap();
     std::fs::write(
-        codex_home.join("sessions/rollout-test.jsonl"),
+        state.join("sessions/rollout-test.jsonl"),
         include_str!("../../usage/fixtures/codex-rollout.jsonl"),
     )
     .unwrap();
 
     // A fake `codex`: records its working directory, prints a real capture.
     let bin = d.0.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bridge/fixtures/codex-ok.jsonl");
-    let calls = d.0.join("calls");
-    let script = format!(
-        "#!/bin/sh\npwd >> '{}'\ncat '{}'\n",
-        calls.display(),
-        fixture.display()
-    );
-    std::fs::write(bin.join("codex"), script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let calls = codex_home(&d.0).join("calls");
+    fake_codex(&d.0, "");
     fake_gh(&bin);
     let path = format!(
         "{}:{}",
@@ -594,11 +609,10 @@ fn two_bridges_for_one_seat_only_one_serves() {
     remote(&g, &d.0, "demo");
     let token = d.0.join("hub.token");
     std::fs::write(&token, format!("{}\n", hub.token)).unwrap();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bridge/fixtures/codex-ok.jsonl");
     let mut hosts = Vec::new();
     for name in ["host-a", "host-b"] {
         let dir = d.0.join(name);
-        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         let (mut cfg, p) = config(&dir, &hub.url, &token);
         cfg.host = name.into();
         cfg.github.clone_url = format!("{}/{{repo}}.git", d.0.display());
@@ -617,15 +631,7 @@ fn two_bridges_for_one_seat_only_one_serves() {
             headless: false,
         });
         cfg.save(&p).unwrap();
-        let script = format!(
-            "#!/bin/sh\npwd >> '{}'\ncat '{}'\n",
-            dir.join("calls").display(),
-            fixture.display()
-        );
-        let codex = dir.join("bin/codex");
-        std::fs::write(&codex, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fake_codex(&dir, "");
         hosts.push((name, dir, p));
     }
     assert!(
@@ -714,12 +720,12 @@ fn two_bridges_for_one_seat_only_one_serves() {
     assert!(o.status.success(), "{}", err(&o));
     let src = hosts[winner].1.join("work/w1/demo-9/src");
     until("the serving bridge ran the turn", 30, &logs, || {
-        std::fs::read_to_string(hosts[winner].1.join("calls"))
+        std::fs::read_to_string(codex_home(&hosts[winner].1).join("calls"))
             .is_ok_and(|c| c.trim() == src.display().to_string())
     });
     std::thread::sleep(Duration::from_secs(1));
     assert!(
-        !hosts[loser].1.join("calls").exists(),
+        !codex_home(&hosts[loser].1).join("calls").exists(),
         "the other bridge ran a turn\n{}",
         logs()
     );
@@ -732,7 +738,7 @@ fn two_bridges_for_one_seat_only_one_serves() {
 /// Returns its directory and configuration file.
 fn seat_host(root: &Path, hub: &Hub, token: &Path, name: &str, body: &str) -> (PathBuf, PathBuf) {
     let dir = root.join(name);
-    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
     let (mut cfg, p) = config(&dir, &hub.url, token);
     cfg.host = name.into();
     cfg.github.clone_url = format!("{}/{{repo}}.git", root.display());
@@ -751,14 +757,7 @@ fn seat_host(root: &Path, hub: &Hub, token: &Path, name: &str, body: &str) -> (P
         headless: false,
     });
     cfg.save(&p).unwrap();
-    let codex = dir.join("bin/codex");
-    let script = format!(
-        "#!/bin/sh\npwd >> '{}'\n{body}\n",
-        dir.join("calls").display()
-    );
-    std::fs::write(&codex, script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fake_codex(&dir, body);
     (dir, p)
 }
 
@@ -775,6 +774,8 @@ fn start_bridge_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon
         std::env::var("PATH").unwrap_or_default()
     );
     let mut bridge = hgl(p, &[&["bridge", "run"], args].concat());
+    // A replacement bridge uses the old configuration with its own fake runtime.
+    bridge.env("CODEX_HOME", codex_home(dir));
     isolate(&mut bridge, root);
     let log = std::fs::File::create(dir.join("bridge.log")).unwrap();
     Daemon(
@@ -823,8 +824,8 @@ fn send_w1(p: &Path, kind: &str, issue: &str, body: &str) {
     assert!(o.status.success(), "{}", err(&o));
 }
 
-fn lines(p: &Path) -> usize {
-    std::fs::read_to_string(p).map_or(0, |c| c.lines().count())
+fn call_count(host: &Path) -> usize {
+    std::fs::read_to_string(codex_home(host).join("calls")).map_or(0, |c| c.lines().count())
 }
 
 /// The seat moves from host-a to host-b after its task ended there: host-b's bridge finds
@@ -839,14 +840,7 @@ fn a_seat_moved_to_another_host_keeps_its_ended_tasks() {
     std::fs::write(&token, format!("{}\n", hub.token)).unwrap();
     // host-a's agent fails, so the assignment is naked for redelivery (PROTO-8).
     let (a_dir, a_cfg) = seat_host(&d.0, &hub, &token, "host-a", "exit 1");
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bridge/fixtures/codex-ok.jsonl");
-    let (b_dir, b_cfg) = seat_host(
-        &d.0,
-        &hub,
-        &token,
-        "host-b",
-        &format!("cat '{}'", fixture.display()),
-    );
+    let (b_dir, b_cfg) = seat_host(&d.0, &hub, &token, "host-b", "");
     assert!(hgl(&a_cfg, &["init"]).output().unwrap().status.success());
     let log_of = |dir: &Path| std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
     let logs = || format!("host-a:\n{}\nhost-b:\n{}", log_of(&a_dir), log_of(&b_dir));
@@ -854,7 +848,7 @@ fn a_seat_moved_to_another_host_keeps_its_ended_tasks() {
     let a = start_bridge(&d.0, &a_dir, &a_cfg);
     send_w1(&a_cfg, "assign", "5", "[claude] Assign: demo#5 Five");
     until("host-a ran and failed the turn", 30, &logs, || {
-        lines(&a_dir.join("calls")) == 1 && log_of(&a_dir).contains("turn ended")
+        call_count(&a_dir) == 1 && log_of(&a_dir).contains("turn ended")
     });
     send_w1(&a_cfg, "landed", "5", "[claude] Landed: demo#5");
     let mut seen = String::new();
@@ -873,18 +867,13 @@ fn a_seat_moved_to_another_host_keeps_its_ended_tasks() {
         log_of(&b_dir).contains("a note of an ended task sent before its end; acked")
     });
     std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(
-        lines(&b_dir.join("calls")),
-        0,
-        "a turn on host-b\n{}",
-        logs()
-    );
+    assert_eq!(call_count(&b_dir), 0, "a turn on host-b\n{}", logs());
     assert!(!b_dir.join("work/w1/demo-5").exists());
     assert!(!b_dir.join("data/bridge/ended/w1.json").exists());
     // A new assignment, sent after the end, runs on host-b.
     send_w1(&b_cfg, "assign", "5", "[claude] Assign: demo#5 Five again");
     until("host-b runs the new assignment", 30, &logs, || {
-        lines(&b_dir.join("calls")) == 1
+        call_count(&b_dir) == 1
     });
     stop_bridge(b, &logs);
     drop(hub);
@@ -900,14 +889,7 @@ fn a_bridge_does_not_serve_a_seat_note_wait_holds() {
     remote(&g, &d.0, "demo");
     let token = d.0.join("hub.token");
     std::fs::write(&token, format!("{}\n", hub.token)).unwrap();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bridge/fixtures/codex-ok.jsonl");
-    let (dir, p) = seat_host(
-        &d.0,
-        &hub,
-        &token,
-        "host-a",
-        &format!("cat '{}'", fixture.display()),
-    );
+    let (dir, p) = seat_host(&d.0, &hub, &token, "host-a", "");
     assert!(hgl(&p, &["init"]).output().unwrap().status.success());
     let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
 
@@ -951,7 +933,7 @@ fn a_bridge_does_not_serve_a_seat_note_wait_holds() {
     assert_eq!(done.status.code(), Some(0), "{}", err(&done));
     assert!(out(&done).contains("for the interactive session"));
     until("the bridge serves the seat", 60, &log, serving);
-    assert_eq!(lines(&dir.join("calls")), 0, "no turn for the note");
+    assert_eq!(call_count(&dir), 0, "no turn for the note");
     assert!(
         !log().contains("taking over the seat lease"),
         "released, not taken over\n{}",
@@ -1047,18 +1029,14 @@ fn a_partitioned_bridge_stops_its_seat_before_the_lease_expires() {
     remote(&g, &d.0, "demo");
     let token = d.0.join("hub.token");
     std::fs::write(&token, format!("{}\n", hub.token)).unwrap();
-    let pid = d.0.join("agent.pid");
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bridge/fixtures/codex-ok.jsonl");
+    let pid = codex_home(&d.0.join("host-a")).join("agent.pid");
     let (dir, p) = seat_host(
         &d.0,
         &hub,
         &token,
         "host-a",
-        &format!(
-            "if [ ! -e '{p}' ]; then echo $$ > '{p}.new' && mv '{p}.new' '{p}'; exec sleep 120; fi\ncat '{f}'",
-            p = pid.display(),
-            f = fixture.display()
-        ),
+        r#"p="$CODEX_HOME/agent.pid"
+if [ ! -e "$p" ]; then echo $$ > "$p.new" && mv "$p.new" "$p"; exec sleep 120; fi"#,
     );
     assert!(hgl(&p, &["init"]).output().unwrap().status.success());
     let max_age = Duration::from_secs(10);
@@ -1162,19 +1140,12 @@ fn pending_review_priority_orders_live_turns() {
     cfg.save(&p).unwrap();
     assert!(hgl(&p, &["init"]).output().unwrap().status.success());
     let bin = d.0.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let calls = d.0.join("calls");
-    let release = d.0.join("release");
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bridge/fixtures/codex-ok.jsonl");
-    let script = format!(
-        "#!/bin/sh\npwd >> '{}'\nwhile [ ! -e '{}' ]; do sleep 0.1; done\ncat '{}'\n",
-        calls.display(),
-        release.display(),
-        fixture.display()
+    let calls = codex_home(&d.0).join("calls");
+    let release = codex_home(&d.0).join("release");
+    fake_codex(
+        &d.0,
+        r#"while [ ! -e "$CODEX_HOME/release" ]; do sleep 0.1; done"#,
     );
-    std::fs::write(bin.join("codex"), script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
     fake_gh(&bin);
     let path = format!(
         "{}:{}",
@@ -1337,17 +1308,8 @@ fn startup_drains_live_backlog_before_dispatch() {
     send("review", "88", true);
     send("closed", "88", false);
     let bin = d.0.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let calls = d.0.join("calls");
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bridge/fixtures/codex-ok.jsonl");
-    let script = format!(
-        "#!/bin/sh\npwd >> '{}'\ncat '{}'\n",
-        calls.display(),
-        fixture.display()
-    );
-    std::fs::write(bin.join("codex"), script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let calls = codex_home(&d.0).join("calls");
+    fake_codex(&d.0, "");
     fake_gh(&bin);
     let path = format!(
         "{}:{}",
