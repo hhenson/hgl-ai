@@ -1108,6 +1108,8 @@ async fn terminated_landing_helper_releases_its_lease_before_exit() {
     std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
     cfg.github.token_file = Some(token.display().to_string());
     cfg.github.merge_token_file = cfg.github.token_file.clone();
+    cfg.github.repos = vec!["hgl-ai".into()];
+    cfg.github.gate.entry("hgl-ai".into()).or_default().train = true;
     cfg.save(&hub.config).unwrap();
     let gh = hub.dir.0.join("gh");
     // A slow GitHub read gives the helper work in flight under the lock. The stub
@@ -1119,18 +1121,29 @@ async fn terminated_landing_helper_releases_its_lease_before_exit() {
 
     let head = "1".repeat(40);
     let main = "2".repeat(40);
+    let train = serde_json::json!({"cars":[{"pr":7,"own":head,"head":head,"ready_at":"20261129T000000Z"}],"left":[]});
+    let revision = bus
+        .state_put("train.hgl-ai", &train.to_string())
+        .await
+        .unwrap();
+    let front = serde_json::json!({"TrainFront":{"repo":"hgl-ai","pr":7,"head":head,"main":main,"revision":revision}});
     let land = |timeout| {
+        serde_json::json!({"Land":{
+            "gate":{"repo":"hgl-ai","pr":7,"head":head,"triaged":false,"hygiene_read":false,"no_update":false,"dry_run":false,"seats":[],"no_comment":true},
+            "timeout":{"secs":timeout,"nanos":0},"interval":{"secs":60,"nanos":0},"no_pins":true
+        }})
+    };
+    let helper = |operation: &serde_json::Value| {
         let mut child = hub
             .cmd(&["gh", "approve-and-merge", "hgl-ai", "7", &head, &main])
             .env("PATH", &hub.dir.0)
+            .env_remove("RUST_MIN_STACK")
+            .stdout(Stdio::piped())
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let body = serde_json::json!({"operation":{"Land":{
-            "gate":{"repo":"hgl-ai","pr":7,"head":head,"triaged":false,"hygiene_read":false,"no_update":false,"dry_run":false,"seats":[],"no_comment":true},
-            "timeout":{"secs":timeout,"nanos":0},"interval":{"secs":60,"nanos":0},"no_pins":true
-        }},"json":false});
+        let body = serde_json::json!({"operation":operation,"json":false});
         child
             .stdin
             .take()
@@ -1140,25 +1153,35 @@ async fn terminated_landing_helper_releases_its_lease_before_exit() {
         child
     };
     bus.state_put("hold", "test hold").await.unwrap();
-    let held = land(120);
-    let done = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || held.wait_with_output().unwrap()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(done.status.code(), Some(3));
-    assert!(
-        err(&done).contains("hold active (test hold) HOLD"),
-        "{}",
-        err(&done)
-    );
-    assert!(bus.lock_get(key).await.unwrap().is_none());
+    for (op, report) in [
+        (land(120), "hold active (test hold) HOLD"),
+        (front.clone(), "#7: front landing HOLD"),
+    ] {
+        let held = helper(&op);
+        let done = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || held.wait_with_output().unwrap()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(done.status.code(), Some(3), "{}", err(&done));
+        assert!(
+            out(&done).contains(report) || err(&done).contains(report),
+            "{done:?}"
+        );
+        assert!(bus.lock_get(key).await.unwrap().is_none());
+    }
     bus.state_del("hold").await.unwrap();
     let recovery = ["gh", "release-stale-land", "hgl-ai"];
-    for sig in [Some(libc::SIGTERM), Some(libc::SIGKILL), None] {
-        let child = land(if sig.is_some() { 120 } else { 2 });
+    for (op, sig) in [
+        (land(120), Some(libc::SIGTERM)),
+        (land(120), Some(libc::SIGKILL)),
+        (land(2), None),
+        (front.clone(), Some(libc::SIGTERM)),
+        (front, Some(libc::SIGKILL)),
+    ] {
+        let child = helper(&op);
         tokio::time::timeout(Duration::from_secs(10), async {
             while bus.lock_get(key).await.unwrap().is_none() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
