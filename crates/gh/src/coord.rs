@@ -26,6 +26,7 @@ use crate::table::{self, Alert, HoldChange, PrInfo, RateLimit, Row, Table};
 use crate::{Error, Result, Settings, intake, state, store};
 
 mod alerts;
+mod harvest;
 mod tiers;
 
 /// The shortest interval between rounds (docs/protocol.md §8).
@@ -555,6 +556,17 @@ where
                 Err(e) if o.once => return Err(e),
                 Err(e) => tracing::warn!("intake round failed: {e}"),
             }
+        }
+        if let Some(b) = bus
+            && !hold
+                .as_deref()
+                .is_some_and(|h| table::hold_active(h, Utc::now()))
+            && let Err(e) = harvest::round(b, s, Utc::now()).await
+        {
+            if o.once {
+                return Err(e);
+            }
+            tracing::warn!("scheduling the pre-check harvest: {e}");
         }
         if o.once {
             return Ok(());

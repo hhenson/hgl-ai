@@ -75,6 +75,8 @@ enum Command {
     Decision(cmd::owner::DecisionArgs),
     /// Manage the controller screen's rules and inspect its decisions.
     Screen(cmd::screen::Args),
+    /// Inspect coordinator routing decisions.
+    Route(cmd::route::Args),
     /// The owner's web console.
     Console(cmd::console::Args),
     /// The Slack Socket Mode adapter for owner questions.
@@ -188,6 +190,7 @@ fn dispatch(
         Command::Status(a) => Box::pin(cmd::owner::status(ctx, a)),
         Command::Decision(a) => Box::pin(cmd::owner::decision(ctx, a)),
         Command::Screen(a) => Box::pin(cmd::screen::run(ctx, a)),
+        Command::Route(a) => Box::pin(cmd::route::run(ctx, a)),
         Command::Console(a) => Box::pin(cmd::console::run(ctx, a)),
         Command::Slack(a) => Box::pin(cmd::slack::run(ctx, a)),
         Command::Usage(a) => Box::pin(cmd::usage::run(ctx, a)),
