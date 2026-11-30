@@ -464,8 +464,9 @@ bridge as the owner:
 sudo launchctl kickstart -k system/io.github.hhenson.hgl-ai.bridge
 ```
 
-Doctor checks the live daemon PID's UID, admin group, console service identity
-and access to the installing owner's home. To probe both accounts from the
+Doctor checks each live daemon's UID against the console login and the hub,
+coordinator, console and Slack service accounts. It also checks admin group
+membership and access to the installing owner's home. To probe both accounts from the
 owner's shell, run `sudo -v` first. Service output goes to
 `/Library/Logs/hgl-ai/{bridge,builder}.log`.
 

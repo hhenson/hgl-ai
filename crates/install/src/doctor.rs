@@ -1609,7 +1609,8 @@ mod tests {
             f.on(move |cmd| {
                 let args: Vec<_> = cmd.args.iter().map(String::as_str).collect();
                 match (cmd.program.as_str(), args.as_slice()) {
-                    ("stat", ["-f", "%Su", "/dev/console"]) => Output::success("owner"),
+                    ("stat", ["-f", "%u", "/dev/console"]) => Output::success("501"),
+                    ("id", ["-un", "501"]) => Output::success("owner"),
                     ("id", ["-u", "owner"]) => Output::success("501"),
                     ("dscl", [".", "-read", "/Users/owner", "NFSHomeDirectory"]) => {
                         Output::success("NFSHomeDirectory: /Users/owner")

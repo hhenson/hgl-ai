@@ -24,7 +24,7 @@ pub(crate) fn account_name(s: &str) -> bool {
     s.len() <= 64
         && s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+            .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
 }
 
 fn path_arg(path: &Path) -> Result<&str> {
@@ -311,12 +311,17 @@ fn apply(sys: &dyn System, mut script: String, print_only: bool, hub: Option<&st
     if print_only {
         return Ok(());
     }
-    if !sys.confirm("Run these macOS client installation steps?") {
-        return Err(other("installation cancelled"));
+    let (action, preview_flag) = if hub.is_some() {
+        ("install", "--print-root-steps")
+    } else {
+        ("uninstall", "--dry-run")
+    };
+    if !sys.confirm(&format!("Run these macOS client {action} steps?")) {
+        return Err(other(format!("client {action} cancelled")));
     }
     let output = sys
         .run(&Cmd::new("/bin/sh").args(["-c", &script]).terminal())
-        .map_err(|_| other("cannot run macOS client installation script"))?;
+        .map_err(|_| other(format!("cannot run macOS client {action} script")))?;
     if output.code == Some(10)
         && let Some(url) = hub
     {
@@ -329,7 +334,7 @@ fn apply(sys: &dyn System, mut script: String, print_only: bool, hub: Option<&st
     if !output.ok() {
         // sudo and the configured programs may write private information to stderr.
         return Err(other(format!(
-            "macOS client install failed ({}); review and run --print-root-steps on your terminal",
+            "macOS client {action} failed ({}). Use {preview_flag} to review the steps",
             output.status_text()
         )));
     }
@@ -389,6 +394,20 @@ mod tests {
     use crate::sys::fake::Fake;
     use crate::{Os, Output};
     use std::{fs, process::Command};
+
+    #[test]
+    fn uninstall_failure_names_its_preview_flag_and_omits_process_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = Fake::new(dir.path(), Os::MacOs);
+        f.on(|_| Output::failure(1, "private subprocess output"));
+        let error = uninstall(&f, false, false).unwrap_err().to_string();
+        assert!(
+            f.output()
+                .contains("Run these macOS client uninstall steps?")
+        );
+        assert!(error.contains("client uninstall failed") && error.contains("--dry-run"));
+        assert!(!error.contains("private subprocess output"));
+    }
 
     #[test]
     fn printed_daemons_migrate_login_jobs_and_resume_after_interruption() {
@@ -460,6 +479,23 @@ mod tests {
                 .exists()
         );
         fs::remove_file(fixture.join("admin")).unwrap();
+        for server in [
+            Service::Hub,
+            Service::Coord,
+            Service::Console,
+            Service::Slack,
+        ] {
+            let plist = fixture.join(format!("Library/LaunchDaemons/{}.plist", server.label()));
+            fs::write(&plist, "server account alias UID 520").unwrap();
+            let denied = run(&script);
+            assert!(!denied.status.success(), "{server:?}");
+            assert!(
+                String::from_utf8_lossy(&denied.stderr)
+                    .contains(&format!("_bot runs the {} service", server.short()))
+            );
+            assert!(!fixture.join("input._bot").exists());
+            fs::remove_file(plist).unwrap();
+        }
         let missing_logs = script
             .lines()
             .filter(|line| !line.starts_with("job_log _"))

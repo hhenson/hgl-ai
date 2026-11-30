@@ -4,6 +4,7 @@ id() {
     case "$1:${2:-}" in
         -un:) echo owner ;;
         -u:|-u:owner) echo 501 ;;
+        -u:server.role) echo 520 ;;
         -u:_bot) [ -f "$fixture/user._bot" ] && echo 520 ;;
         -u:_build) [ -f "$fixture/user._build" ] && echo 521 ;;
         -Gn:*) if [ -e "$fixture/admin" ]; then echo "staff admin"; else echo staff; fi ;;
@@ -31,7 +32,7 @@ stat() {
 plutil() {
     case "$2" in
         EnvironmentVariables.HGL_AI_CLIENT_OWNER) echo owner ;;
-        UserName) case "$6" in *bridge.plist) echo _bot ;; *builder.plist) echo _build ;; *) return 1 ;; esac ;;
+        UserName) case "$6" in *hub.plist|*coord.plist|*console.plist|*slack.plist) echo server.role ;; *bridge.plist) echo _bot ;; *builder.plist) echo _build ;; *) return 1 ;; esac ;;
         *) return 1 ;;
     esac
 }

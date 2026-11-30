@@ -35,7 +35,7 @@ account() {
     groups=$(id -Gn "$name")
     [ -n "$groups" ] || fail "cannot verify groups for $name"
     case " $groups " in *" admin "*) fail "$name is an admin";; esac
-    for svc in console hub; do
+    for svc in hub coord console slack; do
         plist=/Library/LaunchDaemons/io.github.hhenson.hgl-ai.$svc.plist
         if [ -e "$plist" ]; then
             server=$(plutil -extract UserName raw -o - "$plist")

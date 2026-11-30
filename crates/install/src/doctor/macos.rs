@@ -30,13 +30,28 @@ fn identity(
     if expected.is_some_and(|name| name != user) {
         return Err("unexpected daemon UserName");
     }
-    if actual == 0 || actual == owner_uid || Some(actual) == console_uid {
+    let console_uid = console_uid.ok_or("cannot verify the console login UID")?;
+    if actual == 0 || actual == owner_uid || actual == console_uid {
         return Err("daemon runs as root or the owner");
     }
-    if let Some((console, _)) = service::system_account(sys, Service::Console)
-        && Some(actual) == uid(sys, &console)
-    {
-        return Err("daemon runs as the console service user");
+    for server in [
+        Service::Hub,
+        Service::Coord,
+        Service::Console,
+        Service::Slack,
+    ] {
+        match service::daemon_property(sys, server, "UserName") {
+            Some(name) => {
+                let server_uid = uid(sys, &name).ok_or("cannot verify server service UID")?;
+                if actual == server_uid {
+                    return Err("daemon shares a UID with a server service");
+                }
+            }
+            None if sys.exists(&service::system_unit_path(crate::Os::MacOs, server)) => {
+                return Err("cannot verify server service UserName");
+            }
+            None => {}
+        }
     }
     let groups =
         query(sys, Cmd::new("id").args(["-Gn", &user])).ok_or("cannot check admin membership")?;
@@ -75,8 +90,12 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
     let mut gui_users = std::collections::BTreeSet::new();
     gui_users.extend(me.and_then(|u| uid(sys, u)));
     gui_users.extend(cfg.and_then(|c| uid(sys, c.builder.user.as_deref()?)));
-    let console = query(sys, Cmd::new("stat").args(["-f", "%Su", "/dev/console"]));
-    let console_uid = console.as_deref().and_then(|u| uid(sys, u));
+    let console_uid = query(sys, Cmd::new("stat").args(["-f", "%u", "/dev/console"]))
+        .and_then(|v| v.parse::<u32>().ok());
+    let console = console_uid
+        .filter(|id| *id != 0)
+        .and_then(|id| query(sys, Cmd::new("id").args(["-un", &id.to_string()])))
+        .filter(|name| account_name(name));
     gui_users.extend(console_uid);
     let mut roles = Vec::new();
     let mut protected_homes = std::collections::BTreeSet::new();
@@ -84,8 +103,8 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
     for s in [Service::Bridge, Service::Builder] {
         let label = s.label();
         let plist = service::system_unit_path(crate::Os::MacOs, s);
-        let owner = installing_owner(sys, s);
-        gui_users.extend(owner.as_deref().and_then(|u| uid(sys, u)));
+        let owner = installing_owner(sys, s).and_then(|name| uid(sys, &name).map(|id| (name, id)));
+        gui_users.extend(owner.as_ref().map(|(_, id)| *id));
         let job = query(
             sys,
             Cmd::new("launchctl").args(["print", &format!("system/{label}")]),
@@ -99,8 +118,9 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
             protected_homes.extend(
                 owner
                     .as_ref()
+                    .filter(|(_, id)| *id != 0)
+                    .map(|(name, _)| name)
                     .or(console.as_ref())
-                    .filter(|u| uid(sys, u).is_some_and(|id| id != 0))
                     .cloned(),
             );
         }
@@ -115,7 +135,7 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
             continue;
         };
         let name = format!("{} account", s.short());
-        let Some((owner, owner_uid)) = owner.and_then(|u| uid(sys, &u).map(|id| (u, id))) else {
+        let Some((owner, owner_uid)) = owner else {
             out.push(Check::fail(
                 name,
                 "cannot identify the installing owner",
@@ -224,6 +244,105 @@ mod tests {
     use crate::{Os, Output, sys::fake::Fake};
 
     #[test]
+    fn rejects_uid_shared_with_each_installed_server_job() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::MacOs);
+        for server in [
+            Service::Hub,
+            Service::Coord,
+            Service::Console,
+            Service::Slack,
+        ] {
+            for client in [Service::Bridge, Service::Builder] {
+                f.on(move |cmd| {
+                    let args: Vec<_> = cmd.args.iter().map(String::as_str).collect();
+                    match (cmd.program.as_str(), args.as_slice()) {
+                        ("plutil", ["-extract", "UserName", .., p])
+                            if p.ends_with(&format!("{}.plist", server.label())) =>
+                        {
+                            Output::success("server.role")
+                        }
+                        ("plutil", ["-extract", "UserName", .., p])
+                            if p.ends_with(&format!("{}.plist", client.label())) =>
+                        {
+                            Output::success("agents")
+                        }
+                        ("id", ["-u", "server.role" | "agents"]) => Output::success("520"),
+                        ("id", ["-Gn", "agents"]) => Output::success("staff"),
+                        ("ps", ["-o", "uid=", "-p", "41"]) => Output::success("520"),
+                        _ => Output::failure(1, ""),
+                    }
+                });
+                assert_eq!(
+                    identity(&f, client, "pid = 41", None, 501, Some(502)),
+                    Err("daemon shares a UID with a server service"),
+                    "{server:?} / {client:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dotted_console_login_protects_uid_gui_jobs_and_home() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::MacOs);
+        for marked in [true, false] {
+            f.on(move |cmd| {
+                let args: Vec<_> = cmd.args.iter().map(String::as_str).collect();
+                match (cmd.program.as_str(), args.as_slice()) {
+                    ("stat", ["-f", "%u", "/dev/console"]) => Output::success("520"),
+                    ("id", ["-un", "520"]) => Output::success("first.last"),
+                    ("id", ["-u", "installer"]) => Output::success("501"),
+                    ("id", ["-u", "agents"]) => Output::success("520"),
+                    ("id", ["-Gn", "agents"]) => Output::success("staff"),
+                    ("plutil", ["-extract", key, .., p]) if p.ends_with("hgl-ai.bridge.plist") => {
+                        match *key {
+                            "EnvironmentVariables.HGL_AI_CLIENT_OWNER" if marked => {
+                                Output::success("installer")
+                            }
+                            "UserName" => Output::success("agents"),
+                            _ => Output::failure(1, ""),
+                        }
+                    }
+                    ("launchctl", ["print", "system/io.github.hhenson.hgl-ai.bridge"]) => {
+                        Output::success("pid = 41")
+                    }
+                    ("ps", ["-o", "uid=", "-p", "41"]) => Output::success("520"),
+                    ("launchctl", ["print", "gui/520/io.github.hhenson.hgl-ai.bridge"]) => {
+                        Output::success("state = running")
+                    }
+                    ("dscl", [".", "-read", "/Users/first.last", "NFSHomeDirectory"]) => {
+                        Output::success("NFSHomeDirectory: /Users/first.last")
+                    }
+                    ("stat", ["-f", "%Lp", "/Users/first.last"]) => Output::success("755"),
+                    _ => Output::failure(1, ""),
+                }
+            });
+            let out = checks(&f, None, None);
+            if marked {
+                assert!(
+                    out.iter().any(|c| c.name == "bridge account"
+                        && c.level == Level::Fail
+                        && c.detail == "daemon runs as root or the owner"),
+                    "{out:?}"
+                );
+            } else {
+                assert!(
+                    out.iter()
+                        .any(|c| c.name == "home permissions" && c.detail.contains("first.last")),
+                    "{out:?}"
+                );
+            }
+            assert!(
+                out.iter().any(|c| c.name == "bridge login agent"
+                    && c.level == Level::Fail
+                    && c.detail.contains("520")),
+                "{out:?}"
+            );
+        }
+    }
+
+    #[test]
     fn checks_running_uids_admin_owner_home_and_leftover_agents() {
         let d = tempfile::tempdir().unwrap();
         let f = Fake::new(d.path(), Os::MacOs);
@@ -279,6 +398,7 @@ mod tests {
                             "plutil",
                             ["-extract", "EnvironmentVariables.HGL_AI_CLIENT_OWNER", ..],
                         ) => Output::success("owner"),
+                        ("stat", ["-f", "%u", "/dev/console"]) => Output::success("501"),
                         ("id", ["-u", "owner"]) => Output::success("501"),
                         ("id", ["-u", "console"]) => Output::success("510"),
                         ("id", ["-u", "agents"]) => Output::success("520"),
