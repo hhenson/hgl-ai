@@ -1371,6 +1371,7 @@ dependencies = [
  "hgl-ai-tree",
  "libc",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1562,10 +1563,10 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-seatbelt"
-version = "2026.11.1"
+version = "2026.11.2"
 dependencies = [
  "libc",
- "regex",
+ "rustix",
  "tempfile",
 ]
 

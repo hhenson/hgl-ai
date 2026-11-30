@@ -8,12 +8,15 @@ use hgl_ai_seatbelt::{Launch, Mode, Network, Role, service_home};
 
 pub(crate) fn seat(
     cfg: &Config,
-    config_path: &Path,
+    opts: &crate::Options,
     runtime: Runtime,
     work: &Path,
     clone: Option<&PathBuf>,
     screen: bool,
-) -> io::Result<Launch> {
+) -> io::Result<Option<Launch>> {
+    if !hgl_ai_seatbelt::needs_profile(opts.require_seatbelt)? {
+        return Ok(None);
+    }
     let home = service_home()?;
     let (key, default) = match runtime {
         Runtime::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
@@ -46,15 +49,26 @@ pub(crate) fn seat(
     if runtime != Runtime::Agy {
         run.set_env(key, state.canonicalize()?);
     }
+    let bin = opts
+        .bins
+        .get(&runtime)
+        .map(PathBuf::as_path)
+        .unwrap_or_else(|| Path::new(runtime.as_str()));
+    run.grant_program(bin)?;
     run.toolchain(&home)?;
     run.set_env("CARGO_HOME", cache.join("cargo"));
     if screen {
-        return Ok(run);
+        return Ok(Some(run));
     }
     if let Some(path) = clone {
         run.grant(path, true)?;
     }
-    let config = run.grant(config_path, false)?;
+    let config = run.grant(
+        opts.config_path
+            .as_deref()
+            .ok_or_else(|| io::Error::other("missing seat configuration path"))?,
+        false,
+    )?;
     run.set_env("HGL_AI_CONFIG", config);
     let token = cfg.token_file().map_err(io::Error::other)?;
     let token = run.grant(&token, false)?;
@@ -78,10 +92,8 @@ pub(crate) fn seat(
         .map(hgl_ai_config::expand)
         .transpose()
         .map_err(io::Error::other)?;
-    let home_paths = [cfg.work_root(), cfg.data_dir()]
-        .into_iter()
-        .flatten()
+    let home_paths = std::iter::once(cfg.work_root().map_err(io::Error::other)?)
         .chain((runtime == Runtime::Agy).then_some(state));
     run.map_seat_home(&home, home_paths, github_token.as_deref())?;
-    Ok(run)
+    Ok(Some(run))
 }

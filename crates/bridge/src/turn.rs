@@ -974,23 +974,22 @@ impl<B: BusApi> Bridge<B> {
         let before = if added_author { clean_head(&cwd) } else { None };
         // Running from here: the task is valid, its tree ready and its lock ours (hgl-ai#173).
         let _running = crate::TurnMark::new(&job.seat, &job.target, &self.beat_now);
-        let sandbox = if cfg!(target_os = "macos") {
-            let Some(config) = self.opts.config_path.as_deref() else {
-                return Outcome::PrepFailed("Seatbelt seat: missing configuration path".into());
-            };
-            match crate::seatbelt::seat(&self.cfg, config, r.runtime, &dir, writable.get(1), false)
-            {
-                Ok(run) => Some(run),
-                Err(e) => return Outcome::PrepFailed(format!("Seatbelt seat: {e}")),
-            }
-        } else {
-            None
+        let sandbox = match crate::seatbelt::seat(
+            &self.cfg,
+            &self.opts,
+            r.runtime,
+            &dir,
+            writable.get(1),
+            false,
+        ) {
+            Ok(sandbox) => sandbox,
+            Err(e) => return Outcome::PrepFailed(format!("Seatbelt seat: {e}")),
         };
         let run = proc::run_agent(
             r.runtime,
             &self.opts.usage_sources.credentials,
             &spec,
-            sandbox.as_ref(),
+            proc::AgentLaunch::Seat(sandbox.as_ref()),
             limits,
             job.stop.clone(),
             Some(&held),

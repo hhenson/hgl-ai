@@ -119,6 +119,7 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
         disk: Arc::new(Statvfs),
     };
     let mut opts = Options::from_config(&cfg);
+    opts.require_seatbelt = a.require_seatbelt;
     opts.config_path = Some(ctx.config_path()?);
     let bridge = Bridge::new(cfg, bus, trees, deps, opts);
     if let Some((screen, controller)) = screen {

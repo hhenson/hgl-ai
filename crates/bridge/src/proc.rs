@@ -124,13 +124,20 @@ const STDERR_TAIL: usize = 16 * 1024;
 const DRAIN: Duration = Duration::from_secs(2);
 const REAP_WAIT: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Copy)]
+pub enum AgentLaunch<'a> {
+    Host,
+    Seat(Option<&'a hgl_ai_seatbelt::Launch>),
+    Screen(Option<&'a hgl_ai_seatbelt::Launch>),
+}
+
 /// Start a headless model only after its noninteractive login check succeeds.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_agent(
     runtime: Runtime,
     credentials: &ProbeCredentials,
     spec: &CmdSpec,
-    sandbox: Option<&hgl_ai_seatbelt::Launch>,
+    launch: AgentLaunch<'_>,
     limits: Limits,
     stop: watch::Receiver<Stop>,
     lock: Option<&FileLock>,
@@ -140,6 +147,11 @@ pub async fn run_agent(
     out_log: Option<std::fs::File>,
     err_log: Option<std::fs::File>,
 ) -> Run {
+    let (sandbox, env) = match launch {
+        AgentLaunch::Host => (None, AgentEnv::Host),
+        AgentLaunch::Seat(sandbox) => (sandbox, AgentEnv::Seat(runtime)),
+        AgentLaunch::Screen(sandbox) => (sandbox, AgentEnv::Screen),
+    };
     if let Some(why) = missing_program(spec) {
         return not_started(Ended::CannotStart(why));
     }
@@ -162,7 +174,8 @@ pub async fn run_agent(
             Err(e) => return not_started(Ended::CannotStart(format!("Seatbelt seat: {e}"))),
         };
         let mut has_models = false;
-        let check = run(
+        let check = run_with_env(
+            env,
             &probe,
             Limits {
                 timeout: limits.timeout.min(Duration::from_secs(20)),
@@ -198,8 +211,8 @@ pub async fn run_agent(
         Ok(spec) => spec,
         Err(e) => return not_started(Ended::CannotStart(format!("Seatbelt seat: {e}"))),
     };
-    run(
-        &spec, limits, stop, lock, marker, slot, on_line, out_log, err_log,
+    run_with_env(
+        env, &spec, limits, stop, lock, marker, slot, on_line, out_log, err_log,
     )
     .await
 }
@@ -228,6 +241,67 @@ fn sandbox_spec<'a>(
 pub async fn run(
     spec: &CmdSpec,
     limits: Limits,
+    stop: watch::Receiver<Stop>,
+    lock: Option<&FileLock>,
+    marker: &str,
+    slot: Option<&TreeSlot>,
+    on_line: impl FnMut(&str) + Send,
+    out_log: Option<std::fs::File>,
+    err_log: Option<std::fs::File>,
+) -> Run {
+    run_with_env(
+        AgentEnv::Host,
+        spec,
+        limits,
+        stop,
+        lock,
+        marker,
+        slot,
+        on_line,
+        out_log,
+        err_log,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum AgentEnv {
+    Host,
+    Seat(Runtime),
+    Screen,
+}
+
+impl AgentEnv {
+    fn allows(self, key: &std::ffi::OsStr) -> bool {
+        let key = key.to_str().unwrap_or("");
+        if matches!(
+            key,
+            "PATH" | "LANG" | "LC_ALL" | "HOME" | "TMPDIR" | "USER" | "LOGNAME" | "DEVELOPER_DIR"
+        ) {
+            return true;
+        }
+        match self {
+            Self::Host => true,
+            Self::Screen => key == "CLAUDE_CONFIG_DIR",
+            Self::Seat(_) if matches!(key, "GH_TOKEN" | "GITHUB_TOKEN") => true,
+            Self::Seat(Runtime::Claude) => matches!(
+                key,
+                "CLAUDE_CONFIG_DIR"
+                    | "CLAUDE_CODE_OAUTH_TOKEN"
+                    | "ANTHROPIC_API_KEY"
+                    | "ANTHROPIC_AUTH_TOKEN"
+            ),
+            Self::Seat(Runtime::Codex) => matches!(key, "CODEX_HOME" | "OPENAI_API_KEY"),
+            Self::Seat(Runtime::Agy) => key == "GEMINI_API_KEY",
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_with_env(
+    env: AgentEnv,
+    spec: &CmdSpec,
+    limits: Limits,
     mut stop: watch::Receiver<Stop>,
     lock: Option<&FileLock>,
     marker: &str,
@@ -253,6 +327,15 @@ pub async fn run(
     if lock.is_some() {
         cmd.args(["-c", r#"exec 9<&0; /bin/cat <&9 | "$@""#, "hgl-ai-turn"])
             .arg(&spec.program);
+    }
+    if cfg!(target_os = "macos") && !matches!(env, AgentEnv::Host) {
+        // CapCommand replays explicit environment edits when creating the child.
+        for (key, _) in std::env::vars_os() {
+            if !env.allows(&key) {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.envs(unattended::ENV.iter().copied());
     }
     cmd.args(&spec.args).current_dir(&spec.cwd);
     for (k, v) in &spec.env {
@@ -885,6 +968,25 @@ fn read_tail(mut r: impl Read, mut log: Option<std::fs::File>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seat_environment_keeps_only_its_runtime_auth() {
+        assert!(!AgentEnv::Screen.allows("GH_TOKEN".as_ref()));
+        assert!(!AgentEnv::Screen.allows("CLAUDE_CODE_OAUTH_TOKEN".as_ref()));
+        for rt in Runtime::ALL {
+            assert!(AgentEnv::Seat(*rt).allows("PATH".as_ref()));
+            assert!(!AgentEnv::Seat(*rt).allows("HGL_AI_HUB_CREDENTIAL".as_ref()));
+            assert!(!AgentEnv::Seat(*rt).allows("SSH_AUTH_SOCK".as_ref()));
+            assert_eq!(
+                AgentEnv::Seat(*rt).allows("ANTHROPIC_API_KEY".as_ref()),
+                *rt == Runtime::Claude
+            );
+            assert_eq!(
+                AgentEnv::Seat(*rt).allows("OPENAI_API_KEY".as_ref()),
+                *rt == Runtime::Codex
+            );
+        }
+    }
 
     /// A value of `HGL_AI_TURN` unique per process and per call, as `Bridge::next_marker`
     /// makes: `reap` kills every process carrying a turn's marker, so a fixed one lets two

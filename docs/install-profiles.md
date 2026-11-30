@@ -420,10 +420,11 @@ credential. Both jobs run at boot from `/Library/LaunchDaemons`.
 The bridge wraps seat turns in the built-in Seatbelt seat profile. The native
 builder wraps each recipe step in the loopback-only builder-step profile.
 Both services keep their process watchdog outside the profile. Each child
-gets a temporary home and scratch directory. Seat logins use their runtime's
-file store. A foreground build started by a confined seat inherits its profile
-and retains the recipe's resource limits. Seats can read the configured
-GitHub token file. Builder steps receive recipe variables and tool paths. Prime the
+gets a temporary home and scratch directory. Seat turns receive their runtime's
+login environment and read-only access to the configured GitHub token file.
+A foreground build started by a confined seat inherits its profile and retains
+the recipe's resource limits. Both foreground and daemon steps start with a
+clean environment containing the recipe variables and tool paths. Prime the
 builder account's `~/.cache/hgl-ai/seatbelt-builder/cargo` and `npm` caches
 for offline builds. SSH-only macOS builders require a native builder installation.
 

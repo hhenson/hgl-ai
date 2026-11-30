@@ -112,6 +112,8 @@ pub struct Options {
     pub max_line: usize,
     /// Turn logs kept per task directory.
     pub keep_logs: usize,
+    /// Installed service jobs always apply their own role profile.
+    pub require_seatbelt: bool,
     pub config_path: Option<PathBuf>,
     pub bins: BTreeMap<Runtime, PathBuf>,
     /// How turns are capped; `None` detects it (`hgl_ai_cap::Method::detect`).
@@ -143,6 +145,7 @@ impl Options {
             kill_grace: Duration::from_secs(10),
             max_line: 16 << 20,
             keep_logs: 10,
+            require_seatbelt: false,
             config_path: Config::default_path().ok(),
             bins: Runtime::ALL
                 .iter()

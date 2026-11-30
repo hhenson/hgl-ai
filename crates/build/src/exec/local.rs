@@ -21,6 +21,7 @@ pub struct Local {
     root: PathBuf,
     sdk: BTreeMap<String, String>,
     git: Git,
+    require_seatbelt: bool,
 }
 
 impl Local {
@@ -30,7 +31,13 @@ impl Local {
             root,
             sdk,
             git,
+            require_seatbelt: false,
         }
+    }
+
+    pub fn require_seatbelt(mut self, required: bool) -> Self {
+        self.require_seatbelt = required;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -66,54 +73,22 @@ impl Local {
             scratch,
             None,
         )?;
-        if ws.job.is_none() {
-            run.grant(Path::new(&ws.build), true)?;
-        }
-        if let Some(clone) = &ws.clone {
-            run.grant(Path::new(clone), false)?;
-        }
-        if let Some(slot) = &step.cargo_slot {
-            if slot.parent() != Some(self.cargo_cache_dir().as_path()) {
-                return Err(std::io::Error::other("unexpected Cargo lease directory"));
-            }
-            std::fs::create_dir_all(slot)?;
-            run.grant(slot, true)?;
-        }
-        for sdk in self.sdk.keys().filter_map(|k| self.sdk(k)) {
-            run.grant(Path::new(&sdk), false)?;
-        }
+        self.grant_step_paths(ws, step.cargo_slot.as_deref(), |path, write| {
+            run.grant(path, write).map(drop)
+        })?;
         run.toolchain(&home)?;
         run.set_env("CARGO_HOME", cache.join("cargo"));
         run.set_env("npm_config_cache", cache.join("npm"));
         // Recipe variables reach only env inside the sandbox, never the launcher
         // or dynamic loader. Drop the daemon's credentials before starting sh.
         let mut cmd = run.command("/usr/bin/env")?;
-        cmd.arg("-i");
-        for name in ["PATH", "LANG", "LC_ALL", "DEVELOPER_DIR"] {
-            if let Some(val) = std::env::var_os(name) {
-                let mut pair = std::ffi::OsString::from(format!("{name}="));
-                pair.push(val);
-                cmd.arg(pair);
-            }
-        }
-        for (key, value) in &step.env {
-            if key.is_empty() || key.starts_with('-') || key.contains('=') {
-                return Err(std::io::Error::other("invalid recipe environment name"));
-            }
-            cmd.arg(format!("{key}={value}"));
-        }
-        for (key, val) in &run.env {
-            let mut pair = key.clone();
-            pair.push("=");
-            pair.push(val);
-            cmd.arg(pair);
-        }
+        step_environment(&mut cmd, step, &run.env)?;
         let src = Path::new(&ws.src).canonicalize()?;
         let cwd = src.join(&step.cwd).canonicalize()?;
         if !cwd.starts_with(&src) || !src.starts_with(work.canonicalize()?) {
             return Err(std::io::Error::other("step cwd outside checkout"));
         }
-        cmd.args(["/bin/sh", "-c", &step.script]).current_dir(cwd);
+        cmd.current_dir(cwd);
         let mut result = run_capped(&cmd, cap, log, cancel);
         if result.exit != Some(0)
             && result.error.is_none()
@@ -125,25 +100,102 @@ impl Local {
         Ok(result)
     }
 
+    fn grant_step_paths(
+        &self,
+        ws: &Workspace,
+        cargo_slot: Option<&Path>,
+        mut grant: impl FnMut(&Path, bool) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        if ws.job.is_none() {
+            std::fs::create_dir_all(&ws.build)?;
+            grant(Path::new(&ws.build), true)?;
+        }
+        if let Some(clone) = &ws.clone {
+            grant(Path::new(clone), false)?;
+        }
+        if let Some(slot) = cargo_slot {
+            if slot.parent() != Some(self.cargo_cache_dir().as_path()) {
+                return Err(std::io::Error::other("unexpected Cargo lease directory"));
+            }
+            std::fs::create_dir_all(slot)?;
+            grant(slot, true)?;
+        }
+        for sdk in self.sdk.keys().filter_map(|k| self.sdk(k)) {
+            if Path::new(&sdk).try_exists()? {
+                grant(Path::new(&sdk), false)?;
+            }
+        }
+        Ok(())
+    }
+
     fn cargo_cache_dir(&self) -> PathBuf {
         self.root.join("cargo-cache").join(self.platform.as_str())
     }
 }
 
-/// A foreground step inherits the calling seat's confinement. Daemon jobs
-/// always need the builder-step policy, including its narrower access.
-fn needs_step_profile(
-    platform: Platform,
-    daemon_job: bool,
-    is_confined: impl FnOnce() -> std::io::Result<bool>,
-) -> std::io::Result<bool> {
-    if platform != Platform::Macos {
-        return Ok(false);
+/// Recipe variables are passed after env -i, never to sandbox-exec or its loader.
+fn step_environment(
+    cmd: &mut Command,
+    step: &StepSpec,
+    paths: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> std::io::Result<()> {
+    cmd.arg("-i");
+    for name in ["PATH", "LANG", "LC_ALL", "DEVELOPER_DIR"] {
+        if let Some(val) = std::env::var_os(name) {
+            let mut pair = std::ffi::OsString::from(format!("{name}="));
+            pair.push(val);
+            cmd.arg(pair);
+        }
     }
-    if daemon_job {
-        return Ok(true);
+    for (key, value) in &step.env {
+        if key.is_empty() || key.starts_with('-') || key.contains('=') {
+            return Err(std::io::Error::other("invalid recipe environment name"));
+        }
+        cmd.arg(format!("{key}={value}"));
     }
-    Ok(!is_confined()?)
+    for (key, val) in paths {
+        let mut pair = key.clone();
+        pair.push("=");
+        pair.push(val);
+        cmd.arg(pair);
+    }
+    cmd.args(["/bin/sh", "-c", &step.script]);
+    Ok(())
+}
+
+fn inherited_step(step: &StepSpec, cwd: &Path) -> std::io::Result<Command> {
+    let paths = ["HOME", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME"]
+        .into_iter()
+        .filter_map(|key| std::env::var_os(key).map(|val| (key.into(), val)))
+        .collect::<Vec<_>>();
+    let mut cmd = Command::new("/usr/bin/env");
+    step_environment(&mut cmd, step, &paths)?;
+    cmd.current_dir(cwd);
+    Ok(cmd)
+}
+
+/// Pin the root and each directory before enumerating or opening an artifact.
+fn artifact_directory(ws: &Workspace, dir: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    let roots = [&ws.src, &ws.build, &ws.tmp];
+    let (root, rel) = if let Some(job) = &ws.job {
+        dir.strip_prefix(job).ok().map(|rel| (job, rel))
+    } else {
+        roots
+            .into_iter()
+            .filter(|r| !r.is_empty())
+            .find_map(|root| dir.strip_prefix(root).ok().map(|rel| (root, rel)))
+    }
+    .ok_or_else(|| std::io::Error::other("artifact directory outside workspace"))?;
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut fd = open(root.as_str(), flags, Mode::empty())?;
+    for part in rel.components() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(std::io::Error::other("invalid artifact path"));
+        };
+        fd = openat(&fd, name, flags, Mode::empty())?;
+    }
+    Ok(fd)
 }
 
 impl HostOps for Local {
@@ -327,22 +379,21 @@ impl Executor for Local {
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
             .with_address_limit(step.address_limit);
-        needs_step_profile(
-            self.platform,
-            ws.job.is_some(),
-            hgl_ai_seatbelt::probe::is_confined,
-        )
-        .and_then(|required| {
-            if required {
-                self.profiled_step(ws, step, log, cancel, spec)
-            } else {
-                Ok(run_capped(&cmd, spec, log, cancel))
-            }
-        })
-        .unwrap_or_else(|e| StepRun {
-            error: Some(format!("Seatbelt builder-step: {e}")),
-            ..Default::default()
-        })
+        hgl_ai_seatbelt::needs_profile(self.require_seatbelt)
+            .and_then(|required| {
+                if required {
+                    self.profiled_step(ws, step, log, cancel, spec)
+                } else if self.platform == Platform::Macos {
+                    let cmd = inherited_step(step, &Path::new(&ws.src).join(&step.cwd))?;
+                    Ok(run_capped(&cmd, spec, log, cancel))
+                } else {
+                    Ok(run_capped(&cmd, spec, log, cancel))
+                }
+            })
+            .unwrap_or_else(|e| StepRun {
+                error: Some(format!("Seatbelt builder-step: {e}")),
+                ..Default::default()
+            })
     }
 
     fn collect(
@@ -368,31 +419,60 @@ impl Executor for Local {
                 (Some(d), Some(f)) => (d.to_path_buf(), f.to_string_lossy().into_owned()),
                 _ => continue,
             };
-            let Ok(rd) = std::fs::read_dir(&dir) else {
+            let Ok(directory) = artifact_directory(ws, &dir) else {
                 continue;
             };
-            let mut names: Vec<_> = rd
+            let Ok(entries) = rustix::fs::Dir::read_from(&directory) else {
+                continue;
+            };
+            let mut names: Vec<_> = entries
                 .flatten()
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| wildcard(&pat, n))
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_str().ok()?;
+                    (name != "." && name != ".." && wildcard(&pat, name)).then(|| name.to_owned())
+                })
                 .collect();
             names.sort();
             for n in names {
                 if out.len() >= ARTIFACT_FILES || cancel.is_cancelled() {
                     return out;
                 }
-                let from = dir.join(&n);
-                let len = std::fs::metadata(&from).map(|m| m.len()).unwrap_or(0);
-                if total + len > ARTIFACT_LIMIT {
+                use rustix::fs::{Mode, OFlags, openat};
+                use std::io::Read as _;
+                let Ok(fd) = openat(
+                    &directory,
+                    n.as_str(),
+                    OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) else {
+                    continue;
+                };
+                let file = std::fs::File::from(fd);
+                let Ok(meta) = file.metadata() else { continue };
+                let budget = ARTIFACT_LIMIT - total;
+                if !meta.is_file() || meta.len() > budget {
                     continue;
                 }
                 if std::fs::create_dir_all(dest).is_err() {
                     return out;
                 }
+                // Publish only a complete regular file. Replacing a destination name
+                // atomically also avoids following a pre-existing destination symlink.
+                let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dest) else {
+                    continue;
+                };
+                let Ok(bytes) = std::io::copy(&mut file.take(budget + 1), &mut tmp) else {
+                    continue;
+                };
                 let to = dest.join(&n);
-                if std::fs::copy(&from, &to).is_ok() {
-                    total += len;
+                use std::os::unix::fs::PermissionsExt;
+                let permissions =
+                    std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777);
+                if bytes <= budget
+                    && tmp.as_file().set_permissions(permissions).is_ok()
+                    && tmp.persist(&to).is_ok()
+                {
+                    total += bytes;
                     out.push(to);
                 }
             }
@@ -533,21 +613,53 @@ pub fn free_gb(p: &Path) -> Option<u64> {
 mod tests {
     use super::*;
     #[test]
-    fn confined_foreground_steps_inherit_the_profile_and_unknown_membership_fails_closed() {
-        let mac = Platform::Macos;
-        assert!(!needs_step_profile(mac, false, || Ok(true)).unwrap());
-        assert!(needs_step_profile(mac, false, || Ok(false)).unwrap());
-        assert!(needs_step_profile(mac, false, || Err(std::io::Error::other("unknown"))).is_err());
-        assert!(
-            needs_step_profile(mac, true, || panic!(
-                "daemon job must apply its own profile"
-            ))
-            .unwrap()
+    fn confined_steps_drop_credentials_and_preserve_explicit_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let step = StepSpec {
+            cargo_slot: None, name: "env".into(), cwd: ".".into(), env: vec![("RECIPE_VAR".into(), "kept".into())],
+            script: r#"test -z "${HGL_AI_HUB_CREDENTIAL+x}" && test -z "${CODEX_HOME+x}" && test "$RECIPE_VAR" = kept && test -n "$HOME""#.into(),
+            mem_bytes: 1 << 30, time: Duration::from_secs(10), address_limit: true,
+        };
+        let mut cmd = inherited_step(&step, dir.path()).unwrap();
+        cmd.env("HGL_AI_HUB_CREDENTIAL", "fixture")
+            .env("CODEX_HOME", "fixture");
+        assert!(cmd.status().unwrap().success());
+    }
+
+    #[test]
+    fn foreground_grants_create_the_build_dir_and_skip_absent_sdk_prefixes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let sdk = fixture.path().join("installed");
+        std::fs::create_dir(&sdk).unwrap();
+        let build = fixture.path().join("build");
+        let ws = Workspace {
+            src: fixture.path().display().to_string(),
+            build: build.display().to_string(),
+            tmp: fixture.path().display().to_string(),
+            job: None,
+            clone: None,
+            base_sha: None,
+        };
+        let local = Local::new(
+            fixture.path().into(),
+            BTreeMap::from([
+                (
+                    "absent".into(),
+                    fixture.path().join("absent").display().to_string(),
+                ),
+                ("installed".into(), sdk.display().to_string()),
+            ]),
+            Git::default(),
         );
-        assert!(
-            !needs_step_profile(Platform::Linux, false, || panic!("Linux has no Seatbelt"))
-                .unwrap()
-        );
+        let mut grants = Vec::new();
+        local
+            .grant_step_paths(&ws, None, |p, write| {
+                assert!(p.is_dir());
+                grants.push((p.to_owned(), write));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(grants, [(build, true), (sdk, false)]);
     }
 
     #[test]

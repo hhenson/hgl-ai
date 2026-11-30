@@ -1198,6 +1198,21 @@ pub fn lanes_with<F>(
 where
     F: Fn(&str, &str, PathBuf, &Path, ssh::Dialect) -> std::io::Result<Arc<ssh::Conn>>,
 {
+    configured_lanes(cfg, ssh_program, false, connect)
+}
+
+pub fn configured_lanes<F>(
+    cfg: &hgl_ai_config::Config,
+    ssh_program: PathBuf,
+    require_seatbelt: bool,
+    connect: F,
+) -> Result<Vec<Arc<Lane>>, ServiceError>
+where
+    F: Fn(&str, &str, PathBuf, &Path, ssh::Dialect) -> std::io::Result<Arc<ssh::Conn>>,
+{
+    for remote in &cfg.builder.remote {
+        ssh::supported(remote.platform).map_err(|e| ServiceError::Other(e.to_string()))?;
+    }
     use hgl_ai_proto::build::builder_inbox;
     let err = |e: &dyn std::fmt::Display| ServiceError::Other(e.to_string());
     let work_root =
@@ -1213,7 +1228,8 @@ where
             root.clone(),
             cfg.builder.sdk.clone(),
             hgl_ai_tree::Git::default(),
-        );
+        )
+        .require_seatbelt(require_seatbelt);
         out.push(Arc::new(
             Lane::new(
                 cfg.host.clone(),

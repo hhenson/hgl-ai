@@ -53,6 +53,34 @@ pub fn service_home() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("service HOME is missing"))
 }
 
+fn escape_ere(path: &str) -> String {
+    let mut literal = String::new();
+    for c in path.chars() {
+        if r"[]\.^$*+?(){}|".contains(c) {
+            literal.push('\\');
+        }
+        literal.push(c);
+    }
+    literal
+}
+
+/// Installed role supervisors apply a fresh profile for every child. Foreground
+/// tools and test services can inherit a sandbox confirmed by the kernel.
+pub fn needs_profile(required: bool) -> io::Result<bool> {
+    profile_policy(cfg!(target_os = "macos"), required, probe::is_confined)
+}
+
+fn profile_policy(
+    macos: bool,
+    required: bool,
+    confined: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    if !macos || required {
+        return Ok(macos);
+    }
+    Ok(!confined()?)
+}
+
 fn darwin_dir(key: &str) -> io::Result<PathBuf> {
     let out = Command::new("/usr/bin/getconf").arg(key).output()?;
     let path = std::str::from_utf8(&out.stdout)
@@ -231,7 +259,7 @@ impl Launch {
                 .ok_or_else(|| io::Error::other("non-UTF8 Darwin temp path"))?;
             launch
                 .params
-                .push(("USER_DARWIN_TMP_RE".into(), regex::escape(utf8).into()));
+                .push(("USER_DARWIN_TMP_RE".into(), escape_ere(utf8).into()));
         }
         let hub = if let Network::Seat(port) = network {
             port
@@ -255,53 +283,98 @@ impl Launch {
         Ok(launch)
     }
 
-    pub fn link_home(&self, name: impl AsRef<Path>, target: &Path) -> io::Result<()> {
-        use std::ffi::CString;
-        use std::os::fd::AsRawFd;
-        use std::os::unix::ffi::OsStrExt;
-        let name = name.as_ref();
-        if name.file_name() != Some(name.as_os_str()) {
-            return Err(io::Error::other("invalid temporary home link"));
+    fn link_home(&self, relative: &Path, target: &Path) -> io::Result<()> {
+        use rustix::fs::{Mode, OFlags, mkdirat, openat, symlinkat};
+        use std::path::Component;
+        let mut parent = self.home_dir.try_clone()?;
+        let mut parts = relative.components().peekable();
+        while let Some(part) = parts.next() {
+            let Component::Normal(name) = part else {
+                return Err(io::Error::other("invalid temporary home path"));
+            };
+            if parts.peek().is_none() {
+                return Ok(symlinkat(target, &parent, name)?);
+            }
+            match mkdirat(&parent, name, Mode::RWXU) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => (),
+                Err(e) => return Err(e.into()),
+            }
+            parent = openat(
+                &parent,
+                name,
+                OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?
+            .into();
         }
-        let name = CString::new(name.as_os_str().as_bytes())?;
-        let target = CString::new(target.as_os_str().as_bytes())?;
-        // SAFETY: the directory is held open and both arguments are valid C strings.
-        if unsafe { libc::symlinkat(target.as_ptr(), self.home_dir.as_raw_fd(), name.as_ptr()) }
-            != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        Err(io::Error::other("empty temporary home path"))
     }
 
-    /// Maintain home-relative fleet paths under the per-run HOME. The GitHub
-    /// token gets an exact file rule; linking its first component grants
-    /// no additional access to adjacent service-account files.
+    /// Preserve home-relative paths while keeping their XDG parents private to this run.
     pub fn map_seat_home(
         &mut self,
         home: &Path,
         paths: impl IntoIterator<Item = PathBuf>,
         github_token: Option<&Path>,
     ) -> io::Result<()> {
+        for path in paths {
+            if let Ok(rel) = path.strip_prefix(home) {
+                self.link_home(rel, &path.canonicalize()?)?;
+            }
+        }
         if let Some(token) = github_token {
             let real = token.canonicalize()?;
             if !real.is_file() {
                 return Err(io::Error::other("GitHub token must be a regular file"));
             }
+            if let Ok(rel) = token.strip_prefix(home) {
+                self.link_home(rel, &real)?;
+            }
+            if token != real {
+                // An absolute configured alias is opened verbatim by the seat.
+                self.read_alias(token);
+            }
             self.params
                 .push(("GITHUB_TOKEN_FILE".into(), real.into_os_string()));
             self.profile.push_str("(allow file-read* (literal (param \"GITHUB_TOKEN_FILE\")))\n(allow file-read-metadata (path-ancestors (param \"GITHUB_TOKEN_FILE\")))\n");
         }
-        let mut linked = std::collections::BTreeSet::new();
-        for path in paths.into_iter().chain(github_token.map(Path::to_owned)) {
-            if let Ok(rel) = path.strip_prefix(home)
-                && let Some(std::path::Component::Normal(first)) = rel.components().next()
-                && linked.insert(first.to_owned())
-            {
-                self.link_home(first, &home.join(first))?;
-            }
-        }
         Ok(())
+    }
+
+    fn read_alias(&mut self, alias: &Path) {
+        let key = format!("ALIAS{}", self.params.len());
+        self.params.push((key.clone(), alias.as_os_str().into()));
+        self.profile.push_str(&format!("(allow file-read-metadata (literal (param \"{key}\")) (path-ancestors (param \"{key}\")))\n"));
+    }
+
+    pub fn grant_program(&mut self, program: &Path) -> io::Result<PathBuf> {
+        let path = if program.file_name() == Some(program.as_os_str()) {
+            std::env::var_os("PATH")
+                .and_then(|paths| {
+                    std::env::split_paths(&paths)
+                        .filter(|dir| dir.is_absolute())
+                        .map(|dir| dir.join(program))
+                        .find(|p| p.is_file())
+                })
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "runtime executable not found")
+                })?
+        } else {
+            if !program.is_absolute() {
+                return Err(io::Error::other(
+                    "runtime executable must be on PATH or absolute",
+                ));
+            }
+            program.to_owned()
+        };
+        let real = path.canonicalize()?;
+        if !real.is_file() {
+            return Err(io::Error::other("expected a runtime executable"));
+        }
+        if real != path {
+            self.read_alias(&path);
+        }
+        self.grant(&real, false)
     }
 
     pub fn set_env(&mut self, key: &str, val: impl AsRef<OsStr>) {
@@ -329,6 +402,7 @@ impl Launch {
 
     /// Read-only installed tools; do not grant the account's Cargo home (tokens).
     pub fn toolchain(&mut self, home: &Path) -> io::Result<()> {
+        self.grant(&std::env::current_exe()?, false)?;
         let rustup = std::env::var_os("RUSTUP_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".rustup"));
@@ -397,6 +471,38 @@ mod tests {
     }
 
     #[test]
+    fn installed_jobs_apply_a_role_and_nested_harnesses_only_inherit_confirmed_confinement() {
+        assert!(
+            profile_policy(true, true, || panic!(
+                "installed daemon must apply its role"
+            ))
+            .unwrap()
+        );
+        assert!(profile_policy(true, false, || Ok(false)).unwrap());
+        assert!(!profile_policy(true, false, || Ok(true)).unwrap());
+        assert!(profile_policy(true, false, || Err(io::Error::other("unknown"))).is_err());
+        assert!(!profile_policy(false, false, || panic!("no Seatbelt")).unwrap());
+    }
+
+    #[test]
+    fn shared_prefix_grants_only_the_runtime_and_supervisor_executables() {
+        let root = tempfile::tempdir().unwrap();
+        let mut run = fixture(root.path(), Role::Seat, Mode::MultiUser);
+        let bin = root.path().join("custom-cli");
+        fs::write(&bin, []).unwrap();
+        run.grant_program(&bin).unwrap();
+        run.toolchain(root.path()).unwrap();
+        for file in [bin, std::env::current_exe().unwrap()] {
+            assert!(
+                run.params
+                    .iter()
+                    .any(|(k, v)| k.starts_with("ROOT") && *v == file.canonicalize().unwrap())
+            );
+        }
+        assert!(run.grant_program(root.path()).is_err());
+    }
+
+    #[test]
     fn launcher_binds_real_paths_and_places_process_denials_last() {
         let tmp = tempfile::tempdir().unwrap();
         let alias = tmp.path().join("work alias");
@@ -448,10 +554,19 @@ mod tests {
         let config = home.join(".config/hgl-ai");
         fs::create_dir_all(&config).unwrap();
         let token = config.join("github.token");
-        fs::write(&token, b"fixture only").unwrap();
+        let real = home.join("credential-file");
+        fs::write(&real, b"fixture only").unwrap();
+        symlink(&real, &token).unwrap();
         let mut seat = fixture(&work, Role::Seat, Mode::MultiUser);
         seat.map_seat_home(&home, [], Some(&token)).unwrap();
         let cli_home = Path::new(&seat.env.iter().find(|(k, _)| k == "HOME").unwrap().1);
+        assert!(!cli_home.join(".config").is_symlink());
+        fs::create_dir(cli_home.join(".config/other")).unwrap();
+        assert!(!home.join(".config/other").exists());
+        assert_eq!(
+            fs::read_link(cli_home.join(".config/hgl-ai/github.token")).unwrap(),
+            real.canonicalize().unwrap()
+        );
         assert_eq!(
             cli_home
                 .join(".config/hgl-ai/github.token")
@@ -479,6 +594,14 @@ mod tests {
         );
         let mut other = fixture(&work, Role::Seat, Mode::MultiUser);
         assert!(other.map_seat_home(&home, [], Some(&config)).is_err());
+    }
+
+    #[test]
+    fn ere_preserves_hyphens_and_escapes_only_posix_metacharacters() {
+        assert_eq!(
+            escape_ere("/a-b/#&~/.x[0](1)+$"),
+            r"/a-b/#&~/\.x\[0\]\(1\)\+\$"
+        );
     }
 
     #[test]

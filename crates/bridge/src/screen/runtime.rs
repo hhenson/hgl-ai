@@ -48,31 +48,26 @@ impl Screen<'_> {
                 kill_grace: self.bridge.opts.kill_grace,
                 method: self.bridge.opts.cap_method,
             };
-            let sandbox = if cfg!(target_os = "macos") {
-                let config = self.bridge.opts.config_path.as_deref()?;
-                match crate::seatbelt::seat(
-                    &self.bridge.cfg,
-                    config,
-                    model.runtime,
-                    &path,
-                    None,
-                    true,
-                ) {
-                    Ok(run) => Some(run),
-                    Err(e) => {
-                        tracing::warn!("Seatbelt seat: {e}");
-                        return None;
-                    }
+            let sandbox = match crate::seatbelt::seat(
+                &self.bridge.cfg,
+                &self.bridge.opts,
+                model.runtime,
+                &path,
+                None,
+                true,
+            ) {
+                Ok(sandbox) => sandbox,
+                Err(e) => {
+                    tracing::warn!("Seatbelt seat: {e}");
+                    return None;
                 }
-            } else {
-                None
             };
             let spec = command(bin, &model, prompt, &path, &marker, sandbox.as_ref());
             let outcome = proc::run_agent(
                 model.runtime,
                 &self.bridge.opts.usage_sources.credentials.screen(),
                 &spec,
-                sandbox.as_ref(),
+                proc::AgentLaunch::Screen(sandbox.as_ref()),
                 limits,
                 stopped,
                 None,
@@ -175,7 +170,7 @@ fn command(
         ]
         .map(OsString::from),
     );
-    if sandbox.is_some() {
+    if cfg!(target_os = "macos") {
         args.extend(["--settings", r#"{"sandbox":{"enabled":false}}"#].map(OsString::from));
     }
     args.extend(model_args(model).into_iter().map(OsString::from));

@@ -93,7 +93,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         None => Bus::connect(&cfg).await?,
     };
     match args.cmd {
-        Cmd::Run { .. } => {
+        Cmd::Run { require_seatbelt } => {
             // A `builder` hub user writes verdicts; so does any client of a hub with one
             // shared token. A seat's user does not (docs/build.md BUILD-15). The hub, not
             // the file, says which: a bare NKey seed names no role.
@@ -111,7 +111,12 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             if let Some(reason) = &verdict_write_denial {
                 tracing::warn!("gate builds will be reported not run: {reason}");
             }
-            let lanes = service::lanes(&cfg, service::ssh_program())?;
+            let lanes = service::configured_lanes(
+                &cfg,
+                service::ssh_program(),
+                require_seatbelt,
+                hgl_ai_build::exec::ssh::Conn::new,
+            )?;
             let github = cfg.github.clone();
             let bus = Arc::new(bus);
             let pr_ended = if verdict_write_denial.is_none() {
