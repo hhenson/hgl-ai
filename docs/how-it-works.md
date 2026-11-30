@@ -227,11 +227,13 @@ that is clean, or conflicts only in documents ([ROLE-11](roles.md#2-gates)).
 **Pre-checks** (`PC-1`, `PC-2`, …) are rules drawn from past review findings, so
 the same mistake is caught before a reviewer spends time on it.
 
-- Implementors are asked to answer a fixed set before `ready`: restart, races,
-  stale commit, foreign senders, secrets, and a test that proves the change.
+- At each implementor turn, the bridge reads the hub rules and asks the author
+  to answer the applicable active rules by ID in Ready. The original six items
+  cover turns where the hub list is missing or unreadable.
 - A rule list on the hub lets the coordinator screen a Ready. Active findings go
   back to the author, at most twice per pull request.
-- Building the author's checklist from the hub's rules is planned (#209).
+- The coordinator sends the architect a daily harvest assignment to turn
+  recurring review findings into candidate rules.
 
 [Pre-check details](protocol.md#pre-check-rule-store).
 

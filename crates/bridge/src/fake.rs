@@ -39,6 +39,7 @@ struct Inner {
     quota_refusals: Mutex<Vec<QuotaRefusal>>,
     usage: Mutex<Vec<UsageRecord>>,
     state: Mutex<HashMap<String, String>>,
+    precheck_rules: Mutex<Option<(String, u64)>>,
     hosts: Mutex<Vec<HostRecord>>,
     deleted_hosts: Mutex<Vec<String>>,
     trees: Mutex<BTreeMap<String, TreeRecord>>,
@@ -84,6 +85,10 @@ fn g<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl FakeBus {
+    pub fn set_precheck_rules(&self, value: String, revision: u64) {
+        *g(&self.0.precheck_rules) = Some((value, revision));
+    }
+
     /// Queue `note` for `to`; returns its stream sequence.
     pub fn push(&self, to: &str, note: Note) -> u64 {
         note.validate().expect("a valid note");
@@ -383,6 +388,9 @@ impl BusApi for FakeBus {
     }
     async fn state_get(&self, key: &str) -> Result<Option<String>> {
         Ok(g(&self.0.state).get(key).cloned())
+    }
+    async fn precheck_rules_get(&self) -> Result<Option<(String, u64)>> {
+        Ok(g(&self.0.precheck_rules).clone())
     }
     async fn host_put(&self, rec: &HostRecord) -> Result<()> {
         g(&self.0.hosts).push(rec.clone());

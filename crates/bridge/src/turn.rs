@@ -916,6 +916,17 @@ impl<B: BusApi> Bridge<B> {
             .cloned();
         let items: Vec<prompt::Item> = job.notes.iter().map(|(s, d, n)| (*s, *d, n)).collect();
         let controller = self.cfg.controller().ok();
+        let author_checklist = if seat.cfg.role == Role::Implementor {
+            prompt::load_author_checklist(
+                &self.bus,
+                &name,
+                &self.cfg.github.owner,
+                file.as_ref().map(|f| f.repo.as_str()),
+            )
+            .await
+        } else {
+            None
+        };
         let text = prompt::build(
             &prompt::Context {
                 host: &self.cfg.host,
@@ -930,6 +941,7 @@ impl<B: BusApi> Bridge<B> {
                 pushed_pr_head: pushed_pr_head.as_deref(),
                 hold: job.hold.as_deref(),
                 mode: job.mode.as_deref(),
+                author_checklist: author_checklist.as_deref(),
             },
             &items,
         );

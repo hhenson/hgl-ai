@@ -194,6 +194,16 @@ Open decisions are issues in this repository.
 
 ### Pre-check report
 
+The architect owns the rule list and the harvest. The controller keeps the
+review ledger. The coordinator assigns the harvest to `architect` daily when
+it watches `hgl-ai`. To back off, the architect sets the hub cadence with
+`hgl-ai state put precheck.harvest.period 3d` and records the change on #203.
+Deleting the setting restores the daily cadence.
+
+Harvest sendbacks, posted review receipts, bot inline findings and ledger
+escapes. Count occurrences and distinct PRs per failure. A new trial rule
+needs two PRs or one P1. Keep rule text on the hub and post counts on #203.
+
 `hgl-ai precheck report` reads the hub ledger for landed PRs. The date filter
 uses the UTC landing date. Upkeep uses all recorded evidence. A reported
 fix counts when the next checked Ready names its full head and the rule
