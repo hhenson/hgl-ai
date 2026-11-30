@@ -240,7 +240,7 @@ async fn power_expired_build_reasks_the_exact_envelope_once_or_reports_not_run()
         crate::power::reconcile(&b, &settings, end + 1)
             .await
             .unwrap();
-        let (m, _) = request::movement(&b, &id).await.unwrap().unwrap();
+        let m = request::movement(&b, &id).await.unwrap().unwrap();
         assert_eq!((m.through, m.job), (seq, job.clone()));
         assert!(
             !builds::run_put_claimed(&b, &request::queued(&job, &old), &job, seq)
@@ -394,4 +394,215 @@ async fn public_power_projection_bounds_diagnostics_and_omits_private_claims() {
     };
     let why = b.reason.as_deref().unwrap();
     assert!(why.len() <= 256 && why.contains("[redacted]") && !why.contains('\n'));
+}
+
+#[tokio::test]
+async fn main_node_alerts_rearm_after_the_sleep_reporter_exits_or_expires() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    for (host, exit) in [("clean", true), ("crash", false)] {
+        let event = |id, event, at| b.main_event(host, false, id, event, at);
+        event("bridge", PowerEvent::Sleep, 100).await.unwrap();
+        event("builder", PowerEvent::Sleep, 102).await.unwrap();
+        event("coordinator", PowerEvent::Heartbeat, 180)
+            .await
+            .unwrap();
+        event("builder", PowerEvent::Wake, 181).await.unwrap();
+        event("builder", PowerEvent::Sleep, 182).await.unwrap();
+        if exit {
+            b.main_exit(host, "bridge").await.unwrap();
+            b.main_exit(host, "builder").await.unwrap();
+        } else {
+            event("coordinator", PowerEvent::Heartbeat, 240)
+                .await
+                .unwrap();
+        }
+        // No Wake from the bridge and the first alert is still pending.
+        b.main_check(host, 400).await.unwrap();
+        b.main_check(host, 401).await.unwrap();
+        event("restarted", PowerEvent::Heartbeat, 402)
+            .await
+            .unwrap();
+        event("restarted", PowerEvent::Sleep, 403).await.unwrap();
+        let node = b
+            .main_nodes()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|n| n.host == host)
+            .unwrap();
+        assert_eq!(
+            node.alerts.iter().map(|a| a.explicit).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+    }
+}
+
+#[tokio::test]
+async fn moved_gate_build_fences_pending_writes_and_follows_two_hops() {
+    use crate::builds::{Requests, VerdictState, verdict_state_with};
+    use hgl_ai_proto::build::{run_key, verdict_key};
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let tracked = controller_builds();
+    let external = controller_builds();
+    let old = builder("first");
+    let spare = builder("spare");
+    let base = "b".repeat(40);
+    let (_, recipe) = builds::recipe_put(&b, GATE_RECIPE, None).await.unwrap();
+    let gate = async |requests| {
+        verdict_state_with(Some(&b), requests, "demo", 7, "macos", HEAD, &base)
+            .await
+            .unwrap()
+    };
+    b.builder_put(&old).await.unwrap();
+    assert!(matches!(
+        gate(Requests::Landing(Some(&tracked))).await,
+        VerdictState::Building(_)
+    ));
+    let delivery = b
+        .read_notes(std::slice::from_ref(&old.inbox), 1, 1, Duration::ZERO)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let job: BuildJob = serde_json::from_str(&delivery.note.body).unwrap();
+    let id = &job.id;
+    let key = run_key(id);
+    let mut run = request::queued(&job, &old);
+    run.status = BuildStatus::Running;
+    run.recipe_rev = Some(recipe);
+    builds::run_put(&b, &run).await.unwrap();
+    let verdict = verdict_key("demo", 7, "macos", HEAD, &base, recipe);
+    b.verdict_put(
+        &verdict,
+        &format!("{HEAD} {base} running {id} first r{recipe} until=20000101T000000Z"),
+    )
+    .await
+    .unwrap();
+    b.state_put(
+        "train.build.demo.7.macos",
+        &json!({"sent":true,"asked":{
+            "head":HEAD,"main":base,"id":id,"asks":1,"recipe":recipe,"builder":"first"
+        }})
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let revision = b.build_revision(&key).await.unwrap();
+    assert!(
+        request::owns_delivery(&b, &job, &old.label, delivery.seq)
+            .await
+            .unwrap()
+    );
+    let park = async |lane: &BuilderRecord, seq| {
+        let lease = b
+            .lock_acquire(&format!("builder.{}", lane.label), "builder")
+            .await
+            .unwrap();
+        let mut p = record(ServiceRecord::Builder(lane.clone()), &lease);
+        p.jobs.push(ActiveBuild {
+            seq,
+            job: job.clone(),
+        });
+        b.power_event(&lane.label, p.clone(), PowerEvent::Heartbeat)
+            .await
+            .unwrap();
+        b.power_event(&lane.label, p, PowerEvent::Sleep)
+            .await
+            .unwrap()
+            .grace_until()
+            .unwrap()
+    };
+    let end = park(&old, delivery.seq).await;
+    b.builder_del(&old.label).await.unwrap();
+    b.builder_put(&spare).await.unwrap();
+    // Stop the first coordinator after the run CAS but before it journals or
+    // publishes the handoff. The previous writer already passed owns_delivery.
+    let mut entry = b.power_entries().await.unwrap().pop().unwrap();
+    entry.presence.power = entry.effective(end);
+    entry.presence.recovery = Some(vec![]);
+    b.power_save(&entry.key, &entry.presence, entry.revision)
+        .await
+        .unwrap();
+    b.power_claim(&entry.presence.claims[0])
+        .await
+        .unwrap()
+        .unwrap()
+        .release_unchanged()
+        .await
+        .unwrap();
+    crate::power::prepare_handoff(&b, &old, &entry.presence.jobs[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(b.state_get(&request::move_key(id)).await.unwrap().is_none());
+    assert!(
+        b.read_notes(std::slice::from_ref(&spare.inbox), 1, 1, Duration::ZERO)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    run.status = BuildStatus::Pass;
+    assert!(matches!(
+        b.build_update(&key, &serde_json::to_vec(&run).unwrap(), revision)
+            .await,
+        Err(hgl_ai_bus::BusError::Conflict { .. })
+    ));
+    let queued = builds::run_get(&b, id).await.unwrap().unwrap();
+    assert_eq!(
+        (queued.host.as_str(), queued.status),
+        ("spare", BuildStatus::Queued)
+    );
+    for who in [&tracked, &external] {
+        assert_eq!(
+            gate(Requests::Landing(Some(who))).await,
+            VerdictState::Building(format!("asked {id} of spare"))
+        );
+    }
+    // A separately stored verdict CAS can arrive from the displaced writer.
+    let stale = format!("{HEAD} {base} pass {id} first r{recipe}");
+    b.verdict_put(&verdict, &stale).await.unwrap();
+    assert_eq!(
+        gate(Requests::Landing(Some(&external))).await,
+        VerdictState::Building(format!("asked {id} of spare"))
+    );
+    let mut running = queued.clone();
+    running.status = BuildStatus::Running;
+    running.base_sha = Some(base.clone());
+    running.recipe_rev = Some(recipe);
+    let restart = Bus::connect_url(&h.url, None).await.unwrap();
+    crate::power::reconcile(&restart, &settings(), end)
+        .await
+        .unwrap();
+    crate::power::reconcile(&restart, &settings(), end)
+        .await
+        .unwrap();
+    assert!(
+        builds::verdict_put(&b, &job, &running, Some("29990101T000000Z".into()))
+            .await
+            .unwrap()
+    );
+    let notes = b
+        .read_notes(std::slice::from_ref(&spare.inbox), 1, 10, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 1);
+    let end = park(&spare, notes[0].seq).await;
+    b.builder_del(&spare.label).await.unwrap();
+    for who in [&tracked, &external] {
+        assert_eq!(
+            gate(Requests::Landing(Some(who))).await,
+            VerdictState::Building(format!("paused {id} on spare"))
+        );
+    }
+    crate::power::reconcile(&b, &settings(), end).await.unwrap();
+    for req in [Requests::Train(None), Requests::Landing(Some(&external))] {
+        assert_eq!(
+            gate(req).await,
+            VerdictState::NotRun("sleep grace expired; no replacement builder available".into())
+        );
+    }
 }

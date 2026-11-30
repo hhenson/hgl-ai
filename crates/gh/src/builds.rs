@@ -298,13 +298,17 @@ async fn read(bus: &Bus, key: &str, w: &Want<'_>) -> Result<(String, Option<Verd
         .as_ref()
         .map(|e| e.value.trim().to_string())
         .unwrap_or_default();
-    let v = VerdictValue::parse(&raw);
+    let v = Box::pin(hgl_ai_build::store::effective_verdict(bus, &raw))
+        .await
+        .map_err(store_err)?;
     if judged(&raw, &v, w).is_some() {
         return Ok((raw, v));
     }
     if let Some(legacy) = bus.state_get(key).await? {
         let text = legacy.value.trim().to_string();
-        let parsed = VerdictValue::parse(&text);
+        let parsed = Box::pin(hgl_ai_build::store::effective_verdict(bus, &text))
+            .await
+            .map_err(store_err)?;
         let legacy_matches = parsed.as_ref().is_some_and(|v| v.is_for(w.head, w.main));
         let current_matches = v.as_ref().is_some_and(|v| v.is_for(w.head, w.main));
         if judged(&text, &parsed, w).is_some()
@@ -395,23 +399,13 @@ pub(crate) async fn verdict_state_with(
     let train_mode = matches!(requests, Requests::Train(_));
     let mut revision = 0;
     let mut durable = None;
-    if train_mode {
-        if let Some(v) = value.as_ref().filter(|v| {
-            v.is_for(head, main) && v.word == VerdictWord::NotRun && v.recipe == Some(w.recipe)
-        }) {
-            return Ok(VerdictState::NotRun(
-                v.reason.clone().unwrap_or_else(|| "no reason given".into()),
-            ));
-        }
-        if let Some(e) = bus.state_get(&w.train_slot()).await? {
-            revision = e.revision;
-            let request: TrainRequest = serde_json::from_str(&e.value)
-                .map_err(|_| Error::Invalid("unreadable train build request".into()))?;
-            let cutoff =
-                chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
-            if w.matches(&request.asked) && (request.exhausted || e.created > cutoff) {
-                durable = Some(request);
-            }
+    if train_mode && let Some(e) = bus.state_get(&w.train_slot()).await? {
+        revision = e.revision;
+        let request: TrainRequest = serde_json::from_str(&e.value)
+            .map_err(|_| Error::Invalid("unreadable train build request".into()))?;
+        let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
+        if w.matches(&request.asked) && (request.exhausted || e.created > cutoff) {
+            durable = Some(request);
         }
     }
     let (builds, train_lock) = match requests {
@@ -424,32 +418,84 @@ pub(crate) async fn verdict_state_with(
     } else {
         builds.and_then(|builds| builds.asked(&w))
     };
-    if let Some(a) = &mut asked
-        && let Some((m, _)) = request::movement(bus, &a.id).await.map_err(store_err)?
-        && m.job.repo == w.repo
-        && m.job.head == w.head
-        && m.job.base.as_deref() == Some(w.main)
-        && m.job.verdict.as_deref() == Some(w.name)
-        && m.job.issue == w.pr
-        && let Some(to) = m.to
-    {
-        a.builder = to;
-    }
-    let run = match &asked {
-        Some(a) => hgl_ai_build::store::run_get(bus, &a.id)
+    // A different command may have made the request. Its running verdict
+    // still identifies the build whose handoff this gate must follow.
+    let id = asked.as_ref().map(|a| a.id.as_str()).or_else(|| {
+        value
+            .as_ref()
+            .filter(|v| v.is_for(head, main))
+            .and_then(|v| v.id.as_deref())
+    });
+    let movement = match id.filter(|id| hgl_ai_proto::build::check_build_id(id).is_ok()) {
+        Some(id) => Box::pin(request::movement(bus, id))
             .await
             .map_err(store_err)?
-            .filter(|s| {
-                !train_mode
-                    || (s.id == a.id
-                        && s.repo == w.repo
-                        && s.head.as_deref() == Some(w.head)
-                        && s.base.as_deref() == Some(w.main)
-                        && s.host == a.builder)
+            .filter(|m| {
+                m.job.repo == w.repo
+                    && m.job.head == w.head
+                    && m.job.base.as_deref() == Some(w.main)
+                    && m.job.verdict.as_deref() == Some(w.name)
+                    && m.job.issue == w.pr
+                    && m.job.recipe_rev.is_none_or(|rev| rev == w.recipe)
             }),
         None => None,
     };
-    if train_mode {
+    let observed = if let Some(id) = asked
+        .as_ref()
+        .map(|a| &a.id)
+        .or_else(|| movement.as_ref().map(|m| &m.job.id))
+    {
+        hgl_ai_build::store::run_get(bus, id)
+            .await
+            .map_err(store_err)?
+    } else {
+        None
+    };
+    if let Some(m) = &movement
+        && let Some(label) = m.to.as_ref().or(m.from.as_ref()).or_else(|| {
+            observed
+                .as_ref()
+                .filter(|s| s.status == BuildStatus::NotRun)
+                .map(|s| &s.host)
+        })
+    {
+        match &mut asked {
+            Some(a) => a.builder.clone_from(label),
+            None => {
+                asked = Some(Asked {
+                    head: head.into(),
+                    main: main.into(),
+                    recipe: w.recipe,
+                    id: m.job.id.clone(),
+                    builder: label.clone(),
+                    asks: 0,
+                })
+            }
+        }
+    }
+    if train_mode
+        && let Some(v) = value.as_ref().filter(|v| {
+            v.is_for(head, main)
+                && v.word == VerdictWord::NotRun
+                && v.recipe == Some(w.recipe)
+                && movement.as_ref().is_none_or(|m| m.to == v.builder)
+        })
+    {
+        return Ok(VerdictState::NotRun(
+            v.reason.clone().unwrap_or_else(|| "no reason given".into()),
+        ));
+    }
+    let run = observed.filter(|s| {
+        (!train_mode && movement.is_none())
+            || asked.as_ref().is_some_and(|a| {
+                s.id == a.id
+                    && s.repo == w.repo
+                    && s.head.as_deref() == Some(w.head)
+                    && s.base.as_deref() == Some(w.main)
+                    && s.host == a.builder
+            })
+    });
+    if train_mode || movement.is_some() {
         if durable.as_ref().is_some_and(|request| request.exhausted) {
             return Ok(VerdictState::NotRun(format!("asked {MAX_ASKS} times")));
         }
@@ -464,6 +510,21 @@ pub(crate) async fn verdict_state_with(
                 VerdictState::NotRun(s.reason.clone().unwrap_or_else(|| "no reason given".into()))
             }));
         }
+    }
+    if builds.is_none()
+        && let (Some(m), Some(a)) = (&movement, &asked)
+        && m.to.is_some()
+    {
+        let paused = bus
+            .builders()
+            .await?
+            .iter()
+            .any(|b| b.label == a.builder && !b.power.awake());
+        let state = if paused { "paused" } else { "building" };
+        return Ok(VerdictState::Building(format!(
+            "{state} {} on {}",
+            a.id, a.builder
+        )));
     }
     let Some(builds) = builds else {
         return Ok(match (running, &value) {
@@ -484,6 +545,7 @@ pub(crate) async fn verdict_state_with(
     let builders = bus.builders().await?;
     if let (Some(lock), Some(request)) = (train_lock, durable.as_mut())
         && !request.sent
+        && movement.is_none()
         && let Some(builder) = builders.iter().find(|b| {
             b.label == request.asked.builder
                 && b.power.awake()
@@ -523,9 +585,10 @@ pub(crate) async fn verdict_state_with(
     let lost: Option<(String, Option<String>)> = if let Some(a) = &asked {
         // The build this command asked for decides; another build's value in the key (an
         // older one's `running`) is not waited on.
-        let ours = value
-            .as_ref()
-            .filter(|v| v.id.as_deref() == Some(a.id.as_str()));
+        let ours = value.as_ref().filter(|v| {
+            v.id.as_deref() == Some(a.id.as_str())
+                && movement.as_ref().is_none_or(|m| m.to == v.builder)
+        });
         if let Some(v) = ours
             && v.word == VerdictWord::NotRun
         {

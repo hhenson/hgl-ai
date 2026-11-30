@@ -910,7 +910,7 @@ async fn wait_remote(
         if let Some(l) = builder {
             let moved = hgl_ai_build::request::movement(bus, id)
                 .await?
-                .and_then(|(m, _)| m.to);
+                .and_then(|m| m.to);
             let label = moved.as_deref().unwrap_or(l);
             let live = bus.builders().await?.iter().any(|b| b.label == label);
             gone = if live { 0 } else { gone + 1 };

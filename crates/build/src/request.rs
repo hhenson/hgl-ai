@@ -4,7 +4,7 @@
 
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{
-    BUILD_VERSION, BuildJob, BuildStatus, BuilderRecord, Platform, Summary, Tests,
+    BUILD_VERSION, BuildJob, BuildStatus, BuilderRecord, Platform, Summary, Tests, run_key,
 };
 use hgl_ai_proto::{Kind, Note, Seat, utc_now_stamp};
 
@@ -12,31 +12,46 @@ use crate::store::{self, StoreError};
 
 /// Durable handoff of one build. A delivery at or below `through` belongs to
 /// an expired lane. Its replacement carries the same job and a newer sequence.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BuildMove {
     pub through: u64,
     pub job: BuildJob,
     pub to: Option<String>,
+    #[serde(default)]
+    pub from: Option<String>,
 }
 
 pub fn move_key(id: &str) -> String {
     format!("moved.build.{id}")
 }
 
-pub async fn movement(bus: &Bus, id: &str) -> Result<Option<(BuildMove, u64)>, StoreError> {
+/// The run CAS fences the old writer and records the destination before it can
+/// be dispatched. The journal keeps that fence when later summaries are trimmed.
+pub async fn movement(bus: &Bus, id: &str) -> Result<Option<BuildMove>, StoreError> {
     hgl_ai_proto::build::check_build_id(id)
         .map_err(|_| StoreError::Other("invalid build id".into()))?;
-    bus.state_get(&move_key(id))
+    #[derive(serde::Deserialize)]
+    struct Pending {
+        handoff: Option<BuildMove>,
+    }
+    let pending = bus
+        .build_get(&run_key(id))
         .await?
-        .map(|e| {
-            let m: BuildMove = serde_json::from_str(&e.value)
-                .map_err(|_| StoreError::Other("invalid build handoff".into()))?;
-            if m.job.id != id {
-                return Err(StoreError::Other("build handoff id mismatch".into()));
-            }
-            Ok((m, e.revision))
-        })
+        .map(|e| serde_json::from_slice::<Pending>(&e.value))
         .transpose()
+        .map_err(|_| StoreError::Other("invalid build summary".into()))?
+        .and_then(|p| p.handoff);
+    let saved = bus
+        .state_get(&move_key(id))
+        .await?
+        .map(|e| serde_json::from_str::<BuildMove>(&e.value))
+        .transpose()
+        .map_err(|_| StoreError::Other("invalid build handoff".into()))?;
+    let latest = saved.into_iter().chain(pending).max_by_key(|m| m.through);
+    if latest.as_ref().is_some_and(|m| m.job.id != id) {
+        return Err(StoreError::Other("build handoff id mismatch".into()));
+    }
+    Ok(latest)
 }
 
 /// A handoff retires every delivery through its source sequence. Only the
@@ -49,7 +64,7 @@ pub async fn owns_delivery(
 ) -> Result<bool, StoreError> {
     Ok(movement(bus, &job.id)
         .await?
-        .is_none_or(|(m, _)| m.through < seq && m.job == *job && m.to.as_deref() == Some(label)))
+        .is_none_or(|m| m.through < seq && m.job == *job && m.to.as_deref() == Some(label)))
 }
 
 /// The builder of `platform` to send to: `label` if given, else a ready one (the least

@@ -200,6 +200,15 @@ impl PowerEntry {
                 .grace_until()
                 .is_some_and(|end| now >= end)
     }
+    fn confirmed(&self, now: i64) -> Result<Power> {
+        if self.presence.recovery.is_some() || self.presence.released || self.expired(now) {
+            Err(BusError::LeaseLost {
+                name: self.key.clone(),
+            })
+        } else {
+            Ok(self.effective(now))
+        }
+    }
 }
 
 impl Bus {
@@ -270,6 +279,7 @@ impl Bus {
         }
         presence.check()?;
         let json = serde_json::to_string(&Renewal {
+            written: None,
             current: presence.clone(),
             previous: None,
         })
@@ -354,6 +364,7 @@ impl Bus {
                 PowerEvent::Heartbeat | PowerEvent::Wake => Power::Awake,
             };
             let renewal = Renewal {
+                written: None,
                 current: next,
                 previous: previous.map(|p| (previous_at, p)),
             };
@@ -361,43 +372,49 @@ impl Bus {
                 .map_err(|_| BusError::Nats("encoding power renewal".into()))?;
             match self.state_replace(&key, &json, revision).await {
                 Err(BusError::Conflict { .. }) => continue,
-                Ok(saved) => {
-                    // A takeover can finish both its checks between our first
-                    // claim read and our CAS. Once the reservation is visible,
-                    // every new contender is fenced. Verify the acquisitions
-                    // inside that interval before allowing this owner to run.
-                    for claim in &introduced {
-                        if self.power_claim(claim).await?.is_none() {
-                            if let Some((_, old)) = &renewal.previous {
-                                self.power_save(&key, old, saved).await?;
-                            } else {
-                                self.state_update(&key, "", saved).await?;
-                            }
-                            return Err(BusError::LeaseLost {
-                                name: claim.name.clone(),
-                            });
-                        }
-                    }
-                    // Checking the broker's timestamp also fences a renewal that
-                    // was suspended between checking the deadline and the CAS.
-                    let raw = self
-                        .state_get(&key)
-                        .await?
-                        .ok_or_else(|| BusError::LeaseLost { name: key.clone() })?;
-                    let committed = decode(key.clone(), raw)?;
-                    let now = chrono::Utc::now().timestamp();
-                    if committed.presence.recovery.is_some()
-                        || committed.presence.released
-                        || committed.expired(now)
-                    {
-                        return Err(BusError::LeaseLost { name: key });
-                    }
-                    return Ok(committed.effective(now));
-                }
+                Ok(saved) => return self.finish_renewal(&key, saved, renewal, &introduced).await,
                 Err(e) => return Err(e),
             }
         }
         Err(BusError::Conflict { key, expected: 0 })
+    }
+
+    async fn finish_renewal(
+        &self,
+        key: &str,
+        saved: u64,
+        renewal: Renewal,
+        introduced: &[Claim],
+    ) -> Result<Power> {
+        // A takeover can complete between the first claim check and the CAS.
+        let mut lost = None;
+        for claim in introduced {
+            if self.power_claim(claim).await?.is_none() {
+                lost = Some(&claim.name);
+                break;
+            }
+        }
+        // Decode at the broker's commit time before considering a rollback.
+        let lost_record = || BusError::LeaseLost { name: key.into() };
+        let raw = self.state_get(key).await?.ok_or_else(lost_record)?;
+        let committed = decode(key.into(), raw)?;
+        let now = chrono::Utc::now().timestamp();
+        if let Some(name) = lost {
+            let rollback = if let Some(restored) = renewal.rollback(&committed, saved, now)? {
+                let value = serde_json::to_string(&restored)
+                    .map_err(|_| BusError::Nats("encoding power rollback".into()))?;
+                self.state_replace(key, &value, saved).await
+            } else {
+                self.state_update(key, "", saved).await
+            };
+            match rollback {
+                Ok(_) | Err(BusError::Conflict { .. }) => {
+                    return Err(BusError::LeaseLost { name: name.clone() });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        committed.confirmed(now)
     }
 
     /// Keep an acquisition alive through grace. A refresh by its real owner
@@ -503,9 +520,30 @@ impl Bus {
 /// recoverable even when its sender crashes before reading its acknowledgement.
 #[derive(Serialize, Deserialize)]
 struct Renewal {
+    /// Original broker timestamp when restoring a rejected heartbeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    written: Option<i64>,
     current: Presence,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous: Option<(i64, Presence)>,
+}
+
+impl Renewal {
+    fn rollback(self, committed: &PowerEntry, saved: u64, now: i64) -> Result<Option<Self>> {
+        committed.confirmed(now)?;
+        if saved != committed.revision {
+            return Err(BusError::LeaseLost {
+                name: committed.key.clone(),
+            });
+        }
+        // Restoring a rejected renewal is not a heartbeat, even when the old
+        // record still said Awake and grace expires before the rollback CAS.
+        Ok(self.previous.map(|(written, current)| Self {
+            current,
+            written: Some(written),
+            previous: None,
+        }))
+    }
 }
 
 fn decode(key: String, e: StateEntry) -> Result<PowerEntry> {
@@ -539,7 +577,7 @@ fn decode(key: String, e: StateEntry) -> Result<PowerEntry> {
         key,
         presence,
         revision: e.revision,
-        written: e.created,
+        written: renewal.written.unwrap_or(e.created),
     })
 }
 
@@ -579,6 +617,7 @@ mod tests {
             grace_until: 2800,
         };
         let value = serde_json::to_string(&Renewal {
+            written: None,
             current: presence("candidate"),
             previous: Some((100, previous.clone())),
         })
@@ -605,6 +644,44 @@ mod tests {
             late.expired(2700),
             "a slow client clock cannot revive this record"
         );
+    }
+
+    #[test]
+    fn rejected_claim_rollback_preserves_the_old_deadline_and_cannot_undo_recovery() {
+        let renewal = || Renewal {
+            current: presence("candidate"),
+            written: None,
+            previous: Some((100, presence("original"))),
+        };
+        let entry = |r: &Renewal, created| {
+            decode(
+                "power.test".into(),
+                StateEntry {
+                    value: serde_json::to_string(r).unwrap(),
+                    revision: 8,
+                    created,
+                    created_nanos: i128::from(created) * 1_000_000_000,
+                },
+            )
+            .unwrap()
+        };
+        let committed = entry(&renewal(), 240);
+        let restored = renewal().rollback(&committed, 8, 241).unwrap().unwrap();
+        let after = entry(&restored, 260);
+        assert_eq!(
+            after.effective(260),
+            Power::PresumedAsleep {
+                since: 100,
+                grace_until: 2800
+            }
+        );
+        assert!(entry(&restored, 2801).expired(2801));
+        let lost = |result| assert!(matches!(result, Err(BusError::LeaseLost { .. })));
+        lost(renewal().rollback(&entry(&renewal(), 2800), 8, 2800));
+        lost(renewal().rollback(&committed, 7, 241));
+        let mut recovering = committed;
+        recovering.presence.recovery = Some(vec![]);
+        lost(renewal().rollback(&recovering, 8, 241));
     }
 
     #[test]

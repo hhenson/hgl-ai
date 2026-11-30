@@ -598,9 +598,13 @@ async fn run_coordinator(
             tokio::time::sleep(retry).await;
         }
     };
+    let policy = cfg.node_policy();
+    let hub = policy
+        .main_node
+        .then_some((cfg.host.as_str(), policy.portable));
     tokio::select! {
         r = github => r,
-        () = hgl_ai_gh::power::run(&bus,&power,cfg.server.as_ref().map(|_| (cfg.host.as_str(), cfg.power.portable))) => Ok(EXIT_OK),
+        () = hgl_ai_gh::power::run(&bus, &power, hub) => Ok(EXIT_OK),
         () = inbox_watch::run(&bus, &controller, &sender, threshold) => Ok(EXIT_OK),
     }
 }

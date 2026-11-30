@@ -181,6 +181,28 @@ pub async fn run_put_claimed(
     Err(StoreError::Other("build summary changed repeatedly".into()))
 }
 
+/// A displaced builder may have had a verdict CAS outstanding at handoff.
+/// Its old verdict still identifies the pending build, but cannot judge it.
+pub async fn effective_verdict(bus: &Bus, text: &str) -> Result<Option<VerdictValue>, StoreError> {
+    let Some(mut v) = VerdictValue::parse(text) else {
+        return Ok(None);
+    };
+    if v.judged()
+        && let Some(id) =
+            v.id.as_deref()
+                .filter(|id| hgl_ai_proto::build::check_build_id(id).is_ok())
+        && let Some(m) = crate::request::movement(bus, id).await?
+        && m.job.head == v.head
+        && m.job.base.as_deref() == Some(&v.main)
+        && m.to != v.builder
+    {
+        v.word = VerdictWord::Running;
+        v.until = None;
+        v.reason = None;
+    }
+    Ok(Some(v))
+}
+
 /// Whether a gate job already has a pass or fail for its exact pair and recipe.
 pub(crate) async fn verdict_exists(
     bus: &Bus,
@@ -191,14 +213,20 @@ pub(crate) async fn verdict_exists(
         return Ok(false);
     };
     let key = verdict_key(&job.repo, job.issue, name, &job.head, base, recipe);
-    let judged = |value: &str| {
-        VerdictValue::parse(value).is_some_and(|v| v.judged() && v.is_for(&job.head, base))
+    let judged = async |value: &str| -> Result<bool, StoreError> {
+        Ok(effective_verdict(bus, value)
+            .await?
+            .is_some_and(|v| v.judged() && v.is_for(&job.head, base)))
     };
-    Ok(bus
-        .verdict_get(&key)
-        .await?
-        .is_some_and(|e| judged(&e.value))
-        || bus.state_get(&key).await?.is_some_and(|e| judged(&e.value)))
+    if let Some(e) = bus.verdict_get(&key).await?
+        && judged(&e.value).await?
+    {
+        return Ok(true);
+    }
+    match bus.state_get(&key).await? {
+        Some(e) => judged(&e.value).await,
+        None => Ok(false),
+    }
 }
 
 /// Write a gate build's verdict (BUILD-15) from its summary, or `running` (bounded by
@@ -266,11 +294,15 @@ pub(crate) async fn verdict_put_for(
         {
             return Ok(false);
         }
-        let final_value = |value: &str| {
-            VerdictValue::parse(value).is_some_and(|v| v.judged() && v.is_for(&job.head, base))
-        };
-        let legacy_final = old.as_ref().is_some_and(|e| final_value(&e.value));
-        let new_final = new.as_ref().is_some_and(|e| final_value(&e.value));
+        let final_value =
+            async |entry: Option<&hgl_ai_bus::StateEntry>| -> Result<bool, StoreError> {
+                let Some(e) = entry else { return Ok(false) };
+                Ok(effective_verdict(bus, &e.value)
+                    .await?
+                    .is_some_and(|v| v.judged() && v.is_for(&job.head, base)))
+            };
+        let legacy_final = final_value(old.as_ref()).await?;
+        let new_final = final_value(new.as_ref()).await?;
         if legacy_final && new_final {
             // Existing conflicting final values cannot safely be rewritten.
             return Ok(old.as_ref().is_some_and(|e| e.value == text)

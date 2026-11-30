@@ -680,7 +680,8 @@ true` for laptop hardware. Main nodes reject `can_sleep = true`. Their screen
 and status entries identify the main node and warn about portable hardware.
 Their durable `mainnode.<host>` monitor reports an unexpected sleep or a
 heartbeat gap once per incident on the owner status feed, including a gap
-observed only when the machine returns. Main nodes use ordinary leases.
+observed only when the machine returns. Explicit sleep is tracked per reporter
+until wake, exit or heartbeat expiry. Main nodes use ordinary leases.
 
 Set `[power] can_sleep = true` on a host to reserve its current seat and builder
 claims across sleep. `sleep_grace` is a duration and defaults to `45m`. Each
@@ -711,7 +712,10 @@ leaves later inbox notes queued. The
 returning bridge salvages the displaced tree generation under its seat lock.
 Each interrupted build is reissued with its original id, head and base to another
 builder of its platform, or receives a final `not-run` summary. Durable build
-handoffs fence old deliveries. Clean shutdown clears the incarnation by revision.
+handoffs fence old deliveries. The coordinator changes the run revision and
+records its destination together before publishing the replacement request.
+Gate observers follow the same build id through each handoff. Clean shutdown
+clears the incarnation by revision.
 
 ## 10. Subscription usage
 

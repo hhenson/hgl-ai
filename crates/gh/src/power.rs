@@ -7,7 +7,10 @@ use hgl_ai_bus::{
     Bus,
     power::{ActiveBuild, DisplacedTree, PowerEntry, ServiceRecord},
 };
-use hgl_ai_proto::{Kind, Note, build::BuilderRecord};
+use hgl_ai_proto::{
+    Kind, Note,
+    build::{BuilderRecord, run_key},
+};
 
 pub async fn run(bus: &Bus, settings: &Settings, hub: Option<(&str, bool)>) {
     loop {
@@ -237,91 +240,38 @@ async fn recover_build(
     let note = request::note(s.coord_seat.clone(), old, job).map_err(build_err)?;
     job.check(&note)
         .map_err(|_| invalid("invalid displaced build"))?;
-    let previous = request::movement(bus, &job.id).await.map_err(build_err)?;
-    if let Some((m, _)) = &previous
-        && (m.through > active.seq || m.job != *job)
-    {
+    let Some(movement) = Box::pin(prepare_handoff(bus, old, active)).await? else {
         return Ok(());
-    }
-    let dest = if let Some((m, _)) = &previous
-        && m.through == active.seq
-    {
-        m.to.clone()
-    } else {
-        let run = store::run_get(bus, &job.id).await.map_err(build_err)?;
-        if run.as_ref().is_some_and(|s| {
-            s.id != job.id
-                || s.repo != job.repo
-                || s.head.as_ref() != Some(&job.head)
-                || s.base != job.base
-                || s.platform != old.platform
-                || (s.host != old.label && s.status != hgl_ai_proto::build::BuildStatus::Queued)
-        }) {
-            return Ok(());
-        }
-        // Verify the original envelope before making another build request.
-        let original = bus
-            .read_notes(
-                std::slice::from_ref(&old.inbox),
-                active.seq,
-                1,
-                Duration::ZERO,
-            )
-            .await?;
-        let verified = original.first().is_some_and(|n| {
-            n.seq == active.seq
-                && n.note.kind == Kind::Build
-                && n.note.recipient == old.inbox
-                && serde_json::from_str(&n.note.body).ok().as_ref() == Some(job)
-                && job.check(&n.note).is_ok()
-        });
-        if original.first().is_some_and(|n| n.seq == active.seq) && !verified {
-            return Err(invalid("displaced build differs from retained envelope"));
-        }
-        if let Some(done) = run.filter(|s| s.status.is_final()) {
-            if verified {
-                publish_result(bus, old, active, &done).await?;
-            }
-            return Ok(());
-        }
-        let mut builders = bus.builders().await?;
-        builders.retain(|b| b.label != old.label && b.reachable);
-        let selected = request::choose(&builders, old.platform, None).filter(|_| verified);
-        let to = selected.map(|b| b.label);
-        let movement = request::BuildMove {
-            through: active.seq,
-            job: job.clone(),
-            to: to.clone(),
-        };
-        let value =
-            serde_json::to_string(&movement).map_err(|_| invalid("encoding build handoff"))?;
-        bus.state_update(
-            &request::move_key(&job.id),
-            &value,
-            previous.map_or(0, |(_, r)| r),
-        )
-        .await?;
-        to
     };
+    let journal = request::move_key(&job.id);
+    let (saved, rev) = bus.state_last(&journal).await?;
+    if let Some(entry) = &saved {
+        let last: request::BuildMove =
+            serde_json::from_str(&entry.value).map_err(|_| invalid("invalid build handoff"))?;
+        if last.through > movement.through || last.job != *job {
+            return Ok(());
+        }
+    }
+    let value = serde_json::to_string(&movement).map_err(|_| invalid("encoding build handoff"))?;
+    if saved.as_ref().is_none_or(|e| e.value != value) {
+        bus.state_update(&journal, &value, rev).await?;
+    }
     let id = format!("sleep-build-{}", active.seq);
-    let message = if let Some(dest) = dest {
+    let message = if let Some(dest) = movement.to {
         let mut next = note;
         next.recipient = hgl_ai_proto::build::builder_inbox(&dest)?;
         publish_once(bus, &next, &id).await?;
         format!("asked again on {dest}")
     } else {
-        let summary = match store::run_get(bus, &job.id).await.map_err(build_err)? {
-            Some(s) if s.status.is_final() => s,
-            _ => {
-                let summary = driver::not_run(
-                    request::queued(job, old),
-                    "sleep grace expired; no replacement builder available",
-                );
-                store::run_put(bus, &summary).await.map_err(build_err)?;
-                summary
-            }
-        };
+        // The terminal journal outlives normal run retention.
+        let summary = store::run_get(bus, &job.id)
+            .await
+            .map_err(build_err)?
+            .unwrap_or_else(|| displaced_not_run(job, old));
         publish_result(bus, old, active, &summary).await?;
+        store::trim(bus, store::RUN_RETENTION)
+            .await
+            .map_err(build_err)?;
         "not run".into()
     };
     let alert = Note::new(
@@ -335,6 +285,133 @@ async fn recover_build(
     );
     publish_once(bus, &alert, &format!("{id}-notice")).await?;
     Ok(())
+}
+
+/// Commit the destination and fence stale summary writes together. After this
+/// revision a restart must use the chosen destination even if the registry changes.
+pub(crate) async fn prepare_handoff(
+    bus: &Bus,
+    old: &BuilderRecord,
+    active: &ActiveBuild,
+) -> Result<Option<request::BuildMove>> {
+    let job = &active.job;
+    let key = run_key(&job.id);
+    let revision = bus.build_revision(&key).await?;
+    let previous = request::movement(bus, &job.id).await.map_err(build_err)?;
+    if let Some(m) = &previous
+        && (m.through > active.seq
+            || m.job != *job
+            || (m.through < active.seq && m.to.as_deref() != Some(&old.label)))
+    {
+        return Ok(None);
+    }
+    let replay = previous.filter(|m| m.through == active.seq);
+    if let Some(m) = &replay
+        && m.from.is_some()
+    {
+        return Ok(replay);
+    }
+    let run = store::run_get(bus, &job.id).await.map_err(build_err)?;
+    if run.as_ref().is_some_and(|s| {
+        s.id != job.id
+            || s.repo != job.repo
+            || s.head.as_ref() != Some(&job.head)
+            || s.base != job.base
+            || s.platform != old.platform
+    }) {
+        return Ok(None);
+    }
+    // Earlier journals recorded a destination before fencing the run. Preserve
+    // a replacement that has already started and upgrade any remaining source run.
+    if let Some(m) = &replay
+        && run.as_ref().is_some_and(|s| m.to.as_ref() == Some(&s.host))
+    {
+        return Ok(replay);
+    }
+    if run.as_ref().is_some_and(|s| s.host != old.label) {
+        return Ok(None);
+    }
+    // Verify the original envelope before making another build request.
+    let original = bus
+        .read_notes(
+            std::slice::from_ref(&old.inbox),
+            active.seq,
+            1,
+            Duration::ZERO,
+        )
+        .await?;
+    let verified = original.first().is_some_and(|n| {
+        n.seq == active.seq
+            && n.note.kind == Kind::Build
+            && n.note.recipient == old.inbox
+            && serde_json::from_str(&n.note.body).ok().as_ref() == Some(job)
+            && job.check(&n.note).is_ok()
+    });
+    if original.first().is_some_and(|n| n.seq == active.seq) && !verified {
+        return Err(invalid("displaced build differs from retained envelope"));
+    }
+    if replay.is_none()
+        && let Some(done) = run.filter(|s| s.status.is_final())
+    {
+        if verified {
+            publish_result(bus, old, active, &done).await?;
+        }
+        return Ok(None);
+    }
+    let mut builders = bus.builders().await?;
+    builders.retain(|b| b.label != old.label && b.reachable);
+    let selected = match &replay {
+        Some(m) => m.to.as_ref().map(|dest| {
+            // The persisted destination can be offline at restart.
+            builders
+                .iter()
+                .find(|b| &b.label == dest)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let mut lane = old.clone();
+                    lane.label.clone_from(dest);
+                    lane.executor.clear();
+                    lane.proxy = None;
+                    lane
+                })
+        }),
+        None => request::choose(&builders, old.platform, None).filter(|_| verified),
+    };
+    let movement = request::BuildMove {
+        through: active.seq,
+        job: job.clone(),
+        from: Some(old.label.clone()),
+        to: selected.as_ref().map(|b| b.label.clone()),
+    };
+    let summary = match selected {
+        Some(next) => request::queued(job, &next),
+        None => displaced_not_run(job, old),
+    };
+    #[derive(serde::Serialize)]
+    struct FencedRun<'a> {
+        #[serde(flatten)]
+        summary: &'a hgl_ai_proto::build::Summary,
+        handoff: &'a request::BuildMove,
+    }
+    let fenced = serde_json::to_vec(&FencedRun {
+        summary: &summary,
+        handoff: &movement,
+    })
+    .map_err(|_| invalid("encoding displaced run"))?;
+    // A final summary committed first wins. A stale delivery that read the
+    // previous revision must now fail its CAS and see the handoff on retry.
+    bus.build_update(&key, &fenced, revision).await?;
+    Ok(Some(movement))
+}
+
+fn displaced_not_run(
+    job: &hgl_ai_proto::build::BuildJob,
+    old: &BuilderRecord,
+) -> hgl_ai_proto::build::Summary {
+    driver::not_run(
+        request::queued(job, old),
+        "sleep grace expired; no replacement builder available",
+    )
 }
 
 async fn publish_result(

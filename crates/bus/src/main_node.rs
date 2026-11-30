@@ -3,13 +3,14 @@
 use super::*;
 use crate::power::PowerEvent;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct MainNode {
     pub host: String,
     reporters: BTreeMap<String, (i64, bool)>,
-    explicit: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    sleeping: BTreeSet<String>,
     incident: bool,
     pub alerts: Vec<MainAlarm>,
 }
@@ -31,6 +32,26 @@ impl MainNode {
     fn gap(&self, now: i64) -> bool {
         self.last_seen()
             .is_some_and(|at| now.saturating_sub(at) >= HOSTS_TTL.as_secs() as i64)
+    }
+
+    fn expire_sleepers(&mut self, now: i64) -> bool {
+        let before = self.sleeping.len();
+        let last_sleeping = self
+            .sleeping
+            .iter()
+            .filter_map(|id| self.reporters.get(id).map(|(at, _)| *at))
+            .max();
+        self.sleeping.retain(|id| {
+            self.reporters
+                .get(id)
+                .is_some_and(|(at, _)| now.saturating_sub(*at) < HOSTS_TTL.as_secs() as i64)
+        });
+        // A reporter that stayed up beyond the last sleeper's heartbeat
+        // distinguishes a later host-wide outage from the same sleep.
+        if self.sleeping.is_empty() && before > 0 && self.last_seen() > last_sleeping {
+            self.incident = false;
+        }
+        before != self.sleeping.len()
     }
 
     fn observe(&mut self, now: i64, revision: u64, sleep: bool) -> bool {
@@ -121,31 +142,43 @@ impl Bus {
         now: i64,
     ) -> Result<()> {
         self.update_main(host, |m, rev| {
+            // Observe a gap before refreshing or pruning its last timestamp.
+            m.expire_sleepers(now);
             m.observe(now, rev, event == PowerEvent::Sleep);
             match event {
-                PowerEvent::Sleep => m.explicit = true,
-                PowerEvent::Wake => m.explicit = false,
+                PowerEvent::Sleep => {
+                    m.sleeping.insert(reporter.into());
+                }
+                PowerEvent::Wake => {
+                    m.sleeping.remove(reporter);
+                }
                 PowerEvent::Heartbeat => {}
             }
-            if !m.explicit {
-                m.incident = false;
-            }
             m.reporters
-                .retain(|_, (t, _)| now.saturating_sub(*t) < HOSTS_TTL.as_secs() as i64);
+                .retain(|_, (at, _)| now.saturating_sub(*at) < HOSTS_TTL.as_secs() as i64);
             m.reporters.insert(reporter.into(), (now, portable));
+            m.incident = !m.sleeping.is_empty();
             true
         })
         .await
     }
 
     pub async fn main_exit(&self, host: &str, reporter: &str) -> Result<()> {
-        self.update_main(host, |m, _| m.reporters.remove(reporter).is_some())
-            .await
+        self.update_main(host, |m, _| {
+            if m.sleeping.remove(reporter) && m.sleeping.is_empty() {
+                m.incident = false;
+            }
+            m.reporters.remove(reporter).is_some()
+        })
+        .await
     }
 
     pub async fn main_check(&self, host: &str, now: i64) -> Result<()> {
-        self.update_main(host, |m, rev| m.observe(now, rev, false))
-            .await
+        self.update_main(host, |m, rev| {
+            let expired = m.expire_sleepers(now);
+            m.observe(now, rev, false) || expired
+        })
+        .await
     }
 
     /// Advance only the alarm and anchor just inspected. Replays are harmless.

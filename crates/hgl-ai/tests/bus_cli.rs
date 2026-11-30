@@ -1390,3 +1390,45 @@ esac
         std::fs::remove_file(dir.join("main-read")).unwrap();
     }
 }
+
+#[tokio::test]
+async fn coordinator_heartbeats_with_a_separate_main_node_client_config() {
+    let Some(hub) = Hub::start("coord-main") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.power.main_node = true;
+    cfg.power.portable = true;
+    assert!(cfg.server.is_none());
+    cfg.save(&hub.config).unwrap();
+    let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
+
+    let mut coord = hub
+        .cmd(&["gh", "coord", "run"])
+        .env("PATH", &hub.dir.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(n) = bus
+                .main_nodes()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|n| n.host == cfg.host)
+            {
+                break n.record().policy;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    coord.kill().unwrap();
+    coord.wait().unwrap();
+    let policy = result.expect("coordinator advertised its main-node policy");
+    assert!(policy.main_node && policy.portable);
+}
