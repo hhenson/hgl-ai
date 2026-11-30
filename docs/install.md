@@ -37,7 +37,7 @@ needed to keep server-side credentials from agents.
    GitHub owner and repositories; the defaults name this fleet. Leave
    `[github] token_file` unset so the coordinator and seats use the same `gh`
    machine sign-in. Solo shares this configuration: setting `token_file` also
-   changes every seat’s `hgl-ai gh` calls and bridge lookups to use that token.
+   changes every seat's `hgl-ai gh` calls and bridge lookups to use that token.
    See the credential table for permissions. Restart the
    coordinator with `hgl-ai server stop` then `hgl-ai server start`, and restart
    the bridge service so it serves the new seats. The installer generates hub
@@ -72,7 +72,7 @@ by hand, never in tracked files. Hub credentials are NKeys unless stated otherwi
 | Credential | Holder | Scope and purpose |
 | --- | --- | --- |
 | Machine GitHub sign-in | Seat OS user (`gh`) | Bot identity for branch, PR and ordinary GitHub work; separate from the owner's identity. |
-| Coordinator GitHub token | Server user (`[github] token_file`); in solo, the machine `gh` sign-in | Bot token for routed repositories. A classic PAT with `repo` scope works within the bot account’s repository access. A fine-grained token for repositories owned by an organization where the bot is a member is another option (unverified here); grant Metadata, Contents, Issues, Pull requests, Checks, Actions and Commit statuses read; Issues write on `hgl-ai` for tier labels and routed repositories for sendback comments. Pull requests write is acceptable for the bot once code-owner review is enforced; keep non-bot tokens at Pull requests read. With Issues read only, findings go to the controller. |
+| Coordinator GitHub token | Server user (`[github] token_file`); in solo, the machine `gh` sign-in | Bot token for routed repositories. A classic PAT with `repo` scope works within the bot account's repository access. A fine-grained token for repositories owned by an organization where the bot is a member is another option (unverified here); grant Metadata, Contents, Issues, Pull requests, Checks, Actions and Commit statuses read; Issues write on `hgl-ai` for tier labels and routed repositories for sendback comments. Pull requests write is acceptable for the bot once code-owner review is enforced; keep non-bot tokens at Pull requests read. With Issues read only, findings go to the controller. |
 | Lander bot token | Lander user (`[github] token_file`) | Ordinary GitHub calls during delegated landing, using the fleet bot identity. |
 | Owner merge token | Lander user (`[github] merge_token_file`) | Owner fine-grained PAT, selected repository, Contents and Pull requests read/write; approval and merge via the gated helper. Agents must not read it. |
 | Hub admin | Server user | Provision streams, buckets and hub users; not a seat credential. |
