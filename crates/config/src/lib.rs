@@ -92,8 +92,14 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Precheck {
-    /// Local seats whose primary model bindings run the judgement rules.
+    /// Named bindings or legacy local seats whose primary bindings judge rules.
     pub models: Vec<Seat>,
+    /// Named model bindings shared by the coordinator and the precheck service.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub bindings: BTreeMap<Seat, Binding>,
+    /// The bridge worker's own NKey credential. The coordinator leaves this unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_file: Option<String>,
     /// Record judgement evidence without enforcing it. Multiple models always run in shadow.
     pub shadow: bool,
     /// Longest wait for a bot round, measured from the Ready note.
@@ -104,6 +110,8 @@ impl Default for Precheck {
     fn default() -> Self {
         Self {
             models: Vec::new(),
+            bindings: BTreeMap::new(),
+            credential_file: None,
             shadow: true,
             bot_wait: "30m".into(),
         }
@@ -613,6 +621,17 @@ pub struct Resolved {
     pub effort: Option<String>,
 }
 
+impl From<&Resolved> for hgl_ai_proto::precheck::ModelBinding {
+    fn from(binding: &Resolved) -> Self {
+        Self {
+            runtime: binding.runtime,
+            family: binding.family,
+            model: binding.model.clone(),
+            effort: binding.effort.clone(),
+        }
+    }
+}
+
 /// The family a runtime uses when the binding names none.
 pub fn native_family(r: Runtime) -> Family {
     match r {
@@ -831,12 +850,32 @@ impl Config {
             }
         }
         let mut precheck = std::collections::BTreeSet::new();
-        for seat in &self.precheck.models {
-            if !seen.contains(seat) || !precheck.insert(seat) {
+        for (name, binding) in &self.precheck.bindings {
+            if name.is_reserved() || seen.contains(name) {
                 return Err(ConfigError::Invalid(format!(
-                    "precheck.models: {seat} must name a configured seat once"
+                    "precheck.bindings: {name} is a reserved name or a configured seat"
                 )));
             }
+            self.resolve(binding).map_err(ConfigError::Invalid)?;
+        }
+        for name in &self.precheck.models {
+            if !(seen.contains(name) || self.precheck.bindings.contains_key(name))
+                || !precheck.insert(name)
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "precheck.models: {name} must name a configured binding or seat once"
+                )));
+            }
+        }
+        if self
+            .precheck
+            .credential_file
+            .as_ref()
+            .is_some_and(|path| path.trim().is_empty() || self.precheck.models.is_empty())
+        {
+            return Err(ConfigError::Invalid(
+                "precheck needs a credential file and at least one model".into(),
+            ));
         }
         self.controller()?;
         if self
@@ -958,6 +997,16 @@ impl Config {
             return Err(invalid(format!("`{s}` is reserved by the protocol")));
         }
         Ok(s)
+    }
+
+    pub fn precheck_binding(&self, name: &Seat) -> Result<Resolved> {
+        let binding = self
+            .precheck
+            .bindings
+            .get(name)
+            .or_else(|| self.seat(name.as_str()).map(|seat| &seat.binding))
+            .ok_or_else(|| ConfigError::Invalid("unknown precheck model binding".into()))?;
+        self.resolve(binding).map_err(ConfigError::Invalid)
     }
 
     /// Whose original inbox subjects the shadow screen receives.

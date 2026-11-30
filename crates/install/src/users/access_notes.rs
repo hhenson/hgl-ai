@@ -4,32 +4,32 @@ use super::{Access, Row, Target, row, subj};
 
 pub(super) fn rows() -> Vec<Row> {
     use Access::{No, R, W};
-    // Columns: seat, coord, builder, console, slack, screen, screen-rules, precheck-rules.
+    // Columns: seat, coord, builder, console, slack, screen, screen-rules, precheck-rules, precheck.
     vec![
-        row(Target::AccountInfo, [R, R, R, R, R, R, No, No]),
+        row(Target::AccountInfo, [R, R, R, R, R, R, No, No, No]),
         // Notes: seats, the coordinator and builders send them; the console its `tick`.
         row(
             subj(format!("{SUBJECT_PREFIX}.*")),
-            [W, W, W, W, No, No, No, No],
+            [W, W, W, W, No, No, No, No, No],
         ),
         row(
             subj(format!("{OWNER_NOTES_PREFIX}.*")),
-            [No, No, No, W, No, No, No, No],
+            [No, No, No, W, No, No, No, No, No],
         ),
         row(
             Target::Stream(STREAM_NOTES.into()),
-            [R, R, R, R, No, No, No, No],
+            [R, R, R, R, No, No, No, No, No],
         ),
         row(
             subj(format!("{SCREEN_NOTES_PREFIX}.*")),
-            [No, No, No, No, No, W, No, No],
+            [No, No, No, No, No, W, No, No, No],
         ),
         row(
             Target::ProvisionedFeed {
                 stream: STREAM_NOTES.into(),
                 consumer: Seat::screen().consumer(),
             },
-            [No, No, No, No, No, R, No, No],
+            [No, No, No, No, No, R, No, No, No],
         ),
     ]
 }

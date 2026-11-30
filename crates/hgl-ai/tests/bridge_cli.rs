@@ -987,6 +987,7 @@ fn a_cap_inside_a_turn_is_held_to_the_turn_cap() {
         o = out.display()
     );
     let spec = CmdSpec {
+        isolated: false,
         program: "sh".into(),
         args: vec!["-c".into(), script.into()],
         env: vec![

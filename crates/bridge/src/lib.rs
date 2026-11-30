@@ -15,6 +15,7 @@ mod ended;
 mod failures;
 pub mod holder;
 pub mod lock;
+pub mod precheck;
 pub mod proc;
 pub mod prompt;
 mod screen;

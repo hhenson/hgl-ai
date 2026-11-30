@@ -11,7 +11,7 @@ use hgl_ai_bus::Bus;
 use hgl_ai_config::Resolved;
 use hgl_ai_proto::{
     Runtime, Seat, check_head,
-    precheck::{Kind, Rule, RuleList, Status, StoredRules},
+    precheck::{Kind, MAX_PROMPT_BYTES, Rule, RuleList, RunId, Status, StoredRules, Tokens},
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -25,7 +25,6 @@ use hgl_ai_gh::{Error, Settings};
 use crate::cmd::gh::lift;
 
 const MAX_RESPONSE: usize = 512 * 1024;
-const MAX_PROMPT: usize = 128 * 1024;
 const MAX_READY: usize = 16 * 1024;
 const MAX_FINDINGS: usize = 30;
 
@@ -40,15 +39,6 @@ pub struct Request<'a> {
 pub struct Model {
     pub seat: Seat,
     pub binding: Resolved,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tokens {
-    pub input: u64,
-    pub output: u64,
-    pub cached_input: u64,
-    pub reasoning: u64,
-    pub cache_write: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,7 +59,13 @@ pub struct Reply {
 }
 
 pub trait Runner: Sync {
-    fn run(&self, model: &Model, prompt: &str) -> impl Future<Output = Reply> + Send;
+    fn run(
+        &self,
+        bus: &Bus,
+        id: &RunId,
+        model: &Model,
+        prompt: &str,
+    ) -> impl Future<Output = Result<Reply>> + Send;
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -514,7 +510,7 @@ fn prompt(
          (array of objects with rule, file, line, quote, why). Use the exact identifiers \
          from the input.\n{input}"
     );
-    if prompt.len() > MAX_PROMPT {
+    if prompt.len() > MAX_PROMPT_BYTES {
         return Err(UnusableEvidence("judgement prompt exceeds the size limit").into());
     }
     Ok(prompt)
@@ -590,7 +586,7 @@ impl Run {
         });
     }
 
-    fn key(&self, full: &str, ready: &Comment) -> String {
+    fn id(&self, full: &str, ready: &Comment) -> RunId {
         let identity = serde_json::json!([
             // Results made with weaker grounding and snapshot checks cannot be replayed.
             2,
@@ -608,7 +604,10 @@ impl Run {
             self.effort,
         ]);
         let digest = Sha256::digest(identity.to_string());
-        format!("precheck.judgement.{}", hex::encode(&digest[..20]))
+        RunId {
+            digest: hex::encode(&digest[..20]),
+            binding: self.seat.clone(),
+        }
     }
 }
 
@@ -773,6 +772,13 @@ pub(super) async fn evaluate_at(
         return Ok(report);
     }
 
+    let rules_current = || async {
+        Ok::<_, hgl_ai_bus::BusError>(
+            bus.precheck_rules_get()
+                .await?
+                .is_some_and(|(_, revision)| revision == version),
+        )
+    };
     for model in models {
         let mut run = Run {
             repo: repo.clone(),
@@ -792,7 +798,8 @@ pub(super) async fn evaluate_at(
             tokens: None,
         };
         let input = prompt(&run, body, &evidence, &rules)?;
-        let key = run.key(&full, &ready);
+        let id = run.id(&full, &ready);
+        let key = format!("precheck.judgement.{}", id.digest);
         if let Some((request, shadow)) = context {
             hgl_ai_gh::review_record::index_judgement(bus, &full, request, &key, shadow).await?;
         }
@@ -809,15 +816,19 @@ pub(super) async fn evaluate_at(
             Err(e) => return Err(lift(e)),
         };
         let result = async {
-            if !snapshot_matches(gh, &full, req, authors, main, &ready).await? {
+            if !snapshot_matches(gh, &full, req, authors, main, &ready).await?
+                || !rules_current().await?
+            {
                 return Err(revised());
             }
             if let Some(prior) = existing(bus, &key).await? {
                 return Ok(prior);
             }
             lease.confirm("judgement model").await.map_err(lift)?;
-            let reply = runner.run(model, &input).await;
-            if snapshot_matches(gh, &full, req, authors, main, &ready).await? {
+            let reply = runner.run(bus, &id, model, &input).await?;
+            if snapshot_matches(gh, &full, req, authors, main, &ready).await?
+                && rules_current().await?
+            {
                 run.finish(reply, &rules);
             } else {
                 run.tokens = reply.tokens;

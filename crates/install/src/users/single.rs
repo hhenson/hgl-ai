@@ -64,7 +64,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     match role {
         Role::Admin => return None,
         Role::Viewer => return Some(viewer()),
-        Role::Screen | Role::ScreenRules | Role::PrecheckRules => {
+        Role::Screen | Role::ScreenRules | Role::PrecheckRules | Role::Precheck => {
             return Some(Permissions {
                 publish_allow: role_services(role).into_iter().map(|s| s.subject).collect(),
                 publish_deny: Vec::new(),
@@ -236,9 +236,28 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         | Role::Screen
         | Role::ScreenRules
         | Role::PrecheckRules
+        | Role::Precheck
         | Role::Admin => {
             unreachable!()
         }
+    }
+    // Broad legacy message APIs must never bypass the mailbox's key grants.
+    for run_bucket in [kv(KV_PRECHECK_REQUESTS), kv(KV_PRECHECK_RUNS)] {
+        deny.extend([
+            format!("$JS.API.STREAM.MSG.GET.{run_bucket}"),
+            format!("$JS.API.STREAM.INFO.{run_bucket}"),
+            format!("$JS.API.CONSUMER.INFO.{run_bucket}.*"),
+        ]);
+    }
+    if role == Role::Coord {
+        allow.extend(
+            role_services(Role::Coord)
+                .into_iter()
+                .map(|service| service.subject)
+                .filter(|subject| {
+                    subject.contains(KV_PRECHECK_RUNS) || subject.contains(KV_PRECHECK_REQUESTS)
+                }),
+        );
     }
     if role == Role::Console {
         let bucket = kv(KV_PRECHECK);

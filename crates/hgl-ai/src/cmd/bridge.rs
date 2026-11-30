@@ -60,6 +60,33 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
 }
 
 async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
+    if a.seats.iter().any(Seat::is_precheck) {
+        anyhow::ensure!(
+            a.seats == [Seat::precheck()] && !a.systemd_notify,
+            "precheck runs as its own bridge service"
+        );
+        let cfg = ctx.load_config()?;
+        let path = cfg
+            .precheck
+            .credential_file
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("set precheck.credential_file"))?;
+        let credential = hgl_ai_bus::read_credential(&hgl_ai_config::expand(path)?)?;
+        anyhow::ensure!(
+            matches!(&credential, Some(hgl_ai_bus::Credential::Nkey { role, .. })
+                if role.as_deref() == Some("precheck")),
+            "precheck needs its own precheck-role hub credential"
+        );
+        let mailbox = Bus::connect_with(&cfg.hub.url, credential).await?;
+        let host = Bus::connect(&cfg).await?;
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            tx.send_replace(true);
+        });
+        hgl_ai_bridge::precheck::serve(cfg, host, mailbox, rx).await?;
+        return Ok(EXIT_OK);
+    }
     let notify_socket = if a.systemd_notify {
         anyhow::ensure!(
             cfg!(target_os = "linux"),

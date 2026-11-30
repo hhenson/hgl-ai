@@ -113,6 +113,7 @@ pub fn command(program: &Path, t: &TurnInput) -> CmdSpec {
         Vec::new()
     };
     CmdSpec {
+        isolated: false,
         program: program.to_path_buf(),
         args: a,
         env,

@@ -39,6 +39,8 @@ pub struct CmdSpec {
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub env: Vec<(OsString, OsString)>,
+    /// Start with only the supplied environment and unattended runtime settings.
+    pub isolated: bool,
     pub cwd: PathBuf,
     /// Prompt bytes delivered on a pipe, then EOF.
     pub input: Vec<u8>,
@@ -153,6 +155,7 @@ pub async fn run_agent(
             program: spec.program.clone(),
             cwd: spec.cwd.clone(),
             env: spec.env.clone(),
+            isolated: spec.isolated,
             args: vec![arg.into()],
             input: Vec::new(),
         };
@@ -215,6 +218,8 @@ pub async fn run(
     // systemd-run. Retain it on fd 9 while piping the finite prompt to the CLI.
     let program = if lock.is_some() {
         std::path::Path::new("/bin/sh")
+    } else if spec.isolated {
+        std::path::Path::new("/usr/bin/env")
     } else {
         &spec.program
     };
@@ -223,13 +228,30 @@ pub async fn run(
         Err(_) => return not_started(Ended::SpawnFailed("cannot prepare CLI".into())),
     };
     if lock.is_some() {
-        cmd.args(["-c", r#"exec 9<&0; /bin/cat <&9 | "$@""#, "hgl-ai-turn"])
-            .arg(&spec.program);
+        cmd.args(["-c", r#"exec 9<&0; /bin/cat <&9 | "$@""#, "hgl-ai-turn"]);
+    }
+    if spec.isolated {
+        if lock.is_some() {
+            cmd.arg("/usr/bin/env");
+        }
+        cmd.arg("-i");
+        for (key, value) in unattended::ENV {
+            cmd.arg(format!("{key}={value}"));
+        }
+        for (key, value) in &spec.env {
+            let mut assignment = key.clone();
+            assignment.push("=");
+            assignment.push(value);
+            cmd.arg(assignment);
+        }
+        cmd.arg(format!("{MARKER}={marker}"));
+    } else {
+        cmd.envs(spec.env.iter().map(|(key, value)| (key, value)));
+    }
+    if lock.is_some() || spec.isolated {
+        cmd.arg(&spec.program);
     }
     cmd.args(&spec.args).current_dir(&spec.cwd);
-    for (k, v) in &spec.env {
-        cmd.env(k, v);
-    }
     cmd.env(MARKER, marker);
     let (stdin, piped) = match lock {
         Some(l) => match l.input(&spec.input) {
@@ -873,6 +895,7 @@ mod tests {
             program: "sh".into(),
             args: vec!["-c".into(), script.into()],
             env: vec![],
+            isolated: false,
             cwd: cwd.to_path_buf(),
             input: vec![],
         }

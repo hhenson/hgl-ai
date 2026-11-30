@@ -17,10 +17,10 @@ use hgl_ai_proto::build::KV_BUILD;
 pub use hgl_ai_proto::build::KV_VERDICTS;
 use hgl_ai_proto::{
     CONSOLE_PREFIX, KV_CANARY, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_PRECHECK,
-    KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, OWNER_NOTES_PREFIX,
-    OWNER_PREFIX, SLACK_DIGEST_PREFIX, SLACK_FEED, SLACK_OWNER_FILTER, SLACK_STATUS_FEED,
-    STREAM_NOTES, STREAM_OWNER, STREAM_USAGE, SUBJECT_PREFIX, USAGE_PREFIX, VIEWER_INBOX,
-    VIEWER_STATE_KEYS,
+    KV_PRECHECK_REQUESTS, KV_PRECHECK_RUNS, KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES,
+    KV_USAGE, OWNER_NOTES_PREFIX, OWNER_PREFIX, SLACK_DIGEST_PREFIX, SLACK_FEED,
+    SLACK_OWNER_FILTER, SLACK_STATUS_FEED, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
+    SUBJECT_PREFIX, USAGE_PREFIX, VIEWER_INBOX, VIEWER_STATE_KEYS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -134,7 +134,7 @@ fn conf_list(items: &[String]) -> String {
 }
 
 /// The roles with an account of their own: the access table's columns.
-pub const ACCOUNT_ROLES: [Role; 8] = [
+pub const ACCOUNT_ROLES: [Role; 9] = [
     Role::Seat,
     Role::Coord,
     Role::Builder,
@@ -143,6 +143,7 @@ pub const ACCOUNT_ROLES: [Role; 8] = [
     Role::Screen,
     Role::ScreenRules,
     Role::PrecheckRules,
+    Role::Precheck,
 ];
 
 /// What a role may do with a [`Target`].
@@ -572,6 +573,7 @@ mod tests {
             ("screen", Role::Screen),
             ("screen-rules", Role::ScreenRules),
             ("precheck-rules", Role::PrecheckRules),
+            ("precheck", Role::Precheck),
             ("hub-admin", Role::Admin),
         ] {
             reg.issue(n, r, false).unwrap();

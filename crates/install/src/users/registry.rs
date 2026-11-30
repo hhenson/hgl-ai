@@ -29,12 +29,14 @@ pub enum Role {
     /// Owner-held pre-check rule writer.
     #[serde(rename = "precheck-rules")]
     PrecheckRules,
+    /// Runs judgement models for the coordinator.
+    Precheck,
     /// Everything: provisioning the stream and buckets (`hgl-ai init`, `server install`).
     Admin,
 }
 
 impl Role {
-    pub const ALL: [Role; 10] = [
+    pub const ALL: [Role; 11] = [
         Role::Seat,
         Role::Coord,
         Role::Builder,
@@ -44,6 +46,7 @@ impl Role {
         Role::Screen,
         Role::ScreenRules,
         Role::PrecheckRules,
+        Role::Precheck,
         Role::Admin,
     ];
 
@@ -58,6 +61,7 @@ impl Role {
             Role::Screen => "screen",
             Role::ScreenRules => "screen-rules",
             Role::PrecheckRules => "precheck-rules",
+            Role::Precheck => "precheck",
             Role::Admin => "admin",
         }
     }
@@ -77,7 +81,7 @@ impl FromStr for Role {
             .find(|r| r.as_str() == s)
             .ok_or_else(|| {
                 format!(
-                    "unknown hub role {s:?}: seat, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules or admin"
+                    "unknown hub role {s:?}: seat, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck or admin"
                 )
             })
     }

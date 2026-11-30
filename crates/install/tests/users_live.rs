@@ -89,6 +89,7 @@ impl Hub {
             ("screen", Role::Screen),
             ("screen-rules", Role::ScreenRules),
             ("precheck-rules", Role::PrecheckRules),
+            ("precheck", Role::Precheck),
         ] {
             let text = reg.issue(name, role, false).unwrap();
             creds.insert(name, hgl_ai_bus::parse_credential(&text).unwrap().unwrap());
@@ -425,7 +426,7 @@ use async_nats::jetstream::{self, consumer};
 use hgl_ai_install::users::{Target, access_table, local_subject};
 
 /// The user of each role with an account.
-const ROLE_USERS: [(Role, &str); 8] = [
+const ROLE_USERS: [(Role, &str); 9] = [
     (Role::Seat, "build-1"),
     (Role::Coord, "hub-coord"),
     (Role::Builder, "lab1-builder"),
@@ -434,6 +435,7 @@ const ROLE_USERS: [(Role, &str); 8] = [
     (Role::Screen, "screen"),
     (Role::ScreenRules, "screen-rules"),
     (Role::PrecheckRules, "precheck-rules"),
+    (Role::Precheck, "precheck"),
 ];
 
 /// A NATS subject pattern matches `subject`.
@@ -510,7 +512,12 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
     let buckets: std::collections::BTreeSet<String> = access_table()
         .into_iter()
         .filter_map(|r| match r.target {
-            Target::Keys { bucket, .. } | Target::Canary(bucket) => Some(bucket),
+            Target::Keys { bucket, .. } | Target::Canary(bucket)
+                if bucket != hgl_ai_proto::KV_PRECHECK_RUNS
+                    && bucket != hgl_ai_proto::KV_PRECHECK_REQUESTS =>
+            {
+                Some(bucket)
+            }
             _ => None,
         })
         .collect();
