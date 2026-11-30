@@ -22,7 +22,9 @@ needed to keep server-side credentials from agents.
    Contents write permission can both push and merge; token scope alone does not
    separate them.
 2. Install the hub and coordinator as yourself, then use the printed client
-   command with `--no-builder` for the bridge:
+   command with `--no-builder` for the bridge.
+   The Homebrew package supports Apple Silicon Macs and Linux on x86_64 or
+   arm64.
 
    ```sh
    brew install hhenson/hgraph/hgl-ai

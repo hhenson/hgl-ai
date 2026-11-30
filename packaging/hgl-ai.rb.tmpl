@@ -11,14 +11,10 @@ class HglAi < Formula
   depends_on "git"
 
   on_macos do
-    on_arm do
-      url "{{url:aarch64-apple-darwin}}"
-      sha256 "{{sha256:aarch64-apple-darwin}}"
-    end
-    on_intel do
-      url "{{url:x86_64-apple-darwin}}"
-      sha256 "{{sha256:x86_64-apple-darwin}}"
-    end
+    url "{{url:aarch64-apple-darwin}}"
+    sha256 "{{sha256:aarch64-apple-darwin}}"
+
+    depends_on arch: :arm64
   end
 
   on_linux do

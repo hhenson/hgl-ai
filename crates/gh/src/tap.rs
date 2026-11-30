@@ -1,7 +1,7 @@
 //! The Homebrew tap.
 //!
 //! - `gh tap formula --version V --checksums DIR` renders `Formula/hgl-ai.rb` from
-//!   `packaging/hgl-ai.rb.tmpl` (compiled in) with the four release archives' URLs and
+//!   `packaging/hgl-ai.rb.tmpl` (compiled in) with the release archives' URLs and
 //!   checksums; the release workflow runs it with the binary it just built.
 //! - `gh tap release VERSION` is the bottle flow of the tap's main formula: after the tap
 //!   pull request's commit is reviewed clean, run the source repository's bottle workflow
@@ -23,9 +23,8 @@ use crate::exec::{self, Gh};
 use crate::{Error, Result, Settings, invalid, io_err, short};
 
 /// The release targets, as in `hgl-ai-YEAR.MONTH.COUNT-<target>.tar.gz`.
-pub const TARGETS: [&str; 4] = [
+pub const TARGETS: [&str; 3] = [
     "aarch64-apple-darwin",
-    "x86_64-apple-darwin",
     "aarch64-unknown-linux-musl",
     "x86_64-unknown-linux-musl",
 ];
@@ -487,11 +486,14 @@ mod tests {
     use crate::testutil::{fixture, json};
 
     fn sums() -> BTreeMap<String, String> {
-        TARGETS
-            .iter()
-            .zip(['a', 'b', 'c', 'd'])
-            .map(|(t, c)| (t.to_string(), c.to_string().repeat(64)))
-            .collect()
+        [
+            ("aarch64-apple-darwin", 'a'),
+            ("aarch64-unknown-linux-musl", 'c'),
+            ("x86_64-unknown-linux-musl", 'd'),
+        ]
+        .into_iter()
+        .map(|(t, c)| (t.to_string(), c.to_string().repeat(64)))
+        .collect()
     }
 
     #[test]
@@ -527,7 +529,7 @@ mod tests {
         }
         assert!(render_formula(TEMPLATE, "o/r", "2027.1.10", &sums()).is_ok());
         let mut few = sums();
-        few.remove("x86_64-apple-darwin");
+        few.remove("x86_64-unknown-linux-musl");
         assert!(render_formula(TEMPLATE, "o/r", "2026.11.1", &few).is_err());
         assert!(render_formula("{{nope}}", "o/r", "2026.11.1", &sums()).is_err());
     }
@@ -535,15 +537,16 @@ mod tests {
     #[test]
     fn checksums_from_files() {
         let dir = tempfile::tempdir().unwrap();
-        for (t, c) in TARGETS.iter().zip(['a', 'b', 'c', 'd']) {
+        let expected = sums();
+        for (t, sum) in &expected {
             let name = archive_name("2026.11.1", t);
             std::fs::write(
                 dir.path().join(format!("{name}.sha256")),
-                format!("{}  {name}\n", c.to_string().repeat(64)),
+                format!("{sum}  {name}\n"),
             )
             .unwrap();
         }
-        assert_eq!(read_checksums(dir.path(), "2026.11.1").unwrap(), sums());
+        assert_eq!(read_checksums(dir.path(), "2026.11.1").unwrap(), expected);
         std::fs::write(
             dir.path()
                 .join(format!("{}.sha256", archive_name("2026.11.1", TARGETS[0]))),

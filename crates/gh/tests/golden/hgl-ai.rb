@@ -11,14 +11,10 @@ class HglAi < Formula
   depends_on "git"
 
   on_macos do
-    on_arm do
-      url "https://github.com/hhenson/hgl-ai/releases/download/2026.11.1/hgl-ai-2026.11.1-aarch64-apple-darwin.tar.gz"
-      sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    end
-    on_intel do
-      url "https://github.com/hhenson/hgl-ai/releases/download/2026.11.1/hgl-ai-2026.11.1-x86_64-apple-darwin.tar.gz"
-      sha256 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    end
+    url "https://github.com/hhenson/hgl-ai/releases/download/2026.11.1/hgl-ai-2026.11.1-aarch64-apple-darwin.tar.gz"
+    sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    depends_on arch: :arm64
   end
 
   on_linux do

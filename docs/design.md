@@ -4,8 +4,8 @@ Status: proposed; implemented. The contract between the crates of this repositor
 
 ## 1. One binary
 
-`hgl-ai` is one Rust binary for Linux (x86_64, aarch64; static musl) and
-macOS (arm64, x86_64). It replaces the Python package, the MCP server and the
+`hgl-ai` ships one Rust binary for Linux (x86_64, aarch64; static musl) and
+macOS (Apple Silicon). It replaces the Python package, the MCP server and the
 shell scripts of the earlier file queue. It shells out to `git`, `gh`,
 `nats-server`, `systemctl`/`launchctl`, `tmux` and the agent CLIs; it links
 no GitHub or git library.
@@ -385,7 +385,7 @@ for the current UTC month. Set the workspace version in `Cargo.toml` and run
 `cargo update --workspace` to refresh `Cargo.lock` in the release PR.
 
 The owner tags the release with the exact workspace version, such as `2026.11.1`.
-GitHub Actions builds the four targets, attaches their archives and SHA-256
+GitHub Actions builds the three targets, attaches their archives and SHA-256
 checksums, and opens a PR on `hhenson/homebrew-hgraph` for `Formula/hgl-ai.rb`.
 Manual dispatch verifies the packages and formula as a dry run.
 
