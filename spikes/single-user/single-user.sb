@@ -1,5 +1,6 @@
 ; Single-user mode: appended after deny-last.sb when a step or seat runs under
-; the owner's own uid (run-sandboxed.sh, HGL_SB_EXTRA). Not yet run on macOS.
+; the owner's own uid (run-sandboxed.sh, HGL_SB_EXTRA). Run on macOS 27.2 as a
+; service user (hgl-ai#404).
 
 ; cfprefsd serves every preference domain of the uid, which is now the owner.
 (deny user-preference-read)
@@ -7,3 +8,16 @@
 
 ; A toolchain root inside the owner's home must not expose a registry token.
 (deny file-read* file-write* (regex #"/\.cargo/credentials(\.toml)?$"))
+
+; The clang driver makes its temporary objects in confstr(DARWIN_USER_TEMP_DIR)
+; and ignores TMPDIR; no variable moves that directory. In this mode it is the
+; owner's own, so allow only clang's temporary names there (<stem>-<6
+; characters>.<ext>), never the directory. SBPL regexes silently ignore {n}, so
+; the six characters are spelled out. Not xcrun_db: xcrun would rename onto the
+; cache the owner's own xcrun reads to find tools; without it, xcrun only warns.
+(allow file-read-metadata
+  (literal (param "USER_DARWIN_TMP"))
+  (path-ancestors (param "USER_DARWIN_TMP")))
+(allow file-read* file-write*
+  (regex (string-append "^" (param "USER_DARWIN_TMP_RE")
+    "/[^/]+-[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]\\.(o|s|i|ii|bc|ll|d|tmp)$")))

@@ -9,7 +9,9 @@
 # Single-user mode (the step runs under the owner's uid): set HGL_SB_DARWIN_TMP
 # and HGL_SB_DARWIN_CACHE to per-run directories, because the per-user ones
 # are then the owner's own; and HGL_SB_EXTRA to a profile part that is
-# appended after deny-last.sb.
+# appended after deny-last.sb. Every profile also gets USER_DARWIN_TMP, the
+# real per-user temp directory, and USER_DARWIN_TMP_RE, the same path escaped
+# for an SBPL regex; single-user.sb uses them (clang's temporary files).
 # The command gets its own HOME: a fresh directory in the scratch area for a
 # builder step, the CLI state directory for a seat. The real home is not
 # readable inside the profile, and some tools (git) fail on EPERM there.
@@ -45,10 +47,13 @@ else
   HOME=$(/usr/bin/mktemp -d "$tmp/home.XXXXXX")
 fi
 export HOME
+user_dtmp=$(/bin/realpath "$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)")
 set -- -f "$profile" \
   -D "TMP=$tmp" \
   -D "DARWIN_TMP=$(/bin/realpath "${HGL_SB_DARWIN_TMP:-$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)}")" \
   -D "DARWIN_CACHE=$(/bin/realpath "${HGL_SB_DARWIN_CACHE:-$(/usr/bin/getconf DARWIN_USER_CACHE_DIR)}")" \
+  -D "USER_DARWIN_TMP=$user_dtmp" \
+  -D "USER_DARWIN_TMP_RE=$(printf '%s' "$user_dtmp" | /usr/bin/sed 's/[][\\.^$*+?(){}|]/\\&/g')" \
   -D "WORK=$(/bin/realpath "$HGL_SB_WORK")" \
   -D "CACHE=$(/bin/realpath "$HGL_SB_CACHE")" \
   -D "PROXY_PORT=${HGL_SB_PROXY_PORT:-3128}" \
