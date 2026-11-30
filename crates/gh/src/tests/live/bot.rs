@@ -1,6 +1,34 @@
 use super::*;
 
 #[tokio::test]
+async fn bot_request_refuses_a_push_between_intent_and_post() {
+    use crate::bot_request::{self, Request};
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.owner = "owner".into();
+    s.repos = vec!["alpha".into()];
+    let pr = fixture("pr-open.json");
+    let moved = pr.replace(HEAD, &"b".repeat(40));
+    let gh = FakeGh::default()
+        .on("api user", r#"{"login":"owner"}"#)
+        .on("pulls/7/reviews", "[]")
+        .on("issues/7/comments", "[]")
+        .once("pulls/7", &pr)
+        .on("pulls/7", &moved);
+    assert!(matches!(
+        bot_request::request(&gh, &s, &b, "alpha", 7, HEAD)
+            .await
+            .unwrap(),
+        Request::Refused(_)
+    ));
+    assert!(!gh.calls().iter().any(|call| call.contains("-X POST")));
+    assert!(b.state_keys("botreq.").await.unwrap().is_empty());
+    assert!(b.state_get("decisions.log").await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn bot_pass_continues_after_invalid_intents() {
     use crate::bot_request::{self, Request};
     let Some(h) = hub() else { return };
