@@ -696,7 +696,7 @@ selected CLI of the host's agent user, by slash command or file, never a model p
   `<minutes>m`; remaining is 100 − used), `limit_reached`, and `unparsed`: source lines
   that did not parse, kept as they were (at most 20). A source that fails skips its
   runtime; one that does not parse keeps its lines; neither fails the collection.
-  `HGL_USAGE/label.<account>` holds the owner's label (`hgl-ai usage label`).
+  `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear as “Unlabelled subscription” in the console.
 - **PROTO-24 — Newest observation wins.** Every host holding a login may report it. A
   record replaces its key only if its `observed_at` is newer (compare-and-set), so the
   record stays fresh while any of those hosts is up. Each record that replaces its key

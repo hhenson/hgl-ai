@@ -561,7 +561,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     // The label in force, not the one the record was written with.
     const label = json(raw.HGL_USAGE.get(`label.${u.account}`) ?? "")?.label;
     const base = {
-      login: label ?? u.account,
+      login: typeof label === "string" && label ? label : "Unlabelled subscription",
       runtime: u.runtime,
       host: u.host,
       plan: opt(u.plan),

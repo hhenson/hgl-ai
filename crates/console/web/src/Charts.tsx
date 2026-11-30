@@ -4,22 +4,33 @@
 // tables below are the same data as a table.
 
 import { useSyncExternalStore } from "react";
-import { relative, stampMs } from "./parse";
+import { stampMs } from "./parse";
+import { Stamp } from "./OwnerTime";
 import type { Store } from "./store";
-import { github, type Severity } from "./tables";
+import { github, windowMinutes, type Severity } from "./tables";
 
 const WORD = { ok: "On track", warn: "Watch", crit: "At risk", none: "No forecast", reset: "Window reset" } as const;
 const ICON = { ok: "✓", warn: "⚠", crit: "✗", none: "?", reset: "↺" } as const;
 
 export function UsageMeters({ store }: { store: Store }) {
-  useSyncExternalStore(store.onMeta, store.getMeta);
-  const rows = store.rows("usage").filter((r) => r.used_pct != null);
+  useSyncExternalStore(store.onMeta, store.getMeta, store.getMeta);
+  const all = store.rows("usage").filter((r) => r.used_pct != null);
+  // IDs are internal record keys plus scope/window. A shared account has one record.
+  const longest = new Map<string, number>();
+  for (const r of all) {
+    const account = String(r.id).split("/")[0];
+    const minutes = windowMinutes(String(r.window));
+    if (minutes !== null) longest.set(account, Math.max(longest.get(account) ?? 0, minutes));
+  }
+  const rows = all.filter((r) => {
+    const minutes = windowMinutes(String(r.window));
+    return minutes !== null && minutes === longest.get(String(r.id).split("/")[0]);
+  });
   if (!rows.length) return <p className="meta mt-3">No usage record.</p>;
-  const now = Date.now();
   return (
     <>
       <p className="caption">
-        Percent used of each limit. The tick marks where the window's burn rate so far puts it at the reset.
+        Overall utilisation: percent used of the longest reported window for each subscription. The tick marks where the window's burn rate so far puts it at the reset.
       </p>
       <ul className="meters">
         {rows.map((r) => {
@@ -48,10 +59,10 @@ export function UsageMeters({ store }: { store: Store }) {
               </svg>
               <p className="m-0 text-sm">
                 <span className="font-semibold">{usedText}</span>
-                {resets !== null ? <> · {reset ? "reset" : "resets"} {relative(resets, now)}</> : null}
+                {resets !== null ? <> · {reset ? "reset" : "resets"} <Stamp at={resets} /></> : null}
                 {" · "}
                 <span className={`status sev-${sev}`}>
-                  <span aria-hidden="true">{ICON[sev]}</span> {WORD[sev]}
+                  <span aria-hidden="true">{ICON[sev]}</span> {used >= 100 && !reset ? "Limit reached" : used >= 90 && !reset ? "Near limit" : WORD[sev]}
                 </span>
                 {": "}
                 {String(r.risk ?? "")}
@@ -65,7 +76,7 @@ export function UsageMeters({ store }: { store: Store }) {
 }
 
 export function BacklogBars({ store }: { store: Store }) {
-  useSyncExternalStore(store.onMeta, store.getMeta);
+  useSyncExternalStore(store.onMeta, store.getMeta, store.getMeta);
   const labels = store.rows("labels");
   const open = store.openByRepo();
   const owner = store.githubOwner();
