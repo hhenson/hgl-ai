@@ -1245,6 +1245,7 @@ async fn startup_retry_logs_and_persists_error_then_clears_it() {
         settings(),
         Seat::new("seat").unwrap(),
         "https://console.example.com".into(),
+        OwnerTimeZone::default(),
         web,
     )
     .await
