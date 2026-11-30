@@ -492,6 +492,19 @@ gh auth login
 gh api user --jq .login
 ```
 
+For Kimi seats on Linux or macOS, install [Kimi Code CLI](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html)
+as the fleet user. The bridge, client installer and doctor check
+`~/.kimi-code/bin/kimi` and PATH. As the owner, run the following from the fleet
+user's clean shell and complete the device-code flow in your browser.
+
+```sh
+"$HOME/.kimi-code/bin/kimi" login
+hgl-ai seat add r1 --role reviewer --runtime kimi --model kimi-code/k3 --effort high
+```
+
+Doctor checks the saved OAuth login. The usage collector reads the account's
+limits using its saved access token. Kimi refreshes the login during normal use.
+
 For `gh`, select the fleet bot in the browser and verify the last command
 prints its exact login. Keep the owner's
 Keychain, SSH keys and GitHub credentials in the owner's account. Configure
@@ -537,7 +550,7 @@ hgl-ai doctor
    beside it with mode 0600.
 2. Checks the hub connection. When it fails, the files stay and the command
    exits 10.
-3. Finds the installed agent CLIs (`claude`, `codex`, `agy`) and installs the
+3. Finds the installed agent CLIs (`claude`, `codex`, `agy`, `kimi`) and installs the
    skill into each.
 4. Installs and starts the bridge user service, with the `PATH` of the install, and
    the builder service (`hgl-ai builder run`; `--no-builder` skips it), which builds
@@ -679,7 +692,7 @@ The session starts the seat's runtime with its model and effort in
 `<work_root>/<seat>/_interactive` (`--cwd` overrides), with `HGL_AI_SEAT`,
 `HGL_AI_ROLE`, `HGL_AI_TASK_DIR` and `TMPDIR` set.
 
-Each CLI must be signed in once by its user (`claude`, `codex login`, `agy`).
+Each CLI must be signed in once by its user (`claude`, `codex login`, `agy`, `kimi login`).
 `doctor` reports a CLI that is installed but not signed in, and for `codex`
 whether it applies the turns' permission profile (`codex profile`) and loads its
 `config.toml` under `--strict-config` (`codex config`).

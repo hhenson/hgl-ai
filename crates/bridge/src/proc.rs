@@ -155,6 +155,14 @@ pub async fn run_agent(
     if let Some(why) = missing_program(spec) {
         return not_started(Ended::CannotStart(why));
     }
+    if runtime == Runtime::Kimi {
+        if !matches!(launch, AgentLaunch::Seat(_)) {
+            return not_started(Ended::CannotStart("Kimi requires a seat launch".into()));
+        }
+        if let Err(why) = crate::adapter::kimi::check_prompt(&spec.input) {
+            return not_started(Ended::CannotStart(why.into()));
+        }
+    }
     let probe = match unattended::auth_probe(credentials, runtime) {
         Ok(probe) => probe,
         Err(why) => return not_started(Ended::SpawnFailed(why.into())),
@@ -283,7 +291,11 @@ impl AgentEnv {
         match self {
             Self::Host => true,
             Self::Screen => key == "CLAUDE_CONFIG_DIR",
-            Self::Seat(_) if matches!(key, "GH_TOKEN" | "GITHUB_TOKEN") => true,
+            Self::Seat(runtime)
+                if runtime != Runtime::Kimi && matches!(key, "GH_TOKEN" | "GITHUB_TOKEN") =>
+            {
+                true
+            }
             Self::Seat(Runtime::Claude) => matches!(
                 key,
                 "CLAUDE_CONFIG_DIR"
@@ -293,6 +305,7 @@ impl AgentEnv {
             ),
             Self::Seat(Runtime::Codex) => matches!(key, "CODEX_HOME" | "OPENAI_API_KEY"),
             Self::Seat(Runtime::Agy) => key == "GEMINI_API_KEY",
+            Self::Seat(Runtime::Kimi) => matches!(key, "KIMI_CODE_HOME" | "HGL_AI_CONFIG"),
         }
     }
 }
@@ -315,7 +328,8 @@ async fn run_with_env(
     }
     // For a locked turn the cap inherits the lock on fd 0 even through
     // systemd-run. Retain it on fd 9 while piping the finite prompt to the CLI.
-    let program = if lock.is_some() {
+    let kimi = matches!(env, AgentEnv::Seat(Runtime::Kimi));
+    let program = if lock.is_some() || kimi {
         std::path::Path::new("/bin/sh")
     } else {
         &spec.program
@@ -324,11 +338,22 @@ async fn run_with_env(
         Ok(cmd) => cmd,
         Err(_) => return not_started(Ended::SpawnFailed("cannot prepare CLI".into())),
     };
-    if lock.is_some() {
+    if kimi {
+        let prompt_arg = crate::adapter::kimi::PROMPT_ARG;
+        let script = if lock.is_some() {
+            format!("exec 9<&0; {prompt_arg}")
+        } else {
+            prompt_arg.to_owned()
+        };
+        cmd.arg("-c")
+            .arg(script)
+            .arg("hgl-ai-turn")
+            .arg(&spec.program);
+    } else if lock.is_some() {
         cmd.args(["-c", r#"exec 9<&0; /bin/cat <&9 | "$@""#, "hgl-ai-turn"])
             .arg(&spec.program);
     }
-    if cfg!(target_os = "macos") && !matches!(env, AgentEnv::Host) {
+    if kimi || (cfg!(target_os = "macos") && !matches!(env, AgentEnv::Host)) {
         // CapCommand replays explicit environment edits when creating the child.
         for (key, _) in std::env::vars_os() {
             if !env.allows(&key) {
@@ -553,13 +578,13 @@ pub(crate) fn missing_program(spec: &CmdSpec) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn executable(p: &std::path::Path) -> bool {
+pub(crate) fn executable(p: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(not(unix))]
-fn executable(p: &std::path::Path) -> bool {
+pub(crate) fn executable(p: &std::path::Path) -> bool {
     p.is_file()
 }
 
@@ -985,7 +1010,14 @@ mod tests {
                 AgentEnv::Seat(*rt).allows("OPENAI_API_KEY".as_ref()),
                 *rt == Runtime::Codex
             );
+            assert_eq!(
+                AgentEnv::Seat(*rt).allows("KIMI_CODE_HOME".as_ref()),
+                *rt == Runtime::Kimi
+            );
         }
+        let kimi = AgentEnv::Seat(Runtime::Kimi);
+        assert!(!kimi.allows("KIMI_MODEL_API_KEY".as_ref()));
+        assert!(!kimi.allows("GH_TOKEN".as_ref()));
     }
 
     /// A value of `HGL_AI_TURN` unique per process and per call, as `Bridge::next_marker`

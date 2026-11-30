@@ -15,6 +15,7 @@ pub struct ProbeCredentials {
     claude: Option<PathBuf>,
     codex: Option<PathBuf>,
     agy: Option<PathBuf>,
+    pub(crate) kimi: Option<PathBuf>,
     gh: Option<PathBuf>,
     claude_env: bool,
     codex_env: bool,
@@ -44,6 +45,7 @@ impl ProbeCredentials {
             claude: dir("CLAUDE_CONFIG_DIR").or_else(|| home.map(|h| h.join(".claude"))),
             codex: dir("CODEX_HOME").or_else(|| home.map(|h| h.join(".codex"))),
             agy: home.map(|h| h.join(".gemini/antigravity-cli")),
+            kimi: dir("KIMI_CODE_HOME").or_else(|| home.map(|h| h.join(".kimi-code"))),
             gh: dir("GH_CONFIG_DIR")
                 .or_else(|| dir("XDG_CONFIG_HOME").map(|d| d.join("gh")))
                 .or_else(|| home.map(|h| h.join(".config/gh"))),
@@ -81,6 +83,7 @@ impl ProbeCredentials {
                     || (self.gemini_env
                         && json(&dir.join("settings.json"))["modelProvider"] == "gemini")
             }),
+            Runtime::Kimi => self.kimi.as_deref().is_some_and(crate::kimi::signed_in),
         }
     }
 
@@ -123,7 +126,7 @@ fn json(path: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn read(path: &Path) -> Option<Vec<u8>> {
+pub(crate) fn read(path: &Path) -> Option<Vec<u8>> {
     const LIMIT: u64 = 256 * 1024;
     let mut opts = OpenOptions::new();
     opts.read(true);

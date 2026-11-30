@@ -30,7 +30,7 @@ no GitHub or git library.
 | `gh` | Coordinator service, merge gate, landing, pin sync, release watch, tap release; `backlog` and `HGL_METRICS`. Landing and release watch hold the hub lease `HGL_LOCKS/lock.land.<repo>`, so they exclude each other across hosts. | `proto`, `config`, `bus` |
 | `owner` | Owner channel: thread records, events, the console's fold, status reports, `decisions.log`. | `proto`, `bus` |
 | `notify` | Owner notifications: ntfy, Slack webhook, SMTP; first channel that accepts. | `config` |
-| `usage` | The usage collector: the claude, codex and agy sources, account fingerprints, the `usage show` table (PROTO-23). | `proto` |
+| `usage` | Runtime usage sources, account fingerprints and the `usage show` table (PROTO-23). | `proto` |
 | `console` | The owner's web console: pages, the telemetry page (`web/`), its API, passkey and OAuth sign-in, the fold, ticks. | `proto`, `config`, `bus`, `owner`, `gh`, `notify` |
 | `build` | Recipes, output parsers, bounded summaries, executors (this host under `cap`; a remote over one owned ssh connection), the build driver, the builder service (`docs/build.md`). | `proto`, `config`, `bus`, `cap`, `tree` |
 | `hgl-ai` | The `clap` command line; thin over the crates. | all |
@@ -67,7 +67,7 @@ hgl-ai client uninstall
 hgl-ai init                               provision stream and buckets (idempotent)
 hgl-ai doctor                             check config, hub, CLIs, skills, services, disk
 
-hgl-ai seat add NAME --role ROLE --runtime claude|codex|agy (--tier T [--family F] | --model SLUG)
+hgl-ai seat add NAME --role ROLE --runtime claude|codex|agy|kimi (--tier T [--family F] | --model SLUG)
                 [--effort E] [--fallback RUNTIME:FAMILY:TIER[:EFFORT] ...] [--headless]
 hgl-ai seat list|remove NAME
 hgl-ai agent start SEAT                   interactive session in tmux `hgl-SEAT`
@@ -220,7 +220,7 @@ fast = "gemini-3.8-flash"
 [[seat]]
 name = "w1"
 role = "implementor"                   # controller|architect|triage|implementor|reviewer
-runtime = "codex"                      # claude|codex|agy
+runtime = "codex"                      # claude|codex|agy|kimi
 tier = "frontier"                      # or `model = "<slug>"` to pin one
 effort = "high"
 fallback = [{ runtime = "agy", family = "claude", tier = "frontier" }]
@@ -318,12 +318,13 @@ A model's family comes from the `[models.<family>]` table that names it; an
 | `claude` | `claude -p --output-format stream-json --verbose` | `--resume ID` from the last turn's `session_id` | `--model`, `--effort` |
 | `codex` | `codex exec --json --strict-config -` | `codex exec resume --json --strict-config ID -` | `-m`, `-c model_reasoning_effort=E` |
 | `agy` | `agy --input-format stream-json --output-format stream-json` | `--conversation ID` | `--model SLUG-EFFORT`, `--effort` |
+| `kimi` | `kimi --output-format stream-json --prompt=PROMPT` | `--session=ID` from `session.resume_hint` | `-m`, `KIMI_MODEL_THINKING_EFFORT` |
 
-- The prompt goes on stdin, never in an argument (Linux caps one at 128 KiB; a
-  note may be 1 MiB). `claude -p` and `codex exec -` read it as text; `agy`
+- The bridge delivers prompts on stdin. `claude -p` and `codex exec -` read text. `agy`
   reads one line `{"event":"user","message":{"role":"user","content":PROMPT}}`
-  (its `-p` takes the prompt as a value and reads no stdin). Each turn's prompt
-  is kept in the task directory's `prompts/`.
+  in stream mode. Kimi print mode requires a command-line argument. The launcher
+  passes it at exec and rejects prompts over 100 KiB or containing NUL. Each turn's
+  prompt is kept in the task directory's `prompts/`.
 - A seat keeps one session per task, so context carries across that task's
   turns and is dropped when the task ends. Reviewers always start fresh.
 - The bridge runs each turn under `cap` with the seat's limit, in its own slice,
@@ -337,12 +338,13 @@ A model's family comes from the `[models.<family>]` table that names it; an
   under `codex sandbox` and loads the configuration under `--strict-config`
   (hgl-ai#59). `claude`
   (`--permission-mode bypassPermissions`, `--add-dir`) and `agy`
-  (`--dangerously-skip-permissions`) run with the user's own permissions. A turn
+  (`--dangerously-skip-permissions`) run with the user's own permissions. Kimi
+  print mode auto-approves tools and uses the Linux seat account or macOS
+  Seatbelt profile, with a grant for the seat's Kimi state. A turn
   that exceeds `turn_timeout` is stopped and counted as a failure (PROTO-8).
-- A quota refusal is recognised only from the runtime's structured output (error
-  events and results and their status), never from stderr; the patterns live in
-  the adapter, with fixtures of refusals and of ordinary failures that mention
-  `429` or quota.
+- The adapter recognises quota from the runtime's error protocol. Kimi 2.8.1
+  uses a terminal `provider.rate_limit` diagnostic on stderr. A retry event
+  alone does not trigger fallback.
 
 ## 5. Worktree layout
 
@@ -396,6 +398,7 @@ use. `client install` copies it to each installed CLI:
 | Claude Code | `~/.claude/skills/hgl-ai/SKILL.md` |
 | Codex | `~/.codex/skills/hgl-ai/SKILL.md` |
 | Antigravity | `~/.gemini/config/skills/hgl-ai/SKILL.md` |
+| Kimi Code | `~/.kimi-code/skills/hgl-ai/SKILL.md` |
 
 ## 8. Release
 

@@ -2844,8 +2844,13 @@ mod tests {
         let seat = Seat::new("r1").unwrap();
         let mut body = json("receipt.json");
         body["repo"] = "Owner/alpha".into();
-        for family in ["claude", "Claude"] {
-            body["family"] = family.into();
+        for (slug, family) in [
+            ("claude", Family::Claude),
+            ("Claude", Family::Claude),
+            ("kimi", Family::Kimi),
+            ("Kimi", Family::Kimi),
+        ] {
+            body["family"] = slug.into();
             let mut note = Note::new(
                 seat.clone(),
                 Seat::new("coord").unwrap(),
@@ -2859,7 +2864,7 @@ mod tests {
             assert_eq!(receipt.repo, "alpha");
             let receipts = Ok(vec![seen("r1", receipt)]);
             assert!(receipt_check(&Ok(vec![Family::Gpt]), &receipts, HEAD).is_ok());
-            assert!(receipt_check(&Ok(vec![Family::Claude]), &receipts, HEAD).is_err());
+            assert!(receipt_check(&Ok(vec![family]), &receipts, HEAD).is_err());
             assert!(receipt_check(&Ok(vec![Family::Gpt]), &receipts, MAIN).is_err());
         }
     }

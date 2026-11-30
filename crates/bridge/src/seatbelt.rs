@@ -44,6 +44,7 @@ fn profile(
         Runtime::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
         Runtime::Codex => ("CODEX_HOME", ".codex"),
         Runtime::Agy => ("", ".gemini"),
+        Runtime::Kimi => ("KIMI_CODE_HOME", hgl_ai_config::KIMI_HOME),
     };
     let state = (runtime != Runtime::Agy)
         .then(|| std::env::var_os(key))

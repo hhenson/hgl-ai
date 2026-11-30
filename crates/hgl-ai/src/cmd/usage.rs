@@ -14,10 +14,10 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
-    /// Read this host's configured seat runtimes (slash commands only, no model turn) and publish one
+    /// Read this host's configured seat runtimes without a model turn and publish one
     /// record per login.
     Collect {
-        /// Only this runtime (repeatable): claude, codex or agy.
+        /// Only this runtime (repeatable): claude, codex, agy or kimi.
         #[arg(long = "runtime", value_name = "RUNTIME")]
         runtimes: Vec<Runtime>,
         /// Print the records as JSON instead of publishing them.

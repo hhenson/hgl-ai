@@ -567,7 +567,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         .filter(|&rt| !no_client && seat_uses(cfg.as_ref(), rt))
     {
         let name = format!("cli {rt}");
-        let Some(bin) = sys.which_on(&path, rt.as_str()) else {
+        let Some(bin) = skill::runtime_bin(sys, Some(&path), rt) else {
             out.push(Check::fail(
                 name,
                 "not on PATH; a seat uses it",

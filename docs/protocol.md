@@ -303,8 +303,8 @@ alert is sent once per standing Ready while it is retained.
 
 ## 6. Seats and failover
 
-- **PROTO-16 — Binding.** A seat binds a role to a runtime (`claude`, `codex`
-  or `agy`) and a model on one host, in that host's configuration. Its record
+- **PROTO-16 — Binding.** A seat binds a role to a runtime (`claude`, `codex`,
+  `agy` or `kimi`) and a model on one host, in that host's configuration. Its record
   in `HGL_HOSTS` advertises role, runtime, model family and memory budget.
 - **PROTO-21 — Task class.** An `assign` carries the task's class (docs/roles.md §3);
   only `assign` and `sendback` carry one. The class picks the seat, not the model: a seat
@@ -678,21 +678,22 @@ The bridge requests background collection after a turn for its runtime, coalesci
 requests and waiting at least one minute after each collection. With no turn it collects
 again 15 minutes after the last run, only for primary and fallback runtimes of the seats it serves. Quota events are published independently and drained
 on shutdown. `hgl-ai usage collect` also runs it by hand. The collector reads each
-selected CLI of the host's agent user, by slash command or file, never a model prompt:
+selected runtime of the host's agent user without a model turn:
 
 | Runtime | Limits | Account id |
 | --- | --- | --- |
 | `claude` | `claude -p "/usage"`: `Current week\|session (<scope>): N% used · resets <time> (<zone>)` lines; the breakdown after them is ignored | `orgId/email` of `claude auth status` |
 | `codex` | the newest `rate_limits` (by event time) over the recently written `~/.codex/sessions/**/rollout-*.jsonl` whose `session_meta` is of the account; a rollout is read from its tail | `tokens.account_id` of `~/.codex/auth.json` |
 | `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started | the `applyAuthResult: email=` line of its newest log |
+| `kimi` | The Kimi Code `/usages` endpoint used by the CLI | The user ID from the Kimi Code `/me` endpoint |
 
 - **PROTO-23 — One record per login.** `HGL_USAGE/<runtime>.<account>`, where
   `<account>` is the first 12 hex digits of the SHA-256 of the account id. No id, email
-  or token is published; the account files are parsed into the id fields alone.
+  or token is published.
   A record: `runtime`, `account`, `label`, `host` (the reporter), `plan`,
   `observed_at` (when the numbers were true: the probe, or Codex's last turn),
   `collected_at`, `source_age_s`, `buckets` `[{scope, window, used_pct, resets_at}]`
-  (`scope` `all`, a model, `gemini`, `claude+gpt`; `window` `5h`, `week` or
+  (`scope` `all`, a model, `gemini`, `claude+gpt`, `code`; `window` `5h`, `week`, `month` or
   `<minutes>m`; remaining is 100 − used), `limit_reached`, and `unparsed`: source lines
   that did not parse, kept as they were (at most 20). A source that fails skips its
   runtime; one that does not parse keeps its lines; neither fails the collection.
