@@ -314,14 +314,14 @@ pub fn compare_files(v: &Value) -> Result<FileList> {
 pub(crate) async fn skip_local_verdicts<G: Gh>(
     gh: &G,
     full_repo: &str,
-    main: &str,
+    base: &str,
     head: &str,
     patterns: &[regex::Regex],
 ) -> Result<bool> {
     if patterns.is_empty() {
         return Ok(false);
     }
-    let url = format!("repos/{full_repo}/compare/{main}...{head}?per_page=1");
+    let url = format!("repos/{full_repo}/compare/{base}...{head}?per_page=1");
     let raw = match gh.read_bounded(&url, false, 1024 * 1024).await {
         Err(Error::ResponseTooLarge) => return Ok(false),
         other => other?,
@@ -1653,13 +1653,14 @@ async fn fill<G: Gh>(
             f.parents = Some(parents);
         }
         Need::Verdicts => {
-            // Classify this PR against actual main, even when its verdict would be
-            // built on a predecessor's proposed main.
+            // A stacked head includes the changes of the car ahead. Compare only
+            // what this car contributes to the base its builder would use.
+            let base = f.verdict_base.as_deref().unwrap_or(main);
             if f.verdicts.is_none()
                 && Box::pin(skip_local_verdicts(
                     gh,
                     &r,
-                    main,
+                    base,
                     &head,
                     &rules.verdicts_skip_paths,
                 ))
@@ -1673,15 +1674,10 @@ async fn fill<G: Gh>(
                     }
                 }
             }
-            let main = f
-                .verdict_base
-                .as_deref()
-                .or(f.main.as_deref())
-                .unwrap_or_default();
             let mut out = Vec::new();
             for name in &rules.verdicts {
                 let st =
-                    crate::builds::verdict_state_with(bus, requests, repo, n, name, &head, main)
+                    crate::builds::verdict_state_with(bus, requests, repo, n, name, &head, base)
                         .await?;
                 out.push((name.clone(), st));
             }
@@ -3368,9 +3364,11 @@ mod tests {
                     ..Opts::default()
                 };
                 let mut f = allowed();
+                f.pr_files = Some(pr_files(&files));
                 f.verdict_base = train.then(|| "b".repeat(40));
+                let base = f.verdict_base.as_deref().unwrap_or(MAIN);
                 let gh = FakeGh::default().on(
-                    &format!("compare/{MAIN}...{HEAD}?per_page=1"),
+                    &format!("compare/{base}...{HEAD}?per_page=1"),
                     &json!({"files": files}).to_string(),
                 );
                 fill(
