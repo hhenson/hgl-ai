@@ -192,6 +192,8 @@ impl Table {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrInfo {
     pub row: Row,
+    /// Route to the controller if risk-high is present or the label page is incomplete.
+    pub risk_high: bool,
     pub branch: String,
     pub base: String,
     pub note: Option<NoteState>,
@@ -222,6 +224,7 @@ fragment R on Repository {{
     totalCount
     nodes {{
       number isDraft headRefOid headRefName baseRefName updatedAt url
+      labels(first: 100) {{ nodes {{ name }} pageInfo {{ hasNextPage }} }}
       reviewThreads(first: 100) {{ totalCount nodes {{ isResolved }} }}
       early: comments(first: {EARLY}) {{ totalCount nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
       late: comments(last: {LATE}) {{ nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
@@ -384,6 +387,15 @@ fn pr_info(
         .and_then(|c| c.get("statusCheckRollup"));
     let state = rollup.and_then(|r| r.get("state")).and_then(Value::as_str);
     Some(PrInfo {
+        risk_high: p
+            .pointer("/labels/pageInfo/hasNextPage")
+            .and_then(Value::as_bool)
+            == Some(true)
+            || nodes(p, &["labels"]).iter().any(|label| {
+                label["name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("risk-high"))
+            }),
         row: Row {
             repo: repo.to_string(),
             number,
@@ -661,6 +673,25 @@ mod tests {
 
     const BOT: &str = "chatgpt-codex-connector";
     const READ: &str = "20260105T120000Z";
+
+    #[test]
+    fn routing_reads_the_risk_high_label_from_the_pr_snapshot() {
+        let mut pr = serde_json::json!({"number": 11, "headRefOid": "a".repeat(40)});
+        for (name, more, forwards) in [
+            ("tier-3", false, false),
+            ("Risk-High", false, true),
+            ("tier-3", true, true),
+        ] {
+            pr["labels"] =
+                serde_json::json!({"nodes":[{"name": name}], "pageInfo":{"hasNextPage": more}});
+            assert_eq!(
+                pr_info("alpha", &pr, BOT, &[], "owner", READ)
+                    .unwrap()
+                    .risk_high,
+                forwards
+            );
+        }
+    }
 
     fn repos() -> Vec<String> {
         ["alpha", "beta", "gamma"].map(String::from).to_vec()
