@@ -4,7 +4,8 @@
 use std::sync::LazyLock;
 
 use hgl_ai_proto::{
-    Family, HostRecord, Kind, Note, ReviewReceipt, Role, Seat, TreeRecord, check_head,
+    BatchReviewReceipt, Family, HostRecord, Kind, Note, ReviewReceipt, Role, Seat, TreeRecord,
+    check_head,
 };
 use regex::Regex;
 
@@ -191,11 +192,37 @@ pub fn author_families(trees: &[TreeRecord], repo: &str, issue: u64) -> Vec<Fami
 /// JSON object inside it (a fenced block, a line of text around it). `None` for a body that
 /// holds none (a desk receipt, PROTO-18).
 pub fn parse_receipt(body: &str) -> Option<ReviewReceipt> {
+    receipt_json(body)
+}
+
+fn receipt_json<T: serde::de::DeserializeOwned>(body: &str) -> Option<T> {
     if let Ok(r) = serde_json::from_str(body.trim()) {
         return Some(r);
     }
     let (a, z) = (body.find('{')?, body.rfind('}')?);
     (a < z).then(|| serde_json::from_str(&body[a..=z]).ok())?
+}
+
+/// A batch receipt bound to the draft PR and tip in the routed note.
+pub fn routed_batch_receipt(note: &Note, draft_pr: u64) -> Option<BatchReviewReceipt> {
+    if note.kind != Kind::Receipt || note.issue != draft_pr || draft_pr == 0 {
+        return None;
+    }
+    let r: BatchReviewReceipt = receipt_json(&note.body)?;
+    let mut seen = std::collections::BTreeSet::new();
+    (r.reviewer == note.sender
+        && !r.reviewer.is_reserved()
+        && Some(r.repo.as_str()) == note.repo.as_deref()
+        && Some(r.tip.as_str()) == note.head.as_deref()
+        && check_head(&r.tip).is_ok()
+        && check_head(&r.main).is_ok()
+        && r.batch != 0
+        && !r.model.trim().is_empty()
+        && (1..=5).contains(&r.members.len())
+        && r.members.iter().all(|m| {
+            m.pr != 0 && m.pr != draft_pr && seen.insert(m.pr) && check_head(&m.head).is_ok()
+        }))
+    .then_some(r)
 }
 
 /// A review receipt whose payload agrees with the routed note's envelope.
@@ -223,13 +250,21 @@ pub(crate) fn reviewer_family_matches(
     hosts: &[HostRecord],
     receipt: &ReviewReceipt,
 ) -> Option<bool> {
+    reviewer_identity_matches(hosts, &receipt.reviewer, receipt.family)
+}
+
+pub(crate) fn reviewer_identity_matches(
+    hosts: &[HostRecord],
+    reviewer: &Seat,
+    family: Family,
+) -> Option<bool> {
     let mut records = hosts
         .iter()
         .flat_map(|host| &host.seats)
-        .filter(|seat| seat.seat == receipt.reviewer)
+        .filter(|seat| &seat.seat == reviewer)
         .peekable();
     records.peek()?;
-    Some(records.all(|seat| seat.role == Role::Reviewer && seat.family == receipt.family))
+    Some(records.all(|seat| seat.role == Role::Reviewer && seat.family == family))
 }
 
 /// Body of a `landed` note (PROTO-11).

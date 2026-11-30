@@ -54,6 +54,8 @@ hgl-ai gh merge-if-clean REPO PR HEAD   one gate attempt; merges if every gate h
 hgl-ai build gate REPO PR [--wait]      the local build verdicts the gate needs; asks the missing
 hgl-ai gh land REPO PR HEAD             the gate until it decides; then landed.log, main,
                                         the landed notes, the comment and the pins
+hgl-ai gh batch open REPO PR@HEAD ...   draft of 3–5 bot-clean, green tier 2 PRs
+hgl-ai gh batch drop REPO N PR@HEAD     send back a finding and rebuild batch N
 hgl-ai gh pins sync                     raise the wrapper's pins
 hgl-ai gh release watch SHA             every workflow run on SHA, under the landing lock
 hgl-ai gh tap release VERSION           the Homebrew bottle flow
@@ -168,7 +170,13 @@ you ran:
 rejecting, with native runtime checks; check the status label of every rule
 the change relies on. Send one `receipt` whose body is JSON:
 `{"repo","pr","head","main","reviewer","family","model","verdict":"clean|findings","evidence","limitations"}`.
-Post each receipt's findings as a PR review comment at the exact head as well.
+Use optional `findings: [{"rule":"PC-n"}]` for findings an existing pre-check
+rule should have caught, and `disputes: {"PC-n":"upheld|false-positive"}` for
+each disputed rule. Post each receipt's findings as a PR review comment at the exact head as well.
+For a batch, review the integration diff and each member diff. Use the
+PROTO-19 batch body and send the note at the draft PR number and tip. Post
+findings on the affected member at its head. If several members are needed
+for a finding, charge it to the later member in merge order.
 For a focused re-review (hgl-ai#118), check the findings and the diff since the
 last reviewed head.
 Never review work you wrote, paired on or coordinated: send `blocked`.

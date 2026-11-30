@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::FutureExt;
 use hgl_ai_bus::BusError;
 use hgl_ai_config::{Binding, Config, SeatConfig};
 use hgl_ai_proto::{Family, Kind, Note, Role, Runtime, Seat, SeatTurn, TaskKey, seat_lock_key};
@@ -153,6 +154,17 @@ impl Options {
 /// else why not (a failed or timed-out `gh`, its stderr), and the note's line names it.
 pub trait IssueTitle {
     fn issue_title(&self, repo: &str, issue: u64) -> std::result::Result<String, String>;
+    fn branch_merged(&self, _repo: &str, _branch: &str) -> std::result::Result<bool, String> {
+        Ok(false)
+    }
+    /// Exact head of an open same-repository PR, if one exists for this branch.
+    fn open_branch_head(
+        &self,
+        _repo: &str,
+        _branch: &str,
+    ) -> std::result::Result<Option<String>, String> {
+        Ok(None)
+    }
 }
 
 impl<F: Fn(&str, u64) -> std::result::Result<String, String>> IssueTitle for F {
@@ -644,14 +656,9 @@ impl<B: BusApi> Bridge<B> {
     async fn seat_loop(
         self: Arc<Self>,
         seat: &Arc<SeatRt>,
-        mut control: watch::Receiver<RunState>,
+        control: watch::Receiver<RunState>,
     ) -> LoopEnd {
-        let mut lost = seat.lost.subscribe();
-        let mut end = LoopEnd {
-            lost: None,
-            timed_out: false,
-        };
-        let (tx, mut rx) = mpsc::channel::<Option<B::Delivery>>(64);
+        let (tx, rx) = mpsc::channel(64);
         let (sync_tx, sync_rx) = mpsc::unbounded_channel();
         let (fetch_stop, fetch_stop_rx) = watch::channel(false);
         let fetcher =
@@ -659,6 +666,24 @@ impl<B: BusApi> Bridge<B> {
                 self.clone()
                     .fetch_loop(seat.name().clone(), tx, sync_rx, fetch_stop_rx),
             );
+        self.serve_inbox(seat, control, rx, sync_tx, fetch_stop, fetcher)
+            .await
+    }
+
+    async fn serve_inbox(
+        self: Arc<Self>,
+        seat: &Arc<SeatRt>,
+        mut control: watch::Receiver<RunState>,
+        mut rx: mpsc::Receiver<Option<B::Delivery>>,
+        sync_tx: mpsc::UnboundedSender<()>,
+        fetch_stop: watch::Sender<bool>,
+        fetcher: JoinHandle<()>,
+    ) -> LoopEnd {
+        let mut lost = seat.lost.subscribe();
+        let mut end = LoopEnd {
+            lost: None,
+            timed_out: false,
+        };
         let mut fetch_done = false;
         let mut fetch_deadline = None;
         let mut st: SeatState<B::Delivery> = SeatState::new();
@@ -702,13 +727,17 @@ impl<B: BusApi> Bridge<B> {
                 };
                 stop_turn(&st.running, Stop::Graceful(grace));
             }
+            // Service a due extension even when the inbox is always ready.
+            if !forced && tick.tick().now_or_never().is_some() {
+                self.keep_alive(&st).await;
+            }
             if !stopping && st.running.is_none() {
-                // A marker follows a nonblocking drain of JetStream, including batches
-                // beyond the channel capacity. Process all buffered events before deciding.
-                while *control.borrow() == RunState::Serving
-                    && !*lost.borrow()
-                    && let Ok(event) = rx.try_recv()
-                {
+                // Leave room for one receive in select! before checking control again.
+                for _ in 1..DELIVERY_BATCH {
+                    if *control.borrow() != RunState::Serving || *lost.borrow() {
+                        break;
+                    }
+                    let Ok(event) = rx.try_recv() else { break };
                     match event {
                         Some(d) => {
                             caught_up = false;
@@ -724,7 +753,14 @@ impl<B: BusApi> Bridge<B> {
                 {
                     sync_pending = true;
                 }
-                if caught_up && *control.borrow() == RunState::Serving && !*lost.borrow() {
+                // A marker follows a nonblocking drain of JetStream. Later events
+                // already buffered must also be considered before choosing a turn.
+                if caught_up
+                    && rx.is_empty()
+                    && *control.borrow() == RunState::Serving
+                    && control.has_changed().is_ok()
+                    && !*lost.borrow()
+                {
                     st.running = self.start_next(seat, &mut st, &control).await;
                     if st.running.is_some() {
                         caught_up = false;
@@ -846,6 +882,8 @@ fn newest<D: DeliveryApi>(ds: Vec<Arc<D>>) -> Vec<Arc<D>> {
     out
 }
 
+/// Maximum inbox events handled per seat loop iteration.
+const DELIVERY_BATCH: usize = 16;
 /// Short pulls bound sync and shutdown latency without cancelling a pull holding deliveries.
 const FETCH_POLL: Duration = Duration::from_millis(200);
 /// Allow an in-flight pull to hand its deliveries back, even if the hub is down.

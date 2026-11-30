@@ -1,5 +1,36 @@
 use super::*;
 
+#[tokio::test]
+async fn wrapper_main_must_still_match_after_the_locked_pin_scan() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.pins.truncate(1);
+    let old = "a".repeat(40);
+    let new = "b".repeat(40);
+    let pin = "c".repeat(40);
+    let git_ref = |sha: &str| serde_json::json!({"object": {"sha": sha}}).to_string();
+    let sub = serde_json::json!({"type": "submodule", "sha": pin}).to_string();
+    let main = "hgl-project/git/ref/heads/main";
+    let gh = FakeGh::default()
+        .on("hgl-compiler/git/ref/heads/main", &git_ref(&pin))
+        .once(main, &git_ref(&old))
+        .on(main, &git_ref(&new))
+        .on(
+            &format!("hgl-project/contents/hgl-compiler?ref={old}"),
+            &sub,
+        )
+        .on("hgl-project/contents/hgl-compiler?ref=main", &sub);
+    let r = crate::pins::sync(&gh, &s, Some(&b), &Default::default(), false)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&r, crate::pins::Synced::NotLanded(o) if o.kind() == crate::gate::Kind::Wait
+            && o.line.contains(&old) && o.line.contains(&new)),
+        "{r:?}"
+    );
+}
+
 /// hgl-ai#133: a compiler landing raised the pins, and the pin pull request's landing
 /// stopped after its merge (its record holds the merge, nothing done); the compiler's
 /// landing is `PARTIAL`. Its retry finds the pins current, and finishes the pin pull
@@ -79,12 +110,13 @@ async fn a_pin_landing_cut_off_after_its_merge_is_finished_by_the_retry() {
     crate::progress::put_for_test(&b, "hgl-project", 51, &pin)
         .await
         .unwrap();
-    // An intent whose pull request is not merged is the gate's, not resumed here.
+    // An intent whose pull request is open at its head is the gate's, not resumed here.
     crate::progress::put_for_test(&b, "hgl-project", 52, &pin)
         .await
         .unwrap();
     let open = fixture("pr-open.json")
         .replace("\"number\": 7", "\"number\": 52")
+        .replace(HEAD, &pin_head)
         .replace("codex/980-format-patterns", "codex/pins-compiler-cccccccc");
     // A wrapper pull request that is not a pin one, merged, its notes and comment left:
     // its own command finishes it, with them; the sync does not.
@@ -236,9 +268,10 @@ async fn an_open_pin_pull_request_landed_by_another_sync_is_done() {
     let open = format!("[{{\"number\":60,\"head\":{{\"sha\":\"{head}\"}}}}]");
     // First match wins: the wrapper's main holds an old compiler pin; the open pull
     // request's head holds the wanted ones.
-    let gh = FakeGh::default()
-        .on("pulls?state=open", &open)
-        .on("hgl-project/contents/hgl-compiler?ref=main", &stale);
+    let gh = FakeGh::default().on("pulls?state=open", &open).on(
+        &format!("hgl-project/contents/hgl-compiler?ref={}", "c".repeat(40)),
+        &stale,
+    );
     let more = pins_current_gh(60, pin_merge);
     let r = std::mem::take(&mut *more.rules.lock().unwrap());
     gh.rules.lock().unwrap().extend(r);

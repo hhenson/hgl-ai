@@ -316,8 +316,8 @@ pub struct Github {
     /// Clone URL template; `{owner}` and `{repo}` are replaced.
     #[serde(default = "default_clone_url")]
     pub clone_url: String,
-    /// The coordinator's GitHub token, mode 0600. Automatic sendbacks require permission to
-    /// comment on pull requests. Without this file, use `gh`'s own sign-in.
+    /// The coordinator's GitHub token, mode 0600. Use Issues: write for automatic Ready tier
+    /// labels and sendbacks. Without this file, use `gh`'s own sign-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<String>,
     /// Private controller or coordinator file, opened only to approve and merge a gated head.
@@ -333,6 +333,44 @@ pub fn default_clone_url() -> String {
 }
 
 impl Github {
+    /// Repository names in configuration are lower case so each has one storage key.
+    pub fn validate_repo_names(&self) -> std::result::Result<(), String> {
+        fn check(field: &str, repo: &str) -> std::result::Result<(), String> {
+            if repo.chars().any(char::is_uppercase) {
+                return Err(format!(
+                    "github.{field}: repository names must be lower case"
+                ));
+            }
+            Ok(())
+        }
+        for (field, names) in [
+            ("repos", &self.repos),
+            ("queue_priority", &self.queue_priority),
+            ("spec_repos", &self.spec_repos),
+        ] {
+            let mut seen = std::collections::BTreeSet::new();
+            for repo in names {
+                check(field, repo)?;
+                if !seen.insert(repo) {
+                    return Err(format!("github.{field}: duplicate repository name"));
+                }
+            }
+        }
+        for repo in self.review_pools.keys() {
+            check("review_pools", repo)?;
+        }
+        for repo in self.gate.keys() {
+            check("gate", repo)?;
+        }
+        for repo in self.pins.iter().filter_map(|p| p.repo.as_deref()) {
+            check("pins.repo", repo)?;
+        }
+        check("wrapper", &self.wrapper)?;
+        check("release.repo", &self.release.repo)?;
+        check("tap.repo", &self.tap.repo)?;
+        check("tap.source_repo", &self.tap.source_repo)
+    }
+
     /// Repositories whose ordinary ready and receipt notes go to the coordinator.
     pub fn routes_notes(&self, repo: &str) -> bool {
         self.repos.iter().any(|r| r == repo)
@@ -804,6 +842,9 @@ impl Config {
                 self.resolve(binding).map_err(ConfigError::Invalid)?;
             }
         }
+        self.github
+            .validate_repo_names()
+            .map_err(ConfigError::Invalid)?;
         github::validate_pins(&self.github.pins).map_err(ConfigError::Invalid)?;
         github::validate_gates(&self.github.gate, &self.github.spec_repos)
             .map_err(ConfigError::Invalid)?;
@@ -1166,6 +1207,52 @@ model = "claude-opus-5-5-high"
             ..Github::default()
         };
         assert_eq!(g.clone_url_for("x"), "/srv/git/x.git");
+    }
+
+    #[test]
+    fn mixed_case_repository_names_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = Config::new("test");
+        cfg.save(&path).unwrap();
+        let original = std::fs::read_to_string(&path).unwrap();
+        cfg.github.wrapper = "Wrapper".into();
+        assert!(cfg.save(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
+        assert!(matches!(Config::load(&path), Err(ConfigError::Invalid(_))));
+
+        let cases: &[fn(&mut Github)] = &[
+            |g| g.repos.push("Alpha".into()),
+            |g| g.queue_priority.push("Alpha".into()),
+            |g| g.spec_repos.push("Alpha".into()),
+            |g| {
+                g.review_pools.insert(
+                    "Alpha".into(),
+                    ReviewPool {
+                        seats: vec![],
+                        manual: true,
+                    },
+                );
+            },
+            |g| {
+                g.gate.entry("Alpha".into()).or_default();
+            },
+            |g| g.pins[0].repo = Some("Alpha".into()),
+            |g| g.release.repo = "Alpha".into(),
+            |g| g.tap.repo = "Alpha".into(),
+            |g| g.tap.source_repo = "Alpha".into(),
+        ];
+        for change in cases {
+            let mut cfg = Config::new("test");
+            change(&mut cfg.github);
+            assert!(
+                cfg.validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("lower case")
+            );
+        }
     }
 
     #[test]

@@ -75,6 +75,7 @@ hgl-ai state append KEY LINE|-
 hgl-ai precheck rules get
 hgl-ai precheck rules put FILE --if-revision N --reason TEXT
 hgl-ai precheck judgement REPO PR HEAD [--dry-run]
+hgl-ai precheck report [--since YYYY-MM-DD] [--json]
 hgl-ai hosts
 hgl-ai usage collect [--runtime R ...] [--dry-run]   one record per signed-in login (PROTO-23)
 hgl-ai usage show                         every login's limits, with hours to reset
@@ -171,7 +172,7 @@ checks = ["lint", "test (ubuntu-latest)"]
 verdicts = ["macos"]
 train = true
 # coordinator_lands = true             # explicit opt-in, default false in every repository;
-                                       # refused for hgl_spec, hgl_core in any case (owner merges)
+                                       # refused for hgl_spec, hgl_core and spec_repos (owner merges)
 # tier3_paths defaults to the built-in hgl-ai prefix list. Set it to replace that list.
 # tier3_new_exceptions = ["crates/gh/tests/example.rs"]  # clear an exact new path
 

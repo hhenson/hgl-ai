@@ -109,6 +109,8 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
             verdict: Verdict::Findings,
             evidence: "The retry loses a checkpoint.".into(),
             limitations: "Linux".into(),
+            findings: Vec::new(),
+            disputes: Default::default(),
         })
         .unwrap();
         note(Kind::Receipt, &r1, "alpha", 7, head, &body)
@@ -348,6 +350,8 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
             verdict: Verdict::Clean,
             evidence: body.into(),
             limitations: String::new(),
+            findings: Vec::new(),
+            disputes: Default::default(),
         };
         Note {
             recipient: s.controller.clone(),

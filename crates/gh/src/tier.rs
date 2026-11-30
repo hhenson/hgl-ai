@@ -515,21 +515,31 @@ pub(crate) async fn label_ready<G: exec::Gh>(
             });
             let Some(label) = label else { return Ok(true) };
             if writes == TIER_LABELS.len() {
-                return Ok(false);
+                break;
             }
-            if add {
+            lock.confirm("writing Ready labels").await?;
+            let write = if add {
                 let body = serde_json::json!({"labels": [label]});
-                exec::write_json(gh, "POST", &labels_path, &body).await?;
+                exec::write_json(gh, "POST", &labels_path, &body).await
             } else {
-                exec::write(gh, "DELETE", &format!("{labels_path}/{label}"), &[]).await?;
-            }
+                exec::write(gh, "DELETE", &format!("{labels_path}/{label}"), &[]).await
+            };
+            write.map_err(|error| Error::ReadyTierWrite {
+                number,
+                rate_limited: matches!(error, Error::RateLimited(_)),
+            })?;
         }
-        Ok(false)
+        Err(Error::ReadyTierWrite {
+            number,
+            rate_limited: false,
+        })
     }
     .await;
     result.map_err(|e| match e {
         Error::RateLimited(_) => Error::RateLimited("applying Ready review tiers".into()),
-        Error::Hold(_) | Error::LeaseLost(_) | Error::Bus(_) => e,
+        Error::Held { .. } | Error::LeaseLost(_) | Error::Bus(_) | Error::ReadyTierWrite { .. } => {
+            e
+        }
         _ => invalid(format!(
             "{repo}#{number}: could not verify or apply the Ready review tier"
         )),
@@ -537,14 +547,11 @@ pub(crate) async fn label_ready<G: exec::Gh>(
 }
 
 async fn check_ready_hold(bus: &Bus) -> Result<()> {
-    if bus
-        .state_get(state::KEY_HOLD)
-        .await?
-        .is_some_and(|h| crate::table::hold_active(&h.value, Utc::now()))
-    {
-        return Err(Error::Hold(
-            "Ready review tiers deferred while GitHub is on hold".into(),
-        ));
+    if let Some(until) = crate::intent::hold_now(bus).await? {
+        return Err(Error::Held {
+            until,
+            before: "applying Ready review tiers".into(),
+        });
     }
     Ok(())
 }
@@ -595,7 +602,9 @@ pub(crate) fn landing_read_error(error: Error) -> Error {
     // needs to distinguish a rate limit or the landing guard from a failed tier read.
     match error {
         Error::RateLimited(_) => Error::RateLimited("reading the landing tier".into()),
-        Error::Hold(_) | Error::LeaseLost(_) | Error::Bus(_) | Error::TierComparisonLimit => error,
+        Error::Held { .. } | Error::LeaseLost(_) | Error::Bus(_) | Error::TierComparisonLimit => {
+            error
+        }
         _ => invalid("could not verify the landing tier at the current head and main"),
     }
 }

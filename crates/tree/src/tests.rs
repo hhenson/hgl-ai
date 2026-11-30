@@ -56,20 +56,21 @@ fn implement(title: &str) -> Create {
 #[test]
 fn pr_binding_recovers_after_upstream_write_and_serializes_retries() {
     let e = env();
-    let (seat, task) = (seat("w1"), task(254));
+    let (worker, task) = (seat("w1"), task(254));
     let made = e
         .trees
-        .create(&seat, &task, &implement("Legacy branch"))
+        .create(&worker, &task, &implement("Legacy branch"))
         .unwrap();
     let src = made.dir.join("src");
     let branch = "codex/q241b-landing-fence";
     e.git.run(&e.seed, ["checkout", "-b", branch]).unwrap();
+    let verdict = commit(&e.git, &e.seed, "first.txt", "first", "first");
     let pushed = commit(&e.git, &e.seed, "remote.txt", "remote", "remote");
     e.git.run(&e.seed, ["push", "origin", branch]).unwrap();
     std::fs::write(src.join("local.txt"), "local").unwrap();
     let pr = Create::PullRequest {
         branch: branch.into(),
-        head: pushed.clone(),
+        verdict_heads: vec![verdict, pushed.clone()],
         base: None,
     };
 
@@ -77,7 +78,7 @@ fn pr_binding_recovers_after_upstream_write_and_serializes_retries() {
     let tmp = made.dir.join("task.json.tmp");
     std::fs::create_dir(&tmp).unwrap();
     assert!(
-        matches!(e.trees.create(&seat, &task, &pr), Err(TreeError::Io { path, .. }) if path == tmp)
+        matches!(e.trees.create(&worker, &task, &pr), Err(TreeError::Io { path, .. }) if path == tmp)
     );
     assert_eq!(read_task(&made.dir).unwrap(), made.file);
     assert_eq!(
@@ -109,7 +110,7 @@ fn pr_binding_recovers_after_upstream_write_and_serializes_retries() {
     let retry = || {
         let trees = restart();
         barrier.wait();
-        let rebound = trees.create(&seat, &task, &pr).unwrap();
+        let rebound = trees.create(&worker, &task, &pr).unwrap();
         assert!(rebound.reused);
         assert_eq!(rebound.dir, made.dir);
         assert_eq!(
@@ -136,8 +137,12 @@ fn pr_binding_recovers_after_upstream_write_and_serializes_retries() {
             .run(&src, ["rev-list", "--count", "origin/main..HEAD"])
             .unwrap()
             .trim(),
-        "1"
+        "2"
     );
+    let new = e.trees.create(&seat("w2"), &task, &pr).unwrap();
+    assert!(!new.reused);
+    assert_eq!(new.file.start, pushed);
+    assert_eq!(new.pushed_pr_head, Some(pushed));
 }
 
 #[test]
@@ -799,7 +804,7 @@ fn a_kept_tree_fast_forwards_to_its_pushed_branch() {
         .run(&e.seed, ["push", "--quiet", "origin", &branch])
         .unwrap();
     match refresh() {
-        Refresh::Blocked { why, files } => {
+        Refresh::Blocked { why, files, .. } => {
             assert!(why.contains("diverged"), "{why}");
             assert_eq!(files, ["w1b.txt"]);
         }
@@ -868,7 +873,7 @@ fn trees_of_one_host_have_branches_of_their_own() {
     commit(&e.git, &src2, "b.txt", "w2 again\n", "w2 again");
     push(&e, &src2, &branch);
     match e.trees.refresh_branch(&w1.dir, &w1.file).unwrap() {
-        Refresh::Blocked { why, files } => {
+        Refresh::Blocked { why, files, .. } => {
             assert!(why.contains("uncommitted"), "{why}");
             assert_eq!(files, ["b.txt"]);
         }
@@ -891,7 +896,7 @@ fn trees_of_one_host_have_branches_of_their_own() {
     commit(&e.git, &src2, "new/d.txt", "w2\n", "w2 adds a dir");
     push(&e, &src2, &branch);
     match e.trees.refresh_branch(&w1.dir, &w1.file).unwrap() {
-        Refresh::Blocked { why, files } => {
+        Refresh::Blocked { why, files, .. } => {
             assert!(why.contains("uncommitted"), "{why}");
             assert_eq!(files, ["new/d.txt"]);
         }
@@ -1142,7 +1147,7 @@ fn quoted_paths_and_file_directory_collisions_block_the_refresh() {
         std::fs::write(src1.join(ours), "w1's own\n").unwrap();
         push_file(&e, &src2, &branch, theirs);
         match e.trees.refresh_branch(&w1.dir, &w1.file).unwrap() {
-            Refresh::Blocked { why, files } => {
+            Refresh::Blocked { why, files, .. } => {
                 assert!(why.contains("uncommitted"), "{ours} vs {theirs}: {why}");
                 assert_eq!(files, [blocked], "{ours} vs {theirs}");
             }
@@ -1173,6 +1178,148 @@ fn quoted_paths_and_file_directory_collisions_block_the_refresh() {
         std::fs::read_to_string(src1.join("new/a")).unwrap(),
         "w1's own\n"
     );
+}
+
+fn trees_ignoring_config(e: &Env) -> (Created, PathBuf, PathBuf, String) {
+    let (w1, src1, src2, branch) = two_trees(e, 253);
+    let ignored = commit(
+        &e.git,
+        &src2,
+        ".gitignore",
+        "config/\n",
+        "Ignore config files",
+    );
+    push(e, &src2, &branch);
+    assert_eq!(
+        e.trees.refresh_branch(&w1.dir, &w1.file).unwrap(),
+        Refresh::Forwarded(ignored)
+    );
+    (w1, src1, src2, branch)
+}
+
+#[test]
+fn ignored_files_block_refresh_only_when_they_collide() {
+    for pushed_path in ["config/local.ini", "config/default.ini"] {
+        let e = env();
+        let (w1, src1, src2, branch) = trees_ignoring_config(&e);
+        let before = head(&e, &src1);
+        let local = src1.join("config/local.ini");
+        std::fs::create_dir(src1.join("config")).unwrap();
+        std::fs::write(&local, "local overrides\n").unwrap();
+        assert_eq!(status(&e, &src1), "", "local config is ignored");
+
+        commit(
+            &e.git,
+            &src2,
+            ".gitignore",
+            "",
+            "Stop ignoring config files",
+        );
+        push_file(&e, &src2, &branch, pushed_path);
+        let refreshed = e.trees.refresh_branch(&w1.dir, &w1.file).unwrap();
+        if pushed_path == "config/local.ini" {
+            let Refresh::Blocked { files, .. } = refreshed else {
+                panic!("{refreshed:?}");
+            };
+            assert_eq!(files, ["config/local.ini"]);
+            assert_eq!(head(&e, &src1), before);
+        } else {
+            let pushed = head(&e, &src2);
+            assert_eq!(refreshed, Refresh::Forwarded(pushed.clone()));
+            assert_eq!(head(&e, &src1), pushed);
+            assert_eq!(
+                std::fs::read_to_string(src1.join(pushed_path)).unwrap(),
+                "w2\n"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&local).unwrap(),
+            "local overrides\n"
+        );
+    }
+}
+
+#[test]
+fn refresh_bounds_and_escapes_ignored_collision_diagnostics() {
+    let e = env();
+    let (w1, src1, src2, branch) = trees_ignoring_config(&e);
+    let before = head(&e, &src1);
+    let config = src1.join("config");
+    std::fs::create_dir(&config).unwrap();
+    let hostile = config.join("00-\x1b[31m\nnext-line");
+    let long = config.join(format!("01-{}", "é".repeat(90)));
+    let fake_secret = format!("ghp_{}", "synthetictoken".repeat(2));
+    let secret = config.join(format!("02-{fake_secret}"));
+    for path in [&hostile, &long, &secret] {
+        std::fs::write(path, "local\n").unwrap();
+    }
+    for n in 0..10_000 {
+        std::fs::write(config.join(format!("file-{n:05}")), "local\n").unwrap();
+    }
+
+    commit(&e.git, &src2, ".gitignore", "", "Stop ignoring config");
+    push_file(&e, &src2, &branch, "config");
+    let Refresh::Blocked {
+        files,
+        omitted_files,
+        ..
+    } = e.trees.refresh_branch(&w1.dir, &w1.file).unwrap()
+    else {
+        panic!("expected the ignored directory to block refresh");
+    };
+    assert_eq!(files.len(), 8);
+    assert_eq!(omitted_files, 9_995);
+    assert!(files.iter().all(|path| path.len() <= 128));
+    assert!(files.iter().all(|path| !path.chars().any(char::is_control)));
+    assert_eq!(files[0], r"config/00-\u{1b}[31m\nnext-line");
+    assert!(
+        files
+            .iter()
+            .any(|path| path.starts_with("config/01-") && path.ends_with('…'))
+    );
+    assert_eq!(files[2], "config/02-[redacted]");
+    assert_eq!(head(&e, &src1), before);
+    assert_eq!(std::fs::read_to_string(hostile).unwrap(), "local\n");
+    assert_eq!(
+        std::fs::read_to_string(config.join("file-09999")).unwrap(),
+        "local\n"
+    );
+}
+
+#[test]
+fn refresh_blocks_a_push_inside_an_ignored_nested_repository() {
+    let e = env();
+    let (w1, src1, src2, branch) = trees_ignoring_config(&e);
+    let nested = src1.join("config/nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    e.git.run(&nested, ["init", "--quiet"]).unwrap();
+    let local = nested.join("local.ini");
+    std::fs::write(&local, "local overrides\n").unwrap();
+
+    // Track a sibling while keeping the directory ignored in the kept checkout.
+    commit(
+        &e.git,
+        &src2,
+        ".gitignore",
+        "config/nested/\n",
+        "Ignore nested repo",
+    );
+    push_file(&e, &src2, &branch, "config/nested-sibling.ini");
+    let before = head(&e, &src2);
+    assert_eq!(
+        e.trees.refresh_branch(&w1.dir, &w1.file).unwrap(),
+        Refresh::Forwarded(before.clone())
+    );
+
+    commit(&e.git, &src2, ".gitignore", "", "Stop ignoring nested repo");
+    push_file(&e, &src2, &branch, "config/nested/local.ini");
+    let refresh = e.trees.refresh_branch(&w1.dir, &w1.file);
+    let Ok(Refresh::Blocked { files, .. }) = refresh else {
+        panic!("expected the nested repository to block refresh: {refresh:?}");
+    };
+    assert_eq!(files, ["config/nested/"]);
+    assert_eq!(head(&e, &src1), before);
+    assert_eq!(std::fs::read_to_string(local).unwrap(), "local overrides\n");
 }
 
 /// r6's finding 1 on PR 94: a local branch git refuses to delete (its ref locked) fails the
@@ -1524,7 +1671,7 @@ fn a_detached_tree_keeps_its_branch_and_is_blocked() {
         "w1's branch untouched"
     );
     match e.trees.refresh_branch(&w1.dir, &w1.file).unwrap() {
-        Refresh::Blocked { why, files } => {
+        Refresh::Blocked { why, files, .. } => {
             assert!(why.contains("detached"), "{why}");
             assert!(files.is_empty());
         }
@@ -2381,4 +2528,224 @@ fn an_unreadable_ref_directory_never_reads_as_absent() {
         assert_eq!(patches.len(), 1, "{m:o}: {patches:?}");
         assert!(bundle_heads(&e, &patches[0]).contains(&private), "{m:o}");
     }
+}
+
+#[test]
+fn merged_branch_is_skipped_even_when_it_matches_the_new_title() {
+    let e = env();
+    let old = "codex/q328-same-title";
+    e.git.run(&e.seed, ["checkout", "-b", old]).unwrap();
+    let old_head = commit(&e.git, &e.seed, "old", "old", "old");
+    e.git.run(&e.seed, ["push", "origin", old]).unwrap();
+    let made = e
+        .trees
+        .create_for_checked(
+            &seat("w1"),
+            &task(328),
+            &implement("Same title"),
+            1,
+            &|| Some("Same title".into()),
+            &|branch| Ok(branch != old),
+        )
+        .unwrap();
+    assert_eq!(made.file.branch.as_deref(), Some("codex/q328-same-title-2"));
+    assert_ne!(made.file.start, old_head);
+}
+
+#[test]
+fn failed_merged_lookup_refuses_assignment() {
+    let e = env();
+    let result = e.trees.create_for_checked(
+        &seat("w1"),
+        &task(328),
+        &implement("Task"),
+        1,
+        &|| None,
+        &|_| Err(TreeError::Invalid("lookup failed".into())),
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn adoption_refuses_other_tasks_and_a_moved_remote_head() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    e.git
+        .run(&src, ["checkout", "-b", "codex/q232-other"])
+        .unwrap();
+    assert_eq!(e.trees.adoption_candidate(&c.dir, &c.file).unwrap(), None);
+    e.git
+        .run(&src, ["checkout", "-b", "codex/q231-new"])
+        .unwrap();
+    let old = commit(&e.git, &src, "one", "one", "one");
+    e.git
+        .run(&src, ["push", "origin", "codex/q231-new"])
+        .unwrap();
+    e.git.run(&src, ["reset", "--hard", "HEAD~1"]).unwrap();
+    commit(&e.git, &src, "two", "two", "two");
+    e.git
+        .run(&src, ["push", "--force", "origin", "codex/q231-new"])
+        .unwrap();
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut c.file, "codex/q231-new", &old)
+            .is_err()
+    );
+    assert_eq!(read_task(&c.dir).unwrap().branch, c.file.branch);
+}
+
+#[test]
+fn adoption_retries_after_interrupted_task_record_write() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let branch = "codex/q231-new";
+    e.git.run(&src, ["checkout", "-b", branch]).unwrap();
+    let head = commit(&e.git, &src, "new", "new", "new");
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    let before = read_task(&c.dir).unwrap();
+    let tmp = c.dir.join("task.json.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut c.file, branch, &head)
+            .is_err()
+    );
+    assert_eq!(read_task(&c.dir).unwrap(), before);
+    std::fs::remove_dir(tmp).unwrap();
+    let mut restarted = read_task(&c.dir).unwrap();
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut restarted, branch, &head)
+            .unwrap()
+    );
+    assert_eq!(read_task(&c.dir).unwrap().branch.as_deref(), Some(branch));
+    assert_eq!(e.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(), head);
+}
+
+#[test]
+fn adoption_keeps_local_commits_and_untracked_files() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let branch = "codex/q231-new";
+    e.git.run(&src, ["checkout", "-b", branch]).unwrap();
+    let pushed = commit(&e.git, &src, "pushed", "pushed", "pushed");
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    let local = commit(&e.git, &src, "local", "local", "local");
+    std::fs::write(src.join("untracked"), "keep").unwrap();
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut c.file, branch, &pushed)
+            .unwrap()
+    );
+    assert_eq!(
+        e.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(),
+        local
+    );
+    assert_eq!(
+        std::fs::read_to_string(src.join("untracked")).unwrap(),
+        "keep"
+    );
+}
+
+#[test]
+fn adoption_blocks_divergence_and_uncommitted_collisions() {
+    for diverged in [false, true] {
+        let e = env();
+        let mut c = e
+            .trees
+            .create(&seat("w1"), &task(231), &implement("Old"))
+            .unwrap();
+        let src = c.dir.join("src");
+        let branch = "codex/q231-new";
+        e.git.run(&src, ["checkout", "-b", branch]).unwrap();
+        e.git.run(&src, ["push", "origin", branch]).unwrap();
+        e.git.run(&e.seed, ["checkout", "-b", branch]).unwrap();
+        let pushed = commit(&e.git, &e.seed, "collision", "remote", "remote");
+        e.git.run(&e.seed, ["push", "origin", branch]).unwrap();
+        if diverged {
+            commit(&e.git, &src, "local", "local", "local");
+        } else {
+            std::fs::write(src.join("collision"), "untracked").unwrap();
+        }
+        let old = read_task(&c.dir).unwrap();
+        let head = e.git.run(&src, ["rev-parse", "HEAD"]).unwrap();
+        assert!(
+            !e.trees
+                .adopt_branch(&c.dir, &mut c.file, branch, &pushed)
+                .unwrap()
+        );
+        assert_eq!(read_task(&c.dir).unwrap(), old);
+        assert_eq!(e.git.run(&src, ["rev-parse", "HEAD"]).unwrap(), head);
+    }
+}
+
+#[test]
+fn adoption_fast_forwards_without_a_collision() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let branch = "codex/q231-new";
+    e.git.run(&src, ["checkout", "-b", branch]).unwrap();
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    e.git.run(&e.seed, ["checkout", "-b", branch]).unwrap();
+    let pushed = commit(&e.git, &e.seed, "remote", "remote", "remote");
+    e.git.run(&e.seed, ["push", "origin", branch]).unwrap();
+    std::fs::write(src.join("untracked"), "keep").unwrap();
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut c.file, branch, &pushed)
+            .unwrap()
+    );
+    assert_eq!(
+        e.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(),
+        pushed
+    );
+    assert_eq!(
+        std::fs::read_to_string(src.join("untracked")).unwrap(),
+        "keep"
+    );
+}
+
+#[test]
+fn adoption_refuses_when_pr_advances_after_lookup() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let branch = "codex/q231-new";
+    e.git.run(&src, ["checkout", "-b", branch]).unwrap();
+    let observed = commit(&e.git, &src, "one", "one", "one");
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    let pushed = commit(&e.git, &src, "two", "two", "two");
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    e.git.run(&src, ["reset", "--hard", &observed]).unwrap();
+    let before = read_task(&c.dir).unwrap();
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut c.file, branch, &observed)
+            .is_err()
+    );
+    assert_eq!(read_task(&c.dir).unwrap(), before);
+    assert_eq!(
+        e.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(),
+        observed
+    );
+    assert_ne!(pushed, observed);
 }

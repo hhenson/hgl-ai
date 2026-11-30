@@ -73,14 +73,19 @@ The server user's step of `server install`:
 `server uninstall` removes them, keeping the server user's home and JetStream store
 unless `--purge`, which also removes the user.
 
-The coordinator reads GitHub with its own token, not yours: make a fine-grained,
-read-only token (Metadata, Contents, Issues, Pull requests, Checks, Actions, Commit
-statuses: read) for the repositories. The token step above stores it as the server
-user (`[github] token_file`); run that step again to replace it.
-For automatic sendback comments, grant the coordinator **Issues: write** on
-the routed repositories. Keep **Pull requests: read** on every non-bot
-coordinator token. With read-only Issues access the coordinator forwards
-findings to the controller for sendback.
+Give the coordinator its own fine-grained token with Metadata, Contents, Issues,
+Pull requests, Checks, Actions, and Commit statuses read access for the repositories.
+Grant **Issues: write** on `hgl-ai` for automatic tier labels on Ready PRs, and on
+the routed repositories for automatic sendback comments. Keep **Pull requests: read**
+on every non-bot coordinator token. With read-only Issues access the coordinator
+forwards sendback findings to the controller.
+
+The token step above stores the credential as the server user (`[github] token_file`).
+Run that step again to replace it. Run `hgl-ai doctor` as the coordinator user.
+Its `github tier labels` check probes the configured credential's access on
+`hgl-ai` by requesting removal of an impossible blank label from a PR.
+If tier processing fails, the controller receives a note and `coord.tiers` records
+the Ready head, timestamp and failure reason. The coordinator retries on later rounds.
 
 ### Owner setup for automated landing
 
@@ -365,6 +370,11 @@ A hub installed before hub users keeps its shared token (`[server] auth =
 4. `hgl-ai doctor` everywhere: `hub auth` is `ok`.
 
 ## Clients (every host, the hub too)
+
+Seat hosts need Git 2.43.0 or newer on the bridge's `PATH` for the task tree's
+`git show-ref --exists` check. `hgl-ai doctor` checks the bridge service's recorded
+`PATH` when available. If the upgrade changes which directory provides Git, rerun
+`hgl-ai client install` with the updated `PATH`.
 
 ```sh
 brew install hhenson/hgraph/hgl-ai

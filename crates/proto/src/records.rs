@@ -27,6 +27,48 @@ pub struct ReviewReceipt {
     pub evidence: String,
     #[serde(default)]
     pub limitations: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<ReceiptFinding>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub disputes: std::collections::BTreeMap<String, DisputeOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptFinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DisputeOutcome {
+    Upheld,
+    FalsePositive,
+}
+
+/// Batch form of PROTO-19. The enclosing note names the draft PR and `tip`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchReviewReceipt {
+    pub repo: String,
+    pub batch: u64,
+    pub tip: String,
+    pub main: String,
+    pub members: Vec<BatchMemberVerdict>,
+    pub reviewer: Seat,
+    pub family: Family,
+    pub model: String,
+    #[serde(default)]
+    pub limitations: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchMemberVerdict {
+    pub pr: u64,
+    pub head: String,
+    pub verdict: Verdict,
+    pub evidence: String,
 }
 
 /// Desk exit codes (PROTO-18).

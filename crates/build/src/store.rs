@@ -377,22 +377,42 @@ pub async fn verdicts_sweep(
     Ok(n)
 }
 
-/// Whether this connection's hub user may write the local build verdicts (BUILD-15), as
-/// the hub's permissions say, not a credential file (a bare NKey seed names no role): a
-/// probe key `verdict._probe.0.<host>`, no repository's, written and deleted.
+/// Whether this hub user may write both the current and legacy gate verdicts.
 pub async fn may_write_verdicts(bus: &Bus, host: &str) -> Result<bool, StoreError> {
+    Ok(verdict_write_denial(bus, host).await?.is_none())
+}
+
+/// Probe both gate writes with a disposable key outside every repository. A shared
+/// token skips this check at startup. For a role credential the hub decides access.
+pub async fn verdict_write_denial(bus: &Bus, host: &str) -> Result<Option<String>, StoreError> {
     let key = format!("verdict._probe.0.{host}");
-    match bus.verdict_put(&key, "probe").await {
-        Ok(_) => bus.verdict_del(&key).await?,
-        Err(BusError::Denied { .. }) => return Ok(false),
-        Err(e) => return Err(e.into()),
+    let result = async {
+        bus.verdict_put(&key, "probe").await?;
+        bus.verdict_del(&key).await?;
+        bus.state_put(&key, "probe").await?;
+        bus.state_del(&key).await
     }
-    match bus.state_put(&key, "probe").await {
-        Ok(_) => {
-            bus.state_del(&key).await?;
-            Ok(true)
+    .await;
+    probe_denial(result, &key)
+}
+
+fn probe_denial(result: Result<(), BusError>, key: &str) -> Result<Option<String>, StoreError> {
+    match result {
+        Ok(()) => Ok(None),
+        Err(BusError::Denied { subject, .. }) => {
+            // Use the subject of the refused operation, including the role-account
+            // prefix if present. Report the grant without the host-specific probe key.
+            let grant = match subject.strip_suffix(key) {
+                Some(prefix) if prefix.ends_with("$KV.HGL_STATE.") => format!("{prefix}verdict.>"),
+                Some(prefix) => format!("{prefix}>"),
+                None => subject, // STREAM.INFO when opening the bucket was denied.
+            };
+            Ok(Some(format!(
+                "gate write probe denied: missing publish permission for {grant}. \
+                 Check [builder] credential, rerun `hgl-ai server install` on the hub to refresh \
+                 its grants, then restart the builder"
+            )))
         }
-        Err(BusError::Denied { .. }) => Ok(false),
         Err(e) => Err(e.into()),
     }
 }
@@ -533,4 +553,38 @@ pub fn parse_receipt(n: &Note, id: &str) -> Result<Summary, StoreError> {
         )));
     }
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denied_gate_probe_names_the_failed_grant_and_recovery() {
+        let key = "verdict._probe.0.private-host";
+        for (subject, grant) in [
+            (format!("$KV.HGL_VERDICTS.{key}"), "$KV.HGL_VERDICTS.>"),
+            (
+                format!("JS.HUB.API.$KV.HGL_STATE.{key}"),
+                "JS.HUB.API.$KV.HGL_STATE.verdict.>",
+            ),
+            (
+                "JS.HUB.API.STREAM.INFO.KV_HGL_VERDICTS".into(),
+                "JS.HUB.API.STREAM.INFO.KV_HGL_VERDICTS",
+            ),
+        ] {
+            let refused = BusError::Denied {
+                subject,
+                who: "credential metadata\n".repeat(4096),
+            };
+            let reason = probe_denial(Err(refused), key).unwrap().unwrap();
+            assert!(
+                reason.contains(grant) && reason.contains("hgl-ai server install"),
+                "{reason}"
+            );
+            assert!(!reason.contains("private-host") && !reason.contains("credential metadata"));
+        }
+        assert!(probe_denial(Ok(()), key).unwrap().is_none());
+        assert!(probe_denial(Err(BusError::Nats("timeout".into())), key).is_err());
+    }
 }

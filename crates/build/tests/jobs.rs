@@ -114,8 +114,8 @@ struct Opts {
     concurrency: Option<u32>,
     /// Runs on the hub before the service starts.
     before: Option<Before>,
-    /// The service's hub user may not write verdicts (a seat's).
-    no_verdicts: bool,
+    /// A scripted denial from the startup probe.
+    verdict_write_denial: Option<String>,
     /// The pull requests "GitHub" reports merged or closed; the rest are open.
     ended: Option<Vec<u64>>,
 }
@@ -251,7 +251,7 @@ impl Rig {
             clone_url: Arc::new(move |_| origin.clone()),
             toolchains: vec!["git".into()],
             heartbeat: Duration::from_millis(300),
-            verdicts: !o.no_verdicts,
+            verdict_write_denial: o.verdict_write_denial,
             pr_ended: o.ended.clone().map(|ended| {
                 let f: store::PrEnded = Arc::new(move |_repo: String, pr: u64| {
                     let yes = ended.contains(&pr);
@@ -944,7 +944,7 @@ async fn the_sweep_ages_keys_by_the_hub_not_the_build_id() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_builder_without_a_builder_user_runs_no_gate_build() {
     let Some(r) = Rig::start_with(Opts {
-        no_verdicts: true,
+        verdict_write_denial: Some("probe denied $KV.HGL_VERDICTS.>".into()),
         ..Opts::default()
     })
     .await
@@ -955,7 +955,7 @@ async fn a_builder_without_a_builder_user_runs_no_gate_build() {
     send_pr(&r, &j).await;
     let s = r.receipt(&j.id).await;
     assert_eq!(s.status, BuildStatus::NotRun);
-    assert!(s.reason.unwrap().contains("builder hub user"));
+    assert_eq!(s.reason.as_deref(), Some("probe denied $KV.HGL_VERDICTS.>"));
     assert!(s.steps.is_empty(), "nothing built");
     // It does not try to write a verdict its hub user may not write.
     assert!(r.bus.state_keys("verdict.").await.unwrap().is_empty());

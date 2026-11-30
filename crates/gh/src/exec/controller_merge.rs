@@ -263,7 +263,7 @@ mod tests {
             dir.path(),
             r#"
 case "$*" in
-  "api --method GET --hostname github.com --paginate -- repos/o/r/pulls/7/reviews?per_page=100")
+  "api --method GET --hostname github.com --include -- repos/o/r/pulls/7/reviews?per_page=100")
     test "$GH_TOKEN" = bot-example
     echo '[]' ;;
   "api --method GET --hostname github.com -- repos/o/r/pulls/7")
@@ -305,7 +305,12 @@ esac
             )
             .await
         };
-        assert_eq!(run(&gh).await.unwrap(), Merge::Merged);
+        assert_eq!(
+            run(&gh).await.unwrap(),
+            Merge::Merged {
+                uuid: Some("u-1".into())
+            }
+        );
         exec::write(&gh, "POST", "repos/o/r/merges", &[])
             .await
             .unwrap();

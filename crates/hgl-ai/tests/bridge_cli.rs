@@ -74,6 +74,18 @@ fn config(dir: &Path, hub_url: &str, token_file: &Path) -> (Config, PathBuf) {
     (cfg, p)
 }
 
+fn fake_gh(bin: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(bin).unwrap();
+    let gh = bin.join("gh");
+    std::fs::write(
+        &gh,
+        "#!/bin/sh\ncase \"$1 $2\" in 'pr list') echo '[]';; *) exit 1;; esac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 fn isolate(c: &mut Command, dir: &Path) {
     c.env("GIT_CONFIG_GLOBAL", dir.join("gitconfig"))
         .env("GIT_CONFIG_NOSYSTEM", "1");
@@ -444,6 +456,7 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
     std::fs::write(bin.join("codex"), script).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    fake_gh(&bin);
     let path = format!(
         "{}:{}",
         bin.display(),
@@ -620,6 +633,7 @@ fn two_bridges_for_one_seat_only_one_serves() {
     );
     let mut daemons = Vec::new();
     for (_, dir, p) in &hosts {
+        fake_gh(&dir.join("bin"));
         let path = format!(
             "{}:{}",
             dir.join("bin").display(),
@@ -750,6 +764,7 @@ fn start_bridge(root: &Path, dir: &Path, p: &Path) -> Daemon {
 }
 
 fn start_bridge_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon {
+    fake_gh(&dir.join("bin"));
     let path = format!(
         "{}:{}",
         dir.join("bin").display(),
@@ -1156,6 +1171,7 @@ fn pending_review_priority_orders_live_turns() {
     std::fs::write(bin.join("codex"), script).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    fake_gh(&bin);
     let path = format!(
         "{}:{}",
         bin.display(),
@@ -1326,6 +1342,7 @@ fn startup_drains_live_backlog_before_dispatch() {
     std::fs::write(bin.join("codex"), script).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    fake_gh(&bin);
     let path = format!(
         "{}:{}",
         bin.display(),

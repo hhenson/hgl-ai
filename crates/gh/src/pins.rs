@@ -15,9 +15,11 @@ use serde_json::{Value, json};
 
 use crate::exec::{self, Gh};
 use crate::gate::{self, Kind, Outcome};
+use crate::guard::{Checked, Guard};
+use crate::intent::Lander;
 use crate::land::{self, LandOpts};
 use crate::landing::{self, Found, Verdict};
-use crate::progress;
+use crate::progress::{self, Progress};
 use crate::{Error, Result, Settings, invalid, short};
 
 #[derive(Debug, Clone)]
@@ -205,6 +207,15 @@ impl Synced {
 
 /// Read the pins and what they should be.
 pub async fn read_plan<G: Gh>(gh: &G, s: &Settings) -> Result<Plan> {
+    if s.pins.is_empty() {
+        return plan(&[], &[], &[], Vec::new());
+    }
+    let wrapper_head = gate::main_head(gh, s, &s.wrapper).await?;
+    read_plan_at(gh, s, &wrapper_head).await
+}
+
+/// Read every wrapper gitlink at the same commit, even if `main` moves during the plan.
+async fn read_plan_at<G: Gh>(gh: &G, s: &Settings, wrapper_head: &str) -> Result<Plan> {
     let mut mains = Vec::new();
     for repo in s.pin_sources() {
         mains.push((repo.to_string(), gate::main_head(gh, s, repo).await?));
@@ -233,15 +244,189 @@ pub async fn read_plan<G: Gh>(gh: &G, s: &Settings) -> Result<Plan> {
     for p in &s.pins {
         have.push((
             p.path.clone(),
-            submodule_at(gh, s, &s.wrapper, &p.path, "main").await?,
+            submodule_at(gh, s, &s.wrapper, &p.path, wrapper_head).await?,
         ));
     }
     plan(&s.pins, &mains, &subs, have)
 }
 
-/// Raise the pins. Without `bus`, or with `dry_run`, only says what it would do.
+/// Raise the pins. Without `bus`, or with `dry_run`, only says what it would do. Once they
+/// are current or landed, the records that owe them are discharged ([`discharge`]).
 pub async fn sync<G: Gh>(
     gh: &G,
+    s: &Settings,
+    bus: Option<&Bus>,
+    o: &PinOpts,
+    dry_run: bool,
+) -> Result<Synced> {
+    // The hold read before every GitHub call, a dry run's and the plan's reads included
+    // (r5's finding 10 on #257); a stopped call stops the sync: HOLD.
+    let checked = Checked::new(gh, Guard::new(bus, None));
+    let r = match sync_pins(gh, &checked, s, bus, o, dry_run).await {
+        Err(Error::Held { until, before }) => {
+            return Ok(Synced::NotLanded(Outcome::new(
+                Kind::Hold,
+                format!(
+                    "{}: hold until {until}; stopped before {before}; the pins are not synced HOLD",
+                    s.wrapper
+                ),
+                true,
+                "",
+            )));
+        }
+        r => r?,
+    };
+    if let (Some(b), false, Synced::Current(_) | Synced::Landed(_)) = (bus, dry_run, &r) {
+        // Each source once; a failure (a fenced or failed write, the lock, a read) is the
+        // sync's, at once: nothing more is written (r5's finding 1 on #257).
+        for repo in s.pin_sources() {
+            for l in discharge(gh, s, b, repo, o.timeout).await? {
+                eprintln!("{l}");
+            }
+        }
+    }
+    Ok(r)
+}
+
+/// The fencing design, section 4: each record of `repo` that is finished but for the pins
+/// is discharged under `repo`'s landing lock: `PINS` marked on evidence read now (the
+/// wrapper's `main` pins `repo` at the record's merge or a descendant), then retired when
+/// the stored record says it may go. A record marked before a crash is retired (r5's
+/// finding 4 on #257). Nothing is done (no lock taken) when none owes them. Only a valid
+/// Merged record of the controller's with every step done, whose merge `landed.log` does
+/// not contradict, is marked or retired (rows 16 to 18; r5's finding 3).
+pub(crate) async fn discharge<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    wait: Duration,
+) -> Result<Vec<String>> {
+    let prefix = progress::key(repo, 0);
+    let prefix = prefix.trim_end_matches('0');
+    let mut owing = Vec::new();
+    for key in bus.state_keys(prefix).await? {
+        let Some(n) = key.strip_prefix(prefix).and_then(|n| n.parse::<u64>().ok()) else {
+            continue;
+        };
+        if progress::read(bus, repo, n)
+            .await?
+            .is_some_and(|p| dischargeable(&p))
+        {
+            owing.push(n);
+        }
+    }
+    if owing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let who = crate::lock::holder(s, &format!("pins sync: discharge {repo}"));
+    let lock = crate::lock::LandLock::acquire(bus, repo, &who, wait).await?;
+    let r = async {
+        let gh = &Checked::new(gh, Guard::new(Some(bus), Some(&lock)));
+        let mut lines = Vec::new();
+        for n in owing {
+            // Read again under this lock's epoch, `landed.log` with it.
+            let Some(mut p) = progress::read(bus, repo, n).await? else {
+                continue;
+            };
+            if !dischargeable(&p) {
+                continue;
+            }
+            let merge = p.merge().map(String::from).unwrap_or_default();
+            let logged = progress::logged_merges(bus, repo, n).await?;
+            if logged.iter().any(|m| !m.eq_ignore_ascii_case(&merge)) {
+                lines.push(format!(
+                    "{repo} #{n}: {} has it merged as another commit than its record's {}; left as it is",
+                    crate::state::KEY_LANDED,
+                    short(&merge)
+                ));
+                continue;
+            }
+            if !p.has(progress::PINS) {
+                if !pinned_at(gh, s, repo, &merge).await? {
+                    lines.push(format!(
+                        "{repo} #{n}: the {} pins are not at {} yet; its record still owes them",
+                        s.wrapper,
+                        short(&merge)
+                    ));
+                    continue;
+                }
+                p.mark(progress::PINS);
+                crate::intent::step(bus, &lock, repo, n, &p).await?;
+            }
+            match crate::intent::retire(bus, &lock, repo, n).await? {
+                crate::intent::Retired::Deleted => lines.push(format!(
+                    "{repo} #{n}: the {} pins are at {}; its landing is finished",
+                    s.wrapper,
+                    short(&merge)
+                )),
+                crate::intent::Retired::Left(why) => lines.push(format!(
+                    "{repo} #{n}: pins raised; its record is kept: {why}"
+                )),
+                crate::intent::Retired::Gone => {}
+            }
+        }
+        Ok(lines)
+    }
+    .await;
+    lock.release().await;
+    r
+}
+
+/// A record [`discharge`] may mark or retire: a valid Merged record (row 17), the
+/// controller's (row 16: `gh pins sync` and `gh land` are its commands), owing the pins, every
+/// other step done.
+fn dischargeable(p: &Progress) -> bool {
+    p.pins && p.by == Lander::Controller && crate::intent::finished_but_pins(p)
+}
+
+/// Whether the wrapper's `main` pins `repo` at `merge` or a descendant: every pin whose
+/// source is `repo`, read at one commit of the wrapper's `main` (read once, so every path
+/// is of the same revision: r5's finding 6 on #257). A submodule pin equal to `merge`, or one
+/// GitHub compares as `identical` to or `ahead` of it; every commit a full id, or it is no
+/// evidence.
+async fn pinned_at<G: Gh>(gh: &G, s: &Settings, repo: &str, merge: &str) -> Result<bool> {
+    if hgl_ai_proto::check_head(merge).is_err() {
+        return Ok(false);
+    }
+    let at = gate::main_head(gh, s, &s.wrapper).await?;
+    if hgl_ai_proto::check_head(&at).is_err() {
+        return Err(invalid(format!(
+            "{} main is not a commit id: {:?}",
+            s.wrapper,
+            at.chars().take(40).collect::<String>()
+        )));
+    }
+    let mut any = false;
+    for p in s.pins.iter().filter(|p| p.repo.as_deref() == Some(repo)) {
+        any = true;
+        let Some(sha) = submodule_at(gh, s, &s.wrapper, &p.path, &at).await? else {
+            return Ok(false);
+        };
+        if hgl_ai_proto::check_head(&sha).is_err() {
+            return Ok(false);
+        }
+        if sha.eq_ignore_ascii_case(merge) {
+            continue;
+        }
+        let v = exec::get(
+            gh,
+            &format!("repos/{}/compare/{merge}...{sha}", s.full(repo)),
+        )
+        .await?;
+        let status = v.get("status").and_then(Value::as_str).unwrap_or("");
+        if status != "identical" && status != "ahead" {
+            return Ok(false);
+        }
+    }
+    Ok(any)
+}
+
+/// `gh` checks the hold before each of the sync's own calls; `raw` is given to `land`, which
+/// checks its own (and must not wrap a wrapped runner again: `land` calls back here).
+async fn sync_pins<G: Gh>(
+    raw: &G,
+    gh: &Checked<'_, G>,
     s: &Settings,
     bus: Option<&Bus>,
     o: &PinOpts,
@@ -251,7 +436,34 @@ pub async fn sync<G: Gh>(
     // finish it first, or the pins read current and its landing is never finished.
     let mut resumed = None;
     if let Some(b) = bus {
-        let u = unfinished(gh, s, b).await?;
+        // Row 13: no GitHub call while `hold` holds, a dry run's included.
+        if let Some(until) = crate::intent::hold_now(b).await? {
+            return Ok(Synced::NotLanded(Outcome::new(
+                Kind::Hold,
+                format!(
+                    "{}: hold until {until}; the pins are not synced HOLD",
+                    s.wrapper
+                ),
+                true,
+                "",
+            )));
+        }
+        // Read only: nothing is deleted outside the wrapper's landing lock.
+        let mut u = unfinished(gh, s, b, None).await?;
+        // An obsolete pin intent (row 8) goes only under the lock, its verdict made again
+        // there (not waited for: a pin landing holding it is in flight).
+        if !dry_run && !u.obsolete.is_empty() {
+            let who = crate::lock::holder(s, "pins sync: obsolete pin intents");
+            match crate::lock::LandLock::acquire(b, &s.wrapper, &who, Duration::ZERO).await {
+                Ok(lock) => {
+                    let again = unfinished(gh, s, b, Some(&lock)).await;
+                    lock.release().await;
+                    u = again?;
+                }
+                Err(Error::Locked(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
         // A pin landing whose verdict is neither CONFIRMED nor MERGE (WAIT, BLOCKED, PARTIAL)
         // is not finished, and the pins are not taken for current over it: the source
         // landing stays PARTIAL, every record kept.
@@ -266,7 +478,7 @@ pub async fn sync<G: Gh>(
                 )));
             }
             let l = Box::pin(land::land(
-                gh,
+                raw,
                 s,
                 b,
                 &s.wrapper,
@@ -284,18 +496,20 @@ pub async fn sync<G: Gh>(
             }
         }
     }
-    let p = read_plan(gh, s).await?;
+    if s.pins.is_empty() {
+        return Ok(Synced::Current("no pins configured".into()));
+    }
+    let wrapper_head = gate::main_head(gh, s, &s.wrapper).await?;
+    let p = read_plan_at(gh, s, &wrapper_head).await?;
     let Some((_, primary, _)) = p.primary().cloned() else {
         return Ok(Synced::Current("no pins configured".into()));
     };
     if p.current() {
-        // Pins read current: reported so only with no pin landing between the scan above
-        // and that read. Under the wrapper's landing lock (not waited for), the pin
-        // records are assessed again.
-        if let Some(b) = bus
-            && !dry_run
-            && let Some(o) = unsettled(gh, s, b).await?
-        {
+        let stop = match bus {
+            Some(b) if !dry_run => unsettled(gh, s, b, &wrapper_head).await?,
+            _ => wrapper_mismatch(gh, s, &wrapper_head).await?,
+        };
+        if let Some(o) = stop {
             return Ok(Synced::NotLanded(o));
         }
         return Ok(match resumed {
@@ -351,56 +565,81 @@ pub async fn sync<G: Gh>(
             return Ok(Synced::Would(what));
         }
     };
-    let (number, head) = match existing {
-        Some(e) => e,
+    // Every write through the guard: the hold read right before each (no landing lock is
+    // held while the pin pull request is made; `land` takes the wrapper's).
+    let g = Guard::new(Some(bus), None);
+    let made = match existing {
+        Some(e) => Ok(e),
         None => {
-            let main = gate::main_head(gh, s, &s.wrapper).await?;
-            let commit = exec::get(gh, &format!("repos/{w}/git/commits/{main}")).await?;
-            let base_tree = commit
-                .pointer("/tree/sha")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid("no tree of main"))?;
-            let tree = exec::write_json(
-                gh,
-                "POST",
-                &format!("repos/{w}/git/trees"),
-                &tree_request(base_tree, &p),
-            )
-            .await?;
-            let tree = tree
-                .get("sha")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid("no tree sha"))?;
-            let c = exec::write_json(
-                gh,
-                "POST",
-                &format!("repos/{w}/git/commits"),
-                &json!({"message": message, "tree": tree, "parents": [main]}),
-            )
-            .await?;
-            let sha = c
-                .get("sha")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid("no commit sha"))?
-                .to_string();
-            point_branch(gh, &w, &branch, &sha).await?;
-            let pr = exec::write_json(
-                gh,
-                "POST",
-                &format!("repos/{w}/pulls"),
-                &json!({"title": title, "head": branch, "base": "main", "body": body}),
-            )
-            .await?;
-            let n = pr
-                .get("number")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| invalid("no pull request number"))?;
-            eprintln!("opened {}#{n} at {}", s.wrapper, short(&sha));
-            (n, sha)
+            async {
+                let main = gate::main_head(gh, s, &s.wrapper).await?;
+                let commit = exec::get(gh, &format!("repos/{w}/git/commits/{main}")).await?;
+                let base_tree = commit
+                    .pointer("/tree/sha")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid("no tree of main"))?;
+                let tree = g
+                    .gh_write_json(
+                        gh,
+                        "POST",
+                        &format!("repos/{w}/git/trees"),
+                        &tree_request(base_tree, &p),
+                    )
+                    .await?;
+                let tree = tree
+                    .get("sha")
+                    .and_then(Value::as_str)
+                    .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
+                    .ok_or_else(|| invalid("invalid pin tree sha"))?;
+                // A branch an earlier attempt made (its pull request not opened): reused when
+                // its tip is the commit this would make (r5's F7 at b8b0ef2b on #257).
+                if let Some(tip) = made_before(gh, &w, &branch, &main, tree).await? {
+                    let pr = open_pull(gh, &g, &w, &title, &branch, &body).await?;
+                    eprintln!(
+                        "opened {}#{pr} at {} (its branch made earlier)",
+                        s.wrapper,
+                        short(&tip)
+                    );
+                    return Ok((pr, tip));
+                }
+                let c = g
+                    .gh_write_json(
+                        gh,
+                        "POST",
+                        &format!("repos/{w}/git/commits"),
+                        &json!({"message": message, "tree": tree, "parents": [main]}),
+                    )
+                    .await?;
+                let sha = c
+                    .get("sha")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid("no commit sha"))?
+                    .to_string();
+                point_branch(gh, &g, &w, &branch, &sha).await?;
+                let n = open_pull(gh, &g, &w, &title, &branch, &body).await?;
+                eprintln!("opened {}#{n} at {}", s.wrapper, short(&sha));
+                Ok((n, sha))
+            }
+            .await
         }
     };
+    let (number, head) = match made {
+        Ok(e) => e,
+        Err(Error::Held { until, before }) => {
+            return Ok(Synced::NotLanded(Outcome::new(
+                Kind::Hold,
+                format!(
+                    "{}: hold until {until}; stopped before {before}; the pins are not synced HOLD",
+                    s.wrapper
+                ),
+                true,
+                "",
+            )));
+        }
+        Err(e) => return Err(e),
+    };
     let l = land::land(
-        gh,
+        raw,
         s,
         bus,
         &s.wrapper,
@@ -415,6 +654,57 @@ pub async fn sync<G: Gh>(
         Ok(landed) => Synced::Landed(landed),
         Err(o) => Synced::NotLanded(*o),
     })
+}
+
+/// The pin pull request of `branch`, opened.
+async fn open_pull<G: Gh>(
+    gh: &G,
+    g: &Guard<'_>,
+    w: &str,
+    title: &str,
+    branch: &str,
+    body: &str,
+) -> Result<u64> {
+    let pr = g
+        .gh_write_json(
+            gh,
+            "POST",
+            &format!("repos/{w}/pulls"),
+            &json!({"title": title, "head": branch, "base": "main", "body": body}),
+        )
+        .await?;
+    pr.get("number")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid("no pull request number"))
+}
+
+/// The tip of `branch` when it is the commit a sync would make now: one commit on `main`
+/// (its only parent), changing only the pin paths, each at the commit wanted. Anything else
+/// (no branch, another parent, other files, another pin) is `None`.
+async fn made_before<G: Gh>(
+    gh: &G,
+    w: &str,
+    branch: &str,
+    main: &str,
+    tree: &str,
+) -> Result<Option<String>> {
+    let tip = match exec::get(gh, &format!("repos/{w}/git/ref/heads/{branch}")).await {
+        Ok(v) => v
+            .pointer("/object/sha")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .filter(|t| hgl_ai_proto::check_head(t).is_ok()),
+        Err(e) if exec::is_not_found(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Some(tip) = tip else { return Ok(None) };
+    let c = exec::get(gh, &format!("repos/{w}/git/commits/{tip}")).await?;
+    let one_parent = c.get("parents").and_then(Value::as_array).is_some_and(|parents| {
+        matches!(parents.as_slice(), [p] if p.get("sha").and_then(Value::as_str) == Some(main))
+    });
+    // Tree equality covers every added, modified and deleted path, including rename sources.
+    let same_tree = c.pointer("/tree/sha").and_then(Value::as_str) == Some(tree);
+    Ok((one_parent && same_tree).then_some(tip))
 }
 
 /// How a pin pull request is landed.
@@ -436,12 +726,31 @@ fn land_opts(o: &PinOpts, what: Option<String>) -> LandOpts {
     }
 }
 
-/// Right before the pins are reported current: under the wrapper's landing lock, taken
-/// without waiting, the pin records' verdicts again. `Some` (WAIT, or the outcome that
-/// stops) when a pin landing holds the lock, or has merged since the scan, or stops: the
-/// source landing then stays PARTIAL. No pin landing is in flight while this holds the lock,
-/// so a pin intent whose pull request is open is none.
-async fn unsettled<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Option<Outcome>> {
+/// A current plan is stale if the wrapper's main moved since the gitlinks were read.
+async fn wrapper_mismatch<G: Gh>(gh: &G, s: &Settings, planned: &str) -> Result<Option<Outcome>> {
+    let current = gate::main_head(gh, s, &s.wrapper).await?;
+    Ok((planned != current).then(|| {
+        Outcome::new(
+            Kind::Wait,
+            format!(
+                "{}: pin plan is stale: read at {planned}, main is now {current} WAIT",
+                s.wrapper
+            ),
+            true,
+            "",
+        )
+    }))
+}
+
+/// Before reporting the pins current, reassess the pin records and confirm the planned
+/// wrapper revision under the wrapper's landing lock, taken without waiting. A stopped
+/// sync keeps the source landing PARTIAL.
+async fn unsettled<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    wrapper_head: &str,
+) -> Result<Option<Outcome>> {
     let wait = |why: String| {
         Some(Outcome::new(
             Kind::Wait,
@@ -460,7 +769,9 @@ async fn unsettled<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Option<Outc
         Err(e) => return Err(e),
     };
     let r = async {
-        let u = unfinished(gh, s, bus).await?;
+        // A failure of the scan (a fenced write, a lost lease before a read) is the sync's
+        // error, never a WAIT to retry (r5's F2 at b8b0ef2b on #257).
+        let u = unfinished(gh, s, bus, Some(&lock)).await?;
         if let Some(o) = u.stopped {
             return Ok(Some(o));
         }
@@ -470,6 +781,10 @@ async fn unsettled<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Option<Outc
                 "pin pull request {} merged since the scan, its landing not finished",
                 ns.join(", ")
             )));
+        }
+        let checked = Checked::new(gh, Guard::new(Some(bus), Some(&lock)));
+        if let Some(o) = wrapper_mismatch(&checked, s, wrapper_head).await? {
+            return Ok(Some(o));
         }
         // The scan counts only while the lease held: lost meanwhile (expired, taken by
         // another lander), a pin landing may have begun that the scan did not see.
@@ -490,14 +805,27 @@ async fn unsettled<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Option<Outc
 pub(crate) struct Unfinished {
     pub landings: Vec<(u64, String)>,
     pub stopped: Option<Outcome>,
+    /// Obsolete pin intents a scan without the lock left as they are.
+    pub obsolete: Vec<u64>,
 }
 
 /// Each of the wrapper's landing records on a pin branch, by its verdict
 /// ([`landing::assess`]): CONFIRMED with its record is a pin landing to finish, as (number,
 /// head); MERGE (a sync in flight, nothing merged) lets the sync go on; any other verdict
 /// stops it. A failed read is the error. Any other wrapper pull request's landing is left to
-/// its own command, which knows its notes and comment.
-pub(crate) async fn unfinished<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Unfinished> {
+/// its own command, which knows its notes and comment. Another lander's merged landing
+/// stops it with no GitHub call (row 16). Only with the wrapper's landing `lock` is a
+/// record changed (an obsolete intent deleted, row 8), the lock confirmed and the record at
+/// the revision assessed; without it the scan reads only.
+pub(crate) async fn unfinished<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    lock: Option<&crate::lock::LandLock>,
+) -> Result<Unfinished> {
+    // Every read after the hold and, with the lock, the lease check (r5's finding 10 on
+    // #257): a lost lease stops the scan, its reads included.
+    let gh = &Checked::new(gh, Guard::new(Some(bus), lock));
     let prefix = progress::key(&s.wrapper, 0);
     let prefix = prefix.trim_end_matches('0');
     let mut out = Unfinished::default();
@@ -510,14 +838,46 @@ pub(crate) async fn unfinished<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result
         let Some(p) = progress::read(bus, &s.wrapper, n).await? else {
             continue;
         };
+        // Row 16 with no GitHub call: another lander's merged landing. Its recorded branch
+        // scopes it: one that is not a pin branch is not this sync's; one that is (or a
+        // record that does not say) stops the sync.
+        if let Some(o) =
+            crate::intent::foreign_merge(&s.wrapper, n, Lander::Controller, &p.head, &p)
+        {
+            if p.branch.as_deref().is_none_or(|b| is_pin_branch(s, b)) {
+                out.stopped.get_or_insert(o);
+            }
+            continue;
+        }
+        // Row 13: no read while `hold` holds; the sync stops, every record kept.
+        if let Some(until) = crate::intent::hold_now(bus).await? {
+            out.stopped = Some(crate::intent::held(&s.wrapper, n, &p.head, &until));
+            return Ok(out);
+        }
         let a = landing::assess(gh, s, Some(bus), &s.wrapper, n, &p.head).await;
+        if let Verdict::Unread(Error::Held { until, .. }) = &a.verdict {
+            out.stopped = Some(crate::intent::held(&s.wrapper, n, &p.head, until));
+            return Ok(out);
+        }
         if a.pr
             .as_ref()
             .is_some_and(|pr| !is_pin_branch(s, &pr.branch))
         {
             continue;
         }
-        match a.verdict {
+        // The controller's command: an obsolete pin intent goes (row 8), another lander's
+        // merged landing is left to it (rows 5, 16).
+        // No takeover (row 12 is for the pull request a command lands, not a scan's).
+        let (verdict, change) =
+            crate::intent::resolve(Lander::Controller, a.verdict, a.record.as_ref(), None);
+        match (lock, &change) {
+            (_, crate::intent::Change::Keep) => {}
+            (None, _) => out.obsolete.push(n),
+            // Fenced by the wrapper's landing lock; a failure is the scan's (r5's finding 2
+            // on #257).
+            (Some(l), c) => crate::intent::change(bus, l, &s.wrapper, n, c).await?,
+        }
+        match verdict {
             Verdict::Confirmed(m, Found::Recorded(_)) => {
                 out.landings.push((n, m.head().to_string()))
             }
@@ -552,21 +912,41 @@ pub(crate) fn is_pin_branch(s: &Settings, branch: &str) -> bool {
         })
 }
 
-/// Point `refs/heads/<branch>` of `w` at `sha`: a branch left by an earlier attempt (or one
-/// whose pull request was closed) is moved there, forced; else it is made.
-async fn point_branch<G: Gh>(gh: &G, w: &str, branch: &str, sha: &str) -> Result<()> {
+/// Point `refs/heads/<branch>` of `w` at `sha`: a branch left by an earlier attempt is
+/// moved there only as a fast-forward, never forced, so an older sync cannot replace a newer
+/// tip (r5's finding 7 on #257); one that does not fast-forward (another sync moved it, or a
+/// closed attempt's) is refused, to be assessed again by the next sync. Else it is made.
+async fn point_branch<G: Gh>(
+    gh: &G,
+    g: &Guard<'_>,
+    w: &str,
+    branch: &str,
+    sha: &str,
+) -> Result<()> {
     match exec::get(gh, &format!("repos/{w}/git/ref/heads/{branch}")).await {
         Ok(_) => {
-            exec::write_json(
-                gh,
-                "PATCH",
-                &format!("repos/{w}/git/refs/heads/{branch}"),
-                &json!({"sha": sha, "force": true}),
-            )
-            .await?;
+            match g
+                .gh_write_json(
+                    gh,
+                    "PATCH",
+                    &format!("repos/{w}/git/refs/heads/{branch}"),
+                    &json!({"sha": sha, "force": false}),
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if crate::guard::stopped(&e) => return Err(e),
+                Err(e) if exec::http_status(&e.to_string()) == Some(422) => {
+                    return Err(invalid(format!(
+                        "{w} branch {branch} does not fast-forward to {} (another sync's, or an earlier attempt's); not overwritten: delete it or land its pull request, then sync again ({e})",
+                        short(sha)
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
         }
         Err(e) if exec::is_not_found(&e) => {
-            exec::write_json(
+            g.gh_write_json(
                 gh,
                 "POST",
                 &format!("repos/{w}/git/refs"),
@@ -713,7 +1093,9 @@ mod tests {
                 ),
             )
             .on("-X PATCH", "{}");
-        point_branch(&gh, w, b, &sha('2')).await.unwrap();
+        point_branch(&gh, &Guard::new(None, None), w, b, &sha('2'))
+            .await
+            .unwrap();
         let calls = gh.calls();
         assert!(
             calls
@@ -722,11 +1104,25 @@ mod tests {
             "{calls:?}"
         );
         assert!(!calls.iter().any(|c| c.contains("-X POST")), "{calls:?}");
+        // r5's finding 7 on #257: a fast-forward only, never forced.
+        let sent: Value = serde_json::from_str(&gh.inputs.lock().unwrap()[0].1).unwrap();
+        assert_eq!(sent["force"], false, "{sent}");
+        // One that does not fast-forward (a newer tip): refused, not overwritten.
+        let gh = FakeGh::default()
+            .on(&format!("{w}/git/ref/heads/{b}"), "{}")
+            .fail("-X PATCH", "gh: Update is not a fast forward (HTTP 422)");
+        let e = point_branch(&gh, &Guard::new(None, None), w, b, &sha('2'))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("does not fast-forward"), "{e}");
+        assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
         // Not there: made.
         let gh = FakeGh::default()
             .fail("git/ref/heads/", "gh: Not Found (HTTP 404)")
             .on("-X POST", "{}");
-        point_branch(&gh, w, b, &sha('2')).await.unwrap();
+        point_branch(&gh, &Guard::new(None, None), w, b, &sha('2'))
+            .await
+            .unwrap();
         assert!(
             gh.calls()
                 .iter()
@@ -734,8 +1130,110 @@ mod tests {
         );
         // Any other failure stops it.
         let gh = FakeGh::default().fail("git/ref/heads/", "gh: Server Error (HTTP 502)");
-        assert!(point_branch(&gh, w, b, &sha('2')).await.is_err());
+        assert!(
+            point_branch(&gh, &Guard::new(None, None), w, b, &sha('2'))
+                .await
+                .is_err()
+        );
         assert_eq!(gh.calls().len(), 1);
+    }
+
+    /// r5's F7 at b8b0ef2b on #257: a branch an earlier attempt made (its pull request's
+    /// creation failed) is reused when its tip is the commit a sync would make: one commit on
+    /// `main`, only the pin paths changed, each at the commit wanted. Anything else is not.
+    #[tokio::test]
+    async fn a_branch_made_earlier_is_reused_only_when_it_is_the_commit_wanted() {
+        let w = "hhenson/hgl-project";
+        let branch = "codex/pins-compiler-cccccccc";
+        let main = sha('a');
+        let tip = sha('e');
+        let tree = sha('c');
+        for (parents, actual_tree, reused) in [
+            (json!([{"sha": main}]), &tree, true),
+            (json!([{"sha": main}]), &sha('d'), false),
+            (json!([{"sha": sha('9')}]), &tree, false),
+            (json!([{"sha": main}, {"sha": sha('9')}]), &tree, false),
+        ] {
+            let gh = FakeGh::default()
+                .on(
+                    &format!("{w}/git/ref/heads/{branch}"),
+                    &json!({"object":{"sha":tip}}).to_string(),
+                )
+                .on(
+                    &format!("{w}/git/commits/{tip}"),
+                    &json!({"parents":parents,"tree":{"sha":actual_tree}}).to_string(),
+                );
+            assert_eq!(
+                made_before(&gh, w, branch, &main, &tree).await.unwrap(),
+                reused.then(|| tip.clone())
+            );
+        }
+        let none = FakeGh::default().fail("git/ref/heads/", "gh: Not Found (HTTP 404)");
+        assert_eq!(
+            made_before(&none, w, branch, &main, &tree).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn pins_current_requires_one_wrapper_revision() {
+        let mut s = settings();
+        let mut pin = s.pins[0].clone();
+        pin.path = "left".into();
+        s.pins = vec![pin.clone()];
+        pin.path = "right".into();
+        s.pins.push(pin);
+        let old = sha('a');
+        let new = format!("{}b", "a".repeat(39));
+        let main = "hgl-project/git/ref/heads/main";
+        let git_ref = |sha: &str| json!({"object": {"sha": sha}}).to_string();
+        let sub = |c| json!({"type": "submodule", "sha": sha(c)}).to_string();
+
+        for (right_at_old, main_after) in [('b', new.as_str()), ('c', &old), ('c', &new)] {
+            let gh = FakeGh::default()
+                .on("hgl-compiler/git/ref/heads/main", &git_ref(&sha('c')))
+                .once(main, &git_ref(&old))
+                .on(main, &git_ref(main_after))
+                .on(&format!("hgl-project/contents/left?ref={old}"), &sub('c'))
+                .on(
+                    &format!("hgl-project/contents/right?ref={old}"),
+                    &sub(right_at_old),
+                )
+                .on(&format!("hgl-project/contents/left?ref={new}"), &sub('b'))
+                .on(&format!("hgl-project/contents/right?ref={new}"), &sub('c'))
+                // A mutable ref sees left before the push and right after it.
+                .on("hgl-project/contents/left?ref=main", &sub('c'))
+                .on("hgl-project/contents/right?ref=main", &sub('c'))
+                .on("hgl-project/pulls?state=open", "[]");
+            let r = sync(&gh, &s, None, &PinOpts::default(), true)
+                .await
+                .unwrap();
+            match (right_at_old, main_after == old) {
+                ('b', _) => assert!(matches!(r, Synced::Would(_)), "{r:?}"),
+                (_, true) => assert!(matches!(r, Synced::Current(_)), "{r:?}"),
+                (_, false) => assert!(
+                    matches!(&r, Synced::NotLanded(o) if o.kind() == Kind::Wait
+                        && o.line.contains(&old) && o.line.contains(&new)),
+                    "{r:?}"
+                ),
+            }
+            let calls = gh.calls();
+            let reads: Vec<_> = calls.iter().filter(|c| c.contains("/contents/")).collect();
+            assert_eq!(reads.len(), 2, "{calls:?}");
+            for path in ["left", "right"] {
+                assert!(
+                    reads
+                        .iter()
+                        .any(|c| c.ends_with(&format!("/{path}?ref={old}"))),
+                    "{reads:?}"
+                );
+            }
+            assert_eq!(
+                calls.iter().filter(|c| c.ends_with(main)).count(),
+                if right_at_old == 'b' { 1 } else { 2 },
+                "{calls:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -748,11 +1246,15 @@ mod tests {
                     "hgl-compiler/git/ref/heads/main",
                     &format!("{{\"object\":{{\"sha\":\"{}\"}}}}", sha('c')),
                 )
+                .on(
+                    "hgl-project/git/ref/heads/main",
+                    &json!({"object": {"sha": sha('a')}}).to_string(),
+                )
                 .on("hgl-compiler/contents/spec/hgl_spec", &sub('5'))
                 .on("hgl-compiler/contents/spec/hgl_core", &sub('6'))
-                .on("hgl-project/contents/hgl-compiler?ref=main", &sub('b'))
-                .on("hgl-project/contents/hgl_spec?ref=main", &sub('5'))
-                .on("hgl-project/contents/hgl_core?ref=main", &sub('6'))
+                .on("hgl-project/contents/hgl-compiler?ref=aaaaaaaa", &sub('b'))
+                .on("hgl-project/contents/hgl_spec?ref=aaaaaaaa", &sub('5'))
+                .on("hgl-project/contents/hgl_core?ref=aaaaaaaa", &sub('6'))
                 .on(
                     "hgl-project/pulls?state=open",
                     &format!("[{{\"number\":7,\"head\":{{\"sha\":\"{}\"}}}}]", sha('d')),
@@ -784,6 +1286,10 @@ mod tests {
                 .on(
                     "hgl-compiler/git/ref/heads/main",
                     &format!("{{\"object\":{{\"sha\":\"{}\"}}}}", sha('c')),
+                )
+                .on(
+                    "hgl-project/git/ref/heads/main",
+                    &json!({"object": {"sha": sha('a')}}).to_string(),
                 )
                 .on("hgl-compiler/contents/spec/hgl_spec", &sub('5'))
                 .on("hgl-compiler/contents/spec/hgl_core", &sub('6'))

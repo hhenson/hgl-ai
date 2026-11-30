@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{Kind, Note, Role, TaskClass, TaskKey, TreeRecord};
 use hgl_ai_tree::{Create, Refresh, TASK_FILE};
 use tokio::sync::watch;
@@ -59,12 +60,14 @@ pub struct Plan {
 
 /// Of a group's creates, by the stream sequence of the note asking, whatever order they
 /// arrived in (a naked note comes back after later ones): the review sent last (the latest
-/// head), else the latest PR verdict, else the implement sent first. A new implementor
-/// tree still starts at the earliest creating note's sequence.
+/// head), else the latest PR verdict's branch with every verdict head to check, else
+/// the implement sent first. A new implementor tree still starts at the earliest
+/// creating note's sequence.
 pub fn choose_create(creates: Vec<(u64, Option<Create>)>) -> Option<(u64, Create)> {
     let mut review: Option<(u64, Create)> = None;
     let mut implement: Option<(u64, Create)> = None;
-    let mut pr: Option<(u64, Create)> = None;
+    let mut pr = None;
+    let mut verdict_heads = Vec::new();
     let mut first = u64::MAX;
     for (seq, c) in creates {
         if c.is_some() {
@@ -79,13 +82,33 @@ pub fn choose_create(creates: Vec<(u64, Option<Create>)>) -> Option<(u64, Create
             {
                 implement = Some((seq, c))
             }
-            Some(c @ Create::PullRequest { .. }) if pr.as_ref().is_none_or(|(s, _)| seq > *s) => {
-                pr = Some((seq, c))
+            Some(Create::PullRequest {
+                branch,
+                base,
+                verdict_heads: heads,
+            }) => {
+                verdict_heads.extend(heads);
+                if pr.as_ref().is_none_or(|(s, _, _)| seq > *s) {
+                    pr = Some((seq, branch, base));
+                }
             }
             _ => {}
         }
     }
-    review.or(pr.map(|(_, c)| (first, c))).or(implement)
+    review
+        .or_else(|| {
+            pr.map(|(_, branch, base)| {
+                (
+                    first,
+                    Create::PullRequest {
+                        branch,
+                        verdict_heads,
+                        base,
+                    },
+                )
+            })
+        })
+        .or(implement)
 }
 
 /// A task's class and the stream sequence of the note that set it (PROTO-21).
@@ -391,6 +414,35 @@ mod tests {
         }
         assert!(choose_create(vec![(1, None)]).is_none());
     }
+
+    #[test]
+    fn the_latest_pr_branch_is_prepared_with_all_verdict_heads() {
+        let pr = |branch: &str, head: &str| {
+            Some(Create::PullRequest {
+                branch: branch.into(),
+                verdict_heads: vec![head.repeat(40)],
+                base: None,
+            })
+        };
+        let Some((
+            seq,
+            Create::PullRequest {
+                branch,
+                verdict_heads,
+                ..
+            },
+        )) = choose_create(vec![
+            (20, pr("current", "b")),
+            (10, pr("earlier", "a")),
+            (5, implement("first")),
+        ])
+        else {
+            panic!("expected PR verdict preparation");
+        };
+        assert_eq!(seq, 5);
+        assert_eq!(branch, "current");
+        assert_eq!(verdict_heads, ["b".repeat(40), "a".repeat(40)]);
+    }
 }
 
 pub struct Job {
@@ -496,7 +548,7 @@ impl<B: BusApi> Bridge<B> {
                     target: tree(false),
                     create: Some(Create::PullRequest {
                         branch: branch.clone(),
-                        head: head.clone(),
+                        verdict_heads: vec![head.clone()],
                         base: n.base.clone(),
                     }),
                 }
@@ -544,6 +596,7 @@ impl<B: BusApi> Bridge<B> {
         let seat = &job.seat;
         let name = seat.name().clone();
         let pr_verdict = matches!(job.create, Some((_, Create::PullRequest { .. })));
+        let mut pushed_pr_head = None;
         // The directory, its tree, and its turn lock.
         let (dir, held, file, start) = match &job.target {
             Target::Inbox => {
@@ -596,18 +649,24 @@ impl<B: BusApi> Bridge<B> {
                 // class is in that tree's record (PROTO-21). With the note that made it.
                 let mut start: Option<(Classed, Option<u64>)> = None;
                 let mut made = false;
-                let file = match &job.create {
+                let mut file = match &job.create {
                     Some((seq, c)) => {
                         let trees = self.trees.clone();
                         let (s, t, c, seq) = (name.clone(), task.clone(), c.clone(), *seq);
                         // No GitHub call during a hold (ROLE-19).
                         let lookup = job.hold.is_none().then(|| self.deps.title.clone());
                         match tokio::task::spawn_blocking(move || {
-                            trees.create_for(&s, &t, &c, seq, &|| new_title(lookup.as_deref(), &t))
+                            trees.create_for_checked(&s, &t, &c, seq, &|| new_title(lookup.as_deref(), &t), &|branch| {
+                                let lookup = lookup.as_ref().ok_or_else(|| hgl_ai_tree::TreeError::Invalid("cannot check merged branches during a hold".into()))?;
+                                lookup.branch_merged(&t.repo, branch)
+                                    .map(|merged| !merged)
+                                    .map_err(|_| hgl_ai_tree::TreeError::Invalid("could not check whether the branch has a merged PR".into()))
+                            })
                         })
                         .await
                         {
                             Ok(Ok(created)) => {
+                                pushed_pr_head = created.pushed_pr_head;
                                 made = !created.reused;
                                 // Read before this tree's own record replaces the old one.
                                 if made && !*review && created.file.class.is_none() {
@@ -670,27 +729,100 @@ impl<B: BusApi> Bridge<B> {
                 // cannot be brought to the pushed branch, holds its notes and tells the
                 // controller.
                 if !*review && !pr_verdict {
+                    // A prior turn may have moved to another PR after its recorded PR
+                    // merged. Only recover when both GitHub and origin confirm it.
+                    if job.hold.is_none()
+                        && let Ok(Some(branch)) = self.trees.adoption_candidate(&dir, &file)
+                        && let Some(old) = file.branch.clone()
+                    {
+                        let lookup = self.deps.title.clone();
+                        let repo = task.repo.clone();
+                        let candidate = branch.clone();
+                        let proof = tokio::task::spawn_blocking(move || {
+                            if !lookup.branch_merged(&repo, &old)?
+                                || lookup.open_branch_head(&repo, &old)?.is_some()
+                            {
+                                return Ok(None);
+                            }
+                            lookup.open_branch_head(&repo, &candidate)
+                        })
+                        .await;
+                        if let Ok(Ok(Some(head))) = proof {
+                            let key = self.trees.record(&dir, &file, 0).key();
+                            let size_dir = dir.clone();
+                            let size = tokio::task::spawn_blocking(move || {
+                                hgl_ai_tree::dir_size(&size_dir)
+                            })
+                            .await
+                            .unwrap_or(0);
+                            let _local = self.registry_lock(&key).await;
+                            let _shared =
+                                match FileLock::registry(self.trees.layout().root(), &key).await {
+                                    Ok(lock) => lock,
+                                    Err(_) => {
+                                        return Outcome::PrepFailed(
+                                            "locking the tree record failed".into(),
+                                        );
+                                    }
+                                };
+                            let (trees, d, mut f, b) =
+                                (self.trees.clone(), dir.clone(), file.clone(), branch);
+                            match tokio::task::spawn_blocking(move || {
+                                trees
+                                    .adopt_branch(&d, &mut f, &b, &head)
+                                    .map(|adopted| (adopted, f))
+                            })
+                            .await
+                            {
+                                Ok(Ok((true, updated))) => {
+                                    file = updated;
+                                    let rec = self.trees.record(&dir, &file, size);
+                                    if self.bus.tree_put(&rec).await.is_err() {
+                                        return Outcome::PrepFailed(
+                                            "registering the adopted branch failed".into(),
+                                        );
+                                    }
+                                }
+                                Ok(Ok((false, _))) => {}
+                                _ => {
+                                    return Outcome::PrepFailed(
+                                        "could not verify the pushed PR branch".into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     let (trees, d, f) = (self.trees.clone(), dir.clone(), file.clone());
                     match tokio::task::spawn_blocking(move || trees.refresh_branch(&d, &f)).await {
                         Ok(Ok(Refresh::Current)) => {}
                         Ok(Ok(Refresh::Forwarded(head))) => {
                             tracing::info!(seat = %name, %task, %head, "fast-forwarded to the pushed branch");
                         }
-                        Ok(Ok(Refresh::Blocked { why, files })) => {
+                        Ok(Ok(Refresh::Blocked {
+                            why,
+                            files,
+                            omitted_files,
+                        })) => {
+                            let mut paths = if files.is_empty() {
+                                "no file changed on both sides".to_string()
+                            } else {
+                                files.join(", ")
+                            };
+                            if omitted_files > 0 {
+                                paths.push_str(&format!(", and {omitted_files} more"));
+                            }
                             return Outcome::Blocked(format!(
-                                "{} cannot be brought to its pushed branch: {why} ({})",
-                                dir.display(),
-                                if files.is_empty() {
-                                    "no file changed on both sides".to_string()
-                                } else {
-                                    files.join(", ")
-                                }
+                                "{} cannot be brought to its pushed branch: {why} ({paths})",
+                                dir.to_string_lossy().escape_debug()
                             ));
                         }
                         Ok(Err(e)) => {
-                            return Outcome::PrepFailed(format!("fetching the branch: {e}"));
+                            return Outcome::PrepFailed(format!(
+                                "refreshing the branch: {}",
+                                single_line(&e.to_string(), 512)
+                            ));
                         }
-                        Err(e) => return Outcome::PrepFailed(e.to_string()),
+                        Err(e) => return Outcome::PrepFailed(single_line(&e.to_string(), 512)),
                     }
                 }
                 (dir, held, Some(file), start)
@@ -795,6 +927,7 @@ impl<B: BusApi> Bridge<B> {
                 model: &r.model,
                 class,
                 task: file.as_ref(),
+                pushed_pr_head: pushed_pr_head.as_deref(),
                 hold: job.hold.as_deref(),
                 mode: job.mode.as_deref(),
             },
@@ -887,6 +1020,57 @@ impl<B: BusApi> Bridge<B> {
                     f.families.push(r.family);
                     if let Err(e) = hgl_ai_tree::write_task(&dir, f) {
                         tracing::error!("restoring the family after failed rollback: {e}");
+                    }
+                }
+            }
+        }
+        // Only a verified task PR may replace the recorded branch. The common case
+        // does not acquire registry locks, so a report cannot delay a finished turn.
+        if run.reaped
+            && job.hold.is_none()
+            && let (
+                Some(f),
+                Target::Tree {
+                    task,
+                    review: false,
+                },
+            ) = (file.as_mut(), &job.target)
+            && let Ok(Some(branch)) = self.trees.adoption_candidate(&dir, f)
+            && let Some(old) = f.branch.clone()
+        {
+            let lookup = self.deps.title.clone();
+            let repo = task.repo.clone();
+            let candidate = branch.clone();
+            let proof = tokio::task::spawn_blocking(move || {
+                if !lookup.branch_merged(&repo, &old)?
+                    || lookup.open_branch_head(&repo, &old)?.is_some()
+                {
+                    return Ok(None);
+                }
+                lookup.open_branch_head(&repo, &candidate)
+            })
+            .await;
+            if let Ok(Ok(Some(head))) = proof {
+                let key = self.trees.record(&dir, f, 0).key();
+                let size_dir = dir.clone();
+                let size = tokio::task::spawn_blocking(move || hgl_ai_tree::dir_size(&size_dir))
+                    .await
+                    .unwrap_or(0);
+                let _local = self.registry_lock(&key).await;
+                if let Ok(_shared) = FileLock::registry(self.trees.layout().root(), &key).await {
+                    let (trees, d, mut updated) = (self.trees.clone(), dir.clone(), f.clone());
+                    if let Ok(Ok((true, adopted))) = tokio::task::spawn_blocking(move || {
+                        trees
+                            .adopt_branch(&d, &mut updated, &branch, &head)
+                            .map(|adopted| (adopted, updated))
+                    })
+                    .await
+                    {
+                        *f = adopted;
+                        let rec = self.trees.record(&dir, f, size);
+                        if let Err(e) = self.bus.tree_put(&rec).await {
+                            tracing::warn!("registering the adopted branch: {e}");
+                        }
                     }
                 }
             }
