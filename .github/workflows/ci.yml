@@ -54,7 +54,7 @@ jobs:
           key: cargo-lint-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-lint-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # Only main saves, and only a new key; the workspace's own crates are
       # rebuilt by every run and are left out.
       - if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'

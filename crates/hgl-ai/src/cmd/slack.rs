@@ -39,7 +39,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 credential.role() == Some("slack"),
                 "Slack needs its own hub user"
             );
-            hgl_ai_slack::run(
+            Box::pin(hgl_ai_slack::run(
                 &cfg.hub.url,
                 credential,
                 slack,
@@ -47,7 +47,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 console.origin(),
                 cfg.owner.timezone,
                 &expand("~/.config/hgl-ai")?,
-            )
+            ))
             .await?;
         }
     }
