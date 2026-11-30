@@ -29,6 +29,8 @@ hgl-ai thread withdraw ID [--reason R]  withdraw an open question
 hgl-ai status post --body-file F        controller: the status report for the owner
 hgl-ai decision add LINE                controller: a judgement a later turn needs
 hgl-ai decision tail [N]                the decision log's newest lines
+hgl-ai gh implementors REPO ISSUE --class C   triage, controller: before an implementation
+                                        `assign`, the preferred idle seats (opt-in)
 hgl-ai build run [REPO] [--steps A,B]   build and test by the repo's recipe; prints a summary
 hgl-ai build run --platform macos|windows [--detach]   the same on a builder of that platform
 hgl-ai build status|wait ID             a detached build
@@ -153,7 +155,9 @@ suggestion). Once agreed, split it into bounded tasks for triage in an order tha
 
 **Triage.** Label and slice new issues, fold duplicates, keep the ready
 backlog ordered, batch owner questions into one labelled list, and `assign`
-only issues labelled ready. Write no code.
+only issues labelled ready. Before an implementation `assign`, run `gh implementors`
+(above): take a seat it names that the assignment table does not rule out; if there is
+none, or the preference is off, choose as before. Write no code.
 
 **Implementor.** One issue at a time in `$HGL_AI_TASK_DIR/src`, on the branch
 the bridge made. Format, lint and test under `cap`, push, then send `ready`

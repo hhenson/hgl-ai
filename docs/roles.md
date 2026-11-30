@@ -262,6 +262,17 @@ bridge records the class with the task and names it in the prompt (PROTO-21). A 
 to a seat for a higher class in one step, `hgl-ai gh sendback REPO PR HEAD --class C --to
 SEAT` (ROLE-15); no `assign` follows.
 
+A host can opt in to a model-tier preference with `[github] prefer_balanced_implementors =
+true` (hgl-ai#382; default off, assignment unchanged). Before assigning an implementation
+task, triage or the controller runs `hgl-ai gh implementors REPO ISSUE --class C`:
+
+- `complex` class, or an issue labelled `complex`, `tier-3` or `risk-high`: prefer
+  frontier implementors. Otherwise prefer balanced ones (`[models.<family>]`).
+- It names implementor seats of that tier with a live bridge and no running turn, fewest
+  held tasks first. With none, assign as before.
+- With the preference on, it comes before the table's first and second choices. The *Not
+  alone* column, ROLE-11 and ROLE-14 still apply: skip a named seat they rule out.
+
 When ROLE-11 requires a receipt, its reviewer is never of the author's family.
 A change a GPT model wrote needs a Neon or Carbon receipt in that case.
 

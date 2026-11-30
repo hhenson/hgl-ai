@@ -274,6 +274,10 @@ pub struct Github {
     /// Additional specification repositories handled by the controller.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spec_repos: Vec<String>,
+    /// `gh implementors` favours balanced-model seats for routine work and frontier seats
+    /// for complex or tier 3 work (docs/roles.md §3). Off: assignment is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_balanced_implementors: bool,
     /// Reviewer seats by repository. An absent or manual pool leaves routing to the controller.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub review_pools: BTreeMap<String, ReviewPool>,
@@ -425,6 +429,7 @@ impl Default for Github {
             queue_priority: Vec::new(),
             hold_below: github::hold_below(),
             spec_repos: Vec::new(),
+            prefer_balanced_implementors: false,
             review_pools: BTreeMap::new(),
             global_paths: github::global_paths(),
             hygiene_files: github::hygiene_files(),
@@ -1212,6 +1217,16 @@ model = "claude-opus-5-5-high"
             ..Github::default()
         };
         assert_eq!(g.clone_url_for("x"), "/srv/git/x.git");
+    }
+
+    #[test]
+    fn the_balanced_implementor_preference_is_opt_in() {
+        assert!(!Github::default().prefer_balanced_implementors);
+        let old = toml::to_string(&Github::default()).unwrap();
+        assert!(!old.contains("prefer_balanced_implementors"), "{old}");
+        let g: Github =
+            toml::from_str(&format!("prefer_balanced_implementors = true\n{old}")).unwrap();
+        assert!(g.prefer_balanced_implementors);
     }
 
     #[test]

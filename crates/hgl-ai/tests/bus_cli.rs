@@ -822,6 +822,68 @@ fn usage_collect_show_label() {
 }
 
 #[test]
+fn implementors_follow_the_opt_in_preference() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(hub) = Hub::start("implementors") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let args = ["gh", "implementors", "alpha", "7", "--class", "standard"];
+    // The scratch directory is the whole `PATH`: no `gh` until one is written there.
+    let run = || {
+        hub.cmd(&args)
+            .env("PATH", &hub.dir.0)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    assert_eq!(ok(&run()), "preference off; assign as before\n");
+
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.github.prefer_balanced_implementors = true;
+    cfg.save(&hub.config).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token()))
+            .await
+            .unwrap();
+        let seat = |name: &str, model: &str| SeatRecord {
+            seat: Seat::new(name).unwrap(),
+            role: Role::Implementor,
+            runtime: Runtime::Claude,
+            family: Family::Claude,
+            model: model.into(),
+            effort: None,
+            turn: None,
+        };
+        bus.host_put(&HostRecord {
+            host: "build-1".into(),
+            bridge: None,
+            accounts_capable: false,
+            seats: vec![
+                seat("w1", "claude-opus-5-5"),
+                seat("w2", "claude-sonnet-5-5"),
+            ],
+            memcap_gb: 64,
+            work_root_free_gb: 800,
+            updated_at: hgl_ai_proto::utc_now_stamp(),
+        })
+        .await
+        .unwrap();
+    });
+    let gh = hub.dir.0.join("gh");
+    let answer = |label: &str| {
+        let script = format!("#!/bin/sh\necho '{{\"labels\":[{{\"name\":\"{label}\"}}]}}'\n");
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    answer("tier-2");
+    assert_eq!(ok(&run()), "alpha#7: prefer balanced: w2\n");
+    answer("tier-3");
+    assert_eq!(ok(&run()), "alpha#7: prefer frontier: w1\n");
+}
+
+#[test]
 fn high_priority_is_restricted_to_controller_and_triage_assignments() {
     let Some(hub) = Hub::start("priority-auth") else {
         return;

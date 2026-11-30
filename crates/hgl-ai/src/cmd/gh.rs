@@ -14,6 +14,7 @@ use hgl_ai_proto::Seat;
 
 use super::{Ctx, EXIT_OK, NotReady};
 
+mod assign;
 mod crossing;
 
 fn duration(s: &str) -> Result<Duration, String> {
@@ -41,6 +42,8 @@ enum Cmd {
     },
     /// Compute the minimum review tier and deciding paths for an exact pull request head.
     Tier(TierArgs),
+    /// Name the implementors the opt-in model-tier preference favours for an issue.
+    Implementors(assign::ImplementorArgs),
     /// Run the hub's mechanical pre-check rules at an exact head.
     Precheck(PrecheckArgs),
     /// Merge a pull request at HEAD if every gate holds (one attempt).
@@ -545,6 +548,8 @@ pub fn run(
         cmd @ (Cmd::Land(_) | Cmd::MergeIfClean(_) | Cmd::ApproveAndMerge { .. }) => {
             Box::pin(run_landing(ctx, cmd))
         }
+        // Switched off, it must reach neither GitHub nor the hub.
+        Cmd::Implementors(a) => Box::pin(async move { assign::run(ctx, &a).await }),
         _ => Box::pin(run_github(ctx, args)),
     }
 }
@@ -897,6 +902,7 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             }
             Ok(EXIT_OK)
         }
+        Cmd::Implementors(_) => unreachable!("dispatched before GitHub auth"),
         Cmd::Land(_) | Cmd::MergeIfClean(_) | Cmd::ApproveAndMerge { .. } => {
             unreachable!("dispatched as landing commands")
         }

@@ -88,6 +88,7 @@ hgl-ai cap SIZE [--time DUR] [--no-address-limit] -- CMD ...   memory and time c
 
 hgl-ai gh coord run [--once] [--dry-run]  coordinator service loop
 hgl-ai gh tier REPO PR HEAD [--json]      minimum review tier and deciding paths
+hgl-ai gh implementors REPO ISSUE --class C   preferred idle seats for an assign (opt-in, docs/roles.md §3)
 hgl-ai gh approve|sendback REPO PR HEAD (--body T | --body-file F)
 hgl-ai gh merge-if-clean REPO PR HEAD     one gate attempt under the landing lock
 hgl-ai gh land REPO PR HEAD               the gate until it decides, then the steps after the merge
@@ -153,6 +154,7 @@ queue_priority = ["hgl-compiler"]      # optional: these repositories first in t
 
 # hgl_spec and hgl_core always go to the controller. List additional spec repos here.
 # spec_repos = ["another-spec"]
+# prefer_balanced_implementors = true  # opt in on the triage and controller hosts (docs/roles.md §3)
 
 [github.review_pools.hgl-compiler]      # set this pool on the coordinator and sending hosts
 seats = ["r1", "r2"]
