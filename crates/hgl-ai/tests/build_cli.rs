@@ -1594,7 +1594,9 @@ fn local_task_builds_use_the_inherited_config_relative_wrapper() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = Scratch::new("cargo-wrapper");
-    let inherited = dir.0.join("inherited config");
+    let src = dir.0.join("src");
+    // The sandbox permits checkout tools. Keep the fixture wrapper in that grant.
+    let inherited = src.join("inherited config");
     let tools = inherited.join("tools");
     let shared = inherited.join(".cargo");
     std::fs::create_dir_all(&tools).unwrap();
@@ -1608,7 +1610,6 @@ fn local_task_builds_use_the_inherited_config_relative_wrapper() {
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     // CI places test scratch under the repository workspace's target directory.
     std::fs::write(dir.0.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
-    let src = dir.0.join("src");
     std::fs::create_dir_all(src.join("src")).unwrap();
     std::fs::write(
         src.join("Cargo.toml"),
