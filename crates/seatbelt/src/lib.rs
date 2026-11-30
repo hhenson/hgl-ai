@@ -442,14 +442,15 @@ mod tests {
     #[test]
     fn seat_maps_home_relative_github_token_with_an_exact_read_only_grant() {
         let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        fs::create_dir(&work).unwrap();
         let home = dir.path().join("service");
         let config = home.join(".config/hgl-ai");
         fs::create_dir_all(&config).unwrap();
         let token = config.join("github.token");
         fs::write(&token, b"fixture only").unwrap();
-        let mut seat = fixture(dir.path(), Role::Seat, Mode::MultiUser);
-        seat.map_seat_home(&home, [config.clone()], Some(&token))
-            .unwrap();
+        let mut seat = fixture(&work, Role::Seat, Mode::MultiUser);
+        seat.map_seat_home(&home, [], Some(&token)).unwrap();
         let cli_home = Path::new(&seat.env.iter().find(|(k, _)| k == "HOME").unwrap().1);
         assert_eq!(
             cli_home
@@ -476,7 +477,7 @@ mod tests {
                 r#"(allow file-read-metadata (path-ancestors (param "GITHUB_TOKEN_FILE")))"#,
             ]
         );
-        let mut other = fixture(dir.path(), Role::Seat, Mode::MultiUser);
+        let mut other = fixture(&work, Role::Seat, Mode::MultiUser);
         assert!(other.map_seat_home(&home, [], Some(&config)).is_err());
     }
 
