@@ -35,7 +35,7 @@ pub fn redirect(g: &Github, note: &mut Note) -> Result<()> {
         if routed.issue == 0 {
             routed.issue = receipt.pr;
         }
-        if !state::matches_receipt(&routed, &receipt) {
+        if !state::matches_receipt(&routed, &receipt, false) {
             return Ok(());
         }
     } else if routed.kind != Kind::Ready {
@@ -160,7 +160,26 @@ impl History {
         {
             return;
         }
-        let (Some(key), Some(head)) = (n.task(), n.head.clone()) else {
+        let receipt = if n.kind == Kind::Receipt {
+            let Some(receipt) = state::parse_receipt(&n.body).filter(|r| {
+                state::matches_receipt(n, r, n.recipient == settings.controller)
+                    && state::reviewer_family_matches(hosts, r) == Some(true)
+            }) else {
+                return;
+            };
+            Some(receipt)
+        } else {
+            None
+        };
+        let key = if let Some(receipt) = &receipt {
+            Some(TaskKey {
+                repo: receipt.repo.clone(),
+                issue: receipt.pr,
+            })
+        } else {
+            n.task()
+        };
+        let (Some(key), Some(head)) = (key, n.head.clone()) else {
             return;
         };
         if n.kind == Kind::Sendback {
@@ -197,44 +216,42 @@ impl History {
         {
             return;
         }
-        match n.kind {
-            Kind::Review if n.sender == settings.controller || n.sender == settings.coord_seat => {
+        match (n.kind, receipt) {
+            (Kind::Review, _)
+                if n.sender == settings.controller || n.sender == settings.coord_seat =>
+            {
                 self.pulls
                     .entry(key)
                     .or_default()
                     .reviews
                     .insert((head, n.recipient.clone()), item.seq);
             }
-            Kind::Receipt => {
-                if let Some(receipt) = state::routed_receipt(n)
-                    && state::reviewer_family_matches(hosts, &receipt) == Some(true)
-                {
-                    let past = self.pulls.entry(key).or_default();
-                    // A forwarded copy is the original with another recipient: it answers
-                    // only what the original answered, so it keeps the original's sequence,
-                    // whether or not the original is still retained.
-                    let seq = forwarded_from(id).map_or(item.seq, |source| source.min(item.seq));
-                    let seq = *past.originals.entry(original(n)).or_insert(seq);
-                    let review = (head, n.sender.clone());
-                    // An answer to a superseded request does not finish another round.
-                    // Use the original receipt's position even when replaying a forward.
-                    if past
+            (Kind::Receipt, Some(receipt)) => {
+                let past = self.pulls.entry(key).or_default();
+                // A forwarded copy is the original with another recipient: it answers
+                // only what the original answered, so it keeps the original's sequence,
+                // whether or not the original is still retained.
+                let seq = forwarded_from(id).map_or(item.seq, |source| source.min(item.seq));
+                let seq = *past.originals.entry(original(n)).or_insert(seq);
+                let review = (head, n.sender.clone());
+                // An answer to a superseded request does not finish another round.
+                // Use the original receipt's position even when replaying a forward.
+                if past
+                    .reviews
+                    .get(&review)
+                    .is_some_and(|request| *request < seq)
+                    && past
                         .reviews
-                        .get(&review)
-                        .is_some_and(|request| *request < seq)
-                        && past
-                            .reviews
-                            .iter()
-                            .filter(|(_, request)| **request < seq)
-                            .max_by_key(|(_, request)| **request)
-                            .is_some_and(|((head, _), _)| head == &review.0)
-                    {
-                        past.reviewed_heads.insert(review.0.clone());
-                    }
-                    let latest = past.receipts.entry(review).or_insert((0, receipt.verdict));
-                    if seq >= latest.0 {
-                        *latest = (seq, receipt.verdict);
-                    }
+                        .iter()
+                        .filter(|(_, request)| **request < seq)
+                        .max_by_key(|(_, request)| **request)
+                        .is_some_and(|((head, _), _)| head == &review.0)
+                {
+                    past.reviewed_heads.insert(review.0.clone());
+                }
+                let latest = past.receipts.entry(review).or_insert((0, receipt.verdict));
+                if seq >= latest.0 {
+                    *latest = (seq, receipt.verdict);
                 }
             }
             _ => {}
@@ -251,6 +268,7 @@ impl History {
                 continue;
             };
             let head = &pull.pr.row.head;
+            let active = pull.current_head(&key.repo, head);
             // A second opinion answered later must not hide the review still out.
             let previous = past
                 .reviews
@@ -259,7 +277,7 @@ impl History {
                 .max_by_key(|(_, seq)| **seq)
                 .map(|(review, _)| review.0.clone());
             let outstanding = past.reviews.iter().filter(|(review, seq)| {
-                previous.as_ref() == Some(&review.0) && !past.answered(review, **seq)
+                active && previous.as_ref() == Some(&review.0) && !past.answered(review, **seq)
             });
             let older_pending = outstanding
                 .clone()
@@ -294,8 +312,7 @@ impl History {
                 false
             });
             past.sendbacks.clear();
-            past.reviews
-                .retain(|(sha, _), _| sha == head && pull.current_head(&key.repo, head));
+            past.reviews.retain(|(sha, _), _| active && sha == head);
         }
     }
 
@@ -328,11 +345,11 @@ fn forwarded_from(id: Option<&str>) -> Option<u64> {
     id?.strip_prefix("coord-routing-")?.parse().ok()
 }
 
-/// A receipt's identity apart from its recipient, which a forward changes.
+/// A validated receipt's identity apart from its recipient and redundant task fields.
 pub(crate) fn original(n: &Note) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (&n.sender, &n.created_at, &n.repo, n.issue, &n.head, &n.body).hash(&mut h);
+    (&n.sender, &n.created_at, &n.head, &n.body).hash(&mut h);
     h.finish()
 }
 
@@ -1520,6 +1537,137 @@ mod tests {
             .receipts
             .insert((head, r1.clone()), (5, Verdict::Clean));
         assert_eq!(f.history.load(&r1, "alpha", 7), 1);
+    }
+
+    #[test]
+    fn inactive_prs_release_slots_even_with_older_requests() {
+        let (old, head) = ("a".repeat(40), "b".repeat(40));
+        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+        let f = facts(&mut s, &mut infos, &[(7, &head, "branch")], &[]);
+        let r1 = Seat::new("r1").unwrap();
+        let key = TaskKey {
+            repo: "alpha".into(),
+            issue: 7,
+        };
+        let mut pr = f.pulls[0].pr.clone();
+        for (draft, base, answered, slots) in [
+            (false, "main", false, 1),
+            (false, "main", true, 0),
+            (true, "main", true, 0),
+            (true, "main", false, 0),
+            (false, "other", true, 0),
+        ] {
+            pr.row.draft = draft;
+            pr.base = base.into();
+            let mut history = History::default();
+            let past = history.pulls.entry(key.clone()).or_default();
+            past.reviews.insert((old.clone(), r1.clone()), 1);
+            past.reviews.insert((head.clone(), r1.clone()), 2);
+            if answered {
+                past.receipts
+                    .insert((head.clone(), r1.clone()), (3, Verdict::Clean));
+            }
+            history.keep_current(&[Pull { pr: &pr, issue: 7 }]);
+            assert_eq!(
+                history.load(&r1, "alpha", 8),
+                slots,
+                "{draft} {base} {answered}"
+            );
+            if draft || base != "main" {
+                assert!(history.pulls[&key].outstanding.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn controller_receipts_with_missing_task_fields_release_manual_review_slots() {
+        let mut receipt = state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+        receipt.repo = "hgl_spec".into();
+        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+        let f = facts(&mut s, &mut infos, &[(7, &receipt.head, "branch")], &[]);
+        let mut pr = f.pulls[0].pr.clone();
+        pr.row.repo.clone_from(&receipt.repo);
+        let pulls = [Pull { pr: &pr, issue: 7 }];
+        let r1 = receipt.reviewer.clone();
+        let mut request = Note::new(
+            f.settings.controller.clone(),
+            r1.clone(),
+            Kind::Review,
+            "Review",
+        );
+        request.repo = Some(receipt.repo.clone());
+        request.issue = receipt.pr;
+        request.head = Some(receipt.head.clone());
+        let mut response = Note::new(
+            r1.clone(),
+            f.settings.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&receipt).unwrap(),
+        );
+        response.head.clone_from(&request.head);
+        for (repo, issue, sender, recipient, head, released) in [
+            (None, 0, "r1", &f.settings.controller, &receipt.head, true),
+            (None, 7, "r1", &f.settings.controller, &receipt.head, true),
+            (
+                Some("hgl_spec"),
+                0,
+                "r1",
+                &f.settings.controller,
+                &receipt.head,
+                true,
+            ),
+            (
+                Some("alpha"),
+                0,
+                "r1",
+                &f.settings.controller,
+                &receipt.head,
+                false,
+            ),
+            (None, 8, "r1", &f.settings.controller, &receipt.head, false),
+            (None, 0, "r2", &f.settings.controller, &receipt.head, false),
+            (None, 0, "r1", &f.settings.coord_seat, &receipt.head, false),
+            (
+                None,
+                0,
+                "r1",
+                &f.settings.controller,
+                &"b".repeat(40),
+                false,
+            ),
+        ] {
+            response.repo = repo.map(str::to_owned);
+            response.issue = issue;
+            response.sender = Seat::new(sender).unwrap();
+            response.recipient.clone_from(recipient);
+            response.head = Some(head.clone());
+            let mut history = History::default();
+            for (seq, note) in [(1, &request), (2, &response)] {
+                note.validate().unwrap();
+                history.record(
+                    StreamNote {
+                        seq,
+                        note: note.clone(),
+                    },
+                    None,
+                    &pulls,
+                    f.settings,
+                    &f.hosts,
+                );
+            }
+            history.keep_current(&pulls);
+            assert_eq!(history.load(&r1, "alpha", 7), usize::from(!released));
+            if released {
+                // A copy with a full task envelope cannot answer a renewed request.
+                let mut copy = response.clone();
+                copy.repo.clone_from(&request.repo);
+                copy.issue = request.issue;
+                for (seq, note) in [(3, request.clone()), (4, copy)] {
+                    history.record(StreamNote { seq, note }, None, &pulls, f.settings, &f.hosts);
+                }
+                assert_eq!(history.load(&r1, "alpha", 7), 1);
+            }
+        }
     }
 
     #[test]

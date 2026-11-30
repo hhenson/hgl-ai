@@ -547,13 +547,6 @@ impl<G: Gh> Job<'_, G> {
             deliver(bus, lease, seq, None, forward(&s.controller, item)).await?;
             return Ok(true);
         }
-        if infos
-            .iter()
-            .any(|p| p.row.repo == repo && p.row.number == pr && p.row.head == head && p.risk_high)
-        {
-            deliver(bus, lease, seq, None, forward(&s.controller, item)).await?;
-            return Ok(true);
-        }
         if self.owner().await?.is_none() {
             return Ok(true);
         }
@@ -605,6 +598,17 @@ impl<G: Gh> Job<'_, G> {
             {
                 return Ok(true);
             }
+        }
+        if infos.iter().any(|p| {
+            p.row.repo == repo
+                && p.row.number == pr
+                && p.row.head == head
+                && !p.row.draft
+                && p.base == "main"
+                && p.risk_high
+        }) {
+            deliver(bus, lease, seq, None, forward(&s.controller, item)).await?;
+            return Ok(true);
         }
         let stamp = ready_digest(id, ready);
         let main = self.main().await?;
