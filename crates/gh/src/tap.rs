@@ -22,7 +22,7 @@ use crate::bot::{self, BotView, Comment, state_records};
 use crate::exec::{self, Gh};
 use crate::{Error, Result, Settings, invalid, io_err, short};
 
-/// The release targets, as in the archive names `hgl-ai-X.Y.Z-<target>.tar.gz`.
+/// The release targets, as in `hgl-ai-YEAR.MONTH.COUNT-<target>.tar.gz`.
 pub const TARGETS: [&str; 4] = [
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
@@ -41,7 +41,14 @@ pub fn this_repository() -> &'static str {
 
 static HEX64: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").unwrap());
 static VERSION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$").unwrap());
+    LazyLock::new(|| Regex::new(r"^[1-9][0-9]{3}\.([1-9]|1[0-2])\.[1-9][0-9]*$").unwrap());
+
+fn validate_version(version: &str) -> Result<()> {
+    if !VERSION.is_match(version) {
+        return Err(invalid("expected a bare YEAR.MONTH.COUNT release version"));
+    }
+    Ok(())
+}
 
 pub fn archive_name(version: &str, target: &str) -> String {
     format!("hgl-ai-{version}-{target}.tar.gz")
@@ -49,13 +56,14 @@ pub fn archive_name(version: &str, target: &str) -> String {
 
 pub fn archive_url(repo: &str, version: &str, target: &str) -> String {
     format!(
-        "https://github.com/{repo}/releases/download/v{version}/{}",
+        "https://github.com/{repo}/releases/download/{version}/{}",
         archive_name(version, target)
     )
 }
 
 /// Checksums from `<dir>/hgl-ai-V-<target>.tar.gz.sha256` (`sha256sum` output).
 pub fn read_checksums(dir: &Path, version: &str) -> Result<BTreeMap<String, String>> {
+    validate_version(version)?;
     let mut out = BTreeMap::new();
     for t in TARGETS {
         let p = dir.join(format!("{}.sha256", archive_name(version, t)));
@@ -81,10 +89,7 @@ pub fn render_formula(
     version: &str,
     sums: &BTreeMap<String, String>,
 ) -> Result<String> {
-    let version = version.strip_prefix('v').unwrap_or(version);
-    if !VERSION.is_match(version) {
-        return Err(invalid(format!("version {version:?}: expected X.Y.Z")));
-    }
+    validate_version(version)?;
     let mut s = template
         .replace("{{repo}}", repo)
         .replace("{{version}}", version);
@@ -495,7 +500,7 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/hgl-ai.rb"),
         )
         .unwrap();
-        let got = render_formula(TEMPLATE, "hhenson/hgl-ai", "v0.1.0", &sums()).unwrap();
+        let got = render_formula(TEMPLATE, "hhenson/hgl-ai", "2026.11.1", &sums()).unwrap();
         assert_eq!(got, golden);
         assert!(got.contains("bin.install \"hgl-ai\""));
         assert!(got.contains("depends_on \"git\""));
@@ -504,33 +509,49 @@ mod tests {
 
     #[test]
     fn formula_refusals() {
-        assert!(render_formula(TEMPLATE, "o/r", "latest", &sums()).is_err());
+        for version in [
+            "latest",
+            "v2026.11.1",
+            "0.1.0",
+            "2026.00.1",
+            "2026.01.1",
+            "2026.13.1",
+            "2026.11.0",
+            "2026.11.01",
+            "2026.11.1-rc.1",
+        ] {
+            assert!(
+                render_formula(TEMPLATE, "o/r", version, &sums()).is_err(),
+                "{version}"
+            );
+        }
+        assert!(render_formula(TEMPLATE, "o/r", "2027.1.10", &sums()).is_ok());
         let mut few = sums();
         few.remove("x86_64-apple-darwin");
-        assert!(render_formula(TEMPLATE, "o/r", "0.1.0", &few).is_err());
-        assert!(render_formula("{{nope}}", "o/r", "0.1.0", &sums()).is_err());
+        assert!(render_formula(TEMPLATE, "o/r", "2026.11.1", &few).is_err());
+        assert!(render_formula("{{nope}}", "o/r", "2026.11.1", &sums()).is_err());
     }
 
     #[test]
     fn checksums_from_files() {
         let dir = tempfile::tempdir().unwrap();
         for (t, c) in TARGETS.iter().zip(['a', 'b', 'c', 'd']) {
-            let name = archive_name("0.1.0", t);
+            let name = archive_name("2026.11.1", t);
             std::fs::write(
                 dir.path().join(format!("{name}.sha256")),
                 format!("{}  {name}\n", c.to_string().repeat(64)),
             )
             .unwrap();
         }
-        assert_eq!(read_checksums(dir.path(), "0.1.0").unwrap(), sums());
+        assert_eq!(read_checksums(dir.path(), "2026.11.1").unwrap(), sums());
         std::fs::write(
             dir.path()
-                .join(format!("{}.sha256", archive_name("0.1.0", TARGETS[0]))),
+                .join(format!("{}.sha256", archive_name("2026.11.1", TARGETS[0]))),
             "xyz  f\n",
         )
         .unwrap();
-        assert!(read_checksums(dir.path(), "0.1.0").is_err());
-        assert!(read_checksums(dir.path(), "0.2.0").is_err());
+        assert!(read_checksums(dir.path(), "2026.11.1").is_err());
+        assert!(read_checksums(dir.path(), "2026.11.2").is_err());
     }
 
     #[test]

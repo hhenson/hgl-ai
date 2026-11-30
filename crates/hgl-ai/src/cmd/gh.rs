@@ -1139,7 +1139,6 @@ fn formula(
     template: Option<&std::path::Path>,
     out: Option<&std::path::Path>,
 ) -> anyhow::Result<i32> {
-    let version = version.strip_prefix('v').unwrap_or(version);
     let tmpl = match template {
         Some(p) => std::fs::read_to_string(p)
             .map_err(|e| anyhow::anyhow!("reading {}: {e}", p.display()))?,

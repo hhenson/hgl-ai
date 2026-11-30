@@ -2,8 +2,8 @@ name: Release
 
 on:
   push:
-    # A release's tag is `v` and the workspace version: `v0.1.0`.
-    tags: ['v*']
+    # YEAR.MONTH.COUNT, with exact version validation in the version job.
+    tags: ['[0-9][0-9][0-9][0-9].[0-9][0-9]?.[0-9]+']
   # A manual run builds and verifies the packages and formula.
   workflow_dispatch:
 
@@ -34,8 +34,12 @@ jobs:
         shell: bash
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "hgl-ai") | .version')
-          if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_NAME != "v$version" ]]; then
-            echo "::error::Release tag does not match the workspace version (expected v$version)"
+          if [[ ! $version =~ ^[1-9][0-9]{3}\.([1-9]|1[0-2])\.[1-9][0-9]*$ ]]; then
+            echo '::error::The workspace version must be YEAR.MONTH.COUNT (for example 2026.11.1).'
+            exit 1
+          fi
+          if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_NAME != "$version" ]]; then
+            echo "::error::Release tag does not match the workspace version (expected $version)"
             exit 1
           fi
           commit=$(git rev-parse HEAD)
@@ -91,7 +95,7 @@ jobs:
             [[ "$(lipo -archs "$bin")" == "$want" ]] || { echo "::error::$bin is not built for $TARGET"; exit 1; }
           fi
           if [[ "$TARGET" != x86_64-apple-darwin ]]; then
-            "$bin" --version | grep -qx "hgl-ai $VERSION" || { echo "::error::$bin --version is not hgl-ai $VERSION"; exit 1; }
+            "$bin" --version | grep -Fqx "hgl-ai $VERSION" || { echo "::error::$bin --version is not hgl-ai $VERSION"; exit 1; }
           fi
       - name: Package
         shell: bash
@@ -173,7 +177,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd "$RUNNER_TEMP/dist"
-          tag="v$VERSION"
+          tag=$VERSION
           api="repos/$GITHUB_REPOSITORY"
           check_tag() {
             if [[ $(gh api "$api/commits/refs/tags/$tag" --jq .sha 2>/dev/null) != "$RELEASE_COMMIT" ]]; then
@@ -226,7 +230,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_COMMIT: ${{ needs.version.outputs.commit }}
         run: |
-          if [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/v$VERSION" --jq .sha 2>/dev/null) != "$RELEASE_COMMIT" ]]; then
+          if [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$VERSION" --jq .sha 2>/dev/null) != "$RELEASE_COMMIT" ]]; then
             echo '::error::The release tag no longer points to the verified commit.'
             exit 1
           fi
@@ -263,6 +267,6 @@ jobs:
             gh api -X PUT "repos/$TAP_REPO/contents/$file" "${args[@]}" >/dev/null
           fi
           if [[ -z $pr ]]; then
-            body="\`Formula/hgl-ai.rb\` for [hgl-ai $VERSION]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/v$VERSION), rendered from the verified archives in [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+            body="\`Formula/hgl-ai.rb\` for [hgl-ai $VERSION]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$VERSION), rendered from the verified archives in [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
             gh pr create --repo "$TAP_REPO" --base main --head "$branch" --title "hgl-ai $VERSION" --body "$body"
           fi
