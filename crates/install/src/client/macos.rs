@@ -146,7 +146,11 @@ impl<'a> Account<'a> {
 
     fn daemon(&self, script: &mut String, exe: &str, owner: &str) {
         let home = self.home.display();
-        let mut args = vec![self.service.short().into(), "run".into()];
+        let mut args = vec![
+            self.service.short().into(),
+            "run".into(),
+            "--require-seatbelt".into(),
+        ];
         if self.service == Service::Bridge {
             args.push("--record-sign-in".into());
         }

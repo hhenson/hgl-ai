@@ -2,7 +2,7 @@
 //! (shell scripts that print fixture output).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -52,6 +52,32 @@ struct Call {
     stdin: String,
 }
 
+/// Scripted turns share call counters, gates and a local bare remote across tasks.
+pub(super) fn scripted_seat(work: &Path, root: &Path) -> std::io::Result<hgl_ai_seatbelt::Launch> {
+    use hgl_ai_seatbelt::{Launch, Mode, Network, Role};
+    // Use only the test's shared state and canned CLI output, including when the
+    // developer running the suite has no service account or runtime logins.
+    let mode = if hgl_ai_seatbelt::is_console_developer()? {
+        Mode::SingleUser
+    } else {
+        Mode::MultiUser
+    };
+    let mut run = Launch::new(
+        Role::Seat,
+        Network::Seat(4222),
+        mode,
+        work,
+        root,
+        work,
+        None,
+    )?;
+    run.grant(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures"),
+        false,
+    )?;
+    Ok(run)
+}
+
 fn harness() -> H {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -98,6 +124,7 @@ fn harness() -> H {
     )
     .unwrap();
     let mut opts = Options::from_config(&cfg);
+    opts.scripted_cli_root = Some(root.clone());
     opts.fetch_wait = Duration::from_millis(100);
     opts.nak_delay = Duration::from_millis(50);
     opts.busy_retry = Duration::from_millis(200);
@@ -178,7 +205,23 @@ impl H {
         let c = self.calls.join(rt);
         std::fs::create_dir_all(&c).unwrap();
         let text = format!(
-            "#!/bin/sh\nif [ \"$1\" = models ]; then echo fixture-model; exit; fi\nC='{c}'\nn=$(cat \"$C/n\" 2>/dev/null || echo 0); n=$((n+1)); echo $n > \"$C/n.tmp\"; mv \"$C/n.tmp\" \"$C/n\"\nd=\"$C/$n\"; mkdir -p \"$d\"\nprintf '%s\\n' \"$@\" > \"$d/args\"\npwd > \"$d/cwd\"\nenv > \"$d/env\"\ncat > \"$d/stdin\"\ntouch \"$d/ready\"\n{body}\n",
+            r#"#!/bin/sh
+if [ "$1" = models ]; then echo fixture-model; exit; fi
+C='{c}'
+n=1
+while ! mkdir "$C/$n" 2>/dev/null; do
+    [ -d "$C/$n" ] || exit 1
+    n=$((n+1))
+done
+d="$C/$n"
+printf '%s\n' "$@" > "$d/args"
+pwd > "$d/cwd"
+printf '%s\n' "TMPDIR=$TMPDIR" "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
+    "HGL_AI_TASK_DIR=$HGL_AI_TASK_DIR" "HGL_AI_SEAT=$HGL_AI_SEAT" \
+    "HGL_AI_ROLE=$HGL_AI_ROLE" > "$d/env"
+cat > "$d/stdin" && touch "$d/ready" || exit 1
+{body}
+"#,
             c = c.display()
         );
         let p = self.bin.join(rt);
@@ -189,10 +232,8 @@ impl H {
 
     fn calls(&self, rt: &str) -> Vec<Call> {
         let c = self.calls.join(rt);
-        let n: usize = std::fs::read_to_string(c.join("n"))
-            .map(|s| s.trim().parse().unwrap())
-            .unwrap_or(0);
-        (1..=n)
+        (1..)
+            .take_while(|i| c.join(i.to_string()).is_dir())
             .filter_map(|i| {
                 let d = c.join(i.to_string());
                 if !d.join("ready").exists() {

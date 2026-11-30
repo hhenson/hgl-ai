@@ -1251,6 +1251,7 @@ fn executor_for(cfg: &Config, platform: Platform) -> anyhow::Result<(Arc<dyn Exe
             "this host has no {platform} builder (no [[builder.remote]] with platform = \"{platform}\")"
         );
     };
+    ssh::supported(platform)?;
     let label = r.label(&cfg.host);
     let dialect =
         ssh::Dialect::parse(&r.shell).ok_or_else(|| anyhow::anyhow!("shell {:?}", r.shell))?;
