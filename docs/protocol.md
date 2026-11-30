@@ -737,9 +737,10 @@ Named bindings use a mailbox on both NKey hub layouts. The coordinator creates
 and reads `HGL_PRECHECK_REQUESTS/precheck.request.<digest>.<binding>` and reads
 `HGL_PRECHECK_RUNS/precheck.reply.<digest>.<binding>`. The `precheck` role lists
 and reads requests and creates `precheck.claim.<digest>.<binding>` and replies
-in `HGL_PRECHECK_RUNS`. The hub rejects replacement writes. Other client roles have no
-mailbox access. The bridge uses its ordinary host connection for the seat
-lease and usage accounting.
+in `HGL_PRECHECK_RUNS`. The hub rejects replacement writes. Other client roles have
+no mailbox subject grants. Use the role-account layout for JetStream reply
+isolation (hgl-ai#141). The bridge uses its ordinary host connection for the
+seat lease and usage accounting.
 
 A request carries the resolved binding and a redacted prompt (128 KiB maximum).
 It expires for execution 150 seconds after the broker receives it. The bridge

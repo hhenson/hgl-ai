@@ -312,6 +312,38 @@ async fn precheck_mailbox_authenticates_writers_and_reuses_replies_on_both_layou
             reply.text
         );
 
+        let oversized = RunId {
+            digest: "b".repeat(40),
+            binding: id.binding.clone(),
+        };
+        let oversized_key = format!(
+            "$KV.{KV_PRECHECK_RUNS}.precheck.reply.{}.{}",
+            oversized.digest, oversized.binding,
+        );
+        let oversized_reply = RunReply {
+            status: ModelStatus::Complete,
+            text: "x".repeat(hgl_ai_proto::precheck::MAX_REPLY_BYTES + 1),
+            tokens: None,
+        };
+        assert!(
+            worker
+                .precheck_reply_create(&oversized, &oversized_reply)
+                .await
+                .is_err()
+        );
+        js.publish(
+            route(&oversized_key),
+            serde_json::to_vec(&oversized_reply).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+        assert!(matches!(
+            coord.precheck_reply_get(&oversized).await,
+            Err(BusError::Undecodable { .. })
+        ));
+
         let subjects = [
             "$KV.HGL_STATE.forbidden",
             "$KV.HGL_PRECHECK.rules",

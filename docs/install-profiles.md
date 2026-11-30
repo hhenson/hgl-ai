@@ -708,6 +708,7 @@ required for the write boundary.
 ### Judgement model service
 
 1. Upgrade the hub with `hgl-ai server install` to provision the mailbox and grants.
+   Use the role-account layout to enforce JetStream reply isolation (hgl-ai#141).
    Issue a separate credential with `hgl-ai server user add precheck --role precheck`.
    Install it with mode 0600 in the bridge user's account.
 2. Set matching `[precheck]` model names and named bindings in the coordinator's
