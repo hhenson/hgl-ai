@@ -22,6 +22,8 @@ lock = tomllib.load(sys.stdin.buffer)
 role, skill_sha256 = sys.argv[1:]
 if os.getuid() == 0:
     raise SystemExit("expected the image to run as a non-root user")
+expect("working directory", Path.cwd(), Path("/work"))
+expect("role home", Path(os.environ["HOME"]), Path("/var/lib/hgl-ai"))
 
 expect("nats-server", output("nats-server", "-v"), "nats-server: v" + lock["nats"])
 expect("hgl-ai", output("hgl-ai", "--version"), "hgl-ai " + lock["hgl_ai"])

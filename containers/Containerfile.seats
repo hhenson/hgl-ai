@@ -17,6 +17,6 @@ RUN mkdir -p /etc/claude-code /etc/codex \
 COPY skill/SKILL.md /usr/local/share/hgl-ai/skill/SKILL.md
 USER ubuntu
 RUN for dir in .claude/skills .codex/skills .gemini/config/skills; do \
-        install -Dm644 /usr/local/share/hgl-ai/skill/SKILL.md "$dir/hgl-ai/SKILL.md" || exit 1; \
+        install -Dm644 /usr/local/share/hgl-ai/skill/SKILL.md "$HOME/$dir/hgl-ai/SKILL.md" || exit 1; \
     done
 CMD ["hgl-ai", "bridge", "run"]

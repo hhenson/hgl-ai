@@ -39,7 +39,9 @@ RUN set -eu; target="$(uname -m)-unknown-linux-musl"; \
 
 FROM tools
 COPY --from=compile /usr/local/bin/hgl-ai /usr/local/bin/hgl-ai
+RUN usermod --move-home --home /var/lib/hgl-ai ubuntu \
+    && install -d -o ubuntu -g ubuntu /work
 USER ubuntu
-WORKDIR /home/ubuntu
+WORKDIR /work
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["hgl-ai", "--version"]
