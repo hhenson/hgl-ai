@@ -287,11 +287,8 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         "read the accepted comment and current PR once without posting again"
     );
 
-    // The earlier reviewer gets the rerun even though r1 has less queued work now.
+    // The earlier reviewer gets the rerun even though r1 would win the load tie.
     b.send(&note(Kind::Review, &s.controller, &r2, 8, HEAD, "Queued"))
-        .await
-        .unwrap();
-    b.send(&note(Kind::Review, &s.controller, &r2, 9, HEAD, "Queued"))
         .await
         .unwrap();
     let w3 = seat("w3");

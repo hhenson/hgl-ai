@@ -231,13 +231,18 @@ pub fn routed_receipt(note: &Note) -> Option<ReviewReceipt> {
         return None;
     }
     let receipt = parse_receipt(&note.body)?;
-    matches_receipt(note, &receipt).then_some(receipt)
+    matches_receipt(note, &receipt, false).then_some(receipt)
 }
 
-pub(crate) fn matches_receipt(note: &Note, receipt: &ReviewReceipt) -> bool {
+/// Direct controller receipts may leave the task in their body. If an envelope
+/// does name either part of the task, it must agree with the body.
+pub(crate) fn matches_receipt(note: &Note, receipt: &ReviewReceipt, task_optional: bool) -> bool {
     receipt.reviewer == note.sender
-        && Some(receipt.repo.as_str()) == note.repo.as_deref()
-        && receipt.pr == note.issue
+        && note
+            .repo
+            .as_deref()
+            .map_or(task_optional, |repo| repo == receipt.repo)
+        && (receipt.pr == note.issue || (task_optional && note.issue == 0))
         && receipt.pr != 0
         && Some(receipt.head.as_str()) == note.head.as_deref()
         && check_head(&receipt.head).is_ok()

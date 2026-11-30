@@ -39,7 +39,7 @@ GitHub stays the record (PROTO-1).
   events. Slack supports the same owner thread actions as the console, including
   starting a conversation. It uses a separate hub credential and subject. The hub
   denies seats and the coordinator write access to `hgl.owner.>`,
-  `hgl.notes.owner.>` and `HGL_THREADS` (docs/install.md, Hub users).
+  `hgl.notes.owner.>` and `HGL_THREADS` (docs/install-profiles.md, Hub users).
   - NATS stores a message under the subject it was published on, so a receiver checks
     the subject, never a header or the payload: the bridge accepts sender `owner` only on
     `hgl.notes.owner.<recipient>` and nothing else there; the console folds owner events
@@ -168,7 +168,7 @@ but one exception: an issue or pull request is `repo #N` and a link to it on Git
 (`[github] owner`, from `GET /api/session`), save on the Queue tab, which still shows the
 titles `backlog` stores, those of private repositories included, as before this page
 (titles of public repositories only follow in hgl-ai#173). The header names
-the user by handle only. Its subject permissions are read-only, but replies are not enforced until hgl-ai#141 (docs/install.md,
+the user by handle only. Its subject permissions are read-only, but replies are not enforced until hgl-ai#141 (docs/install-profiles.md, Hub users;
 docs/design.md §9). The console hands its credential to a signed-in page
 (`GET /api/viewer`), which keeps it in memory only. A tab per area; the selected tab
 is the URL fragment (`/telemetry#prs`):
