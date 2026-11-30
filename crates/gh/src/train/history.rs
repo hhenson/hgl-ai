@@ -132,6 +132,19 @@ pub(crate) async fn readmission_safe(
     pr: u64,
     token: Option<&str>,
 ) -> Result<bool> {
+    Ok(readmission_block(url, head, main, left, pr, token)
+        .await?
+        .is_none())
+}
+
+pub(crate) async fn readmission_block(
+    url: &str,
+    head: &str,
+    main: &str,
+    left: &[super::Left],
+    pr: u64,
+    token: Option<&str>,
+) -> Result<Option<String>> {
     let mut barriers = Vec::new();
     let mut legacy = Vec::new();
     for departure in left.iter().filter(|entry| entry.pr == pr) {
@@ -140,15 +153,12 @@ pub(crate) async fn readmission_safe(
         }
         let Some(contaminated) = departure.contaminated_head.as_deref() else {
             if !departure.contaminated_ahead.is_empty() {
-                return Ok(false);
+                return Err(Error::Invalid("missing stored train head".into()));
             }
             continue;
         };
         hgl_ai_proto::check_head(contaminated)
             .map_err(|_| Error::Invalid("invalid stored train head".into()))?;
-        if head == contaminated {
-            return Ok(false);
-        }
         if departure.contaminated_ahead.is_empty() {
             barriers.push(contaminated.to_string());
         } else {
@@ -156,7 +166,7 @@ pub(crate) async fn readmission_safe(
         }
     }
     if barriers.is_empty() && legacy.is_empty() {
-        return Ok(true);
+        return Ok(None);
     }
     barriers.sort();
     barriers.dedup();
@@ -184,7 +194,7 @@ pub(crate) async fn readmission_safe(
         None,
     )
     .await?;
-    let mut args = vec![
+    let args = [
         "fetch",
         "--quiet",
         "--no-tags",
@@ -195,10 +205,11 @@ pub(crate) async fn readmission_safe(
         head,
         main,
     ];
-    args.extend(barriers.iter().map(String::as_str));
-    args.extend(legacy.iter().map(String::as_str));
     success_authenticated(path, &args, None, token).await?;
     for barrier in &barriers {
+        if !has_commit(path, barrier).await? {
+            continue;
+        }
         let in_main = run(path, &["merge-base", "--is-ancestor", barrier, main], None).await?;
         match in_main.status.code() {
             Some(0) => continue,
@@ -207,7 +218,7 @@ pub(crate) async fn readmission_safe(
         }
         let in_head = run(path, &["merge-base", "--is-ancestor", barrier, head], None).await?;
         match in_head.status.code() {
-            Some(0) => return Ok(false),
+            Some(0) => return Ok(Some(barrier.clone())),
             Some(1) => {}
             _ => return Err(Error::Invalid("git merge-base failed".into())),
         }
@@ -215,15 +226,17 @@ pub(crate) async fn readmission_safe(
     // Older snapshots saved only the original head. Permit forward work or a
     // rebase onto main, but reject merges from anything outside that baseline.
     for original in &legacy {
-        if !is_ancestor(path, original, head).await? && !is_ancestor(path, main, head).await? {
-            return Ok(false);
+        let original_exists = has_commit(path, original).await?;
+        if !(original_exists && is_ancestor(path, original, head).await?)
+            && !is_ancestor(path, main, head).await?
+        {
+            return Ok(Some(original.clone()));
         }
-        let history = run(
-            path,
-            &["rev-list", "--parents", head, "--not", main, original],
-            None,
-        )
-        .await?;
+        let mut args = vec!["rev-list", "--parents", head, "--not", main];
+        if original_exists {
+            args.push(original);
+        }
+        let history = run(path, &args, None).await?;
         if !history.status.success() {
             return Err(Error::Invalid("git history check failed".into()));
         }
@@ -234,14 +247,27 @@ pub(crate) async fn readmission_safe(
                 hgl_ai_proto::check_head(parent)
                     .map_err(|_| Error::Invalid("invalid Git history".into()))?;
                 if !is_ancestor(path, parent, main).await?
-                    && !is_ancestor(path, parent, original).await?
+                    && !(original_exists && is_ancestor(path, parent, original).await?)
                 {
-                    return Ok(false);
+                    return Ok(Some(parent.to_string()));
                 }
             }
         }
     }
-    Ok(true)
+    Ok(None)
+}
+
+async fn has_commit(path: &Path, sha: &str) -> Result<bool> {
+    let commit = format!("{sha}^{{commit}}");
+    match run(path, &["cat-file", "-e", &commit], None)
+        .await?
+        .status
+        .code()
+    {
+        Some(0) => Ok(true),
+        Some(1 | 128) => Ok(false),
+        _ => Err(Error::Invalid("git cat-file failed".into())),
+    }
 }
 
 async fn is_ancestor(path: &Path, ancestor: &str, head: &str) -> Result<bool> {

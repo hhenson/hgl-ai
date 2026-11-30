@@ -744,12 +744,10 @@ pub async fn admit<G: crate::exec::Gh, A: Admission>(
         if dry_run {
             dry_run_tail = Some(&candidate.head);
         } else {
-            snapshot.train.left.retain(|left| {
-                left.pr != candidate.number
-                    || (left.restore_head.is_none()
-                        && left.contaminated_head.is_none()
-                        && left.contaminated_ahead.is_empty())
-            });
+            snapshot
+                .train
+                .left
+                .retain(|left| left.pr != candidate.number);
             snapshot.train.cars.push(Car {
                 pr: candidate.number,
                 own: candidate.head.clone(),
@@ -2015,11 +2013,14 @@ pub async fn retire_inactive<G: crate::exec::Gh>(
             following.rebuild = true;
         }
     }
-    let mut departure = Left::from_car(&car, state, hgl_ai_proto::utc_now_stamp());
     if state == "merged" {
-        departure.restore_head = None;
+        snapshot.train.left.retain(|left| left.pr != car.pr);
+    } else {
+        snapshot
+            .train
+            .left
+            .push(Left::from_car(&car, state, hgl_ai_proto::utc_now_stamp()));
     }
-    snapshot.train.left.push(departure);
     snapshot.train.pending = None;
     write(bus, repo, lock, snapshot).await?;
     Ok(())
@@ -2406,11 +2407,16 @@ async fn finish_merge_departure<G: crate::exec::Gh>(
             following.rebuild = true;
         }
     }
-    let mut departure = Left::from_car(&car, &reason, car.ready_at.clone());
     if reason == "merged" {
-        departure.restore_head = None;
+        snapshot.train.left.retain(|left| left.pr != car.pr);
+    } else {
+        let at = if reason == "head changed" {
+            car.ready_at.clone()
+        } else {
+            hgl_ai_proto::utc_now_stamp()
+        };
+        snapshot.train.left.push(Left::from_car(&car, &reason, at));
     }
-    snapshot.train.left.push(departure);
     snapshot.train.pending = None;
     write(bus, repo, lock, snapshot).await
 }
@@ -3232,6 +3238,7 @@ async fn step_pass<G: crate::exec::Gh>(
             .map(|car| car.pr)
             .collect::<Vec<_>>();
         let mut tail = snapshot.train.cars.last().map(|car| car.head.clone());
+        let prior = snapshot.train.cars.last().cloned();
         let mut stopped_at = None;
         let mut ready_front = None;
         let mut cars: Vec<(u64, String)> = Vec::new();
@@ -3408,6 +3415,25 @@ async fn step_pass<G: crate::exec::Gh>(
                 lines.push(format!("#{pr}: waiting for car ahead"));
             }
         }
+        let departed = departures
+            .iter()
+            .map(|left| left.pr)
+            .collect::<std::collections::BTreeSet<_>>();
+        for pr in &departed {
+            if gate::fetch_pr(gh, settings, repo, *pr)
+                .await
+                .is_ok_and(|pr| pr.merged)
+            {
+                continue;
+            }
+            if !existing.contains(pr)
+                && !ready.iter().any(|candidate| {
+                    candidate.number == *pr && ready_after_departure(&departures, candidate)
+                })
+            {
+                lines.push(format!("#{pr}: waiting for a newer Ready"));
+            }
+        }
         for candidate in ready {
             if existing.contains(&candidate.number)
                 || !ready_after_departure(&departures, &candidate)
@@ -3420,22 +3446,50 @@ async fn step_pass<G: crate::exec::Gh>(
             if pr.state != "open" || pr.draft || pr.merged || pr.head != candidate.head {
                 continue;
             }
-            if !matches!(
-                gate.readmission_safe(&departures, &candidate, &main).await,
-                Ok(true)
-            ) {
-                continue;
+            match history::readmission_block(
+                url,
+                &candidate.head,
+                &main,
+                &departures,
+                candidate.number,
+                gh.git_read_token(),
+            )
+            .await
+            {
+                Ok(None) => {}
+                Ok(Some(barrier)) => {
+                    lines.push(format!(
+                        "#{}: blocked by unlanded barrier {}; contact controller",
+                        candidate.number, barrier
+                    ));
+                    continue;
+                }
+                Err(_) => {
+                    lines.push(format!(
+                        "#{}: waiting for readmission provenance",
+                        candidate.number
+                    ));
+                    continue;
+                }
             }
+            let Some(base) = proposed_main(gh, settings, repo, prior.as_ref(), &main).await? else {
+                continue;
+            };
             if !gate
-                .approved(&candidate, tail.as_deref().unwrap_or(&main))
+                .approved(&candidate, tail.as_deref().unwrap_or(&base))
                 .await?
             {
+                if departed.contains(&candidate.number) {
+                    lines.push(format!("#{}: waiting for gate", candidate.number));
+                }
                 continue;
             }
-            if gate::main_head(gh, settings, repo).await? != main
+            if !position_is_current(gh, settings, repo, prior.as_ref(), &main, &base).await?
                 || same_repo_pr(gh, settings, repo, candidate.number)
                     .await?
-                    .is_none_or(|pr| pr.head != candidate.head)
+                    .is_none_or(|pr| {
+                        pr.state != "open" || pr.draft || pr.merged || pr.head != candidate.head
+                    })
             {
                 continue;
             }
@@ -3675,10 +3729,16 @@ pub async fn status<G: crate::exec::Gh>(
         if let Some(head) = &left.contaminated_head {
             hgl_ai_proto::check_head(head)
                 .map_err(|_| Error::Invalid("invalid stored train head".into()))?;
-            lines.push(format!(
-                "#{}: waiting for a new Ready with safe history (departed at {})",
-                left.pr, head
-            ));
+            let barriers = if left.contaminated_ahead.is_empty() {
+                vec![head.as_str()]
+            } else {
+                left.contaminated_ahead.iter().map(String::as_str).collect()
+            };
+            for barrier in barriers {
+                hgl_ai_proto::check_head(barrier)
+                    .map_err(|_| Error::Invalid("invalid stored train head".into()))?;
+                lines.push(format!("#{}: waiting for a new Ready with safe history; barrier {}; contact controller if blocked", left.pr, barrier));
+            }
         }
     }
     let opts = crate::land::LandOpts {
