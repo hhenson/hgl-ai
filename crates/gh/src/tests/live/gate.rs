@@ -18,13 +18,13 @@ async fn gate_builds_write_verdicts_and_a_moved_main_is_built_again() {
         panic!("{first:?}")
     };
     assert!(v.starts_with(&format!("{head} {m1} pass ")), "{v}");
-    assert!(v.ends_with(&format!(" lab1 r{}", r.rev().await)), "{v}");
+    let parsed = hgl_ai_proto::build::VerdictValue::parse(v).unwrap();
+    assert_eq!(parsed.builder.as_deref(), Some("lab1"));
+    assert_eq!(parsed.recipe, Some(r.rev().await));
+    assert!(parsed.delivery.is_some());
     let k1 = r.key(&head, &m1).await;
     assert_eq!(&b.state_get(&k1).await.unwrap().unwrap().value, v);
-    let id = hgl_ai_proto::build::VerdictValue::parse(v)
-        .unwrap()
-        .id
-        .unwrap();
+    let id = parsed.id.unwrap();
     let run = hgl_ai_build::store::run_get(b, &id).await.unwrap().unwrap();
     assert_eq!(
         run.base_sha.as_deref(),
@@ -202,7 +202,10 @@ async fn a_recipe_update_asks_again() {
     let VerdictState::Pass(new) = judged(&r.b, &builds, r.name, &r.head, &r.m1).await else {
         panic!("no pass under the new recipe")
     };
-    assert!(old.ends_with(&format!(" r{r1}")) && new.ends_with(&format!(" r{r2}")));
+    for (value, revision) in [(&old, r1), (&new, r2)] {
+        let parsed = hgl_ai_proto::build::VerdictValue::parse(value).unwrap();
+        assert_eq!(parsed.recipe, Some(revision));
+    }
     assert_ne!(old, new);
     r.stop().await;
 }

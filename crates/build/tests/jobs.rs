@@ -658,11 +658,12 @@ async fn a_gate_build_writes_its_own_platforms_verdict() {
     assert_eq!(
         v.clone().unwrap(),
         format!(
-            "{} {} pass {} lab1 r{}",
+            "{} {} pass {} lab1 r{}@{}",
             r.heads[1],
             r.heads[0],
             ok.id,
-            s.recipe_rev.unwrap()
+            s.recipe_rev.unwrap(),
+            r.last_seq("builder-lab1").await.unwrap()
         )
     );
     let keys = r.bus.state_keys("verdict.demo.7.").await.unwrap();

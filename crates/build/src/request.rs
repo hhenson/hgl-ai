@@ -4,7 +4,8 @@
 
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{
-    BUILD_VERSION, BuildJob, BuildStatus, BuilderRecord, Platform, Summary, Tests, run_key,
+    BUILD_VERSION, BuildJob, BuildStatus, BuilderRecord, Platform, Summary, Tests, VerdictValue,
+    run_key,
 };
 use hgl_ai_proto::{Kind, Note, Seat, utc_now_stamp};
 
@@ -23,7 +24,21 @@ pub struct BuildMove {
 
 impl BuildMove {
     pub fn owns_delivery(&self, job: &BuildJob, label: &str, seq: u64) -> bool {
-        self.through < seq && self.job == *job && self.to.as_deref() == Some(label)
+        self.job == *job && self.owns_generation(label, seq)
+    }
+
+    pub(crate) fn owns_generation(&self, label: &str, seq: u64) -> bool {
+        self.through < seq && self.to.as_deref() == Some(label)
+    }
+
+    pub fn owns_verdict(&self, v: &VerdictValue) -> bool {
+        v.id.as_ref() == Some(&self.job.id)
+            && self.job.head == v.head
+            && self.job.base.as_ref() == Some(&v.main)
+            && v.builder
+                .as_deref()
+                .zip(v.delivery)
+                .is_some_and(|(label, seq)| self.owns_generation(label, seq))
     }
 }
 

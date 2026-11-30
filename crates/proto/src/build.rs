@@ -612,10 +612,11 @@ impl VerdictWord {
     }
 }
 
-/// A verdict value: `<head> <main> <word> [<build id> <builder> r<recipe>|r- [until=<UTC>]
+/// A verdict value: `<head> <main> <word> [<build id> <builder> r<recipe>[@<delivery>] [until=<UTC>]
 /// [<reason>]]`. `main` is the commit the head was merged onto, `-` where the build stopped
-/// before it knew one; `r<recipe>` the recipe revision it ran; `until` (on `running` only)
-/// when a builder that has not finished by then is presumed gone. Only `pass` and `fail` for
+/// before it knew one. The recipe revision is `-` if unknown. The optional delivery is the
+/// JetStream sequence of the build request. On a `running` verdict, `until` gives the
+/// deadline after which the gate presumes the builder is gone. Only `pass` and `fail` for
 /// this head on this `main` decide the gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerdictValue {
@@ -625,6 +626,7 @@ pub struct VerdictValue {
     pub id: Option<String>,
     pub builder: Option<String>,
     pub recipe: Option<u64>,
+    pub delivery: Option<u64>,
     /// `YYYYMMDDTHHMMSSZ`: the bound of a `running` value.
     pub until: Option<String>,
     pub reason: Option<String>,
@@ -666,6 +668,7 @@ impl VerdictValue {
             id: Some(s.id.clone()),
             builder: Some(s.host.clone()),
             recipe: s.recipe_rev,
+            delivery: None,
             until: None,
             reason,
         })
@@ -678,6 +681,9 @@ impl VerdictValue {
             match self.recipe {
                 Some(r) => v.push_str(&format!(" r{r}")),
                 None => v.push_str(" r-"),
+            }
+            if let Some(seq) = self.delivery {
+                v.push_str(&format!("@{seq}"));
             }
             if let Some(u) = &self.until {
                 v.push_str(&format!(" until={u}"));
@@ -698,12 +704,18 @@ impl VerdictValue {
         let builder = w.next().map(String::from);
         let mut rest = w.next().unwrap_or_default().trim();
         let mut recipe = None;
+        let mut delivery = None;
         if let Some((tok, more)) = split_word(rest)
             && let Some(r) = tok.strip_prefix('r')
-            && (r == "-" || r.parse::<u64>().is_ok())
         {
-            recipe = r.parse().ok();
-            rest = more;
+            let (revision, seq) = r
+                .split_once('@')
+                .map_or((r, None), |(r, seq)| (r, Some(seq)));
+            if revision == "-" || revision.parse::<u64>().is_ok() {
+                recipe = revision.parse().ok();
+                delivery = seq.map(str::parse).transpose().ok()?;
+                rest = more;
+            }
         }
         let mut until = None;
         if let Some((tok, more)) = split_word(rest)
@@ -720,6 +732,7 @@ impl VerdictValue {
             id,
             builder,
             recipe,
+            delivery,
             until,
             reason,
         })
@@ -945,6 +958,7 @@ mod tests {
             id: Some("20261127-083000-3fa9c1".into()),
             builder: Some("lab1".into()),
             recipe: Some(4),
+            delivery: None,
             until: None,
             reason: Some("head does not\nmerge onto main".into()),
         };
@@ -981,6 +995,20 @@ mod tests {
         );
         let back = VerdictValue::parse(&t).unwrap();
         assert_eq!(back, run);
+        let tagged = VerdictValue {
+            delivery: Some(17),
+            ..run.clone()
+        };
+        assert_eq!(VerdictValue::parse(&tagged.render()), Some(tagged));
+        assert!(VerdictValue::parse(&t.replace("r- ", "r-@invalid ")).is_none());
+        let reason_only = VerdictValue {
+            reason: Some("r4@999 is diagnostic text".into()),
+            ..v.clone()
+        };
+        assert_eq!(
+            VerdictValue::parse(&reason_only.render()),
+            Some(reason_only)
+        );
         assert!(back.expired("20261127T090001Z") && !back.expired("20261127T085959Z"));
     }
 

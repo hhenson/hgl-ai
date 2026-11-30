@@ -187,16 +187,16 @@ pub async fn effective_verdict(bus: &Bus, text: &str) -> Result<Option<VerdictVa
     let Some(mut v) = VerdictValue::parse(text) else {
         return Ok(None);
     };
-    if v.judged()
-        && let Some(id) =
-            v.id.as_deref()
-                .filter(|id| hgl_ai_proto::build::check_build_id(id).is_ok())
+    if let Some(id) =
+        v.id.as_deref()
+            .filter(|id| hgl_ai_proto::build::check_build_id(id).is_ok())
         && let Some(m) = crate::request::movement(bus, id).await?
-        && m.job.head == v.head
-        && m.job.base.as_deref() == Some(&v.main)
-        && m.to != v.builder
+        && !m.owns_verdict(&v)
     {
+        // Keep only a pending build hint so another gate can follow this ID.
         v.word = VerdictWord::Running;
+        v.builder = None;
+        v.delivery = None;
         v.until = None;
         v.reason = None;
     }
@@ -245,7 +245,18 @@ pub async fn verdict_put(
     verdict_put_for(bus, job, s, running_until, None).await
 }
 
-pub(crate) async fn verdict_put_for(
+/// Publish a verdict for the builder's JetStream delivery.
+pub async fn verdict_put_claimed(
+    bus: &Bus,
+    job: &BuildJob,
+    s: &Summary,
+    running_until: Option<String>,
+    seq: u64,
+) -> Result<bool, StoreError> {
+    verdict_put_for(bus, job, s, running_until, Some(seq)).await
+}
+
+async fn verdict_put_for(
     bus: &Bus,
     job: &BuildJob,
     s: &Summary,
@@ -270,6 +281,7 @@ pub(crate) async fn verdict_put_for(
             id: Some(s.id.clone()),
             builder: Some(s.host.clone()),
             recipe: Some(recipe),
+            delivery,
             until: Some(until),
             reason: None,
         },
@@ -281,6 +293,7 @@ pub(crate) async fn verdict_put_for(
     // A build that stopped before its merge still judged nothing about this pair: say so
     // in its key.
     v.main = base.clone();
+    v.delivery = delivery;
     let key = verdict_key(&job.repo, job.issue, name, &job.head, base, recipe);
     let text = v.render();
     // Legacy writers arbitrate through HGL_STATE. If the new bucket already has a
@@ -289,8 +302,8 @@ pub(crate) async fn verdict_put_for(
     for _ in 0..16 {
         let new = bus.verdict_get(&key).await?;
         let old = bus.state_get(&key).await?;
-        if let Some(seq) = delivery
-            && !crate::request::owns_delivery(bus, job, &s.host, seq).await?
+        if let Some(m) = crate::request::movement(bus, &job.id).await?
+            && !delivery.is_some_and(|seq| m.owns_delivery(job, &s.host, seq))
         {
             return Ok(false);
         }
@@ -739,8 +752,8 @@ pub fn current_receipt(
     }
     let generation = msg_id.and_then(|id| ReceiptGeneration::from_message_id(id, &note.recipient));
     match (&movement.to, generation) {
-        (Some(label), Some(ReceiptGeneration::Delivery(seq))) => {
-            label == &summary.host && movement.through < seq && seq < reply.seq
+        (Some(_), Some(ReceiptGeneration::Delivery(seq))) => {
+            movement.owns_generation(&summary.host, seq) && seq < reply.seq
         }
         (None, Some(ReceiptGeneration::Expired(seq))) => {
             seq == movement.through

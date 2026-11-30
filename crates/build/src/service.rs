@@ -1081,7 +1081,7 @@ async fn run_job(
             let until = hgl_ai_proto::utc_stamp(
                 chrono::Utc::now() + chrono::Duration::from_std(budget).unwrap_or_default(),
             );
-            match store::verdict_put_for(bus, job, &s, Some(until), Some(seq)).await {
+            match store::verdict_put_claimed(bus, job, &s, Some(until), seq).await {
                 Ok(true) => {}
                 Ok(false) => {
                     tracing::info!(builder = %lane.label, "{}: a later gate build holds the verdict", job.id)
@@ -1290,7 +1290,7 @@ async fn finish(
             return false;
         }
         if !verdict_kept {
-            match store::verdict_put_for(bus, job, s, None, Some(seq)).await {
+            match store::verdict_put_claimed(bus, job, s, None, seq).await {
                 Ok(true) => verdict_kept = true,
                 Ok(false) => {
                     tracing::info!("{}: a later gate build holds the verdict", s.id);

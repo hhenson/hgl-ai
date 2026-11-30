@@ -309,14 +309,21 @@ async fn read(bus: &Bus, key: &str, w: &Want<'_>) -> Result<(String, Option<Verd
         let parsed = Box::pin(hgl_ai_build::store::effective_verdict(bus, &text))
             .await
             .map_err(store_err)?;
-        let legacy_matches = parsed.as_ref().is_some_and(|v| v.is_for(w.head, w.main));
-        let current_matches = v.as_ref().is_some_and(|v| v.is_for(w.head, w.main));
+        // A displaced verdict retains only the pending build ID. It cannot
+        // shadow the active builder's running bound or not-run reason in the other bucket.
+        let rank = |v: Option<&VerdictValue>| {
+            v.filter(|v| v.is_for(w.head, w.main))
+                .map(|v| v.builder.is_some())
+        };
+        let legacy_rank = rank(parsed.as_ref());
+        let current_rank = rank(v.as_ref());
         if judged(&text, &parsed, w).is_some()
-            || (legacy_matches
-                && (!current_matches
-                    || current
-                        .as_ref()
-                        .is_none_or(|e| legacy.created_nanos > e.created_nanos)))
+            || legacy_rank > current_rank
+            || (legacy_rank.is_some()
+                && legacy_rank == current_rank
+                && current
+                    .as_ref()
+                    .is_none_or(|e| legacy.created_nanos > e.created_nanos))
         {
             return Ok((text, parsed));
         }
@@ -478,7 +485,7 @@ pub(crate) async fn verdict_state_with(
             v.is_for(head, main)
                 && v.word == VerdictWord::NotRun
                 && v.recipe == Some(w.recipe)
-                && movement.as_ref().is_none_or(|m| m.to == v.builder)
+                && movement.as_ref().is_none_or(|m| m.owns_verdict(v))
         })
     {
         return Ok(VerdictState::NotRun(
@@ -587,7 +594,7 @@ pub(crate) async fn verdict_state_with(
         // older one's `running`) is not waited on.
         let ours = value.as_ref().filter(|v| {
             v.id.as_deref() == Some(a.id.as_str())
-                && movement.as_ref().is_none_or(|m| m.to == v.builder)
+                && movement.as_ref().is_none_or(|m| m.owns_verdict(v))
         });
         if let Some(v) = ours
             && v.word == VerdictWord::NotRun

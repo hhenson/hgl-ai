@@ -162,3 +162,112 @@ async fn status_reads_the_committed_run_while_a_sleeping_builder_has_a_local_fin
         .unwrap();
     assert_cli(&hub, &status, 0, &spare.label, BuildStatus::Queued);
 }
+
+#[tokio::test]
+async fn late_verdict_after_return_to_the_same_builder_cannot_judge_or_skip_the_build() {
+    use super::{Proc, git};
+    use hgl_ai_gh::builds::{VerdictState, verdict_state};
+    use hgl_ai_proto::build::verdict_key;
+    use std::{process::Stdio, time::Duration};
+
+    let (hub, bus, mut job) = setup("late-verdict").await;
+    let seed = hub.dir.0.join("seed");
+    let remotes = hub.dir.0.join("remotes");
+    std::fs::create_dir_all(&seed).unwrap();
+    std::fs::create_dir_all(&remotes).unwrap();
+    git(&seed, &["init", "--quiet", "-b", "main"]);
+    git(&seed, &["commit", "--quiet", "--allow-empty", "-m", "base"]);
+    git(
+        &remotes,
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            seed.to_str().unwrap(),
+            "demo.git",
+        ],
+    );
+    job.head = git(&seed, &["rev-parse", "HEAD"]);
+    job.base = Some(job.head.clone());
+    job.verdict = Some(platform().into());
+    let (_, rev) = store::recipe_put(
+        &bus,
+        "repo='demo'\n[[step]]\nname='check'\nrun='exit 0'\n",
+        None,
+    )
+    .await
+    .unwrap();
+    let key = verdict_key(&job.repo, job.issue, platform(), &job.head, &job.head, rev);
+    let gate = || {
+        verdict_state(
+            Some(&bus),
+            None,
+            &job.repo,
+            job.issue,
+            platform(),
+            &job.head,
+            &job.head,
+        )
+    };
+    let a = builder("lab1");
+    let b = builder("spare");
+    let first = deliver(&bus, &job, &a).await;
+    assert!(
+        request::owns_delivery(&bus, &job, &a.label, first)
+            .await
+            .unwrap()
+    );
+    let (_, legacy_revision) = bus.state_last(&key).await.unwrap();
+    let verdict_revision = bus
+        .verdict_get(&key)
+        .await
+        .unwrap()
+        .map_or(0, |e| e.revision);
+    handoff(&bus, &job, first, &a.label, Some(&b.label)).await;
+    let second = deliver(&bus, &job, &b).await;
+    handoff(&bus, &job, second, &b.label, Some(&a.label)).await;
+    let third = deliver(&bus, &job, &a).await;
+    store::run_put(&bus, &request::queued(&job, &a))
+        .await
+        .unwrap();
+
+    // A's first CAS completes after its label has returned. Both mirrors must
+    // remain eligible for replacement, including an older untagged verdict.
+    let legacy = format!("{} {} fail {} lab1 r{rev}", job.head, job.head, job.id);
+    let stale = format!("{legacy}@{first}");
+    bus.verdict_update(&key, &stale, verdict_revision)
+        .await
+        .unwrap();
+    let observed = gate().await.unwrap();
+    assert!(
+        matches!(observed, VerdictState::Building(_)),
+        "{observed:?}"
+    );
+    bus.state_update(&key, &legacy, legacy_revision)
+        .await
+        .unwrap();
+    assert!(matches!(gate().await.unwrap(), VerdictState::Building(_)));
+
+    let _builder = Proc(
+        hub.cmd(&["builder", "run"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let (reply, _) = bus
+        .next_build_reply(&job.reply_to, third, Duration::from_secs(30))
+        .await
+        .unwrap()
+        .expect("replacement receipt");
+    let summary = store::parse_receipt(&reply.note, &job.id).unwrap();
+    assert_eq!(summary.status, BuildStatus::Pass, "{:?}", summary.reason);
+    assert_eq!(summary.steps.len(), 1);
+    let pass = format!(
+        "{} {} pass {} lab1 r{rev}@{third}",
+        job.head, job.head, job.id
+    );
+    assert_eq!(gate().await.unwrap(), VerdictState::Pass(pass.clone()));
+    assert_eq!(bus.state_get(&key).await.unwrap().unwrap().value, pass);
+    assert_eq!(bus.verdict_get(&key).await.unwrap().unwrap().value, pass);
+}

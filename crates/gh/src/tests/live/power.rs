@@ -592,16 +592,37 @@ async fn moved_gate_build_fences_pending_writes_and_follows_two_hops() {
     crate::power::reconcile(&restart, &settings(), end)
         .await
         .unwrap();
-    assert!(
-        builds::verdict_put(&b, &job, &running, Some("29990101T000000Z".into()))
-            .await
-            .unwrap()
-    );
     let notes = b
         .read_notes(std::slice::from_ref(&spare.inbox), 1, 10, Duration::ZERO)
         .await
         .unwrap();
     assert_eq!(notes.len(), 1);
+    // A late write to the new bucket cannot hide the replacement's live
+    // not-run verdict in the legacy mirror during the two-key commit.
+    let mut not_run = running.clone();
+    not_run.status = BuildStatus::NotRun;
+    not_run.reason = Some("fixture unavailable".into());
+    assert!(
+        builds::verdict_put_claimed(&b, &job, &not_run, None, notes[0].seq)
+            .await
+            .unwrap()
+    );
+    b.verdict_put(&verdict, &stale).await.unwrap();
+    assert_eq!(
+        gate(Requests::Train(None)).await,
+        VerdictState::NotRun("fixture unavailable".into())
+    );
+    assert!(
+        builds::verdict_put_claimed(
+            &b,
+            &job,
+            &running,
+            Some("29990101T000000Z".into()),
+            notes[0].seq
+        )
+        .await
+        .unwrap()
+    );
     let end = park(&spare, notes[0].seq).await;
     b.builder_del(&spare.label).await.unwrap();
     for who in [&tracked, &external] {
