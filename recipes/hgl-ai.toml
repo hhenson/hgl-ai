@@ -8,6 +8,7 @@ env = { CARGO_TERM_COLOR = "never" }
 name = "fmt"
 run = "cargo fmt --all --check"
 platforms = ["linux", "macos"]
+paths = ["crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**"]
 memcap_gb = 4
 time = "10m"
 parser = "lines"
@@ -19,6 +20,7 @@ patterns = { error = ['^Diff in (?P<file>.+?):(?P<line>\d+):'] }
 name = "clippy"
 run = "cargo clippy --workspace --all-targets --all-features --locked --message-format=json -- -D warnings"
 platforms = ["linux", "macos"]
+paths = ["crates/**", "Cargo.*", "clippy.toml", ".cargo/**", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**"]
 memcap_gb = 64
 time = "30m"
 parser = "cargo"
@@ -36,6 +38,7 @@ else
 fi
 """
 platforms = ["linux", "macos"]
+paths = ["crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**"]
 memcap_gb = 64
 time = "40m"
 parser = "cargo"
@@ -64,13 +67,23 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "build-signal-integration"
-run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli turn_sigint_then_term_stops_a_local_build -- --exact"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli -- --exact turn_sigint_then_term_stops_a_local_build hgl_recipe_selects_crate_changes_and_skips_docs"
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/build/**", "crates/cap/**", "crates/bridge/**", "crates/config/**", "crates/proto/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo"]
+
+[[step]]
+name = "hub-health-integration"
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib hub::live::health_with_rendered_conf -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
 name = "web"
@@ -84,12 +97,33 @@ else
 fi
 '''
 platforms = ["linux", "macos"]
+paths = ["crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**"]
 memcap_gb = 32
 # Node and WASM reserve far more address space than they use.
 address_limit = false
 time = "15m"
 parser = "lines"
 needs = ["tool:node", "tool:npm"]
+
+[[step]]
+name = "bridge-integration-linux"
+run = "cargo test --locked -p hgl-ai-bridge --lib the_portable_listing_finds_a_group_and_a_lock_holder -- --ignored"
+platforms = ["linux"]
+paths = ["crates/bridge/**", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "10m"
+parser = "cargo"
+needs = ["tool:cargo", "tool:lsof"]
+
+[[step]]
+name = "bridge-integration-macos"
+run = "cargo test --locked -p hgl-ai-bridge --lib the_portable_listing_finds_a_group_and_a_lock_holder -- --ignored"
+platforms = ["macos"]
+paths = ["crates/bridge/**", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "10m"
+parser = "cargo"
+needs = ["tool:cargo"]
 
 [[step]]
 name = "seatbelt-launch"

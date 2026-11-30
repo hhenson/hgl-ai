@@ -622,14 +622,15 @@ pub enum TableWord {
     NotYet(String),
 }
 
-/// The rule of the shell `land-when-ready`: land when the table shows no unresolved thread,
-/// no failed check and the bot clean (or the findings triaged).
+/// Defer when the table reports unresolved threads, a bot review that needs attention, or a failed
+/// hosted check in required mode. Advisory mode leaves checks and local verdicts to the gate.
 pub fn table_word(
     text: Option<&str>,
     repo: &str,
     number: u64,
     head: &str,
     triaged: bool,
+    require_hosted_checks: bool,
     now: DateTime<Utc>,
 ) -> TableWord {
     let Some(text) = text else {
@@ -653,7 +654,7 @@ pub fn table_word(
     if r.unresolved != 0 {
         why.push(format!("{} unresolved", r.unresolved));
     }
-    if r.checks == Checks::Fail {
+    if require_hosted_checks && r.checks == Checks::Fail {
         why.push("a check failed".to_string());
     }
     if r.bot != BotState::Clean && !triaged {
@@ -1047,7 +1048,7 @@ mod tests {
         let now = at("2026-01-05T12:05:00Z");
         let h = |c: &str| c.repeat(40);
         let w = |n: u64, head: &str, triaged: bool| {
-            table_word(Some(&text), "alpha", n, head, triaged, now)
+            table_word(Some(&text), "alpha", n, head, triaged, true, now)
         };
         assert_eq!(
             w(11, &h("1"), false),
@@ -1056,6 +1057,14 @@ mod tests {
         assert_eq!(
             w(12, &h("2"), false),
             TableWord::NotYet("a check failed".into())
+        );
+        assert!(matches!(
+            table_word(Some(&text), "alpha", 12, &h("2"), false, false, now),
+            TableWord::Ask(_)
+        ));
+        assert_eq!(
+            table_word(Some(&text), "alpha", 11, &h("1"), false, false, now),
+            TableWord::NotYet("2 unresolved, bot findings".into())
         );
         assert_eq!(
             w(13, &h("3"), true),
@@ -1071,24 +1080,24 @@ mod tests {
         );
         assert!(matches!(w(99, &h("9"), false), TableWord::Ask(_)), "no row");
         assert_eq!(
-            table_word(Some(&text), "beta", 3, &"a3".repeat(20), false, now),
+            table_word(Some(&text), "beta", 3, &"a3".repeat(20), false, true, now),
             TableWord::Limit
         );
         let late = at("2026-01-05T12:20:01Z");
         assert!(
             matches!(
-                table_word(Some(&text), "alpha", 11, &h("1"), false, late),
+                table_word(Some(&text), "alpha", 11, &h("1"), false, true, late),
                 TableWord::Ask(_)
             ),
             "stale"
         );
         assert!(matches!(
-            table_word(None, "alpha", 11, &h("1"), false, now),
+            table_word(None, "alpha", 11, &h("1"), false, true, now),
             TableWord::Ask(_)
         ));
         let ready = text.replace("open\tclean\t0\tfail", "open\tclean\t0\tpass");
         assert!(
-            matches!(table_word(Some(&ready), "alpha", 12, &h("2"), false, now), TableWord::Ask(w) if w.contains("can land"))
+            matches!(table_word(Some(&ready), "alpha", 12, &h("2"), false, true, now), TableWord::Ask(w) if w.contains("can land"))
         );
     }
 

@@ -193,7 +193,9 @@ the repository:
 - results against the current `main`;
 - a mergeable pull request, required checks passed and none failed;
 - review threads resolved and the review required by the tier;
-- the local build verdicts (for `hgl-ai`, macOS).
+- the local build verdicts. For `hgl-ai`, docs, Markdown and workflow-only
+  changes skip macOS and still require the hosted CI checks. The train applies
+  this rule to each car and builds other cars on their proposed main.
 
 Landings happen one at a time per repository under a hub lock. Each step is
 recorded, so an interrupted landing can be finished by running it again.

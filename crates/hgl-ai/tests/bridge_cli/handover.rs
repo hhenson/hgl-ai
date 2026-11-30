@@ -44,21 +44,8 @@ fn passed(daemon: &mut Daemon, logs: &dyn Fn() -> String) {
 fn deploy_paths(root: &Path, hub: &Hub, old_body: &str) -> (PathBuf, PathBuf, PathBuf) {
     let token = root.join("hub.token");
     std::fs::write(&token, format!("{}\n", hub.token)).unwrap();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bridge/fixtures/codex-ok.jsonl");
-    let (a, cfg) = seat_host(
-        root,
-        hub,
-        &token,
-        "host-a",
-        &format!("{old_body}\ncat '{}'", fixture.display()),
-    );
-    let (b, _) = seat_host(
-        root,
-        hub,
-        &token,
-        "host-b",
-        &format!("cat '{}'", fixture.display()),
-    );
+    let (a, cfg) = seat_host(root, hub, &token, "host-a", old_body);
+    let (b, _) = seat_host(root, hub, &token, "host-b", "");
     assert!(hgl(&cfg, &["init"]).output().unwrap().status.success());
     (a, b, cfg)
 }
@@ -71,8 +58,8 @@ fn log(dir: &Path) -> String {
 fn handover_moves_idle_seats_while_a_turn_finishes_and_takes_notes_once() {
     let d = Scratch::new("handover");
     let Some(hub) = Hub::start(&d.0) else { return };
-    let gate = d.0.join("release");
-    let finished = d.0.join("finished");
+    let gate = codex_home(&d.0.join("host-a")).join("release");
+    let finished = codex_home(&d.0.join("host-a")).join("finished");
     let (a, b, cfg) = deploy_paths(
         &d.0,
         &hub,
@@ -120,9 +107,7 @@ fn handover_moves_idle_seats_while_a_turn_finishes_and_takes_notes_once() {
         status(&cfg).iter().any(|h| h.seats.len() == 2)
     });
     send(&cfg, "w1", "The turn that should finish on A");
-    until("A's agent started", 20, &logs, || {
-        lines(&a.join("calls")) == 1
-    });
+    until("A's agent started", 20, &logs, || call_count(&a) == 1);
 
     signal(&old, "-HUP");
     until("handover is visible", 20, &logs, || {
@@ -152,7 +137,7 @@ fn handover_moves_idle_seats_while_a_turn_finishes_and_takes_notes_once() {
         "B handles the reviewer before A finishes",
         20,
         &logs,
-        || lines(&b.join("calls")) == 1 && log(&b).contains("outcome=Clean"),
+        || call_count(&b) == 1 && log(&b).contains("outcome=Clean"),
     );
     let lease = || rt.block_on(locks.entry("seat.w1")).unwrap().unwrap();
     let held = lease();
@@ -167,29 +152,29 @@ fn handover_moves_idle_seats_while_a_turn_finishes_and_takes_notes_once() {
     );
     assert!(!finished.exists());
     assert!(old.0.try_wait().unwrap().is_none());
-    assert_eq!(lines(&a.join("calls")), 1);
+    assert_eq!(call_count(&a), 1);
 
     std::fs::write(gate, "").unwrap();
     passed(&mut old, &logs);
     assert!(finished.exists(), "A's turn was interrupted\n{}", logs());
     assert!(log(&a).contains("outcome=Clean"), "{}", logs());
     until("B handles the waiting w1 note", 20, &logs, || {
-        lines(&b.join("calls")) == 2 && log(&b).matches("outcome=Clean").count() == 2
+        call_count(&b) == 2 && log(&b).matches("outcome=Clean").count() == 2
     });
     let hosts = status(&cfg);
     assert_eq!(hosts.len(), 1);
     assert_eq!(hosts[0].bridge.as_ref().unwrap().pid, new_pid);
     assert_eq!(hosts[0].seats.len(), 2);
     stop_bridge(new, &logs);
-    assert_eq!(lines(&a.join("calls")), 1, "{}", logs());
-    assert_eq!(lines(&b.join("calls")), 2, "{}", logs());
+    assert_eq!(call_count(&a), 1, "{}", logs());
+    assert_eq!(call_count(&b), 2, "{}", logs());
 }
 
 #[test]
 fn a_handover_timeout_stops_the_stuck_turn_and_a_restart_takes_its_note() {
     let d = Scratch::new("handover-timeout");
     let Some(hub) = Hub::start(&d.0) else { return };
-    let pid = d.0.join("agent.pid");
+    let pid = codex_home(&d.0.join("host-a")).join("agent.pid");
     let (a, b, cfg) = deploy_paths(
         &d.0,
         &hub,
@@ -228,11 +213,11 @@ fn a_handover_timeout_stops_the_stuck_turn_and_a_restart_takes_its_note() {
     // to finish A's shutdown, and the durable inbox still carries the note.
     let new = start_bridge_with(&d.0, &b, &cfg, &[]);
     until("B finishes the redelivered note", 30, &logs, || {
-        lines(&b.join("calls")) == 1 && log(&b).contains("outcome=Clean")
+        call_count(&b) == 1 && log(&b).contains("outcome=Clean")
     });
     stop_bridge(new, &logs);
-    assert_eq!(lines(&a.join("calls")), 1, "{}", logs());
-    assert_eq!(lines(&b.join("calls")), 1, "{}", logs());
+    assert_eq!(call_count(&a), 1, "{}", logs());
+    assert_eq!(call_count(&b), 1, "{}", logs());
 }
 
 #[test]
@@ -274,7 +259,7 @@ fn systemd_readiness_environment_does_not_reach_turns_or_notify_manual_bridges()
 
     let d = Scratch::new("readiness-env");
     let Some(hub) = Hub::start(&d.0) else { return };
-    let leaked = d.0.join("service-vars");
+    let leaked = codex_home(&d.0.join("host-a")).join("service-vars");
     let variables = [
         "NOTIFY_SOCKET",
         "WATCHDOG_PID",

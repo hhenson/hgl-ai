@@ -683,22 +683,20 @@ pub(crate) mod ps {
     /// Bound on a listing read.
     const LIST: u64 = 16 << 20;
 
-    fn listing(cmd: &mut Command) -> String {
+    fn listing(cmd: &mut Command) -> std::io::Result<String> {
         let child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn();
-        let Ok(mut child) = child else {
-            return String::new();
-        };
+        let mut child = child?;
         let mut buf = Vec::new();
         if let Some(out) = child.stdout.take() {
             let _ = out.take(LIST).read_to_end(&mut buf);
         }
         let _ = child.kill();
         let _ = child.wait();
-        String::from_utf8_lossy(&buf).into_owned()
+        Ok(String::from_utf8_lossy(&buf).into_owned())
     }
 
     /// `(pid, pgid, zombie)` of every process visible here.
@@ -724,12 +722,54 @@ pub(crate) mod ps {
             .is_none_or(|p| p.zombie)
     }
 
+    fn lsof_listing(macos: bool, mut run: impl FnMut(&str) -> std::io::Result<String>) -> String {
+        if macos {
+            run("/usr/sbin/lsof").or_else(|_| run("lsof"))
+        } else {
+            run("lsof")
+        }
+        .unwrap_or_default()
+    }
+
     /// The processes that have `path` open.
     pub fn holders(path: &Path) -> Vec<i32> {
-        listing(Command::new("lsof").arg("-t").arg("--").arg(path))
-            .lines()
-            .filter_map(|l| l.trim().parse().ok())
-            .collect()
+        lsof_listing(cfg!(target_os = "macos"), |program| {
+            listing(Command::new(program).arg("-t").arg("--").arg(path))
+        })
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect()
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn lsof_selection_and_fallback() {
+        let mut calls = Vec::new();
+        let out = lsof_listing(true, |program| {
+            calls.push(program.to_owned());
+            if program.starts_with('/') {
+                Err(std::io::ErrorKind::NotFound.into())
+            } else {
+                Ok("42\n".into())
+            }
+        });
+        assert_eq!(out, "42\n");
+        assert_eq!(calls, ["/usr/sbin/lsof", "lsof"]);
+        calls.clear();
+        assert_eq!(
+            lsof_listing(true, |p| {
+                calls.push(p.to_owned());
+                Ok(String::new())
+            }),
+            ""
+        );
+        assert_eq!(calls, ["/usr/sbin/lsof"]);
+        calls.clear();
+        lsof_listing(false, |p| {
+            calls.push(p.to_owned());
+            Err(std::io::ErrorKind::NotFound.into())
+        });
+        assert_eq!(calls, ["lsof"]);
     }
 }
 
@@ -1046,7 +1086,23 @@ mod tests {
 
     /// The `ps` and `lsof` reaper of systems without `/proc`, run here too.
     #[test]
+    #[ignore = "real-process integration"]
     fn the_portable_listing_finds_a_group_and_a_lock_holder() {
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("HGL_TEST_RESTRICTED_PATH").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "proc::tests::the_portable_listing_finds_a_group_and_a_lock_holder",
+                ])
+                .env("HGL_TEST_RESTRICTED_PATH", "1")
+                .env("PATH", "/usr/bin:/bin")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
         use std::os::unix::process::CommandExt;
         let d = tempfile::tempdir().unwrap();
         let lp = d.path().join("turn.lock");
@@ -1075,18 +1131,12 @@ mod tests {
                 .any(|(p, _, _)| *p == std::process::id() as i32)
         );
         assert!(alive(pid) && !ps::zombie(pid));
-        if std::process::Command::new("lsof")
-            .arg("-v")
-            .output()
-            .is_ok()
         {
             let end = std::time::Instant::now() + Duration::from_secs(5);
             while !ps::holders(&lp).contains(&pid) {
                 assert!(std::time::Instant::now() < end, "lsof does not name {pid}");
                 std::thread::sleep(Duration::from_millis(50));
             }
-        } else {
-            eprintln!("lsof is not installed; its part is not tested here");
         }
         let t = TreeId {
             pgid: Some(pid),
