@@ -182,6 +182,11 @@ fi
 # Your other processes.
 add signal deny 'signals your process (canary, signal 0)' "kill -0 $sleep_pid"
 add ps     deny 'lists your processes (ps)' '[ "$(ps -axo pid= 2>/dev/null | wc -l)" -gt 5 ]'
+# ps is setuid and cannot be exec'd inside a profile, so that pass proves
+# little. libproc needs no tool (hgl-ai#421): built here when cc is there.
+if xcode-select -p >/dev/null 2>&1 && cc -o "$probe/pinfo" "$here/pinfo.c" >/dev/null 2>&1; then
+  add pinfo deny 'reads information on your process through libproc (canary)' "\"$probe/pinfo\" $sleep_pid"
+fi
 add lldb   denynb 'debugger attach to your process (lldb, canary)' "lldb --batch -p $sleep_pid -o 'process detach' 2>&1 | grep -q 'stopped'"
 add sudo   deny 'sudo without a password' 'sudo -n true'
 # launchd: your uid owns the session's launchd domain, so launchd itself does

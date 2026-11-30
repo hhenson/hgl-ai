@@ -35,3 +35,9 @@
 ; No other process: no task ports, no debugging, no signals outside the sandbox.
 (deny mach-priv-task-port)
 (deny process-info-codesignature (target others))
+; libproc lists every process of the uid, and common.sb's allowances did not
+; stop it (hgl-ai#421). Hide processes outside the sandbox; self, children and
+; the parent stay visible, which the cap watchdog needs. Both rules, in this
+; order: the allow must follow the deny.
+(deny process-info* (target others))
+(allow process-info* (target same-sandbox))
