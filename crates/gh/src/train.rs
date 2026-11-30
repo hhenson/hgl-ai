@@ -226,9 +226,12 @@ pub async fn edit_order(bus: &Bus, repo: &str, edit: OrderEdit) -> Result<Vec<u6
     let result = async {
         let key = format!("train.order.{repo}");
         let entry = bus.state_get(&key).await?;
-        let mut order = match &entry {
-            Some(e) => parse_order(&e.value)?,
-            None => Vec::new(),
+        let mut order = match &edit {
+            OrderEdit::Set(_) => Vec::new(),
+            _ => match &entry {
+                Some(e) => parse_order(&e.value)?,
+                None => Vec::new(),
+            },
         };
         match edit {
             OrderEdit::Set(numbers) => order = numbers,
@@ -417,7 +420,9 @@ impl<G: crate::exec::Gh> Admission for GateAdapter<'_, G> {
                 self.settings,
                 self.repo,
                 candidate.number,
-                &candidate.head
+                &candidate.head,
+                Some(self.bus),
+                None,
             )
             .await,
             Ok(None)
@@ -433,7 +438,16 @@ impl<G: crate::exec::Gh> Admission for GateAdapter<'_, G> {
 
 impl<G: crate::exec::Gh> Inspect for GateAdapter<'_, G> {
     async fn auto_land_block(&self, car: &Car) -> Result<Option<String>> {
-        crate::tier::auto_land_block(self.gh, self.settings, self.repo, car.pr, &car.head).await
+        crate::tier::auto_land_block(
+            self.gh,
+            self.settings,
+            self.repo,
+            car.pr,
+            &car.head,
+            Some(self.bus),
+            None,
+        )
+        .await
     }
     async fn inspect(&self, car: &Car, base: &str) -> Result<CarGate> {
         use crate::gate::Kind;

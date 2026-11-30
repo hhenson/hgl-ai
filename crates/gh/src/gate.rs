@@ -2290,9 +2290,10 @@ async fn merge_step<G: Gh>(
             if main_head(&checked, s, repo).await? != main {
                 return Ok(false);
             }
-            let eligible = crate::tier::auto_land_block(&checked, s, repo, number, head)
-                .await?
-                .is_none();
+            let eligible =
+                crate::tier::auto_land_block(&checked, s, repo, number, head, bus, opts.closes)
+                    .await?
+                    .is_none();
             Ok::<_, Error>(eligible && main_head(&checked, s, repo).await? == main)
         }
         .await;
@@ -2321,7 +2322,7 @@ async fn merge_step<G: Gh>(
         main,
         bus,
         lock,
-        (opts.by == Lander::Coordinator).then_some((s, repo)),
+        (opts.by == Lander::Coordinator).then_some((s, repo, opts.closes)),
     )
     .await
     {

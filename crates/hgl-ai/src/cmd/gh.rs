@@ -1161,17 +1161,19 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 Some(TrainCmd::Order { repo, cmd }) => {
                     use hgl_ai_gh::train::{OrderEdit, edit_order, preferred_order};
                     let order = match cmd {
-                        OrderCmd::Show => preferred_order(&bus, &repo).await?,
+                        OrderCmd::Show => preferred_order(&bus, &repo).await.map_err(lift)?,
                         _ if dry_run => anyhow::bail!("order edits do not support dry-run"),
-                        OrderCmd::Set { prs } => {
-                            edit_order(&bus, &repo, OrderEdit::Set(prs)).await?
-                        }
+                        OrderCmd::Set { prs } => edit_order(&bus, &repo, OrderEdit::Set(prs))
+                            .await
+                            .map_err(lift)?,
                         OrderCmd::Move { pr, before } => {
-                            edit_order(&bus, &repo, OrderEdit::Move { pr, before }).await?
+                            edit_order(&bus, &repo, OrderEdit::Move { pr, before })
+                                .await
+                                .map_err(lift)?
                         }
-                        OrderCmd::Remove { pr } => {
-                            edit_order(&bus, &repo, OrderEdit::Remove(pr)).await?
-                        }
+                        OrderCmd::Remove { pr } => edit_order(&bus, &repo, OrderEdit::Remove(pr))
+                            .await
+                            .map_err(lift)?,
                     };
                     println!(
                         "{}",
@@ -1485,6 +1487,17 @@ mod tests {
             crate::cmd::exit_code_for(&lifted),
             crate::cmd::EXIT_UNREACHABLE
         );
+    }
+
+    #[test]
+    fn train_order_errors_keep_retry_and_hub_exit_codes() {
+        let locked = lift(hgl_ai_gh::Error::Locked("busy".into()));
+        assert_eq!(crate::cmd::exit_code_for(&locked), 3);
+        let unreachable = lift(hgl_ai_gh::Error::Bus(hgl_ai_bus::BusError::Unreachable {
+            url: "hub".into(),
+            reason: "offline".into(),
+        }));
+        assert_eq!(crate::cmd::exit_code_for(&unreachable), 10);
     }
 
     #[test]

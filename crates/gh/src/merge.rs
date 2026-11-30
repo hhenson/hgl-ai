@@ -454,7 +454,7 @@ pub(crate) async fn approved_request<G: Gh>(
     main: &str,
     bus: Option<&hgl_ai_bus::Bus>,
     lock: Option<&crate::lock::LandLock>,
-    automatic: Option<(&crate::Settings, &str)>,
+    automatic: Option<(&crate::Settings, &str, Option<u64>)>,
 ) -> Result<(Submission, Option<u64>)> {
     let approval_id = match owner_review(gh, request).await? {
         OwnerReview::ChangesRequested => {
@@ -495,7 +495,7 @@ pub(crate) async fn approved_request<G: Gh>(
         }
     };
     confirm_target(gh, request, main, bus, lock, approval_id).await?;
-    if let Some((settings, repo)) = automatic {
+    if let Some((settings, repo, closes)) = automatic {
         let checked = crate::guard::Checked::new(gh, crate::guard::Guard::new(bus, lock));
         let eligible = async {
             if current_main(&checked, &request.full).await? != main {
@@ -507,6 +507,8 @@ pub(crate) async fn approved_request<G: Gh>(
                 repo,
                 request.number,
                 &request.head,
+                bus,
+                closes,
             )
             .await?
             .is_none();
