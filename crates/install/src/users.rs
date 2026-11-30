@@ -133,8 +133,9 @@ fn conf_list(items: &[String]) -> String {
     format!("[{}]", quoted.join(", "))
 }
 
-/// The roles with an account of their own: the access table's columns.
-pub const ACCOUNT_ROLES: [Role; 8] = [
+/// The roles with an account of their own, in access-table order. The lander
+/// inherits the seat column except for its dedicated configuration writes.
+pub const ACCOUNT_ROLES: [Role; 9] = [
     Role::Seat,
     Role::Coord,
     Role::Builder,
@@ -143,6 +144,7 @@ pub const ACCOUNT_ROLES: [Role; 8] = [
     Role::Screen,
     Role::ScreenRules,
     Role::PrecheckRules,
+    Role::Lander,
 ];
 
 /// What a role may do with a [`Target`].
@@ -190,15 +192,19 @@ pub enum Target {
     Canary(String),
 }
 
-/// One row: a target and each role's access to it, in [`ACCOUNT_ROLES`] order.
+/// One row: a target and each role's access to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub target: Target,
-    pub access: [Access; ACCOUNT_ROLES.len()],
+    pub access: [Access; ACCOUNT_ROLES.len() - 1],
+    lander: Access,
 }
 
 impl Row {
     pub fn of(&self, role: Role) -> Access {
+        if role == Role::Lander {
+            return self.lander;
+        }
         ACCOUNT_ROLES
             .iter()
             .position(|r| *r == role)
@@ -232,8 +238,12 @@ fn subj(s: String) -> Target {
     Target::Subjects(s)
 }
 
-fn row(target: Target, access: [Access; ACCOUNT_ROLES.len()]) -> Row {
-    Row { target, access }
+fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 1]) -> Row {
+    Row {
+        target,
+        lander: access[0],
+        access,
+    }
 }
 
 /// The access map of hgl-ai#141: role → reads and writes. Stream create, update, delete
@@ -744,6 +754,15 @@ mod tests {
                 "hgl.usage.>",
             ]
         );
+        let mut lander = writes(Role::Seat);
+        lander.splice(
+            0..0,
+            [
+                "$KV.HGL_BUILD.recipe.>".into(),
+                "$KV.HGL_BUILD.release.>".into(),
+            ],
+        );
+        assert_eq!(writes(Role::Lander), lander);
         let mut coord = writes(Role::Seat);
         coord.insert(4, "$KV.HGL_METRICS.>".into());
         coord.insert(5, "$KV.HGL_PRECHECK.counter.>".into());

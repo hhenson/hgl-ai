@@ -70,10 +70,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 - Stored as written (comments kept) in `HGL_BUILD/recipe.<repo>`, history 64:
   `recipe show [--rev N]`, `recipe history`. `recipes/` in this repository holds the
   first ones. A repository's recipe is a file in its own `recipes/` directory (the drafts
-  for others start in this repository's), changed by pull request. Every builder runs
-  recipes, so on the hub only the admin user writes `HGL_BUILD/recipe.*`: `hgl-ai build
-  recipe import FILE`, run as the server user. Seats and builders read recipes and keep
-  `run.*`; no seat writes recipes while seats share their host's credential (hgl-ai#16).
+  for others start in this repository's), changed by pull request. The dedicated
+  lander imports changed `recipes/<repo>.toml` from the merge commit when its
+  content is still on main. The landed note gives the active revision. Admins
+  can import explicitly with `hgl-ai build recipe import FILE`. Seats and builders
+  read recipes and keep `run.*`.
 
 - **BUILD-3 — Who writes them.** The build agent (`docs/roles.md` ROLE-8, proposed)
   proposes recipe changes as pull requests, provisions toolchains and SDKs on hosts, and

@@ -127,6 +127,8 @@ fn bounded_read_error(stderr: &[u8], stdout: &[u8]) -> Error {
     };
     if is_rate_limit_text(&stderr) || from_body() {
         Error::RateLimited(MESSAGE.into())
+    } else if http_status(&stderr) == Some(404) {
+        Error::BoundedReadNotFound
     } else {
         crate::invalid(MESSAGE)
     }
@@ -922,6 +924,16 @@ pub(crate) mod fake {
                         rules.remove(i);
                     }
                     Ok(out)
+                }
+                // Most landing scripts have no repository configuration files.
+                None if args.iter().any(|a| {
+                    a.contains("/contents/recipes/") || a.contains("/contents/release.toml?ref=")
+                }) =>
+                {
+                    Ok(Output {
+                        stderr: "gh: Not Found (HTTP 404)".into(),
+                        ..Output::default()
+                    })
                 }
                 None => Err(Error::Command {
                     args: joined,
