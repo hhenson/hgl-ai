@@ -1596,6 +1596,120 @@ async fn failed_poll_dismisses_stale_approval_before_a_diagnostic_write_fault() 
     assert_eq!(posts(&gh.gh, "reviews/9/dismissals"), 1);
 }
 
+/// A failed poll races the PR read-back. Snapshot the accepted intent before
+/// injecting the conflicting evidence or hub fault, so even an identical rewrite is visible.
+async fn assert_failed_poll_readback(kind: G, write_fault: bool) {
+    let Some((h, b, s)) = setup().await else {
+        return;
+    };
+    let mut pr = crate::testutil::json("pr-merged.json");
+    let after = match kind {
+        G::Partial => pr.to_string(),
+        G::Wait => {
+            pr["merge_commit_sha"] = serde_json::Value::Null;
+            pr.to_string()
+        }
+        G::Blocked => open(),
+        _ => unreachable!(),
+    };
+    let gh = scripted(
+        answer(true, PENDING, ""),
+        Some(r#"{"status":"failed","details":{"message":"conflict"}}"#),
+        &after,
+    );
+    let inject = bus(&h).await;
+    let (snapshot, mut before) = tokio::sync::oneshot::channel();
+    let gh = Before::new(gh, "merge-async/u-1", async move {
+        snapshot
+            .send(inject.state_get("landing.alpha.7").await.unwrap().unwrap())
+            .unwrap();
+        if write_fault {
+            fault(&inject, "sent", true).await;
+        }
+        if kind == G::Partial {
+            fault(&inject, "read", true).await;
+        } else if kind == G::Blocked {
+            store::put_latest(
+                &inject,
+                state::KEY_LANDED,
+                &format!("20260101T000000Z alpha #7 {MERGE}"),
+            )
+            .await
+            .unwrap();
+        }
+    });
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+        .await
+        .unwrap();
+    assert_eq!(l.outcome.kind(), kind, "{}", l.outcome.line);
+    assert_eq!(l.outcome.head(), HEAD);
+    assert_eq!(l.outcome.waiting_after_merge, kind == G::Wait);
+    assert_eq!(
+        l.outcome.merge_commit(),
+        (kind == G::Partial).then_some(MERGE)
+    );
+    if kind == G::Blocked {
+        assert!(
+            l.outcome.line.contains("the hub has it merged"),
+            "{}",
+            l.outcome.line
+        );
+    }
+    assert_eq!(
+        b.state_get("landing.alpha.7").await.unwrap().unwrap(),
+        before.try_recv().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn failed_poll_readback_partial_keeps_the_merge_commit() {
+    for write_fault in [true, false] {
+        assert_failed_poll_readback(G::Partial, write_fault).await;
+    }
+}
+
+#[tokio::test]
+async fn failed_poll_readback_wait_keeps_the_merge_evidence_and_intent() {
+    for write_fault in [true, false] {
+        assert_failed_poll_readback(G::Wait, write_fault).await;
+    }
+}
+
+#[tokio::test]
+async fn failed_poll_readback_blocked_keeps_the_intent_revision() {
+    assert_failed_poll_readback(G::Blocked, false).await;
+}
+
+#[tokio::test]
+async fn failed_poll_diagnostic_write_fault_keeps_the_refusal_for_another_uuid() {
+    let Some((_h, b, s)) = setup().await else {
+        return;
+    };
+    let mut earlier = Progress::intent(HEAD);
+    earlier.sent = true;
+    earlier.uuid = Some("earlier-request".into());
+    put(&b, &earlier).await;
+    let before = b.state_get("landing.alpha.7").await.unwrap();
+    fault(&b, "sent", true).await;
+
+    let gh = scripted(
+        answer(true, PENDING, ""),
+        Some(r#"{"status":"failed","details":{"message":"conflict"}}"#),
+        &open(),
+    );
+    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+        .await
+        .unwrap();
+    assert_polled_once(&gh);
+    assert_eq!(l.outcome.kind(), G::Blocked);
+    assert!(
+        l.outcome
+            .line
+            .contains("merge refused (asynchronous merge failed: conflict)")
+    );
+    assert_eq!(b.state_get("landing.alpha.7").await.unwrap(), before);
+}
+
 /// r5 at 7f7a88d, finding 13: a holder whose lease a successor took before the landed
 /// comment does not post it (the comment goes through the guard).
 #[tokio::test]

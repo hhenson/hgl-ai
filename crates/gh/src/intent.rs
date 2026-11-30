@@ -101,6 +101,8 @@ fn is_intent(r: Option<&Progress>) -> bool {
 pub enum Change {
     Keep,
     Write(Box<Progress>),
+    /// A poll diagnostic alone. The verdict does not depend on storing it.
+    Diagnostic(Box<Progress>),
     Delete,
 }
 
@@ -396,7 +398,11 @@ pub(crate) fn failed_poll(p: &Progress, res: &Merge, refused: bool) -> Change {
     p.record_failure(Some(uuid), why);
     p.retired = retire;
     p.updated_at = hgl_ai_proto::utc_now_stamp();
-    Change::Write(Box::new(p))
+    if retire {
+        Change::Write(Box::new(p))
+    } else {
+        Change::Diagnostic(Box::new(p))
+    }
 }
 
 /// Rows 2, 2a and 6, on the verdict REFUSED only (rule 9: open, nothing claimed): the
@@ -433,6 +439,12 @@ pub async fn change(bus: &Bus, lock: &LandLock, repo: &str, number: u64, c: &Cha
     match c {
         Change::Keep => Ok(()),
         Change::Write(p) => progress::write(bus, lock, repo, number, p).await,
+        Change::Diagnostic(p) => {
+            if progress::write(bus, lock, repo, number, p).await.is_err() {
+                tracing::warn!("{repo} #{number}: could not save the failed poll diagnostic");
+            }
+            Ok(())
+        }
         Change::Delete => progress::delete(bus, lock, repo, number).await,
     }
 }
@@ -838,7 +850,7 @@ mod tests {
             "the first id stays"
         );
         assert!(
-            matches!(super::refused(&was_sent, &failed, false), Change::Write(p) if !p.retired && p.uuid == was_sent.uuid && p.has_failure(Some("u-2"), "x"))
+            matches!(super::refused(&was_sent, &failed, false), Change::Diagnostic(p) if !p.retired && p.uuid == was_sent.uuid && p.has_failure(Some("u-2"), "x"))
         );
         let failed_1 = |polled| Merge::Failed {
             uuid: "u-1".into(),
@@ -864,7 +876,7 @@ mod tests {
         assert_eq!(sent(&unanswered, &accepted, false, None), Change::Keep);
         assert_eq!(sent(&unanswered, &accepted, true, None), Change::Keep);
         assert!(
-            matches!(super::refused(&unanswered, &failed, false), Change::Write(p) if !p.retired && p.uuid.is_none() && p.has_failure(Some("u-2"), "x"))
+            matches!(super::refused(&unanswered, &failed, false), Change::Diagnostic(p) if !p.retired && p.uuid.is_none() && p.has_failure(Some("u-2"), "x"))
         );
         // A recovered intent (not fresh, not sent): its id is not recorded either.
         match sent(&new, &accepted, false, None) {

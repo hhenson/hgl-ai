@@ -2199,7 +2199,7 @@ async fn merge_step<G: Gh>(
         intent::restore_failure(p, Some(uuid), why);
     }
     // Normally the read-back verdict settles the poll and retirement in one write.
-    // Keep the poll's answer if cleanup or read-back stops before that verdict.
+    // If cleanup or read-back stops early, saving just the diagnostic is best-effort.
     let save_failure = async || -> Result<()> {
         if let Some(p) = &rec {
             change(&intent::failed_poll(p, &res, false)).await?;
@@ -2269,9 +2269,8 @@ async fn merge_step<G: Gh>(
     }
     let (v, record) = landing::assess_read(bus, repo, number, head, after, put).await;
     let (v, obsolete) = intent::resolve(opts.by, v, record.as_ref(), None);
-    // A record change after the verdict that fails (fenced, refused, unacknowledged) is the
-    // error, before anything else: no caller retries GitHub over a record it could not
-    // change (r5's finding 2 on #257).
+    // A failed required transition stops the caller before it can retry GitHub over
+    // an unsettled record (r5's finding 2 on #257).
     let settle = change;
     match v {
         // Row 5: the owner records the merge.
@@ -2321,9 +2320,8 @@ async fn merge_step<G: Gh>(
                 stop.expect("matched").into_error(),
             )
         }
-        // Every other verdict keeps the intent: WAIT, BLOCKED, PARTIAL, the error.
+        // Rows 5a and 17–19 keep the intent exactly as read, including its revision.
         v => {
-            save_failure().await?;
             let left = left_of(None, opts.after, &s.wrapper);
             v.outcome_with(repo, number, head, &left)
         }
