@@ -545,22 +545,19 @@ fn apply_users(
     );
     sys.write(&conf, text.as_bytes(), token::MODE)
         .map_err(io_at(&conf))?;
-    let hub = service::unit_program(sys, Service::Hub).map(|program| service::HubProcess {
-        program,
-        conf: conf.clone(),
-    });
-    if let Some(hub) = &hub
-        && service::reload_hub(sys, hub, &env.expand(&srv.store_dir))?
+    if !sys.exists(&service::hub_unit_path(sys, srv.units)) {
+        sys.say("hub: no hub service is installed here; restart the hub to apply the new users");
+        return Ok(false);
+    }
+    if let Some(hub) = service::installed_hub(sys, srv.units, &conf)
+        && service::reload_hub(sys, &hub, &env.expand(&srv.store_dir))?
     {
         done(sys, "hub: reloaded with the new users (connections kept)");
         return Ok(true);
     }
-    if sys.exists(&service::unit_path(env, Service::Hub)) {
-        service::restart(sys, Service::Hub)?;
-        done(sys, "hub: restarted with the new users");
-        return Ok(true);
-    }
-    Ok(false)
+    service::restart_hub(sys, srv.units)?;
+    done(sys, "hub: restarted with the new users");
+    Ok(true)
 }
 
 /// `hgl-ai server user add NAME --role ROLE`: a hub user and its credential file (mode
@@ -1060,6 +1057,87 @@ mod tests {
         assert!(err.to_string().contains("requires a new key"));
     }
 
+    /// A hub run by system units (the default install): `user add` and `user remove` reload
+    /// it through the system unit's command, and when it cannot reload and this is not
+    /// root, the change is reported as not applied, never as done.
+    #[tokio::test]
+    async fn a_system_hub_reloads_or_the_change_is_reported_unapplied() {
+        for os in [Os::Linux, Os::MacOs] {
+            let d = tempfile::tempdir().unwrap();
+            let f = fake(d.path(), os);
+            let o = ServerOpts {
+                services: false,
+                brew: false,
+                units: hgl_ai_config::Units::System,
+                nats_server: Some(PathBuf::from("/usr/bin/nats-server")),
+                ..ServerOpts::default()
+            };
+            install(&f, &FakeHub::up(), &o).await.unwrap();
+            let data = f.env.home.join(".local/share/hgl-ai");
+            let conf = data.join("nats.conf");
+            let store = data.join("nats");
+            let added = user_add(&f, "a", Role::Seat, None, false).unwrap();
+            assert!(!added.hub_restarted, "{os:?}: no hub service yet");
+            assert!(f.output().contains("no hub service is installed here"));
+
+            // The system unit, as the root step of the install writes it.
+            let spec = service::Spec::hub(Path::new("/usr/bin/nats-server"), &conf, &data);
+            let unit = match os {
+                Os::Linux => service::render_systemd_system(&spec, "hgl-ai", "hgl-ai", &f.env.home),
+                Os::MacOs => service::render_launchd_daemon(&spec, "hgl-ai", &f.env.home),
+            };
+            f.system_files
+                .borrow_mut()
+                .insert(service::system_unit_path(os, Service::Hub), unit);
+            std::fs::write(crate::nats::pid_path(&store), "4242\n").unwrap();
+            f.procs.borrow_mut().insert(
+                4242,
+                crate::sys::Identity {
+                    exe: "/usr/bin/nats-server".into(),
+                    args: vec!["nats-server".into(), "-c".into(), conf.clone().into()],
+                },
+            );
+            let hup = format!("signal {} 4242", libc::SIGHUP);
+            let before = f.runs().len();
+            assert!(
+                user_add(&f, "b", Role::Seat, None, false)
+                    .unwrap()
+                    .hub_restarted
+            );
+            assert!(user_remove(&f, "a").unwrap());
+            assert_eq!(f.runs()[before..], [hup.clone(), hup], "{os:?}");
+
+            // The hub is gone (a stale pid file) and this is the server user, not root: the
+            // removal is written, and reported as not yet in force.
+            f.procs.borrow_mut().clear();
+            let err = user_remove(&f, "b").unwrap_err().to_string();
+            let restart = match os {
+                Os::Linux => "systemctl restart hgl-ai-hub.service",
+                Os::MacOs => "launchctl kickstart -k system/io.github.hhenson.hgl-ai.hub",
+            };
+            assert!(err.contains("still has its old users"), "{err}");
+            assert!(err.contains(&format!("sudo {restart}")), "{err}");
+            assert!(
+                !std::fs::read_to_string(&conf)
+                    .unwrap()
+                    .contains("# b (seat)")
+            );
+            assert_eq!(f.runs().len(), before + 2, "nothing run");
+
+            // As root, the system unit restarts.
+            f.on(|c| match c.program.as_str() {
+                "id" => Output::success("0\n"),
+                _ => Output::success(""),
+            });
+            assert!(
+                user_add(&f, "c", Role::Seat, None, false)
+                    .unwrap()
+                    .hub_restarted
+            );
+            assert_eq!(f.runs().last().unwrap(), restart, "{os:?}");
+        }
+    }
+
     #[tokio::test]
     async fn users_are_added_and_removed() {
         let d = tempfile::tempdir().unwrap();
@@ -1089,7 +1167,10 @@ mod tests {
         f.procs.borrow_mut().insert(
             4242,
             crate::sys::Identity {
-                exe: service::unit_program(&f, Service::Hub).unwrap(),
+                exe: service::unit_command(&f, &service::unit_path(&f.env, Service::Hub)).unwrap()
+                    [0]
+                .clone()
+                .into(),
                 args: vec!["nats-server".into(), "-c".into(), conf.into()],
             },
         );

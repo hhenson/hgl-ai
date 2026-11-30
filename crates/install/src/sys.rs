@@ -791,6 +791,9 @@ pub(crate) mod fake {
         pub readable: RefCell<std::collections::BTreeSet<PathBuf>>,
         /// The answers to `read_secret`, in order; none left is no terminal.
         pub secrets: RefCell<std::collections::VecDeque<String>>,
+        /// Files outside the root at fixed system paths (`/etc/systemd/system/...`), read
+        /// by `read` and `exists`.
+        pub system_files: RefCell<BTreeMap<PathBuf, String>>,
         /// `signal_checked`: the running processes. A signal is recorded as the `run`
         /// line `signal SIG PID`.
         pub procs: RefCell<BTreeMap<u32, Identity>>,
@@ -813,6 +816,7 @@ pub(crate) mod fake {
                 readable: RefCell::new(std::collections::BTreeSet::new()),
                 secrets: RefCell::new(std::collections::VecDeque::new()),
                 procs: RefCell::new(BTreeMap::new()),
+                system_files: RefCell::new(BTreeMap::new()),
             }
         }
         pub fn tool(&self, name: &str) -> PathBuf {
@@ -857,11 +861,14 @@ pub(crate) mod fake {
             self.said.borrow_mut().push(line.to_string());
         }
         fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
+            if let Some(text) = self.system_files.borrow().get(p) {
+                return Ok(text.clone().into_bytes());
+            }
             self.guard(p);
             std::fs::read(p)
         }
         fn exists(&self, p: &Path) -> bool {
-            p.starts_with(&self.root) && p.exists()
+            self.system_files.borrow().contains_key(p) || (p.starts_with(&self.root) && p.exists())
         }
         fn mode(&self, p: &Path) -> io::Result<u32> {
             self.guard(p);
