@@ -10,6 +10,35 @@ import { age, relative, stampMs, when } from "./parse";
 import type { Store } from "./store";
 import type { Column, TableDef } from "./tables";
 
+import {
+  CellStyleModule,
+  ClientSideRowModelApiModule,
+  ClientSideRowModelModule,
+  HighlightChangesModule,
+  ModuleRegistry,
+  NumberFilterModule,
+  RenderApiModule,
+  RowAutoHeightModule,
+  RowStyleModule,
+  TextFilterModule,
+  TooltipModule,
+} from "ag-grid-community";
+// Only what the page uses: client-side rows and their transactions, text and number
+// filters, the highlight of a changed value, wrapped rows, cell and row classes, tooltips,
+// and refreshing cells (times shown from now).
+ModuleRegistry.registerModules([
+  RenderApiModule,
+  RowStyleModule,
+  TooltipModule,
+  ClientSideRowModelModule,
+  ClientSideRowModelApiModule,
+  TextFilterModule,
+  NumberFilterModule,
+  HighlightChangesModule,
+  RowAutoHeightModule,
+  CellStyleModule,
+]);
+
 /** A stamp as the page shows it: from now, `12m ago`; the stamp itself otherwise. */
 export function fromNow(v: unknown, now: number): string {
   const ms = stampMs(String(v));

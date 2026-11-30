@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { useEffect } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { getReports } from "./api";
@@ -21,17 +22,27 @@ function githubUrl(value: string): string | undefined {
   return undefined;
 }
 
+export function OwnerMarkdown({ children }: { children: string }) {
+  return (
+    <Markdown remarkPlugins={[remarkGfm]} allowedElements={elements} components={cells} unwrapDisallowed urlTransform={githubUrl}>
+      {children}
+    </Markdown>
+  );
+}
+
 export function StatusReports() {
   const reports = useQuery({ queryKey: ["reports"], queryFn: getReports, refetchInterval: 60_000 });
+  useEffect(() => {
+    const id = window.location.hash.slice(1);
+    if (reports.data && /^status-\d+$/.test(id)) document.getElementById(id)?.scrollIntoView();
+  }, [reports.data]);
   if (reports.isError) return <p role="alert">Could not read the status reports.</p>;
   if (!reports.data) return <p role="status">Loading status reports…</p>;
   if (!reports.data.length) return <p>No status report in the last 30 days.</p>;
   return reports.data.map(({ seq, sender, at, body }) => (
     <article key={seq} id={`status-${seq}`} className="report">
       <h2>{at ? <time dateTime={at}>{when(at)}</time> : "Unknown time"} from {sender}</h2>
-      <Markdown remarkPlugins={[remarkGfm]} allowedElements={elements} components={cells} unwrapDisallowed urlTransform={githubUrl}>
-        {body}
-      </Markdown>
+      <OwnerMarkdown>{body}</OwnerMarkdown>
     </article>
   ));
 }

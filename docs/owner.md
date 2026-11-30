@@ -59,7 +59,7 @@ GitHub stays the record (PROTO-1).
   - Sessions: random ids in HMAC-signed cookies (HttpOnly, Secure, SameSite=Strict),
     `session_ttl` (7 d), kept on the hub in `HGL_CONSOLE` (only the console's user reads
     or writes it; a session is keyed by the SHA-256 of its id), so a restart signs no
-    one out. A form post needs the console's `Origin` and the session's CSRF token.
+    one out. Owner posts need the console's `Origin` and the session's CSRF token.
   - A user is keyed by email: `{ email, handle, github, apple, google }`. Google signs
     in by its verified email and Apple by the email in its `id_token` (a private relay
     address needs `apple`); both default to `email`. GitHub signs in by `github` (a
@@ -149,8 +149,14 @@ On the hub, `hgl-ai doctor` shows the latest check. The check does not pull or a
 
 ## 3. Telemetry
 
-`/telemetry`, a page of its own (React, TypeScript, AG Grid; docs/design.md §1) that
-reads the hub itself: it watches the telemetry buckets over the hub's WebSocket
+The signed-in SPA serves status at `/`, questions at `/questions`, conversations at
+`/conversations` and individual threads at `/t/<id>`. It reads reports, decisions and
+threads through the console's JSON API. Starting a conversation, answering, messaging
+and closing send JSON with the session's CSRF token. The console publishes the event
+under the signed-in owner's identity.
+
+The telemetry page (`/telemetry`, React, TypeScript and AG Grid) reads the hub itself:
+it watches the telemetry buckets over the hub's WebSocket
 listener, at `<console url>/nats` on the console's own origin, as the hub user
 `viewer`. `viewer` reads five buckets, `HGL_HOSTS`, `HGL_STATE` (only the keys the page
 shows), `HGL_METRICS`, `HGL_BUILD` and `HGL_USAGE`, and nothing else (not `HGL_TREES`:
@@ -172,6 +178,7 @@ is the URL fragment (`/telemetry#prs`):
 | Queue | claimable issues in the order work is handed out (`codex-priority`, then `queue_priority`, then oldest), with the titles `backlog` stores (every repository's, private ones too, until hgl-ai#173) | `HGL_STATE/backlog` |
 | Backlog | open issues per repository and label as bars; open, opened, closed and net per day (burndown, 14 days) | `HGL_STATE/backlog`, `HGL_METRICS` |
 | Landings | the newest 50 well-formed lines of `[github] repos`; the merge commit on a row's detail | `HGL_STATE/landed.log` |
+| Conversations | Recent conversation threads, including Slack design threads, with links to reply | Authenticated `GET /api/conversations?kind=conversation` |
 | Status reports | Recent reports with formatted Markdown | Authenticated `GET /api/reports` |
 | Fleet | `mode`, `hold`, stale trees, open questions by priority | `HGL_STATE`, `GET /api/session` |
 | Builds | the newest 40 runs; live builders: platform, executor, state, reachable, slots and busy, free disk, toolchains | `HGL_BUILD/run.*`, `HGL_HOSTS/builder.*` |

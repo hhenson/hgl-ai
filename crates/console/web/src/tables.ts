@@ -201,6 +201,7 @@ export const TABS: Tab[] = [
   { id: "prs", label: "Pull requests", tables: [PRS], count: true },
   { id: "queue", label: "Queue", tables: [QUEUE], count: true },
   { id: "backlog", label: "Backlog", tables: [LABELS, BURNDOWN], chart: "backlog" },
+  { id: "conversations", label: "Conversations", tables: [] },
   { id: "reports", label: "Status reports", tables: [] },
   { id: "landings", label: "Landings", tables: [LANDINGS] },
   { id: "fleet", label: "Fleet", tables: [FLEET] },

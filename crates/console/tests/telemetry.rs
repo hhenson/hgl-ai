@@ -60,7 +60,15 @@ async fn the_page_and_its_files_are_the_consoles_own() {
     let r = anon.get("/telemetry").await;
     assert_eq!(r.status(), 303);
     assert_eq!(header(&r, "location"), "/signin");
-    for p in ["/api/session", "/api/viewer", "/api/reports"] {
+    for p in [
+        "/api/session",
+        "/api/viewer",
+        "/api/reports",
+        "/api/decisions",
+        "/api/questions",
+        "/api/conversations",
+        "/api/threads/c-00000001",
+    ] {
         let r = anon.get(p).await;
         assert_eq!(r.status(), 401, "{p}");
         let v: Value = r.json().await.unwrap();
@@ -74,6 +82,18 @@ async fn the_page_and_its_files_are_the_consoles_own() {
     assert_eq!(header(&page, "content-type"), "text/html; charset=utf-8");
     assert_eq!(header(&page, "cache-control"), "no-store");
     let html = page.text().await.unwrap();
+    for route in [
+        "/",
+        "/questions",
+        "/conversations?q=design",
+        "/t/c-00000001",
+    ] {
+        assert_eq!(anon.get(route).await.status(), 303);
+        assert_eq!(b.get(route).await.text().await.unwrap(), html, "{route}");
+    }
+    for file in ["/app/passkey.js", "/app/signin.css"] {
+        assert_eq!(anon.get(file).await.status(), 200);
+    }
     // Only files of its own: no inline script or style, no other origin.
     assert!(
         !html.contains("<style") && !html.contains(" style="),

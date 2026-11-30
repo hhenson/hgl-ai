@@ -1,4 +1,4 @@
-//! Authenticated session, viewer credential and status reports for the telemetry page.
+//! Authenticated session, viewer credential and status reports for the console SPA.
 
 use std::sync::Arc;
 
@@ -14,26 +14,45 @@ use crate::App;
 
 type AppState = State<Arc<App>>;
 
-fn error(status: StatusCode, text: &str) -> Response {
+pub(super) fn error(status: StatusCode, text: &str) -> Response {
     (status, Json(json!({ "error": text }))).into_response()
 }
 
 #[allow(clippy::result_large_err)]
-fn session(app: &App, h: &HeaderMap) -> Result<crate::Session, Response> {
+pub(super) fn session(app: &App, h: &HeaderMap) -> Result<crate::Session, Response> {
     let cookies = h.get(header::COOKIE).and_then(|v| v.to_str().ok());
     app.auth
         .session(cookies)
         .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "not signed in"))
 }
 
+#[derive(serde::Deserialize)]
+pub struct CsrfForm {
+    #[serde(default)]
+    pub(super) csrf: String,
+}
+
+#[allow(clippy::result_large_err)]
+pub(super) fn poster(app: &App, h: &HeaderMap, token: &str) -> Result<crate::Session, Response> {
+    let s = session(app, h)?;
+    if !crate::pages::same_origin(app, h) || token.is_empty() || token != s.csrf {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "Invalid origin or session token. Reload the page.",
+        ));
+    }
+    Ok(s)
+}
+
 #[derive(Serialize)]
 pub struct SessionOut {
     /// The user's handle, never the email.
     pub user: String,
-    /// For the page's POSTs (sign-out, and later answers).
+    /// For owner actions and sign-out.
     pub csrf: String,
     /// Open questions by priority (`p1`, `p2`, `p3`); absent while the hub is away.
     pub open_questions: Option<std::collections::BTreeMap<String, usize>>,
+    pub notification_warning: Option<String>,
     /// `[limits] stale_after`: a worktree older than this is stale.
     pub stale_after_secs: u64,
     /// How long a host or builder record lives without a heartbeat. Its expiry sends a
@@ -72,6 +91,8 @@ pub async fn session_info(State(app): AppState, h: HeaderMap) -> Response {
         user: app.auth.handle_only(&s.user),
         csrf: s.csrf,
         open_questions,
+        notification_warning: crate::service::undelivered(&app)
+            .map(|s| hgl_ai_proto::redact::single_line(&s, 2048)),
         stale_after_secs: app.cfg.stale_after().as_secs(),
         hosts_ttl_secs: hgl_ai_bus::HOSTS_TTL.as_secs(),
         github_owner: app.cfg.github.owner.clone(),
