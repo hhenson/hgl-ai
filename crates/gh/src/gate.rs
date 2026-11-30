@@ -2125,18 +2125,20 @@ async fn merge_step<G: Gh>(
     change(&begun.change).await?;
     let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
     let target = exec::MergeRequest::new(&s.full(repo), number, head)?;
-    let (asked, approval_id) = match merge::approved_request(gh, &target, main, bus, lock).await {
-        Ok(a) => a,
-        // Stopped before it was sent: a fresh intent has no request in, and goes; one found
-        // there is kept as it was.
-        Err(Error::Held { until, .. }) => {
-            if begun.fresh {
-                change(&Change::Delete).await?;
+    let (submission, approval_id) =
+        match merge::approved_request(gh, &target, main, bus, lock).await {
+            Ok(a) => a,
+            // Stopped before it was sent: a fresh intent has no request in, and goes; one found
+            // there is kept as it was.
+            Err(Error::Held { until, .. }) => {
+                if begun.fresh {
+                    change(&Change::Delete).await?;
+                }
+                return held(&until);
             }
-            return held(&until);
-        }
-        Err(e) => return Err(e),
-    };
+            Err(e) => return Err(e),
+        };
+    let merge::Submission { asked, mut failure } = submission;
     let first = match &asked {
         merge::Asked::Done(m) => m.clone(),
         merge::Asked::Accepted { uuid, .. } => Merge::Pending {
@@ -2150,7 +2152,7 @@ async fn merge_step<G: Gh>(
     // records what GitHub answered. A failure to write it after GitHub reported the merge is
     // PARTIAL (rule 0a): the merge is evidenced.
     if let Some(p) = rec.as_mut() {
-        let c = intent::sent(p, &first, begun.fresh);
+        let c = intent::sent(p, &first, begun.fresh, failure.as_mut());
         if c != Change::Keep {
             match change(&c).await {
                 Ok(()) => {}
@@ -2167,7 +2169,7 @@ async fn merge_step<G: Gh>(
             }
         }
     }
-    let res = match asked {
+    let mut res = match asked {
         merge::Asked::Done(m) => m,
         merge::Asked::Accepted { uuid, last } => {
             let schedule = merge::PollSchedule::Until {
@@ -2181,16 +2183,30 @@ async fn merge_step<G: Gh>(
             merge::poll_on(gh, bus, &s.full(repo), number, &uuid, last, schedule).await
         }
     };
-    if !matches!(res, Merge::Held { .. }) {
-        merge::retire_stale_approval(gh, &target, lock, approval_id, &res).await?;
-    }
-    // A hold before a poll: a failed read, the merge not evidenced (rule 0b): HOLD.
     if let Merge::Held { until, .. } = &res {
         return held(until);
     }
+    let approval = merge::retire_stale_approval(gh, &target, lock, approval_id, &res).await;
+    if let Merge::Failed { why, uuid, .. } = &mut res
+        && let Some(p) = &rec
+    {
+        intent::restore_failure(p, Some(uuid), why);
+    }
+    // Normally the read-back verdict settles the poll and retirement in one write.
+    // If cleanup or read-back stops early, saving just the diagnostic is best-effort.
+    let save_failure = async || -> Result<()> {
+        if let Some(p) = &rec {
+            change(&intent::failed_poll(p, &res, false)).await?;
+        }
+        Ok(())
+    };
+    if let Err(e) = approval {
+        save_failure().await?;
+        return Err(e);
+    }
     let (put, stop) = match &res {
         Merge::Merged { .. } => (Put::ReportedMerged, None),
-        Merge::Pending { stop, .. } => (Put::Accepted, stop.clone()),
+        Merge::Pending { stop, .. } => (Put::Accepted(failure), stop.clone()),
         Merge::Held { .. } => unreachable!("returned above"),
         Merge::NoAnswer { why, stop } => {
             eprintln!("{repo} #{number}: the merge request got no answer ({why})");
@@ -2214,7 +2230,10 @@ async fn merge_step<G: Gh>(
     };
     let after = match read_back(gh, s, bus, repo, number, reported).await {
         Err(e) if reported => return evidenced(None, e),
-        Err(Error::Held { until, .. }) => return held(&until),
+        Err(Error::Held { until, .. }) => {
+            save_failure().await?;
+            return held(&until);
+        }
         after => after,
     };
     let shown = after
@@ -2244,9 +2263,8 @@ async fn merge_step<G: Gh>(
     }
     let (v, record) = landing::assess_read(bus, repo, number, head, after, put).await;
     let (v, obsolete) = intent::resolve(opts.by, v, record.as_ref(), None);
-    // A record change after the verdict that fails (fenced, refused, unacknowledged) is the
-    // error, before anything else: no caller retries GitHub over a record it could not
-    // change (r5's finding 2 on #257).
+    // A failed required transition stops the caller before it can retry GitHub over
+    // an unsettled record (r5's finding 2 on #257).
     let settle = change;
     match v {
         // Row 5: the owner records the merge.
@@ -2296,7 +2314,7 @@ async fn merge_step<G: Gh>(
                 stop.expect("matched").into_error(),
             )
         }
-        // Every other verdict keeps the intent: WAIT, BLOCKED, PARTIAL, the error.
+        // Rows 5a and 17–19 keep the intent exactly as read, including its revision.
         v => {
             let left = left_of(None, opts.after, &s.wrapper);
             v.outcome_with(repo, number, head, &left)
@@ -4282,7 +4300,10 @@ mod tests {
         );
         let (o, _) = run(gh, None).await;
         assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
-        assert!(o.line.contains("merge refused (asynchronous merge failed)"));
+        assert!(
+            o.line
+                .contains("merge refused (asynchronous merge failed: conflict)")
+        );
         // A success saying failed with no id (r5 on #241, finding 8): no refusal; WAIT.
         let gh = fake_with(
             FakeGh::default().on(
@@ -4293,6 +4314,7 @@ mod tests {
         );
         let (o, _) = run(gh, None).await;
         assert_eq!(o.kind, Kind::Wait, "{}", o.line);
+        assert!(o.line.contains("asynchronous merge failed: conflict"));
     }
 
     #[tokio::test]

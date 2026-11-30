@@ -24,6 +24,13 @@ pub const NOTES: &str = "notes";
 pub const COMMENT: &str = "comment";
 pub const PINS: &str = "pins";
 
+/// A diagnostic for one request. Its UUID can differ from the intent's first UUID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestFailure {
+    pub uuid: Option<String>,
+    pub why: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Progress {
     /// The head the merge is (or was) for.
@@ -46,6 +53,11 @@ pub struct Progress {
     /// The id GitHub gave the accepted request, to poll.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<RequestFailure>,
+    /// The recorded request failed and read-back confirmed refusal (intent row 6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retired: bool,
     /// The pull request's branch when the intent was written: a scan of records tells a
     /// pin landing from another without a GitHub read (row 16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +93,8 @@ impl Progress {
             by,
             sent: false,
             uuid: None,
+            last_failure: None,
+            retired: false,
             branch: None,
             pins: false,
             notes_at: None,
@@ -94,6 +108,19 @@ impl Progress {
     #[cfg(test)]
     pub(crate) fn intent(head: &str) -> Progress {
         Progress::intent_by(head, Lander::Controller)
+    }
+
+    pub(super) fn has_failure(&self, uuid: Option<&str>, why: &str) -> bool {
+        self.last_failure
+            .as_ref()
+            .is_some_and(|f| f.uuid.as_deref() == uuid && f.why == why)
+    }
+
+    pub(super) fn record_failure(&mut self, uuid: Option<&str>, why: &str) {
+        self.last_failure = Some(RequestFailure {
+            uuid: uuid.map(str::to_owned),
+            why: why.to_owned(),
+        });
     }
 
     /// The record of a merge GitHub showed as intended, the landing `by`'s.
@@ -165,8 +192,18 @@ pub async fn read(bus: &Bus, repo: &str, pr: u64) -> Result<Option<Progress>> {
         }
         Err(e) => return Err(e.into()),
     };
-    match serde_json::from_str(&e.value) {
-        Ok(p) => Ok(Some(p)),
+    match serde_json::from_str::<Progress>(&e.value) {
+        Ok(p) if !p.retired => Ok(Some(p)),
+        Ok(p)
+            if hgl_ai_proto::check_head(&p.head).is_ok()
+                && p.merge().is_none()
+                && p.sent
+                && p.uuid.is_some()
+                && p.last_failure.as_ref().is_some_and(|f| f.uuid == p.uuid) =>
+        {
+            Ok(None)
+        }
+        Ok(_) => Ok(Some(Progress::default())), // malformed retirement: row 17
         Err(err) => {
             // Unreadable: a record with no head, never evidence and never deleted by a
             // tool (the intent's row 17): the verdict is BLOCKED.
@@ -179,11 +216,9 @@ pub async fn read(bus: &Bus, repo: &str, pr: u64) -> Result<Option<Progress>> {
     }
 }
 
-/// Whether any landing record exists for `repo` #`pr`: an intent, a merged record, or one
-/// that cannot be read, its bytes UTF-8 or not ([`Bus::state_exists`], not decoded). Reads
-/// that key only and changes nothing; only a store failure is `Err`.
+/// Retired failure diagnostics are the only stored records that do not count as active.
 pub async fn record_exists(bus: &Bus, repo: &str, pr: u64) -> Result<bool> {
-    Ok(bus.state_exists(&key(repo, pr)).await?)
+    Ok(read(bus, repo, pr).await?.is_some())
 }
 
 /// Write the record, fenced by the landing lock ([`LandLock::record_write`]): refused once

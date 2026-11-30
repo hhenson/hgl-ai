@@ -170,10 +170,9 @@ async fn accepted_then_a_refused_retry_keeps_the_intent() {
     lands_once(&b, &s, Lander::Controller).await;
 }
 
-/// Rows 2 and 6: a refusal of a new intent's request deletes it; so does the failure of
-/// the request GitHub accepted, `sent` or not.
+/// A refused new request is deleted. Its confirmed failed poll leaves a diagnostic.
 #[tokio::test]
-async fn a_refused_or_failed_request_deletes_the_intent() {
+async fn failed_request_retires_the_intent_with_its_reason() {
     let Some((_h, b, s)) = setup().await else {
         return;
     };
@@ -187,7 +186,7 @@ async fn a_refused_or_failed_request_deletes_the_intent() {
         .unwrap();
     assert_eq!(l.outcome.kind(), G::Blocked, "{}", l.outcome.line);
     assert!(record(&b).await.is_none(), "row 2");
-    // Row 6: a fresh intent whose request GitHub accepted, then failed: deleted.
+    // Row 6: a fresh intent whose request GitHub accepted, then failed: retired.
     let failed = "{\"status\":\"failed\",\"details\":{\"message\":\"Merge conflict\"}}";
     let gh = scripted(answer(true, PENDING, ""), Some(failed), &open());
     let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
@@ -195,11 +194,33 @@ async fn a_refused_or_failed_request_deletes_the_intent() {
         .unwrap();
     assert_eq!(l.outcome.kind(), G::Blocked, "{}", l.outcome.line);
     assert!(
-        l.outcome.line.contains("asynchronous merge failed"),
+        l.outcome
+            .line
+            .contains("asynchronous merge failed: Merge conflict"),
         "{}",
         l.outcome.line
     );
     assert!(record(&b).await.is_none(), "row 6");
+    let raw = b.state_get("landing.alpha.7").await.unwrap().unwrap().value;
+    let retired: Progress = serde_json::from_str(&raw).unwrap();
+    assert!(retired.retired);
+    assert_eq!(retired.head, HEAD);
+    let failure = retired.last_failure.unwrap();
+    assert_eq!(failure.uuid.as_deref(), Some("u-1"));
+    assert_eq!(failure.why, "asynchronous merge failed: Merge conflict");
+    assert!(
+        !crate::progress::record_exists(&b, "alpha", 7)
+            .await
+            .unwrap()
+    );
+    // A new attempt over the retired record starts fresh and a 4xx cleans it up.
+    let gh = scripted(answer(false, "", "gh: refused (HTTP 405)"), None, &open());
+    let retry = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+        .await
+        .unwrap();
+    assert_eq!(retry.outcome.kind(), G::Blocked);
+    assert_eq!(posts(&gh, "merge-async"), 1);
+    assert!(b.state_get("landing.alpha.7").await.unwrap().is_none());
     // An intent sent with no id (an earlier request got no answer): a later request's
     // failure says nothing about that one; kept (r5 on #241, round 2, finding 2).
     let mut sent = Progress::intent(HEAD);
@@ -210,7 +231,10 @@ async fn a_refused_or_failed_request_deletes_the_intent() {
         .await
         .unwrap();
     assert_eq!(l.outcome.kind(), G::Blocked, "{}", l.outcome.line);
-    assert_eq!(record(&b).await, Some(sent), "kept as it was");
+    let kept = record(&b).await.unwrap();
+    assert!(kept.sent && !kept.retired);
+    assert_eq!(kept.uuid, sent.uuid);
+    assert_eq!(kept.last_failure.unwrap(), failure);
 }
 
 /// Row 8: an intent nothing can merge from goes, whoever lands; one the hub's claims
@@ -530,6 +554,13 @@ async fn record_exists_reports_any_landing_record() {
         .await
         .unwrap();
     assert!(!exists(7).await.unwrap(), "another pull request's");
+    let mut malformed = Progress::intent(HEAD);
+    malformed.retired = true;
+    put(&b, &malformed).await;
+    assert!(
+        exists(7).await.unwrap(),
+        "unconfirmed retirement stays unreadable"
+    );
     put(&b, &Progress::intent(HEAD)).await;
     let rev = b
         .state_get(&crate::progress::key("alpha", 7))
