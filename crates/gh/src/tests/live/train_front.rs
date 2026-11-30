@@ -359,12 +359,30 @@ async fn front_polls_queued_merges_and_retires_the_intent() {
         .unwrap();
     let poll = "pulls/7/merge-async/u-1";
     let queued = r#"{"status":"queued","details":{"uuid":"u-1"}}"#;
-    for (reply, expected) in [
-        (r#"{"status":"failed"}"#, GateKind::Blocked),
-        (MERGED_ASYNC, GateKind::Merged),
+    let failed_poll = r#"{"status":"failed","details":{"message":"Merge conflict"}}"#;
+    let failed_put = r#"{"status":"failed","details":{"uuid":"u-1","reason_code":"REVIEW_REQUIRED","message":"Review required"}}"#;
+    let put_reason = "asynchronous merge failed [REVIEW_REQUIRED]: Review required";
+    for (put, reply, ticks, expected, reason) in [
+        (
+            queued,
+            failed_poll,
+            1,
+            GateKind::Blocked,
+            Some("asynchronous merge failed: Merge conflict"),
+        ),
+        // The initial response carries the reason. A fresh helper receives only a bare failure.
+        (failed_put, "", 0, GateKind::Wait, Some(put_reason)),
+        (
+            queued,
+            r#"{"status":"failed"}"#,
+            1,
+            GateKind::Blocked,
+            Some(put_reason),
+        ),
+        (queued, MERGED_ASYNC, 1, GateKind::Merged, None),
     ] {
         let mut gh = FakeGh::default()
-            .on("merge-async --input", queued)
+            .on("merge-async --input", put)
             .on(poll, reply)
             .on("-X POST", "{}");
         let readback = if expected == GateKind::Merged {
@@ -378,13 +396,29 @@ async fn front_polls_queued_merges_and_retires_the_intent() {
         };
         let gh = github(gh, readback);
         let result = crate::merge::POLL_TICKS
-            .scope((0..1).into(), land_front(&gh, &s, &b, &target))
+            .scope((0..ticks).into(), land_front(&gh, &s, &b, &target))
             .await
             .unwrap();
-        assert_eq!(gh.calls().iter().filter(|c| c.ends_with(poll)).count(), 1);
+        assert_eq!(
+            gh.calls().iter().filter(|c| c.ends_with(poll)).count(),
+            ticks
+        );
         assert_eq!(posts(&gh, "merge-async"), 1);
         assert_eq!(result, expected);
-        assert!(!crate::intent::record_exists(&b, "alpha", 7).await.unwrap());
+        assert_eq!(
+            crate::intent::record_exists(&b, "alpha", 7).await.unwrap(),
+            expected == GateKind::Wait
+        );
+        if let Some(reason) = reason {
+            let raw = b.state_get("landing.alpha.7").await.unwrap().unwrap().value;
+            let intent: crate::progress::Progress = serde_json::from_str(&raw).unwrap();
+            assert_eq!(intent.by, crate::intent::Lander::Coordinator);
+            assert_eq!(intent.head, head);
+            assert_eq!(intent.retired, expected == GateKind::Blocked);
+            let failure = intent.last_failure.unwrap();
+            assert_eq!(failure.uuid.as_deref(), Some("u-1"));
+            assert_eq!(failure.why, reason);
+        }
         let cars = train::read(&b, "alpha").await.unwrap().train.cars;
         if expected == GateKind::Merged {
             assert!(cars.is_empty());
