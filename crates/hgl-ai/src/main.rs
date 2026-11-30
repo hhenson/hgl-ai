@@ -161,7 +161,29 @@ fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::Cli;
-    use clap::{Parser, error::ErrorKind};
+    use clap::{CommandFactory, Parser, error::ErrorKind};
+    use hgl_ai_proto::Role;
+
+    fn help(group: &str, command: &str) -> String {
+        let mut cli = Cli::command();
+        let group = cli.find_subcommand_mut(group).unwrap();
+        let command = group.find_subcommand_mut(command).unwrap();
+        command.render_long_help().to_string()
+    }
+
+    #[test]
+    fn help_names_accepted_values() {
+        let roles: Vec<&str> = Role::ALL.iter().map(|r| r.as_str()).collect();
+        let (last, rest) = roles.split_last().unwrap();
+        let seat = help("seat", "add");
+        assert!(
+            seat.contains(&format!("{} or {last}", rest.join(", "))),
+            "{seat}"
+        );
+        let server = help("server", "install");
+        assert!(server.contains("--console-user <EMAIL=HANDLE>"), "{server}");
+        assert!(server.contains("bare EMAIL"), "{server}");
+    }
 
     #[test]
     fn verdict_text_arguments() {

@@ -381,7 +381,7 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
         } else {
             sys.say(
                 "console: not installed: no [console] in the configuration; rerun with \
-                 --console-url https://<stable name> --console-user <login> (docs/install.md)",
+                 --console-url https://<stable name> --console-user \"<email>=<handle>\" (docs/install.md)",
             );
         }
     }
@@ -902,6 +902,7 @@ mod tests {
         assert!(out.contains("hgl-ai client install --hub nats://192.0.2.10:4222 --token-file ~/.config/hgl-ai/hub.token --host hub"));
         assert!(out.contains("hgl-ai server user add <label> --role seat"));
         assert!(out.contains("console: not installed"));
+        assert!(out.contains("--console-user \"<email>=<handle>\""));
 
         // Reinstall keeps every key.
         install(&f, &hub, &ServerOpts::default()).await.unwrap();
