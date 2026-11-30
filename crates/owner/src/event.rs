@@ -165,6 +165,8 @@ pub enum Body {
         body: String,
     },
     Start {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seat: Option<Seat>,
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         issue: Option<String>,
@@ -332,7 +334,7 @@ pub fn validate_event(subject: &str, ev: &Event) -> Result<(), Refused> {
 }
 
 /// Fold `ev`, published on `subject` and stored at `seq`, into `rec` (absent before
-/// the thread's first event). `controller` is the seat conversations talk to. Returns the
+/// the thread's first event). `controller` is the default conversation seat. Returns the
 /// new record and its effects, or why the event is refused. Pure: no I/O.
 pub fn fold(
     rec: Option<&Thread>,
@@ -383,7 +385,16 @@ pub fn fold(
                     cut: false,
                 }
             }
-            Body::Start { title, issue, body } => {
+            Body::Start {
+                seat,
+                title,
+                issue,
+                body,
+            } => {
+                let seat = seat.as_ref().unwrap_or(controller);
+                if seat != controller && seat.as_str() != "architect" {
+                    return Err(refuse("conversations address the controller or architect"));
+                }
                 if !ev.id.starts_with("c-") {
                     return Err(refuse("a conversation's id starts with c-"));
                 }
@@ -397,7 +408,7 @@ pub fn fold(
                     issue: issue.clone(),
                     priority: None,
                     state: ThreadState::Open,
-                    seat: controller.to_string(),
+                    seat: seat.to_string(),
                     created_at: ev.at.clone(),
                     updated_at: ev.at.clone(),
                     context: String::new(),
@@ -418,7 +429,7 @@ pub fn fold(
                 };
                 fx.add_note(owner_note(
                     &t,
-                    controller,
+                    seat,
                     Kind::Note,
                     ev,
                     format!(
@@ -566,12 +577,7 @@ pub fn fold(
                 at: ev.at.clone(),
                 body: body.clone(),
             });
-            let to = match t.kind {
-                ThreadKind::Conversation => controller.clone(),
-                ThreadKind::Question => {
-                    Seat::new(t.seat.clone()).map_err(|e| refuse(e.to_string()))?
-                }
-            };
+            let to = Seat::new(t.seat.clone()).map_err(|e| refuse(e.to_string()))?;
             fx.add_note(owner_note(
                 &t,
                 &to,
@@ -779,6 +785,7 @@ mod tests {
         let start = owner(
             "c-00000001",
             Body::Start {
+                seat: None,
                 title: "Release timing".into(),
                 issue: None,
                 body: "Can we tag this week?".into(),
@@ -844,6 +851,7 @@ mod tests {
         let mut plain = owner(
             "c-00000003",
             Body::Start {
+                seat: None,
                 title: "t".into(),
                 issue: None,
                 body: "b".into(),
@@ -861,6 +869,7 @@ mod tests {
         let mut bad = owner(
             "c-00000004",
             Body::Start {
+                seat: None,
                 title: "t".into(),
                 issue: None,
                 body: "b".into(),

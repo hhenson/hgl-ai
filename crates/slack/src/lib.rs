@@ -77,6 +77,7 @@ struct Incoming {
 }
 
 struct Reply {
+    channel: String,
     parent: String,
     ts: String,
     at: DateTime<Utc>,
@@ -94,10 +95,65 @@ fn owner_reply(env: &Envelope, cfg: &Slack, bot: &Bot) -> Option<Reply> {
     let at = slack_timestamp(&ts)?;
     let text = msg.text?;
     (at > root && valid_text(&text)).then_some(Reply {
+        channel: msg.channel?,
         parent,
         ts,
         at,
         text,
+    })
+}
+
+struct Topic {
+    channel: String,
+    ts: String,
+    at: DateTime<Utc>,
+    body: Body,
+}
+
+fn conversation_id(team: &str, channel: &str, ts: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let hash = Sha256::digest(format!("{team}:{channel}:{ts}"));
+    format!("c-{}", hex::encode(&hash[..4]))
+}
+
+fn owner_topic(envelope: &Envelope, cfg: &Slack, bot: &Bot) -> Option<Topic> {
+    let msg = owner_message(envelope, cfg, bot).filter(|msg| {
+        msg.kind == "app_mention"
+            && msg.thread_ts.is_none()
+            && msg
+                .channel_type
+                .as_deref()
+                .is_none_or(|kind| kind == "group")
+    })?;
+    let ts = msg.ts?;
+    let at = slack_timestamp(&ts)?;
+    let mention = format!("<@{}>", bot.user_id);
+    let text = msg
+        .text
+        .as_deref()
+        .and_then(|text| text.trim().strip_prefix(&mention))
+        .map(str::trim)
+        .filter(|text| valid_text(text))?;
+    let (title, body) = text.split_once('\n').unwrap_or((text, text));
+    if title.trim().is_empty() || title.trim().len() > 200 || body.trim().is_empty() {
+        return None;
+    }
+    let channel = msg.channel?;
+    let seat = if cfg.design_channel.as_ref() == Some(&channel) {
+        Some(Seat::new("architect").expect("valid seat"))
+    } else {
+        None
+    };
+    Some(Topic {
+        channel,
+        ts,
+        at,
+        body: Body::Start {
+            seat,
+            title: title.trim().into(),
+            issue: None,
+            body: body.trim().into(),
+        },
     })
 }
 
@@ -111,7 +167,10 @@ fn owner_message(env: &Envelope, cfg: &Slack, bot: &Bot) -> Option<Incoming> {
     if env.kind != "events_api"
         || payload.kind != "event_callback"
         || payload.team_id.as_deref() != Some(cfg.team.as_str())
-        || msg.channel.as_deref() != Some(cfg.channel.as_str())
+        || !msg
+            .channel
+            .as_deref()
+            .is_some_and(|channel| cfg.owner_channel(channel))
         || msg.user.as_deref() != Some(cfg.user.as_str())
         || cfg.user == bot.user_id
         || [&msg.team, &msg.user_team, &msg.source_team]
@@ -301,6 +360,9 @@ struct Delivery {
     opening_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent: Option<String>,
+    // Older receipts were all for the configured Q&A channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel: Option<String>,
 }
 
 impl Delivery {
@@ -313,7 +375,13 @@ impl Delivery {
             ts: None,
             opening_seq,
             parent: None,
+            channel: None,
         }
+    }
+
+    fn owner_channel<'a>(&'a self, cfg: &'a Slack) -> Option<&'a str> {
+        let channel = self.channel.as_deref().unwrap_or(&cfg.channel);
+        cfg.owner_channel(channel).then_some(channel)
     }
 
     fn thread_ts(&self) -> Option<&str> {
@@ -349,6 +417,11 @@ impl<'a> Adapter<'a> {
             "the Slack owner must be a human account"
         );
         web.verify_channel(&cfg.channel).await?;
+        if let Some(channel) = &cfg.design_channel {
+            web.verify_channel(channel)
+                .await
+                .context("checking [slack] design_channel")?;
+        }
         Ok(Self {
             bus,
             cfg,
@@ -364,13 +437,28 @@ impl<'a> Adapter<'a> {
         format!("{}.{}.{kind}.{id}", self.cfg.team, self.cfg.channel)
     }
 
-    async fn thread_for(&self, parent: &str) -> Result<Option<String>> {
-        let key = self.key("thread", &timestamp_key(parent));
+    fn thread_key(&self, channel: &str, ts: &str) -> String {
+        format!("{}.{channel}.thread.{}", self.cfg.team, timestamp_key(ts))
+    }
+
+    async fn thread_for(&self, channel: &str, parent: &str) -> Result<Option<String>> {
+        let key = self.thread_key(channel, parent);
         if let Some((id, _)) = self.bus.slack_get::<String>(&key).await? {
             return Ok(Some(id));
         }
+        // A native root can be durable before its reverse mapping is saved.
+        let id = conversation_id(&self.cfg.team, channel, parent);
+        let subject = event::slack_subject(
+            &id,
+            &self.cfg.team,
+            channel,
+            &format!("start_{}", timestamp_key(parent)),
+        );
+        if self.bus.owner_event_last(&subject).await?.is_some() {
+            return Ok(Some(id));
+        }
         // A reply can arrive after Slack accepted a post but before we saved its ts.
-        let Some(post) = self.web.message_at(&self.cfg.channel, None, parent).await? else {
+        let Some(post) = self.web.message_at(channel, None, parent).await? else {
             return Ok(None);
         };
         let Some(marker) = post.marker(&self.bot) else {
@@ -385,7 +473,9 @@ impl<'a> Adapter<'a> {
             .await?;
         Ok(delivery
             .filter(|(record, _)| {
-                record.event == marker.event && record.ts.as_deref().is_none_or(|ts| ts == parent)
+                record.owner_channel(&self.cfg) == Some(channel)
+                    && record.event == marker.event
+                    && record.ts.as_deref().is_none_or(|ts| ts == parent)
             })
             .map(|_| marker.question))
     }
@@ -394,10 +484,11 @@ impl<'a> Adapter<'a> {
         let Some(reply) = owner_reply(envelope, &self.cfg, &self.bot) else {
             return self.ingest_start(envelope).await;
         };
-        let Some(id) = self.thread_for(&reply.parent).await? else {
+        let Some(id) = self.thread_for(&reply.channel, &reply.parent).await? else {
             return Ok(());
         };
         self.publish_action(
+            &reply.channel,
             &id,
             &timestamp_key(&reply.ts),
             reply.at,
@@ -408,59 +499,30 @@ impl<'a> Adapter<'a> {
     }
 
     async fn ingest_start(&self, envelope: &Envelope) -> Result<()> {
-        let Some(msg) = owner_message(envelope, &self.cfg, &self.bot).filter(|msg| {
-            msg.kind == "app_mention"
-                && msg.thread_ts.is_none()
-                && msg
-                    .channel_type
-                    .as_deref()
-                    .is_none_or(|kind| kind == "group")
-        }) else {
-            return Ok(());
-        };
-        let Some(ts) = msg.ts else {
-            return Ok(());
-        };
-        let Some(at) = slack_timestamp(&ts) else {
-            return Ok(());
-        };
-        let mention = format!("<@{}>", self.bot.user_id);
-        let Some(text) = msg
-            .text
-            .as_deref()
-            .and_then(|text| text.trim().strip_prefix(&mention))
-            .map(str::trim)
-            .filter(|text| valid_text(text))
+        let Some(Topic {
+            channel,
+            ts,
+            at,
+            body,
+        }) = owner_topic(envelope, &self.cfg, &self.bot)
         else {
             return Ok(());
         };
-        let (title, body) = text.split_once('\n').unwrap_or((text, text));
-        if title.trim().is_empty() || title.trim().len() > 200 || body.trim().is_empty() {
-            return Ok(());
-        }
-        use sha2::{Digest as _, Sha256};
-        let hash = Sha256::digest(format!("{}:{}:{ts}", self.cfg.team, self.cfg.channel));
-        let id = format!("c-{}", hex::encode(&hash[..4]));
+        let id = conversation_id(&self.cfg.team, &channel, &ts);
         let key = format!("start_{}", timestamp_key(&ts));
-        let body = Body::Start {
-            title: title.trim().into(),
-            issue: None,
-            body: body.trim().into(),
-        };
-        if self.publish_action(&id, &key, at, body).await? {
-            self.map_thread(&id, &ts).await?;
-        }
+        self.publish_action(&channel, &id, &key, at, body).await?;
         Ok(())
     }
 
     async fn publish_action(
         &self,
+        channel: &str,
         id: &str,
         key: &str,
         at: DateTime<Utc>,
         body: Body,
     ) -> Result<bool> {
-        let subject = event::slack_subject(id, &self.cfg.team, &self.cfg.channel, key);
+        let subject = event::slack_subject(id, &self.cfg.team, channel, key);
         let event = Event {
             v: event::EVENT_VERSION,
             id: id.into(),
@@ -480,6 +542,9 @@ impl<'a> Adapter<'a> {
             let Some((root, _)) = self.bus.slack_get::<Delivery>(&self.root_key(id)).await? else {
                 return Ok(false);
             };
+            if root.owner_channel(&self.cfg) != Some(channel) {
+                return Ok(false);
+            }
             let opening = self.opening(&root).await?;
             let Ok((_, effects)) = fold(
                 Some(&opening),
@@ -689,13 +754,22 @@ impl<'a> Adapter<'a> {
                 else {
                     return Ok(());
                 };
-                let parent = event::slack_source(&message.subject)
-                    .filter(|(team, channel, _)| {
-                        *team == self.cfg.team && *channel == self.cfg.channel
-                    })
-                    .and_then(|(_, _, key)| key.strip_prefix("start_"))
-                    .map(|ts| ts.replace('_', "."))
-                    .filter(|ts| slack_timestamp(ts).is_some());
+                let (channel, parent) = match event::slack_source(&message.subject) {
+                    Some((team, channel, key)) => {
+                        if team != self.cfg.team || !self.cfg.owner_channel(channel) {
+                            return Ok(());
+                        }
+                        let Some(parent) = key
+                            .strip_prefix("start_")
+                            .map(|ts| ts.replace('_', "."))
+                            .filter(|ts| slack_timestamp(ts).is_some())
+                        else {
+                            return Ok(());
+                        };
+                        (channel, Some(parent))
+                    }
+                    None => (self.cfg.channel.as_str(), None),
+                };
                 let text = root_text(&thread, parent.is_none());
                 let mut blocks = interaction::root_blocks(&thread, &text);
                 blocks.push(interaction::console_link(&link));
@@ -704,7 +778,7 @@ impl<'a> Adapter<'a> {
                         &root_key,
                         marker,
                         Post {
-                            channel: &self.cfg.channel,
+                            channel,
                             parent: parent.as_deref(),
                             text: &text,
                             blocks: &blocks,
@@ -712,15 +786,18 @@ impl<'a> Adapter<'a> {
                         Some(message.seq),
                     )
                     .await?;
-                self.map_thread(&ev.id, &ts).await?;
+                self.map_thread(channel, &ev.id, &ts).await?;
                 let parent = parent.as_deref().unwrap_or(&ts);
-                self.map_thread(&ev.id, parent).await?;
-                self.store_link(&ev.id, parent).await?;
+                self.map_thread(channel, &ev.id, parent).await?;
+                self.store_link(channel, &ev.id, parent).await?;
             }
             Body::Message { body } | Body::OwnerMessage { body }
                 if !from_slack && !body.trim().is_empty() =>
             {
                 let Some((root, _)) = self.bus.slack_get::<Delivery>(&root_key).await? else {
+                    return Ok(());
+                };
+                let Some(channel) = root.owner_channel(&self.cfg) else {
                     return Ok(());
                 };
                 let parent = root
@@ -735,7 +812,7 @@ impl<'a> Adapter<'a> {
                     &key,
                     marker,
                     Post {
-                        channel: &self.cfg.channel,
+                        channel,
                         parent: Some(parent),
                         text: &text,
                         blocks: &blocks,
@@ -757,10 +834,10 @@ impl<'a> Adapter<'a> {
         self.key("question", id)
     }
 
-    async fn store_link(&self, id: &str, ts: &str) -> Result<()> {
+    async fn store_link(&self, channel: &str, id: &str, ts: &str) -> Result<()> {
         let key = self.cfg.link_key(id);
         if self.bus.slack_get::<String>(&key).await?.is_none() {
-            let link = self.web.permalink(&self.cfg.channel, ts).await?;
+            let link = self.web.permalink(channel, ts).await?;
             match self.bus.slack_put(&key, &link, 0).await {
                 Ok(_) | Err(BusError::Conflict { .. }) => {}
                 Err(e) => return Err(e.into()),
@@ -805,6 +882,9 @@ impl<'a> Adapter<'a> {
         else {
             return Ok(());
         };
+        let Some(channel) = root.owner_channel(&self.cfg) else {
+            return Ok(());
+        };
         let ts = root
             .ts
             .as_deref()
@@ -823,7 +903,7 @@ impl<'a> Adapter<'a> {
             edit.wait_for_recovery()?;
             let posted = self
                 .web
-                .message_at(&self.cfg.channel, root.parent.as_deref(), ts)
+                .message_at(channel, root.parent.as_deref(), ts)
                 .await?;
             if posted
                 .and_then(|post| post.marker(&self.bot))
@@ -841,7 +921,7 @@ impl<'a> Adapter<'a> {
         edit.attempted = Utc::now().timestamp();
         let claim = self.bus.slack_put(&key, &edit, revision).await?;
         let marker = Marker {
-            event: root.event,
+            event: root.event.clone(),
             question: ev.id.clone(),
             state_event: Some(event_id.into()),
         };
@@ -855,20 +935,14 @@ impl<'a> Adapter<'a> {
         let mut blocks = interaction::text_blocks(&text);
         blocks.push(interaction::console_link(link));
         self.web
-            .update(
-                &self.cfg.channel,
-                ts,
-                marker,
-                &escaped_text(&text, 4_000),
-                &blocks,
-            )
+            .update(channel, ts, marker, &escaped_text(&text, 4_000), &blocks)
             .await?;
         self.record_post(&key, claim, edit, ts.into()).await?;
         Ok(())
     }
 
-    async fn map_thread(&self, id: &str, ts: &str) -> Result<()> {
-        let key = self.key("thread", &timestamp_key(ts));
+    async fn map_thread(&self, channel: &str, id: &str, ts: &str) -> Result<()> {
+        let key = self.thread_key(channel, ts);
         match self.bus.slack_put(&key, &id, 0).await {
             Ok(_) => Ok(()),
             Err(BusError::Conflict { .. }) => {
@@ -913,6 +987,7 @@ impl<'a> Adapter<'a> {
             None => (Delivery::pending(&marker.event, opening_seq), 0),
         };
         delivery.attempted = Utc::now().timestamp();
+        delivery.channel = Some(post.channel.into());
         delivery.parent = post.parent.map(str::to_string);
         let claim = self.bus.slack_put(key, &delivery, revision).await?;
         let ts = self

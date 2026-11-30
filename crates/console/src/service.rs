@@ -1305,6 +1305,7 @@ pub(crate) mod tests {
         app.cfg.slack = Some(hgl_ai_config::slack::Slack {
             team: "TTEST".into(),
             channel: "CQA".into(),
+            design_channel: None,
             status_channel: Some("CSTATUS".into()),
             user: "UTEST".into(),
             handle: "Owner".into(),

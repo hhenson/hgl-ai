@@ -26,6 +26,7 @@ fn settings() -> Slack {
     Slack {
         team: "TQA".into(),
         channel: "CQA".into(),
+        design_channel: Some("CDESIGN".into()),
         status_channel: None,
         user: "UOWNER".into(),
         handle: "The Owner".into(),
@@ -79,6 +80,89 @@ fn only_the_allowlisted_human_private_thread_reply_is_accepted() {
         let bad = replace(good.clone(), path, value);
         assert!(
             owner_reply(&serde_json::from_value(bad).unwrap(), &cfg, &bot).is_none(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn private_owner_design_mentions_route_the_whole_conversation_to_the_architect() {
+    let cfg = settings();
+    let bot = Bot {
+        team_id: cfg.team.clone(),
+        user_id: "UBOT".into(),
+        bot_id: "BBOT".into(),
+    };
+    let good = json!({
+        "type": "events_api",
+        "payload": {"type": "event_callback", "team_id": "TQA", "event": {
+            "type": "app_mention", "channel": "CDESIGN", "user": "UOWNER",
+            "ts": "1720000000.123456", "text": "<@UBOT> Storage design\nCompare <formats> & costs"
+        }}
+    });
+    let parse =
+        |env: Value, cfg: &Slack| owner_topic(&serde_json::from_value(env).unwrap(), cfg, &bot);
+    let topic = parse(good.clone(), &cfg).unwrap();
+    let controller = Seat::new("ctl").unwrap();
+    let id = conversation_id(&cfg.team, &topic.channel, &topic.ts);
+    let subject = event::slack_subject(&id, &cfg.team, &topic.channel, "start_1720000000_123456");
+    let start = Event {
+        v: event::EVENT_VERSION,
+        id,
+        sender: OWNER.into(),
+        user: Some("slack:TQA:UOWNER".into()),
+        handle: Some(cfg.handle.clone()),
+        at: utc_stamp(topic.at),
+        body: topic.body,
+    };
+    let (thread, effects) = fold(None, &subject, 1, &start, &controller).unwrap();
+    assert_eq!(thread.title, "Storage design");
+    assert_eq!(thread.seat, "architect");
+    assert_eq!(thread.messages[0].body, "Compare <formats> & costs");
+    assert_eq!(effects.notes[0].recipient.as_str(), "architect");
+    let reply = Event {
+        body: Body::OwnerMessage {
+            body: "Keep both".into(),
+        },
+        ..start
+    };
+    let (_, effects) = fold(Some(&thread), &reply.subject(), 2, &reply, &controller).unwrap();
+    assert_eq!(effects.notes[0].recipient.as_str(), "architect");
+
+    let legacy = Slack {
+        design_channel: None,
+        ..cfg.clone()
+    };
+    assert!(parse(good.clone(), &legacy).is_none());
+    let qa = parse(
+        replace(good.clone(), "/payload/event/channel", json!("CQA")),
+        &cfg,
+    )
+    .unwrap();
+    assert!(matches!(qa.body, Body::Start { seat: None, .. }));
+    for (path, value) in [
+        ("/payload/team_id", json!("TOTHER")),
+        ("/payload/event/source_team", json!("TOTHER")),
+        ("/payload/event/user", json!("UOTHER")),
+        ("/payload/event/user", json!("UBOT")),
+        ("/payload/event/bot_profile", json!({})),
+        ("/payload/event/bot_id", json!("BBOT")),
+        ("/payload/event/channel", json!("CSTATUS")),
+        ("/payload/event/channel_type", json!("channel")),
+        ("/payload/event/type", json!("message")),
+        ("/payload/event/thread_ts", json!("1720000000.100000")),
+        ("/payload/event/text", json!("<@OTHER> a topic")),
+        (
+            "/payload/event/text",
+            json!(format!("<@UBOT> {}", "x".repeat(201))),
+        ),
+        (
+            "/payload/event/text",
+            json!(format!("<@UBOT> Title\n{}", "x".repeat(SLACK_TEXT_LIMIT))),
+        ),
+    ] {
+        assert!(
+            parse(replace(good.clone(), path, value), &cfg).is_none(),
             "{path}"
         );
     }
@@ -191,6 +275,7 @@ struct Posts {
     socket_opens: usize,
     history_calls: usize,
     history_error: Option<String>,
+    history_error_channel: Option<String>,
     next_post_skew: i64,
 }
 
@@ -234,9 +319,10 @@ impl FakeSlack {
             )
             .route("/chat.getPermalink", get(|headers: HeaderMap, Query(query): Query<BTreeMap<String, String>>| async move {
                 assert_eq!(headers["authorization"], "Bearer xoxb-test");
-                assert_eq!(query["channel"], "CQA");
+                let channel = &query["channel"];
+                assert!(["CQA", "CDESIGN"].contains(&channel.as_str()));
                 let ts = query["message_ts"].replace('.', "");
-                Json(json!({"ok":true, "permalink": format!("https://qa.slack.com/archives/CQA/p{ts}") }))
+                Json(json!({"ok":true, "permalink": format!("https://qa.slack.com/archives/{channel}/p{ts}") }))
             }))
             .route(
                 "/auth.test",
@@ -256,7 +342,7 @@ impl FakeSlack {
                      Json(mut body): Json<Value>| async move {
                         assert_eq!(headers["authorization"], "Bearer xoxb-test");
                         let channel = body["channel"].as_str().unwrap().to_owned();
-                        assert!(["CQA", "CSTATUS"].contains(&channel.as_str()));
+                        assert!(["CQA", "CDESIGN", "CSTATUS"].contains(&channel.as_str()));
                         assert_eq!(body["mrkdwn"], false);
                         let mut posts = state.posts.lock().unwrap();
                         let timestamp = Utc::now().timestamp() + std::mem::take(&mut posts.next_post_skew);
@@ -276,10 +362,10 @@ impl FakeSlack {
                 post(
                     |State(state): State<SlackState>, headers: HeaderMap, Json(body): Json<Value>| async move {
                         assert_eq!(headers["authorization"], "Bearer xoxb-test");
-                        assert_eq!(body["channel"], "CQA");
+
                         assert_eq!(body["mrkdwn"], false);
                         let mut posts = state.posts.lock().unwrap();
-                        let item = posts.items.iter_mut().find(|item| item["ts"] == body["ts"]).unwrap();
+                        let item = posts.items.iter_mut().find(|item| item["channel"] == body["channel"] && item["ts"] == body["ts"]).unwrap();
                         for name in ["text", "blocks", "metadata"] {
                             item[name] = body[name].clone();
                         }
@@ -374,11 +460,16 @@ async fn history(
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Json<Value> {
     assert_eq!(headers["authorization"], "Bearer xoxb-test");
-    assert!(["CQA", "CSTATUS"].contains(&query["channel"].as_str()));
+    assert!(["CQA", "CDESIGN", "CSTATUS"].contains(&query["channel"].as_str()));
     assert_eq!(query["include_all_metadata"], "true");
     let mut posts = state.posts.lock().unwrap();
     posts.history_calls += 1;
-    if let Some(code) = &posts.history_error {
+    if let Some(code) = &posts.history_error
+        && posts
+            .history_error_channel
+            .as_ref()
+            .is_none_or(|ch| ch == &query["channel"])
+    {
         return Json(json!({"ok": false, "error": code}));
     }
     let oldest = query["oldest"]
@@ -524,7 +615,7 @@ async fn question_and_replies_survive_slack_and_jetstream_restart() {
         "recover the posted root instead of posting on restart"
     );
     assert_eq!(
-        adapter.thread_for(&root).await.unwrap().as_deref(),
+        adapter.thread_for("CQA", &root).await.unwrap().as_deref(),
         Some(question.as_str())
     );
 
@@ -607,6 +698,7 @@ async fn question_and_replies_survive_slack_and_jetstream_restart() {
         handle: None,
         at: hgl_ai_proto::utc_now_stamp(),
         body: Body::Start {
+            seat: None,
             title: "Forged".into(),
             issue: None,
             body: "Not allowed".into(),
@@ -749,8 +841,8 @@ fn click(envelope: &str, root: &Value, action: &str, ts: &str) -> Value {
         "payload": {
             "type": "block_actions", "team": {"id": "TQA"},
             "user": {"id": "UOWNER", "team_id": "TQA"},
-            "channel": {"id": "CQA"}, "trigger_id": "trigger",
-            "container": {"type": "message", "channel_id": "CQA", "message_ts": root["ts"]},
+            "channel": {"id": root["channel"]}, "trigger_id": "trigger",
+            "container": {"type": "message", "channel_id": root["channel"], "message_ts": root["ts"]},
             "message": {"ts": root["ts"], "thread_ts": root["thread_ts"], "user": "UQABOT"},
             "actions": [button]
         }
@@ -1143,8 +1235,21 @@ async fn startup_retry_logs_and_persists_error_then_clears_it() {
     let seat = hub.bus("seat").await;
     let fake = FakeSlack::start().await;
     let web = Web::new(fake.base.clone(), "xapp-test".into(), "xoxb-test".into()).unwrap();
-    fake.state.posts.lock().unwrap().history_error = Some("missing_scope".into());
-    let error = web.verify_channel("CQA").await.unwrap_err();
+    {
+        let mut posts = fake.state.posts.lock().unwrap();
+        posts.history_error = Some("missing_scope".into());
+        posts.history_error_channel = Some("CDESIGN".into());
+    }
+    let error = Adapter::new(
+        &slack,
+        settings(),
+        Seat::new("seat").unwrap(),
+        "https://console.example.com".into(),
+        web,
+    )
+    .await
+    .err()
+    .expect("design channel must be readable at startup");
     let output = Capture(Arc::default());
     let writer = output.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -1155,11 +1260,11 @@ async fn startup_retry_logs_and_persists_error_then_clears_it() {
     let _guard = tracing::subscriber::set_default(subscriber);
     startup_failure(&slack, &mut Backoff::default(), &error).await;
     let logged = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
-    assert!(logged.contains("Slack adapter startup: checking access to the private Slack channel: conversations.history: missing_scope"), "{logged}");
+    assert!(logged.contains("Slack adapter startup: checking [slack] design_channel: checking access to the private Slack channel: conversations.history: missing_scope"), "{logged}");
     assert!(!logged.contains("xoxb-") && !logged.contains("xapp-"));
     let key = hgl_ai_proto::SLACK_STARTUP_KEY;
     let status = seat.state_get(key).await.unwrap().unwrap().value;
-    assert!(status.contains("missing_scope"));
+    assert!(status.contains("design_channel") && status.contains("missing_scope"));
     slack
         .slack_put("TQA.CQA.thread.123", &"private", 0)
         .await
@@ -1396,7 +1501,7 @@ async fn switch_between_slack_and_console_on_one_conversation() {
     // The other direction keeps a native Slack root, with controls in a bot reply.
     let native_ts = format!("{}.900000", Utc::now().timestamp());
     let native = json!({
-        "type": "app_mention", "ts": native_ts, "channel": "CQA", "user": "UOWNER",
+        "type": "app_mention", "ts": native_ts, "channel": "CDESIGN", "user": "UOWNER",
         "text": "<@UQABOT> Discuss the next release\nStart in Slack"
     });
     let start = json!({
@@ -1404,25 +1509,68 @@ async fn switch_between_slack_and_console_on_one_conversation() {
         "payload": { "type": "event_callback", "team_id": "TQA", "event": native }
     });
     fake.state.posts.lock().unwrap().items.push(native);
-    fake.send(
-        &adapter,
-        vec![
-            start.clone(),
-            replace(start, "/envelope_id", json!("start-retry")),
-        ],
-    )
-    .await;
-    let start_seq = deliver_next(&adapter, &mut outbound).await;
-    let id = adapter.thread_for(&native_ts).await.unwrap().unwrap();
+    let start: Envelope = serde_json::from_value(start).unwrap();
+    let second = fake.adapter(&slack).await;
+    // Two Socket Mode sessions receive the same callback before either posts controls.
+    let (first, duplicate) =
+        tokio::join!(adapter.ingest_event(&start), second.ingest_event(&start));
+    first.unwrap();
+    duplicate.unwrap();
+    let id = adapter
+        .thread_for("CDESIGN", &native_ts)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        adapter
+            .thread_for("CQA", &native_ts)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Restart after the start is durable and before a reverse mapping exists.
+    let restarted = fake.adapter(&slack).await;
+    let ts = action_ts(&json!({"ts": native_ts}), 910_000);
+    let mut follow = replace(
+        reply("follow", &native_ts, &ts),
+        "/payload/event/channel",
+        json!("CDESIGN"),
+    );
+    follow["payload"]["event"]["text"] = json!("Refine the release plan");
+    fake.send(&restarted, vec![follow.clone(), follow]).await;
+    let start_msg = next(&mut outbound).await;
+    fake.lose_next_response();
+    assert!(adapter.deliver(&start_msg).await.is_err());
+    elapse_recovery(&restarted, &restarted.root_key(&id)).await;
+    restarted.deliver(&start_msg).await.unwrap();
+    start_msg.ack().await.unwrap();
+    let start_seq = deliver_next(&restarted, &mut outbound).await;
     let thread = hgl_ai_owner::wait_folded(&console, &id, start_seq, Duration::from_secs(3))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(thread.messages.len(), 1);
+    assert_eq!(thread.seat, "architect");
+    assert_eq!(thread.messages.len(), 2);
+    assert_eq!(thread.messages[1].body, "Refine the release plan");
     assert_eq!(thread.messages[0].source(), "Slack");
     let control = fake.items().last().unwrap().clone();
+    assert_eq!(control["channel"], "CDESIGN");
     assert_eq!(control["thread_ts"], native_ts);
     assert!(!control["text"].as_str().unwrap().contains("Start in Slack"));
+    let page = client
+        .get(format!("{base}/t/{id}"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains(&format!(
+        "https://qa.slack.com/archives/CDESIGN/p{}",
+        native_ts.replace('.', "")
+    )));
     let answer = client
         .post(format!("{base}/t/{id}/message"))
         .header(COOKIE, &cookie)
@@ -1433,8 +1581,16 @@ async fn switch_between_slack_and_console_on_one_conversation() {
         .await
         .unwrap();
     assert_eq!(answer.status(), StatusCode::SEE_OTHER);
-    deliver_next(&adapter, &mut outbound).await;
+    let reply_msg = next(&mut outbound).await;
+    fake.lose_next_response();
+    assert!(adapter.deliver(&reply_msg).await.is_err());
+    let event: Event = serde_json::from_slice(&reply_msg.payload).unwrap();
+    elapse_recovery(&restarted, &restarted.key("out", &event.msg_id())).await;
+    restarted.deliver(&reply_msg).await.unwrap();
+    restarted.deliver(&reply_msg).await.unwrap();
+    reply_msg.ack().await.unwrap();
     let continued = fake.items().last().unwrap().clone();
+    assert_eq!(continued["channel"], "CDESIGN");
     assert_eq!(continued["thread_ts"], native_ts);
     assert!(
         continued["blocks"]
@@ -1455,6 +1611,11 @@ async fn switch_between_slack_and_console_on_one_conversation() {
     assert_eq!(thread.state, ThreadState::Closed);
     assert_eq!(thread.messages.last().unwrap().source(), "Slack");
     assert_terminal(&fake.items()[3], "Closed · Slack");
+    assert_eq!(
+        fake.items().len(),
+        5,
+        "one control and one console reply in the design thread"
+    );
 }
 
 #[tokio::test]
