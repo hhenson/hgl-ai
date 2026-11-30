@@ -38,7 +38,7 @@ GitHub stays the record (PROTO-1).
   events. Slack supports the same owner thread actions as the console, including
   starting a conversation. It uses a separate hub credential and subject. The hub
   denies seats and the coordinator write access to `hgl.owner.>`,
-  `hgl.notes.owner.>` and `HGL_THREADS` (docs/install.md, Hub users).
+  `hgl.notes.owner.>` and `HGL_THREADS` (docs/install-profiles.md, Hub users).
   - NATS stores a message under the subject it was published on, so a receiver checks
     the subject, never a header or the payload: the bridge accepts sender `owner` only on
     `hgl.notes.owner.<recipient>` and nothing else there; the console folds owner events

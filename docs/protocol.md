@@ -64,7 +64,7 @@ hgl-ai tree list --stale
 
 All participants connect to one `nats-server -js` hub over an authenticated
 link (tailnet, WireGuard or an SSH forward). Each client is its own hub user, an
-NKey with its role's permissions (docs/install.md, Hub users); a hub installed
+NKey with its role's permissions (docs/install-profiles.md, Hub users); a hub installed
 before hub users takes one shared token until it moves.
 
 | Primitive | Name | Settings |
