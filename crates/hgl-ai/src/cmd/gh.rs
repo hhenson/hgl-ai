@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use hgl_ai_bus::Bus;
-use hgl_ai_gh::exec::{GhCli, ReadOnly};
+use hgl_ai_gh::exec::{GhCli, GhLaunch, ReadOnly};
 use hgl_ai_gh::gate::GateBuilds;
 use hgl_ai_gh::gate::{Kind, Opts};
 use hgl_ai_gh::land::{LandOpts, Landing};
@@ -457,14 +457,21 @@ async fn dry_run_bus(cfg: &hgl_ai_config::Config, unread: &str) -> Option<Bus> {
 
 /// `gh` with the coordinator's token where configured, checked signed in: every command
 /// that uses it reads GitHub, so say so clearly when `gh` cannot.
-pub(crate) async fn gh_client(cfg: &hgl_ai_config::Config) -> anyhow::Result<GhCli> {
-    let gh = configured_gh(cfg)?;
+pub(crate) async fn gh_client(
+    cfg: &hgl_ai_config::Config,
+    launch: GhLaunch,
+) -> anyhow::Result<GhCli> {
+    let gh = configured_gh(cfg, launch)?;
     hgl_ai_gh::exec::check_auth(&gh).await.map_err(lift)?;
     Ok(gh)
 }
 
-pub(super) fn configured_gh(cfg: &hgl_ai_config::Config) -> anyhow::Result<GhCli> {
+pub(super) fn configured_gh(
+    cfg: &hgl_ai_config::Config,
+    launch: GhLaunch,
+) -> anyhow::Result<GhCli> {
     let gh = GhCli {
+        launch,
         merge_token_file: cfg.github.merge_token_file.clone(),
         ..GhCli::default()
     };
@@ -613,7 +620,12 @@ async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {
         s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
     }
     // Preflight precedes GitHub authentication on the landing path.
-    let gh = configured_gh(&cfg)?;
+    let launch = if matches!(cmd, Cmd::ApproveAndMerge { .. }) {
+        GhLaunch::Unattended
+    } else {
+        GhLaunch::Operator
+    };
+    let gh = configured_gh(&cfg, launch)?;
     match cmd {
         Cmd::MergeIfClean(a) => {
             Box::pin(crossing::run(
@@ -679,21 +691,21 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     if let Cmd::ReleaseStaleLocal { dry_run } = args.cmd.as_ref() {
         return crossing::release_local(ctx, &cfg, "hgl-ai", *dry_run).await;
     }
-    let gh = if matches!(args.cmd.as_ref(), Cmd::Bot { .. }) {
-        GhCli::default()
-    } else if matches!(
-        *args.cmd,
-        Cmd::Coord { .. } | Cmd::Train { .. } | Cmd::Batch { .. }
-    ) {
-        // The coordinator can deliver durable alerts even when GitHub auth fails.
-        configured_gh(&cfg)?
-    } else if matches!(*args.cmd, Cmd::Pins { .. }) {
-        // A landing's preflight (the hold, another lander's merged landing) comes before any
-        // GitHub call, `gh auth status` included; refused credentials surface at the first
-        // call after it.
-        configured_gh(&cfg)?
-    } else {
-        gh_client(&cfg).await?
+    let gh = match args.cmd.as_ref() {
+        Cmd::Bot { cmd } => GhCli {
+            launch: match cmd {
+                BotCmd::Run { .. } => GhLaunch::Unattended,
+                BotCmd::Request { .. } => GhLaunch::Operator,
+            },
+            ..GhCli::default()
+        },
+        // The coordinator delivers durable alerts even when GitHub auth fails.
+        Cmd::Coord { .. } => configured_gh(&cfg, GhLaunch::Unattended)?,
+        // Landing preflight precedes even `gh auth status`.
+        Cmd::Train { .. } | Cmd::Batch { .. } | Cmd::Pins { .. } => {
+            configured_gh(&cfg, GhLaunch::Operator)?
+        }
+        _ => gh_client(&cfg, GhLaunch::Operator).await?,
     };
     match *args.cmd {
         Cmd::PickWorker { repo, issue, .. } => {

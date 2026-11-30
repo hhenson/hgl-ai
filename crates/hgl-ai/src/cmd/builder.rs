@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use hgl_ai_build::service::{self, Settings, gate_key};
 use hgl_ai_bus::Bus;
+use hgl_ai_gh::exec::GhLaunch;
 use tokio::sync::watch;
 
 use super::{Ctx, EXIT_OK};
@@ -43,7 +44,7 @@ async fn pr_ended(
             return None;
         }
     };
-    let gh = match super::gh::gh_client(cfg).await {
+    let gh = match super::gh::gh_client(cfg, GhLaunch::Unattended).await {
         Ok(g) => Arc::new(g),
         Err(e) => {
             tracing::warn!("`gh` cannot read GitHub here ({e}): verdict keys go by age only");

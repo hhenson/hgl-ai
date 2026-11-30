@@ -141,9 +141,38 @@ fn read_args(path: &str, include_headers: bool) -> Vec<String> {
     args
 }
 
+/// Who is launching `gh`. Operator commands let `gh` resolve its own keyring login.
+#[derive(Debug, Clone, Copy)]
+pub enum GhLaunch {
+    Operator,
+    Unattended,
+}
+
+impl GhLaunch {
+    fn command(
+        self,
+        program: &str,
+        has_probe_credential: impl FnOnce() -> bool,
+    ) -> Result<std::process::Command> {
+        match self {
+            Self::Operator => {
+                let mut cmd = std::process::Command::new(program);
+                cmd.stdin(Stdio::null());
+                Ok(cmd)
+            }
+            Self::Unattended if has_probe_credential() => {
+                hgl_ai_usage::unattended::command(program)
+                    .map_err(|_| crate::invalid("cannot prepare GitHub CLI"))
+            }
+            Self::Unattended => Err(Error::Auth("not signed in".into())),
+        }
+    }
+}
+
 /// The real `gh` from `PATH`, each run bounded in time (the scripts used `timeout 60`).
 #[derive(Debug, Clone)]
 pub struct GhCli {
+    pub launch: GhLaunch,
     pub program: String,
     pub timeout: Duration,
     /// `GH_TOKEN` for every run (`[github] token_file`), else `gh`'s own sign-in.
@@ -155,6 +184,7 @@ pub struct GhCli {
 impl Default for GhCli {
     fn default() -> Self {
         GhCli {
+            launch: GhLaunch::Unattended,
             program: "gh".into(),
             timeout: Duration::from_secs(90),
             token: None,
@@ -165,13 +195,9 @@ impl Default for GhCli {
 
 impl GhCli {
     fn command(&self) -> Result<tokio::process::Command> {
-        if self.token.is_none() && !hgl_ai_usage::auth::ProbeCredentials::from_env().github() {
-            return Err(Error::Auth("not signed in".into()));
-        }
-        let mut cmd = tokio::process::Command::from(
-            hgl_ai_usage::unattended::command(&self.program)
-                .map_err(|_| crate::invalid("cannot prepare GitHub CLI"))?,
-        );
+        let mut cmd = tokio::process::Command::from(self.launch.command(&self.program, || {
+            self.token.is_some() || hgl_ai_usage::auth::ProbeCredentials::from_env().github()
+        })?);
         if let Some(token) = &self.token {
             cmd.env("GH_TOKEN", token);
         }
@@ -419,10 +445,10 @@ pub async fn check_auth<G: Gh>(gh: &G) -> Result<()> {
     if out.ok {
         return Ok(());
     }
-    let why = first_lines(&format!("{}\n{}", out.stderr, out.stdout));
-    Err(Error::Auth(format!(
-        "`gh` is not signed in to github.com for this user ({why}); run `gh auth login` or set GH_TOKEN"
-    )))
+    Err(Error::Auth(
+        "`gh` is not signed in to github.com for this user; run `gh auth login` or set GH_TOKEN"
+            .into(),
+    ))
 }
 
 /// Run and return standard output, failing on a non-zero exit.
@@ -940,6 +966,32 @@ mod tests {
         v.split(' ').map(String::from).collect()
     }
 
+    #[test]
+    fn operator_defers_keyring_login_to_gh() {
+        let cmd = GhLaunch::Operator
+            .command("gh", || panic!("operator launch probed credentials"))
+            .unwrap();
+        assert_eq!(cmd.get_program(), "gh");
+    }
+
+    #[test]
+    fn unattended_gh_requires_a_non_keyring_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.yml");
+        let probe = hgl_ai_usage::auth::ProbeCredentials::new(None, |key| {
+            (key == "GH_CONFIG_DIR").then(|| dir.path().as_os_str().to_owned())
+        });
+        let launch = || GhLaunch::Unattended.command("gh", || probe.github());
+        std::fs::write(
+            &path,
+            "github.com:\n  user: operator\n  users:\n    operator: {}\n",
+        )
+        .unwrap();
+        assert!(matches!(launch(), Err(Error::Auth(_))));
+        std::fs::write(&path, "github.com:\n  oauth_token: fixture\n").unwrap();
+        assert!(launch().is_ok());
+    }
+
     /// r5's finding 11 on #257: one request per page, the next from the `Link` header (only
     /// on the same origin), GraphQL from `pageInfo`; output without headers is one page.
     #[tokio::test]
@@ -1104,10 +1156,10 @@ mod tests {
         assert!(gh.calls()[1].contains("-f a=b"));
         let signed_out = fake::FakeGh::default().fail(
             "auth status",
-            "You are not logged into any GitHub hosts. To log in, run: gh auth login",
+            "fixture-secret: To log in, run: gh auth login",
         );
         assert!(
-            matches!(check_auth(&signed_out).await, Err(Error::Auth(m)) if m.contains("not signed in"))
+            matches!(check_auth(&signed_out).await, Err(Error::Auth(m)) if m.contains("not signed in") && !m.contains("fixture-secret"))
         );
         assert!(
             check_auth(&fake::FakeGh::default().on("auth status", ""))
