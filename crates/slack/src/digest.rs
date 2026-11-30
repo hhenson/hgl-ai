@@ -128,6 +128,14 @@ fn render(
     let mut blocks = Vec::new();
     section(&mut text, &mut blocks, &title);
 
+    if let Some((conflicts, checked)) = batch.conflicts {
+        section(
+            &mut text,
+            &mut blocks,
+            &format!("PRs conflicting with main: {conflicts} of {checked} checked"),
+        );
+    }
+
     if !batch.train.is_empty() {
         let rows = batch
             .train
@@ -232,6 +240,7 @@ mod tests {
         let batch: Digest = serde_json::from_value(json!({
             "v": digest::VERSION, "through": 0, "reports": [], "decisions": [],
             "questions": [], "train": ["alpha #7: ready", "alpha #3: waiting-review"],
+            "conflicts": [1, 3],
             "more_reports": 0, "more_decisions": 0, "more_questions": 0
         }))
         .unwrap();
@@ -241,8 +250,9 @@ mod tests {
             "https://console.example.com",
             OwnerTimeZone::default(),
         );
+        assert!(text.contains("PRs conflicting with main: 1 of 3 checked"));
         assert!(text.contains("alpha #7: ready\nalpha #3: waiting-review"));
-        assert_eq!(blocks[1]["text"]["type"], "plain_text");
+        assert_eq!(blocks[2]["text"]["type"], "plain_text");
     }
 
     #[test]

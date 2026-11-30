@@ -47,6 +47,8 @@ pub struct Digest {
     pub questions: Vec<Question>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub train: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflicts: Option<(usize, usize)>,
     pub more_reports: usize,
     pub more_decisions: usize,
     pub more_questions: usize,
@@ -64,6 +66,7 @@ impl Digest {
             && self.decisions.is_empty()
             && self.questions.is_empty()
             && self.train.is_empty()
+            && self.conflicts.is_none_or(|(conflicts, _)| conflicts == 0)
     }
 }
 
