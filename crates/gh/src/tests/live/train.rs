@@ -2,6 +2,75 @@ use super::*;
 use crate::train;
 use hgl_ai_proto::build::{BuilderRecord, Platform, builder_inbox};
 
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn train_step_admits_listed_ready_before_unlisted_and_skips_nonready() {
+    use serde_json::json;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    parked_builder(&r).await;
+    let mut s = without_receipts(settings(), &["demo"]);
+    s.repos = vec!["demo".into()];
+    let rules = s.gates.get_mut("demo").unwrap();
+    rules.train = true;
+    rules.verdicts = vec![r.name.into()];
+    r.b.state_put("train.order.demo", "8 9").await.unwrap();
+    let node = |number: u64, author: &str| {
+        json!({
+            "number": number, "headRefOid": r.head, "baseRefName": "main",
+            "late": {"nodes": [{"author":{"login":author}, "body":format!("[codex] Ready: demo#{number} at {}", r.head), "createdAt":format!("2026-11-29T00:00:0{}Z", number - 7)}]}
+        })
+    };
+    let batch = json!({"data":{"rateLimit":{"remaining":4900}, "r0":{"pullRequests":{"nodes":[node(7,"octo"),node(8,"octo"),node(9,"foreign")]}}}}).to_string();
+    let pr = |number| {
+        json!({"number":number,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":r.head,"ref":"feature","repo":{"full_name":s.full("demo")}},"base":{"ref":"main"},"draft":false}).to_string()
+    };
+    let comments = fixture("comments-clean.json").replace(HEAD, &r.head);
+    let gh = FakeGh::default()
+        .on(
+            "pullRequest(number:",
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+        )
+        .on("api graphql", &batch)
+        .on("pulls/7", &pr(7))
+        .on("pulls/8", &pr(8))
+        .on("pulls/9", &pr(9))
+        .on(
+            "git/ref/heads/main",
+            &json!({"object":{"sha":r.m1}}).to_string(),
+        )
+        .on("issues/7/comments?", &comments)
+        .on("issues/8/comments?", &comments)
+        .on("compare/", r#"{"ahead_by":0}"#)
+        .on("/check-runs?", r#"{"check_runs":[]}"#)
+        .on("/status?", r#"{"statuses":[]}"#);
+    let origin = r.seed.parent().unwrap().join("origin.git");
+    let pass = train::step(
+        &gh,
+        &s,
+        &r.b,
+        "demo",
+        origin.to_str().unwrap(),
+        false,
+        Some(&controller_builds()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pass.lines, ["#8: entered train", "#7: entered train"]);
+    assert_eq!(
+        train::read(&r.b, "demo")
+            .await
+            .unwrap()
+            .train
+            .cars
+            .iter()
+            .map(|c| c.pr)
+            .collect::<Vec<_>>(),
+        [8, 7]
+    );
+}
+
 pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
     let builder = BuilderRecord {
         label: "parked".into(),
