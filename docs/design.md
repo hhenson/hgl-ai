@@ -187,6 +187,10 @@ relax_required = ["lint", "test (ubuntu-latest)", "cpp (plain, runtime and core)
 
 [github.gate.hgl-ai]
 checks = ["lint", "test (ubuntu-latest)"]
+# Empty by default for other repos. Both sides of a rename must match.
+verdicts_skip_paths = ['^docs/', '\.md$', '^\.github/workflows/']
+relax_paths = ['^docs/', '\.md$', '^\.github/workflows/']
+relax_required = ["lint", "test (ubuntu-latest)", "web"]
 verdicts = ["macos"]
 train = true
 # coordinator_lands = true             # explicit opt-in, default false in every repository;

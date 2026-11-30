@@ -93,6 +93,9 @@ pub struct RepoGate {
     /// Exact paths cleared from hgl-ai's tier 3 rule for new files in sensitive crates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tier3_new_exceptions: Vec<String>,
+    /// Skip local verdicts when every changed path matches one of these regexes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verdicts_skip_paths: Vec<String>,
     /// Names of the local build verdicts a merge needs for the head on the present `main`
     /// under the current recipe, each a platform (`mac` for macOS): state keys
     /// `verdict.<repo>.<pr>.<name>.<pair>`, value `<head> <main> pass|fail ...`
@@ -155,6 +158,7 @@ impl Default for RepoGate {
             global_paths: Vec::new(),
             tier3_paths: None,
             tier3_new_exceptions: Vec::new(),
+            verdicts_skip_paths: Vec::new(),
             verdicts: Vec::new(),
             checks: Vec::new(),
             relax_paths: Vec::new(),
@@ -362,6 +366,7 @@ fn default_gates() -> BTreeMap<String, RepoGate> {
         relax_optional: strings(&[r"^test \((macos|windows)-latest\)$"]),
         ..RepoGate::default()
     };
+    let docs_and_workflows = strings(&[r"^docs/", r"\.md$", r"^\.github/workflows/"]);
     let checks = |c: &[&str]| RepoGate {
         checks: strings(c),
         ..RepoGate::default()
@@ -372,6 +377,9 @@ fn default_gates() -> BTreeMap<String, RepoGate> {
             "hgl-ai".to_string(),
             RepoGate {
                 checks: strings(&["lint", "test (ubuntu-latest)"]),
+                verdicts_skip_paths: docs_and_workflows.clone(),
+                relax_paths: docs_and_workflows,
+                relax_required: strings(&["lint", "test (ubuntu-latest)", "web"]),
                 verdicts: strings(&["macos"]),
                 train: true,
                 ..RepoGate::default()

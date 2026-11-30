@@ -310,6 +310,45 @@ pub fn compare_files(v: &Value) -> Result<FileList> {
     Ok(FileList { files, whole })
 }
 
+/// A capped comparison cannot establish that every changed path qualifies.
+pub(crate) async fn skip_local_verdicts<G: Gh>(
+    gh: &G,
+    full_repo: &str,
+    main: &str,
+    head: &str,
+    patterns: &[regex::Regex],
+) -> Result<bool> {
+    if patterns.is_empty() {
+        return Ok(false);
+    }
+    let url = format!("repos/{full_repo}/compare/{main}...{head}?per_page=1");
+    let raw = match gh.read_bounded(&url, false, 1024 * 1024).await {
+        Err(Error::ResponseTooLarge) => return Ok(false),
+        other => other?,
+    };
+    let comparison: Value =
+        serde_json::from_str(&raw).map_err(|_| resp("comparison", "invalid JSON"))?;
+    let files = comparison["files"]
+        .as_array()
+        .ok_or_else(|| resp("comparison", "no files list"))?;
+    let matches = |name: &Value| {
+        name.as_str()
+            .is_some_and(|s| !s.is_empty() && patterns.iter().any(|pattern| pattern.is_match(s)))
+    };
+    Ok(!files.is_empty()
+        && files.len() < COMPARE_FILE_LIMIT
+        && files.iter().all(|f| {
+            matches(&f["filename"])
+                && match f["status"].as_str() {
+                    Some("renamed" | "copied") => matches(&f["previous_filename"]),
+                    Some("added" | "modified" | "removed" | "changed") => {
+                        f["previous_filename"].is_null() || matches(&f["previous_filename"])
+                    }
+                    _ => false,
+                }
+        }))
+}
+
 /// One changed file of the pull request (`pulls/N/files`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrFile {
@@ -1076,6 +1115,9 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     if ms == "DIRTY" || f.train_conflict {
         return done(Kind::Conflict, format!("{line} conflicts CONFLICT"), false);
     }
+    if rules.verdicts_skipped {
+        line.push_str(" local-verdicts-skipped:paths-only");
+    }
     if !rules.verdicts.is_empty() {
         let v = need!(f.verdicts, Need::Verdicts);
         let failed: Vec<&str> = v
@@ -1552,6 +1594,7 @@ async fn fill<G: Gh>(
     bus: Option<&Bus>,
     repo: &str,
     f: &mut Facts,
+    rules: &mut GateRules,
     need: Need,
     closes: Option<u64>,
     requests: Requests<'_>,
@@ -1610,13 +1653,33 @@ async fn fill<G: Gh>(
             f.parents = Some(parents);
         }
         Need::Verdicts => {
+            // Classify this PR against actual main, even when its verdict would be
+            // built on a predecessor's proposed main.
+            if f.verdicts.is_none()
+                && Box::pin(skip_local_verdicts(
+                    gh,
+                    &r,
+                    main,
+                    &head,
+                    &rules.verdicts_skip_paths,
+                ))
+                .await?
+            {
+                rules.verdicts_skipped = true;
+                rules.verdicts.clear();
+                for name in &rules.relax_required {
+                    if !rules.required_checks.contains(name) {
+                        rules.required_checks.push(name.clone());
+                    }
+                }
+            }
             let main = f
                 .verdict_base
                 .as_deref()
                 .or(f.main.as_deref())
                 .unwrap_or_default();
             let mut out = Vec::new();
-            for name in &s.gate_rules(repo).verdicts {
+            for name in &rules.verdicts {
                 let st =
                     crate::builds::verdict_state_with(bus, requests, repo, n, name, &head, main)
                         .await?;
@@ -1890,7 +1953,7 @@ async fn evaluate_with<G: Gh>(
     } else {
         Requests::Landing(builds.filter(|_| act))
     };
-    let rules = s.gate_rules(repo);
+    let mut rules = s.gate_rules(repo);
     let mut f = Facts {
         pr,
         verdict_base: position.map(|p| p.base.to_owned()),
@@ -1913,7 +1976,17 @@ async fn evaluate_with<G: Gh>(
                 if opts.pinned_main.is_some() && n == Need::Verdicts {
                     eprintln!("landing helper checking or requesting build verdicts");
                 }
-                let read = fill(gh, s, bus, repo, &mut f, n, opts.closes, requests);
+                let read = fill(
+                    gh,
+                    s,
+                    bus,
+                    repo,
+                    &mut f,
+                    &mut rules,
+                    n,
+                    opts.closes,
+                    requests,
+                );
                 match crate::land::report_wait(read, opts.pinned_main.is_some(), n).await {
                     Err(Error::Held { until, .. }) if matches!(step, Step::NeedApproved(_)) => {
                         return Ok(intent::held(repo, number, &f.pr.head, &until).approve());
@@ -1971,6 +2044,7 @@ async fn evaluate_with<G: Gh>(
                     bus,
                     repo,
                     &mut f,
+                    &mut rules,
                     Need::Verdicts,
                     opts.closes,
                     Requests::Train(train_builds.take()),
@@ -3261,6 +3335,87 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn docs_only_skip_local_verdicts_in_gate_and_train() {
+        use serde_json::json;
+        let doc = json!({"filename": "docs/guide", "status": "modified"});
+        let md = json!({"filename": "README.md", "status": "added"});
+        let workflow = json!({"filename": ".github/workflows/ci.yml", "status": "modified"});
+        let code = json!({"filename": "crates/gh/src/lib.rs", "status": "removed"});
+        let moved =
+            json!({"filename": "doc.md", "status": "renamed", "previous_filename": "src/lib.rs"});
+        let incomplete = json!({"filename": "doc.md", "status": "renamed"});
+        for (files, configured, skip) in [
+            (vec![doc.clone(), md.clone()], true, true),
+            (vec![workflow], true, true),
+            (vec![doc.clone(), code], true, false),
+            (vec![doc.clone()], false, false),
+            (vec![moved], true, false),
+            (vec![incomplete], true, false),
+            (vec![], true, false),
+            (vec![md; COMPARE_FILE_LIMIT], true, false),
+        ] {
+            let mut s = settings();
+            let mut config = s.gates["hgl-ai"].clone();
+            if !configured {
+                config.verdicts_skip_paths.clear();
+            }
+            s.gates.insert(REPO.into(), config);
+            for train in [false, true] {
+                let mut rules = s.gate_rules(REPO);
+                let opts = Opts {
+                    train,
+                    ..Opts::default()
+                };
+                let mut f = allowed();
+                f.verdict_base = train.then(|| "b".repeat(40));
+                let gh = FakeGh::default().on(
+                    &format!("compare/{MAIN}...{HEAD}?per_page=1"),
+                    &json!({"files": files}).to_string(),
+                );
+                fill(
+                    &gh,
+                    &s,
+                    None,
+                    REPO,
+                    &mut f,
+                    &mut rules,
+                    Need::Verdicts,
+                    None,
+                    Requests::Train(None),
+                )
+                .await
+                .unwrap();
+                assert_eq!(gh.calls().len(), usize::from(configured));
+                assert_eq!(rules.verdicts_skipped, skip);
+                if !skip {
+                    assert!(outcome(&f, &rules, &opts).waiting_for_verdict);
+                    continue;
+                }
+                f.checks = Some(
+                    ["lint", "test (ubuntu-latest)"]
+                        .into_iter()
+                        .map(|name| run(name, "completed", Some("success")))
+                        .collect(),
+                );
+                assert!(
+                    outcome(&f, &rules, &opts)
+                        .line
+                        .contains("required-checks-missing: web")
+                );
+                f.checks
+                    .as_mut()
+                    .unwrap()
+                    .push(run("web", "completed", Some("success")));
+                assert!(
+                    matches!(decide(&f, REPO, HEAD, &rules, &opts), Step::Merge(line) if line.contains("local-verdicts-skipped:paths-only") && !line.contains("local-build-pass"))
+                );
+                f.receipts = Some(Ok(Vec::new()));
+                assert_eq!(outcome(&f, &rules, &opts).kind, Kind::Blocked);
+            }
+        }
+    }
+
     #[test]
     fn hgl_ai_requires_macos_build_verdict() {
         let r = settings().gate_rules("hgl-ai");
@@ -3899,7 +4054,7 @@ mod tests {
         let repo = tier::LANDING_REPO;
         let gate = s.gates.get_mut(repo).unwrap();
         gate.checks.clear();
-        gate.verdicts.clear();
+        gate.relax_required.clear();
         let pr = tiered_pr(&s, HEAD, MAIN, &["tier-1"]);
         let other = "b".repeat(40);
         for (latest, main, kind) in [

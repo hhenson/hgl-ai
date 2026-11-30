@@ -136,6 +136,9 @@ pub struct GateRules {
     pub global_paths: Vec<String>,
     pub tier3_paths: Vec<String>,
     pub tier3_new_exceptions: Vec<String>,
+    pub verdicts_skip_paths: Vec<Regex>,
+    /// Resolved for this gate attempt at its exact head and main.
+    pub(crate) verdicts_skipped: bool,
     pub verdicts: Vec<String>,
     /// Check names that must be present and passed (ROLE-20).
     pub required_checks: Vec<String>,
@@ -215,6 +218,10 @@ impl Settings {
             )));
         }
         for (repo, rules) in &g.gate {
+            regexes(
+                &format!("github.gate.{repo}.verdicts_skip_paths"),
+                &rules.verdicts_skip_paths,
+            )?;
             regexes(
                 &format!("github.gate.{repo}.relax_paths"),
                 &rules.relax_paths,
@@ -301,6 +308,9 @@ impl Settings {
                 .tier3_paths
                 .unwrap_or_else(|| hgl_ai_config::github::default_tier3_paths(repo)),
             tier3_new_exceptions: r.tier3_new_exceptions,
+            verdicts_skip_paths: regexes("verdicts_skip_paths", &r.verdicts_skip_paths)
+                .unwrap_or_default(),
+            verdicts_skipped: false,
             verdicts: r.verdicts.clone(),
             required_checks: r.checks.clone(),
             // Checked in `from_config`.
