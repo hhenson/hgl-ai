@@ -241,7 +241,7 @@ async fn power_expired_build_reasks_the_exact_envelope_once_or_reports_not_run()
             .await
             .unwrap();
         let m = request::movement(&b, &id).await.unwrap().unwrap();
-        assert_eq!((m.through, m.job), (seq, job.clone()));
+        assert_eq!((m.through, &m.job), (seq, &job));
         assert!(
             !builds::run_put_claimed(&b, &request::queued(&job, &old), &job, seq)
                 .await
@@ -269,6 +269,18 @@ async fn power_expired_build_reasks_the_exact_envelope_once_or_reports_not_run()
                 builds::run_get(&b, &id).await.unwrap().unwrap().status,
                 BuildStatus::NotRun
             );
+            let (receipt, msg_id) = b
+                .next_build_reply(&reply, 0, Duration::ZERO)
+                .await
+                .unwrap()
+                .unwrap();
+            let summary = builds::parse_receipt(&receipt.note, &id).unwrap();
+            assert!(builds::current_receipt(
+                &m,
+                &receipt,
+                msg_id.as_deref(),
+                &summary
+            ));
             let notes = b.read_notes(&[reply], 1, 10, Duration::ZERO).await.unwrap();
             assert_eq!(notes.len(), 1);
         }

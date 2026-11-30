@@ -228,6 +228,30 @@ impl Bus {
         after: u64,
         wait: Duration,
     ) -> Result<Option<(u64, Note)>> {
+        Ok(self
+            .poll_reply(address, after, wait, false)
+            .await?
+            .map(|(reply, _)| (reply.seq, reply.note)))
+    }
+
+    /// Read receipts in publication order, retaining the message ID that names
+    /// their build delivery. A late displaced receipt cannot hide an earlier result.
+    pub async fn next_build_reply(
+        &self,
+        address: &Seat,
+        after: u64,
+        wait: Duration,
+    ) -> Result<Option<(super::StreamNote, Option<String>)>> {
+        self.poll_reply(address, after, wait, true).await
+    }
+
+    async fn poll_reply(
+        &self,
+        address: &Seat,
+        mut after: u64,
+        wait: Duration,
+        oldest_first: bool,
+    ) -> Result<Option<(super::StreamNote, Option<String>)>> {
         let stream = self
             .js
             .get_stream(STREAM_NOTES)
@@ -236,11 +260,29 @@ impl Bus {
         let subject = address.subject();
         let deadline = Instant::now().checked_add(wait);
         loop {
-            match stream.get_last_raw_message_by_subject(&subject).await {
+            let message = if oldest_first {
+                stream
+                    .get_first_raw_message_by_subject(&subject, after.saturating_add(1))
+                    .await
+            } else {
+                stream.get_last_raw_message_by_subject(&subject).await
+            };
+            match message {
                 Ok(m) if m.sequence > after => {
-                    let note = super::parse_note(m.subject.as_str(), &m.payload)
-                        .map_err(|r| BusError::Nats(format!("the reply to {address}: {r}")))?;
-                    return Ok(Some((m.sequence, note)));
+                    let note = match super::parse_note(m.subject.as_str(), &m.payload) {
+                        Ok(note) => note,
+                        Err(_) if oldest_first => {
+                            after = m.sequence;
+                            if deadline.is_some_and(|d| Instant::now() >= d) {
+                                return Ok(None);
+                            }
+                            continue;
+                        }
+                        Err(_) => return Err(BusError::Nats(format!("invalid reply to {address}"))),
+                    };
+                    let id = m.headers.get(async_nats::header::NATS_MESSAGE_ID)
+                        .map(|h| h.as_str().to_owned());
+                    return Ok(Some((super::StreamNote { seq: m.sequence, note }, id)));
                 }
                 // Already read: wait for a newer one.
                 Ok(_) => {}

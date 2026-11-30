@@ -21,6 +21,12 @@ pub struct BuildMove {
     pub from: Option<String>,
 }
 
+impl BuildMove {
+    pub fn owns_delivery(&self, job: &BuildJob, label: &str, seq: u64) -> bool {
+        self.through < seq && self.job == *job && self.to.as_deref() == Some(label)
+    }
+}
+
 pub fn move_key(id: &str) -> String {
     format!("moved.build.{id}")
 }
@@ -64,7 +70,7 @@ pub async fn owns_delivery(
 ) -> Result<bool, StoreError> {
     Ok(movement(bus, &job.id)
         .await?
-        .is_none_or(|m| m.through < seq && m.job == *job && m.to.as_deref() == Some(label)))
+        .is_none_or(|m| m.owns_delivery(job, label, seq)))
 }
 
 /// The builder of `platform` to send to: `label` if given, else a ready one (the least

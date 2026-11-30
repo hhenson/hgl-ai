@@ -268,7 +268,14 @@ async fn recover_build(
             .await
             .map_err(build_err)?
             .unwrap_or_else(|| displaced_not_run(job, old));
-        publish_result(bus, old, active, &summary).await?;
+        publish_result(
+            bus,
+            old,
+            job,
+            &summary,
+            store::ReceiptGeneration::Expired(active.seq),
+        )
+        .await?;
         store::trim(bus, store::RUN_RETENTION)
             .await
             .map_err(build_err)?;
@@ -354,7 +361,14 @@ pub(crate) async fn prepare_handoff(
         && let Some(done) = run.filter(|s| s.status.is_final())
     {
         if verified {
-            publish_result(bus, old, active, &done).await?;
+            publish_result(
+                bus,
+                old,
+                job,
+                &done,
+                store::ReceiptGeneration::Delivery(active.seq),
+            )
+            .await?;
         }
         return Ok(None);
     }
@@ -417,12 +431,12 @@ fn displaced_not_run(
 async fn publish_result(
     bus: &Bus,
     old: &BuilderRecord,
-    active: &ActiveBuild,
+    job: &hgl_ai_proto::build::BuildJob,
     summary: &hgl_ai_proto::build::Summary,
+    generation: store::ReceiptGeneration,
 ) -> Result<()> {
-    let job = &active.job;
     for to in std::iter::once(&job.reply_to).chain(job.notify.as_ref()) {
-        store::publish_receipt(bus, &old.inbox, to, summary, job.issue, Some(active.seq))
+        store::publish_receipt(bus, &old.inbox, to, summary, job.issue, Some(generation))
             .await
             .map_err(build_err)?;
     }

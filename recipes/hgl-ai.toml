@@ -62,6 +62,16 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "build-handoff-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli handoff::"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/build/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
 name = "web"
 # The console's telemetry page: npm ci, types, vitest, the build; and the checked-in
 # web/dist must be what the sources build to (the binary embeds it).

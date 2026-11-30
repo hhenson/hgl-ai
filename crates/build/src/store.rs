@@ -610,7 +610,41 @@ pub fn write_status(log_dir: &Path, s: &Summary) -> std::io::Result<()> {
 
 /// `<log_dir>/summary.json` and the final `status.json`.
 pub fn write_final(log_dir: &Path, s: &Summary) -> std::io::Result<()> {
-    let v = serde_json::to_vec_pretty(s).map_err(std::io::Error::other)?;
+    write_final_files(log_dir, s)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BuilderResult<S> {
+    #[serde(flatten)]
+    summary: S,
+    delivery: Option<u64>,
+}
+
+pub(crate) fn write_builder_final(dir: &Path, s: &Summary, seq: u64) -> std::io::Result<()> {
+    write_final_files(
+        dir,
+        &BuilderResult {
+            summary: s,
+            delivery: Some(seq),
+        },
+    )
+}
+
+pub(crate) fn saved_builder_result(
+    dir: &Path,
+    id: &str,
+    required_delivery: Option<u64>,
+) -> Option<Summary> {
+    let bytes = std::fs::read(dir.join(SUMMARY_FILE)).ok()?;
+    let saved: BuilderResult<Summary> = serde_json::from_slice(&bytes).ok()?;
+    (saved.summary.id == id
+        && saved.summary.status.is_final()
+        && required_delivery.is_none_or(|seq| saved.delivery == Some(seq)))
+    .then_some(saved.summary)
+}
+
+fn write_final_files(log_dir: &Path, result: &impl serde::Serialize) -> std::io::Result<()> {
+    let v = serde_json::to_vec_pretty(result).map_err(std::io::Error::other)?;
     write_atomic(&log_dir.join(SUMMARY_FILE), &v)?;
     write_atomic(&log_dir.join(STATUS_FILE), &v)
 }
@@ -642,6 +676,84 @@ pub async fn send_receipt(
     publish_receipt(bus, from, to, s, issue, None).await
 }
 
+/// The build-note sequence is the delivery generation, independent of which
+/// host later takes the same label. Recovery's terminal result has its own ID
+/// so that a late receipt from the expired delivery cannot suppress it.
+#[derive(Clone, Copy)]
+pub enum ReceiptGeneration {
+    Delivery(u64),
+    Expired(u64),
+}
+
+impl ReceiptGeneration {
+    fn message_id(self, to: &Seat) -> String {
+        match self {
+            Self::Delivery(seq) => format!("build-receipt-{seq}-{to}"),
+            Self::Expired(seq) => format!("build-expired-{seq}-{to}"),
+        }
+    }
+
+    fn from_message_id(id: &str, to: &Seat) -> Option<Self> {
+        let (kind, rest) = id.strip_prefix("build-")?.split_once('-')?;
+        let (seq, recipient) = rest.split_once('-')?;
+        if recipient != to.as_str() {
+            return None;
+        }
+        let seq = seq.parse().ok()?;
+        match kind {
+            "receipt" => Some(Self::Delivery(seq)),
+            "expired" => Some(Self::Expired(seq)),
+            _ => None,
+        }
+    }
+
+    fn sequence(self) -> u64 {
+        match self {
+            Self::Delivery(seq) | Self::Expired(seq) => seq,
+        }
+    }
+}
+
+/// Older untagged receipts still work for a build that has never moved. After
+/// handoff the broker's message ID and the retained job must both match.
+pub fn current_receipt(
+    movement: &crate::request::BuildMove,
+    reply: &hgl_ai_bus::StreamNote,
+    msg_id: Option<&str>,
+    summary: &Summary,
+) -> bool {
+    let note = &reply.note;
+    let job = &movement.job;
+    if note.recipient != job.reply_to
+        || job.check(note).is_err()
+        || summary.id != job.id
+        || summary.repo != job.repo
+        || summary.head != note.head
+        || summary.base != note.base
+        || hgl_ai_proto::build::builder_inbox(&summary.host)
+            .ok()
+            .as_ref()
+            != Some(&note.sender)
+    {
+        return false;
+    }
+    let generation = msg_id.and_then(|id| ReceiptGeneration::from_message_id(id, &note.recipient));
+    match (&movement.to, generation) {
+        (Some(label), Some(ReceiptGeneration::Delivery(seq))) => {
+            label == &summary.host && movement.through < seq && seq < reply.seq
+        }
+        (None, Some(ReceiptGeneration::Expired(seq))) => {
+            seq == movement.through
+                && summary.status == hgl_ai_proto::build::BuildStatus::NotRun
+                && movement
+                    .from
+                    .as_ref()
+                    .is_none_or(|label| label == &summary.host)
+        }
+        _ => false,
+    }
+}
+
 /// A durable receipt identity shared by the executing builder and expiry recovery.
 pub async fn publish_receipt(
     bus: &Bus,
@@ -649,7 +761,7 @@ pub async fn publish_receipt(
     to: &Seat,
     s: &Summary,
     issue: u64,
-    delivery: Option<u64>,
+    generation: Option<ReceiptGeneration>,
 ) -> Result<(), StoreError> {
     let Some(head) = s
         .head
@@ -666,9 +778,13 @@ pub async fn publish_receipt(
     n.head = Some(head);
     n.base = s.base.clone();
     n.issue = issue;
-    if let Some(seq) = delivery {
-        let id = format!("build-receipt-{seq}-{to}");
-        if bus.retained_note(Some(to), seq, &id).await?.is_none() {
+    if let Some(generation) = generation {
+        let id = generation.message_id(to);
+        if bus
+            .retained_note(Some(to), generation.sequence(), &id)
+            .await?
+            .is_none()
+        {
             bus.send_with_id(&n, &id).await?;
         }
     } else {
@@ -677,7 +793,6 @@ pub async fn publish_receipt(
     Ok(())
 }
 
-/// A build summary from a receipt's body.
 /// The summary of build `id` from its receipt: a `receipt` from a builder
 /// (`builder-*`) whose summary is that build's. Anything else on the reply address is not
 /// the build's result.
@@ -689,12 +804,9 @@ pub fn parse_receipt(n: &Note, id: &str) -> Result<Summary, StoreError> {
         )));
     }
     let s: Summary = serde_json::from_str(n.body.trim())
-        .map_err(|e| StoreError::Other(format!("a build receipt that is not a summary: {e}")))?;
+        .map_err(|_| StoreError::Other("invalid build receipt summary".into()))?;
     if s.id != id {
-        return Err(StoreError::Other(format!(
-            "a receipt of build {}, not {id}",
-            s.id
-        )));
+        return Err(StoreError::Other("receipt build id mismatch".into()));
     }
     Ok(s)
 }
@@ -702,6 +814,22 @@ pub fn parse_receipt(n: &Note, id: &str) -> Result<Summary, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_result_after_handoff_belongs_to_the_redelivered_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let s: Summary = serde_json::from_value(serde_json::json!({
+            "v": 1, "id": "id", "repo": "repo", "host": "host", "platform": "linux",
+            "executor": "local", "status": "pass", "started_at": "now", "log_dir": "", "steps": []
+        }))
+        .unwrap();
+        write_final(dir.path(), &s).unwrap();
+        assert!(saved_builder_result(dir.path(), &s.id, None).is_some());
+        assert!(saved_builder_result(dir.path(), &s.id, Some(12)).is_none());
+        write_builder_final(dir.path(), &s, 12).unwrap();
+        assert!(saved_builder_result(dir.path(), &s.id, Some(12)).is_some());
+        assert!(saved_builder_result(dir.path(), &s.id, Some(18)).is_none());
+    }
 
     #[test]
     fn denied_gate_probe_names_the_failed_grant_and_recovery() {

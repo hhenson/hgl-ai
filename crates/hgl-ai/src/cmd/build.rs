@@ -890,10 +890,19 @@ async fn wait_remote(
         let step = left.unwrap_or(Duration::MAX).min(Duration::from_secs(30));
         // Only the builder's receipt of this build counts; another note on the address
         // (a stray or a forged one) is passed over once, the hub's copy standing in.
-        if let Some((seq, n)) = bus.reply_wait_after(&reply, seen, step).await? {
-            seen = seq;
-            match store::parse_receipt(&n, id) {
-                Ok(s) => return Ok(Some(s)),
+        let received = bus.next_build_reply(&reply, seen, step).await?;
+        let moved = hgl_ai_build::request::movement(bus, id).await?;
+        if let Some((reply, msg_id)) = received {
+            seen = reply.seq;
+            match store::parse_receipt(&reply.note, id) {
+                Ok(s)
+                    if moved.as_ref().is_none_or(|m| {
+                        store::current_receipt(m, &reply, msg_id.as_deref(), &s)
+                    }) =>
+                {
+                    return Ok(Some(s));
+                }
+                Ok(_) => {}
                 Err(e) => tracing::warn!("build {id}: {e}; reading the hub's copy"),
             }
         }
@@ -908,10 +917,7 @@ async fn wait_remote(
             return Ok(Some(s));
         }
         if let Some(l) = builder {
-            let moved = hgl_ai_build::request::movement(bus, id)
-                .await?
-                .and_then(|m| m.to);
-            let label = moved.as_deref().unwrap_or(l);
+            let label = moved.as_ref().and_then(|m| m.to.as_deref()).unwrap_or(l);
             let live = bus.builders().await?.iter().any(|b| b.label == label);
             gone = if live { 0 } else { gone + 1 };
             if gone >= 3 {
@@ -1090,11 +1096,10 @@ fn local_status(dir: &Path) -> Option<Summary> {
 async fn status(ctx: &Ctx, id: &str, log_dir: Option<PathBuf>) -> anyhow::Result<i32> {
     check_build_id(id)?;
     let cfg = ctx.load_config().ok();
-    if let Some(d) = find_local(id, log_dir, cfg.as_ref()).filter(|d| {
-        local_run(d)
-            || cfg.as_ref().is_none_or(|c| !c.power.can_sleep)
-            || local_status(d).is_some_and(|s| s.status.is_final())
-    }) {
+    // A builder writes its local final before confirming wake and committing the run.
+    if let Some(d) = find_local(id, log_dir, cfg.as_ref())
+        .filter(|d| local_run(d) || cfg.as_ref().is_some_and(|c| !c.power.can_sleep))
+    {
         match local_status(&d) {
             Some(s) => print_summary(ctx, &s),
             None if local_process_gone(&d) => {

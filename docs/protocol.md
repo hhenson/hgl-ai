@@ -714,6 +714,10 @@ Each interrupted build is reissued with its original id, head and base to anothe
 builder of its platform, or receives a final `not-run` summary. Durable build
 handoffs fence old deliveries. The coordinator changes the run revision and
 records its destination together before publishing the replacement request.
+After handoff, waiters check the builder and the build-note sequence in the
+receipt’s JetStream message ID. Expiry without a replacement publishes a distinct
+terminal receipt for the retired sequence. On a sleep-capable builder, status
+reads the hub’s committed summary while local logs remain available.
 Gate observers follow the same build id through each handoff. Clean shutdown
 clears the incarnation by revision.
 

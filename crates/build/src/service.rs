@@ -672,8 +672,8 @@ async fn lane_loop(
                 let _ = d.term().await;
                 continue;
             }
-            match crate::request::owns_delivery(&bus, &job, &lane.label, d.seq).await {
-                Ok(false) => {
+            let required_delivery = match crate::request::movement(&bus, &job.id).await {
+                Ok(Some(m)) if !m.owns_delivery(&job, &lane.label, d.seq) => {
                     let _ = d.ack().await;
                     continue;
                 }
@@ -681,9 +681,9 @@ async fn lane_loop(
                     let _ = d.nak(Duration::from_secs(5)).await;
                     continue;
                 }
-                _ => {}
-            }
-            let claim = match claim(&lane, &job) {
+                Ok(m) => m.map(|_| d.seq),
+            };
+            let claim = match claim(&lane, &job, required_delivery) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!(builder = %lane.label, seq = d.seq, from = %d.note.sender, "terminating a build job: {e}");
@@ -1221,7 +1221,7 @@ enum Claim {
 /// a known id is this request again only if the request is the same (a redelivery or a
 /// retry), and is refused when it is another, so no result answers a request it was not
 /// built for.
-fn claim(lane: &Lane, job: &BuildJob) -> Result<Claim, String> {
+fn claim(lane: &Lane, job: &BuildJob, required_delivery: Option<u64>) -> Result<Claim, String> {
     let dir = lane.logs.join(&job.id);
     let req = dir.join(REQUEST_FILE);
     match std::fs::read(&req) {
@@ -1231,9 +1231,11 @@ fn claim(lane: &Lane, job: &BuildJob) -> Result<Claim, String> {
             if prev != *job {
                 return Err(format!("build id {} was used for another request", job.id));
             }
-            Ok(saved_result(lane, &job.id)
-                .map(|s| Claim::Saved(Box::new(s)))
-                .unwrap_or(Claim::Run))
+            Ok(
+                store::saved_builder_result(&dir, &job.id, required_delivery)
+                    .map(|s| Claim::Saved(Box::new(s)))
+                    .unwrap_or(Claim::Run),
+            )
         }
         Err(_) if dir.exists() => Err(format!(
             "build id {} has a log directory of another request",
@@ -1259,15 +1261,6 @@ fn transient(e: &store::StoreError) -> bool {
     )
 }
 
-/// The saved result of a job that ended on this lane before: `summary.json` in its log
-/// directory.
-fn saved_result(lane: &Lane, id: &str) -> Option<Summary> {
-    let b = std::fs::read(lane.logs.join(id).join(store::SUMMARY_FILE)).ok()?;
-    serde_json::from_slice::<Summary>(&b)
-        .ok()
-        .filter(|s| s.id == id && s.status.is_final())
-}
-
 /// Keep the summary (log directory first, then a gate build's verdict, then the hub) and
 /// send the receipts, retrying what fails until it is all published (`true`) or `cancel`
 /// (`false`: the job is redelivered and its saved result published then).
@@ -1281,7 +1274,7 @@ async fn finish(
     verdicts: bool,
 ) -> bool {
     let dir = lane.logs.join(&job.id);
-    if let Err(e) = store::write_final(&dir, s) {
+    if let Err(e) = store::write_builder_final(&dir, s, seq) {
         tracing::warn!("writing {}: {e}", dir.display());
     }
     let mut run_kept = false;
@@ -1332,7 +1325,16 @@ async fn finish(
             {
                 return false;
             }
-            match store::publish_receipt(bus, &lane.inbox, &seat, s, job.issue, Some(seq)).await {
+            match store::publish_receipt(
+                bus,
+                &lane.inbox,
+                &seat,
+                s,
+                job.issue,
+                Some(store::ReceiptGeneration::Delivery(seq)),
+            )
+            .await
+            {
                 Ok(()) => {}
                 Err(e) if transient(&e) => {
                     tracing::warn!("sending the receipt of {} to {seat}: {e}; retrying", s.id);
