@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail};
 use hgl_ai_build::driver::{self, Meta, Options, Trigger};
 use hgl_ai_build::exec::local::Local;
-use hgl_ai_build::exec::{Cancel, Checkout, Executor, Prep, Workspace, ssh};
+use hgl_ai_build::exec::{Cancel, CargoPaths, Checkout, Executor, Prep, Workspace, ssh};
 use hgl_ai_build::recipe::{Recipe, sdk_var};
 use hgl_ai_build::{store, summary};
 use hgl_ai_bus::Bus;
@@ -707,17 +707,15 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         requester: Some(requester(cfg.as_ref())),
         recipe_rev: rev,
     };
-    let mut env = driver::build_env(&id, &ws);
-    if let Some(task) = task {
+    let cargo = if let Some(task) = task {
         let home = cargo_home::prepare(&task, &src).context("preparing the task Cargo home")?;
-        env.push(("CARGO_HOME".into(), home.display().to_string()));
-        // This also takes precedence over build.build-dir in Cargo configuration.
-        let intermediates = std::path::absolute(task.join("build/intermediates"))?;
-        env.push((
-            "CARGO_BUILD_BUILD_DIR".into(),
-            intermediates.display().to_string(),
-        ));
-    }
+        Some(CargoPaths::Task {
+            home,
+            build: std::path::absolute(task.join("build"))?,
+        })
+    } else {
+        None
+    };
     let opts = Options {
         only: a.steps.clone(),
         keep_going: a.keep_going,
@@ -726,7 +724,8 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         } else {
             local_trigger(a.pr_base, status.as_deref() == Some(""))
         },
-        env,
+        env: driver::build_env(&id, &ws),
+        cargo,
         log_dir: run_dir.clone(),
     };
     let cancel = Cancel::default();

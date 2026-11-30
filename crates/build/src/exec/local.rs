@@ -11,8 +11,8 @@ use hgl_ai_proto::build::Platform;
 use hgl_ai_tree::Git;
 
 use super::{
-    ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, Checkout, Executor, HostError, HostOps, Out, Prep,
-    Probe, StepRun, StepSpec, Workspace, checkout, expand_vars, remove_job, wildcard,
+    ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, CargoPaths, Checkout, Executor, HostError, HostOps,
+    Out, Prep, Probe, StepRun, StepSpec, Workspace, checkout, expand_vars, remove_job, wildcard,
 };
 
 pub struct Local {
@@ -73,7 +73,7 @@ impl Local {
             scratch,
             None,
         )?;
-        self.grant_step_paths(ws, step.cargo_slot.as_deref(), |path, write| {
+        self.grant_step_paths(ws, step.cargo.as_ref(), |path, write| {
             run.grant(path, write).map(drop)
         })?;
         run.toolchain(&home)?;
@@ -103,7 +103,7 @@ impl Local {
     fn grant_step_paths(
         &self,
         ws: &Workspace,
-        cargo_slot: Option<&Path>,
+        cargo: Option<&CargoPaths>,
         mut grant: impl FnMut(&Path, bool) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         if ws.job.is_none() {
@@ -113,12 +113,22 @@ impl Local {
         if let Some(clone) = &ws.clone {
             grant(Path::new(clone), false)?;
         }
-        if let Some(slot) = cargo_slot {
-            if slot.parent() != Some(self.cargo_cache_dir().as_path()) {
-                return Err(std::io::Error::other("unexpected Cargo lease directory"));
+        match cargo {
+            Some(CargoPaths::BuilderLease(slot)) => {
+                if slot.parent() != Some(self.cargo_cache_dir().as_path()) {
+                    return Err(std::io::Error::other("unexpected Cargo lease directory"));
+                }
+                std::fs::create_dir_all(slot)?;
+                grant(slot, true)?;
             }
-            std::fs::create_dir_all(slot)?;
-            grant(slot, true)?;
+            Some(CargoPaths::Task { home, build }) => {
+                grant(home, true)?;
+                if build != Path::new(&ws.build) {
+                    std::fs::create_dir_all(build)?;
+                    grant(build, true)?;
+                }
+            }
+            None => {}
         }
         for sdk in self.sdk.keys().filter_map(|k| self.sdk(k)) {
             if Path::new(&sdk).try_exists()? {
@@ -164,6 +174,13 @@ impl MacStepMode {
     }
 }
 
+fn task_environment(step: &StepSpec) -> Vec<(String, String)> {
+    match &step.cargo {
+        Some(cargo @ CargoPaths::Task { .. }) => cargo.environment(),
+        _ => Vec::new(),
+    }
+}
+
 /// Recipe variables are passed after env -i, never to sandbox-exec or its loader.
 fn step_environment(
     cmd: &mut Command,
@@ -190,6 +207,10 @@ fn step_environment(
         pair.push(val);
         cmd.arg(pair);
     }
+    // Task paths were selected by the supervisor and are shared across step modes.
+    for (key, value) in task_environment(step) {
+        cmd.arg(format!("{key}={value}"));
+    }
     cmd.args(["/bin/sh", "-c", &step.script]);
     Ok(())
 }
@@ -204,6 +225,16 @@ fn inherited_step(step: &StepSpec, cwd: &Path, tmp: &Path) -> std::io::Result<Co
     step_environment(&mut cmd, step, &paths)?;
     cmd.current_dir(cwd);
     Ok(cmd)
+}
+
+fn direct_step(ws: &Workspace, step: &StepSpec) -> Command {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(&step.script)
+        .current_dir(Path::new(&ws.src).join(&step.cwd))
+        .envs(step.env.iter().map(|(key, value)| (key, value)))
+        .envs(task_environment(step));
+    cmd
 }
 
 /// Pin the root and each directory before enumerating or opening an artifact.
@@ -401,18 +432,11 @@ impl Executor for Local {
     }
 
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg(&step.script)
-            .current_dir(Path::new(&ws.src).join(&step.cwd));
-        for (k, v) in &step.env {
-            cmd.env(k, v);
-        }
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
             .with_address_limit(step.address_limit);
         if self.platform != Platform::Macos {
-            return run_capped(&cmd, spec, log, cancel);
+            return run_capped(&direct_step(ws, step), spec, log, cancel);
         }
 
         let foreground = ws.job.is_none() && !self.require_seatbelt;
@@ -436,7 +460,9 @@ impl Executor for Local {
                         )?;
                         Ok(run_capped(&cmd, spec, log, cancel))
                     }
-                    MacStepMode::ConsoleUser => Ok(run_capped(&cmd, spec, log, cancel)),
+                    MacStepMode::ConsoleUser => {
+                        Ok(run_capped(&direct_step(ws, step), spec, log, cancel))
+                    }
                 }
             })
             .unwrap_or_else(|e| StepRun {
@@ -714,13 +740,128 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
-            cargo_slot: None,
+            cargo: None,
         };
         let mut cmd = inherited_step(&step, &cwd, &tmp).unwrap();
         cmd.env("HGL_AI_HUB_CREDENTIAL", "fixture")
             .env("CODEX_HOME", "fixture");
         assert!(cmd.status().unwrap().success());
         assert!(tmp.join("proof").is_file());
+    }
+
+    #[test]
+    fn supervisor_task_cargo_paths_win_in_each_macos_step_mode() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let ws = Workspace {
+            src: root.display().to_string(),
+            build: root.join("build").display().to_string(),
+            tmp: root.display().to_string(),
+            job: None,
+            clone: None,
+            base_sha: None,
+        };
+        let step = StepSpec {
+            cargo: Some(CargoPaths::Task {
+                home: root.join("cargo-home"),
+                build: root.join("build"),
+            }),
+            name: "task-cargo".into(),
+            cwd: ".".into(),
+            env: vec![
+                ("CARGO_HOME".into(), "recipe-cargo-home".into()),
+                (
+                    "CARGO_BUILD_BUILD_DIR".into(),
+                    "recipe-intermediates".into(),
+                ),
+            ],
+            script: r#"set -e
+test "$CARGO_HOME" = "$PWD/cargo-home"
+test "$CARGO_BUILD_BUILD_DIR" = "$PWD/build/intermediates""#
+                .into(),
+            mem_bytes: 1 << 30,
+            time: Duration::from_secs(10),
+            address_limit: true,
+        };
+        for mode in [
+            MacStepMode::MultiUser,
+            MacStepMode::Inherited,
+            MacStepMode::ConsoleUser,
+        ] {
+            let mut cmd = match mode {
+                MacStepMode::MultiUser => {
+                    let mut cmd = Command::new("/usr/bin/env");
+                    let launcher_paths = [("CARGO_HOME".into(), "builder-cargo-home".into())];
+                    step_environment(&mut cmd, &step, &launcher_paths).unwrap();
+                    cmd.current_dir(&root);
+                    cmd
+                }
+                MacStepMode::Inherited => inherited_step(&step, &root, &root).unwrap(),
+                MacStepMode::ConsoleUser => direct_step(&ws, &step),
+            };
+            assert!(cmd.status().unwrap().success(), "{}", mode.label());
+        }
+    }
+
+    #[test]
+    fn multi_user_task_cargo_grants_are_separate_from_builder_leases() {
+        let fixture = tempfile::tempdir().unwrap();
+        let task = fixture.path().join("task");
+        let home = task.join("cargo-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let build = task.join("build");
+        let output = fixture.path().join("custom-build-dir");
+        let ws = Workspace {
+            src: task.display().to_string(),
+            build: output.display().to_string(),
+            tmp: task.display().to_string(),
+            job: None,
+            clone: None,
+            base_sha: None,
+        };
+        let local = Local::new(fixture.path().into(), BTreeMap::new(), Git::default());
+        let mut grants = Vec::new();
+        local
+            .grant_step_paths(
+                &ws,
+                Some(&CargoPaths::Task {
+                    home: home.clone(),
+                    build: build.clone(),
+                }),
+                |path, write| {
+                    assert!(path.is_dir());
+                    grants.push((path.to_owned(), write));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            grants,
+            [(output, true), (home, true), (build.clone(), true)]
+        );
+        let mut lease_grant = None;
+        let slot = local.cargo_cache_dir().join("slot");
+        let job = Workspace {
+            job: Some(task.display().to_string()),
+            ..ws
+        };
+        local
+            .grant_step_paths(
+                &job,
+                Some(&CargoPaths::BuilderLease(slot.clone())),
+                |path, write| {
+                    lease_grant = Some((path.to_owned(), write));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(lease_grant, Some((slot, true)));
+        let error = local
+            .grant_step_paths(&job, Some(&CargoPaths::BuilderLease(build)), |_, _| {
+                panic!("a task directory is not a builder lease")
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "unexpected Cargo lease directory");
     }
 
     #[test]

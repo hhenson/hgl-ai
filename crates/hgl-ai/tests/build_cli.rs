@@ -1516,7 +1516,7 @@ fn local_task_builds_seed_and_reuse_an_isolated_cargo_home() {
 name = "cached"
 run = '''
 set -eu
-test "$CARGO_HOME" = "$HGL_AI_TASK_DIR/cargo-home"
+test "$CARGO_HOME" = "${HGL_AI_BUILD_DIR%/*}/cargo-home"
 test -s "$CARGO_HOME/registry/cache/demo/old.crate"
 test -s "$CARGO_HOME/registry/index/demo/.cache/old"
 test -s "$CARGO_HOME/git/db/demo/HEAD"
@@ -1629,7 +1629,7 @@ fn local_task_builds_use_the_inherited_config_relative_wrapper() {
 name = "check"
 run = '''
 set -eu
-test "$CARGO_BUILD_BUILD_DIR" = "$HGL_AI_TASK_DIR/build/intermediates"
+test "$CARGO_BUILD_BUILD_DIR" = "$HGL_AI_BUILD_DIR/intermediates"
 cargo check --locked --offline
 '''
 "#,

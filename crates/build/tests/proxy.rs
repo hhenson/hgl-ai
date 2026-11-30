@@ -163,7 +163,7 @@ fn alive(pid: &str) -> bool {
 
 fn step(name: &str, script: &str, time: Duration) -> StepSpec {
     StepSpec {
-        cargo_slot: None,
+        cargo: None,
         name: name.into(),
         script: script.into(),
         cwd: ".".into(),
