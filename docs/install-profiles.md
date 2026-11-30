@@ -435,7 +435,8 @@ Run the reviewed script as the same owner, or repeat the command without
 LaunchAgents, unloads their jobs, verifies UIDs and admin membership,
 creates each role's configured work directory as that user, and prepares each
 job's log file (owned by its role, mode 0600) in a root-owned directory.
-It then loads root-owned plists with explicit `UserName` and private `HOME`. Existing accounts may use `/Users/NAME`.
+It then loads root-owned plists with explicit `UserName` and private `HOME`.
+For existing accounts, the installer uses the registered home directory.
 New role homes are `/Library/NAME`, mode 0700. A reinstall can reuse the
 builder's installed credential. For a seats-only host use `--no-builder` in
 place of both builder flags. This also retires an installed builder daemon.

@@ -718,6 +718,10 @@ pub(crate) mod fake {
     use super::*;
     use crate::env::Os;
 
+    pub fn dscl_user(name: &str) -> String {
+        format!("/Users/{name}")
+    }
+
     pub fn env(home: &Path, os: Os) -> Env {
         Env {
             probe_credentials: hgl_ai_usage::auth::ProbeCredentials::new(Some(home), |_| None),

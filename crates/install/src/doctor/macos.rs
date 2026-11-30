@@ -321,7 +321,8 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Os, Output, sys::fake::Fake};
+    use crate::sys::fake::{Fake, dscl_user};
+    use crate::{Os, Output};
 
     #[test]
     fn doctor_accepts_sign_in_only_from_the_running_bridge_pid() {
@@ -456,6 +457,7 @@ fallback = [{ runtime = "codex", tier = "fast" }]
         let d = tempfile::tempdir().unwrap();
         let f = Fake::new(d.path(), Os::MacOs);
         for marked in [true, false] {
+            let home = d.path().join("first.last");
             f.on(move |cmd| {
                 let args: Vec<_> = cmd.args.iter().map(String::as_str).collect();
                 match (cmd.program.as_str(), args.as_slice()) {
@@ -480,10 +482,14 @@ fallback = [{ runtime = "codex", tier = "fast" }]
                     ("launchctl", ["print", "gui/520/io.github.hhenson.hgl-ai.bridge"]) => {
                         Output::success("state = running")
                     }
-                    ("dscl", [".", "-read", "/Users/first.last", "NFSHomeDirectory"]) => {
-                        Output::success("NFSHomeDirectory: /Users/first.last")
+                    ("dscl", [".", "-read", record, "NFSHomeDirectory"])
+                        if *record == dscl_user("first.last") =>
+                    {
+                        Output::success(format!("NFSHomeDirectory: {}", home.display()))
                     }
-                    ("stat", ["-f", "%Lp", "/Users/first.last"]) => Output::success("755"),
+                    ("stat", ["-f", "%Lp", path]) if Path::new(path) == home => {
+                        Output::success("755")
+                    }
                     _ => Output::failure(1, ""),
                 }
             });
@@ -573,7 +579,9 @@ fallback = [{ runtime = "codex", tier = "fast" }]
                         ("id", ["-u", "agents"]) => Output::success("520"),
                         ("id", ["-Gn", _]) => Output::success(groups),
                         ("ps", ["-o", "uid=", "-p", "41"]) => Output::success(live),
-                        ("dscl", [".", "-read", "/Users/owner", "NFSHomeDirectory"]) => {
+                        ("dscl", [".", "-read", record, "NFSHomeDirectory"])
+                            if *record == dscl_user("owner") =>
+                        {
                             Output::success(format!("NFSHomeDirectory: {}", home.display()))
                         }
                         ("sudo", ["-n", "-u", "agents", "/bin/sh", "-c", probe, "sh", path])

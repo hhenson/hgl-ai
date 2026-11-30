@@ -1629,16 +1629,21 @@ mod tests {
                 "installed, not loaded (system, user agents)",
             ),
         ] {
+            let home = d.path().join("owner");
             f.on(move |cmd| {
                 let args: Vec<_> = cmd.args.iter().map(String::as_str).collect();
                 match (cmd.program.as_str(), args.as_slice()) {
                     ("stat", ["-f", "%u", "/dev/console"]) => Output::success("501"),
                     ("id", ["-un", "501"]) => Output::success("owner"),
                     ("id", ["-u", "owner"]) => Output::success("501"),
-                    ("dscl", [".", "-read", "/Users/owner", "NFSHomeDirectory"]) => {
-                        Output::success("NFSHomeDirectory: /Users/owner")
+                    ("dscl", [".", "-read", record, "NFSHomeDirectory"])
+                        if *record == crate::sys::fake::dscl_user("owner") =>
+                    {
+                        Output::success(format!("NFSHomeDirectory: {}", home.display()))
                     }
-                    ("stat", ["-f", "%Lp", "/Users/owner"]) => Output::success("755"),
+                    ("stat", ["-f", "%Lp", path]) if Path::new(path) == home => {
+                        Output::success("755")
+                    }
                     ("id", ["-un"]) => Output::success("agents"),
                     ("plutil", ["-extract", "UserName", .., p])
                         if p.ends_with("hgl-ai.bridge.plist") =>

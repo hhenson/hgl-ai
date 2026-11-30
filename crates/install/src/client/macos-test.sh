@@ -18,7 +18,7 @@ sysadminctl() {
     echo "$2" >> "$fixture/created"
 }
 dscl() {
-    if [ "$3" = /Users/owner ]; then echo "NFSHomeDirectory: $owner_home"
+    if [ "$3" = "/Users/$(id -un)" ]; then echo "NFSHomeDirectory: $owner_home"
     else echo "NFSHomeDirectory: $fixture/Library/${3##*/}"
     fi
 }

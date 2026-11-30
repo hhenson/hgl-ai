@@ -420,9 +420,11 @@ mod tests {
         let mut f = Fake::new(fixture, Os::MacOs);
         f.env.exe = "/usr/local/bin/hgl-ai".into();
         let owner_home = f.env.home.clone();
+        let record = crate::sys::fake::dscl_user("owner");
+        let owner_lookup = format!("dscl . -read {record} NFSHomeDirectory");
         f.on(move |cmd| match cmd.line().as_str() {
             "id -un" => Output::success("owner"),
-            "dscl . -read /Users/owner NFSHomeDirectory" => {
+            line if line == owner_lookup => {
                 Output::success(format!("NFSHomeDirectory: {}", owner_home.display()))
             }
             _ => Output::failure(1, "not found"),
