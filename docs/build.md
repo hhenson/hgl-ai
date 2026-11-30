@@ -281,3 +281,20 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 The landing scripts, the desk's regression sets (now recipe steps), the three platform gate
 scripts and the hand-run three-machine landing. The controller still judges and approves;
 the merge queue does the merging.
+
+## Linux role images
+
+Run `python3 containers/build.py all` from a Linux checkout with rootless
+Podman and Python 3.11 or newer. Use `builder` or `seats` in place of `all`
+to build one role and its toolchain. The command prints the local tag and
+OCI manifest digest for each image. It checks the installed versions offline
+as the role user on a read-only root, including a deliberately wrong NATS pin.
+
+`containers/versions.toml` lists supported native platforms, the Ubuntu
+base digest, package versions, Rust toolchains and CLI pins. The static
+`hgl-ai` binary is built from this checkout with Cargo.lock. Update its
+version in the image lock when the workspace version changes.
+
+The recipes accept `HGL_SDK_HGRAPH` and `HGL_SDK_HGRAPH_DEPS` at runtime.
+A supplied conda prefix must appear at its original build path. SDK placement
+and registry selection remain open on [#384](https://github.com/hhenson/hgl-ai/issues/384).
