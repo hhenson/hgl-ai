@@ -18,6 +18,7 @@ async fn precheck_worker_reuses_a_durable_result_after_restart() {
     let worker_credential = issue(&mut users, "precheck", HubRole::Precheck);
     let coord_credential = issue(&mut users, "coord", HubRole::Coord);
     let nats_conf = root.join("nats.conf");
+    std::fs::create_dir_all(root.join("store")).unwrap();
     let conf = render_conf("127.0.0.1", 0, &root.join("store"), &Auth::Accounts(&users))
         .replace("port: 0\n", "port: -1\n");
     std::fs::write(&nats_conf, conf).unwrap();

@@ -558,10 +558,10 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     let no_client = server_side || client_user.is_some() || no_seats;
     let path = client_path(sys);
     if let Some(cfg) = &cfg
-        && let Some(path) = &cfg.precheck.credential_file
+        && let Some(credential_file) = &cfg.precheck.credential_file
     {
         let name = "precheck credential";
-        let credential_path = env.expand(path);
+        let credential_path = env.expand(credential_file);
         let valid = matches!(token::read_credential(sys, &credential_path),
             Ok(Some(hgl_ai_bus::Credential::Nkey { role, .. })) if role.as_deref() == Some("precheck"))
             && sys.mode(&credential_path).is_ok_and(token::mode_ok);
