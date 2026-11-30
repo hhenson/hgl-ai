@@ -14,6 +14,10 @@ use hgl_ai_tree::{Create, Trees};
 #[path = "bridge_cli/handover.rs"]
 mod handover;
 
+#[cfg(feature = "integration-tests")]
+#[path = "bridge_cli/precheck.rs"]
+mod precheck;
+
 /// A scratch directory under cargo's target tmp dir, removed on drop.
 struct Scratch(PathBuf);
 
@@ -340,6 +344,11 @@ struct Hub {
 
 impl Hub {
     fn start(dir: &Path) -> Option<Hub> {
+        let token = format!("br{}", std::process::id());
+        Self::start_with(dir, &["--auth".as_ref(), token.as_ref()], token.clone())
+    }
+
+    fn start_with(dir: &Path, auth: &[&std::ffi::OsStr], token: String) -> Option<Hub> {
         let Some(bin) = std::env::split_paths(&std::env::var_os("PATH")?)
             .map(|d| d.join("nats-server"))
             .find(|p| p.is_file())
@@ -347,9 +356,9 @@ impl Hub {
             eprintln!("skipped: nats-server is not on PATH");
             return None;
         };
-        let token = format!("br{}", std::process::id());
         let child = Command::new(bin)
-            .args(["-js", "-a", "127.0.0.1", "-p", "-1", "--auth", &token])
+            .args(["-js", "-a", "127.0.0.1", "-p", "-1"])
+            .args(auth)
             .arg("-sd")
             .arg(dir.join("store"))
             .arg("--ports_file_dir")

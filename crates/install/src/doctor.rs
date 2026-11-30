@@ -561,10 +561,10 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         && let Some(path) = &cfg.precheck.credential_file
     {
         let name = "precheck credential";
-        let path = env.expand(path);
-        let valid = matches!(token::read_credential(sys, &path),
+        let credential_path = env.expand(path);
+        let valid = matches!(token::read_credential(sys, &credential_path),
             Ok(Some(hgl_ai_bus::Credential::Nkey { role, .. })) if role.as_deref() == Some("precheck"))
-            && sys.mode(&path).is_ok_and(token::mode_ok);
+            && sys.mode(&credential_path).is_ok_and(token::mode_ok);
         out.push(if valid {
             Check::ok(name, "precheck-role NKey (mode 600)")
         } else {
@@ -574,6 +574,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 "install the service credential with mode 600 (docs/install-profiles.md)",
             )
         });
+        let saved = env.probe_credentials.saved_agent();
         for runtime in cfg
             .precheck
             .models
@@ -586,13 +587,13 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             .collect::<std::collections::BTreeSet<_>>()
         {
             let name = format!("precheck CLI {runtime}");
-            out.push(match sys.which_on(&client_path(sys), runtime.as_str()) {
+            out.push(match sys.which_on(&path, runtime.as_str()) {
                 None => Check::fail(
                     name,
                     "not on PATH",
                     format!("install {runtime} for the bridge user"),
                 ),
-                Some(_) if !env.probe_credentials.present(runtime) => Check::fail(
+                Some(_) if !saved.present(runtime) => Check::fail(
                     name,
                     "no saved login for the bridge user",
                     sign_in_fix(runtime),

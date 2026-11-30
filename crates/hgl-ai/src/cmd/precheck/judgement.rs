@@ -117,6 +117,7 @@ impl Runner for ConfiguredRunner {
             },
             stopped,
             "",
+            model::Login::Inherited,
         )
         .await;
         Ok(run.reply.into())

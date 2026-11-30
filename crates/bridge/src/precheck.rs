@@ -193,6 +193,7 @@ impl Worker<'_> {
             },
             stop,
             &marker,
+            model::Login::Saved,
         )
         .await;
         if run.started

@@ -711,7 +711,7 @@ required for the write boundary.
    Issue a separate credential with `hgl-ai server user add precheck --role precheck`.
    Install it with mode 0600 in the bridge user's account.
 2. Set matching `[precheck]` model names and named bindings in the coordinator's
-   and bridge user's configurations. For example:
+   and bridge user's configurations. The following configuration selects one model.
 
    ```toml
    [precheck]

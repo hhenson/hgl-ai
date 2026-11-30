@@ -20,6 +20,11 @@ use crate::{
 
 const MAX_EVENT: usize = 128 * 1024;
 
+pub enum Login {
+    Saved,
+    Inherited,
+}
+
 pub struct ModelRun {
     pub reply: RunReply,
     pub started: bool,
@@ -34,6 +39,7 @@ pub async fn run(
     mut limits: Limits,
     mut shutdown: watch::Receiver<bool>,
     marker: &str,
+    login: Login,
 ) -> ModelRun {
     let mut reply = RunReply::unavailable(ModelStatus::Failed);
     let Ok(dir) = tempfile::Builder::new().prefix("precheck-").tempdir() else {
@@ -43,7 +49,15 @@ pub async fn run(
             quota: false,
         };
     };
-    let spec = command(bin, model, dir.path(), prompt);
+    let mut spec = command(bin, model, dir.path(), prompt);
+    let credentials = match login {
+        Login::Saved => {
+            spec.isolated = true;
+            spec.env = login_env();
+            ProbeCredentials::from_env().saved_agent()
+        }
+        Login::Inherited => ProbeCredentials::from_env(),
+    };
     let marker = if marker.is_empty() {
         dir.path()
             .file_name()
@@ -53,13 +67,6 @@ pub async fn run(
     } else {
         marker
     };
-    let credentials =
-        ProbeCredentials::new(std::env::var_os("HOME").as_deref().map(Path::new), |key| {
-            spec.env
-                .iter()
-                .find(|(name, _)| name == key)
-                .map(|(_, value)| value.clone())
-        });
     limits.max_line = MAX_EVENT;
     limits.timeout = limits.timeout.min(MODEL_TIMEOUT);
     let (stop, stopped) = watch::channel(Stop::None);
@@ -208,11 +215,15 @@ fn command(bin: &Path, binding: &Resolved, cwd: &Path, prompt: &str) -> CmdSpec 
                 "--output-format",
                 "stream-json",
                 "--verbose",
+                "--safe-mode",
                 "--restricted",
                 "--tools",
                 "",
                 "--strict-mcp-config",
+                "--setting-sources",
+                "",
                 "--disable-slash-commands",
+                "--no-chrome",
                 "--no-session-persistence",
                 "--permission-mode",
                 "dontAsk",
@@ -229,9 +240,9 @@ fn command(bin: &Path, binding: &Resolved, cwd: &Path, prompt: &str) -> CmdSpec 
     }
     CmdSpec {
         program: bin.to_owned(),
-        isolated: true,
+        isolated: false,
         args: args.into_iter().map(Into::into).collect(),
-        env: login_env(),
+        env: Vec::new(),
         cwd: cwd.to_path_buf(),
         input,
     }
