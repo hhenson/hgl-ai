@@ -14,7 +14,7 @@ use hgl_ai_bus::{Credential, Feed};
 use hgl_ai_install::nats::{Auth, render_conf};
 use hgl_ai_install::users::{Registry, Role};
 use hgl_ai_owner::{Ask, Choice, Priority, QOption, ThreadState};
-use hgl_ai_proto::{Kind, Note, STREAM_OWNER};
+use hgl_ai_proto::{Kind, Note, STREAM_OWNER, parse_stamp};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -408,6 +408,7 @@ impl FakeSlack {
             settings(),
             Seat::new("seat").unwrap(),
             "https://console.example.com".into(),
+            OwnerTimeZone::default(),
             Web::new(self.base.clone(), "xapp-test".into(), "xoxb-test".into()).unwrap(),
         )
         .await
@@ -917,7 +918,8 @@ async fn slack_and_console_share_owner_actions_once() {
     let seat = hub.bus("seat").await;
     let controller = Seat::new("seat").unwrap();
     let fake = FakeSlack::start().await;
-    let adapter = fake.adapter(&slack).await;
+    let mut adapter = fake.adapter(&slack).await;
+    adapter.timezone = serde_json::from_str("\"Asia/Dubai\"").unwrap();
     let mut outbound = adapter.open_feed().await.unwrap();
     let mut inbound = console
         .owner_feed(
@@ -1115,6 +1117,15 @@ async fn slack_and_console_share_owner_actions_once() {
         let edited = fake.items().last().unwrap().clone();
         assert_terminal(&edited, "Answered");
         assert!(edited["text"].as_str().unwrap().contains("Thanks"));
+        let at = parse_stamp(&answer.at).unwrap() + chrono::Duration::hours(4);
+        let signature = format!("[The Owner, {} +04:00]", at.format("%Y-%m-%d %H:%M"));
+        assert!(edited["text"].as_str().unwrap().contains(&signature));
+        assert!(
+            edited["blocks"][0]["text"]["text"]
+                .as_str()
+                .unwrap()
+                .contains(&signature)
+        );
         assert!(
             inbound
                 .next(Duration::from_millis(100))
@@ -1234,6 +1245,7 @@ async fn startup_retry_logs_and_persists_error_then_clears_it() {
         settings(),
         Seat::new("seat").unwrap(),
         "https://console.example.com".into(),
+        OwnerTimeZone::default(),
         web,
     )
     .await
@@ -1665,6 +1677,7 @@ async fn status_feed_recovers_a_post_without_blocking_qa() {
     let key = format!("TQA.CSTATUS.digest.{through}");
     let batch = Digest {
         v: digest::VERSION,
+        since: Some(through - 3600),
         through,
         reports: vec![Report {
             seq: 7,
@@ -1715,6 +1728,7 @@ async fn status_feed_recovers_a_post_without_blocking_qa() {
         assert!(fake.items().is_empty());
         let checkpoint = Digest {
             v: digest::VERSION,
+            since: None,
             through: through - 3600,
             reports: vec![],
             decisions: vec![],

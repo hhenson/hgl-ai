@@ -3,6 +3,8 @@
 
 use std::fmt::Write as _;
 
+use hgl_ai_config::OwnerTimeZone;
+
 /// Escape text for HTML element content and quoted attribute values.
 pub fn esc(s: &str) -> String {
     let mut output = String::with_capacity(s.len());
@@ -10,19 +12,15 @@ pub fn esc(s: &str) -> String {
     output
 }
 
-/// `20261127T041100Z` → `2026-11-27 04:11 UTC`; other text as it is.
-pub fn when(stamp: &str) -> String {
-    hgl_ai_proto::parse_stamp(stamp)
-        .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
-        .unwrap_or_else(|| stamp.to_string())
-}
-
-/// A `<time>` element for a compact stamp.
-pub fn time(stamp: &str) -> String {
+/// A local time with its UTC instant in the tooltip and machine-readable attribute.
+pub fn time(stamp: &str, timezone: OwnerTimeZone) -> String {
+    let Some(at) = hgl_ai_proto::parse_stamp(stamp) else {
+        return esc(stamp);
+    };
+    let utc = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     format!(
-        "<time datetime=\"{}\">{}</time>",
-        esc(stamp),
-        esc(&when(stamp))
+        "<time datetime=\"{utc}\" title=\"{utc}\">{}</time>",
+        timezone.format(at)
     )
 }
 
@@ -32,14 +30,14 @@ pub fn text_block(s: &str) -> String {
 }
 
 /// Status reports for the server-rendered page.
-pub fn status_reports(rows: &[(u64, hgl_ai_owner::Status)]) -> String {
+pub fn status_reports(rows: &[(u64, hgl_ai_owner::Status)], timezone: OwnerTimeZone) -> String {
     if rows.is_empty() {
         return "<p>No status report in the last 30 days.</p>".into();
     }
     let mut body = String::new();
     for (seq, status) in rows {
         let at = hgl_ai_proto::parse_stamp(&status.at)
-            .map_or_else(|| "Unknown time".into(), |_| time(&status.at));
+            .map_or_else(|| "Unknown time".into(), |_| time(&status.at, timezone));
         let _ = write!(
             body,
             "<article id=\"status-{seq}\" class=\"report\"><h2>{at} from {}</h2>{}</article>",
@@ -128,8 +126,10 @@ mod tests {
             body: "## Ready\n\n<b>literal</b> and **bold**".into(),
             review_checkpoint: None,
         };
-        let fragment = status_reports(&[(7, row)]);
+        let dubai = serde_json::from_str("\"Asia/Dubai\"").unwrap();
+        let fragment = status_reports(&[(7, row)], dubai);
         assert!(fragment.contains("id=\"status-7\""));
+        assert!(fragment.contains("title=\"2026-11-27T04:11:00Z\">2026-11-27 08:11 +04:00</time>"));
         assert!(fragment.contains("<h2>Ready</h2>"));
         assert!(fragment.contains("&lt;b&gt;literal&lt;/b&gt; and <strong>bold</strong>"));
     }
@@ -140,13 +140,14 @@ mod tests {
             esc("<a href=\"x\">&'"),
             "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
         );
-        assert_eq!(when("20261127T041100Z"), "2026-11-27 04:11 UTC");
-        assert_eq!(when("soon"), "soon");
+        let utc = OwnerTimeZone::default();
+        let dubai: OwnerTimeZone = serde_json::from_str("\"Asia/Dubai\"").unwrap();
         assert_eq!(
-            when("aaa\u{e9}105T090000Z"),
-            "aaa\u{e9}105T090000Z",
-            "never sliced"
+            time("20261127T041159Z", dubai),
+            "<time datetime=\"2026-11-27T04:11:59Z\" title=\"2026-11-27T04:11:59Z\">2026-11-27 08:11 +04:00</time>"
         );
+        assert!(time("20261127T041100Z", utc).ends_with("2026-11-27 04:11 UTC</time>"));
+        assert_eq!(time("é<script>", dubai), "é&lt;script&gt;");
         let p = page("T<x>", None, Some("down"), "<p>b</p>");
         assert!(p.contains("<title>T&lt;x&gt; · hgl-ai console</title>"));
         assert!(p.contains("role=\"alert\">down</p>"));

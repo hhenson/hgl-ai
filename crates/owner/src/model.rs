@@ -133,11 +133,14 @@ impl Message {
 
     /// `HPH, 27 Nov 14:05` for the owner's words; the seat and time for an agent's.
     pub fn signature(&self) -> String {
-        match (&self.handle, &self.user) {
-            (Some(h), _) => signed(h, &self.at),
-            (None, Some(u)) => signed(u, &self.at),
-            (None, None) => signed(&self.sender, &self.at),
-        }
+        signed(self.author(), &self.at)
+    }
+
+    pub fn author(&self) -> &str {
+        self.handle
+            .as_deref()
+            .or(self.user.as_deref())
+            .unwrap_or(&self.sender)
     }
 }
 

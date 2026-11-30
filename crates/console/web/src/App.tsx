@@ -9,8 +9,9 @@ import { BacklogBars, UsageMeters } from "./Charts";
 import { StatusReports } from "./StatusReports";
 import { Grid } from "./Grid";
 import { start } from "./hub";
+import { ownerTime, relative } from "./parse";
 import type { Connection, Store } from "./store";
-import { TABS } from "./tables";
+import { TABS, type TabNote } from "./tables";
 
 const LABEL: Record<Connection, string> = {
   connecting: "Connecting to the hub…",
@@ -23,6 +24,22 @@ const LABEL: Record<Connection, string> = {
 function tabFromHash(): string {
   const h = decodeURIComponent(window.location.hash.slice(1));
   return TABS.some((t) => t.id === h) ? h : TABS[0].id;
+}
+
+function LocalTime({ at, timezone }: { at: number; timezone: string }) {
+  const utc = new Date(at).toISOString();
+  return <time dateTime={utc} title={utc}>{ownerTime(at, timezone)}</time>;
+}
+
+function Reading({ note, timezone }: { note: TabNote; timezone: string }) {
+  const { prefix, readAt, suffix } = note;
+  return (
+    <p className="meta mt-3">
+      {prefix}
+      {readAt === null ? "Read never." : <>Read {relative(readAt, Date.now())} (<LocalTime at={readAt} timezone={timezone} />).</>}
+      {suffix}
+    </p>
+  );
 }
 
 export function App({ store }: { store: Store }) {
@@ -64,10 +81,11 @@ export function App({ store }: { store: Store }) {
     setTab(id);
   };
   const open = session.data?.open_questions;
+  const timezone = session.data?.timezone ?? "UTC";
   const openCount = open ? Object.values(open).reduce((a, b) => a + b, 0) : null;
   const status =
     viewer.error ? `No hub credential: ${(viewer.error as Error).message}` :
-    meta.connection === "connected" && meta.updated ? `Live; updated ${new Date(meta.updated).toLocaleTimeString()}` :
+    meta.connection === "connected" && meta.updated !== null ? <>Live; updated <LocalTime at={meta.updated} timezone={timezone} /></> :
     LABEL[meta.connection] + (meta.detail ? `: ${meta.detail}` : "");
   const live = meta.connection === "connected";
 
@@ -108,13 +126,13 @@ export function App({ store }: { store: Store }) {
           {TABS.map((t) => (
             // Every panel stays mounted, so a grid keeps its sort, filter and scroll.
             <Tabs.Content key={t.id} value={t.id} forceMount className="panel">
-              {meta.notes[t.id] ? <p className="meta mt-3">{meta.notes[t.id]}</p> : null}
-              {t.id === "reports" && tab === t.id && sessionValid ? <StatusReports /> : null}
+              {meta.notes[t.id] ? <Reading note={meta.notes[t.id]} timezone={timezone} /> : null}
+              {t.id === "reports" && tab === t.id && sessionValid ? <StatusReports timezone={timezone} /> : null}
               {t.chart === "usage" ? <UsageMeters store={store} /> : t.chart === "backlog" ? <BacklogBars store={store} /> : null}
               {t.tables.map((d) => (
                 <section key={d.id} aria-label={d.caption}>
                   <p className="caption">{d.caption}</p>
-                  <Grid def={d} store={store} />
+                  <Grid def={d} store={store} timezone={timezone} />
                 </section>
               ))}
             </Tabs.Content>

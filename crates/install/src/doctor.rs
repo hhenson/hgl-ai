@@ -123,6 +123,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                     c.seats.len()
                 ),
             ));
+            out.push(Check::ok("owner timezone", c.owner.timezone.name()));
             Some(c)
         }
         Ok(None) if managed_client.is_some() => None,
@@ -1836,6 +1837,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let f = healthy(d.path());
         let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.owner.timezone = serde_json::from_str("\"Asia/Dubai\"").unwrap();
         let secret = f.env.home.join(".config/hgl-ai/console/github.secret");
         std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
         std::fs::write(&secret, "s\n").unwrap();
@@ -1854,6 +1856,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{n}"))
         };
         assert_eq!(get("console users").level, Level::Warn, "nobody");
+        assert_eq!(get("owner timezone").detail, "Asia/Dubai");
         let mut with_old = cfg.clone();
         with_old.console.as_mut().unwrap().users = vec![
             hgl_ai_config::User::Plain("hhenson".into()),
