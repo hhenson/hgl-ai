@@ -428,7 +428,7 @@ mod tests {
         );
         assert!(!profile.contains("quoted"));
         assert!(profile.trim_end().ends_with(
-            "(deny process-info* (target others))\n(allow process-info* (target same-sandbox))"
+            "(deny process-info*)\n(allow process-info* (target same-sandbox))\n(allow process-info-listpids)"
         ));
         assert!(!profile.contains("(deny process-info-pidinfo)"));
         assert!(
