@@ -6,5 +6,5 @@
 (allow network-inbound (local ip "localhost:*"))
 (allow network-outbound (remote ip "localhost:*"))
 (deny network-outbound
-  (remote ip "localhost:22")
-  (remote ip (string-append "localhost:" (param "PROXY_PORT"))))
+  (remote tcp "localhost:22")
+  (remote tcp (string-append "localhost:" (param "PROXY_PORT"))))

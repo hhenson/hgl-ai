@@ -5,4 +5,4 @@
 (allow network-bind (local ip "localhost:*"))
 (allow network-inbound (local ip "localhost:*"))
 (allow network-outbound (remote ip "localhost:*"))
-(deny network-outbound (remote ip "localhost:22"))
+(deny network-outbound (remote tcp "localhost:22"))
