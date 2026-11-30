@@ -113,7 +113,10 @@ impl Release {
 
     pub(crate) fn validate(&self) -> Result<()> {
         let v = &self.version;
-        if v.tag.matches("{version}").count() != 1 || !component(&v.tag.replace("{version}", "1")) {
+        if v.tag.matches("{version}").count() != 1
+            || v.tag.ends_with(".lock")
+            || !component(&v.tag.replace("{version}", "1"))
+        {
             return Err(invalid(
                 "release tag must be a tag name with one {version} placeholder",
             ));

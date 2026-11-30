@@ -21,7 +21,7 @@ use config::{Scheme, Source, Target, Trigger, TriggerKind, component};
 
 pub fn parse_selector(selector: &str) -> Result<(String, Option<String>)> {
     let (repo, name) = match selector.split_once(':') {
-        Some((repo, name)) if component(name) => (repo, Some(name.to_string())),
+        Some((repo, name)) if check_repo(name).is_ok() => (repo, Some(name.to_string())),
         Some(_) => return Err(invalid("expected a release selector REPO[:NAME]")),
         None => (selector, None),
     };
@@ -158,13 +158,19 @@ pub async fn plan<'a, G: Gh>(
         return Err(invalid("--merge must name a configured Homebrew target"));
     }
 
-    let api = format!("repos/{}", settings.full(repo));
-    let main = main_at(gh, &api).await?;
+    let full = settings.full(repo);
+    let api = format!("repos/{full}");
+    let read_main = || async {
+        crate::repo_config::main_head(gh, &full)
+            .await
+            .map_err(redacted_gh_error("could not read current main commit"))
+    };
+    let main = read_main().await?;
     let (first, rest) = release
         .version
         .sources
         .split_first()
-        .expect("validated sources");
+        .ok_or_else(|| invalid("release version has no sources"))?;
     let current = read_source(gh, &api, &main, first).await?;
     for source in rest {
         if read_source(gh, &api, &main, source).await? != current {
@@ -184,10 +190,10 @@ pub async fn plan<'a, G: Gh>(
         part,
     )?;
     let tag = release.version.tag.replace("{version}", &next);
-    if !component(&tag) {
+    if !component(&tag) || tag.ends_with(".lock") {
         return Err(invalid("computed release tag is invalid"));
     }
-    if main_at(gh, &api).await? != main {
+    if read_main().await? != main {
         return Err(invalid(
             "main advanced while planning the release; rerun the dry run",
         ));
@@ -207,24 +213,6 @@ pub async fn plan<'a, G: Gh>(
         targets: &release.targets,
         merge_targets,
     })
-}
-
-async fn main_at<G: Gh>(gh: &ReadOnly<G>, api: &str) -> Result<String> {
-    #[derive(Deserialize)]
-    struct Ref {
-        object: Commit,
-    }
-
-    #[derive(Deserialize)]
-    struct Commit {
-        sha: String,
-    }
-
-    let reference: Ref = get(gh, &format!("{api}/git/ref/heads/main"), 16 << 10).await?;
-    if hgl_ai_proto::check_head(&reference.object.sha).is_err() {
-        return Err(invalid("GitHub returned an invalid main commit"));
-    }
-    Ok(reference.object.sha)
 }
 
 async fn read_source<G: Gh>(

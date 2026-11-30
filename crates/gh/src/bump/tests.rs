@@ -211,6 +211,8 @@ timeout = "1h"
     let secret = "ghp_abcdefghijklmnopqrstuvwxyz";
     for text in [
         format!("{CONFIG}{CONFIG}"),
+        CONFIG.replace("source = \"cargo-workspace\"", "source = \"file\""),
+        CONFIG.replace("tag = \"{version}\"", "tag = \"{version}.lock\""),
         CONFIG.replace("containers/versions.toml", "../versions.toml"),
         CONFIG.replace("containers/versions.toml", "Cargo.toml"),
         CONFIG.replace(
@@ -228,4 +230,38 @@ timeout = "1h"
         assert!(!error.to_string().contains(secret));
     }
     assert!(parse_selector(&format!("hgl-ai:{secret}")).is_err());
+}
+
+#[test]
+fn one_repository_can_preview_explicit_files_and_existing_adapter_declarations() {
+    let declarations = r#"
+[[release]]
+name = "plugin"
+[release.version]
+source = "plugin-xml"
+scheme = "semver"
+tag = "plugin-v{version}"
+[release.trigger]
+kind = "workflow-dispatch"
+[[release.target]]
+name = "ide"
+kind = "jetbrains-marketplace"
+"#;
+    let config = Config::parse("tools", &format!("{CONFIG}{declarations}")).unwrap();
+    assert!(matches!(
+        config.select("tools", None).unwrap(),
+        Entry::Sources(_)
+    ));
+    let summary = config
+        .select("tools", Some("plugin"))
+        .unwrap()
+        .summary("tools", 17);
+    assert_eq!(
+        summary,
+        json!({
+            "repo": "tools", "release": "plugin", "revision": 17,
+            "version": {"source": "plugin-xml", "scheme": "semver"}, "trigger": "workflow-dispatch",
+            "targets": [{"name": "ide", "kind": "jetbrains-marketplace"}]
+        })
+    );
 }
