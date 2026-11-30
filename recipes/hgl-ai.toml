@@ -79,3 +79,13 @@ address_limit = false
 time = "15m"
 parser = "lines"
 needs = ["tool:node", "tool:npm"]
+
+[[step]]
+name = "gh-routing-integration"
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests live_tests::routing_tiers"
+platforms = ["linux", "macos"]
+paths = ["crates/gh/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]

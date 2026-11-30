@@ -32,3 +32,6 @@ libc.workspace = true
 hgl-ai-install.workspace = true
 async-nats.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[features]
+integration-tests = []
