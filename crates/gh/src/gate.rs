@@ -1886,8 +1886,12 @@ async fn evaluate_with<G: Gh>(
     position: Option<crate::train::BuildPosition<'_>>,
 ) -> Result<Outcome> {
     hgl_ai_proto::check_head(asked)?;
-    let mut train_builds = position.and(builds.zip(lock));
-    let requests = if opts.train {
+    // Each front handoff starts a fresh landing helper. Share the train's durable
+    // build request so retries wait for the same job even before the builder starts.
+    let mut train_builds = builds
+        .zip(lock)
+        .filter(|_| position.is_some() || (act && opts.by == Lander::Coordinator));
+    let requests = if opts.train || train_builds.is_some() {
         Requests::Train(None)
     } else {
         Requests::Landing(builds.filter(|_| act))

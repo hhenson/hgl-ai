@@ -11,6 +11,7 @@ use crate::lock::{LandLock, holder};
 use crate::{Result, Settings, invalid};
 use hgl_ai_bus::Bus;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -120,6 +121,7 @@ pub async fn land_front<G: Gh>(
     s: &Settings,
     bus: &Bus,
     front: &Front,
+    builds: Arc<gate::GateBuilds>,
     merge_until: Option<tokio::time::Instant>,
 ) -> Result<Kind> {
     let repo = &front.repo;
@@ -152,6 +154,7 @@ pub async fn land_front<G: Gh>(
         },
         // The pinned gate returns its first deferral. Direct calls use the normal merge poll limit.
         timeout: crate::merge::POLL_LIMIT,
+        builds: Some(builds),
         what: Some(format!("pull request #{}", car.pr)),
         ..Default::default()
     };

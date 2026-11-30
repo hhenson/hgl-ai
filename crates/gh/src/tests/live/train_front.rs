@@ -5,6 +5,16 @@ use crate::gate::Kind as GateKind;
 use crate::train::{self, Car};
 use serde_json::{Value, json};
 
+// Each invocation represents a fresh landing helper, with its own build requester.
+fn land_front(
+    gh: &FakeGh,
+    s: &crate::Settings,
+    bus: &Bus,
+    front: &train::Front,
+) -> impl Future<Output = crate::Result<GateKind>> {
+    train::land_front(gh, s, bus, front, controller_builds().into(), None)
+}
+
 fn front_settings(url: &str) -> crate::Settings {
     let mut s = without_receipts(settings(), &["alpha"]);
     s.repos = vec!["alpha".into()];
@@ -183,16 +193,14 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
         .await
         .unwrap();
     assert!(matches!(
-        train::land_front(&plan, &s, &owner, &target, None).await,
+        land_front(&plan, &s, &owner, &target).await,
         Err(Error::Locked(_))
     ));
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     lock.release().await;
     let untouched = FakeGh::default();
     assert_eq!(
-        train::land_front(&untouched, &s, &owner, &target, None)
-            .await
-            .unwrap(),
+        land_front(&untouched, &s, &owner, &target).await.unwrap(),
         GateKind::Wait
     );
     assert!(untouched.calls().is_empty());
@@ -214,7 +222,7 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
         ),
     ] {
         assert_eq!(
-            train::land_front(&gh, &s, &owner, &target, None).await.unwrap(),
+            land_front(&gh, &s, &owner, &target).await.unwrap(),
             GateKind::Blocked
         );
         assert_eq!(posts(&gh, "merge-async"), 0);
@@ -238,7 +246,7 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
         let mut outside_target = target.clone();
         outside_target.main = outside;
         assert_eq!(
-            train::land_front(&moved, &s, &owner, &outside_target, None)
+            land_front(&moved, &s, &owner, &outside_target)
                 .await
                 .unwrap(),
             GateKind::Blocked
@@ -252,9 +260,7 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
         &open,
     );
     assert_eq!(
-        train::land_front(&sent, &s, &owner, &target, None)
-            .await
-            .unwrap(),
+        land_front(&sent, &s, &owner, &target).await.unwrap(),
         GateKind::Wait
     );
     assert_eq!(posts(&sent, "merge-async"), 1);
@@ -272,9 +278,7 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
     let retry = pass(&resumed, false).await.front.unwrap();
     store::put_latest(&b, "test.fault.step", "1").await.unwrap();
     assert_eq!(
-        train::land_front(&resumed, &s, &owner, &retry, None)
-            .await
-            .unwrap(),
+        land_front(&resumed, &s, &owner, &retry).await.unwrap(),
         GateKind::Partial
     );
     assert_eq!(train::read(&b, "alpha").await.unwrap().train.cars.len(), 2);
@@ -282,17 +286,13 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
     store::put_latest(&b, "test.fault.train-advance", "1")
         .await
         .unwrap();
-    let error = train::land_front(&resumed, &s, &owner, &retry, None)
-        .await
-        .unwrap_err();
+    let error = land_front(&resumed, &s, &owner, &retry).await.unwrap_err();
     assert!(error.to_string().contains("injected train-advance failure"));
     b.state_del("test.fault.train-advance").await.unwrap();
     assert!(!crate::intent::record_exists(&b, "alpha", 7).await.unwrap());
     let logged = pass(&resumed, false).await.front.unwrap();
     assert_eq!(
-        train::land_front(&resumed, &s, &owner, &logged, None)
-            .await
-            .unwrap(),
+        land_front(&resumed, &s, &owner, &logged).await.unwrap(),
         GateKind::AlreadyMerged
     );
     assert_eq!(
@@ -378,7 +378,7 @@ async fn front_polls_queued_merges_and_retires_the_intent() {
         };
         let gh = github(gh, readback);
         let result = crate::merge::POLL_TICKS
-            .scope((0..1).into(), train::land_front(&gh, &s, &b, &target, None))
+            .scope((0..1).into(), land_front(&gh, &s, &b, &target))
             .await
             .unwrap();
         assert_eq!(gh.calls().iter().filter(|c| c.ends_with(poll)).count(), 1);
@@ -404,10 +404,138 @@ async fn unreadable_train_releases_the_landing_lock() {
             .unwrap();
     store::put_latest(&b, "train.alpha", "{").await.unwrap();
     let gh = FakeGh::default();
-    let err = train::land_front(&gh, &s, &b, &target, None)
-        .await
-        .unwrap_err();
+    let err = land_front(&gh, &s, &b, &target).await.unwrap_err();
     assert!(err.to_string().contains("unreadable train state"));
     assert!(b.lock_get("lock.land.alpha").await.unwrap().is_none());
     assert!(gh.calls().is_empty());
+}
+
+#[tokio::test]
+async fn interrupted_front_requests_the_new_recipe_once_and_lands() {
+    use hgl_ai_build::store::recipe_put;
+    use hgl_ai_proto::build::verdict_key;
+
+    let Some(r) = Box::pin(GateRig::start(false)).await else {
+        return;
+    };
+    let builder = super::train::parked_builder(&r).await;
+    let (head, main) = (&r.head, &r.m1);
+    let mut s = front_settings(r.seed.to_str().unwrap());
+    s.gates.get_mut("alpha").unwrap().verdicts = vec![r.name.into()];
+    register_pr_author(&r.b, "alpha").await;
+    let car = front_car(head);
+    let lock = LandLock::acquire(&r.b, "alpha", "setup", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&r.b, "alpha").await.unwrap();
+    snap.train.cars.push(car.clone());
+    train::write(&r.b, "alpha", &lock, &mut snap).await.unwrap();
+    lock.release().await;
+
+    let recipe = GATE_RECIPE.replace("demo", "alpha");
+    let (_, old) = recipe_put(&r.b, &recipe, None).await.unwrap();
+    let pass = async |rev, id: &str| {
+        let key = verdict_key("alpha", 7, r.name, head, main, rev);
+        r.b.verdict_put(&key, &format!("{head} {main} pass {id} parked r{rev}"))
+            .await
+            .unwrap();
+    };
+    pass(old, "20261129-120000-aaaaaa").await;
+    let open = fixture("pr-open.json").replace(HEAD, head);
+    let comments = fixture("comments-clean.json").replace(HEAD, head);
+    let github = |gh, pr: &str| front_github(gh, head, main, &open, pr, &comments);
+    let plan = github(FakeGh::default(), &open);
+    let step = async || {
+        Box::pin(train::step(
+            &plan,
+            &s,
+            &r.b,
+            "alpha",
+            &s.clone_url,
+            false,
+            Some(&controller_builds()),
+        ))
+        .await
+        .unwrap()
+    };
+    let target = step().await.front.unwrap();
+    let eof = github(FakeGh::default().fail("merge-async --input", "EOF"), &open);
+    let land = async |gh: &FakeGh, front: &train::Front| {
+        let owner = Bus::connect_url(&r.h.url, None).await.unwrap();
+        Box::pin(land_front(gh, &s, &owner, front)).await.unwrap()
+    };
+    assert_eq!(land(&eof, &target).await, GateKind::Wait);
+    assert_eq!(posts(&eof, "merge-async"), 1);
+    assert!(
+        crate::progress::read(&r.b, "alpha", 7)
+            .await
+            .unwrap()
+            .unwrap()
+            .sent
+    );
+
+    let (_, new) = recipe_put(&r.b, &format!("{recipe}# changed recipe\n"), None)
+        .await
+        .unwrap();
+    assert_ne!(old, new);
+    let jobs = async || {
+        r.b.read_notes(std::slice::from_ref(&builder.inbox), 1, 10, Duration::ZERO)
+            .await
+            .unwrap()
+    };
+    assert!(jobs().await.is_empty());
+    for _ in 0..2 {
+        let resume = step().await;
+        assert_eq!(resume.lines, ["#7: resume front landing"]);
+        assert_eq!(land(&plan, &resume.front.unwrap()).await, GateKind::Wait);
+        assert_eq!(posts(&plan, "merge-async"), 0);
+        assert_eq!(
+            jobs().await.len(),
+            1,
+            "one build for the new recipe across restarts"
+        );
+        assert_eq!(
+            train::read(&r.b, "alpha").await.unwrap().train.cars,
+            std::slice::from_ref(&car)
+        );
+    }
+    let job: BuildJob = serde_json::from_str(&jobs().await[0].note.body).unwrap();
+    assert_eq!(
+        (
+            &job.head,
+            job.base.as_ref(),
+            job.issue,
+            job.verdict.as_deref()
+        ),
+        (head, Some(main), 7, Some(r.name))
+    );
+    pass(new, &job.id).await;
+    let merged = fixture("pr-merged.json").replace(HEAD, head);
+    let gh = github(
+        FakeGh::default()
+            .on("merge-async --input", MERGED_ASYNC)
+            .on("-X POST", "{}")
+            .once("api repos/hhenson/alpha/pulls/7", &open)
+            .once("api repos/hhenson/alpha/pulls/7", &open),
+        &merged,
+    );
+    assert_eq!(
+        land(&gh, &step().await.front.unwrap()).await,
+        GateKind::Merged
+    );
+    assert_eq!(posts(&gh, "merge-async"), 1);
+    assert!(
+        train::read(&r.b, "alpha")
+            .await
+            .unwrap()
+            .train
+            .cars
+            .is_empty()
+    );
+    assert!(
+        !crate::intent::record_exists(&r.b, "alpha", 7)
+            .await
+            .unwrap()
+    );
+    assert_eq!(jobs().await.len(), 1);
 }

@@ -2,7 +2,7 @@ use super::*;
 use crate::train;
 use hgl_ai_proto::build::{BuilderRecord, Platform, builder_inbox};
 
-async fn parked_builder(r: &GateRig) -> BuilderRecord {
+pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
     let builder = BuilderRecord {
         label: "parked".into(),
         inbox: builder_inbox("parked").unwrap(),

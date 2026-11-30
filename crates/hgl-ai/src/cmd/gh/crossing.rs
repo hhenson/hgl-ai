@@ -389,11 +389,18 @@ async fn execute(
     op: Operation,
     delegated: Option<([u8; 40], Instant)>,
 ) -> anyhow::Result<i32> {
+    let builds = gate_builds(cfg)?;
     if let Operation::TrainFront(f) = &op {
-        let kind =
-            hgl_ai_gh::train::land_front(gh, s, bus, f, delegated.map(|(_, deadline)| deadline))
-                .await
-                .map_err(train_error)?;
+        let kind = hgl_ai_gh::train::land_front(
+            gh,
+            s,
+            bus,
+            f,
+            builds,
+            delegated.map(|(_, deadline)| deadline),
+        )
+        .await
+        .map_err(train_error)?;
         println!("#{}: front landing {}", f.pr, kind.word());
         return Ok(if kind.satisfied() {
             EXIT_OK
@@ -402,7 +409,7 @@ async fn execute(
         });
     }
     let (g, mut o) = op.options().expect("ordinary landing options");
-    o.builds = Some(gate_builds(cfg)?);
+    o.builds = Some(builds);
     if let Some((main, deadline)) = delegated {
         o.gate.pinned_main = Some(main);
         o.gate.merge_until = Some(deadline);
