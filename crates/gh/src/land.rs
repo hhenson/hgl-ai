@@ -989,7 +989,10 @@ pub(crate) async fn after_merge<G: Gh>(
         return Ok(o.what.clone().unwrap_or_default());
     }
     let pr = gate::fetch_pr(gh, s, repo, number).await?;
-    let what = o.what.clone().unwrap_or_else(|| pr.title.clone());
+    let what = o
+        .what
+        .clone()
+        .unwrap_or_else(|| hgl_ai_proto::redact::single_line(&pr.title, 512));
     let task = p.task.or(o.closes);
     let trees = if task.is_none() || (!p.has(progress::NOTES) && o.seats.is_empty()) {
         bus.trees().await?
@@ -1002,7 +1005,7 @@ pub(crate) async fn after_merge<G: Gh>(
     let body = match &p.landed_body {
         Some(b) => b.clone(),
         None => {
-            let b = state::landed_body(
+            let mut b = state::landed_body(
                 &s.controller_runtime,
                 repo,
                 number,
@@ -1010,6 +1013,11 @@ pub(crate) async fn after_merge<G: Gh>(
                 &what,
                 (task != number).then_some(task),
             );
+            if let Some(report) = &p.hosted_advisory {
+                b.push('\n');
+                b.push_str(report);
+                b.push('\n');
+            }
             p.task = Some(task);
             p.landed_body = Some(b.clone());
             if !p.has(progress::NOTES) && p.notes_at.is_none() {

@@ -15,16 +15,16 @@
 //!   and read from the notes stream on the hub; the authors' families come from the
 //!   implementor trees the bridges registered (`HGL_TREES`). For hgl-ai the receipt is for
 //!   the actual head, or carries through merges from main with documentation-only resolutions and
-//!   a clean bot review and passing checks at the actual head;
+//!   a clean bot review and the ROLE-20 gate at the actual head;
 //! - where the repository names local build verdicts, each passed for this head on this
 //!   `main`; then the branch is not brought up to date;
 //! - it is not behind `main`, or `main` moved only in files it does not touch and in none of
 //!   the global paths; otherwise it is brought up to date (and not merged: CI runs first);
-//! - (ROLE-20; the merge bypasses the rulesets, so `mergeable_state` is not relied on)
-//!   GitHub computed it `mergeable`, no check failed, every required check (`[github.gate.
+//! - (ROLE-20) GitHub computed it `mergeable`, no check failed, every required check (`[github.gate.
 //!   <repo>] checks`) is present and passed, and every other check run and commit status
 //!   present is done and passed, except the `relax_optional` ones where it changes only
-//!   relaxed paths and every `relax_required` check passed;
+//!   relaxed paths and every `relax_required` check passed. `hosted = "advisory"` only
+//!   waives hosted check requirements after all configured local build verdicts pass;
 //! - no build output among its files and no local path among its added lines.
 //!
 //! The decision is [`decide`], a pure function over [`Facts`] that names the next fact it
@@ -35,6 +35,7 @@ mod carry;
 use std::collections::BTreeMap;
 
 use hgl_ai_bus::Bus;
+use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{Family, ReviewReceipt, Verdict};
 use serde_json::Value;
 
@@ -194,6 +195,7 @@ pub struct CheckRun {
     pub name: String,
     pub status: String,
     pub conclusion: Option<String>,
+    commit_status: bool,
 }
 
 impl CheckRun {
@@ -208,7 +210,7 @@ impl CheckRun {
     pub fn failed(&self) -> bool {
         matches!(
             self.conclusion.as_deref(),
-            Some("failure" | "cancelled" | "timed_out")
+            Some("failure" | "error" | "cancelled" | "timed_out")
         )
     }
 }
@@ -224,7 +226,7 @@ pub fn commit_statuses(v: &Value) -> Vec<CheckRun> {
             let state = s.get("state").and_then(Value::as_str).unwrap_or("");
             let (status, conclusion) = match state {
                 "success" => ("completed", Some("success")),
-                "failure" | "error" => ("completed", Some("failure")),
+                "failure" | "error" => ("completed", Some(state)),
                 _ => ("pending", None),
             };
             CheckRun {
@@ -236,6 +238,7 @@ pub fn commit_statuses(v: &Value) -> Vec<CheckRun> {
                     .to_string(),
                 status: status.into(),
                 conclusion: conclusion.map(String::from),
+                commit_status: true,
             }
         })
         .collect()
@@ -267,6 +270,7 @@ pub fn latest_checks(pages: &[Value]) -> Vec<CheckRun> {
                     .get("conclusion")
                     .and_then(Value::as_str)
                     .map(String::from),
+                commit_status: false,
             };
             if by.get(&run.name).is_none_or(|o| o.id < run.id) {
                 by.insert(run.name.clone(), run);
@@ -274,6 +278,49 @@ pub fn latest_checks(pages: &[Value]) -> Vec<CheckRun> {
         }
     }
     by.into_values().collect()
+}
+
+/// Report the checks at the judged head using GitHub links derived from the commit and run IDs.
+fn advisory_report(f: &Facts, rules: &GateRules, full_repo: &str) -> Option<String> {
+    if !rules.hosted_advisory_after_builds() {
+        return None;
+    }
+    let checks = f.checks.as_deref().expect("the gate read hosted checks");
+    let commit = format!("https://github.com/{full_repo}/commit/{}", f.pr.head);
+    let mut entries = checks
+        .iter()
+        .filter(|c| !c.passed())
+        .map(|c| {
+            let link = if c.commit_status || c.id == 0 {
+                commit.clone()
+            } else {
+                format!("https://github.com/{full_repo}/runs/{}", c.id)
+            };
+            (&c.name, c.conclusion.as_deref().unwrap_or(&c.status), link)
+        })
+        .chain(
+            rules
+                .required_checks
+                .iter()
+                .filter(|n| !checks.iter().any(|c| &c.name == *n))
+                .map(|n| (n, "missing", commit.clone())),
+        );
+    // Keep check text on one line and inside Markdown code spans in the landed note.
+    let text = |s: &str, max| single_line(s, max).replace('`', r"\u{60}");
+    let mut listed = entries
+        .by_ref()
+        .take(12)
+        .map(|(name, state, link)| format!("`{}` (`{}`) <{link}>", text(name, 96), text(state, 32)))
+        .collect::<Vec<_>>();
+    let more = entries.count();
+    if more > 0 {
+        listed.push(format!("{more} more <{commit}>"));
+    }
+    Some(if listed.is_empty() {
+        "hosted checks advisory".into()
+    } else {
+        format!("hosted checks advisory: {}", listed.join(", "))
+    })
 }
 
 /// GitHub's first comparison page lists at most this many files.
@@ -745,9 +792,12 @@ impl Outcome {
         } else {
             "run the same command again to finish"
         };
+        let error = crate::land::status_line(&e.to_string());
         let mut o = Outcome::new(
             Kind::Partial,
-            format!("{repo} #{number} is merged{at}, but {left} not done ({e}); {then} PARTIAL"),
+            format!(
+                "{repo} #{number} is merged{at}, but {left} not done ({error}); {then} PARTIAL"
+            ),
             false,
             head,
         );
@@ -797,7 +847,8 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let prefix = if tiered {
         format!("{repo} #{}", pr.number)
     } else {
-        format!("{repo} #{} {}", pr.number, pr.branch)
+        let branch = single_line(&pr.branch, 160);
+        format!("{repo} #{} {branch}", pr.number)
     };
     // The gate decides only on a read the landing's verdict was MERGE on ([`evaluate`]),
     // never a merged one: a merge is the verdict's to judge, not the gate's.
@@ -856,6 +907,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         false
     };
     let needs_receipt = rules.receipt && !tier_one;
+    let hosted_advisory = rules.hosted_advisory_after_builds();
     let unresolved = *need!(f.unresolved, Need::Unresolved);
     let mut behind = *need!(f.behind, Need::Behind);
     let bot = need!(f.bot, Need::BotComments);
@@ -888,7 +940,8 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                 false,
             );
         }
-        if need!(f.checks, Need::Checks).iter().any(CheckRun::failed) {
+        // Let an advisory repository obtain its local verdicts even if hosted CI has failed.
+        if !hosted_advisory && need!(f.checks, Need::Checks).iter().any(CheckRun::failed) {
             return done(
                 Kind::Blocked,
                 format!("{prefix} checks failed BLOCKED"),
@@ -1138,8 +1191,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             outcome.waiting_for_verdict = true;
             return Step::Done(outcome);
         }
-        // The verdicts are in addition to GitHub's checks (ROLE-20), judged below; the
-        // build ran on the present `main`, so the branch is not brought up to date.
+        // The build covered the landing base, so the branch is already validated for it.
         let base = f.verdict_base.as_deref().unwrap_or(main);
         line.push_str(&format!(" local-build-pass-on-main-{}", short(base)));
         behind = 0;
@@ -1165,7 +1217,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let checks = need!(f.checks, Need::Checks);
     let failed: Vec<&str> = checks
         .iter()
-        .filter(|c| c.failed())
+        .filter(|c| !hosted_advisory && c.failed())
         .map(|c| c.name.as_str())
         .collect();
     if !failed.is_empty() {
@@ -1176,7 +1228,10 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         };
         return done(
             Kind::Blocked,
-            format!("{line} {what}: {} BLOCKED", failed.join(",")),
+            format!(
+                "{line} {what}: {} BLOCKED",
+                single_line(&failed.join(","), 512)
+            ),
             false,
         );
     }
@@ -1187,52 +1242,60 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         };
         return done(Kind::Wait, format!("{line} mergeable {m} WAIT"), true);
     }
-    let passed = |n: &str| checks.iter().any(|c| c.name == n && c.passed());
-    let missing: Vec<&str> = rules
-        .required_checks
-        .iter()
-        .filter(|n| !checks.iter().any(|c| &c.name == *n))
-        .map(String::as_str)
-        .collect();
-    if !missing.is_empty() {
-        return done(
-            Kind::Wait,
-            format!("{line} required-checks-missing: {} WAIT", missing.join(",")),
-            true,
-        );
+    if !hosted_advisory {
+        let passed = |n: &str| checks.iter().any(|c| c.name == n && c.passed());
+        let missing: Vec<&str> = rules
+            .required_checks
+            .iter()
+            .filter(|n| !checks.iter().any(|c| &c.name == *n))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return done(
+                Kind::Wait,
+                format!(
+                    "{line} required-checks-missing: {} WAIT",
+                    single_line(&missing.join(","), 512)
+                ),
+                true,
+            );
+        }
+        // Only relaxed paths changed (some did) and every `relax_required` check passed: the
+        // `relax_optional` checks are not waited for. Every other check still is.
+        let mut relaxed = false;
+        if rules.relax_configured() {
+            let files = need!(f.pr_files, Need::PrFiles);
+            relaxed = !files.is_empty()
+                && files
+                    .iter()
+                    .all(|f| rules.relax_paths.iter().any(|r| r.is_match(&f.name)))
+                && rules.relax_required.iter().all(|n| passed(n));
+        }
+        let optional = |n: &str| relaxed && rules.relax_optional.iter().any(|r| r.is_match(n));
+        let open: Vec<&str> = checks
+            .iter()
+            .filter(|c| !c.passed() && !optional(&c.name))
+            .map(|c| c.name.as_str())
+            .collect();
+        if !open.is_empty() {
+            return done(
+                Kind::Wait,
+                format!(
+                    "{line} checks-not-done: {} WAIT",
+                    single_line(&open.join(","), 512)
+                ),
+                true,
+            );
+        }
+        if relaxed {
+            line.push_str(" relaxed-paths-only:not-waiting-for-optional-checks");
+        }
+        line.push_str(&format!(
+            " checks {}/{} passed",
+            checks.iter().filter(|c| c.passed()).count(),
+            checks.len()
+        ));
     }
-    // Only relaxed paths changed (some did) and every `relax_required` check passed: the
-    // `relax_optional` checks are not waited for. Every other check still is.
-    let mut relaxed = false;
-    if rules.relax_configured() {
-        let files = need!(f.pr_files, Need::PrFiles);
-        relaxed = !files.is_empty()
-            && files
-                .iter()
-                .all(|f| rules.relax_paths.iter().any(|r| r.is_match(&f.name)))
-            && rules.relax_required.iter().all(|n| passed(n));
-    }
-    let optional = |n: &str| relaxed && rules.relax_optional.iter().any(|r| r.is_match(n));
-    let open: Vec<&str> = checks
-        .iter()
-        .filter(|c| !c.passed() && !optional(&c.name))
-        .map(|c| c.name.as_str())
-        .collect();
-    if !open.is_empty() {
-        return done(
-            Kind::Wait,
-            format!("{line} checks-not-done: {} WAIT", open.join(",")),
-            true,
-        );
-    }
-    if relaxed {
-        line.push_str(" relaxed-paths-only:not-waiting-for-optional-checks");
-    }
-    line.push_str(&format!(
-        " checks {}/{} passed",
-        checks.iter().filter(|c| c.passed()).count(),
-        checks.len()
-    ));
     if let Some(from) = carried {
         line.push_str(&format!(" receipt carried from {from} (verified merge)"));
     }
@@ -1625,14 +1688,25 @@ async fn fill<G: Gh>(
             f.verdicts = Some(out);
         }
         Need::Checks => {
+            let safe_error = |e| match e {
+                Error::Command { .. }
+                | Error::Response { .. }
+                | Error::Auth(_)
+                | Error::RateLimited(_) => {
+                    crate::redacted_gh_error("could not read hosted checks")(e)
+                }
+                other => other,
+            };
             let pages = exec::get_pages(
                 gh,
                 &format!("repos/{r}/commits/{head}/check-runs?per_page=100&filter=all"),
             )
-            .await?;
+            .await
+            .map_err(safe_error)?;
             let mut checks = latest_checks(&pages);
-            let status =
-                exec::get(gh, &format!("repos/{r}/commits/{head}/status?per_page=100")).await?;
+            let status = exec::get(gh, &format!("repos/{r}/commits/{head}/status?per_page=100"))
+                .await
+                .map_err(safe_error)?;
             checks.extend(commit_statuses(&status));
             f.checks = Some(checks);
         }
@@ -1987,15 +2061,6 @@ async fn evaluate_with<G: Gh>(
                 )
                 .approve());
             }
-            Step::Merge(line) if !act => {
-                return Ok(Outcome::new(
-                    Kind::WouldMerge,
-                    format!("{line} WOULD-MERGE"),
-                    false,
-                    &f.pr.head,
-                )
-                .approve());
-            }
             Step::Update(line) => {
                 if let Some(outcome) = recheck_tier(gh, s, repo, &f, bus, opts.closes).await? {
                     return Ok(outcome);
@@ -2022,7 +2087,21 @@ async fn evaluate_with<G: Gh>(
                 }
                 .approve());
             }
-            Step::Merge(line) => {
+            Step::Merge(mut line) => {
+                let advisory = advisory_report(&f, &rules, &s.full(repo));
+                if let Some(report) = &advisory {
+                    line.push(' ');
+                    line.push_str(report);
+                }
+                if !act {
+                    return Ok(Outcome::new(
+                        Kind::WouldMerge,
+                        format!("{line} WOULD-MERGE"),
+                        false,
+                        &f.pr.head,
+                    )
+                    .approve());
+                }
                 if let Some(outcome) = recheck_tier(gh, s, repo, &f, bus, opts.closes).await? {
                     return Ok(outcome);
                 }
@@ -2036,6 +2115,7 @@ async fn evaluate_with<G: Gh>(
                     &f.pr,
                     f.main.as_deref().expect("the gate read main"),
                     &line,
+                    advisory.as_deref(),
                     opts,
                     lock,
                 );
@@ -2072,6 +2152,7 @@ async fn merge_step<G: Gh>(
     pr: &Pr,
     main: &str,
     line: &str,
+    advisory: Option<&str>,
     opts: &Opts,
     lock: Option<&LandLock>,
 ) -> Result<Outcome> {
@@ -2102,10 +2183,15 @@ async fn merge_step<G: Gh>(
     // The intent's rows 1, 8 and 12: the record this request is sent under. A pin source's
     // intent owes the pins from here on (the fencing design, section 4).
     let pins = s.pin_sources().contains(&repo);
-    let begun = match intent::begin(opts.by, head, &pr.branch, pins, record.as_ref()) {
+    let mut begun = match intent::begin(opts.by, head, &pr.branch, pins, record.as_ref()) {
         Ok(b) => b,
         Err(why) => return Landing::Blocked(why).outcome(repo, number, head),
     };
+    if begun.fresh
+        && let Change::Write(p) = &mut begun.change
+    {
+        p.hosted_advisory = advisory.map(str::to_owned);
+    }
     let mut rec = match &begun.change {
         Change::Write(p) => Some(p.as_ref().clone()),
         _ => record,
@@ -2273,7 +2359,10 @@ async fn merge_step<G: Gh>(
     match v {
         // Row 5: the owner records the merge.
         Landing::Confirmed(m, _) => {
-            let c = intent::merged(record.as_ref(), &m, opts.by);
+            let mut c = intent::merged(record.as_ref(), &m, opts.by);
+            if reported && let Change::Write(p) = &mut c {
+                p.hosted_advisory = advisory.map(str::to_owned);
+            }
             if let Err(e) = change(&c).await {
                 let left = left_of(None, opts.after, &s.wrapper);
                 // The head GitHub shows merged, not the one asked for: a replaced intent's
@@ -2407,12 +2496,7 @@ mod tests {
         let mut f = allowed();
         f.bot = Some(BotView::default());
         f.bot_reviews = Some(vec![]);
-        f.checks = Some(vec![CheckRun {
-            id: 1,
-            name: "ci".into(),
-            status: "completed".into(),
-            conclusion: Some("failure".into()),
-        }]);
+        f.checks = Some(vec![run("ci", "completed", Some("failure"))]);
         let opts = Opts {
             train: true,
             ..Default::default()
@@ -2941,12 +3025,7 @@ mod tests {
             Step::Done(o) if o.kind == Kind::Wait && o.line.contains("required-checks-missing: lint")
                 && !o.line.contains("receipt carried from")
         ));
-        f.checks = Some(vec![CheckRun {
-            id: 1,
-            name: "lint".into(),
-            status: "completed".into(),
-            conclusion: Some("success".into()),
-        }]);
+        f.checks = Some(vec![run("lint", "completed", Some("success"))]);
         for asked in [head.as_str(), HEAD] {
             assert!(matches!(
                 step(&f, asked, &normal),
@@ -3093,12 +3172,7 @@ mod tests {
         assert_eq!(c.to_json()["approved"], true);
         // Approved and waiting on checks.
         let mut f = allowed();
-        f.checks = Some(vec![CheckRun {
-            id: 1,
-            name: "lint".into(),
-            status: "in_progress".into(),
-            conclusion: None,
-        }]);
+        f.checks = Some(vec![run("lint", "in_progress", None)]);
         let w = o(&f);
         assert!(w.kind == Kind::Wait && w.approved(), "{}", w.line);
         // Behind with `--no-update`: approved and BEHIND.
@@ -3131,12 +3205,7 @@ mod tests {
             decide(&f, REPO, HEAD, &rules(), &Opts::default()),
             Step::NeedApproved(Need::Checks)
         );
-        f.checks = Some(vec![CheckRun {
-            id: 1,
-            name: "lint".into(),
-            status: "in_progress".into(),
-            conclusion: None,
-        }]);
+        f.checks = Some(vec![run("lint", "in_progress", None)]);
         let o = outcome(&f, &rules(), &Opts::default());
         assert_eq!(o.kind, Kind::Wait);
         assert!(o.retry);
@@ -3276,10 +3345,55 @@ mod tests {
         f.verdicts = Some(vec![verdict("macos", false)]);
         assert_eq!(outcome(&f, &r, &Opts::default()).kind, Kind::Blocked);
         f.verdicts = Some(vec![verdict("macos", true)]);
-        let o = outcome(&f, &r, &Opts::default());
-        assert_eq!(o.kind, Kind::Wait);
-        assert!(o.line.contains("local-build-pass-on-main"), "{}", o.line);
-        assert!(o.line.contains("required-checks-missing"), "{}", o.line);
+        assert!(matches!(
+            decide(&f, REPO, HEAD, &r, &Opts::default()),
+            Step::Merge(line) if line.contains("local-build-pass-on-main")
+        ));
+    }
+
+    #[test]
+    fn hosted_checks_are_advisory_only_after_all_local_verdicts_pass() {
+        use hgl_ai_config::github::HostedChecks;
+
+        let mut rules = settings().gate_rules("hgl-ai");
+        rules.verdicts.push("linux".into());
+        rules.required_checks = vec!["lint".into()];
+        let mut facts = allowed();
+        for train in [false, true] {
+            let opts = Opts {
+                train,
+                ..Default::default()
+            };
+            for (check, required) in [
+                (run("lint", "completed", Some("failure")), Kind::Blocked),
+                (run("lint", "queued", None), Kind::Wait),
+            ] {
+                facts.checks = Some(vec![check]);
+                facts.verdicts = Some(vec![
+                    verdict("macos", true),
+                    ("linux".into(), VerdictState::Missing(None)),
+                ]);
+                let o = outcome(&facts, &rules, &opts);
+                assert_eq!(o.kind(), Kind::Wait);
+                assert!(o.waiting_for_verdict, "{}", o.line);
+
+                facts.verdicts = Some(vec![verdict("macos", true), verdict("linux", true)]);
+                assert!(matches!(
+                    decide(&facts, REPO, HEAD, &rules, &opts),
+                    Step::Merge(_)
+                ));
+                facts.pr.mergeable = Some(false);
+                assert_eq!(outcome(&facts, &rules, &opts).kind(), Kind::Wait);
+                facts.pr.mergeable = Some(true);
+
+                let mut strict = rules.clone();
+                strict.hosted = HostedChecks::Required;
+                assert_eq!(outcome(&facts, &strict, &opts).kind(), required);
+                strict.hosted = HostedChecks::Advisory;
+                strict.verdicts.clear();
+                assert_eq!(outcome(&facts, &strict, &opts).kind(), required);
+            }
+        }
     }
 
     #[test]
@@ -3434,6 +3548,7 @@ mod tests {
             name: name.into(),
             status: status.into(),
             conclusion: conclusion.map(String::from),
+            commit_status: false,
         }
     }
 

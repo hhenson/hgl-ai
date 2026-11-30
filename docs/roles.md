@@ -101,8 +101,8 @@ Open decisions are issues in this repository.
   `main` it merges onto. When `main` moves, the next candidate is revalidated. A
   branch the gate brings up to date keeps its parent's bot review only where `main`
   moved in files it does not touch and in no global path; otherwise the review
-  bot reviews the new head. Receipt carry requires the bot and checks to pass
-  at the merge head.
+  bot reviews the new head. Receipt carry requires a clean bot review and the
+  ROLE-20 gate at the merge head.
   Before each hgl-ai landing, the controller runs the full workspace tests (`ci/test-workspace.py`)
   on a trial merge of the exact head onto current `main` and requires the macOS gate verdict
   for that pair (BUILD-15). That local run lets GitHub use Linux-only PR CI and skip rebuilding
@@ -111,7 +111,7 @@ Open decisions are issues in this repository.
   balancing act to reduce wasted builds a local build is faster than remote, if the balance were
   the other way we would wait for the remote build instead.", hgl-ai#342).
 - **ROLE-11 — Independence.** On hgl-ai, tier 1 requires a clean bot review at
-  the landing head and passing ROLE-20 checks. A clean receipt is optional.
+  the landing head and the ROLE-20 gate. A clean receipt is optional.
   Unresolved receipt findings at the landing head or the requested head block
   the merge. A merge
   at tier 2 or 3, or in another repository, needs a clean review receipt
@@ -136,11 +136,15 @@ Open decisions are issues in this repository.
   Failover preserves access to an independent family (PROTO-17).
 - **ROLE-20 — Checks.** `gh land` and `gh merge-if-clean` judge check runs and commit
   statuses before approving the head. GitHub enforces its rules at merge time.
-  A merge needs: GitHub computed the pull request `mergeable`; no check failed; every
-  check in `[github.gate.<repo>] checks` is present and passed; every other check present
-  is done and passed, apart from the `relax_optional` ones where the relaxation applies;
-  and, where the repository names them, the local build verdicts too. With no checks
-  listed and none present, a mergeable pull request merges.
+  The gate requires GitHub to compute the pull request `mergeable` and all configured
+  local build verdicts to pass. The default `hosted = "required"` also requires every
+  listed check to be present and every check present to pass. The `relax_optional`
+  checks may still be running when the path relaxation applies.
+  With `[github.gate.<repo>] hosted = "advisory"` and at least one local verdict configured,
+  the gate waits for every local verdict to pass for the exact head on current `main`.
+  It lists non-passing or missing hosted checks with states and GitHub links in the gate
+  output and the landed note. hgl-ai uses advisory mode in the built-in gate map.
+  Repositories without local verdicts enforce hosted checks in either mode.
 - **Batch review for hgl-ai (#195).** The controller opens a draft from current
   `main` with `gh batch open REPO PR@HEAD ...`. Use three to five tier 2 PRs
   with clean bot reviews and green CI at their exact heads, at most 1,500

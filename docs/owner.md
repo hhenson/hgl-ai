@@ -282,6 +282,11 @@ repository per day.
   Retry after a decision-log failure to recover the record.
 - A fresh session reads the skill, `decision tail`, open threads, `main`, the rule
   list and the screen log since the last digest. Machine memory is not a record.
+- After deploying the advisory gate, set `hosted = "advisory"` in any explicit
+  `[github.gate.hgl-ai]` tables on the coordinator and lander. Wait for the local
+  verdicts at the exact head and current `main` before landing. The landed note
+  links hosted checks that were still pending or failed. GitHub still enforces
+  the repository ruleset.
 - In shadow, compare each digest with the originals and use
   `hgl-ai screen log --since SEQ` to inspect the suggested replies. Originals
   still arrive on the controller inbox on their usual schedule.

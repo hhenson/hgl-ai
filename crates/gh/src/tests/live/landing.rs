@@ -153,6 +153,150 @@ async fn a_landing_is_recorded() {
 }
 
 #[tokio::test]
+async fn advisory_hosted_checks_are_reported_after_an_interrupted_landing() {
+    use hgl_ai_config::github::HostedChecks;
+    use serde_json::json;
+
+    let Some(h) = hub() else { return };
+    let (b, other) = (bus(&h).await, bus(&h).await);
+    authored_and_reviewed(&b).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins.clear();
+    let gate = s.gates.entry("alpha".into()).or_default();
+    gate.verdicts = vec!["linux".into()];
+    gate.hosted = HostedChecks::Advisory;
+    let opts = land::LandOpts::default();
+    let pr = crate::testutil::json("pr-open.json");
+    let main = pr["base"]["sha"].as_str().unwrap();
+    let (_, rev) = hgl_ai_build::store::recipe_put(&b, &GATE_RECIPE.replace("demo", "alpha"), None)
+        .await
+        .unwrap();
+    let key = hgl_ai_proto::build::verdict_key("alpha", 7, "linux", HEAD, main, rev);
+
+    let hosted = || {
+        let gh = entry_reads_gh(1, |gh| gh);
+        let name = format!("@someone`\nghp_{}", "x".repeat(240));
+        let checks = json!({"check_runs": [
+            {"id": 82, "name": "images (linux/amd64)", "status": "completed", "conclusion": "failure"},
+            {"id": 83, "name": name, "status": "queued", "html_url": "https://untrusted.invalid/private"}
+        ]});
+        put_first(
+            &gh,
+            FakeGh::default().on(&format!("commits/{HEAD}/check-runs"), &checks.to_string()),
+        );
+        let statuses = json!({"statuses": [{"id": 84, "context": "docs", "state": "pending"}]});
+        put_first(
+            &gh,
+            FakeGh::default().on(&format!("commits/{HEAD}/status?"), &statuses.to_string()),
+        );
+        gh
+    };
+    let planned = async |s: &crate::Settings| {
+        land::plan(&hosted(), s, Some(&b), "alpha", 7, HEAD, &opts)
+            .await
+            .unwrap()
+            .outcome
+    };
+    b.verdict_put(&key, &format!("{HEAD} {} pass", "a".repeat(40)))
+        .await
+        .unwrap();
+    let missing = planned(&s).await;
+    assert_eq!(missing.kind(), crate::gate::Kind::Wait, "{}", missing.line);
+    assert!(missing.line.contains("no-local-build-verdict (linux)"));
+    b.verdict_put(&key, &format!("{HEAD} {main} pass"))
+        .await
+        .unwrap();
+    s.gates.get_mut("alpha").unwrap().hosted = HostedChecks::Required;
+    let required = planned(&s).await;
+    assert_eq!(
+        required.kind(),
+        crate::gate::Kind::Blocked,
+        "{}",
+        required.line
+    );
+    s.gates.get_mut("alpha").unwrap().hosted = HostedChecks::Advisory;
+    let advisory = planned(&s).await;
+    assert_eq!(
+        advisory.kind(),
+        crate::gate::Kind::WouldMerge,
+        "{}",
+        advisory.line
+    );
+    let report = format!(
+        "`images (linux/amd64)` (`failure`) <https://github.com/{}/runs/82>",
+        s.full("alpha")
+    );
+    assert!(advisory.line.contains(&report), "{}", advisory.line);
+    assert!(advisory.line.contains("`queued`"));
+    assert!(advisory.line.contains(&format!(
+        "`docs` (`pending`) <https://github.com/{}/commit/{HEAD}>",
+        s.full("alpha")
+    )));
+    assert!(advisory.line.contains(r"\u{60}\n[redacted]"));
+    for unsafe_text in ["ghp_", "untrusted.invalid", "\n"] {
+        assert!(!advisory.line.contains(unsafe_text));
+    }
+
+    let gh = hosted();
+    store::put_latest(&b, "test.fault.merged", "1")
+        .await
+        .unwrap();
+    let stopped = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        stopped.outcome.kind(),
+        crate::gate::Kind::Partial,
+        "{}",
+        stopped.outcome.line
+    );
+    assert!(landed_notes(&b).await.is_empty());
+    b.state_del("test.fault.merged").await.unwrap();
+
+    let mut merged = crate::testutil::json("pr-merged.json");
+    merged["title"] = format!("Title\nghp_{}", "y".repeat(36)).into();
+    put_first(&gh, FakeGh::default().on("pulls/7", &merged.to_string()));
+
+    let (first, second) = tokio::join!(
+        land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts),
+        land::merge_once(&gh, &s, &other, "alpha", 7, HEAD, &opts),
+    );
+    let outcomes = [first.unwrap().outcome, second.unwrap().outcome];
+    for kind in [crate::gate::Kind::Resumed, crate::gate::Kind::AlreadyMerged] {
+        assert_eq!(
+            outcomes.iter().filter(|o| o.kind() == kind).count(),
+            1,
+            "{outcomes:?}"
+        );
+    }
+    assert_eq!(posts(&gh, "merge-async"), 1);
+    assert_eq!(posts(&gh, "issues/7/comments"), 1);
+    let notes = b
+        .read_notes(
+            &[Seat::new("w1").unwrap(), Seat::broadcast()],
+            1,
+            100,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    let landed: Vec<_> = notes
+        .iter()
+        .filter(|n| n.note.kind == Kind::Landed)
+        .collect();
+    assert_eq!(landed.len(), 3);
+    assert!(landed.iter().all(|n| n.note.body.contains(&report)));
+    assert!(
+        landed
+            .iter()
+            .all(|n| n.note.body.contains(r"Title\n[redacted]"))
+    );
+    let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
+    assert_eq!(log.lines().count(), 1);
+}
+
+#[tokio::test]
 async fn review_record_survives_a_landing_retry() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
@@ -3222,6 +3366,7 @@ async fn delegated_landing_returns_each_wait_and_merges_on_a_fresh_attempt() {
     let rules = s.gates.get_mut(repo).unwrap();
     rules.verdicts = vec![r.name.into()];
     rules.checks = vec!["lint".into()];
+    rules.hosted = hgl_ai_config::github::HostedChecks::Required;
     let (head, main) = (&r.head, &r.m1);
     let rev = hgl_ai_build::store::recipe_put(&r.b, &GATE_RECIPE.replace("demo", repo), None)
         .await

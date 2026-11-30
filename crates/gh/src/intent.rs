@@ -430,6 +430,7 @@ pub fn merged(p: Option<&Progress>, m: &LandedMerge, by: Lander) -> Change {
         rec.uuid = p.uuid.clone();
         rec.branch = p.branch.clone();
         rec.pins = p.pins;
+        rec.hosted_advisory = p.hosted_advisory.clone();
     }
     Change::Write(Box::new(rec))
 }
