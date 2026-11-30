@@ -143,6 +143,7 @@ impl Hub {
             .env_remove("HGL_AI_TASK_DIR")
             .env_remove("HGL_AI_TURN")
             .env_remove("HGL_AI_CONFIG")
+            .env_remove("HGL_AI_HUB_CREDENTIAL")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .stdin(Stdio::null());
@@ -488,6 +489,7 @@ fn builder_runs_a_remote_build_through_the_hub() {
         .env("HGL_AI_TASK_DIR", &requester_task)
         .env_remove("HGL_AI_SEAT")
         .env_remove("HGL_AI_CONFIG")
+        .env_remove("HGL_AI_HUB_CREDENTIAL")
         .env_remove("HGL_AI_TURN")
         .output()
         .unwrap();
@@ -1099,9 +1101,86 @@ fn explicit_review_step_runs_despite_unrelated_pr_paths() {
     assert!(o.status.success(), "{}", text(&o));
     let s: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(s["checkout_sha"], head);
+    assert_eq!(s["tree"], git(&src, &["rev-parse", "HEAD^{tree}"]));
     assert_eq!(s["recipe_rev"], rev);
     assert_eq!(s["steps"][0]["name"], "new-step");
     assert_eq!(s["steps"][0]["status"], "pass");
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
+fn hgl_recipe_selects_crate_changes_and_skips_docs() {
+    let dir = Scratch::new("recipe-paths");
+    let src = dir.0.join("src");
+    std::fs::create_dir(&src).unwrap();
+    git(&src, &["init", "-q"]);
+    git(&src, &["commit", "--allow-empty", "-qm", "base"]);
+
+    // Keep the checked-in path filters, but use cheap commands for the selected steps.
+    let recipe = hgl_ai_build::Recipe::parse(include_str!("../../../recipes/hgl-ai.toml")).unwrap();
+    let mut fixture = String::from("repo = 'demo'\n");
+    for step in recipe.steps {
+        fixture.push_str(&format!("[[step]]\nname = '{}'\nrun = 'true'\n", step.name));
+        if let Some(paths) = step.paths {
+            fixture.push_str(&format!(
+                "paths = {}\n",
+                serde_json::to_string(&paths).unwrap()
+            ));
+        }
+    }
+    let file = dir.0.join("recipe.toml");
+    std::fs::write(&file, fixture).unwrap();
+    let core_steps = ["fmt", "clippy", "test", "web"];
+    for (path, selected) in [
+        ("docs/guide.md", &[][..]),
+        ("crates/demo/src/lib.rs", &core_steps[..]),
+        ("examples/hgl-github.toml", &["clippy", "test"][..]),
+    ] {
+        let base = git(&src, &["rev-parse", "HEAD"]);
+        let changed = src.join(path);
+        std::fs::create_dir_all(changed.parent().unwrap()).unwrap();
+        std::fs::write(changed, "change").unwrap();
+        git(&src, &["add", path]);
+        git(&src, &["commit", "-qm", "change"]);
+        let out = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+            .args([
+                "--json",
+                "build",
+                "run",
+                "demo",
+                "--pr-base",
+                &base,
+                "--recipe",
+            ])
+            .arg(&file)
+            .arg("--build-dir")
+            .arg(dir.0.join("build"))
+            .arg("--log-dir")
+            .arg(dir.0.join("logs"))
+            .env("GITHUB_EVENT_NAME", "pull_request")
+            .env("GITHUB_REF", "refs/pull/7/merge")
+            .env("HGL_AI_CONFIG", dir.0.join("none.toml"))
+            .env_remove("HGL_AI_TASK_DIR")
+            .env_remove("HGL_AI_TURN")
+            .current_dir(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let steps = summary["steps"].as_array().unwrap();
+        for name in core_steps {
+            let step = steps.iter().find(|s| s["name"] == name).unwrap();
+            let expected = if selected.contains(&name) {
+                "pass"
+            } else {
+                "skipped"
+            };
+            assert_eq!(step["status"], expected, "{path} {name}");
+        }
+        if selected.is_empty() {
+            assert!(steps.iter().all(|s| s["status"] == "skipped"));
+        }
+    }
 }
 
 #[test]
@@ -1611,11 +1690,26 @@ fn local_run_isolates_environment_without_a_task() {
         r#"repo = "demo"
 [[step]]
 name = "env"
-run = '''printf '%s\n%s\n' "$TMPDIR" "$CARGO_TARGET_DIR"'''
+run = '''
+if [ "${HGL_TEST_EXPECT_CONSOLE_DENIED:-0}" = 1 ]; then test ! -e /dev/console || exit 1; fi
+printf '%s\n%s\n' "$TMPDIR" "$CARGO_TARGET_DIR"'''
 "#,
     )
     .unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai"));
+    #[cfg(target_os = "macos")]
+    if !hgl_ai_seatbelt::probe::is_confined().unwrap() {
+        // Reproduce the seat's denial before starting the real foreground CLI.
+        // A second multi-user launcher would fail its console identity check.
+        cmd = Command::new(hgl_ai_seatbelt::EXEC);
+        cmd.args([
+            "-p",
+            r#"(version 1)(allow default)(deny file-read-metadata (literal "/dev/console"))"#,
+        ])
+        .arg(env!("CARGO_BIN_EXE_hgl-ai"))
+        .env("HGL_TEST_EXPECT_CONSOLE_DENIED", "1");
+    }
+    let o = cmd
         .args(["--json", "build", "run", "demo", "--recipe"])
         .arg(&recipe)
         .arg("--dir")

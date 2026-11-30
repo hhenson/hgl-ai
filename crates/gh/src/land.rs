@@ -24,7 +24,7 @@ use crate::landing::{self, Found, Verdict};
 use crate::lock::{LandLock, holder};
 use crate::progress::{self, Progress};
 use crate::table::{self, TableWord, hold_active};
-use crate::{Error, Result, Settings, pins, review_record, short, state, store};
+use crate::{Error, Result, Settings, pins, repo_config, review_record, short, state, store};
 
 #[derive(Debug, Clone)]
 pub struct LandOpts {
@@ -131,6 +131,7 @@ async fn wait_for_table(
     number: u64,
     head: &str,
     opts: &gate::Opts,
+    require_hosted_checks: bool,
     deadline: Instant,
 ) -> Result<Option<Outcome>> {
     let mut shown = String::new();
@@ -142,6 +143,7 @@ async fn wait_for_table(
             number,
             head,
             opts.triaged,
+            require_hosted_checks,
             chrono::Utc::now(),
         ) {
             TableWord::Ask(_) => return Ok(None),
@@ -487,8 +489,19 @@ async fn land_locked<G: Gh>(
         };
         if !table_read {
             table_read = true;
-            if let Some(outcome) =
-                wait_for_table(bus, repo, number, head, &o.gate, deadline).await?
+            // The table has no build verdicts. Let the gate check the exact pair and
+            // request missing builds when hosted checks can become advisory.
+            let require_hosted_checks = !s.gate_rules(repo).hosted_advisory_after_builds();
+            if let Some(outcome) = wait_for_table(
+                bus,
+                repo,
+                number,
+                head,
+                &gate_opts,
+                require_hosted_checks,
+                deadline,
+            )
+            .await?
             {
                 let after = Vec::new();
                 return Ok((Landing { outcome, after }, String::new()));
@@ -974,6 +987,20 @@ pub(crate) async fn after_merge<G: Gh>(
             state::KEY_MAIN
         ));
     }
+    if !p.has(progress::CONFIG) {
+        let revisions = repo_config::activate(gh, s, bus, lock, repo, m).await?;
+        #[cfg(test)]
+        progress::fault(bus, "config-imported").await?;
+        p.config_revisions = revisions;
+        p.mark(progress::CONFIG);
+        intent::step(bus, lock, repo, number, p).await?;
+    }
+    let imports: Vec<_> = p
+        .config_revisions
+        .iter()
+        .map(|(key, revision)| format!("Imported {key} revision {revision}."))
+        .collect();
+    after.extend(imports.iter().cloned());
     // Steps this landing does not take are done as far as its record goes: the record says
     // what is left, and a record with nothing left may be retired.
     if (!o.notify && !p.has(progress::NOTES)) || (!o.comment && !p.has(progress::COMMENT)) {
@@ -989,7 +1016,7 @@ pub(crate) async fn after_merge<G: Gh>(
         return Ok(o.what.clone().unwrap_or_default());
     }
     let pr = gate::fetch_pr(gh, s, repo, number).await?;
-    let what = o.what.clone().unwrap_or_else(|| pr.title.clone());
+    let what = status_line(o.what.as_deref().unwrap_or(&pr.title));
     let task = p.task.or(o.closes);
     let trees = if task.is_none() || (!p.has(progress::NOTES) && o.seats.is_empty()) {
         bus.trees().await?
@@ -1002,7 +1029,7 @@ pub(crate) async fn after_merge<G: Gh>(
     let body = match &p.landed_body {
         Some(b) => b.clone(),
         None => {
-            let b = state::landed_body(
+            let mut b = state::landed_body(
                 &s.controller_runtime,
                 repo,
                 number,
@@ -1010,6 +1037,15 @@ pub(crate) async fn after_merge<G: Gh>(
                 &what,
                 (task != number).then_some(task),
             );
+            for line in &imports {
+                b.push_str(line);
+                b.push('\n');
+            }
+            if let Some(report) = &p.hosted_advisory {
+                b.push('\n');
+                b.push_str(report);
+                b.push('\n');
+            }
             p.task = Some(task);
             p.landed_body = Some(b.clone());
             if !p.has(progress::NOTES) && p.notes_at.is_none() {
@@ -1185,13 +1221,10 @@ pub async fn plan<G: Gh>(
                     state::KEY_LANDED
                 )),
                 Found::Recorded(_) | Found::Unrecorded => {
-                    let done = match &found {
-                        Found::Recorded(p) => p.done.clone(),
-                        _ => Vec::new(),
-                    };
+                    let done = |step| matches!(&found, Found::Recorded(p) if p.has(step));
                     let mut left: Vec<String> = intent::STEPS
                         .into_iter()
-                        .filter(|s| !done.iter().any(|d| d == s))
+                        .filter(|s| !done(s))
                         .map(String::from)
                         .collect();
                     // The pins its record owes, or a pin source's (r5's finding 16 on #257).
@@ -1199,7 +1232,7 @@ pub async fn plan<G: Gh>(
                         Found::Recorded(p) => p.pins || s.pin_sources().contains(&repo.as_str()),
                         _ => s.pin_sources().contains(&repo.as_str()),
                     };
-                    if owes && !done.iter().any(|d| d == progress::PINS) {
+                    if owes && !done(progress::PINS) {
                         left.push(format!("the {} pins", s.wrapper));
                     }
                     after.push(format!(
@@ -1224,6 +1257,7 @@ pub async fn plan<G: Gh>(
             state::KEY_LANDED,
             state::KEY_MAIN
         ));
+        after.push("would import changed repository configuration".into());
         if o.notify {
             let to = if o.seats.is_empty() {
                 "the author's seat (from the trees, branch or Ready comment)".to_string()
@@ -1501,15 +1535,16 @@ mod tests {
         let left_of = |p: Option<&Progress>, o: &LandOpts| left_of(&s, "alpha", p, o);
         assert_eq!(
             left_of(None, &o),
-            "landed.log, main, the landed notes and the comment are"
+            "landed.log, main, repository configuration, the landed notes and the comment are"
         );
         let mut p = Progress::recorded(HEAD, Some("m"));
         p.mark(progress::LANDED_LOG);
         p.mark(progress::MAIN);
         assert_eq!(
             left_of(Some(&p), &o),
-            "the landed notes and the comment are"
+            "repository configuration, the landed notes and the comment are"
         );
+        p.mark(progress::CONFIG);
         p.mark(progress::NOTES);
         assert_eq!(left_of(Some(&p), &o), "the comment is");
         p.mark(progress::COMMENT);
@@ -1519,12 +1554,15 @@ mod tests {
             comment: false,
             ..LandOpts::default()
         };
-        assert_eq!(left_of(None, &quiet), "landed.log and main are");
+        assert_eq!(
+            left_of(None, &quiet),
+            "landed.log, main and repository configuration are"
+        );
         // The gate's `PARTIAL` right after the merge names the same steps.
         let g = gate_options(&s, "alpha", &quiet).after;
         assert_eq!(
             gate::left_of(None, g, &s.wrapper),
-            "landed.log and main are"
+            "landed.log, main and repository configuration are"
         );
         // A repository the wrapper's pins follow: `gh land` raises them too.
         assert_eq!(
@@ -1533,7 +1571,7 @@ mod tests {
         );
         assert_eq!(
             super::left_of(&s, "hgl-compiler", None, &quiet),
-            "landed.log, main and the hgl-project pins are"
+            "landed.log, main, repository configuration and the hgl-project pins are"
         );
 
         let merge = "01e99ea5e46457bac035ca8a2699b6b6575b32ed";
@@ -1615,9 +1653,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(l.outcome.kind(), Kind::WouldMerge, "{}", l.outcome.line);
-        assert_eq!(l.after.len(), 3, "{:?}", l.after);
+        assert_eq!(l.after.len(), 4, "{:?}", l.after);
+        assert_eq!(l.after[1], "would import changed repository configuration");
         assert!(
-            l.after[1].contains("landed for hgl_spec-7"),
+            l.after[2].contains("landed for hgl_spec-7"),
             "{:?}",
             l.after
         );

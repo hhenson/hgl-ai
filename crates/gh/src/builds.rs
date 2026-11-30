@@ -648,8 +648,8 @@ pub async fn gate<G: crate::exec::Gh>(
     repo: &str,
     pr: u64,
 ) -> Result<(String, String, Vec<(String, VerdictState)>)> {
-    let names = s.gate_rules(repo).verdicts;
-    if names.is_empty() {
+    let rules = s.gate_rules(repo);
+    if rules.verdicts.is_empty() {
         return Err(Error::Invalid(format!(
             "{repo} names no local build verdicts ([github.gate.{repo}] verdicts)"
         )));
@@ -660,7 +660,18 @@ pub async fn gate<G: crate::exec::Gh>(
     }
     let main = crate::gate::main_head(gh, s, repo).await?;
     let mut out = Vec::new();
-    for name in names {
+    if crate::gate::skip_local_verdicts(
+        gh,
+        &s.full(repo),
+        &main,
+        &p.head,
+        &rules.verdicts_skip_paths,
+    )
+    .await?
+    {
+        return Ok((p.head, main, out));
+    }
+    for name in rules.verdicts {
         let st = verdict_state(Some(bus), Some(builds), repo, pr, &name, &p.head, &main).await?;
         out.push((name, st));
     }

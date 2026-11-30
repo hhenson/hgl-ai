@@ -1,0 +1,49 @@
+# HGL fleet GitHub settings. Merge these values into each host's [github] table;
+# retain host-specific settings. Explicit empty lists/maps disable a feature.
+[github]
+owner = "hhenson"
+repos = ["hgl-compiler", "hgl_spec", "hgl_core", "hgl-project", "homebrew-hgraph"]
+branch_prefix = "codex/"
+wrapper = "hgl-project"
+spec_repos = ["hgl_spec", "hgl_core"]
+pin_branch = "pins-compiler-{sha8}"
+pins = [
+  { path = "hgl-compiler", repo = "hgl-compiler" },
+  { path = "hgl_spec", from = "hgl-compiler", submodule = "spec/hgl_spec" },
+  { path = "hgl_core", from = "hgl-compiler", submodule = "spec/hgl_core" },
+]
+
+[github.gate.hgl-compiler]
+global_paths = ["spec/hgl_spec", "spec/hgl_core"]
+verdicts = ["linux", "mac", "windows"]
+checks = ["lint", "test (ubuntu-latest)", "cpp (plain, runtime and core)", "cpp (plain, sdk)", "cpp (sanitize, runtime and core)", "cpp (sanitize, sdk)"]
+relax_paths = ['^runtime/cpp/', '^crates/hgl_cpp/', '^crates/hgl_cli/src/cpp', '^crates/hgl_cli/tests/cpp', '^docs/', '^scripts/provision-hgraph-sdk\.sh$']
+relax_required = ["lint", "test (ubuntu-latest)", "cpp (plain, runtime and core)", "cpp (plain, sdk)", "cpp (sanitize, runtime and core)", "cpp (sanitize, sdk)"]
+relax_optional = ['^test \((macos|windows)-latest\)$']
+
+[github.gate.hgl-ai]
+checks = ["lint", "test (ubuntu-latest)"]
+verdicts_skip_paths = ['^docs/', '\.md$', '^\.github/workflows/']
+relax_paths = ['^docs/', '\.md$', '^\.github/workflows/']
+relax_required = ["lint", "test (ubuntu-latest)", "web"]
+verdicts = ["macos"]
+hosted = "advisory"
+train = true
+tier3_paths = [
+  "crates/gh/src/gate.rs", "crates/gh/src/land.rs", "crates/gh/src/merge.rs",
+  "crates/gh/src/lock.rs", "crates/gh/src/verdict.rs", "crates/gh/src/coord.rs",
+  "crates/gh/src/state.rs", "crates/gh/src/store.rs", "crates/gh/src/pins.rs",
+  "crates/gh/src/release.rs", "crates/gh/src/tap.rs", "crates/console/src/auth.rs",
+  "crates/console/src/jwt.rs", "crates/console/src/api.rs", "crates/owner/",
+  "crates/install/src/token.rs", "crates/install/src/users.rs", "crates/install/src/users/",
+  "crates/install/src/nats.rs", "crates/install/src/hub.rs", "crates/bus/src/cred.rs",
+  "crates/bridge/src/lock.rs", "crates/bridge/src/holder.rs", "crates/bridge/src/cleanup.rs",
+  "crates/config/src/github.rs", "crates/proto/", ".github/CODEOWNERS",
+  ".github/workflows/release.yml", "packaging/",
+]
+
+[github.gate.hgl-project]
+checks = ["docs/readthedocs.org:hgl-project"]
+
+[github.gate.homebrew-hgraph]
+checks = ["linux-formula"]

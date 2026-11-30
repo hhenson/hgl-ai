@@ -1,6 +1,363 @@
 use super::*;
 use crate::testutil::tiered_pr;
 
+const LAND_RECIPE: &str = "repo = 'alpha'\n[[step]]\nname = 'test'\nrun = 'true'\n";
+const LAND_RELEASE: &str = r#"
+[[release]]
+[release.version]
+source = "cargo-workspace"
+scheme = "year.month.count"
+tag = "{version}"
+package = "alpha"
+[release.trigger]
+kind = "tag"
+
+[[release]]
+name = "plugin"
+[release.version]
+source = "plugin-xml"
+scheme = "semver"
+tag = "plugin-{version}"
+[release.trigger]
+kind = "workflow-dispatch"
+workflows = ["Publish"]
+[[release.target]]
+name = "assets"
+kind = "github-release"
+[[release.target]]
+name = "marketplace"
+kind = "jetbrains-marketplace"
+"#;
+const LAND_MAIN: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
+const CONFIG_MAIN_REQUEST: &str =
+    "--method GET --hostname github.com -- repos/hhenson/alpha/git/ref/heads/main";
+
+fn config_file(blob: char, text: &str) -> String {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    serde_json::json!({
+        "sha": blob.to_string().repeat(40),
+        "type": "file",
+        "encoding": "base64",
+        "content": STANDARD.encode(text),
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn landing_imports_merged_configuration_once_across_restart() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins.clear();
+    let parent = "a".repeat(40);
+    let gh = landing_gh(|g| {
+        g.on(
+            &format!("git/commits/{MERGE}"),
+            &serde_json::json!({"parents": [{"sha": parent}, {"sha": HEAD}]}).to_string(),
+        )
+        .on(
+            &format!("contents/recipes/alpha.toml?ref={MERGE}"),
+            &config_file('b', LAND_RECIPE),
+        )
+        .on(
+            &format!("contents/recipes/alpha.toml?ref={parent}"),
+            &config_file('c', "previous recipe"),
+        )
+        .on(
+            &format!("contents/recipes/alpha.toml?ref={LAND_MAIN}"),
+            &config_file('b', LAND_RECIPE),
+        )
+        .on(
+            &format!("contents/release.toml?ref={MERGE}"),
+            &config_file('d', LAND_RELEASE),
+        )
+        .on(
+            &format!("contents/release.toml?ref={LAND_MAIN}"),
+            &config_file('d', LAND_RELEASE),
+        )
+    });
+    let opts = land::LandOpts::default();
+
+    b.state_put("test.fault.config-imported", "stop")
+        .await
+        .unwrap();
+    let stopped = land::land(&gh, &s, &b, "alpha", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(stopped.outcome.kind(), crate::gate::Kind::Partial);
+    assert!(stopped.outcome.line.contains("repository configuration"));
+    assert!(landed_notes(&b).await.is_empty());
+    let recipe = b.build_get("recipe.alpha").await.unwrap().unwrap();
+    assert_eq!(recipe.value, LAND_RECIPE.as_bytes());
+    let release = b.build_get("release.alpha").await.unwrap().unwrap();
+    assert_eq!(release.value, LAND_RELEASE.as_bytes());
+
+    b.state_del("test.fault.config-imported").await.unwrap();
+    let restarted_bus = bus(&h).await;
+    let resumed = land::land(&gh, &s, &restarted_bus, "alpha", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(resumed.outcome.kind(), crate::gate::Kind::Resumed);
+    let lines = [
+        format!("Imported recipe.alpha revision {}.", recipe.revision),
+        format!("Imported release.alpha revision {}.", release.revision),
+    ];
+    let notes = restarted_bus
+        .read_notes(&[Seat::broadcast()], 1, 100, Duration::ZERO)
+        .await
+        .unwrap();
+    let landed: Vec<_> = notes
+        .iter()
+        .filter(|n| n.note.kind == Kind::Landed)
+        .collect();
+    assert_eq!(landed.len(), 2);
+    for line in lines {
+        assert!(resumed.after.contains(&line));
+        assert!(landed.iter().all(|n| n.note.body.contains(&line)));
+        assert!(
+            gh.calls()
+                .iter()
+                .any(|args| args.contains("issues/7/comments") && args.contains(&line))
+        );
+    }
+    for key in ["recipe.alpha", "release.alpha"] {
+        assert_eq!(restarted_bus.build_history(key).await.unwrap().len(), 1);
+    }
+    assert_eq!(posts(&gh, "issues/7/comments"), 1);
+    assert_eq!(posts(&gh, "pulls/7/merge-async"), 1);
+    let plan = crate::release::plan(&restarted_bus, "alpha", None)
+        .await
+        .unwrap();
+    assert_eq!(plan["revision"], release.revision);
+    assert_eq!(plan["version"]["source"], "cargo-workspace");
+    let plugin = crate::release::plan(&restarted_bus, "alpha", Some("plugin"))
+        .await
+        .unwrap();
+    assert_eq!(plugin["targets"][0]["kind"], "github-release");
+    assert_eq!(plugin["targets"][1]["kind"], "jetbrains-marketplace");
+    assert!(
+        crate::release::plan(&restarted_bus, "alpha", Some("unknown"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn landing_leaves_unchanged_or_superseded_configuration_alone() {
+    for unchanged in [true, false] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        s.pins.clear();
+        let active = b.build_put("recipe.alpha", b"active").await.unwrap();
+        let parent = "a".repeat(40);
+        let main = "f".repeat(40);
+        let main_file = format!("contents/recipes/alpha.toml?ref={main}");
+        let gh = FakeGh::default()
+            .on("issues/7/comments", "[]")
+            .on("pulls/7", &fixture("pr-merged.json"))
+            .on(
+                "git/ref/heads/main",
+                &serde_json::json!({"object":{"sha":main}}).to_string(),
+            )
+            .on(
+                &format!("git/commits/{MERGE}"),
+                &serde_json::json!({"parents": [{"sha": parent}]}).to_string(),
+            )
+            .on(
+                &format!("contents/recipes/alpha.toml?ref={MERGE}"),
+                &config_file('b', LAND_RECIPE),
+            )
+            .on(
+                &format!("contents/recipes/alpha.toml?ref={parent}"),
+                &config_file(if unchanged { 'b' } else { 'c' }, LAND_RECIPE),
+            )
+            .on(&main_file, &config_file('d', "newer recipe"))
+            .on(
+                &format!("compare/{MERGE}...{main}"),
+                r#"{"status":"ahead"}"#,
+            );
+        let opts = land::LandOpts {
+            notify: false,
+            comment: false,
+            ..Default::default()
+        };
+        let landed = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts)
+            .await
+            .unwrap();
+        assert_eq!(
+            landed.outcome.kind(),
+            crate::gate::Kind::Resumed,
+            "{}",
+            landed.outcome.line
+        );
+        assert_eq!(
+            b.build_get("recipe.alpha").await.unwrap().unwrap().revision,
+            active
+        );
+        assert_eq!(
+            gh.calls().iter().any(|c| c.contains(&main_file)),
+            !unchanged
+        );
+    }
+}
+
+#[tokio::test]
+async fn landing_waits_if_github_still_shows_main_before_the_merge() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins.clear();
+    let parent = "a".repeat(40);
+    let gh = FakeGh::default()
+        .on("issues/7/comments", "[]")
+        .on("pulls/7", &fixture("pr-merged.json"))
+        .once(
+            CONFIG_MAIN_REQUEST,
+            &serde_json::json!({"object":{"sha": parent}}).to_string(),
+        )
+        .on(
+            "git/ref/heads/main",
+            &serde_json::json!({"object":{"sha": MERGE}}).to_string(),
+        )
+        .on(
+            &format!("git/commits/{MERGE}"),
+            &serde_json::json!({"parents": [{"sha": parent}]}).to_string(),
+        )
+        .on(
+            &format!("contents/recipes/alpha.toml?ref={MERGE}"),
+            &config_file('b', LAND_RECIPE),
+        )
+        .on(
+            &format!("compare/{MERGE}...{parent}"),
+            r#"{"status":"behind"}"#,
+        );
+    let opts = land::LandOpts::default();
+    let partial = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(partial.outcome.kind(), crate::gate::Kind::Partial);
+    assert!(
+        partial
+            .outcome
+            .line
+            .contains("GitHub main does not yet show")
+    );
+    assert!(b.build_get("recipe.alpha").await.unwrap().is_none());
+    let resumed = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(resumed.outcome.kind(), crate::gate::Kind::Resumed);
+    assert_eq!(
+        b.build_get("recipe.alpha").await.unwrap().unwrap().value,
+        LAND_RECIPE.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn landing_refuses_a_recipe_written_during_its_main_read() {
+    use crate::exec::{Gh, Output};
+
+    struct ConcurrentImport<'a> {
+        gh: FakeGh,
+        other: &'a Bus,
+    }
+    impl Gh for ConcurrentImport<'_> {
+        async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> crate::Result<Output> {
+            if args.join(" ").contains(CONFIG_MAIN_REQUEST) {
+                self.other
+                    .build_put("recipe.alpha", b"concurrent import")
+                    .await
+                    .unwrap();
+            }
+            self.gh.exec(args, stdin).await
+        }
+    }
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    b.build_put("recipe.alpha", b"original").await.unwrap();
+    let other = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins.clear();
+    let parent = "a".repeat(40);
+    let gh = FakeGh::default()
+        .on("issues/7/comments", "[]")
+        .on("pulls/7", &fixture("pr-merged.json"))
+        .on(
+            "git/ref/heads/main",
+            &serde_json::json!({"object":{"sha": MERGE}}).to_string(),
+        )
+        .on(
+            &format!("git/commits/{MERGE}"),
+            &serde_json::json!({"parents": [{"sha": parent}]}).to_string(),
+        )
+        .on(
+            &format!("contents/recipes/alpha.toml?ref={MERGE}"),
+            &config_file('b', LAND_RECIPE),
+        );
+    let gh = ConcurrentImport { gh, other: &other };
+    let result = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.kind(), crate::gate::Kind::Partial);
+    assert!(result.outcome.line.contains("repository configuration"));
+    assert_eq!(
+        b.build_get("recipe.alpha").await.unwrap().unwrap().value,
+        b"concurrent import"
+    );
+    assert!(landed_notes(&b).await.is_empty());
+}
+
+#[tokio::test]
+async fn landing_recipe_failures_hide_source_and_github_diagnostics() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins.clear();
+    let parent = "a".repeat(40);
+    let gh = FakeGh::default()
+        .on("issues/7/comments", "[]")
+        .on("pulls/7", &fixture("pr-merged.json"))
+        .push_fail_once(CONFIG_MAIN_REQUEST, "gh: secret-in-error\x1b[0m (HTTP 500)")
+        .on(
+            "git/ref/heads/main",
+            &serde_json::json!({"object":{"sha": MERGE}}).to_string(),
+        )
+        .on(
+            &format!("git/commits/{MERGE}"),
+            &serde_json::json!({"parents": [{"sha": parent}]}).to_string(),
+        )
+        .on(
+            &format!("contents/recipes/alpha.toml?ref={MERGE}"),
+            &config_file('b', "repo = 'secret-in-toml'\n[[step"),
+        );
+    for expected in [
+        "could not read bounded GitHub response",
+        "invalid landed build recipe",
+    ] {
+        let result = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(result.outcome.kind(), crate::gate::Kind::Partial);
+        assert!(
+            result.outcome.line.contains(expected),
+            "{}",
+            result.outcome.line
+        );
+        assert!(!result.outcome.line.contains("secret-"));
+        assert!(!result.outcome.line.contains('\x1b'));
+        assert!(b.build_get("recipe.alpha").await.unwrap().is_none());
+        assert!(landed_notes(&b).await.is_empty());
+    }
+}
+
 #[tokio::test]
 async fn split_pr_landing_tier_uses_registered_task_and_closes() {
     let Some(h) = hub() else { return };
@@ -150,6 +507,255 @@ async fn a_landing_is_recorded() {
     assert!(main.starts_with("updated "), "{main}");
     assert!(main.contains("alpha main cccccccccccccccccccccccccccccccccccccccc\n"));
     assert!(main.contains("hgl-project pins hgl_spec 5555555555555555555555555555555555555555\n"));
+}
+
+#[tokio::test]
+async fn delegated_landing_uses_advisory_gate_when_the_table_reports_failed_checks() {
+    use crate::gate::{Kind, Opts};
+    use hgl_ai_config::github::HostedChecks;
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let repo = "alpha";
+    let mut s = settings();
+    s.repos = vec![repo.into()];
+    s.pins.clear();
+    s.gates.entry(repo.into()).or_default().verdicts = vec!["linux".into()];
+    let (_, rev) = hgl_ai_build::store::recipe_put(&b, LAND_RECIPE, None)
+        .await
+        .unwrap();
+    let key = hgl_ai_proto::build::verdict_key(repo, 7, "linux", HEAD, LAND_MAIN, rev);
+    let now = hgl_ai_proto::utc_now_stamp();
+    b.state_put(
+        state::KEY_PRS,
+        &format!("# read {now}\n{repo}\t7\t{HEAD}\topen\tclean\t0\tfail\t{now}"),
+    )
+    .await
+    .unwrap();
+    let opts = land::LandOpts {
+        gate: Opts {
+            pinned_main: Some(LAND_MAIN.as_bytes().try_into().unwrap()),
+            ..Opts::default()
+        },
+        ..land::LandOpts::default()
+    };
+    let gh = || {
+        let gh = landing_gh(|gh| gh);
+        put_first(
+            &gh,
+            FakeGh::default().on(
+                &format!("commits/{HEAD}/check-runs"),
+                r#"{"check_runs":[{"id":82,"name":"images","status":"completed","conclusion":"failure"}]}"#,
+            ),
+        );
+        gh
+    };
+
+    b.verdict_put(&key, &format!("{HEAD} {LAND_MAIN} pass"))
+        .await
+        .unwrap();
+    let strict = gh();
+    let wait = land::land(&strict, &s, &b, repo, 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(wait.outcome.kind(), Kind::Wait);
+    assert!(
+        wait.outcome
+            .line
+            .contains("the table reports a check failed")
+    );
+    assert_eq!(posts(&strict, "merge-async"), 0);
+
+    s.gates.get_mut(repo).unwrap().hosted = HostedChecks::Advisory;
+    let mut no_verdicts = s.clone();
+    no_verdicts.gates.get_mut(repo).unwrap().verdicts.clear();
+    let no_verdicts_gh = gh();
+    let wait = land::land(&no_verdicts_gh, &no_verdicts, &b, repo, 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(wait.outcome.kind(), Kind::Wait);
+    assert!(
+        wait.outcome
+            .line
+            .contains("the table reports a check failed")
+    );
+    assert_eq!(posts(&no_verdicts_gh, "merge-async"), 0);
+
+    b.verdict_put(&key, &format!("{HEAD} {} pass", "a".repeat(40)))
+        .await
+        .unwrap();
+    let stale = gh();
+    let wait = land::land(&stale, &s, &b, repo, 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(wait.outcome.kind(), Kind::Wait);
+    assert!(wait.outcome.line.contains("no-local-build-verdict (linux)"));
+    assert_eq!(posts(&stale, "merge-async"), 0);
+
+    b.verdict_put(&key, &format!("{HEAD} {LAND_MAIN} pass"))
+        .await
+        .unwrap();
+    let advisory = gh();
+    let landed = land::land(&advisory, &s, &b, repo, 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        landed.outcome.kind(),
+        Kind::Merged,
+        "{}",
+        landed.outcome.line
+    );
+    assert!(landed.outcome.line.contains("hosted checks advisory"));
+    assert!(landed.outcome.line.contains("`images` (`failure`)"));
+    assert_eq!(posts(&advisory, "merge-async"), 1);
+    assert!(advisory.calls().iter().any(|call| {
+        call.contains("issues/7/comments -f body") && call.contains("hosted checks advisory")
+    }));
+}
+
+#[tokio::test]
+async fn advisory_hosted_checks_are_reported_after_an_interrupted_landing() {
+    use hgl_ai_config::github::HostedChecks;
+    use serde_json::json;
+
+    let Some(h) = hub() else { return };
+    let (b, other) = (bus(&h).await, bus(&h).await);
+    authored_and_reviewed(&b).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.pins.clear();
+    let gate = s.gates.entry("alpha".into()).or_default();
+    gate.verdicts = vec!["linux".into()];
+    gate.hosted = HostedChecks::Advisory;
+    let opts = land::LandOpts::default();
+    let pr = crate::testutil::json("pr-open.json");
+    let main = pr["base"]["sha"].as_str().unwrap();
+    let (_, rev) = hgl_ai_build::store::recipe_put(&b, &GATE_RECIPE.replace("demo", "alpha"), None)
+        .await
+        .unwrap();
+    let key = hgl_ai_proto::build::verdict_key("alpha", 7, "linux", HEAD, main, rev);
+
+    let hosted = || {
+        let gh = entry_reads_gh(1, |gh| gh);
+        let name = format!("@someone`\nghp_{}", "x".repeat(240));
+        let checks = json!({"check_runs": [
+            {"id": 82, "name": "images (linux/amd64)", "status": "completed", "conclusion": "failure"},
+            {"id": 83, "name": name, "status": "queued", "html_url": "https://untrusted.invalid/private"}
+        ]});
+        put_first(
+            &gh,
+            FakeGh::default().on(&format!("commits/{HEAD}/check-runs"), &checks.to_string()),
+        );
+        let statuses = json!({"statuses": [{"id": 84, "context": "docs", "state": "pending"}]});
+        put_first(
+            &gh,
+            FakeGh::default().on(&format!("commits/{HEAD}/status?"), &statuses.to_string()),
+        );
+        gh
+    };
+    let planned = async |s: &crate::Settings| {
+        land::plan(&hosted(), s, Some(&b), "alpha", 7, HEAD, &opts)
+            .await
+            .unwrap()
+            .outcome
+    };
+    b.verdict_put(&key, &format!("{HEAD} {} pass", "a".repeat(40)))
+        .await
+        .unwrap();
+    let missing = planned(&s).await;
+    assert_eq!(missing.kind(), crate::gate::Kind::Wait, "{}", missing.line);
+    assert!(missing.line.contains("no-local-build-verdict (linux)"));
+    b.verdict_put(&key, &format!("{HEAD} {main} pass"))
+        .await
+        .unwrap();
+    s.gates.get_mut("alpha").unwrap().hosted = HostedChecks::Required;
+    let required = planned(&s).await;
+    assert_eq!(
+        required.kind(),
+        crate::gate::Kind::Blocked,
+        "{}",
+        required.line
+    );
+    s.gates.get_mut("alpha").unwrap().hosted = HostedChecks::Advisory;
+    let advisory = planned(&s).await;
+    assert_eq!(
+        advisory.kind(),
+        crate::gate::Kind::WouldMerge,
+        "{}",
+        advisory.line
+    );
+    let report = format!(
+        "`images (linux/amd64)` (`failure`) <https://github.com/{}/runs/82>",
+        s.full("alpha")
+    );
+    assert!(advisory.line.contains(&report), "{}", advisory.line);
+    assert!(advisory.line.contains("`queued`"));
+    assert!(advisory.line.contains(&format!(
+        "`docs` (`pending`) <https://github.com/{}/commit/{HEAD}>",
+        s.full("alpha")
+    )));
+    assert!(advisory.line.contains(r"\u{60}\n[redacted]"));
+    for unsafe_text in ["ghp_", "untrusted.invalid", "\n"] {
+        assert!(!advisory.line.contains(unsafe_text));
+    }
+
+    let gh = hosted();
+    store::put_latest(&b, "test.fault.merged", "1")
+        .await
+        .unwrap();
+    let stopped = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        stopped.outcome.kind(),
+        crate::gate::Kind::Partial,
+        "{}",
+        stopped.outcome.line
+    );
+    assert!(landed_notes(&b).await.is_empty());
+    b.state_del("test.fault.merged").await.unwrap();
+
+    let mut merged = crate::testutil::json("pr-merged.json");
+    merged["title"] = format!("Title\nghp_{}", "y".repeat(36)).into();
+    put_first(&gh, FakeGh::default().on("pulls/7", &merged.to_string()));
+
+    let (first, second) = tokio::join!(
+        land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts),
+        land::merge_once(&gh, &s, &other, "alpha", 7, HEAD, &opts),
+    );
+    let outcomes = [first.unwrap().outcome, second.unwrap().outcome];
+    for kind in [crate::gate::Kind::Resumed, crate::gate::Kind::AlreadyMerged] {
+        assert_eq!(
+            outcomes.iter().filter(|o| o.kind() == kind).count(),
+            1,
+            "{outcomes:?}"
+        );
+    }
+    assert_eq!(posts(&gh, "merge-async"), 1);
+    assert_eq!(posts(&gh, "issues/7/comments"), 1);
+    let notes = b
+        .read_notes(
+            &[Seat::new("w1").unwrap(), Seat::broadcast()],
+            1,
+            100,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    let landed: Vec<_> = notes
+        .iter()
+        .filter(|n| n.note.kind == Kind::Landed)
+        .collect();
+    assert_eq!(landed.len(), 3);
+    assert!(landed.iter().all(|n| n.note.body.contains(&report)));
+    assert!(
+        landed
+            .iter()
+            .all(|n| n.note.body.contains("Title [redacted]"))
+    );
+    let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
+    assert_eq!(log.lines().count(), 1);
 }
 
 #[tokio::test]
@@ -612,7 +1218,7 @@ async fn a_landing_cut_off_after_the_merge_is_finished_by_its_retry() {
     assert!(!l.outcome.satisfied(), "exit 3");
     assert!(
         l.outcome.line.starts_with(
-            "alpha #7 is merged, but landed.log, main, the landed notes and the comment are not done ("
+            "alpha #7 is merged, but landed.log, main, repository configuration, the landed notes and the comment are not done ("
         ) && l.outcome.line.contains("HTTP 502")
             && l.outcome
                 .line
@@ -755,7 +1361,7 @@ async fn a_landing_that_could_not_read_main_resumes_there() {
     assert_eq!(l.outcome.merge_commit(), Some(MERGE));
     assert!(
         l.outcome.line.starts_with(&format!(
-            "alpha #7 is merged at {}, but main, the landed notes and the comment are not done (",
+            "alpha #7 is merged at {}, but main, repository configuration, the landed notes and the comment are not done (",
             &MERGE[..8]
         )) && l.outcome.line.contains("HTTP 502"),
         "{}",
@@ -847,6 +1453,7 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
         [
             crate::progress::LANDED_LOG,
             crate::progress::MAIN,
+            crate::progress::CONFIG,
             crate::progress::NOTES
         ]
     );
@@ -3222,6 +3829,7 @@ async fn delegated_landing_returns_each_wait_and_merges_on_a_fresh_attempt() {
     let rules = s.gates.get_mut(repo).unwrap();
     rules.verdicts = vec![r.name.into()];
     rules.checks = vec!["lint".into()];
+    rules.hosted = hgl_ai_config::github::HostedChecks::Required;
     let (head, main) = (&r.head, &r.m1);
     let rev = hgl_ai_build::store::recipe_put(&r.b, &GATE_RECIPE.replace("demo", repo), None)
         .await
@@ -3237,7 +3845,7 @@ async fn delegated_landing_returns_each_wait_and_merges_on_a_fresh_attempt() {
     .await
     .unwrap();
     let pr = tiered_pr(&s, head, main, &["tier-1"]).to_string();
-    let files = r#"{"ahead_by":0,"files":[{"filename":"docs/help.md","status":"modified","additions":1,"deletions":0}]}"#;
+    let files = r#"{"ahead_by":0,"files":[{"filename":"tests/help.rs","status":"modified","additions":1,"deletions":0}]}"#;
     let approval =
         serde_json::json!({"user":{"login":"hhenson"},"state":"APPROVED","commit_id":head,"id":12});
     let gh = FakeGh::default()

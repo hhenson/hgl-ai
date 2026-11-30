@@ -1311,6 +1311,7 @@ dependencies = [
  "hgl-ai-install",
  "hgl-ai-owner",
  "hgl-ai-proto",
+ "hgl-ai-seatbelt",
  "hgl-ai-slack",
  "hgl-ai-tree",
  "hgl-ai-usage",
@@ -1332,6 +1333,7 @@ dependencies = [
 name = "hgl-ai-bridge"
 version = "2026.11.2"
 dependencies = [
+ "async-nats",
  "chrono",
  "futures",
  "hex",
@@ -1339,6 +1341,7 @@ dependencies = [
  "hgl-ai-cap",
  "hgl-ai-config",
  "hgl-ai-proto",
+ "hgl-ai-seatbelt",
  "hgl-ai-tree",
  "hgl-ai-usage",
  "libc",
@@ -1365,9 +1368,11 @@ dependencies = [
  "hgl-ai-cap",
  "hgl-ai-config",
  "hgl-ai-proto",
+ "hgl-ai-seatbelt",
  "hgl-ai-tree",
  "libc",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1482,6 +1487,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "toml 0.8.23",
  "tracing",
 ]
 
@@ -1555,6 +1561,15 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "hgl-ai-seatbelt"
+version = "2026.11.2"
+dependencies = [
+ "libc",
+ "rustix",
+ "tempfile",
 ]
 
 [[package]]

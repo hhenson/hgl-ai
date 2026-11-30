@@ -107,6 +107,9 @@ findings, and a `done` note.
   threads and the receipt (`approved`). With `[github.gate.<repo>] train = true`,
   `hgl-ai gh train REPO --dry-run` previews a pass. A live pass can land one built
   front through `gh land`. Run the train again after WAIT or PARTIAL to resume it.
+  In `hosted = "advisory"` mode, a train can request local builds while hosted
+  checks are failing. The front still needs every configured verdict for its head
+  on current `main` before it can land (ROLE-20).
   If GitHub reports an asynchronous merge failure, read `last_failure.why` with
   `hgl-ai state get landing.<repo>.<pr>` before the next landing attempt.
   The next car advances once the exact front landing is confirmed and complete.

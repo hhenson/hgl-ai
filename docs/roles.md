@@ -3,6 +3,26 @@
 Status: proposed; implemented, except where a rule says it is proposed (`docs/build.md`).
 Open decisions are issues in this repository.
 
+## Standing principles
+
+HPH, 2026-11-30 (hgl-ai#466): "we should always work on improving consistency and tooling
+to reduce errrors" and "also save it in the project role notes".
+
+1. **Error reduction through tooling** (all roles): when an error or manual step recurs,
+   the fix is a tooling or consistency change (a gate, a check, automation) that makes it
+   impossible, not a note or a workaround. Implementors and reviewers flag recurrence;
+   triage and the architect file the fix; the controller routes it with priority; the daily
+   review ledger (hgl-ai#195) lists the day's error classes and their fixes.
+2. **Generic by design** (the principle in [design.md](design.md)): HGL's needs drive
+   features, but nothing is hard-coded to them.
+
+In practice:
+
+- **Implementor:** turn a repeated manual step into a check.
+- **Reviewer:** a finding that recurs gets a tooling issue.
+- **Triage and architect:** file the fix.
+- **Controller:** route it with priority.
+
 ## 1. Team
 
 ```
@@ -101,8 +121,8 @@ Open decisions are issues in this repository.
   `main` it merges onto. When `main` moves, the next candidate is revalidated. A
   branch the gate brings up to date keeps its parent's bot review only where `main`
   moved in files it does not touch and in no global path; otherwise the review
-  bot reviews the new head. Receipt carry requires the bot and checks to pass
-  at the merge head.
+  bot reviews the new head. Receipt carry requires a clean bot review and the
+  ROLE-20 gate at the merge head.
   Before each hgl-ai landing, the controller runs the full workspace tests (`ci/test-workspace.py`)
   on a trial merge of the exact head onto current `main` and requires the macOS gate verdict
   for that pair (BUILD-15). That local run lets GitHub use Linux-only PR CI and skip rebuilding
@@ -111,7 +131,7 @@ Open decisions are issues in this repository.
   balancing act to reduce wasted builds a local build is faster than remote, if the balance were
   the other way we would wait for the remote build instead.", hgl-ai#342).
 - **ROLE-11 — Independence.** On hgl-ai, tier 1 requires a clean bot review at
-  the landing head and passing ROLE-20 checks. A clean receipt is optional.
+  the landing head and the ROLE-20 gate. A clean receipt is optional.
   Unresolved receipt findings at the landing head or the requested head block
   the merge. A merge
   at tier 2 or 3, or in another repository, needs a clean review receipt
@@ -136,11 +156,17 @@ Open decisions are issues in this repository.
   Failover preserves access to an independent family (PROTO-17).
 - **ROLE-20 — Checks.** `gh land` and `gh merge-if-clean` judge check runs and commit
   statuses before approving the head. GitHub enforces its rules at merge time.
-  A merge needs: GitHub computed the pull request `mergeable`; no check failed; every
-  check in `[github.gate.<repo>] checks` is present and passed; every other check present
-  is done and passed, apart from the `relax_optional` ones where the relaxation applies;
-  and, where the repository names them, the local build verdicts too. With no checks
-  listed and none present, a mergeable pull request merges.
+  The gate requires GitHub to compute the pull request `mergeable` and all configured
+  local build verdicts to pass. The default `hosted = "required"` also requires every
+  listed check to be present and every check present to pass. The `relax_optional`
+  checks may still be running when the path relaxation applies.
+  With `[github.gate.<repo>] hosted = "advisory"` and at least one local verdict configured,
+  the gate waits for every local verdict to pass for the exact head on current `main`.
+  A cached hosted failure in `HGL_STATE/prs` lets `gh land` reach the gate to check or
+  request those verdicts.
+  It lists non-passing or missing hosted checks with states and GitHub links in the gate
+  output and the landed note. hgl-ai uses advisory mode in the built-in gate map.
+  Repositories without local verdicts enforce hosted checks in either mode.
 - **Batch review for hgl-ai (#195).** The controller opens a draft from current
   `main` with `gh batch open REPO PR@HEAD ...`. Use three to five tier 2 PRs
   with clean bot reviews and green CI at their exact heads, at most 1,500
@@ -264,9 +290,14 @@ SEAT` (ROLE-15); no `assign` follows.
 
 Triage and the controller use `hgl-ai gh pick-worker REPO ISSUE` before an
 implementation assignment. Configure `[github.implementor_pool]` with an allowlist,
-exclusions and optional `prefer_balanced`. When enabled, routine issues prefer a
-balanced model and complex, tier-3 or risk-high issues prefer frontier. Otherwise pool order
-decides; if the preferred tier is unavailable, pool order is the fallback. Model
+exclusions and optional `prefer_balanced`. A free seat has one live implementor
+heartbeat, no running turn and fewer than `max_active` active tasks (default 2).
+Each distinct task with a current implementor tree counts once. A task with a
+standing Ready at the head of its open PR doesn't count unless `count_in_review`
+is enabled. `--json` lists every pool seat in order, with `excluded_by` naming its
+first exclusion rule or `null` if eligible. With tier preference enabled, routine
+issues prefer a balanced model and complex, tier-3 or risk-high issues prefer
+frontier. Pool order decides ties and provides the fallback. Model
 tiers are matched to `[models]` by family and active model slug, or to the pool's
 explicit `balanced_models` and `frontier_models` slug lists. The command reads
 live seats and registered trees, but reserves nothing: recheck availability before

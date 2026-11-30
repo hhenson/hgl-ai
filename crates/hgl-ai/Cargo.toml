@@ -17,6 +17,7 @@ path = "src/main.rs"
 integration-tests = []
 
 [dependencies]
+hgl-ai-seatbelt.workspace = true
 hgl-ai-proto.workspace = true
 hgl-ai-config.workspace = true
 anyhow.workspace = true

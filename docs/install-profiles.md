@@ -82,7 +82,9 @@ The server user's step of `server install`:
 
 `server start|stop|status` manage the services (`start`, `stop` as root steps);
 `server uninstall` removes them, keeping the server user's home and JetStream store
-unless `--purge`, which also removes the user.
+unless `--purge`, which also removes the user. On macOS `stop` unloads each daemon
+(`launchctl bootout`); `status` then reports it `installed, not loaded`, and `start`
+loads it (`bootstrap`) before `kickstart`.
 
 For the coordinator token and its permissions, see the [credential table](install.md#credentials).
 
@@ -101,9 +103,12 @@ the Ready head, timestamp and failure reason. The coordinator retries on later r
    `/usr/local/bin/hgl-ai` and `packaging/hgl-approve-and-merge` at
    `/usr/local/libexec/hgl-approve-and-merge`, root-owned, mode 0755.
    Keep both installation paths and the helper's PATH writable only by root.
-2. Give the lander a dedicated hub user with the `seat` role. It reads recipes,
-   builder registrations, receipts and verdicts, writes queued `HGL_BUILD/run.*`
-   summaries, publishes to builder inboxes, and maintains landing leases and records.
+2. Give the lander a dedicated hub user with the `lander` role. This role adds
+   writes to active `HGL_BUILD/recipe.*` and `HGL_BUILD/release.*` to the
+   existing landing permissions. Register it with
+   `hgl-ai server user add LANDER_LABEL --role lander` on the hub and install
+   its credential for the helper. Refresh the hub configuration before
+   upgrading an existing landing helper.
    Install its trusted fleet
    configuration at `/etc/hgl-ai/landing.toml`, root-owned and readable by
    the lander. Use the same repository, gate, tier and review settings as the
@@ -136,12 +141,16 @@ the gate with its own config. Delegated requests use the registered task and
 require automatic gate checks. For a landing train, enable
 `[github.gate.hgl-ai] train = true` in both configurations and give the lander
 access to the train state. The helper rechecks the queued front under the lock.
+Set `hosted = "advisory"` in explicit hgl-ai gate tables after deploying the
+updated binary to both the coordinator and lander. The gate reports non-passing
+hosted checks after every configured local verdict passes for the head on current
+`main`. Required status checks in the GitHub ruleset still apply.
 Dry runs use the agent's bot account locally.
 During setup, verify from the agent login that the token file is unreadable
 and that `sudo -l` grants only the intended landing command as this user.
 
 The helper returns the reason for a gate deferral and releases the landing
-lock. An unresolved review thread, pending check or requested build returns
+lock. An unresolved review thread, pending required check or requested build returns
 exit 3. Retry the same command after the condition clears. The new attempt
 checks the current head, main and verdict. Once GitHub accepts a merge, the
 helper polls its status within the remaining deadline and lease time.
@@ -416,6 +425,27 @@ Run `client install` from the owner's login. On macOS it creates or verifies
 two non-admin accounts. The bridge and its seat processes run as `_hgl-bot`.
 The builder runs as `_hgl-build`, with its own home, configuration and hub
 credential. Both jobs run at boot from `/Library/LaunchDaemons`.
+
+The bridge wraps seat turns in the built-in Seatbelt seat profile. The native
+builder wraps each recipe step in the loopback-only builder-step profile.
+Both services keep their process watchdog outside the profile. Each child
+gets a temporary home and scratch directory. Seat turns receive their runtime's
+login environment and read-only access to the configured GitHub token file.
+A foreground build started by a confined seat inherits its profile and retains
+the recipe's resource limits. A confined step starts with a clean environment
+containing recipe variables and tool paths. An unconfined foreground build by
+the logged-in console owner uses the owner's normal shell environment and the
+recipe's resource limits. Other unconfined callers require the multi-user
+profile. Set `HGL_AI_LOG=info` to log the selected macOS step mode. Prime the
+builder account's `~/.cache/hgl-ai/seatbelt-builder/cargo` and `npm` caches
+for offline builds. SSH-only macOS builders require a native builder installation.
+
+Reinstall existing daemon plists to enable the startup confinement check.
+Doctor repeats it as each running role on every invocation, including after
+macOS updates. It checks a private canary, LaunchServices, the keychain,
+launchd and process visibility. A failing recipe step keeps its own stderr
+in the step log. The separate live console check requires the owner to watch
+while each role invokes `open`.
 
 Provision a seat-role and a builder-role credential on the hub. Copy them
 privately to the owner on the Mac. Install hgl-ai and the agent CLIs where the

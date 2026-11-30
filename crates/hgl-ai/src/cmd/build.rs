@@ -959,6 +959,9 @@ async fn gate(
             &head[..12],
             &main[..12]
         );
+        if states.is_empty() {
+            lines.push_str("local-verdicts-skipped:paths-only\n");
+        }
         for (n, st) in &states {
             let l = match st {
                 VerdictState::Pass(v) => format!("{n} pass: {v}"),
@@ -1265,6 +1268,7 @@ fn executor_for(cfg: &Config, platform: Platform) -> anyhow::Result<(Arc<dyn Exe
             "this host has no {platform} builder (no [[builder.remote]] with platform = \"{platform}\")"
         );
     };
+    ssh::supported(platform)?;
     let label = r.label(&cfg.host);
     let dialect =
         ssh::Dialect::parse(&r.shell).ok_or_else(|| anyhow::anyhow!("shell {:?}", r.shell))?;

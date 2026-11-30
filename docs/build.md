@@ -83,10 +83,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 - Stored as written (comments kept) in `HGL_BUILD/recipe.<repo>`, history 64:
   `recipe show [--rev N]`, `recipe history`. `recipes/` in this repository holds the
   first ones. A repository's recipe is a file in its own `recipes/` directory (the drafts
-  for others start in this repository's), changed by pull request. Every builder runs
-  recipes, so on the hub only the admin user writes `HGL_BUILD/recipe.*`: `hgl-ai build
-  recipe import FILE`, run as the server user. Seats and builders read recipes and keep
-  `run.*`; no seat writes recipes while seats share their host's credential (hgl-ai#16).
+  for others start in this repository's), changed by pull request. The dedicated
+  lander imports changed `recipes/<repo>.toml` from the merge commit when its
+  content is still on main. The landed note gives the active revision. Admins
+  can import explicitly with `hgl-ai build recipe import FILE`. Seats and builders
+  read recipes and keep `run.*`.
 
 - **BUILD-3 — Who writes them.** The build agent (`docs/roles.md` ROLE-8, proposed)
   proposes recipe changes as pull requests, provisions toolchains and SDKs on hosts, and
@@ -112,6 +113,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `status.json` and `summary.json`; `hgl-ai build log ID STEP --bytes A-B` prints a range.
   On the build host it also finds retained logs in other task directories under the
   configured work root. Use `--log-dir` for logs saved elsewhere.
+  The JSON summary and build receipt include `tree`, the 40-hex root tree ID of
+  `checkout_sha` after any merge and before the steps run. For dirty local builds,
+  it identifies the committed tree. Older summaries and runs without a checkout
+  may omit it.
   Shared summaries omit host-local log paths; local status files retain them.
   Exit status 0 pass, 1 fail, 3 not run. Build ids are `YYYYMMDD-HHMMSS-xxxxxx` (UTC).
   To review a proposed step before changing the gate, an admin inspects its commands
@@ -173,7 +178,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `macos` or `mac`, `windows`). The gate waits while it builds, is blocked by a `fail` or
   a `not-run`, and asks again when `main` moves or the recipe changes. Dry runs only
   read. hgl-ai runs Linux CI on pull requests and `main`; its default gate requires a
-  macOS fleet verdict. Release tags (`YEAR.MONTH.COUNT`) also run macOS lint and tests (HPH,
+  macOS fleet verdict unless every changed path matches `verdicts_skip_paths`.
+  An exempt car still needs its review and hosted checks. Following cars build on
+  their proposed main. Release tags (`YEAR.MONTH.COUNT`) also run macOS lint and tests (HPH,
   2026-11-29, "only run a full set of platform builds when we do a release, and then
   run just linux builds for normal checkins. We can enforce full platform builds on
   our side", hgl-ai#342). Manual CI runs also include macOS. The recipe runs on
@@ -187,7 +194,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `HGL_STATE` (`docs/protocol.md` §8): the key of exactly what it judges, the head, the `main` commit and the recipe revision.
     It writes `running` once checked out, bounded by `until` (its steps' time limits and
     15 minutes). Then it writes `pass`, `fail` (the failing step) or `not-run` (why), with
-    the build id, its label and `r<rev>`, before the final `run.<id>`. The gate and
+    the build id, its label and `r<rev>`, before the final `run.<id>`. On `pass` and
+    `fail`, `tree=<40 hex>` follows the recipe revision when the builder recorded it. The gate and
     `build gate` prefer a final verdict in the new bucket, then a final legacy verdict.
     Otherwise they use the newest matching non-final copy by the hub's write time.
     Provision the new bucket and updated hub permissions before deploying these readers

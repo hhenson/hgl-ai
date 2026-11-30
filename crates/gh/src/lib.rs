@@ -42,6 +42,7 @@ pub mod pins;
 pub mod precheck;
 pub use intent::progress;
 pub mod release;
+mod repo_config;
 pub mod review_record;
 pub mod routing;
 pub mod state;
@@ -81,6 +82,8 @@ pub enum Error {
     Auth(String),
     #[error("GitHub response exceeds the size limit")]
     ResponseTooLarge,
+    #[error("GitHub resource not found (HTTP 404)")]
+    BoundedReadNotFound,
     #[error("unexpected GitHub response from {what}: {msg}")]
     Response { what: String, msg: String },
     #[error("{0}")]
@@ -136,7 +139,11 @@ pub struct GateRules {
     pub global_paths: Vec<String>,
     pub tier3_paths: Vec<String>,
     pub tier3_new_exceptions: Vec<String>,
+    pub verdicts_skip_paths: Vec<Regex>,
+    /// Resolved for this gate attempt at its exact head and main.
+    pub(crate) verdicts_skipped: bool,
     pub verdicts: Vec<String>,
+    pub hosted: hgl_ai_config::github::HostedChecks,
     /// Check names that must be present and passed (ROLE-20).
     pub required_checks: Vec<String>,
     pub relax_paths: Vec<Regex>,
@@ -147,6 +154,10 @@ pub struct GateRules {
 }
 
 impl GateRules {
+    pub(crate) fn hosted_advisory_after_builds(&self) -> bool {
+        self.hosted == hgl_ai_config::github::HostedChecks::Advisory && !self.verdicts.is_empty()
+    }
+
     pub fn relax_configured(&self) -> bool {
         !self.relax_paths.is_empty()
     }
@@ -215,6 +226,10 @@ impl Settings {
             )));
         }
         for (repo, rules) in &g.gate {
+            regexes(
+                &format!("github.gate.{repo}.verdicts_skip_paths"),
+                &rules.verdicts_skip_paths,
+            )?;
             regexes(
                 &format!("github.gate.{repo}.relax_paths"),
                 &rules.relax_paths,
@@ -301,7 +316,11 @@ impl Settings {
                 .tier3_paths
                 .unwrap_or_else(|| hgl_ai_config::github::default_tier3_paths(repo)),
             tier3_new_exceptions: r.tier3_new_exceptions,
+            verdicts_skip_paths: regexes("verdicts_skip_paths", &r.verdicts_skip_paths)
+                .unwrap_or_default(),
+            verdicts_skipped: false,
             verdicts: r.verdicts.clone(),
+            hosted: r.hosted,
             required_checks: r.checks.clone(),
             // Checked in `from_config`.
             relax_paths: regexes("relax_paths", &r.relax_paths).unwrap_or_default(),

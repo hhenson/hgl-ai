@@ -430,6 +430,7 @@ pub fn merged(p: Option<&Progress>, m: &LandedMerge, by: Lander) -> Change {
         rec.uuid = p.uuid.clone();
         rec.branch = p.branch.clone();
         rec.pins = p.pins;
+        rec.hosted_advisory = p.hosted_advisory.clone();
     }
     Change::Write(Box::new(rec))
 }
@@ -457,9 +458,10 @@ pub async fn step(bus: &Bus, lock: &LandLock, repo: &str, number: u64, p: &Progr
 }
 
 /// The steps a merged record must show done before it goes (row 15).
-pub const STEPS: [&str; 4] = [
+pub const STEPS: [&str; 5] = [
     progress::LANDED_LOG,
     progress::MAIN,
+    progress::CONFIG,
     progress::NOTES,
     progress::COMMENT,
 ];

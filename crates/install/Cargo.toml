@@ -9,6 +9,9 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+integration-tests = []
+
 [dependencies]
 hgl-ai-usage.workspace = true
 hgl-ai-proto.workspace = true
@@ -31,3 +34,4 @@ hgl-ai-build.workspace = true
 tempfile.workspace = true
 hgl-ai-owner.workspace = true
 chrono.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
