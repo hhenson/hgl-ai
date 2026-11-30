@@ -75,9 +75,11 @@ pub(crate) fn seat(
     }
     // Resolve ~ paths in the installed fleet configuration from the temporary HOME.
     // The links confer no file access beyond the profile's explicit grants.
+    let mut linked = std::collections::BTreeSet::new();
     for path in [cfg.work_root(), cfg.data_dir()].into_iter().flatten() {
         if let Ok(rel) = path.strip_prefix(&home)
             && let Some(first) = rel.components().next()
+            && linked.insert(first.as_os_str().to_owned())
         {
             let first = Path::new(first.as_os_str());
             run.link_home(first, &home.join(first))?;

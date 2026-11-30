@@ -64,9 +64,22 @@ fn darwin_dir(key: &str) -> io::Result<PathBuf> {
         .canonicalize()
 }
 
+/// Resolve the supervisor's parent, but never follow a writable grant itself
+/// to a different tree between launches.
+fn writable_root(path: &Path) -> io::Result<PathBuf> {
+    let invalid = || io::Error::other("expected a real Seatbelt grant directory");
+    let parent = path.parent().ok_or_else(invalid)?.canonicalize()?;
+    let pinned = parent.join(path.file_name().ok_or_else(invalid)?);
+    if !fs::symlink_metadata(&pinned)?.is_dir() {
+        return Err(invalid());
+    }
+    Ok(pinned)
+}
+
 /// Retain the unique scratch directory until the child has exited.
 pub struct Launch {
-    scratch: TempDir,
+    _scratch: TempDir,
+    home_dir: fs::File,
     profile: String,
     final_rules: String,
     params: Vec<(String, OsString)>,
@@ -121,14 +134,36 @@ impl Launch {
         darwin_tmp: &Path,
         darwin_cache: &Path,
     ) -> io::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::OpenOptionsExt;
+        let work = writable_root(work)?;
+        let cache = writable_root(cache)?;
+        let parent = writable_root(scratch_parent)?;
         let dir = tempfile::Builder::new()
             .prefix("seatbelt-")
-            .tempdir_in(scratch_parent)?;
-        let tmp = dir.path().canonicalize()?;
+            .tempdir_in(parent)?;
+        let tmp = dir.path().to_path_buf();
         let home = tmp.join("home");
-        fs::create_dir(&home)?;
+        // Hold the directory while initializing it. A concurrent rename inside
+        // a shared checkout must not redirect supervisor writes elsewhere.
+        let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let tmp_dir = fs::File::options()
+            .read(true)
+            .custom_flags(flags)
+            .open(&tmp)?;
+        // SAFETY: tmp_dir stays open and "home" is a single, terminated name.
+        if unsafe { libc::mkdirat(tmp_dir.as_raw_fd(), c"home".as_ptr(), 0o700) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = unsafe { libc::openat(tmp_dir.as_raw_fd(), c"home".as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat just returned this owned directory descriptor.
+        let home_dir = unsafe { fs::File::from_raw_fd(fd) };
         let mut launch = Self {
-            scratch: dir,
+            _scratch: dir,
+            home_dir,
             profile: format!(
                 "{}\n{}\n",
                 part!("common"),
@@ -155,34 +190,42 @@ impl Launch {
                 launch.final_rules.push_str(part!("single-user-seat"));
             }
         }
+        let state = cli_state
+            .map(writable_root)
+            .transpose()?
+            .unwrap_or_else(|| home.clone());
+        let real_tmp = darwin_tmp.canonicalize()?;
+        let os_dirs = mode == Mode::MultiUser;
         for (key, path) in [
             ("WORK", work),
             ("CACHE", cache),
-            ("TMP", tmp.as_path()),
+            ("TMP", tmp.clone()),
             (
                 "DARWIN_TMP",
-                if mode == Mode::MultiUser {
-                    darwin_tmp
+                if os_dirs {
+                    real_tmp.clone()
                 } else {
-                    &tmp
+                    tmp.clone()
                 },
             ),
             (
                 "DARWIN_CACHE",
-                if mode == Mode::MultiUser {
-                    darwin_cache
+                if os_dirs {
+                    darwin_cache.canonicalize()?
                 } else {
-                    &tmp
+                    tmp.clone()
                 },
             ),
-            ("CLI_STATE", cli_state.unwrap_or(&home)),
-            // Specific configuration and credential files are granted separately.
-            ("HUB_CONFIG", &home),
+            ("CLI_STATE", state),
+            ("HUB_CONFIG", home.clone()),
         ] {
-            launch.path_param(key, path)?;
+            launch.params.push((key.into(), path.into_os_string()));
         }
         if mode == Mode::SingleUser {
-            let real = launch.path_param("USER_DARWIN_TMP", darwin_tmp)?;
+            launch
+                .params
+                .push(("USER_DARWIN_TMP".into(), real_tmp.clone().into_os_string()));
+            let real = real_tmp;
             let utf8 = real
                 .to_str()
                 .ok_or_else(|| io::Error::other("non-UTF8 Darwin temp path"))?;
@@ -213,30 +256,38 @@ impl Launch {
     }
 
     pub fn link_home(&self, name: impl AsRef<Path>, target: &Path) -> io::Result<()> {
-        let link = self.scratch.path().join("home").join(name);
-        if link.read_link().is_ok_and(|p| p == target) {
-            return Ok(());
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let name = name.as_ref();
+        if name.file_name() != Some(name.as_os_str()) {
+            return Err(io::Error::other("invalid temporary home link"));
         }
-        std::os::unix::fs::symlink(target, link)
+        let name = CString::new(name.as_os_str().as_bytes())?;
+        let target = CString::new(target.as_os_str().as_bytes())?;
+        // SAFETY: the directory is held open and both arguments are valid C strings.
+        if unsafe { libc::symlinkat(target.as_ptr(), self.home_dir.as_raw_fd(), name.as_ptr()) }
+            != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     pub fn set_env(&mut self, key: &str, val: impl AsRef<OsStr>) {
         self.env.push((key.into(), val.as_ref().to_owned()));
     }
 
-    fn path_param(&mut self, name: &str, path: &Path) -> io::Result<PathBuf> {
-        let path = path
-            .canonicalize()
-            .map_err(|_| io::Error::other(format!("cannot resolve Seatbelt {name} path")))?;
-        self.params
-            .push((name.to_string(), path.clone().into_os_string()));
-        Ok(path)
-    }
-
     /// Extra tool, credential or checkout paths supplied by the supervisor.
     pub fn grant(&mut self, path: &Path, writable: bool) -> io::Result<PathBuf> {
         let name = format!("ROOT{}", self.params.len());
-        let path = self.path_param(&name, path)?;
+        let path = if writable {
+            writable_root(path)?
+        } else {
+            path.canonicalize()?
+        };
+        self.params
+            .push((name.clone(), path.clone().into_os_string()));
         let ops = if writable {
             "file-read* file-write*"
         } else {
@@ -322,7 +373,9 @@ mod tests {
         symlink(tmp.path(), &alias).unwrap();
         let canary = tmp.path().join("quoted \"tool\" (path)");
         fs::write(&canary, b"").unwrap();
-        let run = &mut fixture(&alias, Role::Seat, Mode::MultiUser);
+        fs::create_dir(tmp.path().join("work")).unwrap();
+        let run = &mut fixture(&alias.join("work"), Role::Seat, Mode::MultiUser);
+        assert!(run.grant(&alias, true).is_err());
         run.grant(&canary, false).unwrap();
         let cmd = run.with_launcher(&canary, OsStr::new("cli")).unwrap();
         let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
@@ -330,7 +383,11 @@ mod tests {
         assert_eq!(args.last(), Some(&"cli"));
         assert!(
             args.contains(
-                &format!("WORK={}", tmp.path().canonicalize().unwrap().display()).as_str()
+                &format!(
+                    "WORK={}",
+                    tmp.path().join("work").canonicalize().unwrap().display()
+                )
+                .as_str()
             )
         );
         assert!(args.contains(&"HUB_PORT=5123"));
