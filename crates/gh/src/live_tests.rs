@@ -658,3 +658,7 @@ mod tiers;
 mod train;
 #[path = "tests/live/train_front.rs"]
 mod train_front;
+
+#[cfg(feature = "integration-tests")]
+#[path = "tests/live/routing_tiers.rs"]
+mod routing_tiers;
