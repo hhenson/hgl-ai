@@ -143,6 +143,7 @@ impl Hub {
             .env_remove("HGL_AI_TASK_DIR")
             .env_remove("HGL_AI_TURN")
             .env_remove("HGL_AI_CONFIG")
+            .env_remove("HGL_AI_HUB_CREDENTIAL")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .stdin(Stdio::null());
@@ -488,6 +489,7 @@ fn builder_runs_a_remote_build_through_the_hub() {
         .env("HGL_AI_TASK_DIR", &requester_task)
         .env_remove("HGL_AI_SEAT")
         .env_remove("HGL_AI_CONFIG")
+        .env_remove("HGL_AI_HUB_CREDENTIAL")
         .env_remove("HGL_AI_TURN")
         .output()
         .unwrap();
