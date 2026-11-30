@@ -131,7 +131,7 @@ pub(super) async fn run(
         );
         return supervise_client(cmd, &data, budget + TERM_GRACE * 2).await;
     }
-    execute(ctx, cfg, s, gh, &bus, op, None).await
+    Box::pin(execute(ctx, cfg, s, gh, &bus, op, None)).await
 }
 
 fn sudo_helper() -> tokio::process::Command {
@@ -192,17 +192,29 @@ pub(super) async fn release_stale(
 ) -> anyhow::Result<i32> {
     hgl_ai_proto::build::check_repo(repo).map_err(|_| anyhow::anyhow!("invalid repository"))?;
     if cfg.github.landing_via_sudo {
-        anyhow::ensure!(repo == "hgl-ai", "invalid landing helper target");
-        // The same dedicated installation that recorded the holder checks its PID.
-        let mut cmd = sudo_helper();
-        cmd.args([
-            "release-stale",
-            if dry_run { "check" } else { "release" },
-            if ctx.json { "json" } else { "text" },
-        ]);
+        let cmd = stale_helper_command(repo, dry_run, ctx.json)?;
         return supervise_client(cmd, &[], Duration::from_secs(30)).await;
     }
     release_local(ctx, cfg, repo, dry_run).await
+}
+
+fn stale_helper_command(
+    repo: &str,
+    dry_run: bool,
+    json: bool,
+) -> anyhow::Result<tokio::process::Command> {
+    anyhow::ensure!(
+        repo.eq_ignore_ascii_case("hgl-ai"),
+        "invalid landing helper target"
+    );
+    // The same dedicated installation that recorded the holder checks its PID.
+    let mut cmd = sudo_helper();
+    cmd.args([
+        "release-stale",
+        if dry_run { "check" } else { "release" },
+        if json { "json" } else { "text" },
+    ]);
+    Ok(cmd)
 }
 
 pub(super) async fn release_local(
@@ -353,8 +365,8 @@ pub(super) async fn receive(
         tokio::select! {
             biased;
             why = &mut stop => Err(why.into()),
-            result = execute(&ctx, cfg, s, gh, &bus, request.operation,
-                Some((main.as_bytes().try_into()?, deadline))) => result,
+            result = Box::pin(execute(&ctx, cfg, s, gh, &bus, request.operation,
+                Some((main.as_bytes().try_into()?, deadline)))) => result,
         }
     })
     .await
@@ -489,6 +501,42 @@ mod tests {
             dir.path().join("released").is_file(),
             "child finished TERM cleanup"
         );
+    }
+
+    #[test]
+    fn stale_recovery_uses_the_same_repo_for_local_and_delegated_commands() {
+        for name in ["HGL-AI", "Hgl-Ai", "hgl-ai"] {
+            let cli = crate::Cli::try_parse_from([
+                "hgl-ai",
+                "gh",
+                "release-stale-land",
+                name,
+                "--dry-run",
+            ])
+            .unwrap();
+            let crate::Command::Gh(args) = cli.command else {
+                panic!("expected gh")
+            };
+            let Cmd::ReleaseStaleLand { repo, dry_run } = *args.cmd else {
+                panic!("expected stale recovery")
+            };
+            assert_eq!(repo, "hgl-ai");
+            let cmd = stale_helper_command(name, dry_run, true).unwrap();
+            assert_eq!(
+                cmd.as_std().get_args().collect::<Vec<_>>(),
+                [
+                    "-n",
+                    "-u",
+                    "hgl-lander",
+                    "--",
+                    HELPER,
+                    "release-stale",
+                    "check",
+                    "json"
+                ]
+            );
+        }
+        assert!(stale_helper_command("other", false, false).is_err());
     }
 
     #[test]

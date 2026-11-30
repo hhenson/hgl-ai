@@ -58,6 +58,7 @@ enum Cmd {
     Land(LandArgs),
     /// Release a landing lease after proving its process is gone on this installation.
     ReleaseStaleLand {
+        #[arg(value_parser = crate::cmd::repo_arg)]
         repo: String,
         #[arg(long)]
         dry_run: bool,
@@ -538,7 +539,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             },
     } = *args.cmd
     else {
-        return run_github(ctx, args).await;
+        return Box::pin(run_github(ctx, args)).await;
     };
     let cfg = ctx.load_config()?;
     let bus = Bus::connect(&cfg).await?;
@@ -547,7 +548,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let threshold = cfg.controller_inbox_overdue();
     if once {
         let checked = inbox_watch::check(&bus, &controller, &sender, threshold).await;
-        let result = run_github(ctx, args).await?;
+        let result = Box::pin(run_github(ctx, args)).await?;
         checked.map_err(lift)?;
         return Ok(result);
     }
@@ -560,7 +561,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let args = Args {
                 cmd: Box::new(Cmd::Coord { cmd: mode }),
             };
-            let _ = run_github(ctx, args).await;
+            let _ = Box::pin(run_github(ctx, args)).await;
             tracing::warn!("GitHub coordinator round stopped. Check GitHub access.");
             tokio::time::sleep(retry).await;
         }
@@ -786,9 +787,25 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             unreachable!("handled before GitHub auth")
         }
         Cmd::MergeIfClean(a) => {
-            crossing::run(ctx, &cfg, &s, &gh, crossing::Operation::Once(a)).await
+            Box::pin(crossing::run(
+                ctx,
+                &cfg,
+                &s,
+                &gh,
+                crossing::Operation::Once(a),
+            ))
+            .await
         }
-        Cmd::Land(a) => crossing::run(ctx, &cfg, &s, &gh, crossing::Operation::Land(a)).await,
+        Cmd::Land(a) => {
+            Box::pin(crossing::run(
+                ctx,
+                &cfg,
+                &s,
+                &gh,
+                crossing::Operation::Land(a),
+            ))
+            .await
+        }
         Cmd::Batch { dry_run, cmd } => {
             let me = std::env::var("HGL_AI_SEAT").ok();
             if !dry_run && me.as_deref() != Some(s.controller.as_str()) {
@@ -847,7 +864,7 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             pr,
             head,
             main,
-        } => match crossing::receive(&cfg, &s, &gh, &repo, pr, &head, &main).await {
+        } => match Box::pin(crossing::receive(&cfg, &s, &gh, &repo, pr, &head, &main)).await {
             Ok(code) => Ok(code),
             Err(e) => {
                 eprintln!("{}", land::status_line(&e.to_string()));
