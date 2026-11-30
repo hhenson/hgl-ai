@@ -749,6 +749,7 @@ mod tests {
         let mut coord = writes(Role::Seat);
         coord.insert(4, "$KV.HGL_METRICS.>".into());
         coord.insert(5, "$KV.HGL_PRECHECK.counter.>".into());
+        coord.insert(6, "$KV.HGL_PRECHECK_REQUESTS.precheck.request.*.*".into());
         assert_eq!(writes(Role::Coord), coord);
         let mut builder = writes(Role::Seat);
         builder.insert(7, "$KV.HGL_VERDICTS.>".into());
@@ -805,6 +806,18 @@ mod tests {
             [
                 "$JS.API.DIRECT.GET.KV_HGL_PRECHECK.$KV.HGL_PRECHECK.rules",
                 "$KV.HGL_PRECHECK.rules"
+            ]
+        );
+        assert_eq!(
+            role_services(Role::Precheck)
+                .iter()
+                .map(|service| service.subject.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "$JS.API.DIRECT.GET.KV_HGL_PRECHECK_REQUESTS.$KV.HGL_PRECHECK_REQUESTS.precheck.request.*.*",
+                "$JS.API.STREAM.INFO.KV_HGL_PRECHECK_REQUESTS",
+                "$KV.HGL_PRECHECK_RUNS.precheck.claim.*.*",
+                "$KV.HGL_PRECHECK_RUNS.precheck.reply.*.*",
             ]
         );
         // Seats read `HGL_OWNER` by sequence: no consumer, no feed, no ack.
@@ -884,7 +897,11 @@ mod tests {
             }
             if !matches!(
                 r,
-                Role::Slack | Role::Screen | Role::ScreenRules | Role::PrecheckRules
+                Role::Slack
+                    | Role::Screen
+                    | Role::ScreenRules
+                    | Role::PrecheckRules
+                    | Role::Precheck
             ) {
                 for b in VIEWER_BUCKETS {
                     assert!(has(r, &format!("$JS.API.CONSUMER.LIST.KV_{b}")), "{r}: {b}");
@@ -918,6 +935,7 @@ mod tests {
             Role::Screen,
             Role::ScreenRules,
             Role::PrecheckRules,
+            Role::Precheck,
         ] {
             assert!(!conf.contains(&format!("{}_PUBLISH", r.account())), "{r}");
         }
@@ -965,7 +983,7 @@ mod tests {
             crate::nats::render_conf("127.0.0.1", 4222, Path::new("/s"), auth)
         };
         let users = audit(&conf(&crate::nats::Auth::Users(&reg)), &reg).unwrap();
-        assert_eq!(users.layout, Layout::OneAccount { users: 10 });
+        assert_eq!(users.layout, Layout::OneAccount { users: 11 });
         let token = audit(&conf(&crate::nats::Auth::Token("t")), &reg).unwrap();
         assert_eq!(token.layout, Layout::Token);
         let text = conf(&crate::nats::Auth::Accounts(&reg));

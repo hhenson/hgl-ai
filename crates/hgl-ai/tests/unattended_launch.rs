@@ -46,7 +46,7 @@ fn unattended_cli_spawn_sites_use_the_launcher() {
             "proc::run(",
         ),
         (
-            "hgl-ai/src/cmd/precheck/judgement.rs",
+            "bridge/src/precheck/model.rs",
             "proc::run_agent(",
             "proc::run(",
         ),
