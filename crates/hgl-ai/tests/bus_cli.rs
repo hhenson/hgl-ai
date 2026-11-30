@@ -163,19 +163,12 @@ impl Hub {
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    fn start_landing_helper(&self, head: &str, main: &str, timeout: u64, once: bool) -> Child {
-        let gate = serde_json::json!({"repo":"hgl-ai","pr":7,"head":head,"triaged":false,
-            "hygiene_read":false,"no_update":false,"dry_run":false,"seats":[],"no_comment":true});
-        let operation = if once {
-            serde_json::json!({"Once":gate})
-        } else {
-            serde_json::json!({"Land":{"gate":gate,"timeout":{"secs":timeout,"nanos":0},
-                "interval":{"secs":60,"nanos":0},"no_pins":true}})
-        };
+    fn start_landing_helper(&self, head: &str, main: &str, operation: &serde_json::Value) -> Child {
         let mut child = self
             .cmd(&["gh", "approve-and-merge", "hgl-ai", "7", head, main])
             .env("PATH", &self.dir.0)
             .env_remove("RUST_MIN_STACK")
+            .stdout(Stdio::piped())
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1134,12 +1127,27 @@ async fn nats_for(hub: &Hub, credential: &str) -> async_nats::jetstream::Context
     )
 }
 
+fn landing_operation(head: &str, timeout: u64, once: bool) -> serde_json::Value {
+    let gate = serde_json::json!({"repo":"hgl-ai","pr":7,"head":head,"triaged":false,
+            "hygiene_read":false,"no_update":false,"dry_run":false,"seats":[],"no_comment":true});
+    if once {
+        serde_json::json!({"Once":gate})
+    } else {
+        serde_json::json!({"Land":{"gate":gate,"timeout":{"secs":timeout,"nanos":0},
+                "interval":{"secs":60,"nanos":0},"no_pins":true}})
+    }
+}
+
 #[tokio::test]
 async fn terminated_landing_helper_releases_its_lease_before_exit() {
     let Some(hub) = Hub::start("helper-stop") else {
         return;
     };
     ok(&hub.run(&["init"]));
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.github.repos = vec!["hgl-ai".into()];
+    cfg.github.gate.entry("hgl-ai".into()).or_default().train = true;
+    cfg.save(&hub.config).unwrap();
     // A slow GitHub read gives the helper work in flight under the lock. The stub
     // also exits if a hard kill reparents it.
     hub.install_landing_gh(
@@ -1154,27 +1162,44 @@ while kill -0 "$parent" 2>/dev/null; do /bin/sleep 0.1; done
 
     let head = "1".repeat(40);
     let main = "2".repeat(40);
-    let land = |timeout| hub.start_landing_helper(&head, &main, timeout, false);
+    let train = serde_json::json!({"cars":[{"pr":7,"own":head,"head":head,"ready_at":"20261129T000000Z"}],"left":[]});
+    let revision = bus
+        .state_put("train.hgl-ai", &train.to_string())
+        .await
+        .unwrap();
+    let front = serde_json::json!({"TrainFront":{"repo":"hgl-ai","pr":7,"head":head,"main":main,"revision":revision}});
+    let land = |timeout| landing_operation(&head, timeout, false);
+    let helper = |operation: &serde_json::Value| hub.start_landing_helper(&head, &main, operation);
     bus.state_put("hold", "test hold").await.unwrap();
-    let held = land(120);
-    let done = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || held.wait_with_output().unwrap()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(done.status.code(), Some(3));
-    assert!(
-        err(&done).contains("hold active (test hold) HOLD"),
-        "{}",
-        err(&done)
-    );
-    assert!(bus.lock_get(key).await.unwrap().is_none());
+    for (op, report) in [
+        (land(120), "hold active (test hold) HOLD"),
+        (front.clone(), "#7: front landing HOLD"),
+    ] {
+        let held = helper(&op);
+        let done = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || held.wait_with_output().unwrap()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(done.status.code(), Some(3), "{}", err(&done));
+        assert!(
+            out(&done).contains(report) || err(&done).contains(report),
+            "{done:?}"
+        );
+        assert!(bus.lock_get(key).await.unwrap().is_none());
+    }
     bus.state_del("hold").await.unwrap();
     let recovery = ["gh", "release-stale-land", "hgl-ai"];
-    for sig in [Some(libc::SIGTERM), Some(libc::SIGKILL), None] {
-        let child = land(if sig.is_some() { 120 } else { 2 });
+    for (op, sig) in [
+        (land(120), Some(libc::SIGTERM)),
+        (land(120), Some(libc::SIGKILL)),
+        (land(2), None),
+        (front.clone(), Some(libc::SIGTERM)),
+        (front, Some(libc::SIGKILL)),
+    ] {
+        let child = helper(&op);
         tokio::time::timeout(Duration::from_secs(10), async {
             while bus.lock_get(key).await.unwrap().is_none() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1265,7 +1290,11 @@ esac
                 .output()
                 .unwrap(),
             _ => hub
-                .start_landing_helper(&head, &main, 10, command == "Once")
+                .start_landing_helper(
+                    &head,
+                    &main,
+                    &landing_operation(&head, 10, command == "Once"),
+                )
                 .wait_with_output()
                 .unwrap(),
         };

@@ -124,7 +124,10 @@ controller-login ALL=(hgl-lander) NOPASSWD: NOSETENV: HGL_LAND
 number, head and current main SHA. It accepts only `hgl-ai`, resets the
 environment and working directory, acquires the normal landing lock and runs
 the gate with its own config. Delegated requests use the registered task and
-require automatic gate checks. Dry runs use the agent's bot account locally.
+require automatic gate checks. For a landing train, enable
+`[github.gate.hgl-ai] train = true` in both configurations and give the lander
+access to the train state. The helper rechecks the queued front under the lock.
+Dry runs use the agent's bot account locally.
 During setup, verify from the agent login that the token file is unreadable
 and that `sudo -l` grants only the intended landing command as this user.
 

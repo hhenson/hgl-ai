@@ -76,7 +76,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: BatchCmd,
     },
-    /// Build the landing train, or inspect or drop a car.
+    /// Advance the landing train, land its front, or inspect or drop a car.
     Train {
         /// Repository to advance.
         repo: Option<String>,
@@ -910,20 +910,42 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     let repo = repo
                         .ok_or_else(|| anyhow::anyhow!("give a repository or train subcommand"))?;
                     let url = cfg.github.clone_url_for(&repo);
-                    let lines = if dry_run {
-                        hgl_ai_gh::train::step(&ReadOnly(gh), &s, &bus, &repo, &url, true, None)
-                            .await
+                    let mut s = s;
+                    let pass = if dry_run {
+                        hgl_ai_gh::train::step(
+                            &ReadOnly(gh.clone()),
+                            &s,
+                            &bus,
+                            &repo,
+                            &url,
+                            true,
+                            None,
+                        )
+                        .await
                     } else {
+                        if !cfg.github.landing_via_sudo {
+                            s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
+                        }
                         let builds = gate_builds(&cfg)?;
                         hgl_ai_gh::train::step(&gh, &s, &bus, &repo, &url, false, Some(&builds))
                             .await
                     }
                     .map_err(train_error)?;
-                    if lines.is_empty() {
+                    if pass.lines.is_empty() && pass.front.is_none() {
                         println!("{repo}: train is empty");
                     }
-                    for line in lines {
+                    for line in pass.lines {
                         println!("{line}");
+                    }
+                    if let Some(front) = pass.front {
+                        return Box::pin(crossing::run(
+                            ctx,
+                            &cfg,
+                            &s,
+                            &gh,
+                            crossing::Operation::TrainFront(front),
+                        ))
+                        .await;
                     }
                 }
                 Some(TrainCmd::Status { repo }) => {
