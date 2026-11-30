@@ -135,7 +135,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
     }
     let cfg = ctx.load_config()?;
-    if matches!(args.cmd, Cmd::Run) {
+    if matches!(args.cmd, Cmd::Run { .. }) {
         super::client::require_legacy_mode(&cfg)?;
     }
     // The builder's own hub user, where it has one: it alone writes the verdicts.
