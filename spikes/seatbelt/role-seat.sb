@@ -4,6 +4,12 @@
 ; seat's hub credential, read only).
 ; Not readable: other seats' task directories are a later step; any other home;
 ; any keychain.
+(allow file-read-metadata
+  (path-ancestors (param "TOOLS"))
+  (path-ancestors (param "WORK"))
+  (path-ancestors (param "CACHE"))
+  (path-ancestors (param "CLI_STATE"))
+  (path-ancestors (param "HUB_CONFIG")))
 (allow file-read*
   (subpath (param "TOOLS"))
   (subpath (param "HUB_CONFIG")))

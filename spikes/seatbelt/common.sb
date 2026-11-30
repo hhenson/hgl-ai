@@ -15,9 +15,21 @@
 (allow ipc-posix-shm*)
 (allow pseudo-tty)
 
-; Path lookups need metadata on every ancestor. Open point: this also
-; reveals names and sizes outside the allowed trees.
-(allow file-read-metadata)
+; Path lookups need metadata on every ancestor of an allowed tree. Only the
+; ancestors are allowed (path-ancestors), so a step cannot stat paths outside
+; the allowed trees (hgl-ai#404 check 2.4). Role parts add their own trees.
+(allow file-read-metadata
+  (literal "/var")
+  (literal "/tmp")
+  (literal "/etc")
+  (path-ancestors "/Library/Developer")
+  (path-ancestors "/Applications/Xcode.app")
+  (path-ancestors "/opt/homebrew")
+  (path-ancestors "/private/var/db/timezone")
+  (path-ancestors "/private/var/run/resolv.conf")
+  (path-ancestors (param "TMP"))
+  (path-ancestors (param "DARWIN_TMP"))
+  (path-ancestors (param "DARWIN_CACHE")))
 
 ; The system, the toolchains and their configuration: read only.
 (allow file-read*

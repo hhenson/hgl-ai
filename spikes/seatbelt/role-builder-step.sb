@@ -2,6 +2,10 @@
 ; tree), CACHE (cargo, pip and compiler caches), TOOLS (extra read-only
 ; toolchain root, for example rustup and cargo homes).
 ; Not readable: the builder's hub credential, any home, any token file.
+(allow file-read-metadata
+  (path-ancestors (param "TOOLS"))
+  (path-ancestors (param "WORK"))
+  (path-ancestors (param "CACHE")))
 (allow file-read* (subpath (param "TOOLS")))
 (allow file-read* file-write*
   (subpath (param "WORK"))
