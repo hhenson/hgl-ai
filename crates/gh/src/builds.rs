@@ -281,14 +281,14 @@ fn store_err(e: hgl_ai_build::store::StoreError) -> Error {
 fn alive(builders: &[BuilderRecord], label: &str) -> bool {
     builders
         .iter()
-        .any(|b| b.label == label && b.state != "retired")
+        .any(|b| b.label == label && b.power.awake() && b.state != "retired")
 }
 
 /// Takes queued jobs: active and reachable.
 fn taking(builders: &[BuilderRecord], label: &str) -> bool {
     builders
         .iter()
-        .any(|b| b.label == label && b.state == "active" && b.reachable)
+        .any(|b| b.label == label && b.power.awake() && b.state == "active" && b.reachable)
 }
 
 /// The value in `key`: its text and what it says.
@@ -419,11 +419,22 @@ pub(crate) async fn verdict_state_with(
         Requests::Train(Some((builds, lock))) => (Some(builds), Some(lock)),
         Requests::Train(None) => (None, None),
     };
-    let asked = if train_mode {
+    let mut asked = if train_mode {
         durable.as_ref().map(|request| request.asked.clone())
     } else {
         builds.and_then(|builds| builds.asked(&w))
     };
+    if let Some(a) = &mut asked
+        && let Some((m, _)) = request::movement(bus, &a.id).await.map_err(store_err)?
+        && m.job.repo == w.repo
+        && m.job.head == w.head
+        && m.job.base.as_deref() == Some(w.main)
+        && m.job.verdict.as_deref() == Some(w.name)
+        && m.job.issue == w.pr
+        && let Some(to) = m.to
+    {
+        a.builder = to;
+    }
     let run = match &asked {
         Some(a) => hgl_ai_build::store::run_get(bus, &a.id)
             .await
@@ -473,9 +484,12 @@ pub(crate) async fn verdict_state_with(
     let builders = bus.builders().await?;
     if let (Some(lock), Some(request)) = (train_lock, durable.as_mut())
         && !request.sent
-        && let Some(builder) = builders
-            .iter()
-            .find(|b| b.label == request.asked.builder && b.state == "active" && b.reachable)
+        && let Some(builder) = builders.iter().find(|b| {
+            b.label == request.asked.builder
+                && b.power.awake()
+                && b.state == "active"
+                && b.reachable
+        })
     {
         builds
             .dispatch_train(bus, &w, lock, builder, &request.asked.id, true)
@@ -488,6 +502,22 @@ pub(crate) async fn verdict_state_with(
         )));
     }
     let now = utc_now_stamp();
+    let in_flight = asked
+        .as_ref()
+        .map(|a| (a.builder.as_str(), a.id.as_str()))
+        .or_else(|| {
+            running
+                .as_ref()
+                .and_then(|v| Some((v.builder.as_deref()?, v.id.as_deref()?)))
+        });
+    if let Some((label, id)) = in_flight
+        && builders
+            .iter()
+            .any(|b| b.label == label && !b.power.awake())
+        && run.as_ref().is_none_or(|s| !s.status.is_final())
+    {
+        return Ok(VerdictState::Building(format!("paused {id} on {label}")));
+    }
     // Why the build to wait for is lost, and the builder that lost it; `None` with nothing
     // to wait for.
     let lost: Option<(String, Option<String>)> = if let Some(a) = &asked {

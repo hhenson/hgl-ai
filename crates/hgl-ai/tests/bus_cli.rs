@@ -393,6 +393,8 @@ fn bridged_seats_refuse_interactive_waits() {
             .await
             .unwrap();
         bus.host_put(&HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
             host: "build-1".into(),
             seats: vec![SeatRecord {
                 seat: Seat::new("w3").unwrap(),
@@ -833,6 +835,8 @@ fn high_priority_is_restricted_to_controller_and_triage_assignments() {
             .await
             .unwrap();
         bus.host_put(&HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
             host: "triage-host".into(),
             bridge: None,
             accounts_capable: false,

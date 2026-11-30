@@ -124,6 +124,29 @@ impl Bus {
         .await
     }
 
+    /// Commit a build summary against the revision read before its handoff check.
+    pub async fn build_update(&self, key: &str, value: &[u8], revision: u64) -> Result<u64> {
+        check_kv_key(key)?;
+        super::check_value_size(key, value.len())?;
+        let store = self.build_store().await?;
+        self.guarded(&self.kv_subject(KV_BUILD, key), async {
+            store
+                .update(key, value.to_vec().into(), revision)
+                .await
+                .map_err(|e| {
+                    if e.kind() == kv::UpdateErrorKind::WrongLastRevision {
+                        BusError::Conflict {
+                            key: key.into(),
+                            expected: revision,
+                        }
+                    } else {
+                        nats("updating build summary", e)
+                    }
+                })
+        })
+        .await
+    }
+
     /// Delete `key` and its history. A missing key is fine.
     pub async fn build_del(&self, key: &str) -> Result<()> {
         check_kv_key(key)?;
@@ -163,7 +186,18 @@ impl Bus {
     /// Every live builder record, ordered by label.
     pub async fn builders(&self) -> Result<Vec<BuilderRecord>> {
         let store = self.store(&self.hosts, KV_HOSTS).await?;
-        list_json_where(self, store, is_builder_key).await
+        let mut records: Vec<BuilderRecord> = list_json_where(self, store, is_builder_key).await?;
+        let now = chrono::Utc::now().timestamp();
+        for entry in self.power_entries().await? {
+            if entry.presence.released {
+                continue;
+            }
+            if let super::power::ServiceRecord::Builder(b) = entry.advertised(now) {
+                records.push(b);
+            }
+        }
+        records.sort_by(|a, b| a.label.cmp(&b.label));
+        Ok(records)
     }
 
     /// The last note sent to `address` (an address no inbox serves, such as a build's

@@ -371,3 +371,56 @@ fn systemd_readiness_environment_does_not_reach_turns_or_notify_manual_bridges()
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[test]
+fn short_sleep_keeps_a_running_turn_and_delivers_queued_work_once() {
+    use hgl_ai_bus::power::PowerEvent;
+    let d = Scratch::new("sleep");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let gate = d.0.join("release");
+    let (a, _, cfg) = deploy_paths(
+        &d.0,
+        &hub,
+        &format!("while [ ! -e '{}' ]; do sleep 0.05; done", gate.display()),
+    );
+    let mut conf = Config::load(&cfg).unwrap();
+    conf.power.can_sleep = true;
+    conf.save(&cfg).unwrap();
+    let logs = || log(&a);
+    let daemon = start_bridge(&d.0, &a, &cfg);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let bus = rt
+        .block_on(hgl_ai_bus::Bus::connect_url(
+            &hub.url,
+            Some(hub.token.clone()),
+        ))
+        .unwrap();
+    send(&cfg, "w1", "First turn");
+    until("first turn running", 30, &logs, || {
+        lines(&a.join("calls")) == 1
+    });
+    let event = |ev| {
+        rt.block_on(async {
+            let e = bus.power_entries().await.unwrap().pop().unwrap();
+            bus.power_event(e.key.strip_prefix("power.").unwrap(), e.presence, ev)
+                .await
+                .unwrap()
+        })
+    };
+    let claim = rt.block_on(bus.lock_get("seat.w1")).unwrap().unwrap();
+    assert!(!event(PowerEvent::Sleep).awake());
+    send(&cfg, "w1", "Second turn");
+    assert!(
+        rt.block_on(bus.lock_take_over("seat.w1", "other", &claim.holder))
+            .is_err()
+    );
+    assert!(event(PowerEvent::Wake).awake());
+    std::fs::write(&gate, "").unwrap();
+    until("both turns completed", 40, &logs, || {
+        log(&a).matches("outcome=Clean").count() == 2
+    });
+    assert_eq!(lines(&a.join("calls")), 2);
+    assert_eq!(rt.block_on(bus.lock_get("seat.w1")).unwrap(), Some(claim));
+    stop_bridge(daemon, &logs);
+    assert!(rt.block_on(bus.power_entries()).unwrap().is_empty());
+}

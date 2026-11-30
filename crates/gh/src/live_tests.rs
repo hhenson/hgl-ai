@@ -658,3 +658,6 @@ mod tiers;
 mod train;
 #[path = "tests/live/train_front.rs"]
 mod train_front;
+
+#[path = "tests/live/power.rs"]
+mod power;

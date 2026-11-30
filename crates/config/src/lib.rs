@@ -48,6 +48,41 @@ pub type Result<T> = std::result::Result<T, ConfigError>;
 /// Overrides `hub.token_file` for one process: a service that has a hub user of its own.
 pub const CREDENTIAL_ENV: &str = "HGL_AI_HUB_CREDENTIAL";
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Power {
+    pub can_sleep: bool,
+    /// Hardware can sleep (a laptop), even when fleet policy forbids it.
+    pub portable: bool,
+    /// Also set on clients sharing a hub host with a separate server user.
+    pub main_node: bool,
+    pub sleep_grace: String,
+}
+
+impl Default for Power {
+    fn default() -> Self {
+        Self {
+            can_sleep: false,
+            portable: false,
+            main_node: false,
+            sleep_grace: "45m".into(),
+        }
+    }
+}
+
+impl Power {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+    pub fn grace(&self) -> Result<Duration> {
+        parse_duration(&self.sleep_grace)
+            .filter(|d| !d.is_zero() && i64::try_from(d.as_secs()).is_ok())
+            .ok_or_else(|| {
+                ConfigError::Invalid("power.sleep_grace must be a positive duration".into())
+            })
+    }
+}
+
 /// The whole file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +95,8 @@ pub struct Config {
     pub paths: Paths,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default, skip_serializing_if = "Power::is_default")]
+    pub power: Power,
     #[serde(default)]
     pub github: Github,
     #[serde(default, skip_serializing_if = "Precheck::is_default")]
@@ -711,6 +748,7 @@ impl Config {
             hub: Hub::default(),
             paths: Paths::default(),
             limits: Limits::default(),
+            power: Power::default(),
             github: Github::default(),
             precheck: Precheck::default(),
             models: default_models(),
@@ -767,7 +805,24 @@ impl Config {
         std::fs::rename(&tmp, path).map_err(w)
     }
 
+    pub fn node_policy(&self) -> hgl_ai_proto::NodePolicy {
+        hgl_ai_proto::NodePolicy {
+            main_node: self.power.main_node
+                || self.server.is_some()
+                || self.server_user.is_some()
+                || self.seats.iter().any(|s| s.role == Role::Controller),
+            can_sleep: self.power.can_sleep,
+            portable: self.power.portable,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
+        self.power.grace()?;
+        if self.node_policy().main_node && self.power.can_sleep {
+            return Err(ConfigError::Invalid(
+                "main node cannot declare power.can_sleep".into(),
+            ));
+        }
         let label_ok = !self.host.is_empty()
             && self.host.len() <= 32
             && self
@@ -1107,6 +1162,19 @@ model = "claude-opus-5-5-high"
         let mut bad = Config::new("h");
         bad.limits.failover_cooldown = "soon".into();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn power_grace_and_main_node_configuration() {
+        let mut c = Config::new("worker");
+        assert_eq!(c.power.grace().unwrap(), Duration::from_secs(45 * 60));
+        c.power.can_sleep = true;
+        c.validate().unwrap();
+        c.server = Some(Server::default());
+        assert!(c.validate().unwrap_err().to_string().contains("main node"));
+        c.server = None;
+        c.power.sleep_grace = "0s".into();
+        assert!(c.validate().is_err());
     }
 
     #[test]

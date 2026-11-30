@@ -205,6 +205,8 @@ pub struct Bridge<B: BusApi> {
     instance: String,
     /// Serialize heartbeat snapshots and writes, including before a seat release.
     heartbeat: tokio::sync::Mutex<()>,
+    power_lost: watch::Sender<bool>,
+    power_awake: watch::Sender<bool>,
     /// How the seat leases are kept, from the hub's `max_age` ([`LeaseTiming`]).
     lease_timing: Mutex<LeaseTiming>,
     /// A lock per tree key ([`Bridge::registry_lock`]), held by the report from its check
@@ -442,6 +444,8 @@ impl<B: BusApi> Bridge<B> {
             host_id,
             instance,
             heartbeat: tokio::sync::Mutex::default(),
+            power_lost: watch::channel(false).0,
+            power_awake: watch::channel(!cfg.power.can_sleep).0,
             lease_timing,
             cfg,
             bus,
@@ -555,7 +559,13 @@ impl<B: BusApi> Bridge<B> {
         }
         // An inbox failure can end a seat while the daemon is still serving.
         // Keep the host services alive until a shutdown or handover is requested.
-        let _ = control.wait_for(|state| *state != RunState::Serving).await;
+        if !*self.power_lost.borrow() {
+            let mut lost = self.power_lost.subscribe();
+            tokio::select! {
+                _ = lost.wait_for(|v| *v) => {},
+                _ = control.wait_for(|state| *state != RunState::Serving) => {},
+            }
+        }
         stop.send_replace(true);
         while let Some(r) = services.join_next().await {
             if let Err(e) = r {
@@ -563,14 +573,27 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         // Only remove this process's heartbeat. A successor may already serve every seat.
-        if let Err(e) = self
-            .bus
-            .host_del(&hgl_ai_proto::bridge_key(&self.cfg.host, &self.instance))
-            .await
+        if self.cfg.node_policy().main_node
+            && let Err(e) = self.bus.main_exit(&self.cfg.host, &self.instance).await
         {
+            tracing::warn!("retiring main node heartbeat: {e}");
+        }
+        let retired = if self.cfg.power.can_sleep {
+            self.bus.power_exit(self.power_id()).await
+        } else {
+            self.bus
+                .host_del(&hgl_ai_proto::bridge_key(&self.cfg.host, &self.instance))
+                .await
+        };
+        if let Err(e) = retired {
             tracing::warn!("removing the host record: {e}");
         }
         refusal_tasks.drain().await;
+        if *self.power_lost.borrow() {
+            return Err(BridgeError::Invalid(
+                "sleep grace or a reserved claim expired; restart required".into(),
+            ));
+        }
         tracing::info!("bridge stopped");
         Ok(())
     }
@@ -617,6 +640,11 @@ impl<B: BusApi> Bridge<B> {
                     }
                 }
             }
+            if *self.power_lost.borrow()
+                && let Err(e) = self.salvage_power(seat.name()).await
+            {
+                tracing::warn!(seat = %seat.name(), "sleep salvage: {e}");
+            }
             drop(held);
             if ended.timed_out {
                 let body = format!(
@@ -633,6 +661,9 @@ impl<B: BusApi> Bridge<B> {
                 {
                     tracing::warn!(seat = %seat.name(), "reporting the handover timeout did not complete");
                 }
+            }
+            if *self.power_lost.borrow() {
+                return;
             }
             let Some(stopped) = ended.lost else { return };
             let why = lock(&seat.lost_why).clone();
@@ -895,13 +926,20 @@ async fn fetch_inbox<I: InboxApi>(
     mut sync: mpsc::UnboundedReceiver<()>,
     mut stopped: watch::Receiver<bool>,
     mut inbox: I,
-    max: usize,
-    fetch_wait: Duration,
+    (max, fetch_wait): (usize, Duration),
+    mut awake: watch::Receiver<bool>,
 ) {
     let mut draining = false;
     loop {
         if *stopped.borrow() {
             return;
+        }
+        if !*awake.borrow() {
+            tokio::select! {
+                r = awake.wait_for(|v|*v) => if r.is_err() { return },
+                _ = down(&mut stopped) => return,
+            }
+            continue;
         }
         if sync.try_recv().is_ok() {
             draining = true;

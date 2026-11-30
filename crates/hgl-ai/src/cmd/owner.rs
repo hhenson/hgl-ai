@@ -211,6 +211,36 @@ pub async fn status(ctx: &Ctx, a: StatusArgs) -> anyhow::Result<i32> {
             let body = text(body, body_file, "body")?;
             let cfg = ctx.load_config()?;
             let bus = Bus::connect(&cfg).await?;
+            let mut body = body;
+            let mut paused = Vec::new();
+            let now = chrono::Utc::now().timestamp();
+            for e in bus.power_entries().await? {
+                let power = e.effective(now);
+                if let Some(state) = power.paused()
+                    && !e.presence.released
+                {
+                    let label = match e.presence.member {
+                        hgl_ai_bus::power::ServiceRecord::Bridge(h) => h.host,
+                        hgl_ai_bus::power::ServiceRecord::Builder(b) => b.label,
+                    };
+                    paused.push(format!("{label} {state}"));
+                }
+            }
+            for node in bus.main_nodes().await? {
+                if node.last_seen().is_some() {
+                    body.push_str(&format!(
+                        "\n{}: {}",
+                        node.host,
+                        node.record().policy.label()
+                    ));
+                }
+            }
+            if !paused.is_empty() {
+                body.push_str(&format!(
+                    "\n\nPaused hosts and builders: {}",
+                    paused.join(", ")
+                ));
+            }
             let seq = if from == cfg.controller()? && !cfg.github.repos.is_empty() {
                 let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
                 hgl_ai_gh::review_record::post_status(&bus, &settings, &from, &body, || {

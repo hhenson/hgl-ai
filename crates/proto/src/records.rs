@@ -129,6 +129,10 @@ pub struct BridgeInstance {
 /// `HGL_HOSTS/bridge.<host>.<id>` (§9), or `HGL_HOSTS/<host>` for older bridges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostRecord {
+    #[serde(flatten)]
+    pub policy: crate::NodePolicy,
+    #[serde(default, skip_serializing_if = "crate::Power::awake")]
+    pub power: crate::Power,
     pub host: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge: Option<BridgeInstance>,

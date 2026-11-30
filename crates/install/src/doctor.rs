@@ -116,6 +116,13 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 ),
             ));
             out.push(Check::ok("owner timezone", c.owner.timezone.name()));
+            if c.node_policy().main_node && c.power.portable {
+                out.push(Check::warn(
+                    "main node power",
+                    c.node_policy().label(),
+                    "keep the main node awake",
+                ));
+            }
             Some(c)
         }
         Ok(None) => {
@@ -2537,6 +2544,8 @@ mod tests {
 
     fn host(name: &str, accounts_capable: bool) -> hgl_ai_proto::HostRecord {
         hgl_ai_proto::HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
             host: name.into(),
             seats: Vec::new(),
             memcap_gb: 0,

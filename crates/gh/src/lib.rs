@@ -39,6 +39,7 @@ pub mod landing;
 pub mod lock;
 pub mod merge;
 pub mod pins;
+pub mod power;
 pub mod precheck;
 pub use intent::progress;
 pub mod release;

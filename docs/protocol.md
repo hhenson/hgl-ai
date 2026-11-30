@@ -672,6 +672,45 @@ A builder writes `HGL_HOSTS/builder.<label>` with the same heartbeat and TTL
 `proxy` names the host that drives a remote over ssh; `state` is `active`, `draining` or
 `retired`.
 
+### Sleep and wake
+
+A host running the hub or a controller is a main node. Set `[power] main_node =
+true` in a separate client configuration on the hub machine and `portable =
+true` for laptop hardware. Main nodes reject `can_sleep = true`. Their screen
+and status entries identify the main node and warn about portable hardware.
+Their durable `mainnode.<host>` monitor reports an unexpected sleep or a
+heartbeat gap once per incident on the owner status feed, including a gap
+observed only when the machine returns. Main nodes use ordinary leases.
+
+Set `[power] can_sleep = true` on a host to reserve its current seat and builder
+claims across sleep. `sleep_grace` is a duration and defaults to `45m`. Each
+bridge and each builder lane writes its own incarnation in file-backed
+`HGL_STATE/power.<id>`. The record includes the advertisement and the exact
+acquisitions it owns. The console reads the coordinator’s public `power`
+projection. Legacy advertisements with no power field read as `awake`.
+
+A sleep notification records `sleeping`. A heartbeat gap of two minutes on
+a capable service yields `presumed-asleep` from the last hub write. Both carry
+`since` and `grace_until` in Unix seconds. Assignment, review and build selection
+require an awake service. A queued note stays in its inbox. A paused build
+remains pending for `build wait`.
+
+The coordinator maintains reserved leases through grace. A full wake confirms
+the original lock bucket and acquisition tokens before clearing the mark.
+Heartbeats during an announced sleep preserve its deadline. The platform hook
+must quiesce child processes before reporting sleep and may resume them only
+after an awake confirmation. An expired wake stops the old runtime. A missed
+OS hook leaves scheduling of already-running processes on wake to the OS (#414).
+
+At expiry the coordinator freezes the worklist by revision, releases only matching
+acquisitions and notifies the controller for each displaced tree. The controller
+reassigns through the existing task path, which starts at the pushed branch.
+Redelivery of an older task note is fenced by its seat’s end sequence. The
+returning bridge salvages the displaced tree generation under its seat lock.
+Each interrupted build is reissued with its original id, head and base to another
+builder of its platform, or receives a final `not-run` summary. Durable build
+handoffs fence old deliveries. Clean shutdown clears the incarnation by revision.
+
 ## 10. Subscription usage
 
 The bridge requests background collection after a turn for its runtime, coalescing pending

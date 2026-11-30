@@ -4,6 +4,7 @@ use hgl_ai_proto::build::{BuilderRecord, Platform, builder_inbox};
 
 pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
     let builder = BuilderRecord {
+        power: Default::default(),
         label: "parked".into(),
         inbox: builder_inbox("parked").unwrap(),
         platform: Platform::current().unwrap(),

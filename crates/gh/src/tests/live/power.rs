@@ -1,0 +1,326 @@
+//! Live JetStream, scripted recovery times. No system sleep.
+use super::*;
+use hgl_ai_build::{request, store as builds};
+use hgl_ai_bus::power::{ActiveBuild, DisplacedTree, PowerEvent, Presence, ServiceRecord};
+use hgl_ai_proto::{
+    Power, TreeRecord,
+    build::{BuildJob, BuildStatus, BuilderRecord},
+};
+use serde_json::json;
+
+fn worker() -> ServiceRecord {
+    ServiceRecord::Bridge(serde_json::from_value(json!({"host":"mobile",
+        "bridge":{"id":"machine.first","pid":1,"upgrading":false},
+        "seats":[{"seat":"w1","role":"implementor","runtime":"codex","family":"gpt","model":"worker"}],
+        "memcap_gb":1,"work_root_free_gb":1,"updated_at":"now"})).unwrap())
+}
+
+fn builder(label: &str) -> BuilderRecord {
+    serde_json::from_value(json!({"label":label,"inbox":format!("builder-{label}"),
+        "platform":"macos","executor":"local","reachable":true,"state":"active","slots":1,"busy":0,"updated_at":"now"})).unwrap()
+}
+
+fn record(member: ServiceRecord, lease: &hgl_ai_bus::Lease) -> Presence {
+    Presence {
+        member,
+        claims: vec![lease.claim()],
+        power: Power::Awake,
+        grace_secs: 2700,
+        jobs: vec![],
+        recovery: None,
+        released: false,
+    }
+}
+
+#[tokio::test]
+async fn power_short_wake_keeps_the_acquisitions_and_clean_exit_retires_sleep() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    for (id, member) in [
+        ("bridge", worker()),
+        ("builder", ServiceRecord::Builder(builder("mobile"))),
+    ] {
+        let key = member.claim_names().pop().unwrap();
+        let mut owner = b.lock_acquire(&key, "original").await.unwrap();
+        let p = record(member, &owner);
+        b.power_event(id, p.clone(), PowerEvent::Heartbeat)
+            .await
+            .unwrap();
+        let asleep = b
+            .power_event(id, p.clone(), PowerEvent::Sleep)
+            .await
+            .unwrap();
+        assert!(!asleep.awake());
+        assert_eq!(
+            b.power_event(id, p.clone(), PowerEvent::Heartbeat)
+                .await
+                .unwrap(),
+            asleep
+        );
+        assert!(matches!(
+            b.lock_take_over(&key, "competitor", "original").await,
+            Err(hgl_ai_bus::BusError::Held { .. })
+        ));
+        assert!(
+            b.power_event(id, p.clone(), PowerEvent::Wake)
+                .await
+                .unwrap()
+                .awake()
+        );
+        owner.refresh().await.unwrap();
+        assert_eq!(
+            b.lock_get(&key).await.unwrap().unwrap(),
+            owner.record().clone()
+        );
+        b.power_event(id, p.clone(), PowerEvent::Sleep)
+            .await
+            .unwrap();
+        b.power_exit(id).await.unwrap();
+        assert!(b.power_entries().await.unwrap().is_empty());
+        assert!(owner.release().await.unwrap());
+        assert!(b.power_event(id, p, PowerEvent::Heartbeat).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn power_expiry_restarts_after_freeze_and_release_and_fences_old_worker() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let settings = settings();
+    let mut old_lease = b.lock_acquire("seat.w1", "first").await.unwrap();
+    let p = record(worker(), &old_lease);
+    let tree: TreeRecord = serde_json::from_value(
+        json!({"host":"mobile","seat":"w1","task":{"repo":"demo","issue":7},
+        "path":"opaque","created_at":"start","seq":1}),
+    )
+    .unwrap();
+    b.tree_put(&tree).await.unwrap();
+    b.power_event("first", p.clone(), PowerEvent::Heartbeat)
+        .await
+        .unwrap();
+    let mut old = b.power_entries().await.unwrap().pop().unwrap();
+    let at = old.written + 2700;
+    assert!(matches!(
+        old.effective(at - 1),
+        Power::PresumedAsleep { .. }
+    ));
+    crate::power::reconcile(&b, &settings, at - 1)
+        .await
+        .unwrap();
+    assert!(b.lock_acquire("seat.w1", "other").await.is_err());
+    // Crash between snapshot and lease release. The competing coordinator that
+    // observed the old heartbeat cannot commit that same decision.
+    old.presence.power = old.effective(at);
+    old.presence.recovery = Some(vec![DisplacedTree::from(&tree)]);
+    let (a, c) = tokio::join!(
+        b.power_save(&old.key, &old.presence, old.revision),
+        b.power_save(&old.key, &old.presence, old.revision)
+    );
+    assert_ne!(a.is_ok(), c.is_ok());
+    assert!(
+        b.power_claim(&p.claims[0])
+            .await
+            .unwrap()
+            .unwrap()
+            .release_unchanged()
+            .await
+            .unwrap()
+    );
+    // Restart between the lease delete and notification.
+    let restart = Bus::connect_url(&h.url, None).await.unwrap();
+    crate::power::reconcile(&restart, &settings, at)
+        .await
+        .unwrap();
+    let mut next = b.lock_acquire("seat.w1", "other").await.unwrap();
+    crate::power::reconcile(&restart, &settings, at + 1)
+        .await
+        .unwrap();
+    assert!(matches!(
+        b.power_event("first", p, PowerEvent::Wake).await,
+        Err(hgl_ai_bus::BusError::LeaseLost { .. })
+    ));
+    assert!(old_lease.refresh().await.is_err());
+    next.refresh().await.unwrap();
+    let notes = b
+        .read_notes(
+            std::slice::from_ref(&settings.controller),
+            1,
+            10,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        b.ended_get(&tree.seat, &tree.task)
+            .await
+            .unwrap()
+            .unwrap()
+            .seq,
+        notes[0].seq
+    );
+    assert_eq!(
+        b.power_salvage("mobile", "machine", &tree.seat)
+            .await
+            .unwrap(),
+        [("power.first".into(), DisplacedTree::from(&tree))]
+    );
+    assert!(
+        b.power_salvage("mobile", "different", &tree.seat)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn power_expired_build_reasks_the_exact_envelope_once_or_reports_not_run() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let settings = settings();
+    let old = builder("mobile");
+    let replacement = builder("spare");
+    for available in [false, true] {
+        if available {
+            b.builder_put(&replacement).await.unwrap();
+        }
+        let lease = b.lock_acquire("builder.mobile", "first").await.unwrap();
+        let id = hgl_ai_proto::build::new_build_id();
+        let reply = hgl_ai_proto::build::reply_seat(&id).unwrap();
+        let job = BuildJob {
+            v: 1,
+            id: id.clone(),
+            repo: "demo".into(),
+            head: HEAD.into(),
+            base: Some("b".repeat(40)),
+            issue: 7,
+            steps: None,
+            recipe_rev: None,
+            keep_going: false,
+            verdict: Some("macos".into()),
+            reply_to: reply.clone(),
+            notify: None,
+            requester: "controller".into(),
+        };
+        let msg = request::note(settings.controller.clone(), &old, &job).unwrap();
+        let seq = b.send(&msg).await.unwrap().seq;
+        let mut p = record(ServiceRecord::Builder(old.clone()), &lease);
+        p.jobs.push(ActiveBuild {
+            seq,
+            job: job.clone(),
+        });
+        let incarnation = format!("test-{id}");
+        b.power_event(&incarnation, p.clone(), PowerEvent::Heartbeat)
+            .await
+            .unwrap();
+        let sleep = b
+            .power_event(&incarnation, p.clone(), PowerEvent::Sleep)
+            .await
+            .unwrap();
+        let end = sleep.grace_until().unwrap();
+        crate::power::reconcile(&b, &settings, end - 1)
+            .await
+            .unwrap();
+        assert!(request::movement(&b, &id).await.unwrap().is_none());
+        crate::power::reconcile(&b, &settings, end).await.unwrap();
+        crate::power::reconcile(&b, &settings, end + 1)
+            .await
+            .unwrap();
+        let (m, _) = request::movement(&b, &id).await.unwrap().unwrap();
+        assert_eq!((m.through, m.job), (seq, job.clone()));
+        assert!(
+            !builds::run_put_claimed(&b, &request::queued(&job, &old), &job, seq)
+                .await
+                .unwrap(),
+            "old delivery cannot overwrite the recovered summary"
+        );
+        if available {
+            assert_eq!(m.to, Some("spare".into()));
+            let notes = b
+                .read_notes(
+                    std::slice::from_ref(&replacement.inbox),
+                    1,
+                    10,
+                    Duration::ZERO,
+                )
+                .await
+                .unwrap();
+            assert_eq!(notes.len(), 1);
+            let moved: BuildJob = serde_json::from_str(&notes[0].note.body).unwrap();
+            assert_eq!(job, moved);
+            assert!(moved.check(&notes[0].note).is_ok());
+        } else {
+            assert!(m.to.is_none());
+            assert_eq!(
+                builds::run_get(&b, &id).await.unwrap().unwrap().status,
+                BuildStatus::NotRun
+            );
+            let notes = b.read_notes(&[reply], 1, 10, Duration::ZERO).await.unwrap();
+            assert_eq!(notes.len(), 1);
+        }
+        assert!(
+            b.power_event(&incarnation, p, PowerEvent::Wake)
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn main_node_sleep_and_missed_heartbeat_alert_once_without_parking() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let seat = b.lock_acquire("seat.controller", "original").await.unwrap();
+    let subject = hgl_ai_owner::event::status_subject();
+    let event = |e, at| b.main_event("primary", true, "bridge", e, at);
+    event(PowerEvent::Heartbeat, 100).await.unwrap();
+    event(PowerEvent::Sleep, 101).await.unwrap();
+    event(PowerEvent::Sleep, 102).await.unwrap();
+    // The monitor and the bridge can both be down through an entire gap.
+    for now in [222, 223, 224] {
+        crate::power::reconcile(&b, &s, now).await.unwrap();
+    }
+    let first = b.owner_event_next(&subject, 0).await.unwrap().unwrap();
+    let alert: hgl_ai_owner::Status = serde_json::from_slice(&first.payload).unwrap();
+    assert!(alert.body.contains("primary reported sleep"));
+    assert!(
+        b.owner_event_next(&subject, first.seq)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    event(PowerEvent::Wake, 225).await.unwrap();
+    event(PowerEvent::Heartbeat, 346).await.unwrap();
+    for now in [346, 347, 348] {
+        crate::power::reconcile(&b, &s, now).await.unwrap();
+    }
+    let second = b
+        .owner_event_next(&subject, first.seq)
+        .await
+        .unwrap()
+        .unwrap();
+    let alert: hgl_ai_owner::Status = serde_json::from_slice(&second.payload).unwrap();
+    assert!(alert.body.contains("primary stopped sending heartbeats"));
+    assert!(
+        b.owner_event_next(&subject, second.seq)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut host = b.hosts().await.unwrap().pop().unwrap();
+    assert!(host.policy.main_node && host.power.awake() && host.policy.portable);
+    host.policy.can_sleep = true;
+    assert!(b.host_put(&host).await.is_err());
+    let invalid = record(ServiceRecord::Bridge(host), &seat);
+    assert!(
+        b.power_event("bad", invalid, PowerEvent::Heartbeat)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        b.lock_get("seat.controller").await.unwrap().as_ref(),
+        Some(seat.record())
+    );
+    assert!(b.power_entries().await.unwrap().is_empty());
+}

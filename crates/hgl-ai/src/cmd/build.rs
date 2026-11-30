@@ -908,7 +908,11 @@ async fn wait_remote(
             return Ok(Some(s));
         }
         if let Some(l) = builder {
-            let live = bus.builders().await?.iter().any(|b| b.label == l);
+            let moved = hgl_ai_build::request::movement(bus, id)
+                .await?
+                .and_then(|(m, _)| m.to);
+            let label = moved.as_deref().unwrap_or(l);
+            let live = bus.builders().await?.iter().any(|b| b.label == label);
             gone = if live { 0 } else { gone + 1 };
             if gone >= 3 {
                 bail!(
@@ -1086,7 +1090,11 @@ fn local_status(dir: &Path) -> Option<Summary> {
 async fn status(ctx: &Ctx, id: &str, log_dir: Option<PathBuf>) -> anyhow::Result<i32> {
     check_build_id(id)?;
     let cfg = ctx.load_config().ok();
-    if let Some(d) = find_local(id, log_dir, cfg.as_ref()) {
+    if let Some(d) = find_local(id, log_dir, cfg.as_ref()).filter(|d| {
+        local_run(d)
+            || cfg.as_ref().is_none_or(|c| !c.power.can_sleep)
+            || local_status(d).is_some_and(|s| s.status.is_final())
+    }) {
         match local_status(&d) {
             Some(s) => print_summary(ctx, &s),
             None if local_process_gone(&d) => {
@@ -1102,7 +1110,16 @@ async fn status(ctx: &Ctx, id: &str, log_dir: Option<PathBuf>) -> anyhow::Result
     }
     let (_, bus) = connect(ctx).await?;
     match store::run_get(&bus, id).await? {
-        Some(s) => {
+        Some(mut s) => {
+            if !s.status.is_final()
+                && bus
+                    .builders()
+                    .await?
+                    .iter()
+                    .any(|b| b.label == s.host && !b.power.awake())
+            {
+                s.status = BuildStatus::Paused;
+            }
             print_summary(ctx, &s);
             Ok(EXIT_OK)
         }
@@ -1607,6 +1624,7 @@ mod tests {
 
     fn rec(label: &str, platform: Platform, reachable: bool, busy: u32) -> BuilderRecord {
         BuilderRecord {
+            power: Default::default(),
             label: label.into(),
             inbox: Seat::new(format!("builder-{label}")).unwrap(),
             platform,
@@ -1621,6 +1639,27 @@ mod tests {
             free_gb: None,
             toolchains: Default::default(),
             updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn sleeping_builders_are_excluded_even_by_label() {
+        let mut b = rec("b", Platform::Linux, true, 0);
+        for p in [
+            hgl_ai_proto::Power::Sleeping {
+                since: 1,
+                grace_until: 3,
+            },
+            hgl_ai_proto::Power::PresumedAsleep {
+                since: 1,
+                grace_until: 3,
+            },
+        ] {
+            b.power = p;
+            assert!(!b.ready());
+            for label in [Some("b"), None] {
+                assert!(choose(std::slice::from_ref(&b), Platform::Linux, label).is_none());
+            }
         }
     }
 

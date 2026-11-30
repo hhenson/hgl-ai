@@ -39,6 +39,8 @@ impl Platform {
 pub enum BuildStatus {
     /// Sent to a builder, not started.
     Queued,
+    /// Read-time projection while the builder holds a sleep reservation.
+    Paused,
     Running,
     Pass,
     Fail,
@@ -52,6 +54,7 @@ impl BuildStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             BuildStatus::Queued => "queued",
+            BuildStatus::Paused => "paused",
             BuildStatus::Running => "running",
             BuildStatus::Pass => "pass",
             BuildStatus::Fail => "fail",
@@ -60,7 +63,10 @@ impl BuildStatus {
         }
     }
     pub fn is_final(self) -> bool {
-        !matches!(self, BuildStatus::Queued | BuildStatus::Running)
+        !matches!(
+            self,
+            BuildStatus::Queued | BuildStatus::Running | BuildStatus::Paused
+        )
     }
     /// Exit status of `hgl-ai build run|wait` (docs/build.md BUILD-4): 0 pass, 1 fail,
     /// 3 not run.
@@ -361,6 +367,8 @@ pub struct BuildJob {
 /// `proxy` the proxy's host label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuilderRecord {
+    #[serde(default, skip_serializing_if = "crate::Power::awake")]
+    pub power: crate::Power,
     pub label: String,
     pub inbox: Seat,
     pub platform: Platform,
@@ -389,7 +397,7 @@ pub struct BuilderRecord {
 impl BuilderRecord {
     /// Takes new jobs now: active, reachable, and a slot free.
     pub fn ready(&self) -> bool {
-        self.state == "active" && self.reachable && self.busy < self.slots
+        self.power.awake() && self.state == "active" && self.reachable && self.busy < self.slots
     }
 }
 
@@ -596,7 +604,9 @@ impl VerdictWord {
         match status {
             BuildStatus::Pass => VerdictWord::Pass,
             BuildStatus::Fail => VerdictWord::Fail,
-            BuildStatus::Queued | BuildStatus::Running => VerdictWord::Running,
+            BuildStatus::Queued | BuildStatus::Running | BuildStatus::Paused => {
+                VerdictWord::Running
+            }
             BuildStatus::NotRun | BuildStatus::Stopped => VerdictWord::NotRun,
         }
     }

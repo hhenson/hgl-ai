@@ -220,6 +220,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
     };
     let platform = hgl_ai_proto::build::Platform::current().unwrap();
     let parked = hgl_ai_proto::build::BuilderRecord {
+        power: Default::default(),
         label: "parked".into(),
         inbox: hgl_ai_proto::build::builder_inbox("parked").unwrap(),
         platform,

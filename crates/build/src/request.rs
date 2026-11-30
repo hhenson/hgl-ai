@@ -10,6 +10,48 @@ use hgl_ai_proto::{Kind, Note, Seat, utc_now_stamp};
 
 use crate::store::{self, StoreError};
 
+/// Durable handoff of one build. A delivery at or below `through` belongs to
+/// an expired lane. Its replacement carries the same job and a newer sequence.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct BuildMove {
+    pub through: u64,
+    pub job: BuildJob,
+    pub to: Option<String>,
+}
+
+pub fn move_key(id: &str) -> String {
+    format!("moved.build.{id}")
+}
+
+pub async fn movement(bus: &Bus, id: &str) -> Result<Option<(BuildMove, u64)>, StoreError> {
+    hgl_ai_proto::build::check_build_id(id)
+        .map_err(|_| StoreError::Other("invalid build id".into()))?;
+    bus.state_get(&move_key(id))
+        .await?
+        .map(|e| {
+            let m: BuildMove = serde_json::from_str(&e.value)
+                .map_err(|_| StoreError::Other("invalid build handoff".into()))?;
+            if m.job.id != id {
+                return Err(StoreError::Other("build handoff id mismatch".into()));
+            }
+            Ok((m, e.revision))
+        })
+        .transpose()
+}
+
+/// A handoff retires every delivery through its source sequence. Only the
+/// frozen envelope on the selected builder may produce further effects.
+pub async fn owns_delivery(
+    bus: &Bus,
+    job: &BuildJob,
+    label: &str,
+    seq: u64,
+) -> Result<bool, StoreError> {
+    Ok(movement(bus, &job.id)
+        .await?
+        .is_none_or(|(m, _)| m.through < seq && m.job == *job && m.to.as_deref() == Some(label)))
+}
+
 /// The builder of `platform` to send to: `label` if given, else a ready one (the least
 /// busy), else a reachable one, else any active one (the job waits for it).
 pub fn choose(
@@ -19,7 +61,7 @@ pub fn choose(
 ) -> Option<BuilderRecord> {
     let mut c: Vec<&BuilderRecord> = builders
         .iter()
-        .filter(|b| b.platform == platform && b.state != "retired")
+        .filter(|b| b.power.awake() && b.platform == platform && b.state != "retired")
         .filter(|b| label.is_none_or(|l| b.label == l))
         .collect();
     if label.is_some() {

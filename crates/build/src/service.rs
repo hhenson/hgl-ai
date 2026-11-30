@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hgl_ai_bus::Bus;
+use hgl_ai_bus::power::{ActiveBuild, PowerEvent, Presence, ServiceRecord};
 use hgl_ai_proto::build::{
     BuildJob, BuildStatus, BuilderRecord, StepStatus, Summary, verdict_platform,
 };
@@ -90,6 +91,13 @@ pub struct Lane {
     cargo_cache: Option<Arc<Cache>>,
     /// This host's id (`<data_dir>/host-id`), in the lease's holder.
     pub host_id: String,
+    sleep_grace: Option<i64>,
+    main_node: Option<(String, bool)>,
+    power_claim: std::sync::OnceLock<hgl_ai_bus::power::Claim>,
+    power_id: String,
+    power_writer: tokio::sync::Mutex<()>,
+    power_awake: AtomicBool,
+    active_jobs: Mutex<Vec<ActiveBuild>>,
 }
 
 impl Lane {
@@ -118,7 +126,89 @@ impl Lane {
             live: Mutex::new(std::collections::BTreeSet::new()),
             cargo_cache: None,
             host_id: String::new(),
+            sleep_grace: None,
+            main_node: None,
+            power_claim: Default::default(),
+            power_id: hgl_ai_bridge::holder::random_id(),
+            power_writer: Default::default(),
+            power_awake: AtomicBool::new(true),
+            active_jobs: Default::default(),
         }
+    }
+
+    /// Publish this lane's captured work. Full wake confirms the exact builder acquisition.
+    pub async fn power_event(
+        &self,
+        bus: &Bus,
+        event: PowerEvent,
+    ) -> hgl_ai_bus::Result<hgl_ai_proto::Power> {
+        if let Some((host, portable)) = &self.main_node {
+            bus.main_event(
+                host,
+                *portable,
+                &self.power_id,
+                event,
+                chrono::Utc::now().timestamp(),
+            )
+            .await?;
+        }
+        let Some(grace_secs) = self.sleep_grace else {
+            return Ok(hgl_ai_proto::Power::Awake);
+        };
+        let _writer = self.power_writer.lock().await;
+        let claim = self
+            .power_claim
+            .get()
+            .ok_or_else(|| hgl_ai_bus::BusError::LeaseLost {
+                name: lease_key(&self.label),
+            })?;
+        let next = Presence {
+            member: ServiceRecord::Builder(self.record()),
+            claims: vec![claim.clone()],
+            grace_secs,
+            power: Default::default(),
+            released: false,
+            recovery: None,
+            jobs: self
+                .active_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        };
+        let result = bus.power_event(&self.power_id, next, event).await;
+        self.power_awake
+            .store(result.as_ref().is_ok_and(|p| p.awake()), Ordering::SeqCst);
+        result
+    }
+
+    async fn awake(&self, bus: &Bus) -> bool {
+        self.power_event(bus, PowerEvent::Heartbeat)
+            .await
+            .is_ok_and(|p| p.awake())
+    }
+
+    /// A build stopped at a step boundary waits there through a short sleep.
+    async fn await_wake(&self, bus: &Bus, cancel: &Cancel) -> bool {
+        if self.sleep_grace.is_none() {
+            return true;
+        }
+        while !cancel.is_cancelled() {
+            match self.power_event(bus, PowerEvent::Heartbeat).await {
+                Ok(p) if p.awake() => return true,
+                Err(hgl_ai_bus::BusError::LeaseLost { .. }) => break,
+                _ => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+        }
+        false
+    }
+
+    fn with_power(mut self, grace: Option<i64>, cfg: &hgl_ai_config::Config) -> Self {
+        self.sleep_grace = grace;
+        self.main_node = cfg
+            .node_policy()
+            .main_node
+            .then(|| (cfg.host.clone(), cfg.power.portable));
+        self
     }
 
     pub fn with_host_id(mut self, id: String) -> Lane {
@@ -155,6 +245,7 @@ impl Lane {
     pub fn record(&self) -> BuilderRecord {
         let probe = self.probe.lock().unwrap_or_else(|e| e.into_inner()).clone();
         BuilderRecord {
+            power: Default::default(),
             label: self.label.clone(),
             inbox: self.inbox.clone(),
             platform: self.exec.platform(),
@@ -309,6 +400,12 @@ async fn lane_loop(
     // Refreshed on its own cadence; stopping the lane when it is lost, or when no refresh
     // has been confirmed for half the bucket's `max_age` (a partition: it could expire and
     // another builder take the label while this one still builds).
+    if lane.sleep_grace.is_some() {
+        lane.power_claim
+            .set(lease.claim())
+            .map_err(|_| ServiceError::Other("builder incarnation already started".into()))?;
+        lane.power_event(&bus, PowerEvent::Heartbeat).await?;
+    }
     let max_age = bus
         .locks_max_age()
         .await
@@ -334,6 +431,7 @@ async fn lane_loop(
         })
     };
     let refresher = {
+        let (bus, lane) = (bus.clone(), lane.clone());
         let (lease, lost, stop_tx, mut stop, label) = (
             lease.clone(),
             lost.clone(),
@@ -350,7 +448,13 @@ async fn lane_loop(
                 }
                 let mut g = lease.lock().await;
                 let Some(l) = g.as_mut() else { break };
-                let why = match tokio::time::timeout(every, l.refresh()).await {
+                let confirm = async {
+                    if lane.power_event(&bus, PowerEvent::Heartbeat).await?.awake() {
+                        l.refresh().await?;
+                    }
+                    Ok(())
+                };
+                let why = match tokio::time::timeout(every, confirm).await {
                     Ok(Ok(())) => {
                         ok_at = std::time::Instant::now();
                         continue;
@@ -453,7 +557,11 @@ async fn lane_loop(
                     // The record is the new holder's now.
                     break;
                 }
-                let res = if gate == Gate::Retired && lane.busy() == 0 {
+                let res = if lane.sleep_grace.is_some() {
+                    lane.power_event(&bus, PowerEvent::Heartbeat)
+                        .await
+                        .map(drop)
+                } else if gate == Gate::Retired && lane.busy() == 0 {
                     bus.builder_del(&lane.label).await
                 } else {
                     bus.builder_put(&lane.record()).await
@@ -500,7 +608,8 @@ async fn lane_loop(
             break;
         }
         while jobs.try_join_next().is_some() {}
-        let open = lane.cleaned.load(Ordering::SeqCst)
+        let open = lane.power_awake.load(Ordering::SeqCst)
+            && lane.cleaned.load(Ordering::SeqCst)
             && lane.gate() == Gate::Active
             && lane.reachable()
             && lane.busy() < lane.slots;
@@ -554,12 +663,27 @@ async fn lane_loop(
                     continue;
                 }
             };
-            // Before anything touches a path or the hub with it.
-            let claimed = job
+            if job
                 .check(&d.note)
                 .and_then(|()| check_verdict(&lane, &job))
-                .and_then(|()| claim(&lane, &job));
-            let claim = match claimed {
+                .is_err()
+            {
+                tracing::warn!(builder = %lane.label, seq = d.seq, "invalid build job");
+                let _ = d.term().await;
+                continue;
+            }
+            match crate::request::owns_delivery(&bus, &job, &lane.label, d.seq).await {
+                Ok(false) => {
+                    let _ = d.ack().await;
+                    continue;
+                }
+                Err(_) => {
+                    let _ = d.nak(Duration::from_secs(5)).await;
+                    continue;
+                }
+                _ => {}
+            }
+            let claim = match claim(&lane, &job) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!(builder = %lane.label, seq = d.seq, from = %d.note.sender, "terminating a build job: {e}");
@@ -567,6 +691,33 @@ async fn lane_loop(
                     continue;
                 }
             };
+            if lane.sleep_grace.is_some() {
+                if lane
+                    .active_jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|a| a.job == job)
+                {
+                    let _ = d.in_progress().await;
+                    continue;
+                }
+                lane.active_jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(ActiveBuild {
+                        seq: d.seq,
+                        job: job.clone(),
+                    });
+                if !lane.awake(&bus).await {
+                    lane.active_jobs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|j| j.seq != d.seq);
+                    let _ = d.nak(Duration::from_secs(5)).await;
+                    continue;
+                }
+            }
             lane.busy.fetch_add(1, Ordering::SeqCst);
             let cancel = Cancel::default();
             running
@@ -595,7 +746,7 @@ async fn lane_loop(
                 // publish that result, build nothing again.
                 let out = match claim {
                     Claim::Saved(s) => Some(*s),
-                    Claim::Run => run_job(&bus, &lane, &settings, &job, &cancel).await,
+                    Claim::Run => run_job(&bus, &lane, &settings, &job, &cancel, d.seq).await,
                 };
                 // Acknowledged only once the result is published; until then the job
                 // stays ours (kept alive), and a crash redelivers it.
@@ -607,6 +758,7 @@ async fn lane_loop(
                             &job,
                             s,
                             &cancel,
+                            d.seq,
                             settings.verdict_write_denial.is_none(),
                         )
                         .await
@@ -626,6 +778,10 @@ async fn lane_loop(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .retain(|c| !c.same(&cancel));
+                lane.active_jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|j| j.seq != d.seq);
                 lane.busy.fetch_sub(1, Ordering::SeqCst);
                 idle.notify_one();
             });
@@ -653,7 +809,17 @@ async fn lane_loop(
     // holder's.
     let bounded = Duration::from_secs(10);
     if let Some(l) = lease.lock().await.take() {
-        match tokio::time::timeout(bounded, bus.builder_del(&lane.label)).await {
+        let retire = async {
+            if let Some((host, _)) = &lane.main_node {
+                bus.main_exit(host, &lane.power_id).await?;
+            }
+            if lane.sleep_grace.is_some() {
+                bus.power_exit(&lane.power_id).await
+            } else {
+                bus.builder_del(&lane.label).await
+            }
+        };
+        match tokio::time::timeout(bounded, retire).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 tracing::warn!(builder = %lane.label, "removing the builder record: {e}")
@@ -755,6 +921,7 @@ async fn run_job(
     settings: &Settings,
     job: &BuildJob,
     cancel: &Cancel,
+    seq: u64,
 ) -> Option<Summary> {
     let meta = Meta {
         id: job.id.clone(),
@@ -768,9 +935,17 @@ async fn run_job(
         requester: Some(job.requester.clone()),
         recipe_rev: None,
     };
+    if !lane.await_wake(bus, cancel).await {
+        return None;
+    }
     let log_dir = lane.logs.join(&job.id);
     let mut s0 = driver::start(&meta, lane.exec.as_ref(), &log_dir, BuildStatus::Running);
-    let _ = store::run_put(bus, &s0).await;
+    if !store::run_put_claimed(bus, &s0, job, seq)
+        .await
+        .unwrap_or(false)
+    {
+        return None;
+    }
     if job.verdict.is_some()
         && let Some(reason) = &settings.verdict_write_denial
     {
@@ -874,11 +1049,14 @@ async fn run_job(
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Summary>();
         let fwd = {
-            let (bus, dir) = (bus.clone(), log_dir.clone());
+            let job = job.clone();
+            let (bus, dir, lane) = (bus.clone(), log_dir.clone(), lane.clone());
             tokio::spawn(async move {
                 while let Some(s) = rx.recv().await {
                     let _ = store::write_status(&dir, &s);
-                    if let Err(e) = store::run_put(&bus, &s).await {
+                    if lane.awake(&bus).await
+                        && let Err(e) = store::run_put_claimed(&bus, &s, &job, seq).await
+                    {
                         tracing::warn!("writing run {}: {e}", s.id);
                     }
                 }
@@ -889,7 +1067,7 @@ async fn run_job(
             base_sha: ws.base_sha.clone(),
             ..meta.clone()
         };
-        if job.verdict.is_some() {
+        if job.verdict.is_some() && lane.await_wake(bus, cancel).await {
             let mut s = s0.clone();
             s.base_sha = ws.base_sha.clone();
             // Bounded: every step's time limit and a margin. A builder not done by then
@@ -903,7 +1081,7 @@ async fn run_job(
             let until = hgl_ai_proto::utc_stamp(
                 chrono::Utc::now() + chrono::Duration::from_std(budget).unwrap_or_default(),
             );
-            match store::verdict_put(bus, job, &s, Some(until)).await {
+            match store::verdict_put_for(bus, job, &s, Some(until), Some(seq)).await {
                 Ok(true) => {}
                 Ok(false) => {
                     tracing::info!(builder = %lane.label, "{}: a later gate build holds the verdict", job.id)
@@ -937,8 +1115,16 @@ async fn run_job(
             meta.clone(),
             cancel.clone(),
         );
+        let check = lane
+            .sleep_grace
+            .map(|_| (tokio::runtime::Handle::current(), lane.clone(), bus.clone()));
         let driven = blocking(move || {
             driver::drive(ex.as_ref(), &w, &recipe, &m, &opts, &c, &mut |s| {
+                if let Some((rt, lane, bus)) = &check
+                    && !rt.block_on(lane.await_wake(bus, &c))
+                {
+                    c.cancel();
+                }
                 let _ = tx.send(s.clone());
             })
         })
@@ -998,7 +1184,9 @@ async fn run_job(
             s.status = BuildStatus::Queued;
             s.ended_at = None;
             s.reason = Some("stopped by the builder's shutdown; the job is queued again".into());
-            let _ = store::run_put(bus, &s).await;
+            if lane.awake(bus).await {
+                let _ = store::run_put_claimed(bus, &s, job, seq).await;
+            }
             return None;
         }
         return Some(driven.summary);
@@ -1089,6 +1277,7 @@ async fn finish(
     job: &BuildJob,
     s: &Summary,
     cancel: &Cancel,
+    seq: u64,
     verdicts: bool,
 ) -> bool {
     let dir = lane.logs.join(&job.id);
@@ -1104,8 +1293,11 @@ async fn finish(
     loop {
         // The verdict before the final run: a requester that sees the run ended finds its
         // verdict written (or refused).
+        if !lane.await_wake(bus, cancel).await {
+            return false;
+        }
         if !verdict_kept {
-            match store::verdict_put(bus, job, s, None).await {
+            match store::verdict_put_for(bus, job, s, None, Some(seq)).await {
                 Ok(true) => verdict_kept = true,
                 Ok(false) => {
                     tracing::info!("{}: a later gate build holds the verdict", s.id);
@@ -1121,8 +1313,9 @@ async fn finish(
             }
         }
         if !run_kept && verdict_kept {
-            match store::run_put(bus, s).await {
-                Ok(()) => run_kept = true,
+            match store::run_put_claimed(bus, s, job, seq).await {
+                Ok(true) => run_kept = true,
+                Ok(false) => return false,
                 Err(e) if transient(&e) => tracing::warn!("writing run {}: {e}; retrying", s.id),
                 // A refusal or a malformed value stays so: not retried.
                 Err(e) => {
@@ -1133,7 +1326,13 @@ async fn finish(
         }
         let mut left = Vec::new();
         for seat in to {
-            match store::send_receipt(bus, &lane.inbox, &seat, s, job.issue).await {
+            if !crate::request::owns_delivery(bus, job, &lane.label, seq)
+                .await
+                .unwrap_or(false)
+            {
+                return false;
+            }
+            match store::publish_receipt(bus, &lane.inbox, &seat, s, job.issue, Some(seq)).await {
                 Ok(()) => {}
                 Err(e) if transient(&e) => {
                     tracing::warn!("sending the receipt of {} to {seat}: {e}; retrying", s.id);
@@ -1207,6 +1406,12 @@ where
     let logs = root.join("logs");
     let cache_index = root.join("cargo-cache-index");
     let host_id = hgl_ai_bridge::holder::host_id(&data_dir);
+    let sleep_grace = cfg
+        .power
+        .can_sleep
+        .then(|| cfg.power.grace().map(|d| d.as_secs() as i64))
+        .transpose()
+        .map_err(|e| err(&e))?;
     let mut out = Vec::new();
     if cfg.builder.local {
         let exec = crate::exec::local::Local::new(
@@ -1222,6 +1427,7 @@ where
                 cfg.builder.concurrency,
                 logs.join(&cfg.host),
             )
+            .with_power(sleep_grace, cfg)
             .with_host_id(host_id.clone())
             .with_cargo_cache(&cache_index, cfg.builder.cargo_cache_gib),
         ));
@@ -1255,6 +1461,7 @@ where
                 logs.join(&label),
             )
             .remote(&cfg.host, conn, kick)
+            .with_power(sleep_grace, cfg)
             .with_host_id(host_id.clone())
             .with_cargo_cache(&cache_index, r.cargo_cache_gib),
         ));

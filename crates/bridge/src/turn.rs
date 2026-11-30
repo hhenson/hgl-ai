@@ -974,6 +974,14 @@ impl<B: BusApi> Bridge<B> {
         let before = if added_author { clean_head(&cwd) } else { None };
         // Running from here: the task is valid, its tree ready and its lock ours (hgl-ai#173).
         let _running = crate::TurnMark::new(&job.seat, &job.target, &self.beat_now);
+        if self.cfg.power.can_sleep
+            && !self
+                .power_event(hgl_ai_bus::power::PowerEvent::Heartbeat)
+                .await
+                .is_ok_and(|p| p.awake())
+        {
+            return Outcome::Busy("waiting for an awake claim".into());
+        }
         let run = proc::run(
             &spec,
             limits,

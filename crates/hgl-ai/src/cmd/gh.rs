@@ -571,7 +571,11 @@ async fn run_coordinator(
     let controller = cfg.controller()?;
     let sender = Seat::new(cfg.github.coord_seat.clone())?;
     let threshold = cfg.controller_inbox_overdue();
+    let power = Settings::from_config(&cfg)?;
     if once {
+        hgl_ai_gh::power::reconcile(&bus, &power, chrono::Utc::now().timestamp())
+            .await
+            .map_err(lift)?;
         let checked = inbox_watch::check(&bus, &controller, &sender, threshold).await;
         let args = Args {
             cmd: Box::new(Cmd::Coord { cmd: mode }),
@@ -596,6 +600,7 @@ async fn run_coordinator(
     };
     tokio::select! {
         r = github => r,
+        () = hgl_ai_gh::power::run(&bus,&power,cfg.server.as_ref().map(|_| (cfg.host.as_str(), cfg.power.portable))) => Ok(EXIT_OK),
         () = inbox_watch::run(&bus, &controller, &sender, threshold) => Ok(EXIT_OK),
     }
 }

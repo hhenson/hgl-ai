@@ -342,6 +342,8 @@ async fn the_page_watches_as_the_viewer() {
     seat_bus.state_put("mode", "drain").await.unwrap();
     seat_bus
         .host_put(&hgl_ai_proto::HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
             host: "lab1".into(),
             seats: Vec::new(),
             memcap_gb: 64,

@@ -60,6 +60,18 @@ describe("Store", () => {
     expect(s.getMeta().counts.tasks).toBe(0);
   });
 
+  it("shows a paused turn after its heartbeat expires, and flags a main laptop", () => {
+    const { s } = store();
+    s.put("HGL_STATE", "tasks", tree("w1", 7));
+    s.put("HGL_STATE", "power", JSON.stringify([
+      { bridge: { host: "lab1", seats: [{ seat: "w1", turn: { task: { repo: "alpha", issue: 7 } } }], power: { state: "presumed-asleep" } } },
+      { bridge: { host: "primary", main_node: true, portable: true, seats: [] } }
+    ]));
+    s.flush();
+    expect(s.rows("tasks")[0].turn).toBe("paused");
+    expect(s.rows("hosts").map((r) => r.power).sort()).toEqual(["main node (laptop: must stay awake)", "presumed-asleep"]);
+  });
+
   it("resynchronises a bucket after its watch restarts", () => {
     const { s, seen } = store();
     const host = (h: string) => JSON.stringify({ host: h, seats: [], memcap_gb: 1, work_root_free_gb: 1, updated_at: "x" });

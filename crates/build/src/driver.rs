@@ -269,6 +269,12 @@ pub fn drive(
         s.steps.push(st.clone());
         progress(&s);
         s.steps.pop();
+        if cancel.is_cancelled() {
+            st.status = StepStatus::Stopped;
+            st.reason = Some("stopped before it started".into());
+            s.steps.push(st);
+            continue;
+        }
         let spec = StepSpec {
             name: step.name.clone(),
             script: step

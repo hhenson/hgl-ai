@@ -2781,3 +2781,49 @@ fn failed_lock_probe_uses_age_fallback() {
     assert!(held_open_or_age(Ok(true), Some(Duration::from_secs(3600))));
     assert!(!held_open_or_age(Ok(false), None));
 }
+
+#[test]
+fn late_wake_salvages_only_its_own_tree_and_preserves_an_intervening_push() {
+    let e = env();
+    let (who, task) = (seat("w1"), task(413));
+    let created = e.trees.create(&who, &task, &implement("sleep")).unwrap();
+    let file = read_task(&created.dir).unwrap();
+    let branch = file.branch.as_deref().unwrap();
+    let src = created.dir.join("src");
+    // The successor pushes while this host has private commits and dirty files.
+    e.git.run(&e.seed, ["checkout", "-b", branch]).unwrap();
+    let pushed = commit(&e.git, &e.seed, "next", "successor", "successor");
+    e.git.run(&e.seed, ["push", "origin", branch]).unwrap();
+    commit(&e.git, &src, "private", "private work", "unpublished");
+    std::fs::write(src.join("dirty"), "scratch").unwrap();
+    assert!(
+        e.trees
+            .remove_generation(
+                &who,
+                &task,
+                false,
+                Some(("wrong-generation", file.seq, file.handoff_seq))
+            )
+            .unwrap()
+            .is_none()
+    );
+    let generation = Some((file.created_at.as_str(), file.seq, file.handoff_seq));
+    assert!(
+        e.trees
+            .remove_generation(&who, &task, false, generation)
+            .unwrap()
+            .unwrap()
+            .salvage
+            .is_some()
+    );
+    assert!(
+        e.trees
+            .remove_generation(&who, &task, false, generation)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(origin_head(&e, branch), pushed);
+    let patches = salvaged(&e, "w1", 413);
+    assert_eq!(patches.len(), 1);
+    assert!(patches[0].contains("private work") && patches[0].contains("scratch"));
+}

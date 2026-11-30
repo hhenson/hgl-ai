@@ -151,6 +151,36 @@ pub async fn run_put(bus: &Bus, s: &Summary) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Write only while this delivery still owns the build. A resumed writer with an
+/// outstanding CAS cannot overwrite the summary of the replacement builder.
+pub async fn run_put_claimed(
+    bus: &Bus,
+    s: &Summary,
+    job: &BuildJob,
+    seq: u64,
+) -> Result<bool, StoreError> {
+    let key = run_key(&s.id);
+    let value = serde_json::to_vec(&bounded(s))
+        .map_err(|_| StoreError::Other("encoding build summary".into()))?;
+    for _ in 0..16 {
+        let revision = bus.build_get(&key).await?.map_or(0, |e| e.revision);
+        if !crate::request::owns_delivery(bus, job, &s.host, seq).await? {
+            return Ok(false);
+        }
+        match bus.build_update(&key, &value, revision).await {
+            Ok(_) => {
+                if s.status.is_final() {
+                    trim(bus, RUN_RETENTION).await?;
+                }
+                return Ok(true);
+            }
+            Err(BusError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(StoreError::Other("build summary changed repeatedly".into()))
+}
+
 /// Whether a gate job already has a pass or fail for its exact pair and recipe.
 pub(crate) async fn verdict_exists(
     bus: &Bus,
@@ -183,6 +213,16 @@ pub async fn verdict_put(
     job: &BuildJob,
     s: &Summary,
     running_until: Option<String>,
+) -> Result<bool, StoreError> {
+    verdict_put_for(bus, job, s, running_until, None).await
+}
+
+pub(crate) async fn verdict_put_for(
+    bus: &Bus,
+    job: &BuildJob,
+    s: &Summary,
+    running_until: Option<String>,
+    delivery: Option<u64>,
 ) -> Result<bool, StoreError> {
     let (Some(name), Some(base), Some(recipe)) = (&job.verdict, &job.base, s.recipe_rev) else {
         return Ok(true);
@@ -221,6 +261,11 @@ pub async fn verdict_put(
     for _ in 0..16 {
         let new = bus.verdict_get(&key).await?;
         let old = bus.state_get(&key).await?;
+        if let Some(seq) = delivery
+            && !crate::request::owns_delivery(bus, job, &s.host, seq).await?
+        {
+            return Ok(false);
+        }
         let final_value = |value: &str| {
             VerdictValue::parse(value).is_some_and(|v| v.judged() && v.is_for(&job.head, base))
         };
@@ -562,6 +607,18 @@ pub async fn send_receipt(
     s: &Summary,
     issue: u64,
 ) -> Result<(), StoreError> {
+    publish_receipt(bus, from, to, s, issue, None).await
+}
+
+/// A durable receipt identity shared by the executing builder and expiry recovery.
+pub async fn publish_receipt(
+    bus: &Bus,
+    from: &Seat,
+    to: &Seat,
+    s: &Summary,
+    issue: u64,
+    delivery: Option<u64>,
+) -> Result<(), StoreError> {
     let Some(head) = s
         .head
         .clone()
@@ -577,7 +634,14 @@ pub async fn send_receipt(
     n.head = Some(head);
     n.base = s.base.clone();
     n.issue = issue;
-    bus.send(&n).await?;
+    if let Some(seq) = delivery {
+        let id = format!("build-receipt-{seq}-{to}");
+        if bus.retained_note(Some(to), seq, &id).await?.is_none() {
+            bus.send_with_id(&n, &id).await?;
+        }
+    } else {
+        bus.send(&n).await?;
+    }
     Ok(())
 }
 

@@ -36,6 +36,7 @@ pub fn pick(
         }
         let mut records = hosts
             .iter()
+            .filter(|h| h.power.awake())
             .flat_map(|h| &h.seats)
             .filter(|s| &s.seat == *seat);
         let Some(record) = records.next() else {
@@ -48,6 +49,7 @@ pub fn pick(
         candidates.iter().copied().find(|seat| {
             hosts
                 .iter()
+                .filter(|h| h.power.awake())
                 .flat_map(|h| &h.seats)
                 .find(|s| &s.seat == *seat)
                 .is_some_and(|s| {
@@ -183,6 +185,25 @@ mod tests {
         );
         hosts[0].seats[0].turn = Some(serde_json::from_value(json!({"started_at":"now"})).unwrap());
         assert_eq!(selected(&cfg, &hosts, &[]).seat, None);
+    }
+
+    #[test]
+    fn sleeping_workers_are_excluded_even_when_preferred() {
+        let (cfg, mut hosts) = fixtures();
+        assert!(hosts[0].power.awake(), "old bridge records are awake");
+        for power in [
+            hgl_ai_proto::Power::Sleeping {
+                since: 1,
+                grace_until: 3,
+            },
+            hgl_ai_proto::Power::PresumedAsleep {
+                since: 1,
+                grace_until: 3,
+            },
+        ] {
+            hosts[0].power = power;
+            assert!(selected(&cfg, &hosts, &["tier-3"]).seat.is_none());
+        }
     }
 
     #[test]

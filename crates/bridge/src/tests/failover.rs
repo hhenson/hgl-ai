@@ -18,6 +18,8 @@ async fn quota_refusal_naks_fails_over_and_tells_the_controller() {
     h.script("agy", &format!("cat '{}'", fixture("agy-ok.jsonl")));
     // The refused family remains eligible to review the fallback's work.
     h.bus.put_host(hgl_ai_proto::HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "build-2".into(),
         seats: vec![hgl_ai_proto::SeatRecord {
             seat: seat("r9"),
@@ -377,6 +379,8 @@ async fn a_failover_that_breaks_role_9_is_not_taken() {
     h.script("agy", &format!("cat '{}'", fixture("agy-ok.jsonl")));
     // The fleet's only reviewer is of the fallback's family, claude.
     h.bus.put_host(hgl_ai_proto::HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "build-2".into(),
         seats: vec![hgl_ai_proto::SeatRecord {
             seat: seat("r9"),
@@ -537,6 +541,8 @@ async fn same_family_fallback_after_refusal_still_checks_reviewers() {
         &format!("cat '{}'; exit 1", fixture("codex-quota.synthetic.jsonl")),
     );
     h.bus.put_host(hgl_ai_proto::HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "build-2".into(),
         seats: vec![hgl_ai_proto::SeatRecord {
             seat: seat("r9"),
@@ -586,6 +592,8 @@ async fn recorded_authors_are_checked_for_failover() {
         ),
     );
     h.bus.put_host(hgl_ai_proto::HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "build-2".into(),
         seats: vec![
             hgl_ai_proto::SeatRecord {
