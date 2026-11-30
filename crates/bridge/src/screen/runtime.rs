@@ -49,7 +49,9 @@ impl Screen<'_> {
                 kill_grace: self.bridge.opts.kill_grace,
                 method: self.bridge.opts.cap_method,
             };
-            let outcome = proc::run(
+            let outcome = proc::run_agent(
+                model.runtime,
+                &self.bridge.opts.usage_sources.credentials.screen(),
                 &spec,
                 limits,
                 stopped,
@@ -108,6 +110,11 @@ fn command(bin: &Path, model: &Resolved, prompt: &str, cwd: &Path, marker: &str)
             args.push(pair);
         }
     }
+    args.extend(
+        hgl_ai_usage::unattended::ENV
+            .iter()
+            .map(|(key, value)| OsString::from(format!("{key}={value}"))),
+    );
     args.push(format!("{}={marker}", proc::MARKER).into());
     args.push(bin.as_os_str().to_owned());
     args.extend(

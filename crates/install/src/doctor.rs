@@ -996,8 +996,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         ));
         return out;
     }
-    let auth = Cmd::new(gh.display().to_string())
-        .without_browser()
+    let auth = Cmd::unattended(gh.display().to_string())
         .env("GH_PROMPT_DISABLED", "1")
         .args(["auth", "status"])
         .timeout(PROBE);
@@ -1097,8 +1096,7 @@ fn github_tier_labels(sys: &dyn System, gh: &Path, owner: &str, token: String) -
         return Check::fail(NAME, "invalid GitHub owner", "correct [github] owner");
     }
     let repo = format!("repos/{owner}/hgl-ai");
-    let api = Cmd::new(gh.display().to_string())
-        .without_browser()
+    let api = Cmd::unattended(gh.display().to_string())
         .args(["api", "--hostname", "github.com"])
         .env("GH_TOKEN", token)
         .env("GH_DEBUG", "")

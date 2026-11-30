@@ -2,17 +2,17 @@ use super::*;
 
 /// Signed in, per the CLI's own status command; `None` when it cannot tell.
 pub fn signed_in(sys: &dyn System, rt: Runtime, bin: &Path) -> Option<bool> {
-    if !sys.env().probe_credentials.present(rt) {
+    let Ok(probe) = hgl_ai_usage::unattended::auth_probe(&sys.env().probe_credentials, rt) else {
         return Some(false);
-    }
+    };
     let b = bin.display().to_string();
     let cmd = match rt {
-        Runtime::Claude => Cmd::new(b).args(["auth", "status", "--json"]),
-        Runtime::Codex => Cmd::new(b).args(["login", "status"]),
-        // /usage needs a session and spends no model turn.
-        Runtime::Agy => Cmd::new(b).args(hgl_ai_usage::AGY_USAGE_ARGS),
+        Runtime::Claude => Cmd::unattended(b).args(["auth", "status", "--json"]),
+        Runtime::Codex => Cmd::unattended(b).args(["login", "status"]),
+        // models checks both subscription and Gemini API-key logins without starting OAuth.
+        Runtime::Agy => Cmd::unattended(b).arg(probe?),
     };
-    let o = sys.query(&cmd.without_browser().timeout(PROBE)).ok()?;
+    let o = sys.query(&cmd.timeout(PROBE)).ok()?;
     if o.timed_out || o.code.is_none() {
         return None;
     }
@@ -22,7 +22,10 @@ pub fn signed_in(sys: &dyn System, rt: Runtime, bin: &Path) -> Option<bool> {
             .and_then(|v| v.get("loggedIn").and_then(serde_json::Value::as_bool))
             .or(if o.ok() { None } else { Some(false) }),
         Runtime::Codex => Some(o.ok()),
-        Runtime::Agy => hgl_ai_usage::agy_signed_in(o.ok(), &serde_json::from_str(&o.stdout).ok()?),
+        Runtime::Agy => Some(hgl_ai_usage::unattended::agy_has_models(
+            o.ok(),
+            o.stdout.as_bytes(),
+        )),
     }
 }
 
@@ -62,8 +65,7 @@ pub(super) fn codex_checks(sys: &dyn System, bin: &Path, work_root: &Path) -> Ve
     out.push(match sys.mkdir(&dir) {
         Err(e) => unknown(name, format!("no probe directory {}: {e}", dir.display())),
         Ok(()) => {
-            let cmd = Cmd::new(b.clone())
-                .without_browser()
+            let cmd = Cmd::unattended(b.clone())
                 .args(["sandbox", "-P", CODEX_PROFILE, "-C"])
                 .arg(dir.display().to_string())
                 .args(overrides.iter().cloned())
@@ -95,8 +97,7 @@ pub(super) fn codex_checks(sys: &dyn System, bin: &Path, work_root: &Path) -> Ve
     });
 
     let name = "codex config";
-    let cmd = Cmd::new(b)
-        .without_browser()
+    let cmd = Cmd::unattended(b)
         .args(["exec", "resume", "--strict-config"])
         .args(overrides)
         .args(["--skip-git-repo-check", NO_SESSION, "-"])

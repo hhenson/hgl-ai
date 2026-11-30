@@ -1,7 +1,7 @@
 //! Running one turn's command under the cap (`hgl-ai-cap`).
 //!
-//! The agent's stdin is the turn lock's open file, holding the command's input (the
-//! prompt), so the lock stays held while the agent lives, even if the bridge itself died:
+//! The agent inherits the open turn lock and reads the prompt through a pipe.
+//! The lock stays held while the agent lives, even if the bridge itself died:
 //! a second turn in that directory cannot start. Stdout is read line by line under a hard
 //! per-line bound.
 //! Whatever ends the turn (exit, time or memory limit, stop, shutdown, a panic in the
@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hgl_ai_cap::{CapCommand, CapSpec, Method, Stopper, turn_slice};
+use hgl_ai_proto::Runtime;
+use hgl_ai_usage::{auth::ProbeCredentials, unattended};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
@@ -38,8 +40,7 @@ pub struct CmdSpec {
     pub args: Vec<OsString>,
     pub env: Vec<(OsString, OsString)>,
     pub cwd: PathBuf,
-    /// What the command reads on stdin: written into the turn lock when there is one
-    /// (its open file is the stdin), else through a pipe.
+    /// Prompt bytes delivered on a pipe, then EOF.
     pub input: Vec<u8>,
 }
 
@@ -123,6 +124,77 @@ const STDERR_TAIL: usize = 16 * 1024;
 const DRAIN: Duration = Duration::from_secs(2);
 const REAP_WAIT: Duration = Duration::from_secs(10);
 
+/// Start a headless model only after its noninteractive login check succeeds.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_agent(
+    runtime: Runtime,
+    credentials: &ProbeCredentials,
+    spec: &CmdSpec,
+    limits: Limits,
+    stop: watch::Receiver<Stop>,
+    lock: Option<&FileLock>,
+    marker: &str,
+    slot: Option<&TreeSlot>,
+    on_line: impl FnMut(&str) + Send,
+    out_log: Option<std::fs::File>,
+    err_log: Option<std::fs::File>,
+) -> Run {
+    if let Some(why) = missing_program(spec) {
+        return not_started(Ended::CannotStart(why));
+    }
+    let probe = match unattended::auth_probe(credentials, runtime) {
+        Ok(probe) => probe,
+        Err(why) => return not_started(Ended::SpawnFailed(why.into())),
+    };
+    let mut limits = limits;
+    if let Some(arg) = probe {
+        let started = Instant::now();
+        let probe = CmdSpec {
+            program: spec.program.clone(),
+            cwd: spec.cwd.clone(),
+            env: spec.env.clone(),
+            args: vec![arg.into()],
+            input: Vec::new(),
+        };
+        let mut has_models = false;
+        let check = run(
+            &probe,
+            Limits {
+                timeout: limits.timeout.min(Duration::from_secs(20)),
+                ..limits
+            },
+            stop.clone(),
+            lock,
+            marker,
+            slot,
+            |line| has_models |= unattended::agy_has_models(true, line.as_bytes()),
+            None,
+            None,
+        )
+        .await;
+        if !matches!(check.ended, Ended::Exited(_)) || !check.reaped {
+            return Run {
+                stderr_tail: String::new(),
+                ..check
+            };
+        }
+        if !check.ended.success() || !has_models {
+            return not_started(Ended::SpawnFailed("not signed in".into()));
+        }
+        limits.timeout = limits.timeout.saturating_sub(started.elapsed());
+        if limits.timeout.is_zero() {
+            return not_started(Ended::TimedOut);
+        }
+    }
+    if *stop.borrow() != Stop::None {
+        return not_started(Ended::Stopped);
+    }
+    run(
+        spec, limits, stop, lock, marker, slot, on_line, out_log, err_log,
+    )
+    .await
+}
+
 /// Run `spec` under the cap; see the module notes. `marker` tags the turn's processes.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
@@ -139,7 +211,21 @@ pub async fn run(
     if let Some(why) = missing_program(spec) {
         return not_started(Ended::CannotStart(why));
     }
-    let mut cmd = std::process::Command::new(&spec.program);
+    // For a locked turn the cap inherits the lock on fd 0 even through
+    // systemd-run. Retain it on fd 9 while piping the finite prompt to the CLI.
+    let program = if lock.is_some() {
+        std::path::Path::new("/bin/sh")
+    } else {
+        &spec.program
+    };
+    let mut cmd = match unattended::command(program) {
+        Ok(cmd) => cmd,
+        Err(_) => return not_started(Ended::SpawnFailed("cannot prepare CLI".into())),
+    };
+    if lock.is_some() {
+        cmd.args(["-c", r#"exec 9<&0; /bin/cat <&9 | "$@""#, "hgl-ai-turn"])
+            .arg(&spec.program);
+    }
     cmd.args(&spec.args).current_dir(&spec.cwd);
     for (k, v) in &spec.env {
         cmd.env(k, v);
@@ -155,7 +241,7 @@ pub async fn run(
                 )));
             }
         },
-        None if spec.input.is_empty() => (Stdio::null(), false),
+
         None => (Stdio::piped(), true),
     };
     let cap = CapSpec::new(limits.mem_bytes)
@@ -165,7 +251,7 @@ pub async fn run(
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group();
+        .new_session();
     if let Some(m) = limits.method {
         c = c.method(m);
     }
@@ -985,7 +1071,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_agent_holds_the_turn_lock_through_its_stdin() {
+    async fn the_agent_holds_the_turn_lock_while_reading_from_a_pipe() {
         let d = tempfile::tempdir().unwrap();
         let lp = d.path().join("turn.lock");
         let lock = FileLock::turn(&lp).unwrap().unwrap();
@@ -1149,7 +1235,7 @@ mod tests {
         let lp = d.path().join("turn.lock");
         let lock = FileLock::turn(&lp).unwrap().unwrap();
         for (lock, out) in [(Some(&lock), "via-lock"), (None, "via-pipe")] {
-            let mut spec = sh(&format!("cat > {out}"), d.path());
+            let mut spec = sh(&format!("test -p /dev/stdin && cat > {out}"), d.path());
             spec.input = input.clone();
             let r = run_plain(&spec, lock).await;
             assert!(r.ended.success(), "{:?}", r.ended);

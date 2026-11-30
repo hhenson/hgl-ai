@@ -25,7 +25,7 @@ fn fake_cli(dir: &Path, name: &str, auth: Option<&str>, usage: &str) -> PathBuf 
     std::fs::write(
         &p,
         format!(
-            "#!/bin/sh\ncase \"$1 $2\" in\n  'auth status') {auth} ;;\n  '-p /usage') cat '{}' ;;\n  *) echo \"unexpected: $*\" >&2; exit 2 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$1 $2\" in\n  'models ') echo fixture-model ;;\n  'auth status') {auth} ;;\n  '-p /usage') cat '{}' ;;\n  *) echo \"unexpected: $*\" >&2; exit 2 ;;\nesac\n",
             fixture(usage).display()
         ),
     )

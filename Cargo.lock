@@ -1471,6 +1471,7 @@ dependencies = [
  "hgl-ai-install",
  "hgl-ai-owner",
  "hgl-ai-proto",
+ "hgl-ai-usage",
  "libc",
  "regex",
  "serde",

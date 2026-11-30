@@ -42,6 +42,7 @@ pub struct Cmd {
     pub env: Vec<(String, String)>,
     pub cwd: Option<PathBuf>,
     pub timeout: Option<Duration>,
+    unattended: bool,
     pub input: Input,
 }
 
@@ -53,6 +54,7 @@ impl Cmd {
             env: Vec::new(),
             cwd: None,
             timeout: None,
+            unattended: false,
             input: Input::Null,
         }
     }
@@ -78,10 +80,13 @@ impl Cmd {
     }
     /// Close a pipe on stdin (agy treats /dev/null as interactive) and
     /// disable browser helpers for unattended probes.
-    pub fn without_browser(self) -> Self {
-        self.secret(Vec::new())
-            .env("BROWSER", hgl_ai_usage::auth::NO_BROWSER)
-            .env("GH_BROWSER", hgl_ai_usage::auth::NO_BROWSER)
+    pub fn unattended(program: impl Into<String>) -> Self {
+        let mut cmd = Self::new(program);
+        cmd.unattended = true;
+        for &(key, value) in hgl_ai_usage::unattended::ENV {
+            cmd = cmd.env(key, value);
+        }
+        cmd.secret(Vec::new())
     }
     pub fn timeout(mut self, t: Duration) -> Self {
         self.timeout = Some(t);
@@ -515,7 +520,11 @@ pub(crate) fn write_atomic(p: &Path, data: &[u8], mode: u32) -> io::Result<()> {
 }
 
 fn exec(cmd: &Cmd) -> io::Result<Output> {
-    let mut c = std::process::Command::new(&cmd.program);
+    let mut c = if cmd.unattended {
+        hgl_ai_usage::unattended::command(&cmd.program)?
+    } else {
+        std::process::Command::new(&cmd.program)
+    };
     c.args(&cmd.args)
         .stdin(match cmd.input {
             Input::Null => Stdio::null(),
@@ -534,7 +543,7 @@ fn exec(cmd: &Cmd) -> io::Result<Output> {
     // stops everything it started. Not one that reads the terminal: a background
     // group cannot.
     #[cfg(unix)]
-    if cmd.timeout.is_some() && cmd.input != Input::Terminal {
+    if !cmd.unattended && cmd.timeout.is_some() && cmd.input != Input::Terminal {
         use std::os::unix::process::CommandExt as _;
         c.process_group(0);
     }

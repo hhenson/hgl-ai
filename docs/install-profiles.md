@@ -666,8 +666,10 @@ for the configured bot token, a GitHub token in the environment, or an inline
 token for the active github.com account in `gh/hosts.yml`.
 A keyring-only login reports `not signed in` when there is no file or
 environment credential. On such a Mac, leave that runtime out of the seat's
-primary and fallback bindings. Probe processes receive a closed stdin pipe
-and both `BROWSER` and `GH_BROWSER` set to `/usr/bin/false`.
+primary and fallback bindings. Unattended CLIs run without a controlling terminal
+and read a finite pipe. Browser helpers are disabled. Before an agy turn or
+quota probe, the launcher runs `agy models` to check the login. Both commands
+use noninteractive headless mode.
 
 ## Proxy builders
 

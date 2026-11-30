@@ -164,6 +164,21 @@ impl Default for GhCli {
 }
 
 impl GhCli {
+    fn command(&self) -> Result<tokio::process::Command> {
+        if self.token.is_none() && !hgl_ai_usage::auth::ProbeCredentials::from_env().github() {
+            return Err(Error::Auth("not signed in".into()));
+        }
+        let mut cmd = tokio::process::Command::from(
+            hgl_ai_usage::unattended::command(&self.program)
+                .map_err(|_| crate::invalid("cannot prepare GitHub CLI"))?,
+        );
+        if let Some(token) = &self.token {
+            cmd.env("GH_TOKEN", token);
+        }
+        cmd.kill_on_drop(true);
+        Ok(cmd)
+    }
+
     /// With the token in `path` (trimmed), refused when group or others can read it.
     pub fn with_token_file(mut self, path: &std::path::Path) -> Result<Self> {
         #[cfg(unix)]
@@ -211,17 +226,13 @@ impl Gh for GhCli {
         max: usize,
     ) -> Result<String> {
         let failed = || crate::invalid("could not read bounded GitHub response");
-        let mut cmd = tokio::process::Command::new(&self.program);
+        let mut cmd = self.command()?;
         cmd.args(read_args(path, include_headers))
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env("GH_PROMPT_DISABLED", "1")
             .env_remove("GH_DEBUG")
             .kill_on_drop(true);
-        if let Some(token) = &self.token {
-            cmd.env("GH_TOKEN", token);
-        }
         let mut child = cmd.spawn().map_err(|_| failed())?;
         let stdout = child.stdout.take().expect("piped");
         let diagnostics = child.stderr.take().expect("piped");
@@ -247,20 +258,15 @@ impl Gh for GhCli {
 
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
         let shown = args.join(" ");
-        let mut cmd = tokio::process::Command::new(&self.program);
+        let mut cmd = self.command()?;
         cmd.args(&args)
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env("GH_PROMPT_DISABLED", "1")
             .env("NO_COLOR", "1")
             .kill_on_drop(true);
-        if let Some(t) = &self.token {
-            cmd.env("GH_TOKEN", t);
+        if stdin.is_some() {
+            cmd.stdin(Stdio::piped());
         }
         let mut child = cmd.spawn().map_err(|e| Error::Command {
             args: shown.clone(),

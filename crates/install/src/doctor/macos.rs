@@ -357,25 +357,28 @@ fallback = [{ runtime = "codex", tier = "fast" }]
             .home
             .join(".gemini/antigravity-cli/antigravity-oauth-token");
         f.write(&token, b"private fixture", 0o600).unwrap();
-        for (json, expected) in [
+        for (output, expected) in [
             (
-                r#"{"status":"SUCCESS","response":"private fixture"}"#,
+                Output::success("Fetching models...\nmodel-1"),
                 "signed in at bridge startup",
             ),
             (
-                r#"{"status":"ERROR","error":"authentication failed: private fixture"}"#,
+                Output::failure(1, "private fixture"),
                 "not signed in at bridge startup",
             ),
             (
-                "private fixture",
+                Output {
+                    timed_out: true,
+                    ..Output::default()
+                },
                 "cannot verify sign-in for the running bridge",
             ),
         ] {
             f.on(move |cmd| {
                 assert_eq!(cmd.program, "/usr/bin/agy");
-                assert_eq!(cmd.args, ["-p", "/usage", "--output-format", "json"]);
+                assert_eq!(cmd.args, ["models"]);
                 assert_eq!(cmd.input, crate::sys::Input::Secret(Vec::new()));
-                Output::success(json)
+                output.clone()
             });
             record_bridge_sign_in(&f, &seats).unwrap();
             let checks = status(pid);

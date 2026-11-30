@@ -13,6 +13,7 @@
 
 pub mod auth;
 pub mod parse;
+pub mod unattended;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -192,11 +193,11 @@ pub async fn collect_claude(
     ))
 }
 
-/// The unattended agy command shared by usage collection and sign-in checks.
-pub const AGY_USAGE_ARGS: [&str; 4] = ["-p", "/usage", "--output-format", "json"];
+/// agy's structured quota response.
+const AGY_USAGE_ARGS: [&str; 4] = ["-p", "/usage", "--output-format", "json"];
 
 /// A structured authentication failure distinguishes a signed-out CLI from a failed probe.
-pub fn agy_signed_in(success: bool, result: &serde_json::Value) -> Option<bool> {
+fn agy_signed_in(success: bool, result: &serde_json::Value) -> Option<bool> {
     if success && result["status"] == "SUCCESS" {
         Some(true)
     } else if result["error"]
@@ -210,7 +211,13 @@ pub fn agy_signed_in(success: bool, result: &serde_json::Value) -> Option<bool> 
 }
 
 async fn agy(src: &Sources, host: &str) -> Result<UsageRecord, String> {
-    require_credential(src, Runtime::Agy)?;
+    if let Some(probe) = unattended::auth_probe(&src.credentials, Runtime::Agy)? {
+        let (ok, models) =
+            cli_output(&src.agy, &[probe], src.timeout.min(Duration::from_secs(20))).await?;
+        if !unattended::agy_has_models(ok, &models) {
+            return Err("not signed in".into());
+        }
+    }
     // Request structured results. cli_output supplies the closed stdin pipe
     // agy needs to return an auth error without starting interactive OAuth.
     let (success, bytes) = cli_output(&src.agy, &AGY_USAGE_ARGS, src.timeout).await?;
@@ -371,11 +378,9 @@ async fn cli_output(
     use std::process::Stdio;
     use tokio::io::AsyncReadExt as _;
     const LIMIT: u64 = 128 * 1024;
-    let mut cmd = tokio::process::Command::new(prog);
+    let base = unattended::command(prog).map_err(|_| "cannot prepare CLI")?;
+    let mut cmd = tokio::process::Command::from(base);
     cmd.args(args)
-        .env("BROWSER", auth::NO_BROWSER)
-        .env("GH_BROWSER", auth::NO_BROWSER)
-        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
@@ -389,9 +394,6 @@ async fn cli_output(
             "could not start CLI"
         }
     })?;
-    // agy treats /dev/null (a character device) as interactive even in JSON
-    // mode. Close the pipe writer before waiting or reading any output.
-    drop(child.stdin.take());
     tokio::time::timeout(timeout, async {
         let mut bytes = Vec::new();
         child

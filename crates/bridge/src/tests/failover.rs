@@ -5,7 +5,6 @@ async fn quota_refusal_naks_fails_over_and_tells_the_controller() {
     let mut h = harness();
     h.cfg.seats[0].fallback[0].effort = Some("low".into());
     let home = h.opts.usage_sources.codex_home.as_ref().unwrap();
-    std::fs::create_dir(home).unwrap();
     std::fs::write(
         home.join("auth.json"),
         r#"{"tokens":{"account_id":"codex-account","access_token":"fixture"}}"#,

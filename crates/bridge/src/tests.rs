@@ -91,6 +91,12 @@ fn harness() -> H {
     let bin = root.join("bin");
     let calls = root.join("calls");
     std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(root.join(".codex")).unwrap();
+    std::fs::write(
+        root.join(".codex/auth.json"),
+        r#"{"tokens":{"access_token":"fixture"}}"#,
+    )
+    .unwrap();
     let mut opts = Options::from_config(&cfg);
     opts.fetch_wait = Duration::from_millis(100);
     opts.nak_delay = Duration::from_millis(50);
@@ -172,7 +178,7 @@ impl H {
         let c = self.calls.join(rt);
         std::fs::create_dir_all(&c).unwrap();
         let text = format!(
-            "#!/bin/sh\nC='{c}'\nn=$(cat \"$C/n\" 2>/dev/null || echo 0); n=$((n+1)); echo $n > \"$C/n.tmp\"; mv \"$C/n.tmp\" \"$C/n\"\nd=\"$C/$n\"; mkdir -p \"$d\"\nprintf '%s\\n' \"$@\" > \"$d/args\"\npwd > \"$d/cwd\"\nenv > \"$d/env\"\ncat > \"$d/stdin\"\ntouch \"$d/ready\"\n{body}\n",
+            "#!/bin/sh\nif [ \"$1\" = models ]; then echo fixture-model; exit; fi\nC='{c}'\nn=$(cat \"$C/n\" 2>/dev/null || echo 0); n=$((n+1)); echo $n > \"$C/n.tmp\"; mv \"$C/n.tmp\" \"$C/n\"\nd=\"$C/$n\"; mkdir -p \"$d\"\nprintf '%s\\n' \"$@\" > \"$d/args\"\npwd > \"$d/cwd\"\nenv > \"$d/env\"\ncat > \"$d/stdin\"\ntouch \"$d/ready\"\n{body}\n",
             c = c.display()
         );
         let p = self.bin.join(rt);

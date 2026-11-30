@@ -733,7 +733,7 @@ fn usage_collect_show_label() {
         std::fs::write(
             &p,
             format!(
-                "#!/bin/sh\ncase \"$1 $2\" in\n  'auth status') cat '{}' ;;\n  '-p /usage') cat '{}' ;;\n  *) exit 2 ;;\nesac\n",
+                "#!/bin/sh\ncase \"$1 $2\" in\n  'models ') echo fixture-model ;;\n  'auth status') cat '{}' ;;\n  '-p /usage') cat '{}' ;;\n  *) exit 2 ;;\nesac\n",
                 fx.join(auth).display(),
                 fx.join(usage).display()
             ),
@@ -852,13 +852,15 @@ fn usage_collect_show_label() {
     std::fs::write(&agy, format!(r#"#!/bin/sh
 if [ "$BROWSER:$GH_BROWSER" != /usr/bin/false:/usr/bin/false ] || [ ! -p /dev/stdin ] || read -r line; then touch '{}'; exit 1; fi
 case "$*" in
+  models) echo 'private diagnostic' >&2; exit 1 ;;
   '-p /usage --output-format json')
+    touch '{}'
     echo '{{"status":"ERROR","error":"authentication failed or timed out","response":"private callback URL"}}'
     echo 'private diagnostic' >&2
     exit 1 ;;
   *) touch '{}'; exit 1 ;;
 esac
-"#, marker.display(), marker.display())).unwrap();
+"#, marker.display(), marker.display(), marker.display())).unwrap();
     let signed_out = run(&["usage", "collect", "--runtime", "agy", "--dry-run"]);
     assert!(signed_out.status.success() && signed_out.stdout.is_empty());
     assert_eq!(

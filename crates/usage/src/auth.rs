@@ -10,8 +10,6 @@ use std::path::{Path, PathBuf};
 use hgl_ai_proto::Runtime;
 use serde_json::Value;
 
-pub const NO_BROWSER: &str = "/usr/bin/false";
-
 #[derive(Clone, Debug)]
 pub struct ProbeCredentials {
     claude: Option<PathBuf>,
@@ -25,6 +23,18 @@ pub struct ProbeCredentials {
 }
 
 impl ProbeCredentials {
+    pub fn from_env() -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        Self::new(home.as_deref(), |key| std::env::var_os(key))
+    }
+
+    /// The screen inherits only Claude's config directory, never bridge tokens.
+    pub fn screen(&self) -> Self {
+        let mut file_only = self.clone();
+        file_only.claude_env = false;
+        file_only
+    }
+
     /// Capture paths and presence flags only. Check files afresh at each probe.
     pub fn new(home: Option<&Path>, var: impl Fn(&str) -> Option<OsString>) -> Self {
         let dir = |key: &str| var(key).filter(|v| !v.is_empty()).map(PathBuf::from);
