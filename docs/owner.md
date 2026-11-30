@@ -158,7 +158,7 @@ but one exception: an issue or pull request is `repo #N` and a link to it on Git
 (`[github] owner`, from `GET /api/session`), save on the Queue tab, which still shows the
 titles `backlog` stores, those of private repositories included, as before this page
 (titles of public repositories only follow in hgl-ai#173). The header names
-the user by handle only. Its subject permissions are read-only, but replies are not enforced until hgl-ai#141 (docs/install.md,
+the user by handle only. Its subject permissions are read-only, but replies are not enforced until hgl-ai#141 (docs/install-profiles.md, Hub users;
 docs/design.md §9). The console hands its credential to a signed-in page
 (`GET /api/viewer`), which keeps it in memory only. A tab per area; the selected tab
 is the URL fragment (`/telemetry#prs`):

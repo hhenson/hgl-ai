@@ -1,5 +1,7 @@
 # Install profiles
 
+Status: proposed; implemented.
+
 Add these profiles to the [solo install](install.md) as needed.
 
 ## Guarded server (one host)
@@ -140,7 +142,7 @@ Keep strict up-to-date checks disabled (HPH, 2026-11-29, "Turn strict off").
   "rules": [
     {"type": "pull_request", "parameters": {
       "required_approving_review_count": 1, "dismiss_stale_reviews_on_push": true,
-      "require_code_owner_review": false, "require_last_push_approval": true,
+      "require_code_owner_review": true, "require_last_push_approval": true,
       "required_review_thread_resolution": false, "allowed_merge_methods": ["merge"]
     }},
     {"type": "required_status_checks", "parameters": {
@@ -155,9 +157,11 @@ Keep strict up-to-date checks disabled (HPH, 2026-11-29, "Turn strict off").
 }
 ```
 
-The example above records the current setting. After `CODEOWNERS` and the
-code-owner ruleset change land, set `require_code_owner_review` to `true` and
-verify the lander's owner approval on a test PR.
+The owner is the single code owner. Only the owner's approval satisfies the
+code-owner requirement; the lander supplies that approval at the exact head.
+With no bypass actors, a PR authored or last pushed by the owner cannot obtain
+the required code-owner approval, so agents author and push PRs. Verify the
+lander's owner approval on a test PR after the ruleset change.
 
 GitHub requires approval from someone other than the last pusher. At cutover,
 use a test PR to verify that a new bot push requires fresh approval, including

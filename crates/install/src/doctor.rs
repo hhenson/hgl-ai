@@ -217,7 +217,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             Check::warn(
                 "hub auth",
                 "single shared token: any client can publish as the owner (OWN-5)",
-                "give each client its own hub user: docs/install.md, Hub users",
+                "give each client its own hub user: docs/install-profiles.md, Hub users",
             )
         } else {
             let n = c.server.as_ref().map(|_| {
@@ -295,7 +295,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 out.push(Check::warn(
                     "hub inboxes",
                     d,
-                    "once every client runs this version, rerun `hgl-ai server install` (docs/install.md, Hub users)",
+                    "once every client runs this version, rerun `hgl-ai server install` (docs/install-profiles.md, Hub users)",
                 ));
             }
         }
