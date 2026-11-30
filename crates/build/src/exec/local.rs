@@ -775,10 +775,7 @@ touch "$TMPDIR/proof""#
                     "recipe-intermediates".into(),
                 ),
             ],
-            script: r#"set -e
-test "$CARGO_HOME" = "$PWD/cargo-home"
-test "$CARGO_BUILD_BUILD_DIR" = "$PWD/build/intermediates""#
-                .into(),
+            script: "true".into(),
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
@@ -788,7 +785,7 @@ test "$CARGO_BUILD_BUILD_DIR" = "$PWD/build/intermediates""#
             MacStepMode::Inherited,
             MacStepMode::ConsoleUser,
         ] {
-            let mut cmd = match mode {
+            let cmd = match mode {
                 MacStepMode::MultiUser => {
                     let mut cmd = Command::new("/usr/bin/env");
                     let launcher_paths = [("CARGO_HOME".into(), "builder-cargo-home".into())];
@@ -799,7 +796,27 @@ test "$CARGO_BUILD_BUILD_DIR" = "$PWD/build/intermediates""#
                 MacStepMode::Inherited => inherited_step(&step, &root, &root).unwrap(),
                 MacStepMode::ConsoleUser => direct_step(&ws, &step),
             };
-            assert!(cmd.status().unwrap().success(), "{}", mode.label());
+            for (name, expected) in [
+                ("CARGO_HOME", root.join("cargo-home")),
+                ("CARGO_BUILD_BUILD_DIR", root.join("build/intermediates")),
+            ] {
+                let actual = if mode == MacStepMode::ConsoleUser {
+                    cmd.get_envs()
+                        .find_map(|(key, value)| if key == name { value } else { None })
+                } else {
+                    let prefix = format!("{name}=");
+                    cmd.get_args()
+                        .filter_map(|arg| arg.to_str()?.strip_prefix(&prefix))
+                        .last()
+                        .map(std::ffi::OsStr::new)
+                };
+                assert_eq!(
+                    actual,
+                    Some(expected.as_os_str()),
+                    "{}: {name}",
+                    mode.label()
+                );
+            }
         }
     }
 

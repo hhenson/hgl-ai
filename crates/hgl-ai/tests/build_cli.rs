@@ -1622,17 +1622,25 @@ fn local_task_builds_use_the_inherited_config_relative_wrapper() {
     .unwrap();
     std::fs::write(src.join("src/lib.rs"), "pub fn example() {}\n").unwrap();
     let recipe = dir.0.join("recipe.toml");
+    // The synthetic Cargo home has no toolchain shims. Use the installed binaries
+    // that built the harness, which the Seatbelt toolchain grant can reach.
+    let cargo_bin = Path::new(env!("CARGO"));
+    let cargo = toml::Value::String(cargo_bin.display().to_string());
+    let rustc = toml::Value::String(cargo_bin.with_file_name("rustc").display().to_string());
     std::fs::write(
         &recipe,
-        r#"repo = "demo"
+        format!(
+            r#"repo = "demo"
+env = {{ FIXTURE_CARGO = {cargo}, RUSTC = {rustc} }}
 [[step]]
 name = "check"
 run = '''
 set -eu
 test "$CARGO_BUILD_BUILD_DIR" = "$HGL_AI_BUILD_DIR/intermediates"
-cargo check --locked --offline
+"$FIXTURE_CARGO" check --locked --offline
 '''
-"#,
+"#
+        ),
     )
     .unwrap();
     // A task must be able to build even when the host builder and the copied Cargo
