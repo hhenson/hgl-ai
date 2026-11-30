@@ -86,8 +86,8 @@ findings, and a `done` note.
   into the base branch. Write `Stacked on #N; lands after it` in the PR body and
   review only the delta over the car ahead (HPH, 2026-11-30, "Since you intend to
   merge 329 next you may as well start the stack onto 327", hgl-ai#342).
-  The author seat pushes every merge into its PR branch using the fleet bot account,
-  so the lander can approve the last push (HPH, 2026-11-29, hgl-ai#323 and hgl-ai#342).
+  The author seat pushes every merge into its PR branch using the fleet bot account
+  (gated_main requires approval of the last push; hgl-ai#323).
   A code conflict goes to the author. The controller may prepare the resolution
   if its family differs from the original reviewer's (ROLE-11).
   They land in that order, so `main` only gains a pull request that
