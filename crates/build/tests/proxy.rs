@@ -707,6 +707,37 @@ time = "2m"
         ("win1", Some("lab1"), "ssh")
     );
     assert_eq!(r.kind, Kind::Receipt);
+    // The proxy must resolve the requested review import, even though an active
+    // recipe exists. Its distinct step proves which recipe actually ran.
+    let review = r#"
+repo = "demo"
+[[step]]
+name = "review-only"
+run = 'test -f main.c'
+"#;
+    let (_, rev) = store::recipe_import(&bus, review, None, true)
+        .await
+        .unwrap();
+    let id = "20261127-090000-eeeeee";
+    let (mut note, reply) = job(id, &w.head);
+    let mut pinned: BuildJob = serde_json::from_str(&note.body).unwrap();
+    pinned.recipe_rev = Some(rev);
+    note.body = serde_json::to_string(&pinned).unwrap();
+    bus.send(&note).await.unwrap();
+    let r = receipt(&bus, &reply, id, &w, Duration::from_secs(60), &mut svc).await;
+    let s = store::parse_receipt(&r, id).unwrap();
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    assert_eq!(s.recipe_rev, Some(rev));
+    assert_eq!(s.steps.len(), 1);
+    assert_eq!(s.steps[0].name, "review-only");
+    assert_ne!(
+        store::recipe_get(&bus, "demo", None)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        rev
+    );
     until("a reachable record with toolchains", 15, || {
         let bus = bus.clone();
         async move {

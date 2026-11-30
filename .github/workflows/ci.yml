@@ -94,6 +94,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The pull request merge and its base are used for recipe path selection.
+          fetch-depth: 2
       - name: Install the Rust toolchain
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
@@ -135,6 +138,13 @@ jobs:
       - run: python3 ci/test-workspace.py
         env:
           HGL_AI_OOM_TESTS: "1"
+      - name: Path-gated CLI integration tests
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          target/debug/hgl-ai build run hgl-ai --recipe recipes/hgl-ai.toml \
+            --steps build-signal-integration,gh-bot-integration --pr-base "$PR_BASE" \
+            --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs"
       - if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
         run: cargo clean --workspace
       - if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'

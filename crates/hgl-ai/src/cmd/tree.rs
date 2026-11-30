@@ -1,7 +1,7 @@
 //! `hgl-ai tree list [--stale] [--local]` and `hgl-ai tree remove SEAT REPO ISSUE
 //! [--review]` (docs/protocol.md §5).
 
-use std::process::{Command, Stdio};
+use hgl_ai_gh::exec::{Gh, GhCli, GhLaunch};
 use std::sync::Arc;
 
 use anyhow::bail;
@@ -73,7 +73,7 @@ async fn list(ctx: &Ctx, a: ListArgs) -> anyhow::Result<i32> {
     };
     let now = chrono::Utc::now();
     let rows: Vec<(TreeRecord, Option<String>)> = if a.stale {
-        let closed = GhClosed::new(&cfg);
+        let closed = GhClosed::new(&cfg, GhLaunch::Operator);
         let after = cfg.stale_after();
         let s = tokio::task::spawn_blocking(move || stale::stale(&records, now, after, &closed))
             .await?;
@@ -191,11 +191,15 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
 /// `gh pr view` for a reviewed pull request. `None` when `gh` cannot tell.
 pub struct GhClosed {
     owner: String,
+    gh: Option<GhCli>,
+    rt: tokio::runtime::Handle,
 }
 
 impl GhClosed {
-    pub fn new(cfg: &Config) -> Self {
+    pub fn new(cfg: &Config, launch: GhLaunch) -> Self {
         GhClosed {
+            gh: super::gh::configured_gh(cfg, launch).ok(),
+            rt: tokio::runtime::Handle::current(),
             owner: cfg.github.owner.clone(),
         }
     }
@@ -204,24 +208,22 @@ impl GhClosed {
 impl IsClosed for GhClosed {
     fn is_closed(&self, repo: &str, number: u64, pull_request: bool) -> Option<bool> {
         let what = if pull_request { "pr" } else { "issue" };
-        let out = Command::new("gh")
-            .args([
-                what,
-                "view",
-                &number.to_string(),
-                "--repo",
-                &format!("{}/{repo}", self.owner),
-                "--json",
-                "state",
-            ])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
+        let args = [
+            what,
+            "view",
+            &number.to_string(),
+            "--repo",
+            &format!("{}/{repo}", self.owner),
+            "--json",
+            "state",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let out = self.rt.block_on(self.gh.as_ref()?.exec(args, None)).ok()?;
+        if !out.ok {
             return None;
         }
-        let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&out.stdout).ok()?;
         Some(v.get("state")?.as_str()? != "OPEN")
     }
 }

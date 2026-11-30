@@ -15,6 +15,7 @@ use hgl_ai_build::recipe::{Recipe, sdk_var};
 use hgl_ai_build::{store, summary};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::Config;
+use hgl_ai_gh::exec::GhLaunch;
 use hgl_ai_proto::Seat;
 use hgl_ai_proto::build::{
     BUILD_VERSION, BuildJob, BuildStatus, Platform, StepStatus, Summary, check_build_id,
@@ -126,6 +127,14 @@ struct RunArgs {
     /// A recipe file in place of the hub's (a local run).
     #[arg(long, value_name = "FILE", conflicts_with = "platform")]
     recipe: Option<PathBuf>,
+    /// Run these steps at an exact admin-imported revision (including review imports).
+    #[arg(
+        long,
+        value_name = "REV",
+        conflicts_with = "recipe",
+        requires = "steps"
+    )]
+    recipe_rev: Option<u64>,
     /// Run every step, not stopping at the first failure.
     #[arg(long)]
     keep_going: bool,
@@ -195,6 +204,9 @@ enum RecipeCmd {
     /// Store FILE as the recipe of the repository it names.
     Import {
         file: PathBuf,
+        /// Store for review by revision, leaving the active gate recipe in place.
+        #[arg(long)]
+        review: bool,
         #[arg(long, value_parser = crate::cmd::repo_arg)]
         repo: Option<String>,
     },
@@ -238,7 +250,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             }
             let (cfg, bus) = connect(ctx).await?;
             let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
-            let gh = super::gh::configured_gh(&cfg)?;
+            let gh = super::gh::configured_gh(&cfg, GhLaunch::Unattended)?;
             hgl_ai_gh::buildwatch::run(&gh, &settings, &bus, after.as_deref())
                 .await
                 .map_err(super::gh::lift)?;
@@ -617,17 +629,18 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             let Some(b) = &bus else {
                 bail!("no configuration to reach the hub; give --recipe FILE");
             };
-            match store::recipe_get(b, &repo, None).await? {
+            match store::recipe_get(b, &repo, a.recipe_rev).await? {
                 Some(s) => (s.recipe, Some(s.revision)),
                 None => {
-                    return Err(NotReady(format!(
-                        "no recipe for {repo} on the hub; `hgl-ai build recipe import FILE`"
-                    ))
-                    .into());
+                    return Err(NotReady(store::missing_recipe(&repo, a.recipe_rev)).into());
                 }
             }
         }
     };
+    let head = git_out(&src, &["rev-parse", "--verify", "HEAD^{commit}"]);
+    if a.recipe_rev.is_some() && head.is_none() {
+        return Err(NotReady("a review build needs a checkout commit".into()).into());
+    }
     if a.detach {
         detach(&id, &run_dir, &root)?;
         if ctx.json {
@@ -640,7 +653,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     }
     std::fs::create_dir_all(&run_dir)?;
     write_pid(&run_dir, std::process::id())?;
-    let head = git_out(&src, &["rev-parse", "HEAD"]);
+
     let status = git_out(
         &src,
         &[
@@ -694,7 +707,11 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let opts = Options {
         only: a.steps.clone(),
         keep_going: a.keep_going,
-        trigger: local_trigger(a.pr_base, status.as_deref() == Some("")),
+        trigger: if a.recipe_rev.is_some() {
+            Trigger::Full
+        } else {
+            local_trigger(a.pr_base, status.as_deref() == Some(""))
+        },
         env: driver::build_env(&id, &ws),
         log_dir: run_dir.clone(),
     };
@@ -783,11 +800,11 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             &head[..12]
         );
     }
-    if store::recipe_get(&bus, &repo, None).await?.is_none() {
-        return Err(NotReady(format!(
-            "no recipe for {repo} on the hub; `hgl-ai build recipe import FILE`"
-        ))
-        .into());
+    if store::recipe_get(&bus, &repo, a.recipe_rev)
+        .await?
+        .is_none()
+    {
+        return Err(NotReady(store::missing_recipe(&repo, a.recipe_rev)).into());
     }
     let builders = bus.builders().await?;
     let Some(b) = choose(&builders, platform, a.builder.as_deref()) else {
@@ -822,7 +839,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         base: a.base.clone(),
         issue,
         steps: a.steps.clone(),
-        recipe_rev: None,
+        recipe_rev: a.recipe_rev,
         keep_going: a.keep_going,
         verdict: None,
         reply_to: reply.clone(),
@@ -913,7 +930,7 @@ async fn gate(
     use hgl_ai_gh::gate::VerdictState;
     let (cfg, bus) = connect(ctx).await?;
     let s = hgl_ai_gh::Settings::from_config(&cfg)?;
-    let gh = super::gh::gh_client(&cfg).await?;
+    let gh = super::gh::gh_client(&cfg, GhLaunch::Operator).await?;
     let builds = super::gh::gate_builds(&cfg)?;
     // A lost build (its builder gone, past its bound) is asked again on a live builder by
     // each round, as `gh land` does.
@@ -1328,10 +1345,10 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             if ctx.json {
                 println!(
                     "{}",
-                    serde_json::json!({ "repo": repo, "revision": s.revision, "text": s.text })
+                    serde_json::json!({ "repo": repo, "key": s.key, "revision": s.revision, "text": s.text })
                 );
             } else {
-                eprintln!("# recipe.{repo} revision {}", s.revision);
+                eprintln!("# {} revision {}", s.key, s.revision);
                 print!("{}", s.text);
             }
         }
@@ -1348,14 +1365,15 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 None => print!("{}", s.text),
             }
         }
-        RecipeCmd::Import { file, repo } => {
+        RecipeCmd::Import { file, repo, review } => {
             let text = read_bounded(
                 std::fs::File::open(&file).with_context(|| format!("{}", file.display()))?,
                 "the recipe",
                 hgl_ai_bus::MAX_VALUE_BYTES,
             )?;
-            let (repo, rev) = store::recipe_put(&bus, &text, repo.as_deref()).await?;
-            println!("recipe.{repo} revision {rev}");
+            let (repo, rev) = store::recipe_import(&bus, &text, repo.as_deref(), review).await?;
+            let kind = if review { "review-recipe" } else { "recipe" };
+            println!("{kind}.{repo} revision {rev}");
         }
         RecipeCmd::Edit { repo } => {
             let repo = repo_or(repo)?;
@@ -1594,6 +1612,7 @@ mod tests {
             inbox: Seat::new(format!("builder-{label}")).unwrap(),
             platform,
             arch: String::new(),
+            image_digest: None,
             executor: "local".into(),
             proxy: None,
             reachable,
@@ -1623,6 +1642,16 @@ mod tests {
             "an unreachable one holds the job"
         );
         assert!(choose(&b, Platform::Macos, None).is_none());
+        let mut comparison = b[0].clone();
+        comparison.state = "comparison".into();
+        comparison.executor = "container".into();
+        assert!(choose(std::slice::from_ref(&comparison), Platform::Linux, None).is_none());
+        assert_eq!(
+            choose(&[comparison], Platform::Linux, Some("a"))
+                .unwrap()
+                .executor,
+            "container"
+        );
         let mut r = b.clone();
         r[1].state = "draining".into();
         assert_eq!(choose(&r, Platform::Linux, None).unwrap().label, "a");

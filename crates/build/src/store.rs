@@ -33,28 +33,49 @@ pub enum StoreError {
 /// A recipe as stored: its text (comments kept), parsed, and its revision.
 #[derive(Debug, Clone)]
 pub struct Stored {
+    pub key: String,
     pub text: String,
     pub recipe: Recipe,
     pub revision: u64,
     pub created: i64,
 }
 
-/// The recipe of `repo`, the latest or revision `rev`.
+/// Explain an unavailable active or pinned recipe.
+pub fn missing_recipe(repo: &str, rev: Option<u64>) -> String {
+    match rev {
+        Some(r) => format!("no imported recipe for {repo} at revision {r}"),
+        None => format!("no recipe for {repo} on the hub; `hgl-ai build recipe import FILE`"),
+    }
+}
+
+fn review_recipe_key(repo: &str) -> String {
+    format!("review-recipe.{repo}")
+}
+
+/// Without a revision, only the active recipe is eligible. Explicit revisions
+/// identify one admin import in the bucket, including a review-only import.
 pub async fn recipe_get(
     bus: &Bus,
     repo: &str,
     rev: Option<u64>,
 ) -> Result<Option<Stored>, StoreError> {
-    let key = recipe_key(repo);
+    let mut key = recipe_key(repo);
     let e = match rev {
         None => bus.build_get(&key).await?,
-        Some(r) => bus.build_get_revision(&key, r).await?,
+        Some(r) => match bus.build_get_revision(&key, r).await? {
+            Some(e) => Some(e),
+            None => {
+                key = review_recipe_key(repo);
+                bus.build_get_revision(&key, r).await?
+            }
+        },
     };
     let Some(e) = e else { return Ok(None) };
     let text =
         String::from_utf8(e.value).map_err(|_| StoreError::Other(format!("{key} is not UTF-8")))?;
     let recipe = Recipe::parse(&text)?;
     Ok(Some(Stored {
+        key,
         text,
         recipe,
         revision: e.revision,
@@ -69,7 +90,29 @@ pub async fn recipe_put(
     text: &str,
     repo: Option<&str>,
 ) -> Result<(String, u64), StoreError> {
-    let r = Recipe::parse(text)?;
+    recipe_import(bus, text, repo, false).await
+}
+
+/// A review import is addressable by revision without replacing the gate recipe.
+pub async fn recipe_import(
+    bus: &Bus,
+    text: &str,
+    repo: Option<&str>,
+    review: bool,
+) -> Result<(String, u64), StoreError> {
+    let r = Recipe::parse(text).map_err(|e| {
+        if review {
+            // TOML errors can contain entire lines from the proposed recipe.
+            StoreError::Other(
+                "invalid review recipe; check TOML syntax and step definitions".into(),
+            )
+        } else {
+            StoreError::Recipe(e)
+        }
+    })?;
+    if review && hgl_ai_proto::build::check_repo(&r.repo).is_err() {
+        return Err(StoreError::Other("invalid review recipe repository".into()));
+    }
     if let Some(want) = repo
         && want != r.repo
     {
@@ -78,7 +121,12 @@ pub async fn recipe_put(
             r.repo
         )));
     }
-    let rev = bus.build_put(&recipe_key(&r.repo), text.as_bytes()).await?;
+    let key = if review {
+        review_recipe_key(&r.repo)
+    } else {
+        recipe_key(&r.repo)
+    };
+    let rev = bus.build_put(&key, text.as_bytes()).await?;
     Ok((r.repo, rev))
 }
 

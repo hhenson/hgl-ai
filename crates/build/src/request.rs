@@ -41,6 +41,7 @@ pub fn choose(
 /// takes it.
 pub fn queued(job: &BuildJob, b: &BuilderRecord) -> Summary {
     Summary {
+        checkout_sha: None,
         v: BUILD_VERSION,
         id: job.id.clone(),
         repo: job.repo.clone(),

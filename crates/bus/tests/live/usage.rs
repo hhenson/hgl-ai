@@ -85,7 +85,7 @@ async fn usage_keeps_the_newest_observation(layout: Layout) {
     bus.usage_label(&account, None).await.unwrap();
     assert_eq!(bus.usage().await.unwrap()[0].label, None);
     assert!(bus.usage_label("not-hex", Some("x")).await.is_err());
-    assert!(bus.usage_label(&account, Some("a b")).await.is_err());
+    assert!(bus.usage_label(&account, Some("a@b")).await.is_err());
 }
 
 /// A label removed after a record embedded it is gone from `usage` at once (r1 finding 2),

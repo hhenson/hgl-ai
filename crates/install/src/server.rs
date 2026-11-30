@@ -396,8 +396,14 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
     sys.say("");
     sys.say("Next, on this host:");
     sys.say(&format!(
-        "  hgl-ai client install --hub {} --token-file {shown} --host {}",
-        cfg.hub.url, cfg.host
+        "  hgl-ai client install --hub {} --token-file {shown} --host {}{}",
+        cfg.hub.url,
+        cfg.host,
+        if env.os == crate::Os::MacOs {
+            " --no-builder --print-root-steps"
+        } else {
+            ""
+        }
     ));
     let remote = if unspecified(&srv.listen) {
         "<hub-address>".to_string()

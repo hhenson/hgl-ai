@@ -8,6 +8,7 @@ pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
         inbox: builder_inbox("parked").unwrap(),
         platform: Platform::current().unwrap(),
         arch: String::new(),
+        image_digest: None,
         executor: "local".into(),
         proxy: None,
         reachable: true,

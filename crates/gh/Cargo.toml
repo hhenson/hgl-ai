@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+hgl-ai-usage.workspace = true
 hgl-ai-proto.workspace = true
 hgl-ai-config.workspace = true
 hgl-ai-bus.workspace = true
@@ -31,3 +32,6 @@ libc.workspace = true
 hgl-ai-install.workspace = true
 async-nats.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[features]
+integration-tests = []

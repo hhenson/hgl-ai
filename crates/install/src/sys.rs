@@ -42,6 +42,7 @@ pub struct Cmd {
     pub env: Vec<(String, String)>,
     pub cwd: Option<PathBuf>,
     pub timeout: Option<Duration>,
+    unattended: bool,
     pub input: Input,
 }
 
@@ -53,6 +54,7 @@ impl Cmd {
             env: Vec::new(),
             cwd: None,
             timeout: None,
+            unattended: false,
             input: Input::Null,
         }
     }
@@ -75,6 +77,16 @@ impl Cmd {
     pub fn cwd(mut self, d: impl Into<PathBuf>) -> Self {
         self.cwd = Some(d.into());
         self
+    }
+    /// Close a pipe on stdin (agy treats /dev/null as interactive) and
+    /// disable browser helpers for unattended probes.
+    pub fn unattended(program: impl Into<String>) -> Self {
+        let mut cmd = Self::new(program);
+        cmd.unattended = true;
+        for &(key, value) in hgl_ai_usage::unattended::ENV {
+            cmd = cmd.env(key, value);
+        }
+        cmd.secret(Vec::new())
     }
     pub fn timeout(mut self, t: Duration) -> Self {
         self.timeout = Some(t);
@@ -508,7 +520,11 @@ pub(crate) fn write_atomic(p: &Path, data: &[u8], mode: u32) -> io::Result<()> {
 }
 
 fn exec(cmd: &Cmd) -> io::Result<Output> {
-    let mut c = std::process::Command::new(&cmd.program);
+    let mut c = if cmd.unattended {
+        hgl_ai_usage::unattended::command(&cmd.program)?
+    } else {
+        std::process::Command::new(&cmd.program)
+    };
     c.args(&cmd.args)
         .stdin(match cmd.input {
             Input::Null => Stdio::null(),
@@ -527,7 +543,7 @@ fn exec(cmd: &Cmd) -> io::Result<Output> {
     // stops everything it started. Not one that reads the terminal: a background
     // group cannot.
     #[cfg(unix)]
-    if cmd.timeout.is_some() && cmd.input != Input::Terminal {
+    if !cmd.unattended && cmd.timeout.is_some() && cmd.input != Input::Terminal {
         use std::os::unix::process::CommandExt as _;
         c.process_group(0);
     }
@@ -702,8 +718,13 @@ pub(crate) mod fake {
     use super::*;
     use crate::env::Os;
 
+    pub fn dscl_user(name: &str) -> String {
+        format!("/Users/{name}")
+    }
+
     pub fn env(home: &Path, os: Os) -> Env {
         Env {
+            probe_credentials: hgl_ai_usage::auth::ProbeCredentials::new(Some(home), |_| None),
             home: home.to_path_buf(),
             config_path: home.join(".config/hgl-ai/config.toml"),
             xdg_config_home: home.join(".config"),

@@ -2,6 +2,9 @@
 
 use std::path::PathBuf;
 
+pub mod macos;
+pub mod podman;
+
 use hgl_ai_bus::BusError;
 use hgl_ai_config::Config;
 use hgl_ai_proto::Runtime;
@@ -56,14 +59,89 @@ fn absolute(p: PathBuf) -> PathBuf {
 /// Write or merge `config.toml`, copy the token, check the hub, install the
 /// skill into each agent CLI found, and install and start the bridge service.
 pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ClientOpts) -> Result<ClientOutcome> {
+    configure(sys, hub, o, None).await
+}
+
+fn daemon_credential(
+    sys: &dyn System,
+    file: &str,
+    service: Service,
+) -> Result<(String, hgl_ai_bus::Credential)> {
+    // Read only once: the installer can pass an owner-opened file on stdin.
+    let text = if file == "-" {
+        use std::io::Read as _;
+        let mut text = String::new();
+        std::io::stdin()
+            .take(16385)
+            .read_to_string(&mut text)
+            .map_err(|_| other("could not read daemon credential from stdin"))?;
+        if text.len() > 16384 {
+            return Err(other("daemon credential too large"));
+        }
+        text
+    } else {
+        let token_src = absolute(sys.env().expand(file));
+        sys.read_to_string(&token_src).map_err(io_at(&token_src))?
+    };
+    let cred = hgl_ai_bus::parse_credential(&text).ok().flatten();
+    let role = if service == Service::Builder {
+        "builder"
+    } else {
+        "seat"
+    };
+    let cred = cred
+        .filter(|c| c.role().is_none_or(|r| r == role))
+        .ok_or_else(|| other(format!("the daemon requires a {role}-role credential")))?;
+    if let hgl_ai_bus::Credential::Token(t) = &cred {
+        token::validate(t)?;
+    }
+    Ok((text, cred))
+}
+
+/// Check the same credential the daemon will install without writing in either home.
+pub async fn check_daemon_credential(
+    sys: &dyn System,
+    o: &ClientOpts,
+    service: Service,
+) -> Result<()> {
+    let (_, cred) = daemon_credential(sys, &o.token_file, service)?;
+    hgl_ai_bus::Bus::connect_with(&o.hub, Some(cred)).await?;
+    Ok(())
+}
+
+/// Validate a Podman builder credential before it replaces the installed copy.
+pub async fn check_container_credential(sys: &dyn System, o: &ClientOpts) -> Result<()> {
+    let (_, cred) = daemon_credential(sys, &o.token_file, Service::Builder)?;
+    if cred.role() != Some("builder") {
+        return Err(other("supply the labelled builder-role NKey file"));
+    }
+    hgl_ai_bus::Bus::connect_with(&o.hub, Some(cred)).await?;
+    Ok(())
+}
+
+/// Configure the role user's files without installing a login service.
+pub async fn configure(
+    sys: &dyn System,
+    hub: &impl Hub,
+    o: &ClientOpts,
+    daemon: Option<Service>,
+) -> Result<ClientOutcome> {
+    if sys.env().os == crate::Os::MacOs && daemon.is_none() {
+        macos::install(sys, o, None, None, sys.dry_run())?;
+        return Ok(ClientOutcome { hub_error: None });
+    }
     check_url(&o.hub)?;
-    let _bridge_install = service::prepare_bridge_install(sys)?;
+    let _bridge_install = (daemon.is_none())
+        .then(|| service::prepare_bridge_install(sys))
+        .transpose()?;
     let env = sys.env();
     let existing = load_config(sys, env)?;
     let created = existing.is_none();
     let mut cfg = existing.unwrap_or_else(|| Config::new(o.host.clone()));
     cfg.host = o.host.clone();
-    if let Some(user) = &o.builder_user {
+    if daemon.is_some() {
+        cfg.builder.user.clone_from(&o.builder_user);
+    } else if let Some(user) = &o.builder_user {
         cfg.builder.user = Some(user.clone());
     }
     cfg.hub.url = o.hub.clone();
@@ -74,26 +152,41 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ClientOpts) -> Result
     }
     cfg.validate()?;
 
-    let token_src = absolute(env.expand(&o.token_file));
-    let cred = token::read_credential(sys, &token_src)?
-        .ok_or_else(|| other(format!("no credential at {}", token_src.display())))?;
-    if let Some(r @ ("console" | "builder")) = cred.role() {
-        return Err(other(format!(
-            "that is a {r} credential; a client takes a seat credential \
+    let cred = if let Some(service) = daemon {
+        let (text, cred) = daemon_credential(sys, &o.token_file, service)?;
+        sys.write(&token_dst, text.as_bytes(), token::MODE)
+            .map_err(io_at(&token_dst))?;
+        if service == Service::Builder {
+            cfg.builder.credential = Some(cfg.hub.token_file.clone());
+        }
+        cred
+    } else {
+        let token_src = absolute(env.expand(&o.token_file));
+        let cred = token::read_credential(sys, &token_src)?
+            .ok_or_else(|| other(format!("no credential at {}", token_src.display())))?;
+        if let Some(r @ ("console" | "builder")) = cred.role() {
+            return Err(other(format!(
+                "that is a {r} credential; a client takes a seat credential \
              (`hgl-ai server user add <label> --role seat`){}",
-            if r == "builder" {
-                ": every seat of the host would write the local build verdicts. A builder's \
+                if r == "builder" {
+                    ": every seat of the host would write the local build verdicts. A builder's \
                  goes in [builder] credential"
-            } else {
-                ""
-            }
-        )));
-    }
-    token::copy(sys, &token_src, &token_dst)?;
+                } else {
+                    ""
+                }
+            )));
+        }
+        token::copy(sys, &token_src, &token_dst)?;
+        cred
+    };
     sys.say(&format!(
         "credential: {} ({}, mode 600)",
         cfg.hub.token_file,
-        cred.describe()
+        if daemon.is_some() {
+            cred.role().unwrap_or("unlabelled credential").to_owned()
+        } else {
+            cred.describe()
+        }
     ));
     if cred.is_token() {
         sys.say(
@@ -119,6 +212,9 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ClientOpts) -> Result
         sys.say(&format!("hub: reachable at {}", cfg.hub.url));
     }
 
+    if daemon == Some(Service::Builder) {
+        return Ok(ClientOutcome { hub_error: None });
+    }
     let clis = skill::installed_clis(sys);
     if clis.is_empty() {
         sys.say("agent CLIs: none of claude, codex, agy on PATH; install one and rerun to add the skill");
@@ -137,6 +233,9 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ClientOpts) -> Result
         ));
     }
 
+    if daemon.is_some() {
+        return Ok(ClientOutcome { hub_error: None });
+    }
     let data_dir = env.expand(&cfg.paths.data_dir);
     service::install(sys, &Spec::hgl_ai(Service::Bridge, sys, &data_dir))?;
     done(sys, "service: bridge started");
@@ -224,7 +323,7 @@ mod tests {
         f
     }
 
-    fn opts() -> ClientOpts {
+    pub(super) fn opts() -> ClientOpts {
         ClientOpts {
             hub: "nats://hub.example:4222".into(),
             token_file: "~/hub.token".into(),
@@ -258,6 +357,56 @@ mod tests {
         assert!(service::unit_path(&f.env, Service::Bridge).exists());
         let checks = crate::doctor::run(&f, &FakeHub::up()).await;
         assert!(!checks.iter().any(|c| c.name == "gh"));
+    }
+
+    #[tokio::test]
+    async fn daemon_home_accepts_only_its_credential_and_never_starts_a_login_job() {
+        for (job, role) in [(Service::Bridge, "seat"), (Service::Builder, "builder")] {
+            let d = tempfile::tempdir().unwrap();
+            let f = Fake::new(d.path(), Os::MacOs);
+            f.tool_at("agy", &f.env.home.join(".local/bin"));
+            f.tool("codex");
+            let o = ClientOpts {
+                work_root: Some("~/custom/work".into()),
+                ..opts()
+            };
+            let source = f.env.expand(&o.token_file);
+            let dest = f.env.client_token_path();
+            let seed = nkeys::KeyPair::new_user().seed().unwrap();
+            for r in ["console", role] {
+                f.write(
+                    &source,
+                    hgl_ai_bus::Credential::render_nkey("test", r, &seed).as_bytes(),
+                    0o600,
+                )
+                .unwrap();
+                let result = configure(&f, &FakeHub::up(), &o, Some(job)).await;
+                if r == role {
+                    assert!(result.unwrap().hub_error.is_none());
+                    assert_eq!(f.mode(&dest).unwrap(), 0o600);
+                } else {
+                    assert!(result.is_err());
+                    assert!(!dest.exists());
+                }
+            }
+            assert!(f.runs().is_empty());
+            assert!(!f.env.home.join("Library/LaunchAgents").exists());
+            assert_eq!(
+                skill::skill_path(&f.env, Runtime::Codex).exists(),
+                job == Service::Bridge
+            );
+            assert_eq!(
+                skill::skill_path(&f.env, Runtime::Agy).exists(),
+                job == Service::Bridge
+            );
+            assert!(
+                f.env.home.join("custom/work").is_dir(),
+                "work_root must exist before bootstrap"
+            );
+            assert!(!f.output().contains(&seed));
+            let cfg = load_config(&f, &f.env).unwrap().unwrap();
+            assert_eq!(cfg.builder.credential.is_some(), job == Service::Builder);
+        }
     }
 
     #[tokio::test]

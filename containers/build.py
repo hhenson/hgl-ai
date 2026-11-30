@@ -1,0 +1,99 @@
+"""Build and check the selected Podman images on a native Linux runner."""
+import argparse
+import hashlib
+from pathlib import Path
+import platform
+import re
+import subprocess
+import tempfile
+import tomllib
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+ROLES = ("toolchain", "builder", "seats")
+
+
+def package_args(packages):
+    return " ".join(f"{name}={version}" for name, version in packages.items())
+
+
+def build(role, target, arguments, directory):
+    tag = f"localhost/hgl-ai-{role}:{target.split('/')[1]}"
+    iidfile = directory / role
+    command = ["podman", "build", "--layers", "--platform", target,
+               "--iidfile", str(iidfile), "--tag", tag,
+               "--file", str(HERE / f"Containerfile.{role}"),
+               "--ignorefile", str(HERE / "context.ignore")]
+    if role != "toolchain":
+        command.append("--pull=never")
+    for name, value in arguments.items():
+        command.extend(["--build-arg", f"{name}={value}"])
+    subprocess.run([*command, "."], cwd=ROOT, check=True)
+    image = iidfile.read_text().strip().removeprefix("sha256:")
+    digest = subprocess.check_output(
+        ["podman", "image", "inspect", "--format", "{{.Digest}}", image], text=True
+    ).strip()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise SystemExit(f"missing manifest digest for {role}")
+    print(f"{tag} {digest}", flush=True)
+    return image
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("role", choices=(*ROLES, "all"))
+    args = parser.parse_args()
+    lock_text = (HERE / "versions.toml").read_text()
+    lock = tomllib.loads(lock_text)
+    if not re.fullmatch(r"[^@]+@sha256:[0-9a-f]{64}", lock["base"]):
+        parser.error("base must be pinned by digest")
+    machine = platform.machine()
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine)
+    target = f"{platform.system().lower()}/{arch}"
+    if target not in lock["platforms"]:
+        parser.error(f"unsupported native platform {target}")
+    assets = lock["assets"][arch]
+    toolchain_args = {
+        "BASE": lock["base"], "APT_PACKAGES": package_args(lock["apt"]),
+        "BUILD_PACKAGES": package_args(lock["build_apt"]),
+        "RUST_TOOLCHAINS": " ".join(lock["rust"]), "NATS": lock["nats"],
+        "NATS_SHA256": assets["nats_sha256"],
+    }
+    skill = hashlib.sha256((ROOT / "skill/SKILL.md").read_bytes()).hexdigest()
+    verifier = (HERE / "verify.py").read_text()
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        toolchain = build("toolchain", target, toolchain_args, directory)
+        for role in ROLES:
+            if role not in ("toolchain", args.role) and args.role != "all":
+                continue
+            image = toolchain
+            if role != "toolchain":
+                arguments = {"TOOLCHAIN": toolchain}
+                if role == "seats":
+                    arguments.update(CLAUDE=lock["claude"], CODEX=lock["codex"],
+                                     AGY_URL=assets["agy_url"], AGY_SHA512=assets["agy_sha512"])
+                image = build(role, target, arguments, directory)
+            command = ["podman", "run", "--rm", "--read-only", "--network=none",
+                       "-i", image, "python3", "-c", verifier, role, skill]
+            subprocess.run(command, input=lock_text, text=True, check=True)
+            if role == "builder":
+                digest = subprocess.check_output(
+                    ["podman", "image", "inspect", "--format", "{{.Digest}}", image], text=True
+                ).strip()
+                test = ["podman", "run", "--rm", "--read-only", "--network=none", "--user=0:0",
+                        "--security-opt=no-new-privileges", "--cap-drop=all",
+                        "--cap-add=setuid,setgid,kill", "-v", "/etc/hgl-builder", "-v", "/work",
+                        "-v", "/var/lib/hgl-builder", "-i", image, "python3", "-", digest]
+                with (HERE / "test-builder.py").open() as source:
+                    subprocess.run(test, stdin=source, check=True, timeout=300)
+            if role == "toolchain":
+                # Exercise the same verifier with a stale lock against this image.
+                wrong = re.sub(r'^nats = ".*"$', 'nats = "0.0.0"', lock_text, flags=re.M)
+                result = subprocess.run(command, input=wrong, text=True, capture_output=True)
+                if result.returncode != 1 or "nats-server: expected 'nats-server: v0.0.0'" not in result.stderr:
+                    raise SystemExit("image verification did not reject the NATS version mismatch")
+
+
+if __name__ == "__main__":
+    main()

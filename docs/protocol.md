@@ -180,8 +180,11 @@ in numeric order.
 For repositories with an automatic `[github.review_pools.<repo>]` on the sender and
 the coordinator, `note send --to controller` routes `ready` and structured review
 receipts through the coordinator. The coordinator validates against the current PR
-round and forwards exceptions with the original sender, kind, head and body. It sends
-the controller a digest of routine routes and clean landing candidates after each round.
+round and forwards exceptions with the original sender, kind and head. It sends the
+controller a digest of routine routes and clean landing candidates after each round.
+A forwarded Ready opens with the reason the controller must arrange review, the
+round number and prior reviewer when known. The original body follows, or its
+stream sequence if the body will not fit. The digest records the same handoff.
 A `ready` or receipt at a head the pull request has left is dropped with one digest
 line, once GitHub has the same pull request open into `main` (on the branch the `ready`
 was matched through) at another head and the repository still routes automatically. A
@@ -203,6 +206,13 @@ Automatic routing caps each reviewer at two distinct outstanding PRs. If the pri
 reviewer already has two other PRs, the Ready goes to the controller. The controller
 also gets Readys after two distinct heads received reviews and Readys for PRs labeled
 `risk-high`.
+
+For an automatic pool, a standing Ready from an allowed GitHub author is checked
+against retained review requests at the exact PR head. After 30 minutes (or the
+configured pre-check bot wait if longer), the coordinator alerts the controller
+when a Ready still stands without a review request. A parked Ready gets the full
+bot wait from the source note. An escalation leaves the watchdog active. The
+alert is sent once per standing Ready while it is retained.
 
 - **PROTO-20 — Owner and screen notes.** A note with sender `owner` travels on
   `hgl.notes.owner.<recipient>`, which only the console's hub user may publish. The
@@ -666,7 +676,7 @@ A builder writes `HGL_HOSTS/builder.<label>` with the same heartbeat and TTL
 
 The bridge requests background collection after a turn for its runtime, coalescing pending
 requests and waiting at least one minute after each collection. With no turn it collects
-again 15 minutes after the last run. Quota events are published independently and drained
+again 15 minutes after the last run, only for primary and fallback runtimes of the seats it serves. Quota events are published independently and drained
 on shutdown. `hgl-ai usage collect` also runs it by hand. The collector reads each
 selected CLI of the host's agent user, by slash command or file, never a model prompt:
 
@@ -674,7 +684,7 @@ selected CLI of the host's agent user, by slash command or file, never a model p
 | --- | --- | --- |
 | `claude` | `claude -p "/usage"`: `Current week\|session (<scope>): N% used · resets <time> (<zone>)` lines; the breakdown after them is ignored | `orgId/email` of `claude auth status` |
 | `codex` | the newest `rate_limits` (by event time) over the recently written `~/.codex/sessions/**/rollout-*.jsonl` whose `session_meta` is of the account; a rollout is read from its tail | `tokens.account_id` of `~/.codex/auth.json` |
-| `agy` | `agy -p "/usage"`: `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started | the `applyAuthResult: email=` line of its newest log |
+| `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started | the `applyAuthResult: email=` line of its newest log |
 
 - **PROTO-23 — One record per login.** `HGL_USAGE/<runtime>.<account>`, where
   `<account>` is the first 12 hex digits of the SHA-256 of the account id. No id, email
@@ -686,7 +696,7 @@ selected CLI of the host's agent user, by slash command or file, never a model p
   `<minutes>m`; remaining is 100 − used), `limit_reached`, and `unparsed`: source lines
   that did not parse, kept as they were (at most 20). A source that fails skips its
   runtime; one that does not parse keeps its lines; neither fails the collection.
-  `HGL_USAGE/label.<account>` holds the owner's label (`hgl-ai usage label`).
+  `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear as “Unlabelled subscription” in the console.
 - **PROTO-24 — Newest observation wins.** Every host holding a login may report it. A
   record replaces its key only if its `observed_at` is newer (compare-and-set), so the
   record stays fresh while any of those hosts is up. Each record that replaces its key

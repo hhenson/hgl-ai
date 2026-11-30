@@ -44,7 +44,16 @@ impl Bridge<Bus> {
             .await?;
         let (stop, stopped) = watch::channel(false);
         let mut collectors = JoinSet::new();
-        let (usage, refusals) = self.start_usage(&mut collectors, stopped);
+        let (usage, refusals) = self.start_usage(
+            self.cfg
+                .screen
+                .iter()
+                .flat_map(|s| &s.bindings)
+                .map(|b| b.runtime)
+                .filter(|r| *r == hgl_ai_proto::Runtime::Claude),
+            &mut collectors,
+            stopped,
+        );
         let result = {
             let worker = Screen {
                 bridge: &self,

@@ -40,7 +40,7 @@ pub(super) fn client_path(sys: &dyn System) -> String {
 }
 
 /// This OS user's name, from `id -un`.
-pub(super) fn user_name(sys: &dyn System) -> Option<String> {
+pub(crate) fn user_name(sys: &dyn System) -> Option<String> {
     sys.query(&Cmd::new("id").arg("-un"))
         .ok()
         .filter(|o| o.ok())

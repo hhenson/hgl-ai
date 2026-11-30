@@ -257,6 +257,9 @@ pub struct Summary {
     pub repo: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// The prepared checkout, including any local merge made by a builder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
     /// The commit `base` resolved to when the checkout merged `head` onto it.
@@ -363,6 +366,9 @@ pub struct BuilderRecord {
     pub platform: Platform,
     #[serde(default)]
     pub arch: String,
+    /// Pinned OCI manifest of a container builder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
     pub executor: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
@@ -370,7 +376,7 @@ pub struct BuilderRecord {
     /// Why it is not reachable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// `active`, `draining` or `retired`.
+    /// `active`, `comparison` (explicit label only), `draining` or `retired`.
     pub state: String,
     pub slots: u32,
     pub busy: u32,
@@ -992,6 +998,7 @@ mod tests {
     #[test]
     fn summary_round_trip() {
         let s = Summary {
+            checkout_sha: None,
             v: BUILD_VERSION,
             id: new_build_id(),
             repo: "hgl-ai".into(),

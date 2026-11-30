@@ -1,0 +1,47 @@
+ARG BASE
+FROM ${BASE} AS tools
+ARG APT_PACKAGES
+RUN apt-get -o Acquire::Retries=3 update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $APT_PACKAGES \
+    && rm -rf /var/lib/apt/lists/*
+
+# Keep the toolchains readable by any role uid. Cargo's registry and
+# build cache still belong to the calling user.
+ENV RUSTUP_HOME=/opt/rustup
+ARG RUST_TOOLCHAINS
+RUN set -eu; for pin in $RUST_TOOLCHAINS; do \
+        rustup toolchain install "$pin" --profile minimal --component rustfmt,clippy; \
+    done; rustup default "${RUST_TOOLCHAINS%% *}"; chmod -R a+rX "$RUSTUP_HOME"
+
+ARG NATS
+ARG NATS_SHA256
+RUN set -eu; name="nats-server-v${NATS}-linux-$(dpkg --print-architecture)"; \
+    curl --retry 3 -fsSLo nats.tgz "https://github.com/nats-io/nats-server/releases/download/v${NATS}/${name}.tar.gz"; \
+    echo "$NATS_SHA256  nats.tgz" | sha256sum -c -; \
+    tar -xzf nats.tgz --strip-components=1 -C /usr/local/bin "$name/nats-server"; rm nats.tgz
+
+FROM tools AS compile
+ARG BUILD_PACKAGES
+RUN apt-get -o Acquire::Retries=3 update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $BUILD_PACKAGES \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates crates
+COPY skill skill
+COPY packaging packaging
+RUN set -eu; target="$(uname -m)-unknown-linux-musl"; \
+    rustup target add "$target"; \
+    env "CC_$(echo "$target" | tr - _)=musl-gcc" cargo build --release --locked -p hgl-ai --target "$target"; \
+    install "target/$target/release/hgl-ai" /usr/local/bin/hgl-ai; \
+    file /usr/local/bin/hgl-ai | grep -Eq 'statically linked|static-pie linked'; \
+    rm -rf target /root/.cargo
+
+FROM tools
+COPY --from=compile /usr/local/bin/hgl-ai /usr/local/bin/hgl-ai
+RUN usermod --move-home --home /var/lib/hgl-ai ubuntu \
+    && install -d -o ubuntu -g ubuntu /work
+USER ubuntu
+WORKDIR /work
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["hgl-ai", "--version"]

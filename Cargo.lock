@@ -1294,7 +1294,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hgl-ai"
-version = "2026.11.1"
+version = "2026.11.2"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -1329,7 +1329,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-bridge"
-version = "2026.11.1"
+version = "2026.11.2"
 dependencies = [
  "chrono",
  "futures",
@@ -1353,7 +1353,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-build"
-version = "2026.11.1"
+version = "2026.11.2"
 dependencies = [
  "async-nats",
  "base64 0.22.1",
@@ -1379,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-bus"
-version = "2026.11.1"
+version = "2026.11.2"
 dependencies = [
  "async-nats",
  "bytes",
@@ -1401,7 +1401,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-cap"
-version = "2026.11.1"
+version = "2026.11.2"
 dependencies = [
  "libc",
  "tempfile",
@@ -1410,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-config"
-version = "2026.11.1"
+version = "2026.11.2"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1423,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-console"
-version = "2026.11.1"
+version = "2026.11.2"
 dependencies = [
  "axum",
  "axum-server",
@@ -1459,7 +1459,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-gh"
-version = "2026.11.1"
+version = "2026.11.2"
 dependencies = [
  "async-nats",
  "base64 0.22.1",
@@ -1471,6 +1471,7 @@ dependencies = [
  "hgl-ai-install",
  "hgl-ai-owner",
  "hgl-ai-proto",
+ "hgl-ai-usage",
  "libc",
  "regex",
  "serde",
@@ -1485,7 +1486,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-install"
-version = "2026.11.1"
+version = "2026.11.2"
 dependencies = [
  "async-nats",
  "chrono",
@@ -1496,6 +1497,7 @@ dependencies = [
  "hgl-ai-config",
  "hgl-ai-owner",
  "hgl-ai-proto",
+ "hgl-ai-usage",
  "libc",
  "nkeys",
  "serde",
@@ -1509,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-notify"
-version = "2026.11.1"
+version = "2026.11.2"
 dependencies = [
  "base64 0.22.1",
  "hgl-ai-config",
@@ -1526,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-owner"
-version = "2026.11.1"
+version = "2026.11.2"
 dependencies = [
  "chrono",
  "hex",
@@ -1543,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-proto"
-version = "2026.11.1"
+version = "2026.11.2"
 dependencies = [
  "chrono",
  "hex",
@@ -1556,7 +1558,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-slack"
-version = "2026.11.1"
+version = "2026.11.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -1586,7 +1588,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-tree"
-version = "2026.11.1"
+version = "2026.11.2"
 dependencies = [
  "chrono",
  "hgl-ai-bus",
@@ -1601,14 +1603,16 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-usage"
-version = "2026.11.1"
+version = "2026.11.2"
 dependencies = [
  "chrono",
  "hgl-ai-proto",
  "jiff 1.0.3",
+ "libc",
  "regex",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "tempfile",
  "tokio",
  "tracing",
@@ -3353,6 +3357,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_yaml_ng"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b4db627b98b36d4203a7b458cf3573730f2bb591b28871d916dfa9efabfd41f"
+dependencies = [
+ "indexmap 2.14.2",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml",
+]
+
+[[package]]
 name = "serdect"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3997,6 +4014,12 @@ dependencies = [
  "crypto-common 0.2.2",
  "ctutils",
 ]
+
+[[package]]
+name = "unsafe-libyaml"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"

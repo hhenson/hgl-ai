@@ -80,10 +80,10 @@ pub struct Login {
 
 /// `Err` says why there is no login (not signed in, unreadable output).
 pub fn claude_login(json: &str) -> Result<Login, String> {
-    let a: ClaudeAuth = serde_json::from_str(json)
-        .map_err(|e| format!("`claude auth status` is not the JSON expected: {e}"))?;
+    let a: ClaudeAuth =
+        serde_json::from_str(json).map_err(|_| "`claude auth status` is not the JSON expected")?;
     if !a.logged_in {
-        return Err("claude is not signed in".into());
+        return Err("not signed in".into());
     }
     let nonempty = |s: Option<String>| s.filter(|s| !s.trim().is_empty());
     let id = match (nonempty(a.org_id), nonempty(a.email)) {
@@ -300,8 +300,7 @@ struct CodexTokens {
 }
 
 pub fn codex_account(json: &str) -> Result<String, String> {
-    let a: CodexAuth =
-        serde_json::from_str(json).map_err(|e| format!("codex auth.json does not parse: {e}"))?;
+    let a: CodexAuth = serde_json::from_str(json).map_err(|_| "codex auth.json does not parse")?;
     a.tokens
         .and_then(|t| t.account_id)
         .filter(|s| !s.trim().is_empty())

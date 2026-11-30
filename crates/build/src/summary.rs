@@ -263,6 +263,13 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         s.status.as_str().to_uppercase(),
         ms(s.wall_ms)
     );
+    if let Some(rev) = s.recipe_rev {
+        let _ = write!(o, "  imported recipe r{rev}");
+        if let Some(sha) = &s.checkout_sha {
+            let _ = write!(o, ", checkout {sha}");
+        }
+        o.push('\n');
+    }
     if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
     }
@@ -407,6 +414,7 @@ mod tests {
 
     pub(crate) fn sample() -> Summary {
         Summary {
+            checkout_sha: None,
             v: BUILD_VERSION,
             id: "20261127-083000-3fa9c1".into(),
             repo: "demo".into(),

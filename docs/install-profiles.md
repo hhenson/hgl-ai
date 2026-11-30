@@ -410,6 +410,88 @@ A hub installed before hub users keeps its shared token (`[server] auth =
 
 ## Multi-host and builders: clients
 
+### macOS seat host and builder
+
+Run `client install` from the owner's login. On macOS it creates or verifies
+two non-admin accounts. The bridge and its seat processes run as `_hgl-bot`.
+The builder runs as `_hgl-build`, with its own home, configuration and hub
+credential. Both jobs run at boot from `/Library/LaunchDaemons`.
+
+Provision a seat-role and a builder-role credential on the hub. Copy them
+privately to the owner on the Mac. Install hgl-ai and the agent CLIs where the
+role users can execute them (Homebrew or the role user's own `~/.local/bin`).
+From the owner's login, `chmod 700 "$HOME"` prevents other users from reaching
+credential directories such as `~/.aws` and `~/.cargo`. Check any ACLs that
+still grant access. From that login, review the script:
+
+```sh
+hgl-ai client install --hub nats://<hub>:4222 --host <label> \
+  --token-file ~/seat.cred --client-user _hgl-bot \
+  --builder-user _hgl-build --builder-token-file ~/builder.cred --print-root-steps
+```
+
+Run the reviewed script as the same owner, or repeat the command without
+`--print-root-steps` and confirm. It removes the owner's bridge and builder
+LaunchAgents, unloads their jobs, verifies UIDs and admin membership,
+creates each role's configured work directory as that user, and prepares each
+job's log file (owned by its role, mode 0600) in a root-owned directory.
+It then loads root-owned plists with explicit `UserName` and private `HOME`.
+For existing accounts, the installer uses the registered home directory.
+New role homes are `/Library/NAME`, mode 0700. A reinstall can reuse the
+builder's installed credential. For a seats-only host use `--no-builder` in
+place of both builder flags. This also retires an installed builder daemon.
+
+Open a clean shell as the bridge account. Substitute its registered home if
+using an existing account. The explicit shell works for role accounts with a
+disabled login shell.
+
+```sh
+sudo -u _hgl-bot /usr/bin/env -i HOME=/Library/_hgl-bot USER=_hgl-bot LOGNAME=_hgl-bot \
+  PATH=/Library/_hgl-bot/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin \
+  /bin/sh
+cd "$HOME"
+```
+
+For seats using `agy`, run the macOS CLI installer in this bridge-account
+shell. It installs `$HOME/.local/bin/agy`. Verify it there with
+`"$HOME/.local/bin/agy" --version`. [Google Antigravity CLI installation](https://antigravity.google/docs/getting-started?tab=cli)
+
+Sign in to the runtimes the seats use in the same shell.
+
+```sh
+claude auth login
+codex login
+agy
+gh auth login
+gh api user --jq .login
+```
+
+For `gh`, select the fleet bot in the browser and verify the last command
+prints its exact login. Keep the owner's
+Keychain, SSH keys and GitHub credentials in the owner's account. Configure
+the desired seats (including seats from the former login) with `hgl-ai seat add`
+in the bridge shell. Configure builder SDKs and private-repository access
+separately in the builder account. After installing a new CLI, rerun the
+client install as the owner to install its hgl-ai skill and restart the jobs.
+Run `hgl-ai doctor` in each role's shell. For seat changes alone, restart the
+bridge as the owner:
+
+```sh
+sudo launchctl kickstart -k system/io.github.hhenson.hgl-ai.bridge
+```
+
+Run doctor in the bridge account to see the sign-in state recorded at bridge
+startup. Doctor checks the recorded PID against the running LaunchDaemon.
+Restart the bridge after changing its credentials to refresh the observation.
+
+Doctor checks each live daemon's UID against the console login and the hub,
+coordinator, console and Slack service accounts. It also checks admin group
+membership and access to the installing owner's home. To probe both accounts from the
+owner's shell, run `sudo -v` first. Service output goes to
+`/Library/Logs/hgl-ai/{bridge,builder}.log`.
+
+### Linux seat host and builder
+
 Seat hosts need Git 2.43.0 or newer on the bridge's `PATH` for the task tree's
 `git show-ref --exists` check. `hgl-ai doctor` checks the bridge service's recorded
 `PATH` when available. If the upgrade changes which directory provides Git, rerun
@@ -575,6 +657,21 @@ Each CLI must be signed in once by its user (`claude`, `codex login`, `agy`).
 `doctor` reports a CLI that is installed but not signed in, and for `codex`
 whether it applies the turns' permission profile (`codex profile`) and loads its
 `config.toml` under `--strict-config` (`codex config`).
+
+Doctor and usage probes run only for configured seat runtimes, including
+fallbacks. Before starting a CLI they check for a credential in the role's
+environment or its credential file. The file locations for subscription
+logins are `~/.claude/.credentials.json`, `~/.codex/auth.json`, and
+`~/.gemini/antigravity-cli/antigravity-oauth-token`. Doctor checks `gh`
+for the configured bot token, a GitHub token in the environment, or an inline
+token for the active github.com account in `gh/hosts.yml`. Operator commands such
+as `hgl-ai gh land` let `gh` use its normal login, including the OS keyring.
+An unattended seat runtime reports `not signed in` when there is no file or
+environment credential. On such a Mac, leave that runtime out of the seat's
+primary and fallback bindings. Unattended CLIs run without a controlling terminal
+and read a finite pipe. Browser helpers are disabled. Before an agy turn or
+quota probe, the launcher runs `agy models` to check the login. Both commands
+use noninteractive headless mode.
 
 ## Proxy builders
 
