@@ -2,6 +2,14 @@
 
 Status: proposed; implemented. The contract between the crates of this repository.
 
+**Principle — generic by design.** Repositories, paths, models, hosts and release
+flows are configuration; the HGL fleet's needs decide which features come next, and
+none of its names are compiled in. HPH, 2026-11-30 (hgl-ai#433): "this tooling was
+developed to support the creation of the hgl tool set, but it should be generic in the
+sense that other projects could use this for their AI Fleet. So we should ensure that
+whatever we do is not tied to our current use-cases, but rather the current use-cases
+drive the feature expansion." Known exceptions are tracked in hgl-ai#441.
+
 ## 1. One binary
 
 `hgl-ai` ships one Rust binary for Linux (x86_64, aarch64; static musl) and
