@@ -109,7 +109,8 @@ token scoped to `hhenson/homebrew-hgraph` only, with **Contents** and
 1. Fetch tags with `git fetch --tags origin` and run
    `python3 ci/next-release-version.py` for the next `YEAR.MONTH.COUNT`.
    Set that version in `Cargo.toml`, run `cargo update --workspace` to refresh
-   `Cargo.lock`, and open a version bump PR.
+   `Cargo.lock`, and update `hgl_ai` in `containers/versions.toml`. Open a
+   version bump PR with those changes.
 2. After the PR merges, fetch `origin/main`. The owner tags the commit that
    merged the bump, using its exact workspace version. Replace `MERGED_COMMIT`
    and `YEAR.MONTH.COUNT` below. Never run `gh release create` by hand.

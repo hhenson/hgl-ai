@@ -392,7 +392,8 @@ use. `client install` copies it to each installed CLI:
 Fetch tags with `git fetch --tags origin`, then run
 `python3 ci/next-release-version.py` to get the next `YEAR.MONTH.COUNT` version
 for the current UTC month. Set the workspace version in `Cargo.toml` and run
-`cargo update --workspace` to refresh `Cargo.lock` in the release PR.
+`cargo update --workspace` to refresh `Cargo.lock`. Update the `hgl_ai` pin in
+`containers/versions.toml` in the same PR.
 
 After the release PR merges, the owner tags the merged commit with its exact
 workspace version, such as `2026.11.1`.
