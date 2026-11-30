@@ -8,6 +8,31 @@ async fn roles_hold_and_seats_cannot_speak_as_the_owner() {
     let seat_bus = hub.bus("build-1").await;
     assert_eq!(seat_bus.who(), "hub user build-1 (seat)");
 
+    let coord = hub.bus("hub-coord").await;
+    coord
+        .publish_routing("hgl.routing.event.alpha.7", b"{}", "routing-test")
+        .await
+        .unwrap();
+    for who in ["build-1", "lab1-builder", "console"] {
+        let role = hub.bus(who).await;
+        assert!(
+            role.publish_routing("hgl.routing.event.alpha.7", b"{}", "forged")
+                .await
+                .is_err(),
+            "{who}"
+        );
+        let rows = role
+            .history(
+                hgl_ai_proto::STREAM_ROUTING,
+                "hgl.routing.event.>",
+                chrono::DateTime::UNIX_EPOCH,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{who}");
+    }
+
     // What a seat does every day works.
     seat_bus
         .send(&Note::new(seat("w1"), seat("claude"), Kind::Note, "hello"))

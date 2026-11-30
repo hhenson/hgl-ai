@@ -29,6 +29,15 @@ async fn provision_is_idempotent_and_corrects_settings(layout: Layout) {
     assert_eq!(info.config.storage, jetstream::stream::StorageType::File);
     assert_eq!(info.config.subjects, vec!["hgl.notes.>".to_string()]);
 
+    let routing = js
+        .get_stream("HGL_ROUTING")
+        .await
+        .unwrap()
+        .cached_info()
+        .config
+        .clone();
+    assert_eq!(routing.max_age, Duration::from_secs(30 * 86_400));
+
     let kv = |b: &'static str| {
         let js = js.clone();
         async move {
