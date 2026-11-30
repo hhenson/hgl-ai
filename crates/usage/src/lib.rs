@@ -192,28 +192,34 @@ pub async fn collect_claude(
     ))
 }
 
+/// The unattended agy command shared by usage collection and sign-in checks.
+pub const AGY_USAGE_ARGS: [&str; 4] = ["-p", "/usage", "--output-format", "json"];
+
+/// A structured authentication failure distinguishes a signed-out CLI from a failed probe.
+pub fn agy_signed_in(success: bool, result: &serde_json::Value) -> Option<bool> {
+    if success && result["status"] == "SUCCESS" {
+        Some(true)
+    } else if result["error"]
+        .as_str()
+        .is_some_and(|s| s.to_ascii_lowercase().contains("authenticat"))
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 async fn agy(src: &Sources, host: &str) -> Result<UsageRecord, String> {
     require_credential(src, Runtime::Agy)?;
     // Request structured results. cli_output supplies the closed stdin pipe
     // agy needs to return an auth error without starting interactive OAuth.
-    let (success, bytes) = cli_output(
-        &src.agy,
-        &["-p", "/usage", "--output-format", "json"],
-        src.timeout,
-    )
-    .await?;
+    let (success, bytes) = cli_output(&src.agy, &AGY_USAGE_ARGS, src.timeout).await?;
     let result: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|_| "agy returned an invalid usage result")?;
-    if !success || result["status"] != "SUCCESS" {
-        return Err(if result["error"]
-            .as_str()
-            .is_some_and(|s| s.to_ascii_lowercase().contains("authenticat"))
-        {
-            "not signed in"
-        } else {
-            "agy usage check failed"
-        }
-        .into());
+    match agy_signed_in(success, &result) {
+        Some(true) => {}
+        Some(false) => return Err("not signed in".into()),
+        None => return Err("agy usage check failed".into()),
     }
     let text = result["response"]
         .as_str()

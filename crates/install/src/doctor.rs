@@ -93,6 +93,7 @@ mod codex;
 mod console;
 mod host;
 mod macos;
+pub use macos::record_bridge_sign_in;
 mod separation;
 
 pub use codex::*;

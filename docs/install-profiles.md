@@ -479,6 +479,10 @@ bridge as the owner:
 sudo launchctl kickstart -k system/io.github.hhenson.hgl-ai.bridge
 ```
 
+Run doctor in the bridge account to see the sign-in state recorded at bridge
+startup. Doctor checks the recorded PID against the running LaunchDaemon.
+Restart the bridge after changing its credentials to refresh the observation.
+
 Doctor checks each live daemon's UID against the console login and the hub,
 coordinator, console and Slack service accounts. It also checks admin group
 membership and access to the installing owner's home. To probe both accounts from the

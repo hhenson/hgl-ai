@@ -2,6 +2,9 @@
 
 use super::*;
 use crate::client::macos::{OWNER_KEY, account_name};
+use hgl_ai_config::SeatConfig;
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn query(sys: &dyn System, cmd: Cmd) -> Option<String> {
     sys.query(&cmd.timeout(PROBE))
@@ -24,7 +27,7 @@ fn identity(
     expected: Option<&str>,
     owner_uid: u32,
     console_uid: Option<u32>,
-) -> Result<String, &'static str> {
+) -> Result<(String, u32), &'static str> {
     let (user, _) = service::system_account(sys, s).ok_or("missing daemon UserName")?;
     let actual = uid(sys, &user).ok_or("unknown daemon UID")?;
     if expected.is_some_and(|name| name != user) {
@@ -74,7 +77,78 @@ fn identity(
     if live != Some(actual) {
         return Err("running process UID differs from the daemon UserName");
     }
-    Ok(user)
+    Ok((user, pid))
+}
+
+const SIGN_IN_REPORT: &str = "bridge-sign-in.json";
+
+#[derive(Deserialize, Serialize)]
+struct BridgeSignIn {
+    pid: u32,
+    runtimes: BTreeMap<Runtime, Option<bool>>,
+}
+
+/// Sample the served CLIs in the LaunchDaemon's environment before serving turns.
+pub fn record_bridge_sign_in(sys: &dyn System, seats: &[SeatConfig]) -> crate::Result<()> {
+    let mut report = BridgeSignIn {
+        pid: std::process::id(),
+        runtimes: BTreeMap::new(),
+    };
+    for rt in seats
+        .iter()
+        .flat_map(SeatConfig::runtimes)
+        .collect::<BTreeSet<_>>()
+    {
+        let state = sys
+            .which(rt.as_str())
+            .and_then(|bin| signed_in(sys, rt, &bin));
+        report.runtimes.insert(rt, state);
+    }
+    let path = sys.env().config_dir().join(SIGN_IN_REPORT);
+    sys.write(
+        &path,
+        &serde_json::to_vec(&report).expect("serializable sign-in states"),
+        0o600,
+    )
+    .map_err(|_| crate::other("cannot write the bridge sign-in observation"))
+}
+
+fn daemon_sign_in(sys: &dyn System, pid: u32, cfg: &Config) -> Vec<Check> {
+    let path = sys.env().config_dir().join(SIGN_IN_REPORT);
+    let report = sys
+        .read(&path)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<BridgeSignIn>(&data).ok())
+        .filter(|report| report.pid == pid);
+    cfg.default_bridge_seats()
+        .flat_map(SeatConfig::runtimes)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|rt| {
+            let name = format!("cli {rt} daemon sign-in");
+            match report
+                .as_ref()
+                .and_then(|r| r.runtimes.get(&rt))
+                .copied()
+                .flatten()
+            {
+                Some(true) => Check::ok(name, "signed in at bridge startup"),
+                Some(false) => Check::fail(
+                    name,
+                    "not signed in at bridge startup",
+                    format!(
+                        "{} as the client user, then restart the bridge",
+                        sign_in_fix(rt)
+                    ),
+                ),
+                None => Check::fail(
+                    name,
+                    "cannot verify sign-in for the running bridge",
+                    "restart the bridge and check its log",
+                ),
+            }
+        })
+        .collect()
 }
 
 pub(super) fn installing_owner(sys: &dyn System, s: Service) -> Option<String> {
@@ -150,7 +224,13 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
         });
         match identity(sys, s, &job, expected, owner_uid, console_uid) {
             Err(reason) => out.push(Check::fail(name, reason, fix)),
-            Ok(user) => {
+            Ok((user, pid)) => {
+                if s == Service::Bridge
+                    && me == Some(user.as_str())
+                    && let Some(cfg) = cfg
+                {
+                    out.extend(daemon_sign_in(sys, pid, cfg));
+                }
                 let role_uid = uid(sys, &user);
                 gui_users.extend(role_uid);
                 roles.push(role_uid);
@@ -242,6 +322,92 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
 mod tests {
     use super::*;
     use crate::{Os, Output, sys::fake::Fake};
+
+    #[test]
+    fn doctor_accepts_sign_in_only_from_the_running_bridge_pid() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::MacOs);
+        let cfg: Config = toml::from_str(
+            r#"
+host = "test"
+[[seat]]
+name = "controller"
+role = "controller"
+runtime = "claude"
+tier = "fast"
+[[seat]]
+name = "w1"
+role = "implementor"
+runtime = "agy"
+tier = "frontier"
+fallback = [{ runtime = "codex", tier = "fast" }]
+"#,
+        )
+        .unwrap();
+        let seats: Vec<_> = cfg.default_bridge_seats().cloned().collect();
+        for rt in Runtime::ALL {
+            f.tool(rt.as_str());
+        }
+        let pid = std::process::id();
+        let status = |pid| daemon_sign_in(&f, pid, &cfg);
+        assert!(any_fail(&status(pid)));
+        let report = f.env.config_dir().join(SIGN_IN_REPORT);
+        let token = f
+            .env
+            .home
+            .join(".gemini/antigravity-cli/antigravity-oauth-token");
+        f.write(&token, b"private fixture", 0o600).unwrap();
+        for (json, expected) in [
+            (
+                r#"{"status":"SUCCESS","response":"private fixture"}"#,
+                "signed in at bridge startup",
+            ),
+            (
+                r#"{"status":"ERROR","error":"authentication failed: private fixture"}"#,
+                "not signed in at bridge startup",
+            ),
+            (
+                "private fixture",
+                "cannot verify sign-in for the running bridge",
+            ),
+        ] {
+            f.on(move |cmd| {
+                assert_eq!(cmd.program, "/usr/bin/agy");
+                assert_eq!(cmd.args, ["-p", "/usage", "--output-format", "json"]);
+                assert_eq!(cmd.input, crate::sys::Input::Secret(Vec::new()));
+                Output::success(json)
+            });
+            record_bridge_sign_in(&f, &seats).unwrap();
+            let checks = status(pid);
+            assert_eq!(checks.len(), 2);
+            assert!(
+                checks
+                    .iter()
+                    .any(|c| c.name == "cli agy daemon sign-in" && c.detail == expected)
+            );
+            assert!(checks.iter().any(|c| c.name == "cli codex daemon sign-in"
+                && c.detail == "not signed in at bridge startup"));
+            assert!(
+                !f.read_to_string(&report)
+                    .unwrap()
+                    .contains("private fixture")
+            );
+            assert_eq!(f.mode(&report).unwrap(), 0o600);
+            assert!(
+                status(pid + 1)
+                    .iter()
+                    .all(|c| c.level == Level::Fail && c.detail.contains("cannot verify"))
+            );
+        }
+        f.remove_file(&token).unwrap();
+        f.on(|_| panic!("missing credentials must skip the CLI"));
+        record_bridge_sign_in(&f, &seats).unwrap();
+        assert!(
+            status(pid)
+                .iter()
+                .all(|c| c.detail == "not signed in at bridge startup")
+        );
+    }
 
     #[test]
     fn rejects_uid_shared_with_each_installed_server_job() {

@@ -470,13 +470,7 @@ impl<B: BusApi> Bridge<B> {
     /// controllers (PROTO-6); a controller with `headless = true` is served (OWN-7).
     pub fn select(&self, only: &[Seat]) -> Result<Vec<SeatConfig>> {
         if only.is_empty() {
-            return Ok(self
-                .cfg
-                .seats
-                .iter()
-                .filter(|s| s.role != Role::Controller || s.headless)
-                .cloned()
-                .collect());
+            return Ok(self.cfg.default_bridge_seats().cloned().collect());
         }
         only.iter()
             .map(|n| {
@@ -533,10 +527,7 @@ impl<B: BusApi> Bridge<B> {
             probes_stop.send_replace(true);
         });
         let (usage, refusal_tasks) = self.start_usage(
-            seats
-                .iter()
-                .flat_map(|seat| std::iter::once(&seat.binding).chain(&seat.fallback))
-                .map(|binding| binding.runtime),
+            seats.iter().flat_map(SeatConfig::runtimes),
             &mut services,
             probes_stopped.clone(),
         );

@@ -9,8 +9,8 @@ pub fn signed_in(sys: &dyn System, rt: Runtime, bin: &Path) -> Option<bool> {
     let cmd = match rt {
         Runtime::Claude => Cmd::new(b).args(["auth", "status", "--json"]),
         Runtime::Codex => Cmd::new(b).args(["login", "status"]),
-        // No status command: listing models needs a session but no model turn.
-        Runtime::Agy => Cmd::new(b).arg("models"),
+        // /usage needs a session and spends no model turn.
+        Runtime::Agy => Cmd::new(b).args(hgl_ai_usage::AGY_USAGE_ARGS),
     };
     let o = sys.query(&cmd.without_browser().timeout(PROBE)).ok()?;
     if o.timed_out || o.code.is_none() {
@@ -22,12 +22,7 @@ pub fn signed_in(sys: &dyn System, rt: Runtime, bin: &Path) -> Option<bool> {
             .and_then(|v| v.get("loggedIn").and_then(serde_json::Value::as_bool))
             .or(if o.ok() { None } else { Some(false) }),
         Runtime::Codex => Some(o.ok()),
-        Runtime::Agy => Some(
-            o.ok()
-                && o.stdout
-                    .lines()
-                    .any(|l| !l.trim().is_empty() && !l.starts_with("Fetching")),
-        ),
+        Runtime::Agy => hgl_ai_usage::agy_signed_in(o.ok(), &serde_json::from_str(&o.stdout).ok()?),
     }
 }
 

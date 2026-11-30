@@ -514,6 +514,14 @@ pub struct SeatConfig {
     pub headless: bool,
 }
 
+impl SeatConfig {
+    pub fn runtimes(&self) -> impl Iterator<Item = Runtime> + '_ {
+        std::iter::once(&self.binding)
+            .chain(&self.fallback)
+            .map(|b| b.runtime)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Screen {
@@ -920,6 +928,13 @@ impl Config {
             .map(|(f, _)| *f)
     }
 
+    /// Seats served by the installed bridge when no explicit seat was requested.
+    pub fn default_bridge_seats(&self) -> impl Iterator<Item = &SeatConfig> {
+        self.seats
+            .iter()
+            .filter(|s| s.role != Role::Controller || s.headless)
+    }
+
     pub fn seat(&self, name: &str) -> Option<&SeatConfig> {
         self.seats.iter().find(|s| s.name.as_str() == name)
     }
@@ -928,7 +943,7 @@ impl Config {
     pub fn seat_uses_runtime(&self, rt: Runtime) -> bool {
         self.seats
             .iter()
-            .any(|s| s.binding.runtime == rt || s.fallback.iter().any(|b| b.runtime == rt))
+            .any(|s| s.runtimes().any(|runtime| runtime == rt))
     }
 
     /// The controller's seat, `[github] controller` (default `controller`).
