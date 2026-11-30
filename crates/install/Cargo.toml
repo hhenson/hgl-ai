@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+rustix = { version = "1", features = ["fs"] }
 hgl-ai-usage.workspace = true
 hgl-ai-proto.workspace = true
 hgl-ai-config.workspace = true

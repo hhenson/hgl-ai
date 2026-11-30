@@ -293,6 +293,8 @@ pub struct Bus {
     js: jetstream::Context,
     api_prefix: &'static str,
     uses_nkey: bool,
+    note_signer: Option<Box<nkeys::KeyPair>>,
+    intake: Arc<Intake>,
     url: String,
     who: String,
     /// The hub's permissions violations on this connection, newest last (a few kept).
@@ -321,7 +323,9 @@ mod connect;
 mod hosts;
 mod leases;
 pub use leases::LockSnapshot;
+mod note_auth;
 mod notes;
+use note_auth::Intake;
 mod precheck;
 mod provision;
 mod state;
@@ -387,6 +391,14 @@ impl Bus {
             opts = opts.custom_inbox_prefix(p);
         }
         let uses_nkey = matches!(cred, Some(Credential::Nkey { .. }));
+        let note_signer = match &cred {
+            Some(Credential::Nkey { seed, .. }) => Some(
+                nkeys::KeyPair::from_seed(seed)
+                    .map(Box::new)
+                    .map_err(|_| BusError::Nats("invalid hub user NKey".into()))?,
+            ),
+            _ => None,
+        };
         match cred {
             Some(Credential::Token(t)) => opts = opts.token(t),
             Some(Credential::Nkey { seed, .. }) => opts = opts.nkey(seed),
@@ -401,6 +413,8 @@ impl Bus {
             client,
             api_prefix: DEFAULT_API_PREFIX,
             uses_nkey,
+            note_signer,
+            intake: Arc::default(),
             url: url.to_string(),
             who,
             denied,
@@ -516,7 +530,14 @@ impl Bus {
     ) -> Result<SendReceipt> {
         let payload = encode_note(note)?;
         let subject = note.subject();
-        let mut publish = Publish::build().payload(payload.into()).message_id(msg_id);
+        let mut publish = Publish::build().message_id(msg_id);
+        if let Some(key) = &self.note_signer {
+            publish = publish.header(
+                note_auth::SIGNATURE,
+                note_auth::sign(key, msg_id, chrono::Utc::now().timestamp(), &payload)?,
+            );
+        }
+        publish = publish.payload(payload.into());
         if let Some(seq) = expected {
             publish = publish.expected_last_subject_sequence(seq);
         }
@@ -645,16 +666,17 @@ impl Bus {
             .await
             .map_err(|e| nats("opening a stream reader", e))?;
         let mut last = None;
-        let read = Self::read_with(
-            &reader,
-            max,
-            wait,
-            &mut out,
-            &mut last,
-            broadcast_start,
-            msg_id,
-        )
-        .await;
+        let read = self
+            .read_with(
+                &reader,
+                max,
+                wait,
+                &mut out,
+                &mut last,
+                broadcast_start,
+                msg_id,
+            )
+            .await;
         // NKey readers expire after READER_IDLE. Role imports and single-account
         // seat grants both omit consumer deletion.
         if !self.uses_nkey && self.api_prefix == DEFAULT_API_PREFIX {
@@ -677,7 +699,9 @@ impl Bus {
 
     /// Read up to `max` eligible messages (malformed ones count, and are skipped);
     /// `last` is the stream sequence of the last eligible message read.
+    #[allow(clippy::too_many_arguments)]
     async fn read_with(
+        &self,
         reader: &jetstream::consumer::PullConsumer,
         max: usize,
         wait: Duration,
@@ -704,7 +728,7 @@ impl Bus {
                 .messages()
                 .await
                 .map_err(|e| nats("reading the stream", e))?;
-            let (_, n) = take_read(batch, out, last, broadcast_start, msg_id).await?;
+            let (_, n) = take_read(&self.intake, batch, out, last, broadcast_start, msg_id).await?;
             seen += n;
             if n > 0 {
                 break;
@@ -717,7 +741,8 @@ impl Bus {
                 .messages()
                 .await
                 .map_err(|e| nats("reading the stream", e))?;
-            let (received, n) = take_read(batch, out, last, broadcast_start, msg_id).await?;
+            let (received, n) =
+                take_read(&self.intake, batch, out, last, broadcast_start, msg_id).await?;
             if !received {
                 break;
             }
@@ -749,6 +774,7 @@ impl Bus {
 
 /// A seat's durable inbox consumer (`inbox-<seat>`).
 pub struct Inbox {
+    intake: Arc<Intake>,
     seat: Seat,
     consumer: jetstream::consumer::PullConsumer,
     client: async_nats::Client,
@@ -782,7 +808,12 @@ impl Inbox {
             return Ok(None);
         }
         let delivered = u64::try_from(info.delivered).unwrap_or(0);
-        match parse_note(msg.subject.as_str(), &msg.payload) {
+        match self.intake.parse(
+            msg.subject.as_str(),
+            &msg.payload,
+            msg.headers.as_ref(),
+            info.published.unix_timestamp(),
+        ) {
             Ok(note) => Ok(Some(Delivery {
                 seq,
                 delivered,
@@ -801,7 +832,7 @@ impl Inbox {
                 if self.seat.is_screen() {
                     tracing::warn!(seq, "terminating malformed screen intake");
                 } else {
-                    tracing::warn!(seat = %self.seat, seq, subject = %msg.subject, "terminating a malformed note: {reason}");
+                    tracing::warn!(seat = %self.seat, seq, "terminating a malformed note: {reason}");
                 }
                 msg.ack_with(AckKind::Term)
                     .await
@@ -818,6 +849,7 @@ impl Inbox {
 
 /// Collect a stream reader batch. Return whether it held any messages and how many were eligible.
 async fn take_read(
+    intake: &Intake,
     mut batch: pull::Batch,
     out: &mut Vec<(StreamNote, Option<String>)>,
     last: &mut Option<u64>,
@@ -846,7 +878,12 @@ async fn take_read(
         if msg_id.is_some_and(|want| id.as_deref() != Some(want)) {
             continue;
         }
-        match parse_note(msg.subject.as_str(), &msg.payload) {
+        match intake.parse(
+            msg.subject.as_str(),
+            &msg.payload,
+            msg.headers.as_ref(),
+            info.published.unix_timestamp(),
+        ) {
             Ok(note) => out.push((StreamNote { seq, note }, id)),
             Err(why) => tracing::debug!(seq, "skipping a malformed note: {why}"),
         }

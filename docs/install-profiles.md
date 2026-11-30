@@ -490,6 +490,53 @@ membership and access to the installing owner's home. To probe both accounts fro
 owner's shell, run `sudo -v` first. Service output goes to
 `/Library/Logs/hgl-ai/{bridge,builder}.log`.
 
+### Attended single-user Mac
+
+Use separate service accounts on shared or unattended hosts. The optional
+single-user client shares the console user's UID and kernel. It relies on
+Seatbelt around every seat and builder step. Builder steps can reach services
+on loopback. A Mac running the hub or a controller must stay awake.
+
+**Rollout.** This installer prepares private state. Activation requires both
+installed launchers to support the selected roles' single-user profile check.
+The required profile is the owner's 172-pass revision `bcfd2cbf`, including
+its final process-info rules. Recheck it in the owner's login after a macOS
+update. The launcher integration and live install are tracked on
+[#412](https://github.com/hhenson/hgl-ai/issues/412).
+
+Use a client configuration with the fleet's repository owner, bare repository
+names, GitHub note authors and seats. Set `single_user.fleet_bot` to the
+expected bot login in `github.note_authors`. Under `[single_user.seat_keys]`,
+map each permitted sender name to its publishing host's **public** user NKey.
+Install the note-signing client on those publishers first. A key shared by
+several seats authenticates the host for all names mapped to that key. Owner
+notes use the console's protected subject. Setting `single_user.sleep_capable`
+to true requires a host without the hub or controller.
+
+From the console login, run
+
+```sh
+hgl-ai --config "$fleet_config" client install --single-user --host "$label" \
+  --hub "$hub" --token-file "$seat_credential"
+```
+
+Supply `--builder-token-file` with a separate builder-role NKey to include the
+builder. The installer creates `~/.hgl-ai-single-user` with mode 0700. Place
+the following files beneath it with mode 0600, then rerun the command.
+
+| File | Used for |
+| --- | --- |
+| `github.token` | A fleet bot token. Install checks the identity with `gh api user` in a clean environment. |
+| `cli-home/.codex/auth.json` | A Codex file login. The installer initializes `cli-home/.codex/config.toml` with file storage. |
+| `claude.oauth` | A Claude setup token for the CLI process. |
+| `gemini.key` | A Gemini API key for agy. All agy bindings, including fallbacks, must use Gemini. |
+
+The bot token is required on every client. Vendor credentials are required
+for the configured runtimes. Keep the personal CLI homes and login keychain
+separate. Use `client uninstall --single-user` to remove the login items.
+Adding `--purge` also removes the generated configuration and copied hub
+credentials. The stack's vendor logins and worktrees are retained.
+
 ### Linux seat host and builder
 
 Seat hosts need Git 2.43.0 or newer on the bridge's `PATH` for the task tree's

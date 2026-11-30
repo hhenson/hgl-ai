@@ -17,6 +17,18 @@ use crate::users::Role;
 pub trait Hub {
     /// Connect with the host configuration (client install).
     fn check(&self, cfg: &Config) -> impl Future<Output = Result<(), BusError>>;
+    /// Authenticate an explicitly supplied role, independently of the installer environment.
+    fn check_credential(
+        &self,
+        cfg: &Config,
+        credential: hgl_ai_bus::Credential,
+    ) -> impl Future<Output = Result<(), BusError>> {
+        async {
+            Bus::connect_configured(cfg, Some(credential))
+                .await
+                .map(drop)
+        }
+    }
     /// Connect and create the stream and buckets (server install).
     fn provision(&self, cfg: &Config) -> impl Future<Output = Result<(), BusError>>;
     /// Doctor: `Err` when unreachable, else the streams and buckets that are missing, of
@@ -657,6 +669,13 @@ pub(crate) mod fake {
     impl Hub for FakeHub {
         async fn check(&self, cfg: &Config) -> Result<(), BusError> {
             self.answer("check", cfg)
+        }
+        async fn check_credential(
+            &self,
+            cfg: &Config,
+            _credential: hgl_ai_bus::Credential,
+        ) -> Result<(), BusError> {
+            self.answer("credential", cfg)
         }
         /// Not in `calls`: the other checks' order is what those record.
         async fn server_version(&self, cfg: &Config) -> Result<String, String> {

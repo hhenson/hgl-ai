@@ -193,7 +193,7 @@ impl Bus {
         loop {
             match stream.get_last_raw_message_by_subject(&subject).await {
                 Ok(m) if m.sequence > after => {
-                    let note = super::parse_note(m.subject.as_str(), &m.payload)
+                    let note = self.intake.parse(m.subject.as_str(), &m.payload, Some(&m.headers), m.time.unix_timestamp())
                         .map_err(|r| BusError::Nats(format!("the reply to {address}: {r}")))?;
                     return Ok(Some((m.sequence, note)));
                 }

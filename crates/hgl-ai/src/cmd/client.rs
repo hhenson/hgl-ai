@@ -31,6 +31,9 @@ enum Sub {
     },
     /// Remove the bridge service and the skills; keep config.toml and the token unless --purge.
     Uninstall {
+        /// Remove the attended macOS client, keeping the user's personal CLI state.
+        #[arg(long)]
+        single_user: bool,
         /// Also remove config.toml and the token copy.
         #[arg(long)]
         purge: bool,
@@ -54,6 +57,9 @@ struct InstallArgs {
     /// Where task directories live (default ~/hgl-ai/work).
     #[arg(long)]
     work_root: Option<String>,
+    /// macOS login-session client. Supply --builder-token-file to install its builder.
+    #[arg(long, conflicts_with_all = ["client_user", "builder_user", "print_root_steps", "linger", "work_root"])]
+    single_user: bool,
     /// macOS bridge and seat account (default _hgl-bot).
     #[arg(long)]
     client_user: Option<String>,
@@ -82,8 +88,14 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let dry = DryRun::new(&real);
     let pick = |d: bool| -> &dyn System { if d { &dry } else { &real } };
     let (a, daemon, check_credential) = match args.cmd {
-        Sub::Uninstall { purge, dry_run } => {
-            if real.env().os == Os::MacOs
+        Sub::Uninstall {
+            purge,
+            dry_run,
+            single_user,
+        } => {
+            if single_user || (real.env().os == Os::MacOs && client::single_user::present(&real)) {
+                client::single_user::uninstall(pick(dry_run), purge).map_err(lift)?;
+            } else if real.env().os == Os::MacOs
                 && [Service::Bridge, Service::Builder]
                     .into_iter()
                     .any(|s| real.exists(&service::system_unit_path(Os::MacOs, s)))
@@ -119,6 +131,18 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         builder: !a.no_builder,
         builder_user: a.builder_user,
     };
+    if a.single_user {
+        anyhow::ensure!(daemon.is_none(), "--single-user requires client install");
+        client::single_user::install(
+            pick(a.dry_run),
+            &BusHub,
+            &o,
+            a.builder_token_file.as_deref(),
+        )
+        .await
+        .map_err(lift)?;
+        return Ok(EXIT_OK);
+    }
     if let Some(service) = daemon.filter(|_| check_credential) {
         client::check_daemon_credential(&real, &o, service)
             .await
@@ -148,4 +172,14 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         return Ok(EXIT_UNREACHABLE);
     }
     Ok(EXIT_OK)
+}
+
+/// Legacy entry points cannot start a CLI or step with the attended client's
+/// configuration. The single-user launchers have their own checked entry points.
+pub(super) fn require_legacy_mode(cfg: &hgl_ai_config::Config) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        cfg.single_user.is_none(),
+        "this operation requires the single-user Seatbelt launcher"
+    );
+    Ok(())
 }

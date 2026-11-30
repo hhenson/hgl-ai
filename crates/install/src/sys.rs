@@ -43,6 +43,7 @@ pub struct Cmd {
     pub cwd: Option<PathBuf>,
     pub timeout: Option<Duration>,
     unattended: bool,
+    output_limit: u64,
     pub input: Input,
 }
 
@@ -55,6 +56,7 @@ impl Cmd {
             cwd: None,
             timeout: None,
             unattended: false,
+            output_limit: u64::MAX,
             input: Input::Null,
         }
     }
@@ -87,6 +89,11 @@ impl Cmd {
             cmd = cmd.env(key, value);
         }
         cmd.secret(Vec::new())
+    }
+    /// Maximum stdout and stderr retained per pipe.
+    pub fn bounded_output(mut self, limit: u64) -> Self {
+        self.output_limit = limit;
+        self
     }
     pub fn timeout(mut self, t: Duration) -> Self {
         self.timeout = Some(t);
@@ -241,6 +248,10 @@ pub trait System {
         }
         options.open(p).is_ok()
     }
+    /// Same directory inode locked by the macOS multi-user installer script.
+    fn macos_client_install_lock(&self) -> io::Result<std::fs::File> {
+        lock_directory(Path::new("/Library/LaunchDaemons"))
+    }
     /// The numeric owner of `p`.
     fn owner_uid(&self, p: &Path) -> io::Result<u32> {
         #[cfg(unix)]
@@ -254,6 +265,12 @@ pub trait System {
             Ok(0)
         }
     }
+}
+
+fn lock_directory(path: &Path) -> io::Result<std::fs::File> {
+    let dir = std::fs::File::open(path)?;
+    dir.try_lock()?;
+    Ok(dir)
 }
 
 /// The host itself.
@@ -555,12 +572,13 @@ fn exec(cmd: &Cmd) -> io::Result<Output> {
             let _ = stdin.write_all(&bytes);
         });
     }
+    let output_limit = cmd.output_limit;
     let reader = |r: Option<Box<dyn io::Read + Send>>| {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            if let Some(mut r) = r {
-                let _ = r.read_to_end(&mut buf);
+            if let Some(r) = r {
+                let _ = r.take(output_limit).read_to_end(&mut buf);
             }
             let _ = tx.send(buf);
         });
@@ -809,6 +827,9 @@ pub(crate) mod fake {
     }
 
     impl System for Fake {
+        fn macos_client_install_lock(&self) -> io::Result<std::fs::File> {
+            lock_directory(&self.root)
+        }
         fn env(&self) -> &Env {
             &self.env
         }

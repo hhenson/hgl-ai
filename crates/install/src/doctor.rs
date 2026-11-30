@@ -95,6 +95,7 @@ mod host;
 mod macos;
 pub use macos::record_bridge_sign_in;
 mod separation;
+mod single_user;
 
 pub use codex::*;
 use console::*;
@@ -106,6 +107,18 @@ use separation::*;
 pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     let env = sys.env();
     let mut out = Vec::new();
+    let config = crate::load_config(sys, env);
+    match &config {
+        Ok(Some(c)) if c.single_user.is_some() => return single_user::checks(sys, c),
+        Err(_) if env.os == crate::Os::MacOs => {
+            return vec![Check::fail(
+                "config",
+                "invalid macOS configuration",
+                "check the configuration before probing CLI logins",
+            )];
+        }
+        _ => {}
+    }
     let me = user_name(sys);
     let managed_client = (env.os == crate::Os::MacOs
         && me.is_some()
@@ -113,7 +126,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         .then(|| service::system_account(sys, Service::Bridge))
         .flatten()
         .map(|(user, _)| user);
-    let cfg = match crate::load_config(sys, env) {
+    let cfg = match config {
         Ok(Some(c)) => {
             out.push(Check::ok(
                 "config",

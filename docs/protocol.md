@@ -18,6 +18,16 @@ this repository.
   exception is a note from `owner`, which only the console can send (OWN-5); quote it
   by its handle and date (OWN-10).
 
+NKey clients attach an `Hgl-Note-Signature` header to notes. It contains the
+Unix signing time in seconds, a dot, and a hex Ed25519 signature. The signed
+bytes are `hgl-ai note v1`, NUL, the time (i64 big-endian), the byte length
+of `Nats-Msg-Id` (u64 big-endian), that ID, and the exact JSON payload.
+The signing time must be within half the stream deduplication window of the
+stored publish time. Restricted single-user intake verifies the signature
+against the key configured for the sender, checks the stored subject and
+matches any repository against the fleet list. Unsigned fleet notes require a
+publisher upgrade. The owner subject retains its console-only publish ACL.
+
 ## 2. Access
 
 - **PROTO-4 — One command-line tool.** Every participant uses the `hgl-ai`

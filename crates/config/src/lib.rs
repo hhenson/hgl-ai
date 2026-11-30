@@ -54,6 +54,9 @@ pub const CREDENTIAL_ENV: &str = "HGL_AI_HUB_CREDENTIAL";
 pub struct Config {
     /// A label for this host; never a network name or address.
     pub host: String,
+    /// Opt in to the attended macOS client and its restricted note intake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_user: Option<SingleUser>,
     #[serde(default)]
     pub hub: Hub,
     #[serde(default)]
@@ -87,6 +90,16 @@ pub struct Config {
     pub server_user: Option<ServerUser>,
     #[serde(default, skip_serializing_if = "Builder::is_default")]
     pub builder: Builder,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SingleUser {
+    /// Expected GitHub identity for the isolated bot token.
+    pub fleet_bot: String,
+    /// Fleet seat name to the public user NKey authorized to send as it.
+    pub seat_keys: BTreeMap<Seat, String>,
+    pub sleep_capable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -716,6 +729,7 @@ impl Config {
     pub fn new(host: impl Into<String>) -> Self {
         Config {
             host: host.into(),
+            single_user: None,
             hub: Hub::default(),
             paths: Paths::default(),
             limits: Limits::default(),
@@ -775,6 +789,12 @@ impl Config {
         std::fs::rename(&tmp, path).map_err(w)
     }
 
+    pub fn main_node(&self) -> bool {
+        self.server.is_some()
+            || self.server_user.is_some()
+            || self.seats.iter().any(|s| s.role == Role::Controller)
+    }
+
     pub fn validate(&self) -> Result<()> {
         let label_ok = !self.host.is_empty()
             && self.host.len() <= 32
@@ -828,6 +848,66 @@ impl Config {
             for b in std::iter::once(&s.binding).chain(&s.fallback) {
                 self.resolve(b)
                     .map_err(|e| ConfigError::Invalid(format!("seat {}: {e}", s.name)))?;
+            }
+        }
+        if let Some(policy) = &self.single_user {
+            if policy.sleep_capable && self.main_node() {
+                return Err(ConfigError::Invalid(
+                    "a hub or controller Mac must stay awake".into(),
+                ));
+            }
+            let bot = &policy.fleet_bot;
+            if bot.is_empty()
+                || bot.len() > 39
+                || !bot.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || bot.eq_ignore_ascii_case(&self.github.owner)
+                || !self
+                    .github
+                    .note_authors
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(bot))
+            {
+                return Err(ConfigError::Invalid(
+                    "configure a separate fleet bot in github.note_authors".into(),
+                ));
+            }
+            if self.github.repos.is_empty()
+                || self.github.repos.iter().any(|r| {
+                    r == "."
+                        || r == ".."
+                        || r.is_empty()
+                        || r.len() > 100
+                        || !r
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
+            {
+                return Err(ConfigError::Invalid(
+                    "configure a list of bare fleet repository names".into(),
+                ));
+            }
+            if policy.seat_keys.iter().any(|(seat, public)| {
+                seat.is_reserved()
+                    || !nkeys::KeyPair::from_public_key(public)
+                        .is_ok_and(|k| k.key_pair_type() == nkeys::KeyPairType::User)
+            }) {
+                return Err(ConfigError::Invalid(
+                    "single_user.seat_keys requires a fleet seat and its public user NKey".into(),
+                ));
+            }
+            for b in self
+                .seats
+                .iter()
+                .flat_map(|s| std::iter::once(&s.binding).chain(&s.fallback))
+                .chain(self.screen.iter().flat_map(|s| &s.bindings))
+            {
+                if b.runtime == Runtime::Agy
+                    && self.resolve(b).map_err(ConfigError::Invalid)?.family != Family::Gemini
+                {
+                    return Err(ConfigError::Invalid(
+                        "single-user agy requires Gemini".into(),
+                    ));
+                }
             }
         }
         let mut precheck = std::collections::BTreeSet::new();

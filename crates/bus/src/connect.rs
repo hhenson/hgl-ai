@@ -5,7 +5,27 @@ impl Bus {
     /// `hub.token_file` (or `HGL_AI_HUB_CREDENTIAL`, see [`Config::token_file`]).
     pub async fn connect(cfg: &Config) -> Result<Bus> {
         let cred = read_credential(&cfg.token_file()?)?;
-        Bus::open(&cfg.hub.url, cred, format!("hgl-ai {}", cfg.host)).await
+        Box::pin(Self::connect_configured(cfg, cred)).await
+    }
+
+    /// Apply the same intake policy when a service supplies its own credential.
+    pub async fn connect_configured(cfg: &Config, cred: Option<Credential>) -> Result<Bus> {
+        if cfg.single_user.is_some()
+            && !matches!(&cred, Some(Credential::Nkey { role: Some(role), .. }) if matches!(role.as_str(), "seat" | "builder" | "screen"))
+        {
+            return Err(BusError::Nats(
+                "single-user intake requires a role-specific hub NKey".into(),
+            ));
+        }
+        let intake = Intake::new(cfg)?;
+        let mut bus = Box::pin(Bus::open(
+            &cfg.hub.url,
+            cred,
+            format!("hgl-ai {}", cfg.host),
+        ))
+        .await?;
+        bus.intake = Arc::new(intake);
+        Ok(bus)
     }
 
     /// Connect to `url`, with an optional token.

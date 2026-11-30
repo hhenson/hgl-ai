@@ -60,6 +60,7 @@ impl Bus {
             info.config.ack_wait,
         );
         Ok(Inbox {
+            intake: self.intake.clone(),
             seat: seat.clone(),
             consumer,
             client: self.client.clone(),

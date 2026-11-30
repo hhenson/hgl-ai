@@ -157,3 +157,58 @@ async fn own_inboxes_work_on_an_older_hub() {
         assert_eq!(hub.shared_inbox(who, false).await, Some(true), "{who}");
     }
 }
+
+#[tokio::test]
+async fn single_user_intake_authenticates_seat_and_repository_before_delivery() {
+    let Some(hub) = Hub::accounts() else { return };
+    hub.bus("hub-admin").await.provision().await.unwrap();
+    let controller = Seat::new("controller").unwrap();
+    let local = Seat::new("worker").unwrap();
+    let allowed = hub.bus("build-1").await;
+    let foreign = hub.bus("lab2").await;
+    let console = hub.bus("console").await;
+    let mut cfg = hgl_ai_config::Config::new("client");
+    cfg.github.repos = vec!["sample".into()];
+    cfg.github.note_authors = vec!["fleet".into()];
+    cfg.hub.url = hub.url.clone();
+    cfg.single_user = Some(hgl_ai_config::SingleUser {
+        fleet_bot: "fleet".into(),
+        seat_keys: [(
+            controller.clone(),
+            nkeys::KeyPair::from_seed(&hub.seed("build-1"))
+                .unwrap()
+                .public_key(),
+        )]
+        .into(),
+        ..Default::default()
+    });
+    cfg.validate().unwrap();
+    let reader = Bus::connect_configured(&cfg, Some(hub.creds["lab2"].clone()))
+        .await
+        .unwrap();
+    let mut inbox = reader.inbox(&local).await.unwrap();
+    let mut note = Note::new(controller, local.clone(), Kind::Assign, "work");
+    note.repo = Some("sample".into());
+    note.issue = 1;
+    let mut spoof = note.clone();
+    spoof.body = "pretends to be the controller".into();
+    foreign.send(&spoof).await.unwrap();
+    let mut outside = note.clone();
+    outside.repo = Some("elsewhere".into());
+    allowed.send(&outside).await.unwrap();
+    allowed.send(&note).await.unwrap();
+    let owner = Note::new(Seat::owner(), local.clone(), Kind::Note, "owner");
+    assert!(foreign.send(&owner).await.is_err());
+    console.send(&owner).await.unwrap();
+    let ds = inbox.fetch(4, Duration::from_secs(1)).await.unwrap();
+    let got: Vec<_> = ds.iter().map(|d| &d.note).collect();
+    assert_eq!(got, [&note, &owner]);
+    for d in ds {
+        d.ack().await.unwrap();
+    }
+    let read = reader
+        .read_notes(&[local], 1, 8, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(read.into_iter().map(|d| d.note).collect::<Vec<_>>(), [note]);
+}

@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 pub mod macos;
+pub mod single_user;
 
 use hgl_ai_bus::BusError;
 use hgl_ai_config::Config;
