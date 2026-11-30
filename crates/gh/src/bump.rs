@@ -6,6 +6,7 @@ mod files;
 mod git;
 pub(crate) use git::push_owner_tag;
 mod publish;
+pub(crate) use execute::allowed_bump_author;
 pub use execute::{Execution, Report, execute};
 pub(crate) use files::version_only;
 mod version;

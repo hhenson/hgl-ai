@@ -20,6 +20,11 @@ use crate::{
     release,
 };
 
+struct Author<'a, G> {
+    gh: &'a G,
+    login: String,
+}
+
 pub struct Execution<'a> {
     pub plan: PlanOpts<'a>,
     pub interval: Duration,
@@ -138,8 +143,15 @@ pub(super) async fn owner<G: Gh>(gh: &G, s: &Settings) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn allowed_bump_author(login: &str, s: &Settings) -> bool {
+    !login.is_empty()
+        && !login.eq_ignore_ascii_case(&s.owner)
+        && s.note_authors.iter().any(|a| a.eq_ignore_ascii_case(login))
+}
+
 pub async fn execute<G: Gh>(
     gh: &G,
+    fleet: &G,
     s: &Settings,
     bus: &Bus,
     opts: Execution<'_>,
@@ -157,6 +169,9 @@ pub async fn execute<G: Gh>(
         .check("authenticating release owner")
         .await?;
     owner(gh, s).await?;
+    let user: Value = get(fleet, "user", 16 << 10).await?;
+    let login = user["login"].as_str().filter(|u| allowed_bump_author(u, s))
+        .ok_or_else(|| invalid("github.token_file must authenticate a non-owner fleet login listed in github.note_authors"))?;
     let lock = LandLock::acquire_named(
         bus,
         &format!("lock.bump.{repo}"),
@@ -166,13 +181,19 @@ pub async fn execute<G: Gh>(
     .await?;
     let guard = Guard::new(Some(bus), Some(&lock));
     let checked = crate::guard::Checked::new(gh, guard);
-    let result = Box::pin(run(&checked, s, bus, guard, opts, land)).await;
+    let fleet = crate::guard::Checked::new(fleet, guard);
+    let author = Author {
+        gh: &fleet,
+        login: login.to_owned(),
+    };
+    let result = Box::pin(run(&checked, &author, s, bus, guard, opts, land)).await;
     lock.release().await;
     result
 }
 
 async fn run<G: Gh>(
     gh: &G,
+    author: &Author<'_, G>,
     s: &Settings,
     bus: &Bus,
     guard: Guard<'_>,
@@ -245,7 +266,7 @@ async fn run<G: Gh>(
                 &full,
                 &r.branch(),
                 r.head.as_deref().unwrap_or(""),
-                &s.owner,
+                &author.login,
             )?;
             pull["state"] == "closed" && pull["merged"] == false
         } else if r.head.is_some() {
@@ -267,16 +288,20 @@ async fn run<G: Gh>(
                         &full,
                         &r.branch(),
                         r.head.as_deref().unwrap_or(""),
-                        &s.owner,
+                        &author.login,
                     )?;
                     let n = p["number"]
                         .as_u64()
                         .filter(|n| *n > 0)
                         .ok_or_else(|| invalid("invalid existing bump PR"))?;
-                    let record = saved.as_mut().unwrap();
-                    record.pr = Some(n);
-                    journal.save(record).await?;
-                    false
+                    if p["state"] == "closed" && p["merged"] == false {
+                        true
+                    } else {
+                        let record = saved.as_mut().unwrap();
+                        record.pr = Some(n);
+                        journal.save(record).await?;
+                        false
+                    }
                 }
                 _ => return Err(invalid("ambiguous prior bump PR")),
             }
@@ -342,7 +367,7 @@ async fn run<G: Gh>(
         r
     };
     if r.report.is_none() {
-        let pr = prepare(gh, s, guard, &mut journal, &mut r, repo, release).await?;
+        let pr = prepare(author, s, guard, &mut journal, &mut r, repo, release).await?;
         let pinned_config;
         let release = if r.revision != configuration_revision {
             let text = super::file_contents(gh, &api, &r.base, "release.toml").await?;
@@ -357,6 +382,7 @@ async fn run<G: Gh>(
         };
         let operation = Operation {
             gh,
+            author: &author.login,
             s,
             bus,
             guard,
@@ -398,6 +424,7 @@ async fn run<G: Gh>(
 
 struct Operation<'a, G> {
     gh: &'a G,
+    author: &'a str,
     s: &'a Settings,
     bus: &'a Bus,
     guard: Guard<'a>,
@@ -439,7 +466,7 @@ impl<G: Gh> Operation<'_, G> {
             .ok_or_else(|| invalid("missing planned bump commit"))?;
         loop {
             let pull: Value = get(gh, &format!("{api}/pulls/{pr}"), 1 << 20).await?;
-            check_pull(&pull, full, &r.branch(), head, &s.owner)?;
+            check_pull(&pull, full, &r.branch(), head, self.author)?;
             if pull["merged"] == true {
                 let merged = sha(&pull["merge_commit_sha"])?.to_string();
                 let commit: Value =
@@ -484,9 +511,11 @@ impl<G: Gh> Operation<'_, G> {
             guard.check("requesting bump review").await?;
             bot_request::request(gh, s, bus, repo, pr, head)
                 .await
-                .map_err(|e| sanitize(e, "could not request the exact-head bot review"))?;
+                .map_err(crate::redacted_gh_error(
+                    "could not request the exact-head bot review",
+                ))?;
             let pull: Value = get(gh, &format!("{api}/pulls/{pr}"), 1 << 20).await?;
-            check_pull(&pull, full, &r.branch(), head, &s.owner)?;
+            check_pull(&pull, full, &r.branch(), head, self.author)?;
             if pull["merged"] == true {
                 continue;
             }
@@ -597,9 +626,9 @@ impl<G: Gh> Operation<'_, G> {
                     .await?;
                 gh.push_release_tag(full, &r.tag, &merged, &tip, release_guard)
                     .await
-                    .map_err(|e| {
-                        sanitize(e, "tag push failed; rerun gh bump to reconcile the ref")
-                    })?;
+                    .map_err(crate::redacted_gh_error(
+                        "tag push failed; rerun gh bump to reconcile the ref",
+                    ))?;
             }
             confirm_tag(gh, &refpath, &merged).await?;
             if !r.tagged {
@@ -639,13 +668,6 @@ impl<G: Gh> Operation<'_, G> {
     }
 }
 
-fn sanitize(e: Error, step: &'static str) -> Error {
-    if crate::guard::not_github(&e) {
-        e
-    } else {
-        crate::redacted_gh_error(step)(e)
-    }
-}
 pub(super) async fn wait(
     deadline: tokio::time::Instant,
     interval: Duration,
@@ -716,7 +738,7 @@ pub(super) fn check_pull(
 }
 
 async fn prepare<G: Gh>(
-    gh: &G,
+    author: &Author<'_, G>,
     s: &Settings,
     guard: Guard<'_>,
     journal: &mut Journal<'_>,
@@ -727,6 +749,7 @@ async fn prepare<G: Gh>(
     if let Some(pr) = r.pr {
         return Ok(pr);
     }
+    let gh = author.gh;
     let full = s.full(repo);
     let api = format!("repos/{full}");
     fresh(gh, &full, r, journal.bus, repo).await?;
@@ -742,7 +765,7 @@ async fn prepare<G: Gh>(
             "creating version-only tree",
         )
         .await?;
-        let identity = json!({"name":s.owner,"email":format!("{}@users.noreply.github.com",s.owner),"date":r.created});
+        let identity = json!({"name":author.login,"email":format!("{}@users.noreply.github.com",author.login),"date":r.created});
         let commit=write(gh,guard,"POST",&format!("{api}/git/commits"),json!({"message":format!("Release {}",r.next),"tree":sha(&tree["sha"])?,"parents":[r.base],"author":identity,"committer":identity}),"creating version-only commit").await?;
         r.head = Some(sha(&commit["sha"])?.to_string());
         journal.save(r).await?;
@@ -785,7 +808,7 @@ async fn prepare<G: Gh>(
         [one] => one.clone(),
         _ => return Err(invalid("ambiguous bump pull request")),
     };
-    check_pull(&pr, &full, &branch, head, &s.owner)?;
+    check_pull(&pr, &full, &branch, head, &author.login)?;
     let number = pr["number"]
         .as_u64()
         .filter(|n| *n > 0)

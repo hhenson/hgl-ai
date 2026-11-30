@@ -416,8 +416,9 @@ See the [workspace, lockfile and TOML key configuration](../release.toml).
 
 Execution takes a per-repository hub lease and records the version, base,
 configuration revision, PR head and publication progress under
-`HGL_BUILD/bump.<repo>`. The owner credential creates the version PR and
-requests bot review. The ordinary landing gate checks the exact version edits
+`HGL_BUILD/bump.<repo>`. The authenticated fleet account pushes the branch and opens
+the version PR. The owner requests bot review and the lander supplies the
+code-owner approval. The ordinary landing gate checks the exact version edits
 and file modes against main before granting tier 1. A verified landing and
 the owner's authenticated GitHub login authorise a create-only tag push.
 

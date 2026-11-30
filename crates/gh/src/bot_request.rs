@@ -73,14 +73,13 @@ pub async fn verify_owner<G: Gh>(gh: &G, s: &Settings) -> Result<()> {
     Ok(())
 }
 
-fn validate(s: &Settings, repo: &str, pr: u64, head: &str) -> Result<()> {
+fn validate<'a>(s: &'a Settings, repo: &str, pr: u64, head: &str) -> Result<&'a str> {
     hgl_ai_proto::check_head(head).map_err(|_| invalid("bot request needs a full commit SHA"))?;
-    if !s.repos.iter().any(|r| r == repo) || pr == 0 {
-        return Err(invalid(
-            "repository is not in the fleet or PR number is zero",
-        ));
-    }
-    Ok(())
+    s.repos
+        .iter()
+        .find(|r| pr != 0 && r.eq_ignore_ascii_case(repo))
+        .map(String::as_str)
+        .ok_or_else(|| invalid("repository is not in the fleet or PR number is zero"))
 }
 
 /// Queue an exact-head request for the owner worker before routing or parking a Ready.
@@ -92,7 +91,7 @@ pub(crate) async fn enqueue(
     pr: u64,
     head: &str,
 ) -> Result<()> {
-    validate(s, repo, pr, head)?;
+    let repo = validate(s, repo, pr, head)?;
     let intent = Intent {
         repo: repo.into(),
         pr,
@@ -123,7 +122,7 @@ pub async fn check<G: Gh>(
     pr: u64,
     head: &str,
 ) -> Result<Request> {
-    validate(s, repo, pr, head)?;
+    let repo = validate(s, repo, pr, head)?;
     let path = format!("repos/{}/issues/{pr}/comments?per_page=100", s.full(repo));
     let comments: Vec<Comment> = exec::get_list(gh, &path)
         .await?
@@ -179,7 +178,7 @@ pub async fn request<G: Gh>(
     pr: u64,
     head: &str,
 ) -> Result<Request> {
-    validate(s, repo, pr, head)?;
+    let repo = validate(s, repo, pr, head)?;
     check_hold(bus).await?;
     verify_owner(gh, s).await?;
     let lock = LandLock::acquire_named(

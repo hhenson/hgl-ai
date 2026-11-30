@@ -1,4 +1,9 @@
-use std::{fs::File, path::PathBuf};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+use tokio::io::AsyncReadExt;
 
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_gh::{
@@ -78,25 +83,32 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     };
     if !args.dry_run {
         let gh = owner_client().await?;
+        anyhow::ensure!(
+            cfg.github.token_file.is_some(),
+            "set github.token_file to the fleet author credential"
+        );
+        let fleet = configured_gh(&cfg, GhLaunch::Release)
+            .map_err(|_| anyhow::anyhow!("cannot load the fleet author credential"))?;
         let config = ctx.config_path()?;
         let binary = std::env::current_exe()?;
         let execution = bump::Execution {
             plan: options,
             interval: std::time::Duration::from_secs(30),
         };
-        let result = Box::pin(bump::execute(&gh, &settings, &bus, execution, async |pr, head| {
-            // Use the normal land command, including the owner's configured helper and
-            // its fixed gate. Child diagnostics may contain untrusted GitHub text.
-            let outcome = tokio::process::Command::new(&binary)
-                .arg("--config").arg(&config)
-                .args(["gh","land",&repo,&pr.to_string(),head,"--no-update","--timeout","2m","--interval","15s"])
-                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null()).kill_on_drop(true).status().await;
-            match outcome.ok().and_then(|s|s.code()) {
-                Some(0)=>Ok(true), Some(3)=>Ok(false),
-                _=>Err(Error::Invalid(format!("landing failed for {repo}#{pr} at {head}; inspect gh land and rerun gh bump"))),
-            }
-        })).await.map_err(lift)?;
+        let result = Box::pin(bump::execute(
+            &gh,
+            &fleet,
+            &settings,
+            &bus,
+            execution,
+            async |pr, head| {
+                land_bump(&binary, &config, &repo, pr, head)
+                    .await
+                    .map_err(|e| *e)
+            },
+        ))
+        .await
+        .map_err(lift)?;
         if ctx.json {
             println!("{}", serde_json::to_string(&result)?);
         } else {
@@ -115,6 +127,97 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         print!("{plan}");
     }
     Ok(EXIT_OK)
+}
+
+// Read only the bounded JSON result. gh land writes progress and external diagnostics to stderr.
+async fn land_bump(
+    binary: &Path,
+    config: &Path,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<bool, Box<Error>> {
+    let failure = || {
+        Error::Invalid(format!(
+            "could not run gh land for {repo}#{pr}; inspect the landing and rerun gh bump"
+        ))
+    };
+    let mut child = tokio::process::Command::new(binary)
+        .arg("--config")
+        .arg(config)
+        .arg("--json")
+        .args([
+            "gh",
+            "land",
+            repo,
+            &pr.to_string(),
+            head,
+            "--no-update",
+            "--timeout",
+            "2m",
+            "--interval",
+            "15s",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| failure())?;
+    const LIMIT: usize = 64 * 1024;
+    let mut body = Vec::new();
+    child
+        .stdout
+        .take()
+        .expect("piped")
+        .take(LIMIT as u64 + 1)
+        .read_to_end(&mut body)
+        .await
+        .map_err(|_| failure())?;
+    let code = child.wait().await.map_err(|_| failure())?.code();
+    landing_result(
+        code,
+        if body.len() <= LIMIT { &body } else { &[] },
+        repo,
+        pr,
+        head,
+    )
+}
+
+fn landing_result(
+    code: Option<i32>,
+    body: &[u8],
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<bool, Box<Error>> {
+    match code {
+        Some(0) => Ok(true),
+        Some(10) => Err(Error::Bus(BusError::Unreachable {
+            url: "configured hub".into(),
+            reason: "gh land lost contact with the hub; restore connectivity and rerun gh bump"
+                .into(),
+        })
+        .into()),
+        Some(3) => {
+            let result: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+            if result["outcome"] == "WAIT" && result["head"] == head {
+                return Ok(false);
+            }
+            let reason = result["line"]
+                .as_str()
+                .map(hgl_ai_gh::land::status_line)
+                .filter(|line| !line.trim().is_empty())
+                .unwrap_or_else(|| "inspect gh land for the gate decision".into());
+            Err(Error::LandingStopped(format!(
+                "landing stopped for {repo}#{pr} at {head}: {reason}; resolve the gate and rerun gh bump"
+            )).into())
+        }
+        _ => Err(Error::Invalid(format!(
+            "gh land failed for {repo}#{pr} at {head}; inspect the landing and rerun gh bump"
+        ))
+        .into()),
+    }
 }
 
 pub(super) async fn import(ctx: &Ctx, args: ImportArgs) -> anyhow::Result<i32> {
@@ -153,7 +256,7 @@ pub(super) async fn import(ctx: &Ctx, args: ImportArgs) -> anyhow::Result<i32> {
 /// before taking the execution lease and again immediately before publishing a tag.
 async fn owner_client() -> anyhow::Result<GhCli> {
     let mut gh = GhCli {
-        launch: GhLaunch::ReleaseOwner,
+        launch: GhLaunch::Release,
         ..Default::default()
     };
     let result = gh
@@ -175,4 +278,38 @@ async fn owner_client() -> anyhow::Result<GhCli> {
     );
     gh.token = Some(token.into());
     Ok(gh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn delegated_landing_only_retries_exact_head_wait_and_preserves_hub_exit() {
+        let head = "a".repeat(40);
+        let run = |outcome: &str, sha: &str| {
+            let body = serde_json::json!({"outcome":outcome, "head":sha, "line":"review refused\nghp_abcdefghijklmnopqrstuvwxyz0123456789"});
+            landing_result(Some(3), body.to_string().as_bytes(), "test", 7, &head)
+        };
+        assert!(matches!(run("WAIT", &head), Ok(false)));
+        for (kind, sha) in [
+            ("BLOCKED", head.as_str()),
+            ("HOLD", &head),
+            ("PARTIAL", &head),
+            ("WAIT", "stale"),
+        ] {
+            let Error::LandingStopped(reason) = *run(kind, sha).unwrap_err() else {
+                panic!("expected terminal gate");
+            };
+            assert!(reason.contains("review refused"));
+            assert!(!reason.contains('\n') && !reason.contains("ghp_"));
+        }
+        assert!(matches!(
+            *landing_result(Some(10), b"", "test", 7, &head).unwrap_err(),
+            Error::Bus(BusError::Unreachable { .. })
+        ));
+        assert!(matches!(
+            *landing_result(Some(3), b"untrusted output", "test", 7, &head).unwrap_err(),
+            Error::LandingStopped(_)
+        ));
+    }
 }

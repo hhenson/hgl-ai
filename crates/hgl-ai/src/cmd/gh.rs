@@ -507,7 +507,9 @@ pub(crate) fn gate_builds(
 pub(crate) fn lift(e: hgl_ai_gh::Error) -> anyhow::Error {
     match e {
         hgl_ai_gh::Error::Bus(b) => b.into(),
-        hgl_ai_gh::Error::Locked(m) | hgl_ai_gh::Error::LeaseLost(m) => NotReady(m).into(),
+        hgl_ai_gh::Error::Locked(m)
+        | hgl_ai_gh::Error::LeaseLost(m)
+        | hgl_ai_gh::Error::LandingStopped(m) => NotReady(m).into(),
         e @ hgl_ai_gh::Error::Held { .. } => NotReady(e.to_string()).into(),
         other => other.into(),
     }

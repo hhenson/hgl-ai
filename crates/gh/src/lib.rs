@@ -72,6 +72,9 @@ pub enum Error {
     /// Another landing holds the repository's landing lock: try again later.
     #[error("{0}")]
     Locked(String),
+    /// A delegated landing stopped at its gate (CLI exit 3).
+    #[error("{0}")]
+    LandingStopped(String),
     /// The landing lock expired or was taken while held; the landing stopped.
     #[error("{0}")]
     LeaseLost(String),
@@ -116,6 +119,7 @@ pub(crate) fn invalid(msg: impl Into<String>) -> Error {
 // Keep quota and authentication failures actionable without publishing raw diagnostics.
 pub(crate) fn redacted_gh_error(context: &'static str) -> impl FnOnce(Error) -> Error {
     move |error| match error {
+        e if guard::not_github(&e) || matches!(e, Error::Locked(_)) => e,
         Error::RateLimited(_) => Error::RateLimited(context.into()),
         Error::Auth(_) => Error::Auth(context.into()),
         _ => invalid(context),

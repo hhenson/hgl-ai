@@ -355,3 +355,44 @@ async fn execution_rejects_foreign_login_and_pull_identity_without_echoing_diagn
         *pr.pointer_mut(pointer).unwrap() = old;
     }
 }
+
+#[tokio::test]
+async fn release_reads_and_writes_preserve_guard_and_hub_failures() {
+    use crate::{Error, exec::Output, guard::Guard};
+    struct Stopped(fn() -> Error);
+    impl Gh for Stopped {
+        async fn exec(&self, _: Vec<String>, _: Option<Vec<u8>>) -> Result<Output> {
+            Err(self.0())
+        }
+    }
+    let errors: [fn() -> Error; 3] = [
+        || Error::Held {
+            until: "later".into(),
+            before: "release".into(),
+        },
+        || Error::LeaseLost("release lease lost".into()),
+        || {
+            hgl_ai_bus::BusError::Unreachable {
+                url: "hub".into(),
+                reason: "offline".into(),
+            }
+            .into()
+        },
+    ];
+    for make_error in errors {
+        let gh = Stopped(make_error);
+        let guard = Guard::new(None, None);
+        let expected = std::mem::discriminant(&make_error());
+        for error in [
+            get::<_, serde_json::Value>(&gh, "user", 1024)
+                .await
+                .unwrap_err(),
+            execute::lookup(&gh, "ref").await.unwrap_err(),
+            execute::write(&gh, guard, "POST", "ref", json!({}), "write")
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(std::mem::discriminant(&error), expected);
+        }
+    }
+}

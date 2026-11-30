@@ -159,8 +159,8 @@ fn read_args(path: &str, include_headers: bool) -> Vec<String> {
 #[derive(Debug, Clone, Copy)]
 pub enum GhLaunch {
     Operator,
-    /// Owner release operations always address the same host as the credential lookup.
-    ReleaseOwner,
+    /// Release operations address the same host as their authenticated identity checks.
+    Release,
     Unattended,
 }
 
@@ -171,7 +171,7 @@ impl GhLaunch {
         has_probe_credential: impl FnOnce() -> bool,
     ) -> Result<std::process::Command> {
         match self {
-            Self::Operator | Self::ReleaseOwner => {
+            Self::Operator | Self::Release => {
                 let mut cmd = std::process::Command::new(program);
                 cmd.stdin(Stdio::null());
                 Ok(cmd)
@@ -312,7 +312,7 @@ impl Gh for GhCli {
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
         let shown = args.join(" ");
         let mut cmd = self.command()?;
-        if matches!(self.launch, GhLaunch::ReleaseOwner)
+        if matches!(self.launch, GhLaunch::Release)
             && args.first().is_some_and(|a| a == "api")
             && !args.iter().any(|a| a == "--hostname")
         {
