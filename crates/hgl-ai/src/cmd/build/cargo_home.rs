@@ -74,18 +74,24 @@ fn rebase_source_paths(data: &[u8], base: Option<&Path>) -> Option<Vec<u8>> {
     let mut config: toml::Table = std::str::from_utf8(data).ok()?.parse().ok()?;
     let sources = config.get_mut("source")?.as_table_mut()?;
     let mut changed = false;
-    for source in sources.values_mut().filter_map(toml::Value::as_table_mut) {
+    for source in sources
+        .iter_mut()
+        .filter_map(|(_, value)| value.as_table_mut())
+    {
         for setting in ["directory", "local-registry"] {
             if let Some(toml::Value::String(path)) = source.get_mut(setting)
-                && Path::new(path).is_relative()
-                && let Some(absolute) = base.join(&*path).to_str()
+                && Path::new(path.as_str()).is_relative()
+                && let Some(absolute) = base.join(path.as_str()).to_str()
             {
                 *path = absolute.to_owned();
                 changed = true;
             }
         }
     }
-    changed.then(|| toml::to_string(&config).ok().map(String::into_bytes))?
+    if changed {
+        return toml::to_string(&config).ok().map(String::into_bytes);
+    }
+    None
 }
 
 fn copy_cache(source: &Path, dest: &Path) -> io::Result<()> {
