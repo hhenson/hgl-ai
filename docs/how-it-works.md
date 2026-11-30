@@ -169,8 +169,8 @@ already had two reviewed commits, has no eligible or free reviewer, or gets
 findings after an earlier sendback. Work sent back twice for the same finding
 moves up a task class, to a stronger seat.
 
-For `hgl-ai`, the controller can also review three to five small pull requests as
-one batch. More: [gates](roles.md#2-gates).
+For `hgl-ai`, the controller can also batch three to five tier 2 pull requests
+for one review by an independent reviewer. More: [gates](roles.md#2-gates).
 
 ## Builders and the gate
 
@@ -196,11 +196,14 @@ the repository:
 - the local build verdicts (for `hgl-ai`, macOS).
 
 Landings happen one at a time per repository under a hub lock. Each step is
-recorded, so an interrupted landing can be finished by running it again. A
-**landing train** stacks approved `hgl-ai` pull requests; running it from
-`gh land` automatically is planned (#231). The coordinator landing on its own is
-planned (#123). A merge queue that builds batches on every platform is proposed,
-with no issue yet ([build.md §3](build.md#3-the-merge-queue)).
+recorded, so an interrupted landing can be finished by running it again.
+
+A **landing train** (`hgl-ai gh train`) stacks approved `hgl-ai` pull requests in
+Ready order and lands the front one through `gh land`. It is switched on per
+repository. Today someone, normally the controller, runs each pass. Having the
+coordinator run the train and land on its own is planned (#231, #123). A merge
+queue that builds batches on every platform is proposed, with no issue yet
+([build.md §3](build.md#3-the-merge-queue)).
 
 More: [builds](build.md).
 
@@ -281,7 +284,7 @@ Limits to know:
 | Holder | Holds |
 | --- | --- |
 | Owner | Own GitHub sign-in, console passkeys, rule-writing keys. |
-| Server user (hub, coordinator, console, Slack) | Hub admin key, coordinator's GitHub token, sign-in, Slack and notification secrets. |
+| Server user (hub, coordinator, console, Slack) | Hub keys: admin, coordinator, console, viewer (also given to the signed-in console page) and Slack. The coordinator's GitHub token. Sign-in, Slack and notification secrets. |
 | Seat user | Bot GitHub sign-in, agent CLI sign-ins, a `seat` hub key. |
 | Builder user | A `builder` hub key. No agent sign-ins. |
 | Lander user | Bot token, the owner's merge token, a `seat` hub key. |

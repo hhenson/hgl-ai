@@ -133,6 +133,10 @@ on the logged-in user's screen (#404).
 
 ### 4. Seats
 
+On a multi-user Mac, run `seat` and `agent` commands in the seat account's shell,
+not your own ([how to open it](install-profiles.md#macos-seat-host-and-builder)).
+Your own login has a different `config.toml`, or none.
+
 ```sh
 hgl-ai seat add controller --role controller --runtime codex --tier frontier --effort high --headless
 hgl-ai seat add w1 --role implementor --runtime codex --tier frontier --effort high
@@ -151,8 +155,22 @@ hgl-ai seat add r1 --role reviewer --runtime claude --tier frontier --effort xhi
 
 ### 5. Point it at your repositories
 
-Set `[github] owner` and `repos` in `config.toml` on the hub's server user and on
-each client. The defaults name this fleet. See [configuration](design.md#3-configuration).
+Set `[github] owner` and `repos` in `config.toml` for the hub's server user and
+for each client. On a multi-user Mac, each service account has its own file. The
+defaults name this fleet. See [configuration](design.md#3-configuration).
+
+Services read the file when they start, so restart them after editing it:
+
+| Where | Restart |
+| --- | --- |
+| Hub, Linux | `sudo systemctl restart hgl-ai-coord.service`, and `hgl-ai-console` and `hgl-ai-slack` if installed |
+| Hub, Mac | `sudo launchctl kickstart -k system/io.github.hhenson.hgl-ai.coord`, and `.console` and `.slack` if installed |
+| Client, Linux | Rerun `hgl-ai client install` |
+| Client, Mac | `sudo launchctl kickstart -k system/io.github.hhenson.hgl-ai.bridge`, and `.builder` if installed |
+
+On a Mac, `kickstart -k` stops running turns and builds, so pick a quiet moment.
+A `--same-user` hub uses user services instead
+([solo](install.md#solo)).
 
 Import each repository's build recipe on the hub. Only the hub's admin may do it:
 
@@ -169,7 +187,8 @@ Run it as the server user with the admin hub credential
 hgl-ai doctor
 ```
 
-Run it on every host. See [doctor](#doctor).
+Run it on every host. On a multi-user Mac, run it in the seat account's and the
+builder account's shells. See [doctor](#doctor).
 
 ### Optional parts
 
