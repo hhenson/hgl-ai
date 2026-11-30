@@ -1,0 +1,53 @@
+platforms = ["linux/amd64"]
+base = "docker.io/library/ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db"
+# Default first (hgl-ai), then the toolchains selected by downstream repositories.
+rust = ["1.98.1", "1.100.0"]
+hgl_ai = "2026.11.2"
+nats = "2.15.3"
+claude = "2.1.332"
+codex = "0.172.0"
+agy = "1.5.20"
+
+[apt]
+bubblewrap = "0.11.1-1ubuntu0.3"
+build-essential = "12.12ubuntu2.26.04.2"
+ca-certificates = "20260816ubuntu0.26.04.2"
+clang = "1:21.1.6-71"
+cmake = "4.2.3-2ubuntu2"
+curl = "8.18.0-1ubuntu2.8"
+"g++-15" = "15.2.0-16ubuntu1"
+gh = "2.46.0-4"
+git = "1:2.53.0-1ubuntu1.1"
+iproute2 = "6.19.0-1ubuntu1.1"
+libarrow-dev = "23.0.1-9"
+libarrow-acero-dev = "23.0.1-9"
+libcap2-bin = "1:2.75-10ubuntu2"
+libparquet-dev = "23.0.1-9"
+libssl-dev = "3.5.5-1ubuntu3.7"
+netcat-openbsd = "1.234-1"
+ninja-build = "1.13.2-1"
+nodejs = "22.22.1+dfsg+~cs22.19.15-1ubuntu1"
+npm = "9.2.0~ds3-1"
+pkg-config = "2.5.1-4"
+procps = "2:4.0.4-9ubuntu1"
+python3 = "3.14.3-0ubuntu2"
+ripgrep = "15.1.0-1ubuntu1"
+rustup = "1.27.1-8"
+socat = "1.8.1.1-1ubuntu0.1"
+strace = "6.19+ds-0ubuntu5"
+tini = "0.19.0-6"
+util-linux = "2.41.3-3ubuntu2.2"
+
+[build_apt]
+file = "1:5.46-5build2"
+musl-tools = "1.2.5-3build1"
+
+[assets.amd64]
+nats_sha256 = "32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797"
+agy_url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-x64/cli_linux_x64.tar.gz"
+agy_sha512 = "18f3e9fde2aa605762b1b0950915fa6675ec19c2fbc207119ef20b1e8ff02ff6a85e5c7b90e3db44004127dc32bd0b5da717284624d339b7c559a143a30f2f4c"
+
+[assets.arm64]
+nats_sha256 = "4a2088b3ec7103bf79d6484f55e80ab5d10204811d9ae6f7a33e8544d98dd45d"
+agy_url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-arm/cli_linux_arm64.tar.gz"
+agy_sha512 = "03b1ead36217ab57eb10ab7ddeb2957133da12011b8b579786419a35c51a94757a66240af2cbd0e6de20a29020f9c8447d46baf8e812330f3f351e247f3755df"

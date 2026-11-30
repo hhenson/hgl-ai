@@ -7,7 +7,7 @@ use std::time::Duration;
 use hgl_ai_bridge::{Bridge, Deps, IssueTitle, Options, RunState, Statvfs};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::Config;
-use hgl_ai_gh::exec::{self, Gh, GhCli};
+use hgl_ai_gh::exec::{self, Gh, GhCli, GhLaunch};
 use hgl_ai_proto::Seat;
 use hgl_ai_tree::{Git, Trees};
 use tokio::sync::watch;
@@ -38,6 +38,9 @@ struct RunArgs {
     /// Time to let running turns finish after SIGHUP (defaults to the turn timeout).
     #[arg(long, value_name = "DURATION", value_parser = handover_timeout)]
     handover_timeout: Option<Duration>,
+    /// Record the installed macOS bridge's sign-in checks for doctor.
+    #[arg(long, hide = true)]
+    record_sign_in: bool,
     /// Wait for systemd's readiness handshake when started as its managed unit.
     #[arg(long, hide = true)]
     systemd_notify: bool,
@@ -105,7 +108,7 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
     let bus = Bus::connect(&cfg).await?;
     let trees = Trees::new(&cfg, Git::default())?;
     let deps = Deps {
-        closed: Arc::new(super::tree::GhClosed::new(&cfg)),
+        closed: Arc::new(super::tree::GhClosed::new(&cfg, GhLaunch::Unattended)),
         title: Arc::new(GhTitle::new(&cfg)),
         disk: Arc::new(Statvfs),
     };
@@ -120,6 +123,13 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
         bridge.run_screen(screen, controller, rx).await?;
     } else {
         let control = control.expect("seat bridge signals");
+        if a.record_sign_in {
+            let sys = super::server::real_system(ctx)?;
+            let seats = bridge.select(&a.seats)?;
+            if let Err(e) = hgl_ai_install::doctor::record_bridge_sign_in(&sys, &seats) {
+                tracing::warn!(error = %e, "cannot record bridge sign-in for doctor");
+            }
+        }
         if let Some(socket) = notify_socket {
             let empty = bridge.select(&a.seats)?.is_empty();
             // The manager can hand over only after the replacement has a hub

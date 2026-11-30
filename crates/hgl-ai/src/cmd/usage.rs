@@ -14,7 +14,7 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
-    /// Read this host's signed-in CLIs (slash commands only, no model turn) and publish one
+    /// Read this host's configured seat runtimes (slash commands only, no model turn) and publish one
     /// record per login.
     Collect {
         /// Only this runtime (repeatable): claude, codex or agy.
@@ -49,7 +49,24 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
 
 async fn collect(ctx: &Ctx, runtimes: &[Runtime], dry_run: bool) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
-    let got = hgl_ai_usage::collect(&Sources::from_env(), runtimes, &cfg.host).await;
+    let selected: Vec<_> = Runtime::ALL
+        .iter()
+        .copied()
+        .filter(|rt| {
+            (cfg.seat_uses_runtime(*rt)
+                || (*rt == Runtime::Claude
+                    && cfg
+                        .screen
+                        .as_ref()
+                        .is_some_and(|s| s.bindings.iter().any(|b| b.runtime == *rt))))
+                && (runtimes.is_empty() || runtimes.contains(rt))
+        })
+        .collect();
+    if selected.is_empty() {
+        eprintln!("no configured seat uses the requested runtimes");
+        return Ok(EXIT_OK);
+    }
+    let got = hgl_ai_usage::collect(&Sources::from_env(), &selected, &cfg.host).await;
     if dry_run {
         for c in &got {
             match c {

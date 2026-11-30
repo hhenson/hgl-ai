@@ -282,3 +282,59 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 The landing scripts, the desk's regression sets (now recipe steps), the three platform gate
 scripts and the hand-run three-machine landing. The controller still judges and approves;
 the merge queue does the merging.
+
+## Linux role images
+
+Run `python3 containers/build.py all` from a Linux checkout with rootless
+Podman and Python 3.11 or newer. Use `builder` or `seats` in place of `all`
+to build one role and its toolchain. The command prints the local tag and
+OCI manifest digest for each image. It checks the installed versions offline
+as the role user on a read-only root, including a deliberately wrong NATS pin.
+
+`containers/versions.toml` lists supported native platforms, the Ubuntu
+base digest, package versions, Rust toolchains and CLI pins. The static
+`hgl-ai` binary is built from this checkout with Cargo.lock. Update its
+version in the image lock when the workspace version changes.
+
+The recipes accept `HGL_SDK_HGRAPH` and `HGL_SDK_HGRAPH_DEPS` at runtime.
+A supplied conda prefix must appear at its original build path. SDK placement
+and registry selection remain open on [#384](https://github.com/hhenson/hgl-ai/issues/384).
+
+### Linux Podman builder
+
+The opt-in builder uses the rootless Podman store of `hgl_build`. Supply a
+builder image from this revision (build it as that user or publish it to a
+registry), its **manifest digest**, a hub address reachable from the container,
+and a labelled builder-role NKey. The installer derives `<host>-podman` from
+the existing native label. Review and apply the one owner script on the host:
+
+```sh
+hgl-ai client install --builder-runtime podman --host "$native_label" \
+  --hub "$hub_url" --token-file "$builder_credential" \
+  --builder-image "$builder_image_at_digest" --print-root-steps > install-builder.sh
+sudo sh install-builder.sh
+```
+
+The script provisions the role account, subordinate IDs and linger, installs
+the user Quadlet, and starts its service. Rerun it for a credential or digest
+change. The native builder continues serving. The credential volume is private
+and read-only in the service. Checkout, recipe commands, cache operations and
+artifact reads run as UID 1000. The separate log volume holds the daemon's
+flock, host ID and results. JetStream still grants the lease for the label.
+
+Run `hgl-ai doctor --builder-runtime podman` as `hgl_build` with its user
+manager environment. From a client, compare the same pushed commit and imported
+recipe revision on each explicit label:
+
+```sh
+for label in "$native_label" "$native_label-podman"; do
+  hgl-ai --json build run "$repo" --platform linux --head "$head" \
+    --builder "$label" --recipe-rev "$revision" --steps "$steps"
+done
+```
+
+Compare the head, recipe revision, overall status and per-step statuses. The
+container lane is excluded from automatic builder selection during comparison.
+The image test runs a passing and a failing head through both executor paths
+on a private JetStream and checks a recipe step's credential access. The
+production comparison uses the deployed labels and the fleet's recipes.

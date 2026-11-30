@@ -149,7 +149,7 @@ impl Hub {
         c.wait_with_output().unwrap()
     }
 
-    fn install_landing_gh(&self, script: &str) {
+    fn install_configured_gh(&self, script: &str) {
         use std::os::unix::fs::PermissionsExt;
         let mut cfg = hgl_ai_config::Config::load(&self.config).unwrap();
         let token = self.dir.0.join("test-token");
@@ -707,6 +707,23 @@ fn usage_collect_show_label() {
         return;
     };
     ok(&hub.run(&["init"]));
+    let empty = hub.run(&["usage", "collect", "--dry-run"]);
+    assert!(empty.status.success() && empty.stdout.is_empty());
+    ok(&hub.run(&[
+        "seat",
+        "add",
+        "w1",
+        "--role",
+        "implementor",
+        "--runtime",
+        "codex",
+        "--tier",
+        "frontier",
+        "--fallback",
+        "agy:gemini:frontier",
+        "--fallback",
+        "claude:claude:frontier",
+    ]));
     let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("../usage/fixtures");
     let root = hub.dir.0.join("sources");
     let bin = root.join("bin");
@@ -716,7 +733,7 @@ fn usage_collect_show_label() {
         std::fs::write(
             &p,
             format!(
-                "#!/bin/sh\ncase \"$1 $2\" in\n  'auth status') cat '{}' ;;\n  '-p /usage') cat '{}' ;;\n  *) exit 2 ;;\nesac\n",
+                "#!/bin/sh\ncase \"$1 $2\" in\n  'models ') echo fixture-model ;;\n  'auth status') cat '{}' ;;\n  '-p /usage') cat '{}' ;;\n  *) exit 2 ;;\nesac\n",
                 fx.join(auth).display(),
                 fx.join(usage).display()
             ),
@@ -726,7 +743,7 @@ fn usage_collect_show_label() {
         p
     };
     let claude = cli("claude", "claude-auth.json", "claude-usage.txt");
-    let agy = cli("agy", "claude-auth.json", "agy-usage.txt");
+    let agy = cli("agy", "claude-auth.json", "agy-usage.json");
     let codex = root.join("codex");
     std::fs::create_dir_all(codex.join("sessions/2026/11/27")).unwrap();
     std::fs::copy(
@@ -739,11 +756,24 @@ fn usage_collect_show_label() {
         codex.join("sessions/2026/11/27/rollout-2026-11-27T21-00-34-a.jsonl"),
     )
     .unwrap();
-    let agy_home = root.join("agy");
+    std::fs::create_dir_all(root.join(".claude")).unwrap();
+    std::fs::write(
+        root.join(".claude/.credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"fixture"}}"#,
+    )
+    .unwrap();
+    let agy_home = root.join(".gemini/antigravity-cli");
     std::fs::create_dir_all(agy_home.join("log")).unwrap();
+    let credential = agy_home.join("antigravity-oauth-token");
+    std::fs::write(&credential, "fixture").unwrap();
     std::fs::copy(fx.join("agy-cli.log"), agy_home.join("log/cli-1.log")).unwrap();
     let run = |args: &[&str]| {
         hub.cmd(args)
+            .env("HOME", &root)
+            .env_remove("GEMINI_API_KEY")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env("BROWSER", "unexpected")
+            .env("GH_BROWSER", "unexpected")
             .env("HGL_AI_USAGE_CLAUDE", &claude)
             .env("HGL_AI_USAGE_AGY", &agy)
             .env("CODEX_HOME", &codex)
@@ -817,6 +847,38 @@ fn usage_collect_show_label() {
     assert!(!json.contains("someone@example.com"));
     ok(&hub.run(&["usage", "label", account, ""]));
     assert!(!ok(&hub.run(&["usage", "show"])).contains("team-gpt"));
+    // A previous turn left a sign-in log. The current credential has expired.
+    let marker = root.join("browser-opened");
+    std::fs::write(&agy, format!(r#"#!/bin/sh
+if [ "$BROWSER:$GH_BROWSER" != /usr/bin/false:/usr/bin/false ] || [ ! -p /dev/stdin ] || read -r line; then touch '{}'; exit 1; fi
+case "$*" in
+  models) echo 'private diagnostic' >&2; exit 1 ;;
+  '-p /usage --output-format json')
+    touch '{}'
+    echo '{{"status":"ERROR","error":"authentication failed or timed out","response":"private callback URL"}}'
+    echo 'private diagnostic' >&2
+    exit 1 ;;
+  *) touch '{}'; exit 1 ;;
+esac
+"#, marker.display(), marker.display(), marker.display())).unwrap();
+    let signed_out = run(&["usage", "collect", "--runtime", "agy", "--dry-run"]);
+    assert!(signed_out.status.success() && signed_out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(signed_out.stderr).unwrap().trim(),
+        "agy skipped: not signed in"
+    );
+    assert!(!marker.exists());
+    // A previous sign-in log survives logout. Missing credentials must skip the
+    // CLI itself, even when a buggy executable ignores browser settings.
+    std::fs::remove_file(&credential).unwrap();
+    std::fs::write(&agy, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    let missing = run(&["usage", "collect", "--runtime", "agy", "--dry-run"]);
+    assert!(missing.status.success() && missing.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(missing.stderr).unwrap().trim(),
+        "agy skipped: not signed in"
+    );
+    assert!(!marker.exists());
     let bad = hub.run(&["usage", "label", "nothex", "x"]);
     assert_eq!(bad.status.code(), Some(1), "{}", err(&bad));
 }
@@ -1163,7 +1225,7 @@ async fn terminated_landing_helper_releases_its_lease_before_exit() {
     cfg.save(&hub.config).unwrap();
     // A slow GitHub read gives the helper work in flight under the lock. The stub
     // also exits if a hard kill reparents it.
-    hub.install_landing_gh(
+    hub.install_configured_gh(
         r#"#!/bin/sh
 [ "$1" = auth ] && exit 0
 parent=$PPID
@@ -1257,6 +1319,57 @@ while kill -0 "$parent" 2>/dev/null; do /bin/sleep 0.1; done
     }
 }
 
+#[cfg(feature = "integration-tests")]
+#[test]
+fn bot_run_uses_the_owners_keyring_login() {
+    let Some(hub) = Hub::start("bot-keyring") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let dir = &hub.dir.0;
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.github.owner = "operator".into();
+    cfg.github.repos = vec!["alpha".into()];
+    cfg.save(&hub.config).unwrap();
+    std::fs::write(
+        dir.join("hosts.yml"),
+        "github.com:\n  user: operator\n  users:\n    operator: {}\n",
+    )
+    .unwrap();
+
+    let pull = include_str!("../../gh/tests/fixtures/pr-open.json");
+    std::fs::write(dir.join("pull.json"), pull).unwrap();
+    let pr: serde_json::Value = serde_json::from_str(pull).unwrap();
+    let head = pr["head"]["sha"].as_str().unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    let table = format!("# read {now}\nalpha\t7\t{head}\topen\tnone\t0\tpending\t{now}\n");
+    ok(&hub.run_stdin(&["state", "put", "prs", "-"], &table));
+    hub.install_configured_gh(
+        r#"#!/bin/sh
+test -z "$GH_TOKEN" || exit 1
+case "$*" in
+    'api user') echo '{"login":"operator"}' ;;
+    'api --include repos/operator/alpha/issues/7/comments?per_page=100') echo '[]' ;;
+    'api --include repos/operator/alpha/pulls/7/reviews?per_page=100') echo '[]' ;;
+    'api repos/operator/alpha/pulls/7') exec /bin/cat "$GH_CONFIG_DIR/pull.json" ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    let output = hub
+        .cmd(&["gh", "bot", "run", "--once", "--dry-run"])
+        .env("PATH", dir)
+        .env("GH_CONFIG_DIR", dir)
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok(&output).trim(),
+        format!("would request bot review of alpha#7 at {head}")
+    );
+}
+
 /// Enter gate::fill in the real binary. The PR head changes after the gate reads
 /// main, so the tier check must return WAIT and release the acquired lease.
 #[tokio::test]
@@ -1282,7 +1395,7 @@ async fn landing_commands_reach_the_gate_on_the_default_stack() {
         serde_json::json!({"object":{"sha":main}}).to_string(),
     )
     .unwrap();
-    hub.install_landing_gh(
+    hub.install_configured_gh(
         r#"#!/bin/sh
 cd "${0%/*}" || exit 1
 case "$*" in

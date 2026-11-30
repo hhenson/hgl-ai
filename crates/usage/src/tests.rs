@@ -25,7 +25,7 @@ fn fake_cli(dir: &Path, name: &str, auth: Option<&str>, usage: &str) -> PathBuf 
     std::fs::write(
         &p,
         format!(
-            "#!/bin/sh\ncase \"$1 $2\" in\n  'auth status') {auth} ;;\n  '-p /usage') cat '{}' ;;\n  *) echo \"unexpected: $*\" >&2; exit 2 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$1 $2\" in\n  'models ') echo fixture-model ;;\n  'auth status') {auth} ;;\n  '-p /usage') cat '{}' ;;\n  *) echo \"unexpected: $*\" >&2; exit 2 ;;\nesac\n",
             fixture(usage).display()
         ),
     )
@@ -55,9 +55,24 @@ fn sources(dir: &Path) -> Sources {
         agy_home.join("log/cli-20261127_214126.log"),
     )
     .unwrap();
+    std::fs::create_dir_all(dir.join(".claude")).unwrap();
+    std::fs::write(
+        dir.join(".claude/.credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"fixture"}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".gemini/antigravity-cli")).unwrap();
+    std::fs::write(
+        dir.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+        "fixture",
+    )
+    .unwrap();
     Sources {
+        credentials: auth::ProbeCredentials::new(Some(dir), |k| {
+            (k == "CODEX_HOME").then(|| codex.clone().into_os_string())
+        }),
         claude: fake_cli(dir, "claude", Some("claude-auth.json"), "claude-usage.txt"),
-        agy: fake_cli(dir, "agy", None, "agy-usage.txt"),
+        agy: fake_cli(dir, "agy", None, "agy-usage.json"),
         codex_home: Some(codex),
         agy_home: Some(agy_home),
         timeout: Duration::from_secs(30),
@@ -157,7 +172,7 @@ async fn a_failing_source_skips_its_runtime_only() {
     assert_eq!(only.len(), 1);
     std::fs::remove_file(dir.path().join("codex/auth.json")).unwrap();
     match &collect(&src, &[Runtime::Codex], "build-1").await[0] {
-        Collected::Skipped { why, .. } => assert!(why.contains("auth.json"), "{why}"),
+        Collected::Skipped { why, .. } => assert_eq!(why, "not signed in"),
         other => panic!("{other:?}"),
     }
 }

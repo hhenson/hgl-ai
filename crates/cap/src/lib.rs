@@ -521,6 +521,7 @@ pub struct CapCommand {
     stderr: Option<Stdio>,
     slice: Option<String>,
     group: bool,
+    session: bool,
 }
 
 impl CapCommand {
@@ -541,6 +542,7 @@ impl CapCommand {
             stderr: None,
             slice: None,
             group: false,
+            session: false,
         }
     }
 
@@ -555,6 +557,14 @@ impl CapCommand {
     /// Start the command as the leader of a new process group; the tree's signals also go
     /// to the group.
     pub fn process_group(mut self) -> CapCommand {
+        self.group = true;
+        self
+    }
+
+    /// Detach an unattended command from the controlling terminal while retaining
+    /// process-group cleanup. Apply this to the actual cap child for both methods.
+    pub fn new_session(mut self) -> Self {
+        self.session = true;
         self.group = true;
         self
     }
@@ -657,7 +667,17 @@ impl CapCommand {
             // The tree's own caps join the turn's slice.
             cmd.env(SLICE_ENV, s);
         }
-        if self.group {
+        if self.session {
+            // SAFETY: setsid is async-signal-safe and called only in the child.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        } else if self.group {
             cmd.process_group(0);
         }
         if let Some(d) = &self.cwd {
