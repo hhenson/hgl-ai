@@ -316,6 +316,11 @@ pub fn render_authorization(reg: &Registry) -> String {
             )),
         }
     }
+    if let Some(probe) = &reg.probe {
+        s.push_str(&format!(
+            "    {{ nkey: \"{probe}\", permissions: {{ publish: {{ deny: [\">\"] }}, subscribe: {{ deny: [\">\"] }} }} }}  # reload probe (no rights)\n"
+        ));
+    }
     s.push_str("  ]\n}\n");
     s
 }

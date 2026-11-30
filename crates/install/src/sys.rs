@@ -11,6 +11,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::env::Env;
+pub use hgl_ai_cap::procs::Identity;
 
 /// What a command reads on its standard input.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -209,7 +210,20 @@ pub trait System {
     }
     /// Run a command that changes nothing (status, version, listing).
     fn query(&self, cmd: &Cmd) -> io::Result<Output>;
+    /// Send `sig` to the process at `pid` if `accept` takes its identity, through a
+    /// handle bound to that one process: a process that gets the pid in between gets
+    /// nothing (hgl-ai#407). `None` checks only. `false` when the process is gone, not
+    /// readable here, refused, or exits first.
+    fn signal_checked(
+        &self,
+        pid: u32,
+        sig: Option<libc::c_int>,
+        accept: &dyn Fn(&Identity) -> bool,
+    ) -> bool;
     fn port_open(&self, host: &str, port: u16) -> bool;
+    /// Whether the hub at `url` accepts the NKey `seed` within a few seconds: the reload
+    /// probe of `server user add`, whose key only the newly written `nats.conf` holds.
+    fn hub_serves(&self, url: &str, seed: &str) -> bool;
 
     /// Write atomically with `mode`, creating parent directories.
     fn write(&self, p: &Path, data: &[u8], mode: u32) -> io::Result<()>;
@@ -289,6 +303,20 @@ impl System for RealSystem {
     fn query(&self, cmd: &Cmd) -> io::Result<Output> {
         exec(cmd)
     }
+    fn signal_checked(
+        &self,
+        pid: u32,
+        sig: Option<libc::c_int>,
+        accept: &dyn Fn(&Identity) -> bool,
+    ) -> bool {
+        let Ok(p) = hgl_ai_cap::procs::Process::open(pid) else {
+            return false;
+        };
+        if !p.identity().is_ok_and(|id| accept(&id)) {
+            return false;
+        }
+        sig.is_none_or(|s| p.signal(s).is_ok())
+    }
     fn port_open(&self, host: &str, port: u16) -> bool {
         use std::net::{TcpStream, ToSocketAddrs};
         let Ok(addrs) = (host, port).to_socket_addrs() else {
@@ -297,6 +325,9 @@ impl System for RealSystem {
         addrs
             .into_iter()
             .any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(1)).is_ok())
+    }
+    fn hub_serves(&self, url: &str, seed: &str) -> bool {
+        probe_hub(url, seed, Duration::from_secs(15))
     }
     fn write(&self, p: &Path, data: &[u8], mode: u32) -> io::Result<()> {
         write_atomic(p, data, mode)
@@ -378,8 +409,24 @@ impl System for DryRun<'_> {
     fn query(&self, cmd: &Cmd) -> io::Result<Output> {
         self.inner.query(cmd)
     }
+    fn signal_checked(
+        &self,
+        pid: u32,
+        sig: Option<libc::c_int>,
+        accept: &dyn Fn(&Identity) -> bool,
+    ) -> bool {
+        let ok = self.inner.signal_checked(pid, None, accept);
+        if ok && let Some(s) = sig {
+            self.say(&format!("would send signal {s} to process {pid}"));
+        }
+        ok
+    }
     fn port_open(&self, host: &str, port: u16) -> bool {
         self.inner.port_open(host, port)
+    }
+    fn hub_serves(&self, _url: &str, _seed: &str) -> bool {
+        self.say("would check that the hub serves the new nats.conf");
+        true
     }
     fn write(&self, p: &Path, _data: &[u8], mode: u32) -> io::Result<()> {
         self.say(&format!("would write {} (mode {mode:o})", p.display()));
@@ -424,6 +471,83 @@ impl System for DryRun<'_> {
     fn run(&self, cmd: &Cmd) -> io::Result<Output> {
         self.say(&format!("would run: {cmd}"));
         Ok(Output::success(""))
+    }
+}
+
+/// Whether the hub at `url` serves the `nats.conf` that holds the probe key `seed`, by
+/// three answers together: a fresh key the file does not hold is refused as an
+/// authorization violation (so the endpoint checks keys at all: a hub that admits
+/// anonymous clients admits every key); the probe is admitted; and its publish is
+/// denied (the probe has no rights). Retried until `wait`, which bounds the whole check,
+/// handshakes included. On a thread of its own with its own runtime: callers may already
+/// be inside one.
+pub fn probe_hub(url: &str, seed: &str, wait: Duration) -> bool {
+    let (url, seed) = (url.to_string(), seed.to_string());
+    let probe = std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return false;
+        };
+        rt.block_on(async {
+            let tries = async {
+                loop {
+                    if probe_once(&url, &seed).await {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            };
+            tokio::time::timeout(wait, tries).await.is_ok()
+        })
+    });
+    probe.join().unwrap_or(false)
+}
+
+/// One round of [`probe_hub`].
+async fn probe_once(url: &str, seed: &str) -> bool {
+    use std::sync::{Arc, Mutex};
+    let Ok(stranger) = nkeys::KeyPair::new_user().seed() else {
+        return false;
+    };
+    match async_nats::ConnectOptions::with_nkey(stranger)
+        .connect(url)
+        .await
+    {
+        Err(e) if e.kind() == async_nats::ConnectErrorKind::AuthorizationViolation => {}
+        _ => return false,
+    }
+    let denied = Arc::new(Mutex::new(false));
+    let seen = denied.clone();
+    let Ok(c) = async_nats::ConnectOptions::with_nkey(seed.to_string())
+        .event_callback(move |e| {
+            let seen = seen.clone();
+            async move {
+                if let async_nats::Event::ServerError(e) = e
+                    && e.to_string()
+                        .to_lowercase()
+                        .contains("permissions violation")
+                {
+                    *seen.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                }
+            }
+        })
+        .connect(url)
+        .await
+    else {
+        return false;
+    };
+    if c.publish("hgl.probe", "".into()).await.is_err() || c.flush().await.is_err() {
+        return false;
+    }
+    // The server answers a denied publish with an error line; the caller's deadline
+    // bounds the wait for it.
+    loop {
+        if *denied.lock().unwrap_or_else(|p| p.into_inner()) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -756,6 +880,14 @@ pub(crate) mod fake {
         pub readable: RefCell<std::collections::BTreeSet<PathBuf>>,
         /// The answers to `read_secret`, in order; none left is no terminal.
         pub secrets: RefCell<std::collections::VecDeque<String>>,
+        /// Files outside the root at fixed system paths (`/etc/systemd/system/...`), read
+        /// by `read` and `exists`.
+        pub system_files: RefCell<BTreeMap<PathBuf, String>>,
+        /// The answer to `hub_serves` (recorded as the query `probe URL`).
+        pub serves: std::cell::Cell<bool>,
+        /// `signal_checked`: the running processes. A signal is recorded as the `run`
+        /// line `signal SIG PID`.
+        pub procs: RefCell<BTreeMap<u32, Identity>>,
     }
 
     impl Fake {
@@ -775,6 +907,9 @@ pub(crate) mod fake {
                 present: RefCell::new(std::collections::BTreeSet::new()),
                 readable: RefCell::new(std::collections::BTreeSet::new()),
                 secrets: RefCell::new(std::collections::VecDeque::new()),
+                procs: RefCell::new(BTreeMap::new()),
+                serves: std::cell::Cell::new(true),
+                system_files: RefCell::new(BTreeMap::new()),
             }
         }
         pub fn tool(&self, name: &str) -> PathBuf {
@@ -788,6 +923,15 @@ pub(crate) mod fake {
         }
         pub fn on(&self, f: impl Fn(&Cmd) -> Output + 'static) {
             *self.respond.borrow_mut() = Box::new(f);
+        }
+        /// `query` command lines, in order.
+        pub fn queries(&self) -> Vec<String> {
+            self.cmds
+                .borrow()
+                .iter()
+                .filter(|(m, _)| !*m)
+                .map(|(_, c)| c.line())
+                .collect()
         }
         /// `run` command lines, in order.
         pub fn runs(&self) -> Vec<String> {
@@ -819,11 +963,16 @@ pub(crate) mod fake {
             self.said.borrow_mut().push(line.to_string());
         }
         fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
+            if let Some(text) = self.system_files.borrow().get(p) {
+                return Ok(text.clone().into_bytes());
+            }
             self.guard(p);
             std::fs::read(p)
         }
         fn exists(&self, p: &Path) -> bool {
-            self.present.borrow().contains(p) || p.starts_with(&self.root) && p.exists()
+            self.system_files.borrow().contains_key(p)
+                || self.present.borrow().contains(p)
+                || p.starts_with(&self.root) && p.exists()
         }
         fn mode(&self, p: &Path) -> io::Result<u32> {
             self.guard(p);
@@ -843,8 +992,32 @@ pub(crate) mod fake {
             self.cmds.borrow_mut().push((false, cmd.clone()));
             Ok((self.respond.borrow())(cmd))
         }
+        fn signal_checked(
+            &self,
+            pid: u32,
+            sig: Option<libc::c_int>,
+            accept: &dyn Fn(&Identity) -> bool,
+        ) -> bool {
+            let Some(id) = self.procs.borrow().get(&pid).cloned() else {
+                return false;
+            };
+            if !accept(&id) {
+                return false;
+            }
+            if let Some(s) = sig {
+                let line = Cmd::new("signal").args([s.to_string(), pid.to_string()]);
+                self.cmds.borrow_mut().push((true, line));
+            }
+            true
+        }
         fn port_open(&self, _host: &str, _port: u16) -> bool {
             self.ports_open.get()
+        }
+        fn hub_serves(&self, url: &str, _seed: &str) -> bool {
+            self.cmds
+                .borrow_mut()
+                .push((false, Cmd::new("probe").arg(url)));
+            self.serves.get()
         }
         fn write(&self, p: &Path, data: &[u8], mode: u32) -> io::Result<()> {
             self.guard(p);
