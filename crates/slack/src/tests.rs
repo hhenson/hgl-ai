@@ -1221,7 +1221,7 @@ async fn switch_between_slack_and_console_on_one_conversation() {
         App,
         auth::{Session, session_key},
     };
-    use reqwest::header::{CONTENT_TYPE, COOKIE, LOCATION, ORIGIN};
+    use reqwest::header::{COOKIE, ORIGIN};
 
     const CONSOLE: &str = "https://console.example.com";
     let hub = Hub::new();
@@ -1280,17 +1280,16 @@ async fn switch_between_slack_and_console_on_one_conversation() {
         .build()
         .unwrap();
     let response = client
-        .post(format!("{base}/conversations"))
+        .post(format!("{base}/api/conversations"))
         .header(COOKIE, &cookie)
         .header(ORIGIN, CONSOLE)
-        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body("csrf=csrf-token&title=Release+planning&body=Kick+off+in+the+console")
+        .json(&json!({"csrf":session.csrf, "title":"Release planning", "body":"Kick off in the console"}))
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    let path = response.headers()[LOCATION].to_str().unwrap();
-    let id = path.strip_prefix("/t/").unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let created: Value = response.json().await.unwrap();
+    let id = created["id"].as_str().unwrap();
     deliver_next(&adapter, &mut outbound).await;
     let root = fake.items()[0].clone();
     let root_ts = root["ts"].as_str().unwrap();
@@ -1319,49 +1318,44 @@ async fn switch_between_slack_and_console_on_one_conversation() {
             .is_some_and(|t| t.seq >= reply_seq)
     );
     let response = client
-        .post(format!("{base}{path}/close"))
+        .post(format!("{base}/api/threads/{id}/close"))
         .header(COOKIE, &cookie)
         .header(ORIGIN, CONSOLE)
-        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body("csrf=csrf-token")
+        .json(&json!({"csrf":session.csrf}))
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.status(), StatusCode::OK);
     deliver_next(&adapter, &mut outbound).await;
 
-    let page = client
-        .get(format!("{base}{path}"))
+    let detail: Value = client
+        .get(format!("{base}/api/threads/{id}"))
         .header(COOKIE, &cookie)
         .send()
         .await
         .unwrap()
-        .text()
+        .json()
         .await
         .unwrap();
     let permalink = format!(
         "https://qa.slack.com/archives/CQA/p{}",
         root_ts.replace('.', "")
     );
-    assert!(page.contains(&permalink) && page.contains("Open in Slack"));
-    assert!(page.contains("· Slack") && page.contains("· Console"));
-    let messages = page
-        .split("<ol class=\"messages\">")
-        .nth(1)
+    assert_eq!(detail["slack"], permalink);
+    let messages: Vec<_> = detail["messages"]
+        .as_array()
         .unwrap()
-        .split("</ol>")
-        .next()
-        .unwrap();
-    let expected = [
-        "Kick off in the console",
-        "Follow up from Slack",
-        ">closed<",
-    ];
-    for text in expected {
-        assert_eq!(messages.matches(text).count(), 1, "{messages}");
-    }
-    assert!(messages.find(expected[0]) < messages.find(expected[1]));
-    assert!(messages.find(expected[1]) < messages.find(expected[2]));
+        .iter()
+        .map(|m| (m["source"].as_str().unwrap(), m["body"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            ("Console", "Kick off in the console"),
+            ("Slack", "Follow up from Slack"),
+            ("Console", "closed"),
+        ]
+    );
     let items = fake.items();
     assert_eq!(items.len(), 2, "one root and the native Slack reply");
     assert_eq!(items[0]["ts"], root_ts);
@@ -1379,7 +1373,7 @@ async fn switch_between_slack_and_console_on_one_conversation() {
     assert!(
         items[0]["blocks"]
             .to_string()
-            .contains(&format!("{CONSOLE}{path}"))
+            .contains(&format!("{CONSOLE}/t/{id}"))
     );
 
     // The other direction keeps a native Slack root, with controls in a bot reply.
@@ -1413,15 +1407,14 @@ async fn switch_between_slack_and_console_on_one_conversation() {
     assert_eq!(control["thread_ts"], native_ts);
     assert!(!control["text"].as_str().unwrap().contains("Start in Slack"));
     let answer = client
-        .post(format!("{base}/t/{id}/message"))
+        .post(format!("{base}/api/threads/{id}/message"))
         .header(COOKIE, &cookie)
         .header(ORIGIN, CONSOLE)
-        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body("csrf=csrf-token&body=Continue+in+the+console")
+        .json(&json!({"csrf":session.csrf, "body":"Continue in the console"}))
         .send()
         .await
         .unwrap();
-    assert_eq!(answer.status(), StatusCode::SEE_OTHER);
+    assert_eq!(answer.status(), StatusCode::OK);
     deliver_next(&adapter, &mut outbound).await;
     let continued = fake.items().last().unwrap().clone();
     assert_eq!(continued["thread_ts"], native_ts);

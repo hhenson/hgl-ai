@@ -306,7 +306,7 @@ pub async fn signout(
 ) -> Response {
     let s = match crate::api::poster(&app, &h, &f.csrf) {
         Ok(s) => s,
-        Err(r) => return r,
+        Err(r) => return r.into_response(),
     };
     app.auth.sign_out(&s.id);
     let mut r = Redirect::to("/signin").into_response();

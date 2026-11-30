@@ -6,7 +6,6 @@ use axum::{
     Json,
     extract::{FromRequest, Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
-    response::Response,
 };
 use hgl_ai_bus::Bus;
 use hgl_ai_owner::{self as owner, Body, Choice, Thread, ThreadKind};
@@ -16,25 +15,24 @@ use serde_json::{Value, json};
 
 use crate::{
     App, Session,
-    api::{CsrfForm, error, poster, session},
+    api::{ApiError, CsrfForm, error, poster, session},
 };
 
 type AppState = State<Arc<App>>;
-type ApiResult = Result<Json<Value>, Response>;
+type ApiResult = Result<Json<Value>, ApiError>;
 
-fn unavailable() -> Response {
+fn unavailable() -> ApiError {
     error(
         StatusCode::SERVICE_UNAVAILABLE,
         "Could not reach the owner channel.",
     )
 }
 
-fn missing() -> Response {
+fn missing() -> ApiError {
     error(StatusCode::NOT_FOUND, "No thread has that id.")
 }
 
-#[allow(clippy::result_large_err)]
-fn reader<'a>(app: &'a App, h: &HeaderMap) -> Result<&'a Bus, Response> {
+fn reader<'a>(app: &'a App, h: &HeaderMap) -> Result<&'a Bus, ApiError> {
     session(app, h)?;
     app.hub().map(AsRef::as_ref).ok_or_else(unavailable)
 }
@@ -43,8 +41,8 @@ fn reader<'a>(app: &'a App, h: &HeaderMap) -> Result<&'a Bus, Response> {
 pub struct Input<T>(T);
 
 impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Input<T> {
-    type Rejection = Response;
-    async fn from_request(req: Request, state: &S) -> Result<Self, Response> {
+    type Rejection = ApiError;
+    async fn from_request(req: Request, state: &S) -> Result<Self, ApiError> {
         Json::<T>::from_request(req, state)
             .await
             .map(|Json(value)| Self(value))
@@ -56,7 +54,11 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Input<T> {
 fn preview(text: &str) -> String {
     let mut clean = redact(text);
     if clean.len() > 512 {
-        clean.truncate(clean.floor_char_boundary(509));
+        let mut end = 509;
+        while !clean.is_char_boundary(end) {
+            end -= 1;
+        }
+        clean.truncate(end);
         clean.push('…');
     }
     clean
@@ -198,7 +200,7 @@ pub struct Start {
     body: String,
 }
 
-fn publish_error(e: owner::Error) -> Response {
+fn publish_error(e: owner::Error) -> ApiError {
     match e {
         owner::Error::Invalid(reason) => error(StatusCode::BAD_REQUEST, &single_line(&reason, 512)),
         owner::Error::Bus(_) => unavailable(),
@@ -219,7 +221,7 @@ async fn published(bus: &Bus, id: &str, seq: u64) -> (StatusCode, Json<Value>) {
     (status, Json(json!({"id": id, "filed": filed})))
 }
 
-type WriteResult = Result<(StatusCode, Json<Value>), Response>;
+type WriteResult = Result<(StatusCode, Json<Value>), ApiError>;
 
 pub async fn start(State(app): AppState, h: HeaderMap, Input(f): Input<Start>) -> WriteResult {
     let s = poster(&app, &h, &f.csrf)?;
