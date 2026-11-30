@@ -1456,6 +1456,7 @@ mod tests {
         cfg.slack = Some(hgl_ai_config::slack::Slack {
             team: "TQA".into(),
             channel: "CQA".into(),
+            design_channel: None,
             status_channel: None,
             user: "UQA".into(),
             handle: "Owner".into(),
