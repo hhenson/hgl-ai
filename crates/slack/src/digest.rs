@@ -128,6 +128,21 @@ fn render(
     let mut blocks = Vec::new();
     section(&mut text, &mut blocks, &title);
 
+    if !batch.train.is_empty() {
+        let rows = batch
+            .train
+            .iter()
+            .take(30)
+            .map(|s| digest::preview(s, 120))
+            .collect::<Vec<_>>()
+            .join("\n");
+        section(
+            &mut text,
+            &mut blocks,
+            &format!("Preferred train order\n{rows}"),
+        );
+    }
+
     for (seq, markdown) in report_sections(batch, through, timezone) {
         fallback(&mut text, &digest::preview(&markdown, 512));
         blocks.push(json!({ "type": "markdown", "text": markdown }));
