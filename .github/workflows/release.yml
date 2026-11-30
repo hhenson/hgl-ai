@@ -19,6 +19,9 @@ env:
   CARGO_INCREMENTAL: 0
   RUST_TOOLCHAIN: 1.98.1
   TAP_REPO: hhenson/homebrew-hgraph
+  RELEASE_TARGETS: >-
+    aarch64-apple-darwin x86_64-apple-darwin
+    aarch64-unknown-linux-musl x86_64-unknown-linux-musl
 
 jobs:
   version:
@@ -132,7 +135,8 @@ jobs:
         shell: bash
         run: |
           cd "$RUNNER_TEMP/dist"
-          for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+          read -ra targets <<< "$RELEASE_TARGETS"
+          for target in "${targets[@]}"; do
             archive="hgl-ai-$VERSION-$target.tar.gz"
             # Verify the named archive, regardless of the filename in the sidecar.
             read -r digest _ < "$archive.sha256"
@@ -177,6 +181,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd "$RUNNER_TEMP/dist"
+          read -ra targets <<< "$RELEASE_TARGETS"
+          files=()
+          for target in "${targets[@]}"; do
+            archive="hgl-ai-$VERSION-$target.tar.gz"
+            if [[ ! -f $archive || ! -f $archive.sha256 ]]; then
+              echo "::error::Missing archive or SHA-256 sidecar for $target."
+              exit 1
+            fi
+            files+=("$archive" "$archive.sha256")
+          done
           tag=$VERSION
           api="repos/$GITHUB_REPOSITORY"
           check_tag() {
@@ -203,12 +217,19 @@ jobs:
           id=$(jq -er .databaseId <<< "$release")
           draft=$(jq -r .isDraft <<< "$release")
           assets=$(gh api "$api/releases/$id/assets")
-          for file in hgl-ai-"$VERSION"-*.tar.gz hgl-ai-"$VERSION"-*.tar.gz.sha256; do
+          for file in "${files[@]}"; do
             want=$(sha256sum "$file")
-            have=$(jq -r --arg name "$file" '.[] | select(.name == $name) | .digest // "missing"' <<< "$assets")
-            if [[ -z $have && $draft == true ]]; then
+            asset=$(jq -c --arg name "$file" '.[] | select(.name == $name)' <<< "$assets")
+            # A failed upload can leave an empty starter asset in the draft.
+            if [[ $draft == true && $(jq -r .state <<< "$asset") == starter ]]; then
+              asset_id=$(jq -er '.id | select(type == "number")' <<< "$asset")
+              gh api -X DELETE "$api/releases/assets/$asset_id"
+              asset=''
+            fi
+            if [[ -z $asset && $draft == true ]]; then
               gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "$file"
-            elif [[ $have != "sha256:${want%% *}" ]]; then
+            elif [[ -z $asset ]] || ! jq -e --arg digest "sha256:${want%% *}" \
+              '.state == "uploaded" and .digest == $digest' <<< "$asset" >/dev/null; then
               echo "::error::Release asset $file differs from the verified package."
               exit 1
             fi
