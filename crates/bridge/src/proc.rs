@@ -1086,6 +1086,7 @@ mod tests {
     #[test]
     #[ignore = "real-process integration"]
     fn the_portable_listing_finds_a_group_and_a_lock_holder() {
+        #[cfg(target_os = "macos")]
         if std::env::var_os("HGL_TEST_RESTRICTED_PATH").is_none() {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
