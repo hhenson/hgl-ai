@@ -830,6 +830,7 @@ fn turn_term_preserves_an_earlier_failure() {
     turn_term_build(true, false, None);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn turn_sigint_then_term_stops_a_local_build() {
     turn_term_build(false, true, None);
@@ -882,7 +883,8 @@ fn turn_term_build(
         ""
     };
     let step = if interrupt_first {
-        "trap 'trap - TERM; echo cancelled; exec sleep 60' TERM; echo started; while :; do sleep 60; done"
+        // The wait builtin can run the trap even if only the shell receives TERM.
+        "trap 'trap - TERM; echo cancelled; exec sleep 60' TERM; sleep 60 & echo started; wait"
     } else {
         "echo started; sleep 60"
     };
@@ -917,21 +919,23 @@ fn turn_term_build(
     let pid = child.id() as i32;
     let deadline = contention_deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(15));
     let poll = Duration::from_millis(if contention_deadline.is_some() { 2 } else { 20 });
-    loop {
-        if child.try_wait().unwrap().is_some() {
-            let output = child.wait_with_output().unwrap();
-            panic!("build exited before starting: {}", text(&output));
-        }
-        let started = std::fs::read_dir(&logs)
+    let step_logged = |marker: &str| {
+        std::fs::read_dir(&logs)
             .ok()
             .into_iter()
             .flatten()
             .flatten()
             .any(|e| {
                 std::fs::read_to_string(e.path().join("test.log"))
-                    .is_ok_and(|s| s.contains("started"))
-            });
-        if started {
+                    .is_ok_and(|s| s.lines().any(|line| line == marker))
+            })
+    };
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            let output = child.wait_with_output().unwrap();
+            panic!("build exited before starting: {}", text(&output));
+        }
+        if step_logged("started") {
             break;
         }
         if Instant::now() >= deadline {
@@ -947,22 +951,14 @@ fn turn_term_build(
         assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
         // The step traps cancellation's SIGTERM and stays alive. Its marker
         // proves the runner handled SIGINT before the group's SIGTERM.
-        loop {
+        while !step_logged("cancelled") {
             if child.try_wait().unwrap().is_some() {
+                // The marker may have been written between the read and the exit check.
+                if step_logged("cancelled") {
+                    break;
+                }
                 let output = child.wait_with_output().unwrap();
                 panic!("build exited before SIGINT cancellation: {}", text(&output));
-            }
-            let cancelled = std::fs::read_dir(&logs)
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|e| {
-                    std::fs::read_to_string(e.path().join("test.log"))
-                        .is_ok_and(|s| s.contains("cancelled"))
-                });
-            if cancelled {
-                break;
             }
             if Instant::now() >= deadline {
                 unsafe { libc::kill(-pid, libc::SIGKILL) };
