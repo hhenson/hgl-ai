@@ -8,6 +8,8 @@ class HglAi < Formula
   version "0.1.0"
   license "MIT"
 
+  depends_on "git"
+
   on_macos do
     on_arm do
       url "https://github.com/hhenson/hgl-ai/releases/download/v0.1.0/hgl-ai-0.1.0-aarch64-apple-darwin.tar.gz"
