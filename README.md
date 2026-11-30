@@ -7,7 +7,12 @@ between seats. One Rust binary installs the hub and the clients, runs the
 bridge that starts headless agent turns when notes arrive and owns their
 worktrees, and gives agents the commands they use through one installed skill.
 
-What `hgl-ai` does now:
+Start here:
+
+- [docs/user-guide.md](docs/user-guide.md): install, daily use, the work cycle, releases, common problems.
+- [docs/how-it-works.md](docs/how-it-works.md): the architecture in plain language.
+
+Reference, what `hgl-ai` does now:
 
 - [docs/protocol.md](docs/protocol.md): notes, transport, worktrees, receipts, shared state.
 - [docs/roles.md](docs/roles.md): roles, gates, model assignment, resources.
