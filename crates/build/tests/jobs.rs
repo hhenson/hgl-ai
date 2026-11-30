@@ -454,7 +454,7 @@ repo = "demo"
 env = {{ SYNC = "{}" }}
 [[step]]
 name = "compile"
-run = 'test ! -e "$CARGO_TARGET_DIR/debug/probe" && cargo build --offline -v --color never'
+run = 'test ! -e "$CARGO_TARGET_DIR/debug/probe" && CARGO_HOME="$TMPDIR/cargo-home" cargo build --offline -v --color never'
 memcap_gb = 4
 [[step]]
 name = "test"

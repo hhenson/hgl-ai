@@ -774,6 +774,8 @@ fn start_bridge_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon
         std::env::var("PATH").unwrap_or_default()
     );
     let mut bridge = hgl(p, &[&["bridge", "run"], args].concat());
+    // A replacement bridge uses the old configuration with its own fake runtime.
+    bridge.env("CODEX_HOME", codex_home(dir));
     isolate(&mut bridge, root);
     let log = std::fs::File::create(dir.join("bridge.log")).unwrap();
     Daemon(
