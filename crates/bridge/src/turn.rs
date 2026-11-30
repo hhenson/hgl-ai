@@ -812,7 +812,8 @@ impl<B: BusApi> Bridge<B> {
                                 paths.push_str(&format!(", and {omitted_files} more"));
                             }
                             return Outcome::Blocked(format!(
-                                "the checkout cannot be brought to its pushed branch: {why} ({paths})"
+                                "{} cannot be brought to its pushed branch: {why} ({paths})",
+                                dir.to_string_lossy().escape_debug()
                             ));
                         }
                         Ok(Err(e)) => {
