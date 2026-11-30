@@ -1,4 +1,4 @@
-# Shared by probe-linux.sh and probe-macos.sh (bash 3.2 compatible). Sourced.
+# The spec builder and the judge for probe-macos.sh (bash 3.2 compatible). Sourced.
 # The caller sets: probe (directory holding inner.sh and spec.tsv) and defines
 # mode_class MODE ID CLASS, which prints the class to use in that mode.
 #
