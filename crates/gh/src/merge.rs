@@ -186,6 +186,20 @@ pub use crate::exec::http_status;
 
 pub(crate) const FAILED: &str = "asynchronous merge failed";
 
+/// Saved reasons are already escaped. Check before displaying one read from the hub.
+pub(crate) fn is_displayable_failure(text: &str) -> bool {
+    if text.len() > SHOWN || !text.starts_with(FAILED) || hgl_ai_proto::redact::redact(text) != text
+    {
+        return false;
+    }
+    // Escaping a rendered line again may only quote its backslashes and quotes.
+    let quoted = text
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'")
+        .replace('"', "\\\"");
+    text.escape_debug().eq(quoted.chars())
+}
+
 fn failure_reason(v: &Value) -> String {
     let code = ["reason_code", "code", "error_code", "reason"]
         .into_iter()

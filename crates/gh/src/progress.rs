@@ -110,12 +110,17 @@ impl Progress {
         Progress::intent_by(head, Lander::Controller)
     }
 
-    pub fn record_failure(&mut self, uuid: Option<&str>, why: &str) {
+    pub(super) fn has_failure(&self, uuid: Option<&str>, why: &str) -> bool {
+        self.last_failure
+            .as_ref()
+            .is_some_and(|f| f.uuid.as_deref() == uuid && f.why == why)
+    }
+
+    pub(super) fn record_failure(&mut self, uuid: Option<&str>, why: &str) {
         self.last_failure = Some(RequestFailure {
             uuid: uuid.map(str::to_owned),
             why: why.to_owned(),
         });
-        self.updated_at = hgl_ai_proto::utc_now_stamp();
     }
 
     /// The record of a merge GitHub showed as intended, the landing `by`'s.

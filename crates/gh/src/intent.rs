@@ -332,13 +332,25 @@ pub fn begin(
     }
 }
 
+/// A bare failed status can complete an earlier answer for the same request.
+pub(crate) fn restore_failure(p: &Progress, uuid: Option<&str>, why: &mut String) {
+    if why == crate::merge::FAILED
+        && let Some(id) = uuid
+        && let Some(saved) = &p.last_failure
+        && saved.uuid.as_deref() == Some(id)
+        && crate::merge::is_displayable_failure(&saved.why)
+    {
+        why.clone_from(&saved.why);
+    }
+}
+
 /// Rows 3 and 4: the merge request may be in: `sent`, and the id GitHub gave. Written as
 /// soon as GitHub accepts it, before it is polled. The id is recorded only for the
 /// intent's first request (`fresh`, not sent before): only then does that request's own
 /// failure say no request of the intent is in (row 6). After an earlier request got no
 /// answer, or one of an earlier attempt, a later id is never recorded, so its failure
 /// leaves the earlier uncertainty as it is.
-pub fn sent(p: &Progress, res: &Merge, fresh: bool, failure: Option<&str>) -> Change {
+pub fn sent(p: &Progress, res: &Merge, fresh: bool, failure: Option<&mut String>) -> Change {
     if !res.may_be_in() {
         return Change::Keep;
     }
@@ -348,6 +360,10 @@ pub fn sent(p: &Progress, res: &Merge, fresh: bool, failure: Option<&str>) -> Ch
     } else {
         p.uuid.clone()
     };
+    let failure = failure.and_then(|why| {
+        restore_failure(p, res.uuid(), why);
+        (!p.has_failure(res.uuid(), why)).then_some(why)
+    });
     if p.sent && uuid == p.uuid && failure.is_none() {
         return Change::Keep;
     }
@@ -356,9 +372,30 @@ pub fn sent(p: &Progress, res: &Merge, fresh: bool, failure: Option<&str>) -> Ch
     p.uuid = uuid;
     if let Some(why) = failure {
         p.record_failure(res.uuid(), why);
-    } else {
-        p.updated_at = hgl_ai_proto::utc_now_stamp();
     }
+    p.updated_at = hgl_ai_proto::utc_now_stamp();
+    Change::Write(Box::new(p))
+}
+
+/// Record a failed poll. Only a refusal confirmed by read-back can retire
+/// the intent, and only for its recorded UUID.
+pub(crate) fn failed_poll(p: &Progress, res: &Merge, refused: bool) -> Change {
+    let Merge::Failed {
+        uuid,
+        why,
+        polled: true,
+    } = res
+    else {
+        return Change::Keep;
+    };
+    let retire = refused && p.uuid.as_deref() == Some(uuid);
+    if !p.sent || (!retire && p.has_failure(Some(uuid), why)) {
+        return Change::Keep;
+    }
+    let mut p = p.clone();
+    p.record_failure(Some(uuid), why);
+    p.retired = retire;
+    p.updated_at = hgl_ai_proto::utc_now_stamp();
     Change::Write(Box::new(p))
 }
 
@@ -370,16 +407,7 @@ pub fn refused(p: &Progress, res: &Merge, fresh: bool) -> Change {
     match res {
         // Row 6: a poll of the recorded request said it failed (and the read after it shows
         // the pull request open: this verdict). A PUT's answer naming that id is not a poll.
-        Merge::Failed {
-            uuid,
-            why,
-            polled: true,
-        } if p.uuid.as_deref() == Some(uuid) => {
-            let mut p = p.clone();
-            p.record_failure(Some(uuid), why);
-            p.retired = true;
-            Change::Write(Box::new(p))
-        }
+        Merge::Failed { .. } => failed_poll(p, res, true),
         // Row 2: this invocation's own first request refused (HTTP 4xx): nothing of the
         // intent is in. A success that says `failed` is no refusal: its id is recorded and
         // only its poll's failure retires the intent (row 6; r5's finding 8 on #257).
@@ -723,6 +751,40 @@ mod tests {
         assert!(begin(C, HEAD, "codex/b", false, Some(&Progress::default())).is_err());
     }
 
+    #[test]
+    fn bare_failure_recovers_only_safe_detail_for_a_known_request() {
+        let mut p = intent(C, true);
+        let bare = crate::merge::FAILED;
+        let detail = r#"asynchronous merge failed: \"l'équipe\" rejected path\\name"#.to_owned()
+            + " e\u{301}";
+        p.record_failure(Some("u-1"), &detail);
+        let mut why = bare.to_owned();
+        restore_failure(&p, Some("u-2"), &mut why);
+        assert_eq!(why, bare);
+        restore_failure(&p, Some("u-1"), &mut why);
+        assert_eq!(why, detail);
+        let mut newer = format!("{bare}: newer reason");
+        restore_failure(&p, Some("u-1"), &mut newer);
+        assert_eq!(newer, format!("{bare}: newer reason"));
+
+        for unsafe_text in [
+            "token=synthetic",
+            "line\nbreak",
+            "\u{2028}",
+            "\u{202e}",
+            &"x".repeat(201),
+        ] {
+            p.record_failure(Some("u-1"), &format!("{bare}: {unsafe_text}"));
+            let mut why = bare.to_owned();
+            restore_failure(&p, Some("u-1"), &mut why);
+            assert_eq!(why, bare);
+        }
+        p.record_failure(None, &detail);
+        let mut why = bare.to_owned();
+        restore_failure(&p, None, &mut why);
+        assert_eq!(why, bare);
+    }
+
     /// Rows 2, 2a, 3, 4 and 6 after the request.
     #[test]
     fn the_request_rows() {
@@ -775,7 +837,9 @@ mod tests {
             Change::Keep,
             "the first id stays"
         );
-        assert_eq!(super::refused(&was_sent, &failed, false), Change::Keep);
+        assert!(
+            matches!(super::refused(&was_sent, &failed, false), Change::Write(p) if !p.retired && p.uuid == was_sent.uuid && p.has_failure(Some("u-2"), "x"))
+        );
         let failed_1 = |polled| Merge::Failed {
             uuid: "u-1".into(),
             why: "x".into(),
@@ -799,7 +863,9 @@ mod tests {
         assert_eq!((unanswered.sent, unanswered.uuid.as_deref()), (true, None));
         assert_eq!(sent(&unanswered, &accepted, false, None), Change::Keep);
         assert_eq!(sent(&unanswered, &accepted, true, None), Change::Keep);
-        assert_eq!(super::refused(&unanswered, &failed, false), Change::Keep);
+        assert!(
+            matches!(super::refused(&unanswered, &failed, false), Change::Write(p) if !p.retired && p.uuid.is_none() && p.has_failure(Some("u-2"), "x"))
+        );
         // A recovered intent (not fresh, not sent): its id is not recorded either.
         match sent(&new, &accepted, false, None) {
             Change::Write(p) => assert_eq!((p.sent, p.uuid), (true, None)),

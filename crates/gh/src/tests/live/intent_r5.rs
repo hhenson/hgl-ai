@@ -1510,40 +1510,90 @@ async fn r11_partial_keeps_the_approval() {
 /// the pull request read open after it, retires it (row 6). The bot's thread on 7f7a88d
 /// had it deleted with no poll.
 #[tokio::test]
-async fn failed_put_reason_survives_a_stopped_poll_and_retirement() {
+async fn failed_poll_recovers_the_same_requests_reason_on_restart() {
     let Some((_h, b, s)) = setup().await else {
         return;
     };
     let failed = r#"{"status":"failed","details":{"uuid":"u-1","message":"conflict"}}"#;
-    // The poll answer is unreadable and the schedule expires. The intent is kept.
-    let gh = scripted(answer(true, failed, ""), Some(""), &open());
-    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
-        .await
-        .unwrap();
-    assert_eq!(l.outcome.kind(), G::Wait, "{}", l.outcome.line);
-    let p = record(&b).await.expect("kept: only a poll retires it");
-    assert_eq!((p.sent, p.uuid.as_deref()), (true, Some("u-1")));
-    let why = "asynchronous merge failed: conflict";
-    assert_eq!(p.last_failure.unwrap().why, why);
-    assert!(l.outcome.line.contains(why));
-    assert_polled_once(&gh);
-    // Restart. Only the matching failed poll retires it, even without a message.
+    let adopted = serde_json::json!({"details": {"uuid":"u-1", "expected_head_sha":HEAD,
+        "merge_method":"merge", "merge_action":"direct_merge"}});
+    let bare = r#"{"status":"failed","details":{"uuid":"u-1"}}"#;
+    for retry in [
+        answer(false, &adopted.to_string(), "gh: merge pending (HTTP 409)"),
+        answer(true, PENDING, ""),
+        answer(true, bare, ""),
+    ] {
+        // The poll answer is unreadable and the schedule expires. The intent is kept.
+        let gh = scripted(answer(true, failed, ""), Some(""), &open());
+        let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+            .await
+            .unwrap();
+        assert_eq!(l.outcome.kind(), G::Wait, "{}", l.outcome.line);
+        let p = record(&b).await.expect("kept: only a poll retires it");
+        assert_eq!((p.sent, p.uuid.as_deref()), (true, Some("u-1")));
+        let why = "asynchronous merge failed: conflict";
+        assert_eq!(p.last_failure.unwrap().why, why);
+        assert!(l.outcome.line.contains(why));
+        assert_polled_once(&gh);
+        // Restart. Only the matching failed poll retires it, even without a message.
+        let gh = scripted(retry, Some(r#"{"status":"failed"}"#), &open());
+        let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+            .await
+            .unwrap();
+        assert_polled_once(&gh);
+        assert_eq!(l.outcome.kind(), G::Blocked, "{}", l.outcome.line);
+        assert!(l.outcome.line.contains(why));
+        assert!(record(&b).await.is_none(), "{}", l.outcome.line);
+        let raw = b.state_get("landing.alpha.7").await.unwrap().unwrap().value;
+        let retired: Progress = serde_json::from_str(&raw).unwrap();
+        assert!(retired.retired);
+        assert_eq!(retired.last_failure.unwrap().why, why);
+    }
+}
+
+#[tokio::test]
+async fn failed_poll_dismisses_stale_approval_before_a_diagnostic_write_fault() {
+    let Some((h, b, s)) = setup().await else {
+        return;
+    };
+    let approved = serde_json::json!({"id":9, "user":{"login":"hhenson"}, "commit_id":HEAD,
+        "state":"APPROVED", "body":crate::merge::APPROVAL_BODY});
+    let mut dismissed = approved.clone();
+    dismissed["state"] = "DISMISSED".into();
+    let mut moved = crate::testutil::json("pr-open.json");
+    moved["head"]["sha"] = "b".repeat(40).into();
+    let target = "--hostname github.com -- repos/hhenson/alpha/pulls/7";
+    let approval = FakeGh::default()
+        .on("--include -- repos/hhenson/alpha/pulls/7/reviews", "[]")
+        .on(
+            "-X POST repos/hhenson/alpha/pulls/7/reviews",
+            &approved.to_string(),
+        )
+        .on("reviews/9/dismissals", &dismissed.to_string())
+        .on("reviews/9", &approved.to_string())
+        .once(target, &open())
+        .once(target, &open())
+        .on(target, &moved.to_string());
     let gh = scripted(
-        answer(true, failed, ""),
-        Some(r#"{"status":"failed"}"#),
+        answer(true, PENDING, ""),
+        Some(r#"{"status":"failed","details":{"message":"conflict"}}"#),
         &open(),
     );
-    let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
-        .await
-        .unwrap();
-    assert_polled_once(&gh);
-    assert_eq!(l.outcome.kind(), G::Blocked, "{}", l.outcome.line);
-    assert!(l.outcome.line.contains(why));
-    assert!(record(&b).await.is_none(), "{}", l.outcome.line);
-    let raw = b.state_get("landing.alpha.7").await.unwrap().unwrap().value;
-    let retired: Progress = serde_json::from_str(&raw).unwrap();
-    assert!(retired.retired);
-    assert_eq!(retired.last_failure.unwrap().why, why);
+    gh.rules
+        .lock()
+        .unwrap()
+        .splice(0..0, approval.rules.into_inner().unwrap());
+    let inject = bus(&h).await;
+    let gh = Before::new(gh, "merge-async/u-1", async move {
+        fault(&inject, "sent", true).await
+    });
+    let result = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller)).await;
+    assert!(
+        matches!(result, Err(Error::Invalid(ref why)) if why.contains("injected sent failure")),
+        "{result:?}"
+    );
+    assert_eq!(posts(&gh.gh, "pulls/7/reviews --input"), 1);
+    assert_eq!(posts(&gh.gh, "reviews/9/dismissals"), 1);
 }
 
 /// r5 at 7f7a88d, finding 13: a holder whose lease a successor took before the landed
