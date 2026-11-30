@@ -1,8 +1,9 @@
 ARG BASE
 FROM ${BASE} AS tools
 COPY containers/apt-install.sh /usr/local/bin/apt-install
+ARG UBUNTU_SNAPSHOT
 ARG APT_PACKAGES
-RUN sh /usr/local/bin/apt-install $APT_PACKAGES && rm -rf /var/lib/apt/lists/*
+RUN sh /usr/local/bin/apt-install "$UBUNTU_SNAPSHOT" $APT_PACKAGES && rm -rf /var/lib/apt/lists/*
 
 # Keep the toolchains readable by any role uid. Cargo's registry and
 # build cache still belong to the calling user.
@@ -20,8 +21,9 @@ RUN set -eu; name="nats-server-v${NATS}-linux-$(dpkg --print-architecture)"; \
     tar -xzf nats.tgz --strip-components=1 -C /usr/local/bin "$name/nats-server"; rm nats.tgz
 
 FROM tools AS compile
+ARG UBUNTU_SNAPSHOT
 ARG BUILD_PACKAGES
-RUN sh /usr/local/bin/apt-install $BUILD_PACKAGES && rm -rf /var/lib/apt/lists/*
+RUN sh /usr/local/bin/apt-install "$UBUNTU_SNAPSHOT" $BUILD_PACKAGES && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates

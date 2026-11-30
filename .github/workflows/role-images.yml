@@ -1,8 +1,14 @@
 name: Role images
 on:
   pull_request:
-    # Includes every input copied into the compiled image.
-    paths: &inputs
+    paths:
+      - containers/**
+      - .github/workflows/role-images.yml
+      - Cargo.toml
+      - Cargo.lock
+  push:
+    branches: [main]
+    paths:
       - containers/**
       - .github/workflows/role-images.yml
       - Cargo.toml
@@ -10,9 +16,6 @@ on:
       - crates/**
       - skill/SKILL.md
       - packaging/**
-  push:
-    branches: [main]
-    paths: *inputs
   workflow_dispatch:
 
 permissions:
