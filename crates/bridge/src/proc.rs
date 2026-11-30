@@ -1079,7 +1079,7 @@ mod tests {
             ("CARGO_TARGET_DIR".into(), "task/build".into()),
             ("HGL_AI_TASK_DIR".into(), "task".into()),
         ];
-        let mut cmd = Command::new(&spec.program);
+        let mut cmd = unattended::command(&spec.program).unwrap();
         configure_child_env(
             &mut cmd,
             AgentEnv::Seat(Runtime::Codex),
