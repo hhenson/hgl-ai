@@ -53,7 +53,8 @@ h2 { font-size: 1.15rem; margin: 1.5rem 0 .5rem; }
 .banner { background: var(--panel); border-left: 4px solid var(--warn); padding: .5rem .75rem; }
 .warn { color: var(--warn); }
 .text { white-space: pre-wrap; overflow-wrap: anywhere; }
-.report { border-bottom: 1px solid var(--line); padding-bottom: .5rem; }
+.report { border-bottom: 1px solid var(--line); padding-bottom: .5rem; overflow-wrap: anywhere; }
+.report pre { overflow-x: auto; }
 .threads { padding-left: 1.25rem; }
 .threads li { margin: .35rem 0; }
 .prio { font-weight: 700; font-size: .85rem; padding: 0 .3rem; border: 1px solid currentColor; border-radius: .25rem; }

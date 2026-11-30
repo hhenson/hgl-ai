@@ -149,9 +149,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   commit the gate read, to a ready builder of the platform the name stands for (`linux`,
   `macos` or `mac`, `windows`). The gate waits while it builds, is blocked by a `fail` or
   a `not-run`, and asks again when `main` moves or the recipe changes. Dry runs only
-  read. hgl-ai runs Linux CI on pull requests and main; release tags (`v*`) and manual
-  CI runs also run macOS lint and tests. Its default gate requires a macOS fleet verdict;
-  its recipe does not run on Windows.
+  read. hgl-ai runs Linux CI on pull requests and `main`; its default gate requires a
+  macOS fleet verdict. Release tags (`v*`) also run macOS lint and tests (HPH,
+  2026-11-29, "only run a full set of platform builds when we do a release, and then
+  run just linux builds for normal checkins. We can enforce full platform builds on
+  our side", hgl-ai#342). Manual CI runs also include macOS. The recipe runs on
+  Linux and macOS.
   - The builder refuses a verdict for another platform, a job without a pull request, a
     `base` that is not a commit, one limited to some steps, or one pinned to a recipe
     revision. It merges the head onto `base`, runs the current recipe with its path

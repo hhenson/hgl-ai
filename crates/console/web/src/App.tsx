@@ -6,6 +6,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { getSession, getViewer } from "./api";
 import { BacklogBars, UsageMeters } from "./Charts";
+import { StatusReports } from "./StatusReports";
 import { Grid } from "./Grid";
 import { start } from "./hub";
 import type { Connection, Store } from "./store";
@@ -108,6 +109,7 @@ export function App({ store }: { store: Store }) {
             // Every panel stays mounted, so a grid keeps its sort, filter and scroll.
             <Tabs.Content key={t.id} value={t.id} forceMount className="panel">
               {meta.notes[t.id] ? <p className="meta mt-3">{meta.notes[t.id]}</p> : null}
+              {t.id === "reports" && tab === t.id && sessionValid ? <StatusReports /> : null}
               {t.chart === "usage" ? <UsageMeters store={store} /> : t.chart === "backlog" ? <BacklogBars store={store} /> : null}
               {t.tables.map((d) => (
                 <section key={d.id} aria-label={d.caption}>

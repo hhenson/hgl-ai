@@ -64,7 +64,7 @@ hgl-ai tree list --stale
 
 All participants connect to one `nats-server -js` hub over an authenticated
 link (tailnet, WireGuard or an SSH forward). Each client is its own hub user, an
-NKey with its role's permissions (docs/install.md, Hub users); a hub installed
+NKey with its role's permissions (docs/install-profiles.md, Hub users); a hub installed
 before hub users takes one shared token until it moves.
 
 | Primitive | Name | Settings |
@@ -194,6 +194,10 @@ has expired. A pending drop or sendback for a repository that no longer routes
 automatically forwards the note to the controller without reading GitHub.
 The controller handles findings following any earlier sendback so it can apply ROLE-15.
 The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.spec_repos`.
+Automatic routing caps each reviewer at two distinct outstanding PRs. If the prior
+reviewer already has two other PRs, the Ready goes to the controller. The controller
+also gets Readys after two distinct heads received reviews and Readys for PRs labeled
+`risk-high`.
 
 - **PROTO-20 — Owner and screen notes.** A note with sender `owner` travels on
   `hgl.notes.owner.<recipient>`, which only the console's hub user may publish. The
@@ -415,11 +419,11 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
 | `backlog` | coordinator service | Open issues by label and the claimable queue (docs/owner.md §3). Every 15 min. |
 | `tasks` | coordinator service | The last note about each task with a worktree: rows `REPO ISSUE KIND SENDER RECIPIENT AT`, tab-separated, sorted; then `# tree HOST SEAT REPO ISSUE implement\|review CREATED KIND SENDER RECIPIENT AT` per worktree (no path; the newest note about the task that the seat sent or got, or that went to `all`; `-` with none). Read from the notes stream every 10 s; written when it changes. |
 | `decisions.log` | controller, console | The controller's decision log (OWN-8): newest 2000 lines. |
-| `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","by","sent","uuid","branch","pins","notes_at","landed_body","task","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, every write fenced (below), by the intent's state table only (crates/gh/src/intent.rs); deleted when every step is done. |
+| `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","by","sent","uuid","last_failure","retired","branch","pins","notes_at","landed_body","task","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, every write fenced (below), by the intent's state table only (crates/gh/src/intent.rs); deleted when every step is done. A failed request records its UUID and sanitized reason in `last_failure`. A confirmed failure retires the matching intent with `retired: true` at the same key, readable until the next attempt. |
 | `landing.<repo>.batch-<n>` | `gh batch` | Review batch main, tip, member heads and tasks, draft PR, drop history and pending operation. The largest allocated number is the repository's counter. The landing lock fences writes. |
 | `landing.<repo>.e` | the landing lock | The epoch: JSON `{"holder","at","generation","locks"}`, written when the lock is taken; its sequence is the holder's fence token. Never a record; scans skip it. |
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
-| `botreq.<digest>` | controller | A bot request intent (repository, PR and head), saved before posting and removed after the decision log is recorded. The bot loop retries intents independently of the PR table. |
+| `botreq.<digest>` | coordinator, owner bot worker | An exact-head bot request queued by review routing. The owner worker uses the same intent for recovery, removes it after recording the request, and retries independently of the PR table. |
 | `train.build.<repo>.<pr>.<name>` | train under the landing lock, builder for cleanup | Latest gate build request for the verdict. Records the head, base, recipe, job ID and builder before publishing the job. A later train pass resumes dispatch or waits for the recorded job. The builder purges the slot once GitHub confirms the PR merged or closed, even before train admission. |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |

@@ -185,6 +185,17 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         note(Kind::Receipt, &r2, &s.coord_seat, 7, head, &body)
     };
     let no_gh = FakeGh::default();
+    let run_bot = |head: &str| {
+        FakeGh::default()
+            .on(
+                "api user",
+                &serde_json::json!({"login": s.owner}).to_string(),
+            )
+            .on("pulls/7/reviews", "[]")
+            .on("pulls/7", &fixture("pr-open.json").replace(HEAD, head))
+            .on("issues/7/comments?per_page", "[]")
+            .on("-X POST", r#"{"created_at":"2026-01-01T00:00:00Z"}"#)
+    };
     b.send(&note(Kind::Review, &s.controller, &r1, 8, HEAD, "Queued"))
         .await
         .unwrap();
@@ -211,6 +222,36 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
     assert_eq!(notes[0].note.head.as_deref(), Some(HEAD));
     assert!(notes[1].note.body.contains("review by r2"));
     assert!(no_gh.calls().is_empty());
+
+    // Repeat the Ready and restart routing from before its checkpoint. The owner
+    // worker sees just one request, even without a coordinator PR table.
+    let mut duplicate = ready(&w1, HEAD);
+    duplicate.body.push_str("Same head.\n");
+    b.send(&duplicate).await.unwrap();
+    b.state_del("coord.routing").await.unwrap();
+    crate::routing::round(&no_gh, &s, &b, &read(HEAD))
+        .await
+        .unwrap();
+    assert!(b.state_get(state::KEY_PRS).await.unwrap().is_none());
+    let owner = run_bot(HEAD);
+    let requests = crate::bot_request::pass(&owner, &s, &b, false)
+        .await
+        .unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].2, HEAD);
+    assert!(
+        matches!(requests[0].3, Ok(crate::bot_request::Request::Posted)),
+        "{:?}",
+        requests[0].3
+    );
+    assert_eq!(
+        owner
+            .calls()
+            .iter()
+            .filter(|call| call.contains("-X POST"))
+            .count(),
+        1
+    );
 
     // GitHub accepts the comment but loses its response, leaving a pending sendback.
     let sequence = b.send(&receipt(HEAD, Verdict::Findings)).await.unwrap().seq;
@@ -287,11 +328,8 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         "read the accepted comment and current PR once without posting again"
     );
 
-    // The earlier reviewer gets the rerun even though r1 has less queued work now.
+    // The earlier reviewer gets the rerun even though r1 would win the load tie.
     b.send(&note(Kind::Review, &s.controller, &r2, 8, HEAD, "Queued"))
-        .await
-        .unwrap();
-    b.send(&note(Kind::Review, &s.controller, &r2, 9, HEAD, "Queued"))
         .await
         .unwrap();
     let w3 = seat("w3");
@@ -309,6 +347,17 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].note.recipient, r2);
     assert!(!notes[0].note.body.contains("Earlier reviewed head"));
+    let owner = run_bot(&head);
+    let requests = crate::bot_request::pass(&owner, &s, &b, false)
+        .await
+        .unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].2, head);
+    assert!(
+        matches!(requests[0].3, Ok(crate::bot_request::Request::Posted)),
+        "{:?}",
+        requests[0].3
+    );
 
     let mut second = receipt(&head, Verdict::Findings);
     let sequence = b.send(&second).await.unwrap().seq;
@@ -327,7 +376,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
     );
 
     let mut wrong_family = receipt(&head, Verdict::Clean);
-    let mut body = state::routed_receipt(&wrong_family).unwrap();
+    let mut body = state::routed_receipt(&s.owner, &wrong_family).unwrap();
     body.family = Family::Claude;
     wrong_family.body = serde_json::to_string(&body).unwrap();
     let sequence = b.send(&wrong_family).await.unwrap().seq;
@@ -347,7 +396,16 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].note, wrong_family);
 
-    let sequence = b.send(&receipt(&head, Verdict::Clean)).await.unwrap().seq;
+    let mut qualified = receipt(&head, Verdict::Clean);
+    qualified.repo = Some(format!("{}/alpha", s.owner));
+    qualified.body = qualified
+        .body
+        .replace(
+            r#""repo":"alpha""#,
+            &format!(r#""repo":"{}/alpha""#, s.owner),
+        )
+        .replace(r#""family":"gemini""#, r#""family":"Gemini""#);
+    let sequence = b.send(&qualified).await.unwrap().seq;
     crate::routing::round(&no_gh, &s, &b, &read(&head))
         .await
         .unwrap();
@@ -373,6 +431,31 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
             .iter()
             .any(|r| r.receipt.head == head && r.receipt.verdict == Verdict::Clean)
     );
+
+    for (body, diagnostic) in [
+        (
+            qualified.body.replace(&s.owner, "secret-owner"),
+            "owner does not match",
+        ),
+        (
+            qualified.body.replace("Gemini", "secret-family"),
+            "family must be claude, gpt or gemini",
+        ),
+    ] {
+        qualified.body = body;
+        let seq = b.send(&qualified).await.unwrap().seq;
+        crate::routing::round(&no_gh, &s, &b, &read(&head))
+            .await
+            .unwrap();
+        let notes = b
+            .read_notes(&[r2.clone(), s.controller.clone()], seq, 10, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].note.recipient, r2);
+        assert!(notes[0].note.body.contains(diagnostic));
+        assert!(!notes[0].note.body.contains("secret"));
+    }
 
     // The accepted comment is still present, but the PR has moved or closed since
     // the outbox entry was saved. Even a stale batch can say it is still current.

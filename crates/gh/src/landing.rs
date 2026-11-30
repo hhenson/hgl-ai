@@ -76,7 +76,7 @@ pub enum Put {
     /// No answer read (the request may be in).
     NoAnswer,
     /// Accepted, not done yet.
-    Accepted,
+    Accepted(Option<String>),
     /// GitHub reported it merged.
     ReportedMerged,
 }
@@ -400,10 +400,16 @@ pub fn verdict(
         // Rule 9.
         Put::Refused(why) => Verdict::Refused(why),
         // Rule 10.
-        Put::Accepted => Verdict::Wait(format!(
-            "merge accepted, not done yet; still open at {}",
-            short(&pr.head)
-        )),
+        Put::Accepted(failure) => {
+            let mut why = format!(
+                "merge accepted, not done yet; still open at {}",
+                short(&pr.head)
+            );
+            if let Some(failure) = failure {
+                why.push_str(&format!("; request reported {failure}"));
+            }
+            Verdict::Wait(why)
+        }
         Put::ReportedMerged => Verdict::WaitAfterMerge {
             why: format!(
                 "merge reported done, pull request not merged yet at {}",
@@ -716,7 +722,7 @@ mod tests {
                 Ok(open()),
                 Ok(rec(None)),
                 Ok(vec![]),
-                Put::Accepted,
+                Put::Accepted(None),
                 "WAIT",
             ),
             (

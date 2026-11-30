@@ -356,11 +356,11 @@ pub(super) async fn receive(
     };
     anyhow::ensure!(
         cfg.github.merge_token_file.is_some(),
-        "merge needs the merge token (see install.md)"
+        "merge needs the merge token (see docs/install-profiles.md#auto-land-owner-setup)"
     );
     anyhow::ensure!(
         !cfg.github.landing_via_sudo && cfg.github.token_file.is_some(),
-        "landing helper needs its dedicated configuration and bot credential (see install.md)"
+        "landing helper needs its dedicated configuration and bot credential (see docs/install-profiles.md#auto-land-owner-setup)"
     );
     let ctx = Ctx {
         config_path: None,

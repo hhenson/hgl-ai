@@ -641,29 +641,67 @@ async fn pending_bot_survives_restart_then_routes_with_dispute() {
 }
 
 #[tokio::test]
-async fn pending_ready_rechecks_head_and_current_implementor_before_delivery() {
-    for moved_head in [true, false] {
-        let Some(mut f) = Flow::new(&[]).await else {
-            return;
-        };
-        let seq = f.ready("unit").await;
+async fn pending_ready_rechecks_pr_owner_and_withdrawal_even_with_risk_high() {
+    let Some(mut f) = Flow::new(&[]).await else {
+        return;
+    };
+    for (case, risk_high) in [
+        ("moved head", false),
+        ("moved head", true),
+        ("draft", true),
+        ("retargeted base", true),
+        ("withdrawn", true),
+        ("foreign withdrawal", true),
+        ("new implementor", false),
+    ] {
+        f.comments.clear();
+        f.infos[0].risk_high = false;
+        let seq = f.ready(&format!("unit {case}, risk {risk_high}")).await;
         f.run(&f.gh(FakeGh::default()), &()).await.unwrap();
-        let mut gh = FakeGh::default();
-        if moved_head {
-            gh = gh.on(
-                "pulls/7",
-                &fixture("pr-open.json").replace(HEAD, &"b".repeat(40)),
-            );
-        } else {
-            let mut tree = f.bus.trees().await.unwrap().pop().unwrap();
-            tree.seat = Seat::new("w2").unwrap();
-            tree.handoff_seq = Some(seq + 1);
-            f.bus.tree_put(&tree).await.unwrap();
+        assert!(f.outputs(seq).await.is_empty(), "parked {case}");
+
+        f.infos[0].risk_high = risk_high;
+        let mut pr = crate::testutil::json("pr-open.json");
+        match case {
+            "moved head" => pr["head"]["sha"] = json!("b".repeat(40)),
+            "draft" => pr["draft"] = json!(true),
+            "retargeted base" => pr["base"]["ref"] = json!("release"),
+            "withdrawn" | "foreign withdrawal" => {
+                let author = if case == "withdrawn" {
+                    "fleet"
+                } else {
+                    "foreign"
+                };
+                f.comment(author, &format!("[codex] Blocked: alpha#7 at {HEAD}"));
+                f.comments.last_mut().unwrap()["created_at"] = json!("2100-01-01T00:00:00Z");
+            }
+            "new implementor" => {
+                let mut tree = f.bus.trees().await.unwrap().pop().unwrap();
+                tree.seat = Seat::new("w2").unwrap();
+                tree.handoff_seq = Some(seq + 1);
+                f.bus.tree_put(&tree).await.unwrap();
+            }
+            _ => unreachable!(),
         }
         f.comment("testbot", "reached your Codex usage limits");
-        let gh = f.gh(gh);
+        let gh = f.gh(FakeGh::default().on("pulls/7", &pr.to_string()));
+        let parked = f.bus.state_get("coord.routing").await.unwrap().unwrap();
         f.run(&gh, &()).await.unwrap();
-        assert!(f.outputs(seq).await.is_empty());
+        let outputs = f.outputs(seq).await;
+        if case == "foreign withdrawal" {
+            assert_eq!(outputs.len(), 1);
+            assert_eq!(outputs[0].kind, Kind::Ready);
+            assert_eq!(outputs[0].recipient, f.settings.controller);
+            // Restart after forwarding the Ready with the previous checkpoint.
+            f.bus
+                .state_put("coord.routing", &parked.value)
+                .await
+                .unwrap();
+            f.run(&gh, &()).await.unwrap();
+            assert_eq!(f.outputs(seq).await, outputs);
+        } else {
+            assert!(outputs.is_empty(), "{case}: {outputs:?}");
+        }
         assert!(gh.inputs.lock().unwrap().is_empty());
     }
 }

@@ -63,7 +63,7 @@ hgl-ai gh tap release VERSION           the Homebrew bottle flow
 
 Run `screen` commands with the owner's `screen-rules` NKey through
 `HGL_AI_HUB_CREDENTIAL`. Add and retire each record the change in
-`decisions.log`. See docs/install.md, Hub users, for the rule fields.
+`decisions.log`. See docs/install-profiles.md, Hub users, for the rule fields.
 
 Every `gh` command takes `--dry-run`. `--json` gives machine output. Exit 3: a
 gate is not met, or `PARTIAL` (merged, a step after it not done: run the same
@@ -101,6 +101,11 @@ The first body line names runtime and action: `[codex] Ready: hgl-compiler#980 a
   it, so it outlives your turn), then `build wait ID`.
   Not run (a missing SDK, tool or recipe) goes to the controller as `blocked`; never work
   around it. A recipe change is a pull request to the repository's `recipes/`.
+- Use scripted or virtual time in unit tests. Put real-time and real-process tests
+  in the path-gated integration tier (hgl-ai#305). Fix flakes by moving the test or
+  fixing its race without widening the timeout (HPH, 2026-11-29, "I dislike realtime
+  tests in unit testing ... split these kinds of tests into an integration test
+  that we can run when we explicitly touch that code", hgl-ai#342).
 - Every other build, test, probe and generated program runs under
   `hgl-ai cap SIZE --time DUR -- ...`: 32G for one compiler run or program,
   64G for a C++ build or a whole-workspace build or test. A hit cap is a finding;
@@ -168,8 +173,15 @@ you ran:
 **Reviewer.** Fresh context per review; the bridge has merged `head` onto
 `main` in `$HGL_AI_TASK_DIR/src`. Write adversarial programs, accepting and
 rejecting, with native runtime checks; check the status label of every rule
-the change relies on. Send one `receipt` whose body is JSON:
-`{"repo","pr","head","main","reviewer","family","model","verdict":"clean|findings","evidence","limitations"}`.
+the change relies on. Send one `receipt` whose body is JSON. Use the bare
+repository name, lowercase model family, and full PR head and reviewed main
+commit. Set the verdict to `clean` or `findings`.
+
+```json
+{"repo":"hgl-ai","pr":365,"head":"1f461fa77bba922fe81383df4c475feb58b7c233","main":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","reviewer":"r9","family":"claude","model":"claude-opus-4-8","verdict":"clean","evidence":"Scripted tests passed","limitations":"Linux only"}
+```
+
+Use the actual PR, commits, seat, model and validation scope for your review.
 Use optional `findings: [{"rule":"PC-n"}]` for findings an existing pre-check
 rule should have caught, and `disputes: {"PC-n":"upheld|false-positive"}` for
 each disputed rule. Post each receipt's findings as a PR review comment at the exact head as well.

@@ -69,9 +69,9 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     }
 
     let (old, new, newer) = (HEAD.to_string(), "b".repeat(40), "c".repeat(40));
-    let read = |head: &str| {
+    let read_pr = |pr: u64, head: &str| {
         let pulls = serde_json::json!({"pullRequests": {"nodes": [
-            {"number": 7, "headRefOid": head, "headRefName": "codex/q980-fix", "baseRefName": "main"},
+            {"number": pr, "headRefOid": head, "headRefName": "codex/q980-fix", "baseRefName": "main"},
             {"number": 8, "headRefOid": HEAD, "headRefName": "codex/q981-other", "baseRefName": "main"}
         ]}});
         let response = serde_json::json!({"data": {
@@ -89,6 +89,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
         .unwrap()
         .0
     };
+    let read = |head: &str| read_pr(7, head);
     let note = |kind, from: &Seat, repo: &str, issue, head: &str, body: &str| {
         let mut n = Note::new(from.clone(), s.coord_seat.clone(), kind, body);
         n.repo = Some(repo.into());
@@ -286,6 +287,19 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
 
     // r6: findings at the batch's head, but the sendback check finds a push: the receipt
     // is dropped as superseded, with no comment and nothing for the implementor.
+    b.send(&Note {
+        recipient: r1.clone(),
+        ..note(
+            Kind::Review,
+            &s.controller,
+            "alpha",
+            7,
+            &latest,
+            "Review D after the push",
+        )
+    })
+    .await
+    .unwrap();
     let gh = FakeGh::default()
         .on("comments?per_page", "[]")
         .on("pulls/7", &at(&latest));
@@ -422,28 +436,34 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     assert_eq!(notes[0].note, findings);
     assert!(down.calls().is_empty());
 
-    // r6, third round: r1's findings at G reach the coordinator before the controller's
+    // r6: r1's findings at G reach the coordinator before the controller's
     // renewed request to r1, but are forwarded after it (empty evidence goes to the
     // controller). The forwarded copy keeps the original's sequence, so the renewed
     // request is still out after r2's second opinion and the next head goes to r1.
-    // Fourth round: the same once the original has left HGL_NOTES (retention), taken
-    // from the forward's Nats-Msg-Id.
+    // Repeat on another PR once the original has left HGL_NOTES (retention), taken
+    // from the forward's Nats-Msg-Id. These cases start fresh to exercise retargeting
+    // independently of the review round limit.
     let rounds: Vec<_> = [("9", "8", false), ("7", "6", true)]
         .map(|(g, next, expire)| (g.repeat(40), next.repeat(40), expire))
         .into();
-    for (g, next, expire) in &rounds {
+    for (i, (g, next, expire)) in rounds.iter().enumerate() {
+        let pr = 10 + i as u64;
         let (g, next, expire) = (g.clone(), next.as_str(), *expire);
         let at_g = |n: Note| Note {
             head: Some(g.clone()),
+            issue: pr,
             ..n
         };
         let mut early = receipt(&g);
-        let mut body = state::routed_receipt(&early).unwrap();
+        let mut body = state::routed_receipt(&s.owner, &early).unwrap();
+        body.pr = pr;
         body.evidence = String::new();
         early.body = serde_json::to_string(&body).unwrap();
+        let mut early = at_g(early);
         let second = {
             let mut r = answer(&r2, Family::Gemini, "Second opinion on G.");
-            let mut body = state::routed_receipt(&r).unwrap();
+            let mut body = state::routed_receipt(&s.owner, &r).unwrap();
+            body.pr = pr;
             body.head = g.clone();
             r.body = serde_json::to_string(&body).unwrap();
             at_g(r)
@@ -453,7 +473,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
         b.send(&at_g(request(&r1, "Review G again on the new main")))
             .await
             .unwrap();
-        crate::routing::round(&no_gh, &s, &b, &read(&g))
+        crate::routing::round(&no_gh, &s, &b, &read_pr(pr, &g))
             .await
             .unwrap();
         early.recipient = s.controller.clone();
@@ -477,7 +497,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
             .unwrap();
         b.send(&second).await.unwrap();
         let seq = b.send(&ready("alpha", next)).await.unwrap().seq;
-        crate::routing::round(&no_gh, &s, &b, &read(next))
+        crate::routing::round(&no_gh, &s, &b, &read_pr(pr, next))
             .await
             .unwrap();
         let notes = after(seq).await;
@@ -488,7 +508,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
             "expired source: {expire}"
         );
         assert!(notes[1].note.body.contains(&format!(
-            "alpha#7 at {next} → review by r1, retargeted from r1 at {}",
+            "alpha#{pr} at {next} → review by r1, retargeted from r1 at {}",
             &g[..8]
         )));
     }

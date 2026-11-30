@@ -1,0 +1,592 @@
+# Install profiles
+
+Status: proposed; implemented.
+
+Add these profiles to the [solo install](install.md) as needed.
+
+## Guarded server (one host)
+
+```sh
+brew install hhenson/hgraph/hgl-ai
+hgl-ai server install --listen <tailnet-address>     # as yourself; root steps via sudo
+```
+
+The server side (hub, coordinator, console) runs as its own OS user, `hgl-ai`
+(`_hgl-ai` on macOS; `--server-user`), from system units (`User=`) or launch daemons
+(`UserName`), with its configuration, credentials and data in that user's home,
+`/var/lib/hgl-ai` (`/Library/hgl-ai`; `--server-home`), mode 0700. The client side
+(bridge, agent CLIs, their sign-ins) stays yours, or another OS user's
+(`--client-user NAME`, kept for a reinstall). Each step that needs root is shown and
+runs through `sudo` only when you confirm it, on your terminal (`sudo` may ask for
+your password); `--print-root-steps` prints them as a script instead and runs none.
+The script is quoted for `sh` and names absolute paths (no `~`):
+
+| Step (root) | Linux | macOS |
+| --- | --- | --- |
+| the server user | `useradd --system --user-group --home-dir /var/lib/hgl-ai --shell /usr/sbin/nologin hgl-ai` | `sysadminctl -addUser _hgl-ai -roleAccount -home /Library/hgl-ai -shell /usr/bin/false` |
+| its home | `install -d -o hgl-ai -m 0700 /var/lib/hgl-ai`, `chown hgl-ai:hgl-ai` | `install -d -o _hgl-ai -m 0700 /Library/hgl-ai` |
+| `hgl-ai` it can run, when yours is under your home | `install -m 0755 <yours> /usr/local/bin/hgl-ai` | same |
+| its files, as the server user | `sudo -u hgl-ai env HOME=... hgl-ai server install --same-user --no-services --github-token-file /var/lib/hgl-ai/.config/hgl-ai/github.token --nats-server <chosen> ...` | same |
+| their logs | none: the journal | `install -d -o root -g wheel -m 0755 /Library/Logs/hgl-ai` |
+| units | `install -m 0644 ... /etc/systemd/system/hgl-ai-{hub,coord,console}.service`, `systemctl daemon-reload`, `enable`, `restart` | `/Library/LaunchDaemons/io.github.hhenson.hgl-ai.*.plist`, `launchctl bootout system/...` when loaded, `bootstrap system`, `kickstart` |
+| provisioning, as the server user's admin hub user | `sudo -u hgl-ai env ... HGL_AI_HUB_CREDENTIAL=.../<hub>-admin.cred hgl-ai init` | same |
+| the coordinator's GitHub token (not `--no-coord`), before it starts | `hgl-ai` (the script: its shell) reads it from your terminal without echo and pipes it to `sudo -u hgl-ai sh -c '...' sh <its home>/.config/hgl-ai/github.token`, which writes it mode 0600; nothing under `sudo` reads the terminal. Enter keeps the current one and runs nothing; `--keep-token` does not ask | same |
+| this host's client credential, for you (no root) | `sudo -u hgl-ai cat /var/lib/hgl-ai/.config/hgl-ai/hub.token \| sh -c '...' sh <your config dir>`: written by you, mode 0600 | same |
+| or, with `--client-user NAME`, for it (no root) | `sudo -u hgl-ai cat ... \| sudo -u NAME sh -c '...' sh <its home>/.config/hgl-ai`: new directories 0700, `hub.token` 0600; nothing for you | same |
+
+Root never reads a file the server user controls nor writes where a less-privileged
+user can plant a symlink: the server user reads the credential and its owner writes
+it, as themselves, in a temporary file renamed over `hub.token`. An empty read keeps
+the old one. The server home's parent must be root's (the defaults are).
+
+The same holds for the services' output, which systemd and launchd open as root:
+system units log to the journal (`journalctl -u hgl-ai-hub.service`; as a member of
+`systemd-journal` or `adm`, else with `sudo`), launch daemons to
+`/Library/Logs/hgl-ai/<service>.log` in a directory only root writes (`sudo tail`).
+Neither is in the server user's home. `server status` names them.
+
+`nats-server` is chosen once, by the install: the first on the server user's `PATH`
+(yours without your home), else the pinned release in its `<data_dir>/bin`. The unit
+and the server user's step (`--nats-server`) use the same one.
+
+`--same-user` installs the server side as yourself with user services; `doctor`
+warns that agents can then read the console's credential. See the [solo install](install.md).
+
+The server user's step of `server install`:
+
+1. Uses `nats-server` from `PATH`, or installs it (`brew install
+   nats-server` where Homebrew exists and the install is `--same-user`, else the
+   pinned release, checksum verified, into `<data_dir>/bin`). In a system install it
+   uses the one chosen for the unit, downloading only the pinned release.
+2. Makes the hub users (below): `<host>-admin`, `<host>` (this host's client,
+   in `hub.token_file`), `<host>-coord`, `console` and `viewer`, keeping existing
+   keys, and writes `<data_dir>/nats.conf` (mode 0600: listen address, JetStream
+   store, one NKey user per client with its role's permissions; with `[console]`,
+   the WebSocket listener for the console's page, below).
+3. Writes the `[server]` section, installs and starts the hub user service (its log
+   in `<data_dir>/logs`; a system install has none there),
+   waits for the port, provisions the streams and buckets as the admin user (as
+   `hgl-ai init`), then installs the coordinator service (`--no-coord` skips it)
+   and the console service (`--no-console` skips it; it needs `[console]`).
+4. Prints the client commands. A credential is copied to its host by hand or a
+   secret manager; no secret is ever printed.
+
+`server start|stop|status` manage the services (`start`, `stop` as root steps);
+`server uninstall` removes them, keeping the server user's home and JetStream store
+unless `--purge`, which also removes the user.
+
+For the coordinator token and its permissions, see the [credential table](install.md#credentials).
+
+The token step above stores the credential as the server user (`[github] token_file`).
+Run that step again to replace it. Run `hgl-ai doctor` as the coordinator user.
+Its `github tier labels` check probes the configured credential's access on
+`hgl-ai` by requesting removal of an impossible blank label from a PR.
+If tier processing fails, the controller receives a note and `coord.tiers` records
+the Ready head, timestamp and failure reason. The coordinator retries on later rounds.
+
+### Auto-land: owner setup
+
+1. Create a dedicated service account `hgl-lander` with a private mode-0700
+   home (`/var/lib/hgl-lander` on Linux). Run agent seats and builders under
+   other accounts. Install the reviewed `hgl-ai` binary at
+   `/usr/local/bin/hgl-ai` and `packaging/hgl-approve-and-merge` at
+   `/usr/local/libexec/hgl-approve-and-merge`, root-owned, mode 0755.
+   Keep both installation paths and the helper's PATH writable only by root.
+2. Give the lander a dedicated hub user with the `seat` role. It reads recipes,
+   builder registrations, receipts and verdicts, writes queued `HGL_BUILD/run.*`
+   summaries, publishes to builder inboxes, and maintains landing leases and records.
+   Install its trusted fleet
+   configuration at `/etc/hgl-ai/landing.toml`, root-owned and readable by
+   the lander. Use the same repository, gate, tier and review settings as the
+   controller. Set `[github] token_file` to a **fleet bot** token for ordinary
+   GitHub calls. Create an empty root-owned `/etc/hgl-ai/gh-empty` for the
+   privileged GitHub CLI's configuration.
+3. In the owner's GitHub developer settings, create a fine-grained PAT with
+   **Only select repositories → hgl-ai**, **Contents: read and write** and
+   **Pull requests: read and write**. Provision it with the secret manager
+   directly into the lander's private home, owned by the lander, mode 0600.
+   Set `[github] merge_token_file` in the lander's config to the canonical
+   absolute path. Every directory from the filesystem root must be owned by
+   root or the lander, with group and other write disabled. The reader opens
+   each component without following symlinks.
+4. In the controller agent's configuration, set `[github] landing_via_sudo = true`
+   and keep its ordinary bot credential. Use `visudo` to grant its OS login
+   only the installed helper, running as the lander. Replace `controller-login`
+   with that login.
+
+```sudoers
+Cmnd_Alias HGL_LAND = /usr/local/libexec/hgl-approve-and-merge
+Defaults!HGL_LAND env_reset, !setenv
+controller-login ALL=(hgl-lander) NOPASSWD: NOSETENV: HGL_LAND
+```
+
+`gh land` and `gh merge-if-clean` invoke the helper with the repository, PR
+number, head and current main SHA. It accepts only `hgl-ai`, resets the
+environment and working directory, acquires the normal landing lock and runs
+the gate with its own config. Delegated requests use the registered task and
+require automatic gate checks. For a landing train, enable
+`[github.gate.hgl-ai] train = true` in both configurations and give the lander
+access to the train state. The helper rechecks the queued front under the lock.
+Dry runs use the agent's bot account locally.
+During setup, verify from the agent login that the token file is unreadable
+and that `sudo -l` grants only the intended landing command as this user.
+
+The helper returns the reason for a gate deferral and releases the landing
+lock. An unresolved review thread, pending check or requested build returns
+exit 3. Retry the same command after the condition clears. The new attempt
+checks the current head, main and verdict. Once GitHub accepts a merge, the
+helper polls its status within the remaining deadline and lease time.
+Slow reads report their stage on stderr.
+The delegated operation has an 18-minute ceiling (or a shorter positive
+`gh land --timeout`). On timeout or SIGTERM it drains lease releases. The
+client allows another 20 seconds for startup and cleanup, then sends TERM to
+sudo and allows ten seconds before KILL.
+
+After a hard kill, run `hgl-ai gh release-stale-land hgl-ai --dry-run` from
+the landing client. Omit `--dry-run` to release. A delegated client invokes the
+updated installed helper so the lander checks its own lease. Recovery
+requires the recorded host identity, a missing local PID, and the lease's
+observed revision. Older leases without an installation identity expire normally.
+
+Before applying the ruleset, merge a `CODEOWNERS` file on the PR base branch
+with a catch-all `* @<owner>` entry naming the single owner.
+
+After deploying the landing binary, the owner applies the following JSON with
+`POST /repos/{owner}/hgl-ai/rulesets`. Verify that all three GitHub Actions
+checks are required on `main` before retiring `merge_by_admin`. Keep
+`protect_main` active for deletion and force-push protection.
+Keep strict up-to-date checks disabled (HPH, 2026-11-29, "Turn strict off").
+
+```json
+{
+  "name": "gated_main",
+  "target": "branch",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": {"ref_name": {"include": ["refs/heads/main"], "exclude": []}},
+  "rules": [
+    {"type": "pull_request", "parameters": {
+      "required_approving_review_count": 1, "dismiss_stale_reviews_on_push": true,
+      "require_code_owner_review": true, "require_last_push_approval": true,
+      "require_extra_approval_for_unattributed_changes": true,
+      "required_review_thread_resolution": false, "allowed_merge_methods": ["merge"]
+    }},
+    {"type": "required_status_checks", "parameters": {
+      "strict_required_status_checks_policy": false,
+      "required_status_checks": [
+        {"context": "lint", "integration_id": 15368},
+        {"context": "test (ubuntu-latest)", "integration_id": 15368},
+        {"context": "web", "integration_id": 15368}
+      ]
+    }}
+  ]
+}
+```
+
+The owner is the single code owner. Only the owner's approval satisfies the
+code-owner requirement; the lander supplies that approval at the exact head.
+With no bypass actors, a PR authored or last pushed by the owner cannot obtain
+the required code-owner approval, so agents author and push PRs.
+
+After applying the ruleset, use a test PR to verify that a non-owner approval
+leaves code-owner review pending and the lander's approval at the current head
+satisfies it. GitHub requires approval from someone other than the last pusher.
+Verify that a new bot push requires fresh approval, including when the old head
+received its approval after the push. On the first merged PR, verify the
+approval's `commit_id`, the PR's `merged_by.login` and the merge commit.
+
+During the intake cutover, deploy and verify the coordinator's triage delivery
+before disabling the interim `hgl-intakewatch` timer.
+
+For an existing `hgl-buildwatch` user timer, upgrade the CLI and set
+`github.note_authors` in the timer's configuration to the fleet logins
+allowed to post Ready comments (the owner already counts). The timer needs
+read access to repository contents, pull requests and issue comments.
+Install the filtered sender in place of the script its service runs:
+
+```sh
+install -m 0755 packaging/hgl-buildwatch "$HOME/.local/bin/hgl-buildwatch"
+```
+
+The next tick imports the old watermark. A fresh install starts with the
+already finished runs marked seen. Later ticks batch failed and not-run builds
+from clean main or an open PR's current head built after Ready. Dirty and
+pre-Ready author builds stay with the author. The cursor is on the hub.
+
+The server user's own commands run with `sudo -u hgl-ai env HOME=/var/lib/hgl-ai
+hgl-ai ...` (`server user add`, `doctor`).
+
+### Slack Q&A and status
+
+Use the existing Slack app with Socket Mode, `chat:write`, `groups:history`,
+`app_mentions:read`, and the `message.groups` and `app_mention` bot events.
+Do not grant `channels:history`, `im:history`, or `mpim:history`; the adapter
+requires private channel history only. Reinstall the app after changing scopes.
+Enable `settings.interactivity.is_enabled` in the
+app manifest for the answer and Close buttons. Socket Mode delivers their callbacks
+over the outbound connection. Install it in the workspace and invite it to the
+private `#hgl-qa` channel. In the server user's configuration add the workspace,
+channel and owner member IDs, and use the owner's console handle:
+
+```toml
+[slack]
+team = "T12345678"
+channel = "C12345678"
+user = "U12345678"
+handle = "Owner Handle"
+```
+
+In the app settings, generate an app-level token with `connections:write` under
+**Basic Information** and copy the installed bot token from **OAuth &
+Permissions**. Run `hgl-ai server install --slack --keep-token --print-root-steps`
+and review the printed script before running it. Paste the tokens at its
+no-echo prompts. The script writes `slack-app.token` and `slack-bot.token` under
+the server user's `~/.config/hgl-ai/`, both mode 0600. Enter keeps a token file
+already in place. With `--keep-token`, only missing Slack tokens are prompted for.
+A plain server reinstall retains the Slack service once enabled.
+
+The script provisions the Slack hub user and starts `hgl-ai-slack` as the server
+user alongside the console. The adapter opens outbound HTTPS and WebSocket
+connections. `server status` shows its service state and log location. `doctor`
+reports a recorded startup error and its fix. After upgrading an existing Slack
+install, rerun `hgl-ai server install --slack --keep-token --print-root-steps` and
+apply the reviewed root steps to refresh hub permissions and restart the services.
+
+For hourly status digests, invite the Q&A bot to a separate private channel
+such as `#hgl-status`. Add its ID to the server user's existing `[slack]`
+section.
+
+```toml
+status_channel = "C12345679"
+```
+
+Apply the steps printed by `hgl-ai server install --slack --keep-token --print-root-steps`
+to refresh hub permissions and restart the console and adapter. Both channels
+use the same app scopes and tokens. Run `hgl-ai doctor` as the server user to
+check whether `status_channel` is set. Leaving it unset disables hourly digests.
+
+The console's Status page and telemetry's Status reports tab render report
+Markdown. Slack displays reports in native Markdown blocks and links each
+preview to the full report in the console.
+
+### Upgrading an install from before hgl-ai#63
+
+Its units append to `<data_dir>/logs/*.log` in the server user's home, opened by
+root; `doctor` (`service <name> log`) and `server status` report it. Rerun
+`hgl-ai server install` as yourself (the earlier address, host and console are
+kept). Its root steps reinstall the units, then `systemctl daemon-reload` and
+`restart` on Linux. On macOS it first makes `/Library/Logs/hgl-ai`, then for each
+loaded daemon runs `launchctl bootout`, `bootstrap` and `kickstart`. The old logs stay
+in `<data_dir>/logs`; the server user may delete them (`sudo -u hgl-ai rm -r
+/var/lib/hgl-ai/.local/share/hgl-ai/logs`).
+
+## Hub users
+
+Every client has its own NKey user (OWN-5). `<data_dir>/hub-users.toml` lists
+names, roles and public keys; a credential (`user`, `role`, `seed`, mode 0600) is
+written once to `~/.config/hgl-ai/hub-users/<name>.cred` (the server user's home in
+a system install: run `server user` there as `sudo -u hgl-ai env HOME=/var/lib/hgl-ai
+hgl-ai server user ...`).
+
+| Role | May publish |
+| --- | --- |
+| `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
+| `coord` | a seat's, `HGL_METRICS`, and `HGL_PRECHECK/counter.>` |
+| `builder` | a seat's, and the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15) |
+| `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log` |
+| `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
+| `screen` | publishes `hgl.notes.screen.<seat>`; reads and writes `HGL_SCREEN/log.>`; pulls and acknowledges `inbox-screen`; reads `HGL_STATE`, `HGL_TREES`, `HGL_SCREEN/rule.>` and `HGL_PRECHECK` rules and counters |
+| `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` |
+| `precheck-rules` | reads and writes `HGL_PRECHECK/rules` only |
+| `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold` (the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
+| `admin` | everything (`hgl-ai init`, `server install`, `build recipe import`) |
+
+The console keeps session state in `HGL_CONSOLE`. The Slack adapter reads its own
+delivery state, its durable `HGL_OWNER` feeds and opening events by sequence.
+The controller uses `screen-rules` for rule writes and log reads. The `SCREEN`
+and `SCREEN_RULES` accounts isolate JetStream replies on the role-account layout.
+The console can read the Slack permalink index.
+Seat, coordinator and builder users read `HGL_OWNER` through short-lived consumers.
+The `viewer` reads only the telemetry, as above.
+
+Each user's replies go to its own inbox, `_INBOX.<public key>`, and that is all it may
+subscribe to: no user reads another's JetStream or KV replies (the console's sessions,
+threads, notes); the `viewer`'s is `_INBOX_VIEWER`. A client before this used the shared
+`_INBOX.>`, which the hub then refuses. Upgrade the clients first (their inbox works on an
+older hub too), then rerun `hgl-ai server install`; until then `doctor` on the hub warns
+`hub inboxes`. Rerun `hgl-ai client install` to replace the running bridge and
+builder processes, which keep using the shared inbox until replaced.
+
+`doctor` checks the role boundaries (hgl-ai#141):
+
+- `hub boundary` (every host): tries writes to `HGL_CANARY`, which no role may make,
+  directly and as a JetStream reply subject, and reports one that arrives. That is a
+  breach detector, never proof of isolation:
+  - a write seen fails on role accounts;
+  - one account warns until the cutover (hgl-ai#147);
+  - `ok` only on the hub, when it serves role accounts and `nats.conf` passes the account
+    audit;
+  - elsewhere it warns "cannot test".
+- `hub accounts` (the hub): `nats.conf` against the registry: each role's users in its
+  own account, the admin alone in `HUB`, no stream exports, no export wider than the
+  access table, imports within it. Users in one account warn.
+- `hub clients` (the hub): live hosts whose client cannot use role accounts yet.
+- `hub` looks up only the streams and buckets the host's role may read.
+
+```sh
+hgl-ai server user add build-1 --role seat         # writes hub-users/build-1.cred
+hgl-ai server user add build-2 --role seat --nkey U...   # a host's own key; no secret here
+hgl-ai server user add lab1-builder --role builder # its builder: [builder] credential
+hgl-ai server user list
+hgl-ai server user remove build-1                  # the hub refuses it from then on
+```
+
+Generate the `screen-rules` credential in the owner's OS account on the hub host.
+Keep the seed in that account's private configuration. Only the public key goes
+to the server user. [NATS `nk` commands](https://github.com/nats-io/nkeys/blob/main/nk/README.md)
+
+```sh
+(
+    umask 077
+    set -C
+    mkdir -p ~/.config/hgl-ai/hub-users &&
+        nk -gen user > ~/.config/hgl-ai/hub-users/controller-rules.seed
+)
+nk -inkey ~/.config/hgl-ai/hub-users/controller-rules.seed -pubout
+```
+
+Register the printed public key as the hub's server user with
+`hgl-ai server user add controller-rules --role screen-rules --nkey U...`.
+Rerun `hgl-ai server install` on an existing hub to load the updated grants.
+
+Use that key as `HGL_AI_HUB_CREDENTIAL` with `hgl-ai screen rule add FILE`,
+`rule retire ID`, `rule list`, `rule show ID` and `screen log [--since SEQ]`.
+
+Set `[github] screen_intake = "screen"` and provision the hub to subscribe the
+screen to the controller's notes. Give `[screen] credential_file` the screen
+role's NKey credential and run `hgl-ai bridge run --seat screen` alongside
+the ordinary bridge. The ordinary host credential records usage and holds
+the screen lease. The screen runs Claude Haiku with tools disabled. The
+configured Terra primary is skipped until the Codex CLI can enforce an empty
+tool list.
+Load one JSON rule with `id`, `kinds`, `roles`, a one-sentence `when`,
+`action` (`close` or `answer`), `reply` for an answer, `cites`
+(`repo#number` or an exact decision line), and `expires` (UTC
+`YYYYMMDDTHHMMSSZ`). New rules start in `shadow`. If a rule command reports
+a pending decision-log write, repeat the same command to finish it.
+
+`user add` and `remove` rewrite `nats.conf` and reload the hub (SIGHUP through
+its pid file; connections that stay valid are kept). On the client: `hgl-ai client install --token-file <the .cred>`. A
+credential file may also be a bare NKey seed (`SU...`). `hgl-ai init` needs the
+admin user: `HGL_AI_HUB_CREDENTIAL=~/.config/hgl-ai/hub-users/<hub>-admin.cred hgl-ai init`.
+
+### From a single token
+
+A hub installed before hub users keeps its shared token (`[server] auth =
+"token"`); `doctor` warns that any client can then publish as the owner. To move:
+
+1. On the hub, `hgl-ai server user add <label> --role seat` for every other host;
+   copy each credential to its host.
+2. `hgl-ai server install --users`: users replace the token, the hub restarts,
+   this host's `hub.token` becomes its seat credential and its bridge restarts.
+   Other clients are refused until step 3.
+3. On each other host, `hgl-ai client install --hub ... --token-file <credential> --host <label>`.
+4. `hgl-ai doctor` everywhere: `hub auth` is `ok`.
+
+## Multi-host and builders: clients
+
+Seat hosts need Git 2.43.0 or newer on the bridge's `PATH` for the task tree's
+`git show-ref --exists` check. `hgl-ai doctor` checks the bridge service's recorded
+`PATH` when available. If the upgrade changes which directory provides Git, rerun
+`hgl-ai client install` with the updated `PATH`.
+
+```sh
+brew install hhenson/hgraph/hgl-ai
+hgl-ai client install --hub nats://<hub>:4222 --token-file ~/hub.token --host build-1
+hgl-ai seat add w1 --role implementor --runtime codex --tier frontier --effort high
+hgl-ai seat add r1 --role reviewer --runtime claude --tier frontier --effort xhigh
+hgl-ai doctor
+```
+
+`client install`:
+
+1. Writes or merges `~/.config/hgl-ai/config.toml` and copies the token
+   beside it with mode 0600.
+2. Checks the hub connection. When it fails, the files stay and the command
+   exits 10.
+3. Finds the installed agent CLIs (`claude`, `codex`, `agy`) and installs the
+   skill into each.
+4. Installs and starts the bridge user service, with the `PATH` of the install, and
+   the builder service (`hgl-ai builder run`; `--no-builder` skips it), which builds
+   this host's platform for the fleet (`docs/build.md`). SDK prefixes for recipes go in
+   `[builder.sdk]`.
+
+On Linux, the first install over a bridge without handover support restarts it
+normally. Later installs alternate between `hgl-ai-bridge.service` and
+`hgl-ai-bridge-next.service`. The replacement starts in its own service cgroup,
+signals readiness after connecting to the hub, and waits for the seat leases.
+If startup fails, the incumbent stays selected and the install can be retried.
+The installer disables automatic restarts for the retiring unit before asking
+it to drain with SIGHUP. The old bridge
+hands back unacknowledged notes and releases each seat as soon as that seat's
+turn finishes. Once all seats are released, the old service exits cleanly.
+`hgl-ai bridge status`, `hgl-ai hosts`, `hgl-ai doctor`, and telemetry show the
+bridge PID for each seat and how many turns the outgoing bridge is waiting for.
+Doctor also reports the selected service unit. If an install is attempted during
+handover, retry it after the outgoing bridge exits.
+
+For bridges managed outside these systemd units, start the replacement with the
+same configuration and seats under a separate supervisor job and send SIGHUP to
+the old bridge PID. Use separate jobs on macOS too. `bridge run` waits up to
+`limits.turn_timeout` after SIGHUP by default. Set `--handover-timeout` when
+starting a bridge to override that wait. At the deadline the old bridge stops
+remaining turns, makes their unacknowledged notes available for redelivery, and
+alerts the controller.
+
+After starting the upgraded bridge, retire the interim usage schedule on Linux with
+`systemctl --user disable --now hgl-usage.timer` wherever that timer was installed.
+
+For a builder running as a separate OS user, pass `--builder-user NAME` to
+`client install`. It records the user and leaves installation of that user's
+builder service to the administrator. Configure that user's own `config.toml`
+with `seat = []` and a `[builder]` section, and put its builder-role credential
+in `[builder] credential`, readable only by that user. Start the builder service
+under that account. Doctor checks the system service or the named user's service
+when its service manager is accessible. Remove any old client-user builder
+service when moving it to the separate account.
+
+`client uninstall` removes the services and the skills, keeping the
+configuration unless `--purge`. Both installers take `--dry-run`, and
+`--linger` to run `loginctl enable-linger` on Linux so services survive logout.
+
+## Console (hub host)
+
+The console (docs/owner.md) serves the owner over HTTPS at a stable name, as its
+own hub user `console`.
+
+1. **Name and TLS.** Pick the name, for example the hub's tailnet name
+   `hub.example.ts.net`. Either a local TLS proxy in front of plain HTTP on loopback:
+
+   ```sh
+   hgl-ai server install --console-url https://hub.example.ts.net \
+       --console-user "owner@example.com=This Dude"
+   tailscale serve --bg --https=443 http://127.0.0.1:8443
+   ```
+
+   or the console's own certificate (`tailscale cert hub.example.ts.net`, or any CA),
+   with `listen` on the tailnet address and `tls_cert`, `tls_key` in `[console]`.
+   Never listen on `0.0.0.0` or a public interface.
+
+   The telemetry page reads the hub through its WebSocket listener, which `server
+   install` turns on with the console (hub users only): `[server] websocket_port`
+   (4223), on loopback, plain, taking only pages of the console's URL
+   (`allowed_origins`). The proxy serves it on the console's origin, so the page
+   stays same-origin; `server install` prints the step and does not run it:
+
+   ```sh
+   tailscale serve --bg --https=443 --set-path /nats http://127.0.0.1:4223
+   ```
+
+   The page reads as hub user `viewer`, whose credential `server install` writes and
+   names in `[console] viewer_credential`. A system install (`--server-user`) prints
+   the same step, with `--print-root-steps` as a comment.
+2. **Users.** `[console] users`, one entry per person, keyed by email:
+
+   ```toml
+   users = [
+     { email = "owner@example.com", handle = "This Dude", github = "<login>",
+       apple = "<relay>@privaterelay.appleid.com" },
+     { email = "second@example.com", handle = "Two" },   # Apple and Google by this email
+   ]
+   ```
+
+   `handle` is the name the user signs with (OWN-10). `apple` and `google` default to
+   `email`; set `apple` when Apple hides the address behind a relay. Without `github`,
+   a GitHub account whose verified emails include `email` signs in as the user. Edit
+   the list, then restart the console service; `doctor` fails on the earlier forms
+   (`"hhenson"`, `{ id, handle }`) and names the email to add.
+3. **GitHub OAuth app** (github.com → Settings → Developer settings → OAuth Apps → New):
+   homepage `https://<name>`, callback `https://<name>/auth/github/callback`. Put the
+   client id in `[console.github] client_id` and the client secret in
+   `~/.config/hgl-ai/console/github.secret` (mode 0600). The console asks for
+   `user:email` (read-only) to match a user without a `github` login.
+4. **Sign in with Apple** (developer.apple.com → Identifiers): an App ID with Sign in
+   with Apple, a Services ID for the console with domain `<name>` and return URL
+   `https://<name>/auth/apple/callback`, and a key with Sign in with Apple. Put the
+   Services ID, team id and key id in `[console.apple]`, the `.p8` key in
+   `~/.config/hgl-ai/console/apple.p8` (mode 0600).
+5. **Google** (console.cloud.google.com): a project; APIs & Services → OAuth consent
+   screen (External or Internal, scopes `openid` and `email`, the users as test users
+   while it is in testing); Credentials → Create credentials → OAuth client ID → Web
+   application, authorised redirect URI `https://<name>/auth/google/callback`. Put the
+   client id in `[console.google] client_id` and the client secret in
+   `~/.config/hgl-ai/console/google.secret` (mode 0600).
+
+   One of GitHub, Apple or Google is enough.
+6. **Notifications** (`[[console.notify]]`, tried in order): an ntfy topic URL (a
+   hard-to-guess topic, or a token in `token_file`), a Slack incoming webhook URL in
+   `webhook_file`, SMTP as the last resort (without `to`, every user's `email`).
+   Secrets in mode-0600 files.
+7. `hgl-ai doctor`, then open `https://<name>/signin`: a provider once, then register a
+   passkey; later sign-ins use the passkey. A new device: a provider again.
+
+The console's credential and secrets belong to the server user; `doctor`, run as
+the client user, checks that it (and so its agents) cannot read them. It finds the
+server user and its home from the hub's system unit (`User=`, `HOME`). With
+`--client-user NAME`, `doctor` as you checks the server side only and points at
+`sudo -u NAME env HOME=<its home> hgl-ai doctor`; there it finds the bridge without a
+login session (`/run/user/<uid>`) and the CLIs on the bridge unit's `PATH` or in
+`~/.local/bin`.
+
+## Agents
+
+The bridge starts headless turns by itself when notes arrive, for every seat but
+an interactive controller. The controller is interactive by default; with
+`hgl-ai seat add controller --role controller ... --headless` (`headless = true`) the
+bridge serves it too (OWN-7) and no session waits for it. An interactive session
+for a seat, for example the controller:
+
+```sh
+hgl-ai agent start controller      # tmux session hgl-controller
+hgl-ai agent attach controller
+hgl-ai agent stop controller
+```
+
+The session starts the seat's runtime with its model and effort in
+`<work_root>/<seat>/_interactive` (`--cwd` overrides), with `HGL_AI_SEAT`,
+`HGL_AI_ROLE`, `HGL_AI_TASK_DIR` and `TMPDIR` set.
+
+Each CLI must be signed in once by its user (`claude`, `codex login`, `agy`).
+`doctor` reports a CLI that is installed but not signed in, and for `codex`
+whether it applies the turns' permission profile (`codex profile`) and loads its
+`config.toml` under `--strict-config` (`codex config`).
+
+## Proxy builders
+
+A Windows host is built from a Linux or macOS host over ssh (`docs/build.md` §2a); it
+runs no hgl-ai.
+
+1. On the remote: the OpenSSH server, key authentication for the proxy's user, `git`
+   and the toolchains on that user's `PATH` (Rust, CMake, Ninja, MSVC as the recipes
+   need), and a work directory.
+2. On the proxy: an alias in `~/.ssh/config` that logs in without a prompt
+   (`ssh winbox exit` works), then in `config.toml`:
+
+   ```toml
+   [[builder.remote]]
+   platform = "windows"
+   ssh = "winbox"
+   work_dir = "C:/hgl-ai/work"
+   shell = "powershell"
+   ```
+
+3. Restart the builder service. `hgl-ai builder list` shows the remote with `via
+   <proxy>`, its reachability, free disk and tool versions.
+
+The alias and directory stay in the proxy's file, never on the hub.
+
+The pre-check rule writer uses a separate owner-held `precheck-rules` NKey. Generate
+its seed in the owner's account and register only its public key with
+`server user add --role precheck-rules --nkey`; the installer writes no seed.
+The controller applies proposed files with that credential. Isolated accounts are
+required for the write boundary.

@@ -38,7 +38,7 @@ GitHub stays the record (PROTO-1).
   events. Slack supports the same owner thread actions as the console, including
   starting a conversation. It uses a separate hub credential and subject. The hub
   denies seats and the coordinator write access to `hgl.owner.>`,
-  `hgl.notes.owner.>` and `HGL_THREADS` (docs/install.md, Hub users).
+  `hgl.notes.owner.>` and `HGL_THREADS` (docs/install-profiles.md, Hub users).
   - NATS stores a message under the subject it was published on, so a receiver checks
     the subject, never a header or the payload: the bridge accepts sender `owner` only on
     `hgl.notes.owner.<recipient>` and nothing else there; the console folds owner events
@@ -131,7 +131,8 @@ At the top of each hour the console batches the controller's status reports,
 including milestone reports, recent answers to questions and newly opened `p2`
 questions that are still open. The first batch reads the previous hour and takes
 over any pending `p2` notifications. The digest includes previews and links to the
-console's status reports, decisions and questions.
+console's status reports, decisions and questions. Slack renders reports in native
+Markdown blocks. Reports in a digest share the 12,000-character Markdown limit.
 Decision previews use the folded answer and its handle, or `owner` when the handle
 is absent. Entries recorded only in `decisions.log` stay in the console.
 
@@ -158,7 +159,7 @@ but one exception: an issue or pull request is `repo #N` and a link to it on Git
 (`[github] owner`, from `GET /api/session`), save on the Queue tab, which still shows the
 titles `backlog` stores, those of private repositories included, as before this page
 (titles of public repositories only follow in hgl-ai#173). The header names
-the user by handle only. Its subject permissions are read-only, but replies are not enforced until hgl-ai#141 (docs/install.md,
+the user by handle only. Its subject permissions are read-only, but replies are not enforced until hgl-ai#141 (docs/install-profiles.md, Hub users;
 docs/design.md §9). The console hands its credential to a signed-in page
 (`GET /api/viewer`), which keeps it in memory only. A tab per area; the selected tab
 is the URL fragment (`/telemetry#prs`):
@@ -171,6 +172,7 @@ is the URL fragment (`/telemetry#prs`):
 | Queue | claimable issues in the order work is handed out (`codex-priority`, then `queue_priority`, then oldest), with the titles `backlog` stores (every repository's, private ones too, until hgl-ai#173) | `HGL_STATE/backlog` |
 | Backlog | open issues per repository and label as bars; open, opened, closed and net per day (burndown, 14 days) | `HGL_STATE/backlog`, `HGL_METRICS` |
 | Landings | the newest 50 well-formed lines of `[github] repos`; the merge commit on a row's detail | `HGL_STATE/landed.log` |
+| Status reports | Recent reports with formatted Markdown | Authenticated `GET /api/reports` |
 | Fleet | `mode`, `hold`, stale trees, open questions by priority | `HGL_STATE`, `GET /api/session` |
 | Builds | the newest 40 runs; live builders: platform, executor, state, reachable, slots and busy, free disk, toolchains | `HGL_BUILD/run.*`, `HGL_HOSTS/builder.*` |
 | Usage | per login and limit: a bar of percent used, reset, and run-out risk (the window's burn rate so far against the time to reset; "no forecast" early in a window; a reading from a window that has since reset says so); runtime, host, plan, observed | `HGL_USAGE` |
