@@ -692,11 +692,9 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         return crossing::release_local(ctx, &cfg, "hgl-ai", *dry_run).await;
     }
     let gh = match args.cmd.as_ref() {
-        Cmd::Bot { cmd } => GhCli {
-            launch: match cmd {
-                BotCmd::Run { .. } => GhLaunch::Unattended,
-                BotCmd::Request { .. } => GhLaunch::Operator,
-            },
+        // Bot requests use the owner's gh login, including when polling the queue.
+        Cmd::Bot { .. } => GhCli {
+            launch: GhLaunch::Operator,
             ..GhCli::default()
         },
         // The coordinator delivers durable alerts even when GitHub auth fails.
