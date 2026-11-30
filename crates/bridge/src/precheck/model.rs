@@ -77,6 +77,7 @@ pub async fn run(
             model.runtime,
             &credentials,
             &spec,
+            proc::AgentLaunch::Host,
             limits,
             stopped,
             None,

@@ -41,7 +41,6 @@ impl Screen<'_> {
             let mut parser = Parser::new(model.runtime);
             let (_stop, stopped) = watch::channel(Stop::None);
             let marker = self.bridge.next_marker(&Seat::screen());
-            let spec = command(bin, &model, prompt, &path, &marker);
             let limits = Limits {
                 mem_bytes: self.bridge.cfg.limits.memcap_gb.saturating_mul(1 << 30),
                 timeout: time_left.min(Duration::from_secs(60)),
@@ -49,10 +48,26 @@ impl Screen<'_> {
                 kill_grace: self.bridge.opts.kill_grace,
                 method: self.bridge.opts.cap_method,
             };
+            let sandbox = match crate::seatbelt::seat(
+                &self.bridge.cfg,
+                &self.bridge.opts,
+                model.runtime,
+                &path,
+                None,
+                true,
+            ) {
+                Ok(sandbox) => sandbox,
+                Err(e) => {
+                    tracing::warn!("Seatbelt seat: {e}");
+                    return None;
+                }
+            };
+            let spec = command(bin, &model, prompt, &path, &marker, sandbox.as_ref());
             let outcome = proc::run_agent(
                 model.runtime,
                 &self.bridge.opts.usage_sources.credentials.screen(),
                 &spec,
+                proc::AgentLaunch::Screen(sandbox.as_ref()),
                 limits,
                 stopped,
                 None,
@@ -92,7 +107,14 @@ impl Screen<'_> {
     }
 }
 
-fn command(bin: &Path, model: &Resolved, prompt: &str, cwd: &Path, marker: &str) -> CmdSpec {
+fn command(
+    bin: &Path,
+    model: &Resolved,
+    prompt: &str,
+    cwd: &Path,
+    marker: &str,
+    sandbox: Option<&hgl_ai_seatbelt::Launch>,
+) -> CmdSpec {
     // Launch with the runtime's login environment and none of the bridge's credentials.
     let mut args = vec![OsString::from("-i")];
     for key in [
@@ -104,10 +126,23 @@ fn command(bin: &Path, model: &Resolved, prompt: &str, cwd: &Path, marker: &str)
         "TMPDIR",
         "CLAUDE_CONFIG_DIR",
     ] {
-        if let Some(value) = std::env::var_os(key) {
+        if let Some(value) = sandbox
+            .and_then(|s| s.env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
+            .or_else(|| std::env::var_os(key))
+        {
             let mut pair = OsString::from(format!("{key}="));
             pair.push(value);
             args.push(pair);
+        }
+    }
+    if let Some(run) = sandbox {
+        for (key, val) in &run.env {
+            if key == "CLAUDE_CODE_TMPDIR" {
+                let mut pair = key.clone();
+                pair.push("=");
+                pair.push(val);
+                args.push(pair);
+            }
         }
     }
     args.extend(
@@ -135,6 +170,9 @@ fn command(bin: &Path, model: &Resolved, prompt: &str, cwd: &Path, marker: &str)
         ]
         .map(OsString::from),
     );
+    if cfg!(target_os = "macos") {
+        args.extend(["--settings", r#"{"sandbox":{"enabled":false}}"#].map(OsString::from));
+    }
     args.extend(model_args(model).into_iter().map(OsString::from));
     CmdSpec {
         isolated: false,

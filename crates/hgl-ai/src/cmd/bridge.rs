@@ -41,6 +41,9 @@ struct RunArgs {
     /// Record the installed macOS bridge's sign-in checks for doctor.
     #[arg(long, hide = true)]
     record_sign_in: bool,
+    /// Validate the installed macOS seat profile before serving.
+    #[arg(long, hide = true)]
+    require_seatbelt: bool,
     /// Wait for systemd's readiness handshake when started as its managed unit.
     #[arg(long, hide = true)]
     systemd_notify: bool,
@@ -54,16 +57,23 @@ fn handover_timeout(s: &str) -> Result<Duration, String> {
 
 pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
     match args.cmd {
-        Cmd::Run(a) => serve(ctx, a, notify_socket).await,
+        Cmd::Run(a) => Box::pin(serve(ctx, a, notify_socket)).await,
         Cmd::Status => super::state::hosts(ctx).await,
     }
 }
 
 async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
+    if a.require_seatbelt {
+        hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::Seat)?;
+    }
     if a.seats.iter().any(Seat::is_precheck) {
         anyhow::ensure!(
             a.seats == [Seat::precheck()] && !a.systemd_notify,
             "precheck runs as its own bridge service"
+        );
+        anyhow::ensure!(
+            !a.require_seatbelt,
+            "the installed seat profile cannot be requested for the dedicated precheck service"
         );
         let cfg = ctx.load_config()?;
         let path = cfg
@@ -139,7 +149,9 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
         title: Arc::new(GhTitle::new(&cfg)),
         disk: Arc::new(Statvfs),
     };
-    let opts = Options::from_config(&cfg);
+    let mut opts = Options::from_config(&cfg);
+    opts.require_seatbelt = a.require_seatbelt;
+    opts.config_path = Some(ctx.config_path()?);
     let bridge = Bridge::new(cfg, bus, trees, deps, opts);
     if let Some((screen, controller)) = screen {
         let (tx, rx) = watch::channel(false);

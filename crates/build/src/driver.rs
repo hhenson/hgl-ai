@@ -286,6 +286,11 @@ pub fn drive(
         progress(&s);
         s.steps.pop();
         let spec = StepSpec {
+            cargo_slot: opts
+                .env
+                .iter()
+                .find(|(k, _)| k == "CARGO_BUILD_BUILD_DIR")
+                .map(|(_, v)| v.into()),
             name: step.name.clone(),
             script: step
                 .run_for(platform)

@@ -282,8 +282,17 @@ async fn assign_then_sendback_resumes_then_landed_cleans_up() {
     assert_eq!(calls.len(), 1);
     let c = &calls[0];
     assert_eq!(c.cwd, dir.join("src").display().to_string());
+    let tmp = std::path::Path::new(&c.env["TMPDIR"]);
+    if cfg!(target_os = "macos") && hgl_ai_seatbelt::needs_profile(false).unwrap() {
+        assert_eq!(
+            tmp.parent(),
+            Some(dir.as_path()),
+            "private per-turn scratch"
+        );
+    } else {
+        assert_eq!(tmp, dir.join("tmp"));
+    }
     for (k, v) in [
-        ("TMPDIR", dir.join("tmp").display().to_string()),
         ("CARGO_TARGET_DIR", dir.join("build").display().to_string()),
         ("HGL_AI_TASK_DIR", dir.display().to_string()),
         ("HGL_AI_SEAT", "w1".into()),

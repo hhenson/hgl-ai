@@ -30,6 +30,10 @@ pub struct TurnInput<'a> {
 /// ([`CmdSpec::input`]), never in an argument: Linux caps one argument at 128 KiB, and a
 /// note may be up to 1 MiB. The caller adds environment and the cap.
 pub fn command(program: &Path, t: &TurnInput) -> CmdSpec {
+    command_with_policy(program, t, false)
+}
+
+pub(crate) fn command_with_policy(program: &Path, t: &TurnInput, seatbelt: bool) -> CmdSpec {
     let mut a: Vec<OsString> = Vec::new();
     let mut input = t.prompt.as_bytes().to_vec();
     let s = |a: &mut Vec<OsString>, v: &[&str]| a.extend(v.iter().map(OsString::from));
@@ -53,6 +57,9 @@ pub fn command(program: &Path, t: &TurnInput) -> CmdSpec {
                 s(&mut a, &["--resume", id]);
             }
             s(&mut a, &["--permission-mode", "bypassPermissions"]);
+            if seatbelt {
+                s(&mut a, &["--settings", r#"{"sandbox":{"enabled":false}}"#]);
+            }
             add_dirs(&mut a);
         }
         Runtime::Codex => {
@@ -65,8 +72,12 @@ pub fn command(program: &Path, t: &TurnInput) -> CmdSpec {
             // running read-only, without network (hgl-ai#59). `doctor` probes both.
             s(&mut a, &["--json", "--strict-config"]);
             s(&mut a, &models);
-            for c in codex_profile(t.writable) {
-                s(&mut a, &["-c", &c]);
+            if seatbelt {
+                s(&mut a, &["--dangerously-bypass-approvals-and-sandbox"]);
+            } else {
+                for c in codex_profile(t.writable) {
+                    s(&mut a, &["-c", &c]);
+                }
             }
             s(&mut a, &["--skip-git-repo-check"]);
             // `exec resume` takes no `-C`; the cwd is the process's.
@@ -98,6 +109,9 @@ pub fn command(program: &Path, t: &TurnInput) -> CmdSpec {
                 s(&mut a, &["--conversation", id]);
             }
             s(&mut a, &["--dangerously-skip-permissions"]);
+            if seatbelt {
+                a.push("--sandbox=false".into());
+            }
             add_dirs(&mut a);
         }
     }
@@ -517,6 +531,16 @@ mod tests {
         };
         let c = command(Path::new("claude"), &t);
         assert_eq!(c.input, b"PROMPT");
+        let outer = strs(&command_with_policy(
+            Path::new(t.resolved.runtime.as_str()),
+            &t,
+            true,
+        ));
+        assert!(
+            outer
+                .iter()
+                .any(|a| a == r#"{"sandbox":{"enabled":false}}"#)
+        );
         assert_eq!(
             strs(&c),
             [
@@ -569,6 +593,13 @@ mod tests {
         ];
         let c = command(Path::new("codex"), &t);
         assert_eq!(c.input, b"PROMPT");
+        let outer = strs(&command_with_policy(Path::new("codex"), &t, true));
+        assert!(
+            outer
+                .iter()
+                .any(|a| a == "--dangerously-bypass-approvals-and-sandbox")
+        );
+        assert!(!outer.iter().any(|a| a.contains("permissions.hgl_task")));
         let fresh = strs(&c);
         let want: Vec<&str> = [
             "exec",

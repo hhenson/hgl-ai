@@ -967,7 +967,8 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 ),
             }
         });
-        if sys.exists(&wr)
+        if sys.env().os != crate::Os::MacOs
+            && sys.exists(&wr)
             && let Some(bin) = &signed_in_codex
             && sys.env().probe_credentials.present(Runtime::Codex)
         {
