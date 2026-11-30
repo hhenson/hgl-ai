@@ -118,8 +118,22 @@ async fn publish(
     let queue = alerts::stage(b, s, pending, &table::alerts(&prev, infos), revision).await?;
     let mut rendered = t.render();
     for repo in s.repos.iter().filter(|repo| s.train_allowed(repo)) {
-        let order = crate::train::preferred_order(b, repo).await?;
-        let train = crate::train::read(b, repo).await?;
+        let order = match crate::train::preferred_order(b, repo).await {
+            Ok(order) => order,
+            Err(Error::Invalid(_)) => {
+                tracing::warn!("invalid preferred train order for {repo}");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let train = match crate::train::read(b, repo).await {
+            Ok(train) => train,
+            Err(Error::Invalid(_)) => {
+                tracing::warn!("invalid train state for {repo}");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         for (position, number) in order.into_iter().enumerate() {
             let car = train.train.cars.iter().find(|car| car.pr == number);
             let info = infos
@@ -138,14 +152,15 @@ async fn publish(
             } else if current {
                 "ready"
             } else if info.is_some_and(|info| {
-                matches!(
-                    info.note,
-                    Some(crate::bot::NoteState::Sendback | crate::bot::NoteState::Blocked)
-                )
+                info.ready_at.is_some()
+                    && matches!(
+                        info.note,
+                        Some(crate::bot::NoteState::Ready | crate::bot::NoteState::Approved)
+                    )
             }) {
-                "author-working"
-            } else {
                 "waiting-review"
+            } else {
+                "author-working"
             };
             rendered.push_str(&format!(
                 "# train\t{repo}\t{number}\t{}\t{status}\n",

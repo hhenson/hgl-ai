@@ -228,6 +228,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn digest_renders_preferred_order_as_plain_text() {
+        let batch: Digest = serde_json::from_value(json!({
+            "v": digest::VERSION, "through": 0, "reports": [], "decisions": [],
+            "questions": [], "train": ["alpha #7: ready", "alpha #3: waiting-review"],
+            "more_reports": 0, "more_decisions": 0, "more_questions": 0
+        }))
+        .unwrap();
+        let (text, blocks) = render(
+            &batch,
+            DateTime::UNIX_EPOCH,
+            "https://console.example.com",
+            OwnerTimeZone::default(),
+        );
+        assert!(text.contains("alpha #7: ready\nalpha #3: waiting-review"));
+        assert_eq!(blocks[1]["text"]["type"], "plain_text");
+    }
+
+    #[test]
     fn digest_renders_window_reports_and_decisions_in_owner_zone() {
         let start = parse_stamp("20261129T220000Z").unwrap();
         let end = parse_stamp("20261130T010000Z").unwrap();

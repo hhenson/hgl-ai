@@ -1480,6 +1480,33 @@ mod tests {
     }
 
     #[test]
+    fn train_order_commands_parse_owner_syntax() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Root {
+            #[command(flatten)]
+            args: Args,
+        }
+        for args in [
+            vec!["test", "train", "order", "alpha", "show"],
+            vec!["test", "train", "order", "alpha", "set", "3", "7"],
+            vec![
+                "test", "train", "order", "alpha", "move", "7", "--before", "3",
+            ],
+            vec!["test", "train", "order", "alpha", "remove", "7"],
+        ] {
+            let parsed = Root::try_parse_from(args).unwrap();
+            assert!(matches!(
+                *parsed.args.cmd,
+                Cmd::Train {
+                    cmd: Some(TrainCmd::Order { .. }),
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
     fn train_error_does_not_echo_untrusted_command_or_log() {
         let error = hgl_ai_gh::Error::Command {
             args: "branch-secret".into(),
