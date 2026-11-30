@@ -6,6 +6,10 @@
 # cargo bin, Homebrew prefixes). For a seat also HGL_SB_CLI_STATE and
 # HGL_SB_HUB_CONFIG. Optional: HGL_SB_PROXY_PORT (default 3128),
 # HGL_SB_HUB_PORT (default 4222).
+# Single-user mode (the step runs under the owner's uid): set HGL_SB_DARWIN_TMP
+# and HGL_SB_DARWIN_CACHE to per-run directories, because the per-user ones
+# are then the owner's own; and HGL_SB_EXTRA to a profile part that is
+# appended after deny-last.sb.
 # The command gets its own HOME: a fresh directory in the scratch area for a
 # builder step, the CLI state directory for a seat. The real home is not
 # readable inside the profile, and some tools (git) fail on EPERM there.
@@ -32,6 +36,7 @@ sbpl_str() { printf '"%s"' "$(printf '%s' "$1" | /usr/bin/sed 's/[\\"]/\\&/g')";
   done
   IFS=$old_ifs
   cat "$here/net-$net.sb" "$here/deny-last.sb"
+  [ -z "${HGL_SB_EXTRA:-}" ] || cat "$HGL_SB_EXTRA"
 } > "$profile"
 cli_state=$(/bin/realpath "${HGL_SB_CLI_STATE:-$tmp}")
 if [ "$role" = seat ]; then
@@ -42,8 +47,8 @@ fi
 export HOME
 set -- -f "$profile" \
   -D "TMP=$tmp" \
-  -D "DARWIN_TMP=$(/bin/realpath "$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)")" \
-  -D "DARWIN_CACHE=$(/bin/realpath "$(/usr/bin/getconf DARWIN_USER_CACHE_DIR)")" \
+  -D "DARWIN_TMP=$(/bin/realpath "${HGL_SB_DARWIN_TMP:-$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)}")" \
+  -D "DARWIN_CACHE=$(/bin/realpath "${HGL_SB_DARWIN_CACHE:-$(/usr/bin/getconf DARWIN_USER_CACHE_DIR)}")" \
   -D "WORK=$(/bin/realpath "$HGL_SB_WORK")" \
   -D "CACHE=$(/bin/realpath "$HGL_SB_CACHE")" \
   -D "PROXY_PORT=${HGL_SB_PROXY_PORT:-3128}" \

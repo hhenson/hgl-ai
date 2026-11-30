@@ -1,0 +1,9 @@
+; Single-user mode: appended after deny-last.sb when a step or seat runs under
+; the owner's own uid (run-sandboxed.sh, HGL_SB_EXTRA). Not yet run on macOS.
+
+; cfprefsd serves every preference domain of the uid, which is now the owner.
+(deny user-preference-read)
+(deny mach-lookup (global-name "com.apple.cfprefsd.agent"))
+
+; A toolchain root inside the owner's home must not expose a registry token.
+(deny file-read* file-write* (regex #"/\.cargo/credentials(\.toml)?$"))
