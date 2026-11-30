@@ -99,6 +99,13 @@ Open decisions are issues in this repository.
   moved in files it does not touch and in no global path; otherwise the review
   bot reviews the new head. Receipt carry requires the bot and checks to pass
   at the merge head.
+  Before each hgl-ai landing, the controller runs the full workspace tests (`ci/test-workspace.py`)
+  on a trial merge of the exact head onto current `main` and requires the macOS gate verdict
+  for that pair (BUILD-15). That local run lets GitHub use Linux-only PR CI and skip rebuilding
+  the merge result with strict up-to-date checks off (HPH, 2026-11-30, "The full local tests is what
+  supports the remote exception of not needing a full test run. This should be documented as a
+  balancing act to reduce wasted builds a local build is faster than remote, if the balance were
+  the other way we would wait for the remote build instead.", hgl-ai#342).
 - **ROLE-11 — Independence.** On hgl-ai, tier 1 requires a clean bot review at
   the landing head and passing ROLE-20 checks. A clean receipt is optional.
   Unresolved receipt findings at the landing head or the requested head block
