@@ -2,9 +2,15 @@
 //!
 //! On macOS `/bin/ps` is setuid root, and the kernel refuses to exec a setuid binary from
 //! any sandboxed process, so `ps` fails inside a Seatbelt profile (hgl-ai#407). libproc
-//! works there and lists only what the profile lets the caller see (`process-info*` on
-//! `same-sandbox` targets). Other systems get an empty table.
+//! works there and lists what the profile lets the caller see. Other systems get an
+//! empty table.
+//!
+//! [`Process`] is a handle bound to one process, not to its pid: a pidfd on Linux, an
+//! audit token (pid and pid version) on macOS. What it reads and the signals it sends
+//! reach that process only, never a later one that got the same pid.
 
+use std::ffi::OsString;
+use std::io;
 use std::path::PathBuf;
 
 /// One process as the cap and the bridge need it.
@@ -24,21 +30,69 @@ pub fn list() -> Vec<Proc> {
     imp::pids().into_iter().filter_map(imp::get).collect()
 }
 
-/// One process, if it exists and is visible here (a zombie included).
+/// One process, if it exists and is visible here (a zombie included). Every field comes
+/// from one read of one process.
 pub fn get(pid: u32) -> Option<Proc> {
     imp::get(pid)
 }
 
-/// The executable of `pid`: its full path on macOS, its command name (`comm`) on Linux.
-/// `None` when the process is gone or not visible here.
-pub fn exe(pid: u32) -> Option<PathBuf> {
-    imp::exe(pid)
+/// What a process runs, read through a [`Process`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    /// The executable, symlinks resolved. On Linux it ends in ` (deleted)` once the file
+    /// was replaced.
+    pub exe: PathBuf,
+    /// The argument vector, `argv[0]` first.
+    pub args: Vec<OsString>,
+}
+
+/// A handle on one process; see the module documentation.
+pub struct Process {
+    pid: u32,
+    handle: imp::Handle,
+}
+
+impl Process {
+    /// Bind to the process that has `pid` now. Fails when there is none, when it is not
+    /// this user's, or where the system offers no handle (Linux before 5.3).
+    pub fn open(pid: u32) -> io::Result<Process> {
+        if pid <= 1 || i32::try_from(pid).is_err() {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+        Ok(Process {
+            pid,
+            handle: imp::Handle::open(pid)?,
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// The executable and arguments of this process. `ESRCH` when it exited or its pid
+    /// moved to another process while they were read.
+    pub fn identity(&self) -> io::Result<Identity> {
+        let id = imp::identity(self.pid)?;
+        self.handle.still(self.pid)?;
+        Ok(id)
+    }
+
+    /// Send `sig` to this process. `ESRCH` when it is gone, even if its pid was reused.
+    pub fn signal(&self, sig: libc::c_int) -> io::Result<()> {
+        self.handle.signal(sig)
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::Proc;
-    use std::path::PathBuf;
+    use super::{Identity, Proc};
+    use std::ffi::OsString;
+    use std::io;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStringExt as _;
+
+    /// Bound on `/proc/<pid>/cmdline`.
+    const ARGS_READ: u64 = 1 << 20;
 
     pub fn pids() -> Vec<u32> {
         let Ok(dir) = std::fs::read_dir("/proc") else {
@@ -66,22 +120,77 @@ mod imp {
         })
     }
 
-    pub fn exe(pid: u32) -> Option<PathBuf> {
-        let comm = crate::read_limited(format!("/proc/{pid}/comm"), crate::SMALL_READ).ok()?;
-        let comm = comm.trim_end_matches('\n');
-        (!comm.is_empty()).then(|| PathBuf::from(comm))
+    pub fn identity(pid: u32) -> io::Result<Identity> {
+        use std::io::Read as _;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))?;
+        let mut raw = Vec::new();
+        std::fs::File::open(format!("/proc/{pid}/cmdline"))?
+            .take(ARGS_READ)
+            .read_to_end(&mut raw)?;
+        if raw.last() == Some(&0) {
+            raw.pop();
+        }
+        let args = if raw.is_empty() {
+            Vec::new()
+        } else {
+            raw.split(|b| *b == 0)
+                .map(|a| OsString::from_vec(a.to_vec()))
+                .collect()
+        };
+        Ok(Identity { exe, args })
+    }
+
+    /// A pidfd.
+    pub struct Handle(OwnedFd);
+
+    impl Handle {
+        pub fn open(pid: u32) -> io::Result<Handle> {
+            // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: the descriptor is new and owned here.
+            Ok(Handle(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) }))
+        }
+
+        /// The process is still there (a zombie counts), so its pid was not reused.
+        pub fn still(&self, _pid: u32) -> io::Result<()> {
+            self.signal(0)
+        }
+
+        pub fn signal(&self, sig: libc::c_int) -> io::Result<()> {
+            // SAFETY: pidfd_send_signal with a null siginfo only sends `sig`.
+            let r = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    self.0.as_raw_fd(),
+                    sig,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            };
+            if r == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::Proc;
-    use std::ffi::{OsStr, c_int, c_void};
+    use super::{Identity, Proc};
+    use std::ffi::{OsStr, OsString, c_int, c_void};
+    use std::io;
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::PathBuf;
 
     /// Bound on the pid list: far above `kern.maxproc`.
     const MAX_PIDS: usize = 1 << 20;
+    /// Bound on a process's argument area (`kern.argmax` is 1 MiB).
+    const MAX_ARGS: usize = 4 << 20;
 
     pub fn pids() -> Vec<u32> {
         // SAFETY: a null buffer asks for the count only.
@@ -113,26 +222,29 @@ mod imp {
 
     pub fn get(pid: u32) -> Option<Proc> {
         let p = c_int::try_from(pid).ok()?;
-        // A nonzero argument makes `PROC_PIDTBSDINFO` answer for a zombie too (with 0 it
-        // fails with ESRCH); `PROC_PIDTASKINFO` never does.
-        let bsd: libc::proc_bsdinfo = pidinfo(p, libc::PROC_PIDTBSDINFO, 1)?;
-        if bsd.pbi_pid != pid {
-            return None;
+        // One call for a live process: its BSD fields and memory come from the same
+        // process, never from a later one with the same pid.
+        if let Some(all) = pidinfo::<libc::proc_taskallinfo>(p, libc::PROC_PIDTASKALLINFO, 0)
+            && all.pbsd.pbi_pid == pid
+        {
+            return Some(proc(&all.pbsd, all.ptinfo.pti_resident_size));
         }
+        // A zombie, or a process whose task this user may not read: no memory figure. A
+        // nonzero argument makes `PROC_PIDTBSDINFO` answer for a zombie (with 0 it fails
+        // with ESRCH).
+        let bsd: libc::proc_bsdinfo = pidinfo(p, libc::PROC_PIDTBSDINFO, 1)?;
+        (bsd.pbi_pid == pid).then(|| proc(&bsd, 0))
+    }
+
+    fn proc(bsd: &libc::proc_bsdinfo, rss: u64) -> Proc {
         let zombie = bsd.pbi_status == libc::SZOMB;
-        let rss = if zombie {
-            0
-        } else {
-            pidinfo::<libc::proc_taskinfo>(p, libc::PROC_PIDTASKINFO, 0)
-                .map_or(0, |t| t.pti_resident_size)
-        };
-        Some(Proc {
-            pid,
+        Proc {
+            pid: bsd.pbi_pid,
             ppid: bsd.pbi_ppid,
             pgid: bsd.pbi_pgid,
             zombie,
-            rss,
-        })
+            rss: if zombie { 0 } else { rss },
+        }
     }
 
     fn pidinfo<T>(pid: c_int, flavor: c_int, arg: u64) -> Option<T> {
@@ -145,31 +257,201 @@ mod imp {
         (n == size).then(|| unsafe { v.assume_init() })
     }
 
-    pub fn exe(pid: u32) -> Option<PathBuf> {
-        let p = c_int::try_from(pid).ok()?;
+    pub fn identity(pid: u32) -> io::Result<Identity> {
+        let p = c_int::try_from(pid).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
         let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-        let len = u32::try_from(buf.len()).ok()?;
+        let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
         // SAFETY: buf holds `len` bytes; the call writes at most that many.
         let n = unsafe { libc::proc_pidpath(p, buf.as_mut_ptr().cast(), len) };
-        let n = usize::try_from(n).ok().filter(|n| *n > 0)?;
+        let n = usize::try_from(n)
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(io::Error::last_os_error)?;
         buf.truncate(n.min(buf.len()));
-        Some(PathBuf::from(OsStr::from_bytes(&buf)))
+        let exe = PathBuf::from(OsStr::from_bytes(&buf));
+        Ok(Identity {
+            exe,
+            args: args(p)?,
+        })
+    }
+
+    /// `KERN_PROCARGS2`: `argc`, the exec path, NUL padding, then `argc` NUL-terminated
+    /// arguments (and the environment, not read).
+    fn args(pid: c_int) -> io::Result<Vec<OsString>> {
+        let mut max: c_int = 0;
+        let mut size = size_of::<c_int>();
+        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+        // SAFETY: mib names an int, and `max` is one.
+        let r = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                (&raw mut max).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut size = usize::try_from(max).unwrap_or(0).clamp(4096, MAX_ARGS);
+        let mut buf = vec![0u8; size];
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        // SAFETY: buf holds `size` bytes; sysctl writes at most that many and sets `size`.
+        let r = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        buf.truncate(size.min(buf.len()));
+        let bad = || io::Error::from(io::ErrorKind::InvalidData);
+        let argc = buf
+            .get(..4)
+            .and_then(|b| b.try_into().ok())
+            .map(i32::from_ne_bytes)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(bad)?;
+        let rest = &buf[4..];
+        // Skip the exec path, then the padding after it.
+        let after_path = rest.iter().position(|b| *b == 0).ok_or_else(bad)?;
+        let start = rest[after_path..]
+            .iter()
+            .position(|b| *b != 0)
+            .map_or(rest.len(), |i| after_path + i);
+        let args: Vec<OsString> = rest[start..]
+            .split(|b| *b == 0)
+            .take(argc)
+            .map(|a| OsStr::from_bytes(a).to_os_string())
+            .collect();
+        if args.len() < argc {
+            return Err(bad());
+        }
+        Ok(args)
+    }
+
+    /// `audit_token_t`: `val[5]` is the pid, `val[7]` the pid version, which a reused pid
+    /// does not share.
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct AuditToken {
+        val: [u32; 8],
+    }
+
+    const TASK_AUDIT_TOKEN: libc::task_flavor_t = 15;
+
+    unsafe extern "C" {
+        /// This task's port (`mach_task_self()` is a macro over it).
+        static mach_task_self_: libc::mach_port_t;
+        fn task_name_for_pid(
+            target: libc::mach_port_t,
+            pid: c_int,
+            name: *mut libc::mach_port_t,
+        ) -> libc::kern_return_t;
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
+        ) -> libc::kern_return_t;
+        /// libproc; returns 0 or an errno value.
+        fn proc_signal_with_audittoken(token: *mut AuditToken, sig: c_int) -> c_int;
+    }
+
+    /// The audit token of the process at `pid` now.
+    fn token(pid: u32) -> io::Result<AuditToken> {
+        let p = c_int::try_from(pid).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
+        let gone = || io::Error::from_raw_os_error(libc::ESRCH);
+        let mut name: libc::mach_port_t = 0;
+        // SAFETY: mach_task_self_ is this task's port; `name` receives a send right.
+        let kr = unsafe { task_name_for_pid(mach_task_self_, p, &mut name) };
+        if kr != 0 {
+            return Err(gone());
+        }
+        let mut t = AuditToken { val: [0; 8] };
+        let mut count: libc::mach_msg_type_number_t = 8;
+        // SAFETY: `t` has room for `count` naturals; the right is released after.
+        let kr = unsafe {
+            let kr = libc::task_info(name, TASK_AUDIT_TOKEN, (&raw mut t).cast(), &mut count);
+            mach_port_deallocate(mach_task_self_, name);
+            kr
+        };
+        if kr != 0 || t.val[5] != pid {
+            return Err(gone());
+        }
+        Ok(t)
+    }
+
+    /// An audit token.
+    pub struct Handle(AuditToken);
+
+    impl Handle {
+        pub fn open(pid: u32) -> io::Result<Handle> {
+            token(pid).map(Handle)
+        }
+
+        /// The pid still belongs to the process the token names.
+        pub fn still(&self, pid: u32) -> io::Result<()> {
+            if token(pid)? == self.0 {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(libc::ESRCH))
+            }
+        }
+
+        pub fn signal(&self, sig: c_int) -> io::Result<()> {
+            let mut t = self.0;
+            // SAFETY: t is a valid token; the kernel checks its pid version.
+            match unsafe { proc_signal_with_audittoken(&mut t, sig) } {
+                0 => Ok(()),
+                e => Err(io::Error::from_raw_os_error(e)),
+            }
+        }
+
+        /// The handle a process would hold that had this pid before (a reused pid).
+        #[cfg(all(test, feature = "integration-tests"))]
+        pub fn older(&self) -> Handle {
+            let mut t = self.0;
+            t.val[7] = t.val[7].wrapping_sub(1);
+            Handle(t)
+        }
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod imp {
-    use super::Proc;
-    use std::path::PathBuf;
+    use super::{Identity, Proc};
+    use std::io;
 
+    fn none() -> io::Error {
+        io::Error::from(io::ErrorKind::Unsupported)
+    }
     pub fn pids() -> Vec<u32> {
         Vec::new()
     }
     pub fn get(_pid: u32) -> Option<Proc> {
         None
     }
-    pub fn exe(_pid: u32) -> Option<PathBuf> {
-        None
+    pub fn identity(_pid: u32) -> io::Result<Identity> {
+        Err(none())
+    }
+    pub struct Handle;
+    impl Handle {
+        pub fn open(_pid: u32) -> io::Result<Handle> {
+            Err(none())
+        }
+        pub fn still(&self, _pid: u32) -> io::Result<()> {
+            Err(none())
+        }
+        pub fn signal(&self, _sig: libc::c_int) -> io::Result<()> {
+            Err(none())
+        }
     }
 }
 
@@ -189,41 +471,117 @@ mod tests {
         assert!(!mine.zombie);
         assert!(mine.rss > 0);
         assert_eq!(get(me).map(|p| p.ppid), Some(ppid));
-    }
-
-    #[test]
-    fn a_child_is_seen_with_its_group_then_as_a_zombie_then_not_at_all() {
-        use std::os::unix::process::CommandExt as _;
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        let p = get(pid).expect("the child is visible");
-        assert_eq!((p.ppid, p.pgid, p.zombie), (std::process::id(), pid, false));
-        assert!(list().iter().any(|q| q.pid == pid));
-        let path = exe(pid).expect("the child's executable");
-        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("sleep"));
-        // SAFETY: kill only sends a signal.
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-        // Not reaped yet: a zombie. Waiting on it with WNOWAIT leaves it one.
-        // SAFETY: a zeroed siginfo_t is valid; waitid only writes it.
-        unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT);
-        }
-        assert!(get(pid).is_some_and(|p| p.zombie), "{:?}", get(pid));
-        child.wait().unwrap();
-        assert_eq!(get(pid), None);
-        assert_eq!(exe(pid), None);
+        let id = Process::open(me).unwrap().identity().unwrap();
+        assert_eq!(
+            id.exe.file_name(),
+            std::env::current_exe().unwrap().file_name()
+        );
+        assert_eq!(id.args, std::env::args_os().collect::<Vec<_>>());
     }
 
     #[test]
     fn no_such_pid() {
         // Above any pid the kernels hand out.
         assert_eq!(get(i32::MAX as u32), None);
-        assert_eq!(exe(i32::MAX as u32), None);
         assert_eq!(get(u32::MAX), None);
+        for pid in [0, 1, i32::MAX as u32, u32::MAX] {
+            assert!(Process::open(pid).is_err(), "{pid}");
+        }
+    }
+}
+
+/// Real child processes: the path-gated tier (hgl-ai#305), `--features integration-tests`.
+#[cfg(all(test, feature = "integration-tests"))]
+mod integration {
+    use super::*;
+    use std::os::unix::process::CommandExt as _;
+
+    fn sleeper() -> std::process::Child {
+        std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    /// Leave `pid` a zombie: exited, not reaped.
+    fn exit_unreaped(pid: u32) {
+        // SAFETY: kill only sends a signal; a zeroed siginfo_t is valid and waitid only
+        // writes it, and WNOWAIT leaves the child to be reaped later.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT);
+        }
+    }
+
+    #[test]
+    fn a_child_is_seen_with_its_group_then_as_a_zombie_then_not_at_all() {
+        let mut child = sleeper();
+        let pid = child.id();
+        let p = get(pid).expect("the child is visible");
+        assert_eq!((p.ppid, p.pgid, p.zombie), (std::process::id(), pid, false));
+        assert!(p.rss > 0);
+        assert!(list().iter().any(|q| q.pid == pid));
+        exit_unreaped(pid);
+        let z = get(pid).expect("a zombie is listed");
+        assert!(z.zombie && z.rss == 0, "{z:?}");
+        child.wait().unwrap();
+        assert_eq!(get(pid), None);
+    }
+
+    #[test]
+    fn a_handle_reads_and_signals_its_own_process_only() {
+        let mut child = sleeper();
+        let pid = child.id();
+        let h = Process::open(pid).unwrap();
+        let id = h.identity().unwrap();
+        assert_eq!(id.exe.file_name().and_then(|n| n.to_str()), Some("sleep"));
+        assert_eq!(id.args[1..], ["30"]);
+        assert!(get(pid).is_some_and(|p| !p.zombie), "still running");
+        h.signal(libc::SIGSTOP).unwrap();
+        h.signal(libc::SIGCONT).unwrap();
+        // Gone: the handle reaches nothing, though `kill(pid)` would reach whatever
+        // process gets the pid next.
+        exit_unreaped(pid);
+        child.wait().unwrap();
+        let esrch = |e: io::Error| e.raw_os_error() == Some(libc::ESRCH);
+        assert!(h.signal(libc::SIGHUP).is_err_and(esrch));
+        assert!(h.identity().is_err());
+        assert!(Process::open(pid).is_err());
+    }
+
+    #[test]
+    fn arguments_keep_spaces_and_parentheses() {
+        let mut sh = std::process::Command::new("sh")
+            .args(["-c", "sleep 30; :", "hgl ai (probe)", ""])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let id = Process::open(sh.id()).unwrap().identity().unwrap();
+        assert_eq!(id.args[1..], ["-c", "sleep 30; :", "hgl ai (probe)", ""]);
+        // SAFETY: killpg only sends a signal, to the group the shell leads.
+        unsafe { libc::killpg(sh.id() as libc::pid_t, libc::SIGKILL) };
+        sh.wait().unwrap();
+    }
+
+    /// The pid moved to another process between the lookup and the signal: that process
+    /// gets nothing (macOS: a token of the pid's previous holder).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_reused_pid_is_not_signalled() {
+        let mut child = sleeper();
+        let pid = child.id();
+        let now = Process::open(pid).unwrap();
+        let before = Process {
+            pid,
+            handle: now.handle.older(),
+        };
+        let esrch = |e: io::Error| e.raw_os_error() == Some(libc::ESRCH);
+        assert!(before.signal(libc::SIGKILL).is_err_and(esrch));
+        assert!(before.identity().is_err_and(esrch));
+        assert!(get(pid).is_some_and(|p| !p.zombie), "the new holder lives");
+        now.signal(libc::SIGKILL).unwrap();
+        child.wait().unwrap();
     }
 }

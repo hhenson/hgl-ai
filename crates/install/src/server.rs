@@ -539,7 +539,7 @@ fn apply_users(
     );
     sys.write(&conf, text.as_bytes(), token::MODE)
         .map_err(io_at(&conf))?;
-    if service::reload_hub(sys, &env.expand(&srv.store_dir))? {
+    if service::reload_hub(sys, &conf, &env.expand(&srv.store_dir))? {
         done(sys, "hub: reloaded with the new users (connections kept)");
         return Ok(true);
     }
@@ -1073,9 +1073,14 @@ mod tests {
         // With the hub's pid file, a reload instead: connections stay.
         let store = f.env.home.join(".local/share/hgl-ai/nats");
         std::fs::write(crate::nats::pid_path(&store), "4242\n").unwrap();
-        f.procs
-            .borrow_mut()
-            .insert(4242, "/usr/bin/nats-server".into());
+        let conf = f.env.home.join(".local/share/hgl-ai/nats.conf");
+        f.procs.borrow_mut().insert(
+            4242,
+            crate::sys::Identity {
+                exe: "/usr/bin/nats-server".into(),
+                args: vec!["nats-server".into(), "-c".into(), conf.into()],
+            },
+        );
         f.on(
             |c| match (c.program.as_str(), c.args.first().map(String::as_str)) {
                 ("id", _) => Output::success("1000\n"),
@@ -1084,7 +1089,10 @@ mod tests {
         );
         let before = f.runs().len();
         user_add(&f, "build-2", Role::Seat, None, false).unwrap();
-        assert_eq!(f.runs()[before..], ["kill -HUP 4242"]);
+        assert_eq!(
+            f.runs()[before..],
+            [format!("signal {} 4242", libc::SIGHUP)]
+        );
         assert!(
             f.output()
                 .contains("reloaded with the new users (connections kept)")

@@ -201,7 +201,7 @@ impl Hub {
         let env =
             hgl_ai_install::Env::from_process(self.conf.with_file_name("config.toml")).unwrap();
         let sys = hgl_ai_install::RealSystem::new(env);
-        assert!(hgl_ai_install::service::reload_hub(&sys, &self.store).unwrap());
+        assert!(hgl_ai_install::service::reload_hub(&sys, &self.conf, &self.store).unwrap());
         std::thread::sleep(Duration::from_millis(500));
     }
 

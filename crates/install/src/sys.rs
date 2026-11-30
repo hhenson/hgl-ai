@@ -11,6 +11,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::env::Env;
+pub use hgl_ai_cap::procs::Identity;
 
 /// What a command reads on its standard input.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -197,10 +198,16 @@ pub trait System {
     }
     /// Run a command that changes nothing (status, version, listing).
     fn query(&self, cmd: &Cmd) -> io::Result<Output>;
-    /// The executable of a running process: a full path on macOS, the command name on
-    /// Linux. `None` when it is gone or not visible here. Not `ps`, which a macOS
-    /// Seatbelt profile cannot run (hgl-ai#407).
-    fn process_exe(&self, pid: u32) -> Option<PathBuf>;
+    /// Send `sig` to the process at `pid` if `accept` takes its identity, through a
+    /// handle bound to that one process: a process that gets the pid in between gets
+    /// nothing (hgl-ai#407). `None` checks only. `false` when the process is gone, not
+    /// readable here, refused, or exits first.
+    fn signal_checked(
+        &self,
+        pid: u32,
+        sig: Option<libc::c_int>,
+        accept: &dyn Fn(&Identity) -> bool,
+    ) -> bool;
     fn port_open(&self, host: &str, port: u16) -> bool;
 
     /// Write atomically with `mode`, creating parent directories.
@@ -281,8 +288,19 @@ impl System for RealSystem {
     fn query(&self, cmd: &Cmd) -> io::Result<Output> {
         exec(cmd)
     }
-    fn process_exe(&self, pid: u32) -> Option<PathBuf> {
-        hgl_ai_cap::procs::exe(pid)
+    fn signal_checked(
+        &self,
+        pid: u32,
+        sig: Option<libc::c_int>,
+        accept: &dyn Fn(&Identity) -> bool,
+    ) -> bool {
+        let Ok(p) = hgl_ai_cap::procs::Process::open(pid) else {
+            return false;
+        };
+        if !p.identity().is_ok_and(|id| accept(&id)) {
+            return false;
+        }
+        sig.is_none_or(|s| p.signal(s).is_ok())
     }
     fn port_open(&self, host: &str, port: u16) -> bool {
         use std::net::{TcpStream, ToSocketAddrs};
@@ -373,8 +391,17 @@ impl System for DryRun<'_> {
     fn query(&self, cmd: &Cmd) -> io::Result<Output> {
         self.inner.query(cmd)
     }
-    fn process_exe(&self, pid: u32) -> Option<PathBuf> {
-        self.inner.process_exe(pid)
+    fn signal_checked(
+        &self,
+        pid: u32,
+        sig: Option<libc::c_int>,
+        accept: &dyn Fn(&Identity) -> bool,
+    ) -> bool {
+        let ok = self.inner.signal_checked(pid, None, accept);
+        if ok && let Some(s) = sig {
+            self.say(&format!("would send signal {s} to process {pid}"));
+        }
+        ok
     }
     fn port_open(&self, host: &str, port: u16) -> bool {
         self.inner.port_open(host, port)
@@ -743,8 +770,9 @@ pub(crate) mod fake {
         pub readable: RefCell<std::collections::BTreeSet<PathBuf>>,
         /// The answers to `read_secret`, in order; none left is no terminal.
         pub secrets: RefCell<std::collections::VecDeque<String>>,
-        /// `process_exe`: the running processes.
-        pub procs: RefCell<BTreeMap<u32, PathBuf>>,
+        /// `signal_checked`: the running processes. A signal is recorded as the `run`
+        /// line `signal SIG PID`.
+        pub procs: RefCell<BTreeMap<u32, Identity>>,
     }
 
     impl Fake {
@@ -832,8 +860,23 @@ pub(crate) mod fake {
             self.cmds.borrow_mut().push((false, cmd.clone()));
             Ok((self.respond.borrow())(cmd))
         }
-        fn process_exe(&self, pid: u32) -> Option<PathBuf> {
-            self.procs.borrow().get(&pid).cloned()
+        fn signal_checked(
+            &self,
+            pid: u32,
+            sig: Option<libc::c_int>,
+            accept: &dyn Fn(&Identity) -> bool,
+        ) -> bool {
+            let Some(id) = self.procs.borrow().get(&pid).cloned() else {
+                return false;
+            };
+            if !accept(&id) {
+                return false;
+            }
+            if let Some(s) = sig {
+                let line = Cmd::new("signal").args([s.to_string(), pid.to_string()]);
+                self.cmds.borrow_mut().push((true, line));
+            }
+            true
         }
         fn port_open(&self, _host: &str, _port: u16) -> bool {
             self.ports_open.get()

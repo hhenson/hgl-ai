@@ -646,10 +646,14 @@ pub fn start(sys: &dyn System, s: Service) -> Result<()> {
     }
 }
 
-/// Make the running hub reread `nats.conf` (users and permissions) without dropping its
-/// connections: SIGHUP to the process in its pid file. `false` when there is no pid
-/// file (an older `nats.conf`, or the hub is down).
-pub fn reload_hub(sys: &dyn System, store_dir: &Path) -> Result<bool> {
+/// Make the running hub reread `conf` (users and permissions) without dropping its
+/// connections: SIGHUP to the process in its pid file, when that process is the hub run
+/// with `conf`. `false` when there is no pid file (an older `nats.conf`, or the hub is
+/// down) or its process is not that hub; the caller restarts the service then.
+///
+/// The process is checked and signalled through one handle on it (hgl-ai#407), never
+/// `ps` and `kill PID`: a process that gets the pid after the check gets nothing.
+pub fn reload_hub(sys: &dyn System, conf: &Path, store_dir: &Path) -> Result<bool> {
     let pid_file = crate::nats::pid_path(store_dir);
     if !sys.exists(&pid_file) {
         return Ok(false);
@@ -657,7 +661,7 @@ pub fn reload_hub(sys: &dyn System, store_dir: &Path) -> Result<bool> {
     let pid = sys.read_to_string(&pid_file).map_err(io_at(&pid_file))?;
     let pid = pid.trim();
     // Digits only (no sign, no `0`, not 1): never a process group or every process.
-    let Some(n) = pid
+    let Some(pid) = pid
         .chars()
         .all(|c| c.is_ascii_digit())
         .then(|| pid.parse::<u32>().ok())
@@ -666,19 +670,36 @@ pub fn reload_hub(sys: &dyn System, store_dir: &Path) -> Result<bool> {
     else {
         return Ok(false);
     };
-    // A stale pid file (the hub stopped): no such process, or another program now.
-    let alive = sys
-        .process_exe(n)
-        .is_some_and(|exe| exe.file_name() == Some(std::ffi::OsStr::new("nats-server")));
-    if !alive {
-        return Ok(false);
+    Ok(sys.signal_checked(pid, Some(libc::SIGHUP), &|id| is_hub(id, conf)))
+}
+
+/// `nats-server -c CONF`: the executable's name and the configuration it was started with.
+fn is_hub(id: &crate::sys::Identity, conf: &Path) -> bool {
+    use std::ffi::OsStr;
+    if id.exe.file_name() != Some(OsStr::new("nats-server")) {
+        return false;
     }
-    let pid = n.to_string();
-    match sys.run(&Cmd::new("kill").args(["-HUP", &pid])) {
-        Ok(o) if o.ok() => Ok(true),
-        // It went between the two.
-        _ => Ok(false),
-    }
+    let same = |a: &OsStr| {
+        let a = Path::new(a);
+        a == conf
+            || (a.is_absolute()
+                && std::fs::canonicalize(a)
+                    .is_ok_and(|a| Some(a) == std::fs::canonicalize(conf).ok()))
+    };
+    let args = id.args.get(1..).unwrap_or_default();
+    args.iter().enumerate().any(|(i, a)| {
+        let flag = |f: &str| a == OsStr::new(f);
+        let value = |f: &str| {
+            use std::os::unix::ffi::OsStrExt as _;
+            a.as_bytes()
+                .strip_prefix(f.as_bytes())
+                .and_then(|r| r.strip_prefix(b"="))
+                .is_some_and(|v| same(OsStr::from_bytes(v)))
+        };
+        ["-c", "--c", "-config", "--config"]
+            .iter()
+            .any(|f| (flag(f) && args.get(i + 1).is_some_and(|v| same(v))) || value(f))
+    })
 }
 
 /// Restart an installed service (it rereads its configuration and credential).
@@ -1223,27 +1244,59 @@ WantedBy=default.target
         );
     }
 
-    /// Only the process in the pid file that is `nats-server` gets SIGHUP (hgl-ai#407:
-    /// looked up through the process table, not `ps`, which a Seatbelt profile cannot run).
+    /// Only the hub run with this `nats.conf`, named in the pid file, gets SIGHUP; another
+    /// NATS server, a look-alike or an unidentifiable pid gets nothing (hgl-ai#407).
     #[test]
-    fn a_reload_signals_only_the_hub() {
+    fn a_reload_signals_only_the_configured_hub() {
+        use crate::sys::Identity;
         let d = tempfile::tempdir().unwrap();
         let f = Fake::new(d.path(), Os::MacOs);
         let store = f.env.home.join("nats");
+        let conf = f.env.home.join("nats.conf");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(&conf, "").unwrap();
+        let other_conf = f.env.home.join("other.conf");
+        std::fs::write(&other_conf, "").unwrap();
         let pid_file = crate::nats::pid_path(&store);
-        assert!(!reload_hub(&f, &store).unwrap(), "no pid file");
-        f.procs
-            .borrow_mut()
-            .insert(4242, "/opt/homebrew/bin/nats-server".into());
-        f.procs.borrow_mut().insert(5151, "/bin/sleep".into());
-        f.procs
-            .borrow_mut()
-            .insert(6161, "/tmp/not-nats-server".into());
-        f.procs.borrow_mut().insert(1, "nats-server".into());
+        assert!(!reload_hub(&f, &conf, &store).unwrap(), "no pid file");
+        let run = |exe: &str, args: &[&str]| Identity {
+            exe: exe.into(),
+            args: std::iter::once("nats-server")
+                .chain(args.iter().copied())
+                .map(Into::into)
+                .collect(),
+        };
+        let c = conf.to_str().unwrap();
+        let mut procs = f.procs.borrow_mut();
+        procs.insert(4242, run("/opt/homebrew/bin/nats-server", &["-c", c]));
+        procs.insert(
+            4243,
+            run("/usr/bin/nats-server", &[&format!("--config={c}")]),
+        );
+        // Another hub on this host, with its own configuration.
+        procs.insert(
+            5151,
+            run(
+                "/usr/bin/nats-server",
+                &["-c", other_conf.to_str().unwrap()],
+            ),
+        );
+        procs.insert(5152, run("/usr/bin/nats-server", &[]));
+        procs.insert(5153, run("/usr/bin/nats-server", &["-c"]));
+        procs.insert(5154, run("/usr/bin/nats-server", &["--ports_file_dir", c]));
+        // Look-alikes.
+        procs.insert(6161, run("/tmp/not-nats-server", &["-c", c]));
+        procs.insert(6162, run("/bin/sleep", &["-c", c]));
+        procs.insert(1, run("/usr/bin/nats-server", &["-c", c]));
+        drop(procs);
         for refused in [
             "",
             "5151",
+            "5152",
+            "5153",
+            "5154",
             "6161",
+            "6162",
             "7171",
             "0",
             "1",
@@ -1253,13 +1306,22 @@ WantedBy=default.target
             "4242x",
             "99999999999",
         ] {
-            std::fs::create_dir_all(&store).unwrap();
             std::fs::write(&pid_file, format!("{refused}\n")).unwrap();
-            assert!(!reload_hub(&f, &store).unwrap(), "{refused:?}");
+            assert!(!reload_hub(&f, &conf, &store).unwrap(), "{refused:?}");
         }
         assert_eq!(f.runs(), Vec::<String>::new(), "nothing signalled");
-        std::fs::write(&pid_file, " 4242\n").unwrap();
-        assert!(reload_hub(&f, &store).unwrap());
-        assert_eq!(f.runs(), ["kill -HUP 4242"]);
+        for (text, pid) in [(" 4242\n", 4242), ("4243", 4243)] {
+            std::fs::write(&pid_file, text).unwrap();
+            assert!(reload_hub(&f, &conf, &store).unwrap(), "{text:?}");
+            assert_eq!(
+                f.runs().last().unwrap(),
+                &format!("signal {} {pid}", libc::SIGHUP)
+            );
+        }
+        // A dry run checks the process and signals nothing.
+        let before = f.runs().len();
+        assert!(reload_hub(&crate::DryRun::new(&f), &conf, &store).unwrap());
+        assert_eq!(f.runs().len(), before);
+        assert!(f.output().contains("would send signal"));
     }
 }
