@@ -66,7 +66,7 @@ fn darwin_dir(key: &str) -> io::Result<PathBuf> {
 
 /// Retain the unique scratch directory until the child has exited.
 pub struct Launch {
-    _scratch: TempDir,
+    scratch: TempDir,
     profile: String,
     final_rules: String,
     params: Vec<(String, OsString)>,
@@ -83,6 +83,19 @@ impl Launch {
         scratch_parent: &Path,
         cli_state: Option<&Path>,
     ) -> io::Result<Self> {
+        if mode == Mode::MultiUser {
+            use std::os::unix::fs::MetadataExt;
+            // At boot the console can belong to root. Either way the dedicated
+            // daemon UID must differ. #412 selects a separate policy for login jobs.
+            let console = fs::metadata("/dev/console")?.uid();
+            // SAFETY: geteuid takes no arguments and cannot fail.
+            let uid = unsafe { libc::geteuid() };
+            if uid == 0 || uid == console {
+                return Err(io::Error::other(
+                    "multi-user Seatbelt requires a dedicated service account",
+                ));
+            }
+        }
         Self::prepare(
             role,
             network,
@@ -115,7 +128,7 @@ impl Launch {
         let home = tmp.join("home");
         fs::create_dir(&home)?;
         let mut launch = Self {
-            _scratch: dir,
+            scratch: dir,
             profile: format!(
                 "{}\n{}\n",
                 part!("common"),
@@ -200,7 +213,7 @@ impl Launch {
     }
 
     pub fn link_home(&self, name: impl AsRef<Path>, target: &Path) -> io::Result<()> {
-        let link = self._scratch.path().join("home").join(name);
+        let link = self.scratch.path().join("home").join(name);
         if link.read_link().is_ok_and(|p| p == target) {
             return Ok(());
         }

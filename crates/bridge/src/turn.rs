@@ -1139,7 +1139,15 @@ impl<B: BusApi> Bridge<B> {
                     .find(|l| !l.trim().is_empty())
                     .unwrap_or("")
                     .to_string();
-                Outcome::Failed(format!("exit {code}: {err} {tail}").trim().to_string())
+                let message = format!("exit {code}: {err} {tail}");
+                if sandbox.is_some() {
+                    Outcome::Failed(format!(
+                        "Seatbelt seat: {}",
+                        single_line(message.trim(), 512)
+                    ))
+                } else {
+                    Outcome::Failed(message.trim().to_string())
+                }
             }
         }
     }

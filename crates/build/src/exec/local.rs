@@ -120,7 +120,7 @@ impl Local {
             && result.limit.is_none()
             && !result.stopped
         {
-            result.error = Some("Seatbelt builder-step: see command output in step log".into());
+            result.error = Some(step_diagnostic(log));
         }
         Ok(result)
     }
@@ -154,6 +154,35 @@ impl HostOps for Local {
                 .map_err(|e| HostError::Failed(format!("removing {path}: {e}"))),
         }
     }
+}
+
+/// Keep the command's own final diagnostic within the summary's output budget.
+fn step_diagnostic(log: &Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let tail = || -> std::io::Result<String> {
+        let mut file = std::fs::File::open(log)?;
+        let len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(4096)))?;
+        let mut bytes = Vec::new();
+        file.take(4096).read_to_end(&mut bytes)?;
+        let text = String::from_utf8_lossy(&bytes);
+        // A partial first line could begin in the middle of a secret.
+        let complete = if len > 4096 {
+            text.split_once('\n').map_or("", |(_, rest)| rest)
+        } else {
+            &text
+        };
+        let line = complete
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("see step log");
+        Ok(hgl_ai_proto::redact::single_line(line.trim(), 384))
+    };
+    format!(
+        "Seatbelt builder-step: {}",
+        tail().unwrap_or_else(|_| "see step log".into())
+    )
 }
 
 /// User and system time of reaped children so far.
@@ -475,4 +504,27 @@ pub fn free_gb(p: &Path) -> Option<u64> {
     #[allow(clippy::unnecessary_cast)]
     let bytes = (s.f_bavail as u64).saturating_mul(s.f_frsize as u64);
     Some(bytes / 1_000_000_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn builder_step_reason_bounds_and_redacts_the_command_error() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let secret = format!("ghp_{}", "a".repeat(36));
+        std::fs::write(
+            log.path(),
+            format!(
+                "{}\ntool denied {secret}\x1b {}",
+                "x".repeat(5100),
+                "z".repeat(800)
+            ),
+        )
+        .unwrap();
+        let message = step_diagnostic(log.path());
+        assert!(message.starts_with("Seatbelt builder-step: tool denied [redacted]"));
+        assert!(!message.contains(&secret) && !message.contains('\x1b'));
+        assert!(message.len() < 420);
+    }
 }

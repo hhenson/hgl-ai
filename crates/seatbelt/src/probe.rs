@@ -64,6 +64,12 @@ pub fn run(role: Role, console_uid: u32) -> io::Result<()> {
     let canary = tempfile::NamedTempFile::new_in(&home)?;
     fs::File::open(canary.path())?;
     let peer = Sleeper::start()?;
+    #[cfg(target_os = "macos")]
+    if !pid_visible(peer.0.id() as i32) {
+        return Err(io::Error::other(
+            "outside process canary is not visible before sandboxing",
+        ));
+    }
     let network = match role {
         Role::Seat => Network::Seat(4222),
         Role::BuilderStep => Network::Local,
@@ -97,6 +103,25 @@ pub fn run(role: Role, console_uid: u32) -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+fn pid_visible(pid: i32) -> bool {
+    let mut path = [0u8; 4096];
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of_val(&info) as i32;
+    // SAFETY: both out buffers remain valid for the indicated size. No
+    // uninitialized bytes are read, only the kernel's returned byte counts.
+    unsafe {
+        libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) > 0
+            || libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            ) == size
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn observe(canary: &Path, keychain: &Path, peer: i32, uid: u32) -> io::Result<()> {
     use std::ffi::{CStr, CString};
     use std::os::unix::ffi::OsStrExt;
@@ -122,6 +147,17 @@ pub fn observe(canary: &Path, keychain: &Path, peer: i32, uid: u32) -> io::Resul
             )
         } == 1)
     }
+    fn denies_service(service: &CStr) -> bool {
+        // SAFETY: F_GLOBAL_NAME takes one live NUL-terminated service name.
+        unsafe {
+            sandbox_check(
+                libc::getpid(),
+                c"mach-lookup".as_ptr(),
+                0x40000002,
+                service.as_ptr(),
+            ) == 1
+        }
+    }
     fn policy(op: Option<&CStr>) -> bool {
         // SAFETY: a null operation checks sandbox membership. lsopen has no filter.
         unsafe {
@@ -131,11 +167,6 @@ pub fn observe(canary: &Path, keychain: &Path, peer: i32, uid: u32) -> io::Resul
                 if op.is_none() { 0 } else { 0x40000000 },
             ) == 1
         }
-    }
-    fn pid_visible(pid: i32) -> bool {
-        let mut path = [0u8; 4096];
-        // SAFETY: proc_pidpath writes at most the supplied buffer size.
-        unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) > 0 }
     }
     fn rejected(cmd: &mut Command, diagnostics: &[&str]) -> io::Result<bool> {
         let out = cmd.env("LC_ALL", "C").stdin(Stdio::null()).output()?;
@@ -158,11 +189,13 @@ pub fn observe(canary: &Path, keychain: &Path, peer: i32, uid: u32) -> io::Resul
         policy(None),
         denies_path(canary)?
             && fs::File::open(canary).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied),
-        policy(Some(c"lsopen")),
+        policy(Some(c"lsopen")) && denies_service(c"com.apple.coreservices.launchservicesd"),
         denies_path(keychain)?
+            && denies_service(c"com.apple.secd")
+            && denies_service(c"com.apple.securityd.xpc")
             && rejected(
                 Command::new("/usr/bin/security")
-                    .args(["find-generic-password", "-s", "hgl-ai-doctor"])
+                    .args(["find-generic-password", "-s", "Claude Code-credentials"])
                     .arg(keychain),
                 &[
                     "not be found",
