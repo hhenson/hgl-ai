@@ -3,7 +3,7 @@
 
 import * as Tabs from "@radix-ui/react-tabs";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useContext, useEffect, useState, useSyncExternalStore } from "react";
 import { getViewer, type Session } from "./api";
 import { BacklogBars, UsageMeters } from "./Charts";
 import { StatusReports } from "./StatusReports";
@@ -11,7 +11,9 @@ import { Grid } from "./Grid";
 import { start } from "./hub";
 import type { Connection, Store } from "./store";
 import { ConversationList } from "./OwnerPages";
-import { TABS } from "./tables";
+import { OwnerTimeZone, Stamp } from "./OwnerTime";
+import { relative } from "./parse";
+import { TABS, type TabNote } from "./tables";
 
 const LABEL: Record<Connection, string> = {
   connecting: "Connecting to the hub…",
@@ -26,7 +28,19 @@ function tabFromHash(): string {
   return TABS.some((t) => t.id === h) ? h : TABS[0].id;
 }
 
+function Reading({ note }: { note: TabNote }) {
+  const { prefix, readAt, suffix } = note;
+  return (
+    <p className="meta mt-3">
+      {prefix}
+      {readAt === null ? "Read never." : <>Read {relative(readAt, Date.now())} (<Stamp at={readAt} />).</>}
+      {suffix}
+    </p>
+  );
+}
+
 export default function Telemetry({ store, session, sessionValid }: { store: Store; session?: Session; sessionValid: boolean }) {
+  const timezone = useContext(OwnerTimeZone);
   const viewer = useQuery({ queryKey: ["viewer"], queryFn: getViewer, enabled: sessionValid, staleTime: Infinity, gcTime: Infinity });
   const meta = useSyncExternalStore(store.onMeta, store.getMeta);
   const [tab, setTab] = useState(tabFromHash);
@@ -64,7 +78,7 @@ export default function Telemetry({ store, session, sessionValid }: { store: Sto
   };
   const status =
     viewer.error ? `No hub credential: ${(viewer.error as Error).message}` :
-    meta.connection === "connected" && meta.updated ? `Live; updated ${new Date(meta.updated).toLocaleTimeString()}` :
+    meta.connection === "connected" && meta.updated !== null ? <>Live; updated <Stamp at={meta.updated} /></> :
     LABEL[meta.connection] + (meta.detail ? `: ${meta.detail}` : "");
   const live = meta.connection === "connected";
 
@@ -86,14 +100,14 @@ export default function Telemetry({ store, session, sessionValid }: { store: Sto
         {TABS.map((t) => (
           // Every panel stays mounted, so a grid keeps its sort, filter and scroll.
           <Tabs.Content key={t.id} value={t.id} forceMount className="panel">
-            {meta.notes[t.id] ? <p className="meta mt-3">{meta.notes[t.id]}</p> : null}
+            {meta.notes[t.id] ? <Reading note={meta.notes[t.id]} /> : null}
             {t.id === "reports" && tab === t.id && sessionValid ? <StatusReports /> : null}
             {t.id === "conversations" && tab === t.id && sessionValid ? <ConversationList filters="kind=conversation" /> : null}
             {t.chart === "usage" ? <UsageMeters store={store} /> : t.chart === "backlog" ? <BacklogBars store={store} /> : null}
             {t.tables.map((d) => (
               <section key={d.id} aria-label={d.caption}>
                 <p className="caption">{d.caption}</p>
-                <Grid def={d} store={store} />
+                <Grid def={d} store={store} timezone={timezone} />
               </section>
             ))}
           </Tabs.Content>

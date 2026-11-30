@@ -7,7 +7,9 @@ use axum::{
     extract::{FromRequest, Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
 };
+use chrono::NaiveDate;
 use hgl_ai_bus::Bus;
+use hgl_ai_config::OwnerTimeZone;
 use hgl_ai_owner::{self as owner, Body, Choice, Thread, ThreadKind};
 use hgl_ai_proto::redact::{redact, single_line};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -100,21 +102,39 @@ pub struct Search {
     kind: String,
 }
 
-fn day_stamp(day: &str) -> Option<String> {
-    chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
-        .ok()
-        .map(|d| d.format("%Y%m%d").to_string())
+fn search_date(d: &str) -> Option<NaiveDate> {
+    let d = d.trim();
+    let b = d.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()
 }
 
-fn search(threads: &[Thread], f: &Search) -> Value {
+fn in_dates(
+    stamp: &str,
+    since: Option<NaiveDate>,
+    until: Option<NaiveDate>,
+    timezone: OwnerTimeZone,
+) -> bool {
+    if since.is_none() && until.is_none() {
+        return true;
+    }
+    hgl_ai_proto::parse_stamp(stamp).is_some_and(|at| {
+        // Project each UTC instant to its local date. Some zones skip midnight or an entire date.
+        let day = timezone.date(at);
+        since.is_none_or(|from| day >= from) && until.is_none_or(|to| day <= to)
+    })
+}
+
+fn search(threads: &[Thread], f: &Search, timezone: OwnerTimeZone) -> Value {
     let q = f.q.trim().to_lowercase();
     let issue = f.issue.trim().to_lowercase();
-    let since = day_stamp(&f.since);
-    let until = day_stamp(&f.until);
+    let since = search_date(&f.since);
+    let until = search_date(&f.until);
     let mut rows = Vec::new();
     let mut count = 0;
     for t in threads {
-        let date = t.created_at.get(..8).unwrap_or("");
         if (f.kind.is_empty() || t.kind.as_str() == f.kind)
             && t.title.to_lowercase().contains(&q)
             && t.issue
@@ -123,8 +143,7 @@ fn search(threads: &[Thread], f: &Search) -> Value {
                 .to_lowercase()
                 .contains(&issue)
             && (f.state.is_empty() || t.state.as_str() == f.state)
-            && since.as_deref().is_none_or(|d| date >= d)
-            && until.as_deref().is_none_or(|d| date <= d)
+            && in_dates(&t.created_at, since, until, timezone)
         {
             count += 1;
             if rows.len() < 200 {
@@ -143,7 +162,7 @@ pub async fn conversations(
     let threads = owner::list(reader(&app, &h)?)
         .await
         .map_err(|_| unavailable())?;
-    Ok(Json(search(&threads, &f)))
+    Ok(Json(search(&threads, &f, app.cfg.owner.timezone)))
 }
 
 fn detail(t: &Thread, slack: Option<String>) -> Value {
@@ -152,13 +171,26 @@ fn detail(t: &Thread, slack: Option<String>) -> Value {
         .iter()
         .map(|o| json!({"label": o.label, "line": redact(&o.line)}))
         .collect();
-    let messages: Vec<_> = t.messages.iter().map(|m| json!({
-        "author": redact(m.handle.as_deref().unwrap_or(if m.sender == hgl_ai_proto::OWNER { "owner" } else { &m.sender })),
-        "at": m.at, "owner": m.sender == hgl_ai_proto::OWNER, "source": m.source(), "body": redact(&m.body),
-    })).collect();
+    let stored_answer = t
+        .answer
+        .as_ref()
+        .map(|a| format!("Answer: {}", t.answer_text(a)));
     let answer = t.answer.as_ref().map(|a| json!({
-        "body": redact(&t.answer_content(a)), "author": a.handle.as_deref().unwrap_or("owner"), "at": a.at,
+        "body": redact(&t.answer_content(a)), "author": redact(a.handle.as_deref().unwrap_or("owner")), "at": a.at,
     }));
+    let messages: Vec<_> = t.messages.iter().map(|m| {
+        let signed_answer = t.answer.as_ref().filter(|a| m.sender == hgl_ai_proto::OWNER
+            && m.at == a.at && stored_answer.as_deref() == Some(&m.body));
+        let body = match signed_answer {
+            Some(a) => format!("Answer: {}", redact(&t.answer_content(a))),
+            None => redact(&m.body),
+        };
+        json!({
+            "author": redact(m.handle.as_deref().unwrap_or(if m.sender == hgl_ai_proto::OWNER { "owner" } else { &m.sender })),
+            "at": m.at, "owner": m.sender == hgl_ai_proto::OWNER, "source": m.source(), "body": body,
+            "signed_answer": signed_answer.is_some(),
+        })
+    }).collect();
     json!({ "thread": summary(t), "context": redact(&t.context), "question": redact(&t.question),
         "options": options, "suggested": t.suggested, "answer": answer, "messages": messages, "slack": slack })
 }
@@ -321,6 +353,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn conversation_date_bounds_use_owner_dates() {
+        let dubai = serde_json::from_str("\"Asia/Dubai\"").unwrap();
+        let nov = search_date("2026-11-30");
+        let dec = search_date("2026-12-01");
+        assert_eq!(dec, NaiveDate::from_ymd_opt(2026, 12, 1));
+        assert_eq!(search_date("2026-1-27"), None);
+        assert_eq!(search_date("2026-02-30"), None);
+        assert_eq!(search_date("abcd-ef-gh"), None);
+        let midnight = "20261130T200000Z";
+        assert!(in_dates(midnight, dec, None, dubai));
+        assert!(!in_dates(midnight, None, nov, dubai));
+        assert!(in_dates(midnight, dec, dec, dubai));
+        assert!(in_dates("20261130T195959Z", None, nov, dubai));
+        assert!(!in_dates("20261201T200000Z", dec, dec, dubai));
+
+        let apia = serde_json::from_str("\"Pacific/Apia\"").unwrap();
+        let skipped = search_date("2011-12-30");
+        assert!(!in_dates("20111230T095959Z", skipped, skipped, apia));
+        assert!(!in_dates("20111230T100000Z", skipped, skipped, apia));
+    }
+
+    #[test]
+    fn answer_message_separates_only_the_filed_signature_from_message_text() {
+        let at = "20261130T220000Z";
+        let stored = "Answer: other: <script> [HPH, 30 Nov 22:00]";
+        let mut t: Thread = serde_json::from_value(serde_json::json!({
+            "id": "q-00000001", "kind": "question", "title": "Question", "state": "answered",
+            "seat": "controller", "created_at": at, "updated_at": at, "seq": 2,
+            "answer": { "choice": "other", "text": "<script>", "user": "github:owner", "handle": "HPH", "at": at },
+            "messages": [{ "sender": "owner", "user": "github:owner", "handle": "HPH", "at": at, "body": stored }],
+        }))
+        .unwrap();
+        let mut reply = t.messages[0].clone();
+        reply.body = "Answer: <strong>some other text</strong>".into();
+        t.messages.push(reply);
+        let result = detail(&t, None);
+        assert_eq!(result["answer"]["author"], "HPH");
+        assert_eq!(result["messages"][0]["body"], "Answer: other: <script>");
+        assert_eq!(result["messages"][0]["signed_answer"], true);
+        assert_eq!(result["messages"][1]["body"], t.messages[1].body);
+        assert_eq!(result["messages"][1]["signed_answer"], false);
+        assert_eq!(t.messages[0].body, stored);
+    }
+
+    #[test]
     fn design_thread_is_searchable_with_its_slack_source_and_redacted_messages() {
         let thread: Thread = serde_json::from_value(json!({
             "id": "c-00000001", "kind": "conversation", "priority": null, "state": "open",
@@ -339,7 +416,7 @@ mod tests {
             until: "2026-11-29".into(),
         };
         let rows = std::slice::from_ref(&thread);
-        let list = search(rows, &filters);
+        let list = search(rows, &filters, OwnerTimeZone::default());
         assert_eq!(list["count"], 1);
         assert_eq!(list["threads"][0]["title"], "Design <draft> [redacted]");
         assert!(list["threads"][0].get("messages").is_none());
@@ -349,7 +426,8 @@ mod tests {
                 &Search {
                     since: "2026-11-30".into(),
                     ..filters
-                }
+                },
+                OwnerTimeZone::default()
             )["count"],
             0
         );

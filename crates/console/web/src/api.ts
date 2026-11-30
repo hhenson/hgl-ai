@@ -9,6 +9,8 @@ export interface Session {
   notification_warning?: string | null;
   stale_after_secs: number;
   hosts_ttl_secs: number;
+  /** `[owner] timezone`: IANA zone for display. */
+  timezone?: string;
   /** `[github] owner`: the page links issues and pull requests there. */
   github_owner?: string;
   /** `[github] repos`: the page shows a landing only of one of these. */
@@ -66,7 +68,7 @@ export interface ThreadDetail {
   options: { label: string; line: string }[];
   suggested: string | null;
   answer: Statement | null;
-  messages: (Statement & { source: string; owner: boolean })[];
+  messages: (Statement & { source: string; owner: boolean; signed_answer: boolean })[];
 }
 
 export const getQuestions = () => request<{ open: ThreadSummary[]; done: ThreadSummary[] }>("/api/questions");

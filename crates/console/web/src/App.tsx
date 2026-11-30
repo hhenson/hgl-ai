@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { getSession, SessionExpired } from "./api";
 import { Conversations, Questions, Status, ThreadPage } from "./OwnerPages";
 import { OwnerDrafts } from "./OwnerDrafts";
+import { OwnerTimeZone } from "./OwnerTime";
 import { Link, usePage } from "./navigation";
 import type { Store } from "./store";
 
@@ -64,7 +65,9 @@ export function App({ store }: { store: Store }) {
         {signedIn && session.isError && <p role="status">Reconnecting to the console…</p>}
         {title !== "Thread" && <h1 className="mb-3 mt-1 text-2xl font-semibold">{title}</h1>}
         <div className={path === "/telemetry" ? undefined : "owner-page"}>
-          <OwnerDrafts key={signedIn?.csrf}>{content}</OwnerDrafts>
+          <OwnerTimeZone.Provider value={signedIn?.timezone ?? "UTC"}>
+            <OwnerDrafts key={signedIn?.csrf}>{content}</OwnerDrafts>
+          </OwnerTimeZone.Provider>
         </div>
       </main>
     </>

@@ -100,8 +100,16 @@ describe("parsers", () => {
     ]);
     expect([span(45), span(120), span(1440 * 2 + 240), span(1440)]).toEqual(["45m", "2h", "2d 4h", "1d"]);
     expect([age(5), age(125), age(3 * 1440 + 7), age(-3)]).toEqual(["5m", "2h", "3d", "0m"]);
-    expect(when("20261127T041100Z")).toBe("2026-11-27 04:11 UTC");
-    expect(when("soon")).toBe("soon");
+  });
+
+  it("shows the owner's zone across midnight and daylight saving", () => {
+    const stamp = "20261129T234059Z";
+    expect(when(stamp, "Asia/Dubai")).toBe("2026-11-30 03:40 +04:00");
+    expect(when(stamp)).toBe("2026-11-29 23:40 UTC");
+    expect(when(stamp, "Mars/Olympus")).toBe("2026-11-29 23:40 UTC");
+    expect(when(stamp, "America/New_York")).toBe("2026-11-29 18:40 -05:00");
+    expect(when("20260629T234059Z", "America/New_York")).toBe("2026-06-29 19:40 -04:00");
+    expect(when("soon", "Asia/Dubai")).toBe("soon");
   });
 
   it("judges a limit's run-out risk by its burn rate so far", () => {

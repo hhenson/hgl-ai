@@ -3,7 +3,7 @@
 // and a stable id from the value otherwise (`alpha#12` in `prs`).
 
 import type { Row } from "./diff";
-import { age, parseBacklog, parseLanded, parsePrs, parseTrees, relative, span, stage, stampMs, when } from "./parse";
+import { age, parseBacklog, parseLanded, parsePrs, parseTrees, span, stage, stampMs } from "./parse";
 
 /** Not `HGL_TREES`: its records hold paths; the trees come in `HGL_STATE/tasks`. */
 export const BUCKETS = ["HGL_HOSTS", "HGL_STATE", "HGL_METRICS", "HGL_BUILD", "HGL_USAGE"] as const;
@@ -28,8 +28,8 @@ export function emptyRaw(): Raw {
 }
 
 /** How a column is shown, filtered and sorted. A `stamp` holds the compact UTC stamp
- *  (`20261127T041100Z`, which sorts to the second) and shows the time from now (`12m ago`),
- *  with `2026-11-27 04:11 UTC` as its tooltip. */
+ *  (`20261127T041100Z`, which sorts to the second) and shows relative time,
+ *  with the owner's local time and UTC instant in its tooltip. */
 export type Kind = "text" | "long" | "code" | "num" | "rank" | "age" | "stamp";
 
 export interface Column {
@@ -596,12 +596,14 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
 /** `prs` read longer ago than this is stale (docs/protocol.md §8). */
 export const PRS_STALE_MS = 15 * 60_000;
 
-/** The line above a tab's tables. */
-export function notes(raw: Raw, now: number): Record<string, string> {
-  const read = (r: string) => {
-    const at = stampMs(r);
-    return at === null ? "Read never." : `Read ${relative(at, now)} (${when(r)}).`;
-  };
+export interface TabNote {
+  prefix: string;
+  readAt: number | null;
+  suffix: string;
+}
+
+/** The text and read instant above a tab's tables. */
+export function notes(raw: Raw, now: number): Record<string, TabNote> {
   const prs = parsePrs(raw.HGL_STATE.get("prs") ?? "");
   const backlog = parseBacklog(raw.HGL_STATE.get("backlog") ?? "");
   const at = stampMs(prs.read);
@@ -610,7 +612,12 @@ export function notes(raw: Raw, now: number): Record<string, string> {
   const order =
     "The order the coordinator hands work out (docs/work.md WORK-1, WORK-3): issues labelled codex-priority, " +
     `then those labelled codex; within each${first || ", every repository alike"}; then oldest first. `;
-  return { prs: read(prs.read) + stale, queue: order + read(backlog.read), backlog: read(backlog.read) };
+  const backlogRead = stampMs(backlog.read);
+  return {
+    prs: { prefix: "", readAt: at, suffix: stale },
+    queue: { prefix: order, readAt: backlogRead, suffix: "" },
+    backlog: { prefix: "", readAt: backlogRead, suffix: "" },
+  };
 }
 
 export { age };

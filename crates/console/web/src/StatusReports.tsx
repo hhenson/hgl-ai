@@ -3,7 +3,7 @@ import { useEffect } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { getReports } from "./api";
-import { when } from "./parse";
+import { Stamp } from "./OwnerTime";
 
 const elements = ["h1", "h2", "h3", "h4", "h5", "h6", "p", "br", "ul", "ol", "li",
   "strong", "em", "code", "pre", "a", "table", "thead", "tbody", "tr", "th", "td", "input"];
@@ -41,7 +41,7 @@ export function StatusReports() {
   if (!reports.data.length) return <p>No status report in the last 30 days.</p>;
   return reports.data.map(({ seq, sender, at, body }) => (
     <article key={seq} id={`status-${seq}`} className="report">
-      <h2>{at ? <time dateTime={at}>{when(at)}</time> : "Unknown time"} from {sender}</h2>
+      <h2>{at ? <Stamp at={at} /> : "Unknown time"} from {sender}</h2>
       <OwnerMarkdown>{body}</OwnerMarkdown>
     </article>
   ));

@@ -1404,6 +1404,8 @@ pub(crate) mod tests {
         assert!(p2_batch(&app).is_none());
         let stored = bus.owner_event_last(&subject).await.unwrap().unwrap();
         let batch: Digest = serde_json::from_slice(&stored.payload).unwrap();
+        assert_eq!(batch.since, Some((through - P2_BATCH).timestamp()));
+        assert_eq!(batch.through, through.timestamp());
         assert_eq!(batch.reports.len(), 6);
         assert_eq!(batch.more_reports, 2);
         assert_eq!(batch.reports[0].seq, watchdog);

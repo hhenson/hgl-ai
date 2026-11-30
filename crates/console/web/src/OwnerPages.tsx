@@ -5,15 +5,12 @@ import {
 } from "./api";
 import { useOwnerDraft } from "./OwnerDrafts";
 import { Link, navigate } from "./navigation";
-import { when } from "./parse";
+import { realStamp } from "./parse";
+import { Stamp } from "./OwnerTime";
 import { OwnerMarkdown, StatusReports } from "./StatusReports";
 
 const refresh = 15_000;
 const threadPath = (id: string) => `/t/${encodeURIComponent(id)}`;
-
-function Stamp({ at }: { at: string }) {
-  return <time dateTime={at}>{when(at)}</time>;
-}
 
 export function Status() {
   const decisions = useQuery({ queryKey: ["decisions"], queryFn: getDecisions, refetchInterval: 60_000 });
@@ -28,7 +25,11 @@ export function Status() {
     {decisions.isError && <p role="alert">Could not read the recent decisions.</p>}
     {!!decisions.data?.length && <details id="decisions" open={expanded} onToggle={e => setExpanded(e.currentTarget.open)}>
       <summary>Recent decisions</summary>
-      <div className="whitespace-pre-wrap">{decisions.data.join("\n")}</div>
+      <div className="whitespace-pre-wrap">{decisions.data.map((line, i) => {
+        const space = line.indexOf(" ");
+        const at = line.slice(0, space);
+        return <div key={i}>{space > 0 && realStamp(at) ? <><Stamp at={at} />{line.slice(space)}</> : line}</div>;
+      })}</div>
     </details>}
   </>;
 }
@@ -149,10 +150,12 @@ export function ThreadPage({ id, csrf }: { id: string; csrf: string }) {
     {d.context && <><h2>Context</h2><div className="report"><OwnerMarkdown>{d.context}</OwnerMarkdown></div></>}
     {d.question && <><h2>Question</h2><div className="report"><OwnerMarkdown>{d.question}</OwnerMarkdown></div></>}
     {!!d.options.length && <><h2>Options</h2><ul>{d.options.map(o => <li key={o.label}><strong>{o.label}</strong> {o.line} {o.label === d.suggested && "(suggested)"}</li>)}</ul></>}
-    {d.answer && <><h2>Answer</h2><p>{d.answer.body}</p><p className="meta">{d.answer.author}, <Stamp at={d.answer.at} /></p></>}
+    {d.answer && <><h2>Answer</h2><p>{d.answer.body} [{d.answer.author}, <Stamp at={d.answer.at} />]</p></>}
     {!!d.messages.length && <><h2>Messages</h2><ol>{d.messages.map((m, i) => <li key={i} className="report">
       <p className="meta">{m.author}, <Stamp at={m.at} /> {m.owner && "(owner)"} · {m.source}</p>
-      <OwnerMarkdown>{m.body}</OwnerMarkdown>
+      {m.signed_answer && d.answer
+        ? <p>{m.body} [{d.answer.author}, <Stamp at={d.answer.at} />]</p>
+        : <OwnerMarkdown>{m.body}</OwnerMarkdown>}
     </li>)}</ol></>}
     {t.kind === "question" && t.state === "open" && <><h2>Answer</h2><AnswerForm detail={d} csrf={csrf} path={path + "/answer"} /></>}
     {(t.state === "open" || t.kind === "question") && <><h2>Reply</h2>
