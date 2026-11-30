@@ -3,6 +3,7 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::{Feed, StreamMsg};
+use hgl_ai_config::OwnerTimeZone;
 use hgl_ai_owner::check_id;
 use hgl_ai_owner::digest::{self, Digest};
 use hgl_ai_proto::{SLACK_STATUS_FEED, parse_stamp};
@@ -44,7 +45,7 @@ impl Adapter<'_> {
         if batch.v != digest::VERSION || batch.is_empty() {
             return Ok(());
         }
-        let (text, blocks) = render(&batch, through, &self.console_origin);
+        let (text, blocks) = render(&batch, through, &self.console_origin, self.timezone);
         let event = format!("status-{}-{channel}-{}", self.cfg.team, batch.through);
         let key = format!("{}.{}.digest.{}", self.cfg.team, channel, batch.through);
         let marker = Marker {
@@ -70,14 +71,18 @@ impl Adapter<'_> {
 
 /// Short reports use their actual length. Longer reports share the remaining
 /// Markdown budget so every preview can link to its original.
-fn report_sections(batch: &Digest, through: DateTime<Utc>) -> Vec<(u64, String)> {
+fn report_sections(
+    batch: &Digest,
+    through: DateTime<Utc>,
+    timezone: OwnerTimeZone,
+) -> Vec<(u64, String)> {
     let mut reports: Vec<_> = batch
         .reports
         .iter()
         .take(digest::REPORTS)
         .map(|report| {
             let at = parse_stamp(&report.at).unwrap_or(through);
-            let heading = format!("{} UTC\n\n", at.format("%d %b %H:%M"));
+            let heading = format!("{}\n\n", timezone.format(at));
             let body = digest::preview(&report.body, digest::MARKDOWN_LIMIT);
             (report.seq, format!("{heading}{body}"))
         })
@@ -105,13 +110,25 @@ fn report_sections(batch: &Digest, through: DateTime<Utc>) -> Vec<(u64, String)>
     reports
 }
 
-fn render(batch: &Digest, through: DateTime<Utc>, console: &str) -> (String, Vec<Value>) {
-    let title = format!("Status digest · {} UTC", through.format("%d %b %H:%M"));
+fn render(
+    batch: &Digest,
+    through: DateTime<Utc>,
+    console: &str,
+    timezone: OwnerTimeZone,
+) -> (String, Vec<Value>) {
+    let end = timezone.format(through);
+    let title = match batch
+        .since
+        .and_then(|since| DateTime::from_timestamp(since, 0))
+    {
+        Some(start) => format!("Status digest · {} to {end}", timezone.format(start)),
+        None => format!("Status digest · through {end}"),
+    };
     let mut text = String::new();
     let mut blocks = Vec::new();
     section(&mut text, &mut blocks, &title);
 
-    for (seq, markdown) in report_sections(batch, through) {
+    for (seq, markdown) in report_sections(batch, through, timezone) {
         fallback(&mut text, &digest::preview(&markdown, 512));
         blocks.push(json!({ "type": "markdown", "text": markdown }));
         blocks.push(interaction::console_link(&format!(
@@ -131,7 +148,7 @@ fn render(batch: &Digest, through: DateTime<Utc>, console: &str) -> (String, Vec
             section(
                 &mut text,
                 &mut blocks,
-                &digest::preview(&decision.preview, 360),
+                &digest::preview(&timezone.line(&decision.preview), 360),
             );
             if check_id(&decision.thread).is_ok() {
                 blocks.push(interaction::console_link(&format!(
@@ -196,14 +213,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn digest_renders_window_reports_and_decisions_in_owner_zone() {
+        let start = parse_stamp("20261129T220000Z").unwrap();
+        let end = parse_stamp("20261130T010000Z").unwrap();
+        let mut stored = json!({
+            "v": digest::VERSION, "since": start.timestamp(), "through": end.timestamp(),
+            "reports": [{ "seq": 7, "at": "20261129T234000Z", "body": "**Landed** repo#1." }],
+            "decisions": [{ "thread": "q-00000001", "preview": "20261129T234000Z q-00000001 Owner: Proceed" }],
+            "questions": [], "more_reports": 0, "more_decisions": 0, "more_questions": 0,
+        });
+        let batch: Digest = serde_json::from_value(stored.clone()).unwrap();
+        let dubai = serde_json::from_str("\"Asia/Dubai\"").unwrap();
+        let console = "https://console.example.com";
+        let (text, blocks) = render(&batch, end, console, dubai);
+        let window = "Status digest · 2026-11-30 02:00 +04:00 to 2026-11-30 05:00 +04:00";
+        let report = "2026-11-30 03:40 +04:00\n\n**Landed** repo#1.";
+        assert!(text.starts_with(window));
+        assert_eq!(blocks[0]["text"]["text"], window);
+        assert_eq!(blocks[1], json!({ "type": "markdown", "text": report }));
+        assert!(text.contains(report));
+        assert!(text.contains("2026-11-30 03:40 +04:00 q-00000001 Owner: Proceed"));
+        assert_eq!(serde_json::to_value(batch).unwrap(), stored);
+
+        stored.as_object_mut().unwrap().remove("since");
+        let legacy = serde_json::from_value(stored).unwrap();
+        let (text, _) = render(&legacy, end, console, OwnerTimeZone::default());
+        assert!(text.starts_with("Status digest · through 2026-11-30 01:00 UTC\n"));
+        assert!(text.contains("2026-11-29 23:40 UTC\n\n**Landed** repo#1."));
+    }
+
+    #[test]
     fn report_at_slacks_limit_stays_intact() {
-        let prefix = "01 Jan 00:00 UTC\n\n";
+        let prefix = "1970-01-01 00:00 UTC\n\n";
         let body = "z".repeat(digest::MARKDOWN_LIMIT - prefix.len());
         let batch: Digest = serde_json::from_value(json!({
             "v": digest::VERSION, "through": 0, "reports": [{"at": "", "seq": 1, "body": body}],
             "questions": [], "decisions": [], "more_questions": 0, "more_decisions": 0, "more_reports": 0
         })).unwrap();
-        let reports = report_sections(&batch, DateTime::UNIX_EPOCH);
+        let reports = report_sections(&batch, DateTime::UNIX_EPOCH, OwnerTimeZone::default());
         assert_eq!(reports[0].1.chars().count(), digest::MARKDOWN_LIMIT);
         assert!(reports[0].1.ends_with(&body));
     }
@@ -217,7 +264,7 @@ mod tests {
             "questions": [], "decisions": [], "more_questions": 0, "more_decisions": 0, "more_reports": 0
         })).unwrap();
         assert!(
-            report_sections(&batch, DateTime::UNIX_EPOCH)[0]
+            report_sections(&batch, DateTime::UNIX_EPOCH, OwnerTimeZone::default())[0]
                 .1
                 .ends_with(&body)
         );
@@ -235,7 +282,12 @@ mod tests {
             "v": digest::VERSION, "through": 0, "reports": reports,
             "questions": [], "decisions": [], "more_questions": 0, "more_decisions": 0, "more_reports": 0
         })).unwrap();
-        let (fallback, blocks) = render(&batch, DateTime::UNIX_EPOCH, "https://console.example");
+        let (fallback, blocks) = render(
+            &batch,
+            DateTime::UNIX_EPOCH,
+            "https://console.example",
+            serde_json::from_str("\"Asia/Dubai\"").unwrap(),
+        );
         let mut total = 0;
         for i in 0..digest::REPORTS {
             let report = &blocks[1 + 2 * i];

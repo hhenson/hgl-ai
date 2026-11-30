@@ -4,7 +4,7 @@
 
 import { diffRows, isEmpty, type Row, type Transaction } from "./diff";
 import { parseBacklog } from "./parse";
-import { type Bucket, type Context, derive, emptyRaw, notes, type Raw, type Source, TABLES, TABS } from "./tables";
+import { type Bucket, type Context, derive, emptyRaw, notes, type Raw, type Source, type TabNote, TABLES, TABS } from "./tables";
 
 export type Connection = "connecting" | "connected" | "reconnecting" | "disconnected" | "failed";
 
@@ -14,7 +14,7 @@ export interface Meta {
   detail: string;
   /** When a value last arrived. */
   updated: number | null;
-  notes: Record<string, string>;
+  notes: Record<string, TabNote>;
   counts: Record<string, number>;
 }
 

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub mod builder;
 pub mod console;
 pub mod github;
+mod owner;
 pub mod slack;
 pub use builder::{Builder, Remote};
 pub use console::{
@@ -17,6 +18,7 @@ pub use console::{
     Person, SmtpTls, Unresolved, User,
 };
 pub use github::{ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
+pub use owner::{Owner, OwnerTimeZone};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -71,6 +73,8 @@ pub struct Config {
     pub screen: Option<Screen>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<Server>,
+    #[serde(default, skip_serializing_if = "Owner::is_default")]
+    pub owner: Owner,
     /// The owner's console (hub host only; docs/owner.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console: Option<Console>,
@@ -713,6 +717,7 @@ impl Config {
             seats: Vec::new(),
             screen: None,
             server: None,
+            owner: Owner::default(),
             console: None,
             slack: None,
             server_user: None,

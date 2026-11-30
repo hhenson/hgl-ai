@@ -15,6 +15,7 @@ use anyhow::{Context as _, Result, anyhow, ensure};
 use chrono::{DateTime, Utc};
 use futures::{SinkExt as _, StreamExt as _};
 use hgl_ai_bus::{Bus, BusError, Credential, StreamMsg};
+use hgl_ai_config::OwnerTimeZone;
 use hgl_ai_config::slack::{APP_TOKEN_FILE, BOT_TOKEN_FILE, Slack};
 use hgl_ai_owner::{Body, Event, Origin, Thread, ThreadState, event, fold};
 use hgl_ai_proto::{
@@ -243,6 +244,7 @@ pub async fn run(
     cfg: Slack,
     controller: Seat,
     console_origin: &str,
+    timezone: OwnerTimeZone,
     secret_dir: &Path,
 ) -> Result<()> {
     cfg.validate().map_err(anyhow::Error::msg)?;
@@ -270,6 +272,7 @@ pub async fn run(
             cfg.clone(),
             controller.clone(),
             console_origin.into(),
+            timezone,
             web.clone(),
         )
         .await
@@ -335,6 +338,7 @@ struct Adapter<'a> {
     cfg: Slack,
     controller: Seat,
     console_origin: String,
+    timezone: OwnerTimeZone,
     bot: Bot,
     web: Web,
 }
@@ -399,6 +403,7 @@ impl<'a> Adapter<'a> {
         cfg: Slack,
         controller: Seat,
         console_origin: String,
+        timezone: OwnerTimeZone,
         web: Web,
     ) -> Result<Self> {
         cfg.validate().map_err(anyhow::Error::msg)?;
@@ -422,6 +427,7 @@ impl<'a> Adapter<'a> {
             cfg,
             controller,
             console_origin,
+            timezone,
             bot,
             web,
         })
@@ -919,7 +925,13 @@ impl<'a> Adapter<'a> {
             question: ev.id.clone(),
             state_event: Some(event_id.into()),
         };
-        let text = terminal_text(&opening, &thread, root.parent.is_none(), source);
+        let text = terminal_text(
+            &opening,
+            &thread,
+            root.parent.is_none(),
+            source,
+            self.timezone,
+        );
         let mut blocks = interaction::text_blocks(&text);
         blocks.push(interaction::console_link(link));
         self.web
@@ -1045,6 +1057,7 @@ fn terminal_text(
     thread: &Thread,
     include_opening_message: bool,
     source: &str,
+    timezone: OwnerTimeZone,
 ) -> String {
     let state = match thread.state {
         ThreadState::Answered => "Answered",
@@ -1052,10 +1065,14 @@ fn terminal_text(
         ThreadState::Withdrawn => "Withdrawn",
         ThreadState::Open => "Open",
     };
-    let detail = thread
-        .answer
-        .as_ref()
-        .map(|answer| thread.answer_text(answer));
+    let detail = thread.answer.as_ref().map(|answer| {
+        let who = answer.handle.as_deref().unwrap_or(&answer.user);
+        format!(
+            "{} [{who}, {}]",
+            thread.answer_content(answer),
+            timezone.stamp(&answer.at)
+        )
+    });
     let detail = detail
         .as_deref()
         .or_else(|| thread.messages.last().map(|m| m.body.as_str()));
