@@ -36,3 +36,22 @@ it("hides an unlabelled fingerprint", () => {
   expect(s.rows("usage")[0].login).toBe("Unlabelled subscription");
   expect(renderToStaticMarkup(createElement(UsageMeters, { store: s }))).not.toContain("0123456789ab");
 });
+
+it("shows unknown windows when no duration is known and classifies before rounding", () => {
+  const s = new Store({ staleAfterMs: 1000, hostsTtlMs: 1000 }, () => Date.UTC(2026, 10, 30), 1);
+  const add = (account: string, label: string, window: string, used: number) => {
+    s.put("HGL_USAGE", `agy.${account}`, JSON.stringify({ runtime: "agy", account, observed_at: "20261130T000000Z", buckets: [{ scope: "all", window, used_pct: used }] }));
+    s.put("HGL_USAGE", `label.${account}`, JSON.stringify({ label }));
+  };
+  add("aaaaaaaaaaaa", "Daily", "daily", 89.96);
+  add("bbbbbbbbbbbb", "Monthly", "monthly", 99.96);
+  add("cccccccccccc", "Full", "week", 100);
+  s.flush();
+  const html = renderToStaticMarkup(createElement(UsageMeters, { store: s }));
+  expect(html).toContain("daily window");
+  expect(html).toContain("monthly window");
+  expect(html.match(/Near limit/g)).toHaveLength(1);
+  expect(html.match(/Limit reached/g)).toHaveLength(1);
+  expect(html).not.toContain("Limit reached: limit reached");
+  expect(s.rows("usage").map((r) => r.limit_status)).toEqual([null, "Near limit", "Limit reached"]);
+});

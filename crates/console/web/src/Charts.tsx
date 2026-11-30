@@ -24,13 +24,14 @@ export function UsageMeters({ store }: { store: Store }) {
   }
   const rows = all.filter((r) => {
     const minutes = windowMinutes(String(r.window));
-    return minutes !== null && minutes === longest.get(String(r.id).split("/")[0]);
+    const max = longest.get(String(r.id).split("/")[0]);
+    return max === undefined || minutes === max;
   });
   if (!rows.length) return <p className="meta mt-3">No usage record.</p>;
   return (
     <>
       <p className="caption">
-        Overall utilisation: percent used of the longest reported window for each subscription. The tick marks where the window's burn rate so far puts it at the reset.
+        Overall utilisation: percent used of the longest known window for each subscription; unknown windows are shown when no duration is known. The tick marks where the window's burn rate so far puts it at the reset.
       </p>
       <ul className="meters">
         {rows.map((r) => {
@@ -62,10 +63,9 @@ export function UsageMeters({ store }: { store: Store }) {
                 {resets !== null ? <> · {reset ? "reset" : "resets"} <Stamp at={resets} /></> : null}
                 {" · "}
                 <span className={`status sev-${sev}`}>
-                  <span aria-hidden="true">{ICON[sev]}</span> {used >= 100 && !reset ? "Limit reached" : used >= 90 && !reset ? "Near limit" : WORD[sev]}
+                  <span aria-hidden="true">{ICON[sev]}</span> {String(r.limit_status ?? WORD[sev])}
                 </span>
-                {": "}
-                {String(r.risk ?? "")}
+                {r.limit_status === "Limit reached" && r.risk === "limit reached" ? null : <>{": "}{String(r.risk ?? "")}</>}
               </p>
             </li>
           );
