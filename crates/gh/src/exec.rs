@@ -23,6 +23,16 @@ pub struct Output {
 
 /// Runs `gh` with arguments and optional standard input.
 pub trait Gh: Sync {
+    /// Publish a create-only tag using the same authenticated owner as the API calls.
+    fn push_release_tag(
+        &self,
+        _full: &str,
+        _tag: &str,
+        _commit: &str,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async { Err(crate::invalid("this runner cannot publish release tags")) }
+    }
+
     fn git_read_token(&self) -> Option<&str> {
         None
     }
@@ -236,6 +246,58 @@ impl GhCli {
 }
 
 impl Gh for GhCli {
+    async fn push_release_tag(&self, full: &str, tag: &str, commit: &str) -> Result<()> {
+        use crate::train::history::{success, success_authenticated};
+        let (owner, repo) = full
+            .split_once('/')
+            .ok_or_else(|| crate::invalid("invalid release repository"))?;
+        crate::bump::check_repo(owner)?;
+        crate::bump::check_repo(repo)?;
+        hgl_ai_proto::check_head(commit)?;
+        if !crate::bump::valid_tag(tag) {
+            return Err(crate::invalid("invalid release tag"));
+        }
+        let token = self.token.as_deref().ok_or_else(|| {
+            crate::invalid("release tag needs the authenticated owner's credential")
+        })?;
+        let dir = tempfile::tempdir()
+            .map_err(|_| crate::invalid("cannot create temporary Git repository"))?;
+        let path = dir.path();
+        success(path, &["init", "--bare", "--quiet", "--template="], None).await?;
+        let url = format!("https://github.com/{full}.git");
+        success_authenticated(
+            path,
+            &[
+                "fetch",
+                "--quiet",
+                "--depth=1",
+                "--no-tags",
+                "--",
+                &url,
+                commit,
+            ],
+            None,
+            Some(token),
+        )
+        .await?;
+        let target = format!("refs/tags/{tag}");
+        // An empty expected value makes a concurrent creator win without overwriting it.
+        success_authenticated(
+            path,
+            &[
+                "push",
+                "--quiet",
+                &format!("--force-with-lease={target}:"),
+                "--",
+                &url,
+                &format!("{commit}:{target}"),
+            ],
+            None,
+            Some(token),
+        )
+        .await
+    }
+
     async fn landing_write(&self, request: &MergeRequest, write: LandingWrite) -> Result<Output> {
         controller_merge::submit(self, request, write).await
     }

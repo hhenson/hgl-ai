@@ -441,6 +441,27 @@ async fn assess<G: exec::Gh>(
     }
     let risk_high = issue_risk || risk_high(gh, &s.owner, &full, number, &current.labels).await?;
     let (tier, paths) = classify(repo, &s.gate_rules(repo), &files, risk_high, bug);
+    let bump_branch = current.head.branch.starts_with("release-bump/");
+    let tier = if tier < 3
+        && bump_branch
+        && current.base.branch == "main"
+        && current.base.repo.full_name.eq_ignore_ascii_case(&full)
+        && current
+            .head
+            .repo
+            .as_ref()
+            .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&full))
+        && raw["user"]["login"]
+            .as_str()
+            .is_some_and(|u| u.eq_ignore_ascii_case(&s.owner))
+        && crate::bump::version_only(gh, &full, repo, base, head, &current.head.branch).await?
+    {
+        1
+    } else if bump_branch {
+        tier.max(2)
+    } else {
+        tier
+    };
     let assessment = Assessment {
         head: head.to_string(),
         tier,

@@ -414,17 +414,20 @@ versions agree, and calculates a candidate from the current version and
 remote tags. Semver supports `--part major|minor|patch` (default `patch`).
 See the [workspace, lockfile and TOML key configuration](../release.toml).
 
-Fetch tags with `git fetch --tags origin`, then run
-`python3 ci/next-release-version.py` to get the next `YEAR.MONTH.COUNT` version
-for the current UTC month. Set the workspace version in `Cargo.toml` and run
-`cargo update --workspace` to refresh `Cargo.lock`. Update the `hgl_ai` pin in
-`containers/versions.toml` in the same PR.
+Execution takes a per-repository hub lease and records the version, base,
+configuration revision, PR head and publication progress under
+`HGL_BUILD/bump.<repo>`. The owner credential creates the version PR and
+requests bot review. The ordinary landing gate checks the exact version edits
+and file modes against main before granting tier 1. A verified landing and
+the owner's authenticated GitHub login authorise a create-only tag push.
 
-After the release PR merges, the owner tags the merged commit with its exact
-workspace version, such as `2026.11.1`.
-GitHub Actions builds the three targets, attaches their archives and SHA-256
-checksums, and opens a PR on `hhenson/homebrew-hgraph` for `Formula/hgl-ai.rb`.
-Manual dispatch verifies the packages and formula as a dry run.
+For tag-triggered releases, the monitor checks each named workflow on the tag
+and merge SHA. The GitHub release target verifies uploaded asset and sidecar
+digests. A workflow-created tap PR must contain the exact rendered formula
+from the tagged repository's `packaging/<formula>.rb.tmpl`. The default tap
+branch is `<branch_prefix><formula>-<version>`. A target can override
+`template` and `branch` (with one `{version}` placeholder). Status publication
+uses a stream checkpoint so retries report each release once.
 
 ## 9. The console's page
 

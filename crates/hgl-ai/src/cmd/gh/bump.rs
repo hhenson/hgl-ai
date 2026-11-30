@@ -3,7 +3,7 @@ use std::{fs::File, path::PathBuf};
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_gh::{
     Error, Settings, bump,
-    exec::{GhLaunch, ReadOnly},
+    exec::{Gh, GhCli, GhLaunch, ReadOnly},
     release,
 };
 
@@ -16,14 +16,17 @@ pub(super) struct Args {
     #[arg(value_name = "REPO[:NAME]")]
     release: Option<String>,
     /// Preview the release without writing to GitHub or the hub.
-    #[arg(long = "dry-run", required = true)]
-    _dry_run: bool,
+    #[arg(long)]
+    dry_run: bool,
     /// Component to bump for semver releases (default: patch).
     #[arg(long, value_name = "major|minor|patch")]
     part: Option<bump::Part>,
-    /// Preview merging this Homebrew target after its checks pass.
+    /// Merge this Homebrew target after verifying its formula and exact-head CI.
     #[arg(long, value_name = "TARGET")]
     merge: Option<String>,
+    /// Merge the single configured Homebrew target after verification.
+    #[arg(long, conflicts_with = "merge")]
+    merge_tap: bool,
 }
 
 #[derive(clap::Args)]
@@ -49,8 +52,8 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let release = file.select(&repo, name.as_deref()).map_err(lift)?;
     let release::Entry::Sources(release) = release else {
         anyhow::ensure!(
-            args.part.is_none() && args.merge.is_none(),
-            "--part and --merge require explicit version sources"
+            args.dry_run && args.part.is_none() && args.merge.is_none() && !args.merge_tap,
+            "execution, --part and --merge require explicit version sources"
         );
         let summary = release.summary(&repo, revision);
         if ctx.json {
@@ -60,22 +63,52 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
         return Ok(EXIT_OK);
     };
+    let merge = if args.merge_tap {
+        Some(release.single_tap_name().map_err(lift)?)
+    } else {
+        args.merge.as_deref()
+    };
+    let options = bump::PlanOpts {
+        repo: &repo,
+        release,
+        revision,
+        today: chrono::Utc::now().date_naive(),
+        part: args.part,
+        merge,
+    };
+    if !args.dry_run {
+        let gh = owner_client().await?;
+        let config = ctx.config_path()?;
+        let binary = std::env::current_exe()?;
+        let execution = bump::Execution {
+            plan: options,
+            interval: std::time::Duration::from_secs(30),
+        };
+        let result = Box::pin(bump::execute(&gh, &settings, &bus, execution, async |pr, head| {
+            // Use the normal land command, including the owner's configured helper and
+            // its fixed gate. Child diagnostics may contain untrusted GitHub text.
+            let outcome = tokio::process::Command::new(&binary)
+                .arg("--config").arg(&config)
+                .args(["gh","land",&repo,&pr.to_string(),head,"--no-update","--timeout","2m","--interval","15s"])
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()).kill_on_drop(true).status().await;
+            match outcome.ok().and_then(|s|s.code()) {
+                Some(0)=>Ok(true), Some(3)=>Ok(false),
+                _=>Err(Error::Invalid(format!("landing failed for {repo}#{pr} at {head}; inspect gh land and rerun gh bump"))),
+            }
+        })).await.map_err(lift)?;
+        if ctx.json {
+            println!("{}", serde_json::to_string(&result)?);
+        } else {
+            println!("{result}");
+        }
+        return Ok(EXIT_OK);
+    }
     let gh = configured_gh(&cfg, GhLaunch::Operator)
         .map_err(|_| anyhow::anyhow!("cannot configure GitHub access"))?;
-    let plan = bump::plan(
-        &ReadOnly(gh),
-        &settings,
-        bump::PlanOpts {
-            repo: &repo,
-            release,
-            revision,
-            today: chrono::Utc::now().date_naive(),
-            part: args.part,
-            merge: args.merge.as_deref(),
-        },
-    )
-    .await
-    .map_err(lift)?;
+    let plan = bump::plan(&ReadOnly(gh), &settings, options)
+        .await
+        .map_err(lift)?;
     if ctx.json {
         println!("{}", serde_json::to_string(&plan)?);
     } else {
@@ -114,4 +147,32 @@ pub(super) async fn import(ctx: &Ctx, args: ImportArgs) -> anyhow::Result<i32> {
         println!("Valid release.toml for {repo}");
     }
     Ok(EXIT_OK)
+}
+
+/// Pin the operator credential for this invocation. The library checks its login
+/// before taking the execution lease and again immediately before publishing a tag.
+async fn owner_client() -> anyhow::Result<GhCli> {
+    let mut gh = GhCli {
+        launch: GhLaunch::Operator,
+        ..Default::default()
+    };
+    let result = gh
+        .exec(
+            ["auth", "token", "--hostname", "github.com"]
+                .map(str::to_owned)
+                .to_vec(),
+            None,
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("cannot resolve the owner's GitHub credential"))?;
+    let token = result.stdout.trim();
+    anyhow::ensure!(
+        result.ok
+            && !token.is_empty()
+            && token.len() <= 8192
+            && !token.contains(char::is_whitespace),
+        "cannot resolve the owner's GitHub credential"
+    );
+    gh.token = Some(token.into());
+    Ok(gh)
 }

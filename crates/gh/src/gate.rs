@@ -883,7 +883,8 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let head = pr.head.as_str();
     let done =
         |kind: Kind, line: String, retry: bool| Step::Done(Outcome::new(kind, line, retry, head));
-    let tiered = repo.eq_ignore_ascii_case(tier::LANDING_REPO);
+    let tiered =
+        repo.eq_ignore_ascii_case(tier::LANDING_REPO) || pr.branch.starts_with("release-bump/");
     let prefix = if tiered {
         format!("{repo} #{}", pr.number)
     } else {

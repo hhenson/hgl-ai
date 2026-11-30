@@ -105,7 +105,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ReleaseCmd,
     },
-    /// Plan a version bump using a repository's imported release.toml.
+    /// Run an owner-authorised release from the imported release.toml, or preview it.
     Bump(bump::Args),
     /// The Homebrew tap.
     Tap {

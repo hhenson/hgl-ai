@@ -109,36 +109,28 @@ it as described in [From a single token](install-profiles.md#from-a-single-token
 
 ## Cut a release
 
-The lander imports changes to the repository's checked-in release.toml. An
-admin can also import it explicitly. Preview from the checkout or pass `REPO[:NAME]`.
+Run the command with the owner's GitHub login and hub credentials that can
+write release progress and post status. The lander imports the reviewed
+`release.toml`. An admin can also run `hgl-ai gh release import REPO release.toml`.
 
 ```sh
-hgl-ai gh release import hgl-ai release.toml
 hgl-ai gh bump hgl-ai --dry-run
+hgl-ai gh bump hgl-ai
 ```
 
-The preview reports the imported configuration revision, the exact `main`
-commit, the next version and tag, and the release steps in order. Use
-`hgl-ai --json gh bump hgl-ai --dry-run` for machine output. Continue with
-the release procedure below after the preview.
+The second command authorises the release. It opens the version PR, requests
+bot review, waits for the landing gate, then pushes the tag at the verified
+merge commit. It waits for the tag workflows, checks each published archive's
+SHA-256 against its sidecar, and verifies the tap PR against the formula
+template from that commit. The status digest includes the commit, assets
+and tap PR. Use `--merge tap` on the initial invocation to merge that target
+after its CI passes, or `--merge-tap` when there is one tap target. The tap workflow needs a `TAP_TOKEN` with **Contents**
+and **Pull requests** write access to the configured tap.
 
-Set the `TAP_TOKEN` Actions secret on `hgl-ai` to a fine-grained personal access
-token scoped to `hhenson/homebrew-hgraph` only, with **Contents** and
-**Pull requests** read/write.
-
-1. Fetch tags with `git fetch --tags origin` and run
-   `python3 ci/next-release-version.py` for the next `YEAR.MONTH.COUNT`.
-   Set that version in `Cargo.toml`, run `cargo update --workspace` to refresh
-   `Cargo.lock`, and update `hgl_ai` in `containers/versions.toml`. Open a
-   version bump PR with those changes.
-2. After the PR merges, fetch `origin/main`. The owner tags the commit that
-   merged the bump, using its exact workspace version. Replace `MERGED_COMMIT`
-   and `YEAR.MONTH.COUNT` below. Never run `gh release create` by hand.
-
-```sh
-git fetch origin main
-git tag YEAR.MONTH.COUNT MERGED_COMMIT && git push origin YEAR.MONTH.COUNT
-```
+Re-run the same command after an interruption. If main advances before the
+bump lands, close the obsolete bump PR and rerun to plan from the new base.
+An open `release-blocker` issue or PR, or an active release workflow, defers
+a new release. Resolve the blocker or wait for the run to finish.
 
 The [Release workflow](../.github/workflows/release.yml) builds the Linux x86_64
 and arm64 and macOS arm64 archives, verifies their SHA-256 sidecars, and checks
