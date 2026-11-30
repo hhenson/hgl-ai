@@ -1,0 +1,113 @@
+"""Exercise apt source selection and failures without network access."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).with_name("apt-install.sh")
+SNAPSHOT = "20261129T000000Z"
+
+
+class AptInstallTest(unittest.TestCase):
+    def run_install(self, scenario, uri="http://archive.ubuntu.com/ubuntu", timestamp=SNAPSHOT):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sources = root / "ubuntu.sources"
+            original = f"URIs: {uri}\nSuites: resolute resolute-updates\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n"
+            sources.write_text(original)
+            (root / "apt-helper").write_text('''#!/bin/sh
+printf '%s\\n' "$*" >> "$PROBES"
+case "$SCENARIO" in skip|outage) exit 1;; esac
+''')
+            (root / "apt-get").write_text('''#!/bin/sh
+for arg in "$@"; do
+    case "$arg" in Dir::Etc::sourcelist=*) sourcefile=${arg#*=};; esac
+done
+uri=$(sed -n 's/^URIs: //p' "$sourcefile")
+printf '%s %s\\n' "$uri" "$*" >> "$CALLS"
+cat "$sourcefile" >> "$SEEN"
+case "$SCENARIO:$uri:$*" in
+  outage:*) echo '503 Service Unavailable'; exit 100;;
+  ordered:https://snapshot.ubuntu.com/*:*update*|ordered:http://azure.archive.ubuntu.com/*:*update*|ordered:http://archive.ubuntu.com/*:*update*) echo 'Unable to connect'; exit 100;;
+  skip:http://azure.archive.ubuntu.com/*:*update*) echo 'Unable to connect'; exit 100;;
+  pin:*) case "$*" in *install*) echo "E: Version '0' for 'example' was not found"; exit 100;; esac;;
+  stale:https://snapshot.ubuntu.com/*:*install*) echo "E: Version '0' for 'example' was not found"; exit 100;;
+esac
+''')
+            (root / "timeout").write_text("#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$LIMITS\"\nshift\nexec \"$@\"\n")
+            for name in ("apt-get", "apt-helper", "timeout"):
+                (root / name).chmod(0o755)
+            env = os.environ | {"PATH": f"{root}:{os.environ['PATH']}", "APT_SOURCES": str(sources),
+                                "APT_HELPER": str(root / "apt-helper"), "CALLS": str(root / "calls"),
+                                "SEEN": str(root / "seen"), "PROBES": str(root / "probes"),
+                                "LIMITS": str(root / "limits"), "SCENARIO": scenario}
+            result = subprocess.run(["sh", str(SCRIPT), timestamp, "example=0"], env=env, text=True, capture_output=True)
+            read = lambda name: (root / name).read_text() if (root / name).exists() else ""
+            return result, read("calls"), read("seen"), read("probes") + "\nLIMITS:" + read("limits"), sources.read_text(), original
+
+    def test_snapshot_keeps_pin_and_sources_on_both_architectures(self):
+        for uri in ("http://archive.ubuntu.com/ubuntu", "http://ports.ubuntu.com/ubuntu-ports"):
+            with self.subTest(uri=uri):
+                result, calls, seen, probes, sources, original = self.run_install("ok", uri)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("install -y --no-install-recommends example=0", calls)
+                self.assertIn(f"https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}", seen)
+                self.assertIn("Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg", seen)
+                self.assertIn("Acquire::https::Timeout=10", probes)
+                self.assertIn("LIMITS:15\n45\n600\n", probes)
+                self.assertEqual(sources, original)
+
+    def test_sources_in_order_with_bounded_apt(self):
+        result, calls, _, _, sources, original = self.run_install("ordered")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = calls.splitlines()
+        self.assertEqual([line.split()[0] for line in lines], [
+            f"https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}",
+            "http://azure.archive.ubuntu.com/ubuntu", "http://archive.ubuntu.com/ubuntu",
+            "http://ports.ubuntu.com/ubuntu-ports", "http://ports.ubuntu.com/ubuntu-ports"])
+        for line in lines:
+            self.assertIn("Acquire::http::Timeout=10", line)
+            self.assertIn("Acquire::https::Timeout=10", line)
+            self.assertIn("Acquire::Retries=1", line)
+        self.assertIn("example=0", lines[-1])
+        self.assertEqual(sources, original)
+
+    def test_failed_probe_skips_snapshot(self):
+        result, calls, _, _, _, _ = self.run_install("skip")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("snapshot.ubuntu.com/ubuntu/", calls)
+        self.assertIn("http://azure.archive.ubuntu.com/ubuntu", calls)
+        self.assertIn("http://archive.ubuntu.com/ubuntu", calls)
+
+    def test_stale_pin_falls_back(self):
+        result, calls, _, _, _, _ = self.run_install("stale")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Pinned package missing from snapshot", result.stderr)
+        self.assertIn("http://azure.archive.ubuntu.com/ubuntu", calls)
+        self.assertEqual(calls.count("example=0"), 2)
+
+    def test_outage_and_missing_pin_are_distinct(self):
+        result, calls, _, _, _, _ = self.run_install("outage")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(calls.splitlines()), 3)
+        self.assertIn("All Ubuntu sources unreachable (infrastructure)", result.stderr)
+        result, calls, _, _, _, _ = self.run_install("pin")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Pinned Ubuntu package unavailable", result.stderr)
+        self.assertNotIn("(infrastructure)", result.stderr)
+        self.assertEqual(calls.count("example=0"), 4)
+
+    def test_invalid_timestamp_and_unknown_source_are_rejected(self):
+        for timestamp in ("abcdefghTabcdefZ", "20261129T000000Zx", "20261129T00000/Z"):
+            result, calls, _, probes, _, _ = self.run_install("ok", timestamp=timestamp)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(calls + probes, "\nLIMITS:")
+        result, calls, _, probes, sources, original = self.run_install("ok", "http://unrecognized.invalid/ubuntu")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls + probes, "\nLIMITS:")
+        self.assertEqual(sources, original)
+
+
+if __name__ == "__main__":
+    unittest.main()
