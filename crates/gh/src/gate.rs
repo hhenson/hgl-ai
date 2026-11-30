@@ -2131,18 +2131,20 @@ async fn merge_step<G: Gh>(
     change(&begun.change).await?;
     let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
     let target = exec::MergeRequest::new(&s.full(repo), number, head)?;
-    let (asked, approval_id) = match merge::approved_request(gh, &target, main, bus, lock).await {
-        Ok(a) => a,
-        // Stopped before it was sent: a fresh intent has no request in, and goes; one found
-        // there is kept as it was.
-        Err(Error::Held { until, .. }) => {
-            if begun.fresh {
-                change(&Change::Delete).await?;
+    let (submission, approval_id) =
+        match merge::approved_request(gh, &target, main, bus, lock).await {
+            Ok(a) => a,
+            // Stopped before it was sent: a fresh intent has no request in, and goes; one found
+            // there is kept as it was.
+            Err(Error::Held { until, .. }) => {
+                if begun.fresh {
+                    change(&Change::Delete).await?;
+                }
+                return held(&until);
             }
-            return held(&until);
-        }
-        Err(e) => return Err(e),
-    };
+            Err(e) => return Err(e),
+        };
+    let merge::Submission { asked, failure } = submission;
     let first = match &asked {
         merge::Asked::Done(m) => m.clone(),
         merge::Asked::Accepted { uuid, .. } => Merge::Pending {
@@ -2156,7 +2158,7 @@ async fn merge_step<G: Gh>(
     // records what GitHub answered. A failure to write it after GitHub reported the merge is
     // PARTIAL (rule 0a): the merge is evidenced.
     if let Some(p) = rec.as_mut() {
-        let c = intent::sent(p, &first, begun.fresh);
+        let c = intent::sent(p, &first, begun.fresh, failure.as_deref());
         if c != Change::Keep {
             match change(&c).await {
                 Ok(()) => {}
@@ -2173,7 +2175,7 @@ async fn merge_step<G: Gh>(
             }
         }
     }
-    let res = match asked {
+    let mut res = match asked {
         merge::Asked::Done(m) => m,
         merge::Asked::Accepted { uuid, last } => {
             let schedule = merge::PollSchedule::Until {
@@ -2187,6 +2189,20 @@ async fn merge_step<G: Gh>(
             merge::poll_on(gh, bus, &s.full(repo), number, &uuid, last, schedule).await
         }
     };
+    if let Merge::Failed { why, uuid, .. } = &mut res {
+        // A failed PUT and its confirming poll can carry different amounts of detail.
+        if *why == merge::FAILED
+            && let Some(initial) = &failure
+        {
+            why.clone_from(initial);
+        }
+        if Some(&*why) != failure.as_ref()
+            && let Some(p) = rec.as_mut()
+        {
+            p.record_failure(Some(uuid), why);
+            change(&Change::Write(Box::new(p.clone()))).await?;
+        }
+    }
     if !matches!(res, Merge::Held { .. }) {
         merge::retire_stale_approval(gh, &target, lock, approval_id, &res).await?;
     }
@@ -2196,7 +2212,7 @@ async fn merge_step<G: Gh>(
     }
     let (put, stop) = match &res {
         Merge::Merged { .. } => (Put::ReportedMerged, None),
-        Merge::Pending { stop, .. } => (Put::Accepted, stop.clone()),
+        Merge::Pending { stop, .. } => (Put::Accepted(failure), stop.clone()),
         Merge::Held { .. } => unreachable!("returned above"),
         Merge::NoAnswer { why, stop } => {
             eprintln!("{repo} #{number}: the merge request got no answer ({why})");
@@ -4261,7 +4277,10 @@ mod tests {
         );
         let (o, _) = run(gh, None).await;
         assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
-        assert!(o.line.contains("merge refused (asynchronous merge failed)"));
+        assert!(
+            o.line
+                .contains("merge refused (asynchronous merge failed: conflict)")
+        );
         // A success saying failed with no id (r5 on #241, finding 8): no refusal; WAIT.
         let gh = fake_with(
             FakeGh::default().on(
@@ -4272,6 +4291,7 @@ mod tests {
         );
         let (o, _) = run(gh, None).await;
         assert_eq!(o.kind, Kind::Wait, "{}", o.line);
+        assert!(o.line.contains("asynchronous merge failed: conflict"));
     }
 
     #[tokio::test]

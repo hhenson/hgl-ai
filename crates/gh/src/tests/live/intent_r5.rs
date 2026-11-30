@@ -1507,10 +1507,10 @@ async fn r11_partial_keeps_the_approval() {
 /// r5's finding 8 on #257 (its probe `failed_success_response_no_poll`, inverted): a
 /// request GitHub answered with success and `failed` for an id is accepted as that id, not
 /// refused: the fresh intent is kept `sent` with the id, and only that id's poll failing,
-/// the pull request read open after it, deletes it (row 6). The bot's thread on 7f7a88d
+/// the pull request read open after it, retires it (row 6). The bot's thread on 7f7a88d
 /// had it deleted with no poll.
 #[tokio::test]
-async fn a_fresh_intent_whose_request_failed_at_once_goes() {
+async fn failed_put_reason_survives_a_stopped_poll_and_retirement() {
     let Some((_h, b, s)) = setup().await else {
         return;
     };
@@ -1523,15 +1523,27 @@ async fn a_fresh_intent_whose_request_failed_at_once_goes() {
     assert_eq!(l.outcome.kind(), G::Wait, "{}", l.outcome.line);
     let p = record(&b).await.expect("kept: only a poll retires it");
     assert_eq!((p.sent, p.uuid.as_deref()), (true, Some("u-1")));
+    let why = "asynchronous merge failed: conflict";
+    assert_eq!(p.last_failure.unwrap().why, why);
+    assert!(l.outcome.line.contains(why));
     assert_polled_once(&gh);
-    // Its poll says failed, the pull request open: deleted.
-    let gh = scripted(answer(true, failed, ""), Some(failed), &open());
+    // Restart. Only the matching failed poll retires it, even without a message.
+    let gh = scripted(
+        answer(true, failed, ""),
+        Some(r#"{"status":"failed"}"#),
+        &open(),
+    );
     let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
         .await
         .unwrap();
     assert_polled_once(&gh);
     assert_eq!(l.outcome.kind(), G::Blocked, "{}", l.outcome.line);
+    assert!(l.outcome.line.contains(why));
     assert!(record(&b).await.is_none(), "{}", l.outcome.line);
+    let raw = b.state_get("landing.alpha.7").await.unwrap().unwrap().value;
+    let retired: Progress = serde_json::from_str(&raw).unwrap();
+    assert!(retired.retired);
+    assert_eq!(retired.last_failure.unwrap().why, why);
 }
 
 /// r5 at 7f7a88d, finding 13: a holder whose lease a successor took before the landed

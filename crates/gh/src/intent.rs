@@ -21,7 +21,7 @@
 //! | 4 | Intent | PUT accepted | Intent, sent + uuid | write before the poll; the first uuid stays |
 //! | 5 | Intent | verdict CONFIRMED | Merged | write `merge` (owner); another lander: BLOCKED |
 //! | 5a | Intent | verdict WAIT, rule 3 | same | keep, whatever the PUT said |
-//! | 6 | Intent + uuid | the poll of that uuid failed, verdict REFUSED | none | delete; queued is no failure |
+//! | 6 | Intent + uuid | the poll of that uuid failed, verdict REFUSED | none active | retain the failed intent for diagnosis |
 //! | 7 | Intent | poll pending at the deadline | Intent | keep; WAIT |
 //! | 8 | Intent | verdict OBSOLETE (rule 2, 7, `C` empty), or open at another head, on entry or at the read back | none | delete (any lander) |
 //! | 9 | Intent | open at its head, gate allows | Intent | the owner PUTs again (a pending request of ours is adopted) |
@@ -338,7 +338,7 @@ pub fn begin(
 /// failure say no request of the intent is in (row 6). After an earlier request got no
 /// answer, or one of an earlier attempt, a later id is never recorded, so its failure
 /// leaves the earlier uncertainty as it is.
-pub fn sent(p: &Progress, res: &Merge, fresh: bool) -> Change {
+pub fn sent(p: &Progress, res: &Merge, fresh: bool, failure: Option<&str>) -> Change {
     if !res.may_be_in() {
         return Change::Keep;
     }
@@ -348,13 +348,17 @@ pub fn sent(p: &Progress, res: &Merge, fresh: bool) -> Change {
     } else {
         p.uuid.clone()
     };
-    if p.sent && uuid == p.uuid {
+    if p.sent && uuid == p.uuid && failure.is_none() {
         return Change::Keep;
     }
     let mut p = p.clone();
     p.sent = true;
     p.uuid = uuid;
-    p.updated_at = hgl_ai_proto::utc_now_stamp();
+    if let Some(why) = failure {
+        p.record_failure(res.uuid(), why);
+    } else {
+        p.updated_at = hgl_ai_proto::utc_now_stamp();
+    }
     Change::Write(Box::new(p))
 }
 
@@ -367,8 +371,15 @@ pub fn refused(p: &Progress, res: &Merge, fresh: bool) -> Change {
         // Row 6: a poll of the recorded request said it failed (and the read after it shows
         // the pull request open: this verdict). A PUT's answer naming that id is not a poll.
         Merge::Failed {
-            uuid, polled: true, ..
-        } if p.uuid.as_deref() == Some(uuid.as_str()) => Change::Delete,
+            uuid,
+            why,
+            polled: true,
+        } if p.uuid.as_deref() == Some(uuid) => {
+            let mut p = p.clone();
+            p.record_failure(Some(uuid), why);
+            p.retired = true;
+            Change::Write(Box::new(p))
+        }
         // Row 2: this invocation's own first request refused (HTTP 4xx): nothing of the
         // intent is in. A success that says `failed` is no refusal: its id is recorded and
         // only its poll's failure retires the intent (row 6; r5's finding 8 on #257).
@@ -743,24 +754,24 @@ mod tests {
         let mut was_sent = intent(C, true);
         was_sent.uuid = Some("u-1".into());
         // Row 3: no answer sets `sent`; row 4: accepted, its uuid too.
-        match sent(&new, &none, true) {
+        match sent(&new, &none, true, None) {
             Change::Write(p) => assert!(p.sent && p.uuid.is_none()),
             c => panic!("{c:?}"),
         }
-        match sent(&new, &accepted, true) {
+        match sent(&new, &accepted, true, None) {
             Change::Write(p) => assert_eq!((p.sent, p.uuid.as_deref()), (true, Some("u-2"))),
             c => panic!("{c:?}"),
         }
         assert_eq!(
-            sent(&was_sent, &none, false),
+            sent(&was_sent, &none, false, None),
             Change::Keep,
             "the uuid stays"
         );
-        assert_eq!(sent(&new, &refused, true), Change::Keep);
+        assert_eq!(sent(&new, &refused, true, None), Change::Keep);
         // r5 on #241, finding 7: a sent intent tracking u-1 keeps u-1 when a retry is
         // accepted as u-2, and only u-1's own failure retires it.
         assert_eq!(
-            sent(&was_sent, &accepted, false),
+            sent(&was_sent, &accepted, false, None),
             Change::Keep,
             "the first id stays"
         );
@@ -770,9 +781,8 @@ mod tests {
             why: "x".into(),
             polled,
         };
-        assert_eq!(
-            super::refused(&was_sent, &failed_1(true), false),
-            Change::Delete
+        assert!(
+            matches!(super::refused(&was_sent, &failed_1(true), false), Change::Write(p) if p.retired)
         );
         // The fencing design, section 2: a retry PUT that names the recorded id as failed is
         // a PUT's answer, not a poll: kept (r5's finding 6).
@@ -783,20 +793,20 @@ mod tests {
         // r5 on #241, round 2, finding 2: after a request with no answer (sent, no id), a
         // later request's id is never recorded, so its failure keeps the intent.
         let mut unanswered = intent(C, false);
-        if let Change::Write(p) = sent(&unanswered, &none, true) {
+        if let Change::Write(p) = sent(&unanswered, &none, true, None) {
             unanswered = *p;
         }
         assert_eq!((unanswered.sent, unanswered.uuid.as_deref()), (true, None));
-        assert_eq!(sent(&unanswered, &accepted, false), Change::Keep);
-        assert_eq!(sent(&unanswered, &accepted, true), Change::Keep);
+        assert_eq!(sent(&unanswered, &accepted, false, None), Change::Keep);
+        assert_eq!(sent(&unanswered, &accepted, true, None), Change::Keep);
         assert_eq!(super::refused(&unanswered, &failed, false), Change::Keep);
         // A recovered intent (not fresh, not sent): its id is not recorded either.
-        match sent(&new, &accepted, false) {
+        match sent(&new, &accepted, false, None) {
             Change::Write(p) => assert_eq!((p.sent, p.uuid), (true, None)),
             c => panic!("{c:?}"),
         }
         // Row 2: refused, new and this attempt's: deleted. Recovered (not fresh): kept.
-        // Row 2a: sent: kept. Row 6: its own poll failed: deleted.
+        // Row 2a: sent: kept. Row 6: its own poll failed: retired.
         assert_eq!(super::refused(&new, &refused, true), Change::Delete);
         // r5's finding 8 on #257: an answer to the request (not a poll) that says `failed`
         // is no refusal, fresh or not: kept, for its poll to decide.
@@ -807,7 +817,9 @@ mod tests {
         assert_eq!(super::refused(&was_sent, &refused, true), Change::Keep);
         let mut accepted_2 = intent(C, true);
         accepted_2.uuid = Some("u-2".into());
-        assert_eq!(super::refused(&accepted_2, &failed, true), Change::Delete);
+        assert!(
+            matches!(super::refused(&accepted_2, &failed, true), Change::Write(p) if p.retired)
+        );
         // Row 5: the merge recorded by its owner.
         match merged(Some(&was_sent), &LandedMerge::for_test(HEAD, M), K) {
             Change::Write(p) => assert_eq!((p.merge(), p.by), (Some(M), K)),

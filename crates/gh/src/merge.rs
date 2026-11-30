@@ -120,6 +120,21 @@ pub enum Asked {
     Accepted { uuid: String, last: String },
 }
 
+/// The merge request's answer and any failure it reported before polling.
+pub(crate) struct Submission {
+    pub asked: Asked,
+    pub failure: Option<String>,
+}
+
+impl Submission {
+    fn new(asked: Asked) -> Self {
+        Self {
+            asked,
+            failure: None,
+        }
+    }
+}
+
 /// A direct merge at the reviewed commit, subject to repository rules.
 pub fn body(head: &str) -> Value {
     json!({
@@ -169,6 +184,35 @@ const SHOWN: usize = 200;
 
 pub use crate::exec::http_status;
 
+pub(crate) const FAILED: &str = "asynchronous merge failed";
+
+fn failure_reason(v: &Value) -> String {
+    let code = ["reason_code", "code", "error_code", "reason"]
+        .into_iter()
+        .find_map(|key| match &v["details"][key] {
+            Value::String(s) if !s.trim().is_empty() => {
+                Some(hgl_ai_proto::redact::single_line(s.trim(), 48))
+            }
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        });
+    let message = detail(v, "message")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut why = FAILED.to_owned();
+    if let Some(code) = code {
+        why.push_str(&format!(" [{code}]"));
+    }
+    if let Some(message) = message {
+        why.push_str(": ");
+        why.push_str(&hgl_ai_proto::redact::single_line(
+            message,
+            SHOWN - why.len(),
+        ));
+    }
+    why
+}
+
 /// A final answer for the request `uuid`, or `None` while it is `pending` or its status
 /// is not one this knows (kept: GitHub may still merge it). `enqueued` is no failure: a
 /// queued request may still merge; it is not polled further (WAIT). `failed` with no id to
@@ -184,7 +228,7 @@ fn terminal(v: &Value, uuid: Option<&str>, polled: bool) -> Option<Merge> {
             uuid: uuid.map(String::from),
         }),
         "failed" => {
-            let why = "asynchronous merge failed".to_owned();
+            let why = failure_reason(v);
             Some(match uuid {
                 Some(u) => Merge::Failed {
                     uuid: u.to_string(),
@@ -400,14 +444,14 @@ pub(crate) async fn approved_request<G: Gh>(
     main: &str,
     bus: Option<&hgl_ai_bus::Bus>,
     lock: Option<&crate::lock::LandLock>,
-) -> Result<(Asked, Option<u64>)> {
+) -> Result<(Submission, Option<u64>)> {
     let approval_id = match owner_review(gh, request).await? {
         OwnerReview::ChangesRequested => {
             return Ok((
-                Asked::Done(Merge::Refused {
+                Submission::new(Asked::Done(Merge::Refused {
                     why: "owner has requested changes on this pull request".into(),
                     stop: None,
-                }),
+                })),
                 None,
             ));
         }
@@ -417,7 +461,10 @@ pub(crate) async fn approved_request<G: Gh>(
             let out = gh.landing_write(request, LandingWrite::Approve).await?;
             if !out.ok {
                 return Ok((
-                    Asked::Done(refusal(&out, "GitHub refused the landing approval")?),
+                    Submission::new(Asked::Done(refusal(
+                        &out,
+                        "GitHub refused the landing approval",
+                    )?)),
                     None,
                 ));
             }
@@ -467,7 +514,7 @@ pub(crate) async fn approve_and_merge<G: Gh>(
     every: Duration,
 ) -> Result<Merge> {
     let (asked, id) = approved_request(gh, target, main, bus, lock).await?;
-    let result = match asked {
+    let result = match asked.asked {
         Asked::Done(m) => m,
         Asked::Accepted { uuid, last } => {
             poll(
@@ -499,7 +546,10 @@ async fn merge<G: Gh>(
     deadline: Instant,
     every: Duration,
 ) -> Merge {
-    match submit(gh, &MergeRequest::new(full, number, head).unwrap()).await {
+    match submit(gh, &MergeRequest::new(full, number, head).unwrap())
+        .await
+        .map(|s| s.asked)
+    {
         Ok(Asked::Done(m)) => m,
         Ok(Asked::Accepted { uuid, last }) => {
             poll(gh, None, full, number, &uuid, last, deadline, every).await
@@ -517,9 +567,9 @@ async fn merge<G: Gh>(
 /// only as pending: what else its body says is not that request's result, which only its
 /// poll gives. Through the controller transport: `Err` when the lease or the hold stops it
 /// before it is sent; nothing is sent then.
-async fn submit<G: Gh>(gh: &G, target: &MergeRequest) -> Result<Asked> {
+async fn submit<G: Gh>(gh: &G, target: &MergeRequest) -> Result<Submission> {
     let head = target.head.as_str();
-    let done = |m| Ok(Asked::Done(m));
+    let done = |m| Ok(Submission::new(Asked::Done(m)));
     let out = match gh.landing_write(target, LandingWrite::Merge).await {
         Ok(out) => out,
         // Stopped by the check before the call: not sent.
@@ -560,10 +610,10 @@ async fn submit<G: Gh>(gh: &G, target: &MergeRequest) -> Result<Asked> {
                     stop: None,
                 });
             };
-            return Ok(Asked::Accepted {
+            return Ok(Submission::new(Asked::Accepted {
                 uuid: id,
                 last: "pending (already requested)".into(),
-            });
+            }));
         }
         _ if !out.ok => {
             let why = code
@@ -600,12 +650,22 @@ async fn submit<G: Gh>(gh: &G, target: &MergeRequest) -> Result<Asked> {
     }
     // A success that says `failed` with an id: the request was accepted as that id, and
     // only a poll of it says it failed (row 6; row 2 is a 4xx only: r5's finding 8 on #257).
-    if status(&v) == "failed"
-        && let Some(id) = &id
-    {
-        return Ok(Asked::Accepted {
-            uuid: id.clone(),
-            last: "failed in the request's answer".into(),
+    if status(&v) == "failed" {
+        let why = failure_reason(&v);
+        let asked = match id {
+            Some(uuid) => Asked::Accepted {
+                uuid,
+                last: why.clone(),
+            },
+            None => Asked::Done(Merge::Pending {
+                uuid: None,
+                why: format!("{why}, with no id to tie it to the request"),
+                stop: None,
+            }),
+        };
+        return Ok(Submission {
+            asked,
+            failure: Some(why),
         });
     }
     if let Some(end) = terminal(&v, id.as_deref(), false) {
@@ -618,10 +678,10 @@ async fn submit<G: Gh>(gh: &G, target: &MergeRequest) -> Result<Asked> {
             stop: None,
         });
     };
-    Ok(Asked::Accepted {
+    Ok(Submission::new(Asked::Accepted {
         uuid: id,
         last: safe_status(&v).into(),
-    })
+    }))
 }
 
 /// Ask about the accepted request `id` every `every` until `deadline`. With the hub, the
@@ -1016,14 +1076,43 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[test]
+    fn failed_status_bounds_and_redacts_message_and_code() {
+        let details = json!({
+            "reason_code": "RULE\nDENIED token=hidden-code",
+            "message": format!("review required\r\n\x1b[2J Bearer {} {}", "synthetic".repeat(4), "é".repeat(500))
+        });
+        let reason = failure_reason(&json!({"details":details}));
+        assert!(reason.starts_with(r"asynchronous merge failed [RULE\nDENIED [redacted]]: review required\r\n\u{1b}[2J [redacted] "));
+        assert_eq!(
+            failure_reason(&json!({"details": {"code": 17}})),
+            "asynchronous merge failed [17]"
+        );
+        assert!(reason.ends_with('…'));
+        assert!(reason.len() <= SHOWN);
+        assert!(!reason.contains(char::is_control));
+        for details in [
+            json!({}),
+            json!({"message":null}),
+            json!({"message":"  "}),
+            json!({"message":42}),
+        ] {
+            assert_eq!(failure_reason(&json!({"details":details})), FAILED);
+        }
+        assert_eq!(
+            failure_reason(&json!({"details":{"code":"REVIEW_REQUIRED"}})),
+            "asynchronous merge failed [REVIEW_REQUIRED]"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn terminal_answers() {
         let gh = accepted().on(POLL, &answer("failed", "{\"message\":\"Merge conflict\"}"));
         assert_eq!(
             run(&gh, Duration::from_secs(5)).await,
             Merge::Failed {
                 uuid: "u-1".into(),
-                why: "asynchronous merge failed".into(),
+                why: "asynchronous merge failed: Merge conflict".into(),
                 polled: true,
             }
         );
