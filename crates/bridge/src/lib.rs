@@ -532,7 +532,14 @@ impl<B: BusApi> Bridge<B> {
                 .await;
             probes_stop.send_replace(true);
         });
-        let (usage, refusal_tasks) = self.start_usage(&mut services, probes_stopped.clone());
+        let (usage, refusal_tasks) = self.start_usage(
+            seats
+                .iter()
+                .flat_map(|seat| std::iter::once(&seat.binding).chain(&seat.fallback))
+                .map(|binding| binding.runtime),
+            &mut services,
+            probes_stopped.clone(),
+        );
         services.spawn(
             self.clone()
                 .heartbeat_loop(stopped.clone(), control.clone()),

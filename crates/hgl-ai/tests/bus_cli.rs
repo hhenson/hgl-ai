@@ -707,6 +707,23 @@ fn usage_collect_show_label() {
         return;
     };
     ok(&hub.run(&["init"]));
+    let empty = hub.run(&["usage", "collect", "--dry-run"]);
+    assert!(empty.status.success() && empty.stdout.is_empty());
+    ok(&hub.run(&[
+        "seat",
+        "add",
+        "w1",
+        "--role",
+        "implementor",
+        "--runtime",
+        "codex",
+        "--tier",
+        "frontier",
+        "--fallback",
+        "agy:gemini:frontier",
+        "--fallback",
+        "claude:claude:frontier",
+    ]));
     let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("../usage/fixtures");
     let root = hub.dir.0.join("sources");
     let bin = root.join("bin");
@@ -726,7 +743,7 @@ fn usage_collect_show_label() {
         p
     };
     let claude = cli("claude", "claude-auth.json", "claude-usage.txt");
-    let agy = cli("agy", "claude-auth.json", "agy-usage.txt");
+    let agy = cli("agy", "claude-auth.json", "agy-usage.json");
     let codex = root.join("codex");
     std::fs::create_dir_all(codex.join("sessions/2026/11/27")).unwrap();
     std::fs::copy(
@@ -817,6 +834,24 @@ fn usage_collect_show_label() {
     assert!(!json.contains("someone@example.com"));
     ok(&hub.run(&["usage", "label", account, ""]));
     assert!(!ok(&hub.run(&["usage", "show"])).contains("team-gpt"));
+    // A previous turn left a sign-in log. The current credential has expired.
+    let marker = root.join("browser-opened");
+    std::fs::write(&agy, format!(r#"#!/bin/sh
+case "$*" in
+  '-p /usage --output-format json')
+    echo '{{"status":"ERROR","error":"authentication failed or timed out","response":"private callback URL"}}'
+    echo 'private diagnostic' >&2
+    exit 1 ;;
+  *) touch '{}'; exit 1 ;;
+esac
+"#, marker.display())).unwrap();
+    let signed_out = run(&["usage", "collect", "--runtime", "agy", "--dry-run"]);
+    assert!(signed_out.status.success() && signed_out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(signed_out.stderr).unwrap().trim(),
+        "agy skipped: not signed in"
+    );
+    assert!(!marker.exists());
     let bad = hub.run(&["usage", "label", "nothex", "x"]);
     assert_eq!(bad.status.code(), Some(1), "{}", err(&bad));
 }

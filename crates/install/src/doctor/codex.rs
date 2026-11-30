@@ -139,9 +139,5 @@ pub(super) fn codex_checks(
 }
 
 pub(super) fn seat_uses(cfg: Option<&Config>, rt: Runtime) -> bool {
-    cfg.is_some_and(|c| {
-        c.seats
-            .iter()
-            .any(|s| s.binding.runtime == rt || s.fallback.iter().any(|b| b.runtime == rt))
-    })
+    cfg.is_some_and(|c| c.seat_uses_runtime(rt))
 }

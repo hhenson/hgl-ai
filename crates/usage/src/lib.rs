@@ -5,7 +5,7 @@
 //! | --- | --- | --- |
 //! | claude | `claude -p "/usage"` | `orgId/email` of `claude auth status` |
 //! | codex | the last `rate_limits` of the newest `~/.codex/sessions/**/rollout-*.jsonl` | `tokens.account_id` of `~/.codex/auth.json` |
-//! | agy | `agy -p "/usage"` | the `applyAuthResult: email=` line of its newest log |
+//! | agy | `agy -p "/usage" --output-format json` | the `applyAuthResult: email=` line of its newest log |
 //!
 //! Probing costs no model turn: slash commands only. A source that fails or does not parse
 //! skips its runtime or keeps the raw lines; it never fails the collection. No token is
@@ -180,7 +180,30 @@ pub async fn collect_claude(
 }
 
 async fn agy(src: &Sources, host: &str) -> Result<UsageRecord, String> {
-    let text = run(&src.agy, &["-p", "/usage"], src.timeout).await?;
+    // Text print mode starts browser OAuth on a cache miss. Machine-readable
+    // print mode returns an error envelope instead, including on token expiry.
+    let (success, bytes) = cli_output(
+        &src.agy,
+        &["-p", "/usage", "--output-format", "json"],
+        src.timeout,
+    )
+    .await?;
+    let result: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| "agy returned an invalid usage result")?;
+    if !success || result["status"] != "SUCCESS" {
+        return Err(if result["error"]
+            .as_str()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("authenticat"))
+        {
+            "not signed in"
+        } else {
+            "agy usage check failed"
+        }
+        .into());
+    }
+    let text = result["response"]
+        .as_str()
+        .ok_or("agy returned no usage table")?;
     let now = Utc::now();
     let home = src.agy_home.clone().ok_or("no home for agy's logs")?;
     let id = blocking(move || agy_login(&home)).await?;
@@ -190,7 +213,7 @@ async fn agy(src: &Sources, host: &str) -> Result<UsageRecord, String> {
         host,
         None,
         now,
-        parse::agy_usage(&text),
+        parse::agy_usage(text),
         None,
     ))
 }
@@ -306,28 +329,61 @@ async fn blocking<T: Send + 'static>(
 
 /// Run a CLI (stdin closed, in the home directory) and return its standard output.
 async fn run(prog: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let shown = format!("{} {}", prog.display(), args.join(" "));
+    let (ok, bytes) = cli_output(prog, args, timeout).await?;
+    if !ok {
+        return Err(if args == ["auth", "status"] {
+            "not signed in"
+        } else {
+            "CLI usage check failed"
+        }
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+// Never relay a CLI diagnostic, which may contain an OAuth URL or credential.
+async fn cli_output(
+    prog: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(bool, Vec<u8>), String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt as _;
+    const LIMIT: u64 = 128 * 1024;
     let mut cmd = tokio::process::Command::new(prog);
     cmd.args(args)
-        .stdin(std::process::Stdio::null())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true);
     if let Some(h) = std::env::var_os("HOME").filter(|h| Path::new(h).is_dir()) {
         cmd.current_dir(h);
     }
-    let out = match tokio::time::timeout(timeout, cmd.output()).await {
-        Err(_) => return Err(format!("`{shown}` took over {timeout:?}")),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!("{} is not installed", prog.display()));
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "CLI is not installed"
+        } else {
+            "could not start CLI"
         }
-        Ok(Err(e)) => return Err(format!("`{shown}`: {e}")),
-        Ok(Ok(o)) => o,
-    };
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-        return Err(format!("`{shown}` failed ({}): {first}", out.status));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    })?;
+    tokio::time::timeout(timeout, async {
+        let mut bytes = Vec::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| "could not read CLI output")?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("CLI output too large".into());
+        }
+        let status = child.wait().await.map_err(|_| "could not wait for CLI")?;
+        Ok((status.success(), bytes))
+    })
+    .await
+    .map_err(|_| "CLI check timed out")?
 }
 
 fn read_bounded(p: &Path) -> std::io::Result<String> {

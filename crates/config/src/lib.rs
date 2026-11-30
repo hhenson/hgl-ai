@@ -919,6 +919,13 @@ impl Config {
         self.seats.iter().find(|s| s.name.as_str() == name)
     }
 
+    /// A local seat can use this runtime as its primary or a fallback.
+    pub fn seat_uses_runtime(&self, rt: Runtime) -> bool {
+        self.seats
+            .iter()
+            .any(|s| s.binding.runtime == rt || s.fallback.iter().any(|b| b.runtime == rt))
+    }
+
     /// The controller's seat, `[github] controller` (default `controller`).
     pub fn controller(&self) -> Result<Seat> {
         let invalid = |why: String| ConfigError::Invalid(format!("github.controller: {why}"));

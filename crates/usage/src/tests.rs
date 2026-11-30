@@ -57,7 +57,7 @@ fn sources(dir: &Path) -> Sources {
     .unwrap();
     Sources {
         claude: fake_cli(dir, "claude", Some("claude-auth.json"), "claude-usage.txt"),
-        agy: fake_cli(dir, "agy", None, "agy-usage.txt"),
+        agy: fake_cli(dir, "agy", None, "agy-usage.json"),
         codex_home: Some(codex),
         agy_home: Some(agy_home),
         timeout: Duration::from_secs(30),

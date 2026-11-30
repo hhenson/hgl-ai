@@ -450,6 +450,26 @@ sudo -u _hgl-bot /usr/bin/env -i HOME=/Library/_hgl-bot USER=_hgl-bot LOGNAME=_h
 cd "$HOME"
 ```
 
+For a CLI that stores credentials in Keychain, perform sign-in in the bridge's
+security session. After adding a seat and starting the bridge, obtain its PID
+from `sudo launchctl print system/io.github.hhenson.hgl-ai.bridge`. From the
+owner's shell, substitute that numeric PID and the registered role home:
+
+```sh
+sudo /bin/launchctl bsexec <bridge-pid> /usr/bin/sudo -u _hgl-bot /usr/bin/env -i \
+  HOME=/Library/_hgl-bot USER=_hgl-bot LOGNAME=_hgl-bot \
+  PATH=/Library/_hgl-bot/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin \
+  /bin/sh
+cd "$HOME"
+security list-keychains
+```
+
+Verify the list contains the role user's login keychain before signing in. If
+the role has never had one, create it with `security create-keychain login.keychain-db`
+and select it with `security default-keychain -d user -s login.keychain-db`.
+Check the search list again. The bridge plist requests this security session
+at every boot with `SessionCreate`.
+
 For seats using `agy`, run the macOS CLI installer in this bridge-account
 shell. It installs `$HOME/.local/bin/agy`. Verify it there with
 `"$HOME/.local/bin/agy" --version`. [Google Antigravity CLI installation](https://antigravity.google/docs/getting-started?tab=cli)
@@ -477,6 +497,33 @@ bridge as the owner:
 ```sh
 sudo launchctl kickstart -k system/io.github.hhenson.hgl-ai.bridge
 ```
+
+If the login keychain stays locked at boot, the bridge's built-in startup
+wrapper can unlock it. In the **bridge account shell**, run:
+
+```sh
+/bin/bash <<'KEYCHAIN_PASSWORD'
+set -eu
+umask 077
+dir="$HOME/.config/hgl-ai"
+tmp=$(mktemp "$dir/.keychain-password.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+chmod -N "$tmp"
+read -rs -p "Role login keychain password: " password </dev/tty
+printf "\n" >&2
+printf "%s\n" "$password" > "$tmp"
+mv -f "$tmp" "$dir/login-keychain.password"
+KEYCHAIN_PASSWORD
+```
+
+The file holds **only the role login keychain password**. Every process
+running as that role can read it. The wrapper accepts a private, single-link
+regular file owned by that user, checks its ACL and passes the password
+directly to Keychain Services. Remove the file to disable automatic unlock.
+Restart the bridge after changing credentials. In the role shell, doctor
+reports the sign-in checks the current bridge PID made at startup and flags
+a login keychain missing from its search list. Background probes use only
+runtimes assigned to seats. A signed-out `agy` returns a JSON status.
 
 Doctor checks each live daemon's UID against the console login and the hub,
 coordinator, console and Slack service accounts. It also checks admin group

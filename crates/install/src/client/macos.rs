@@ -130,10 +130,14 @@ impl<'a> Account<'a> {
 
     fn daemon(&self, script: &mut String, exe: &str, owner: &str) {
         let home = self.home.display();
+        let mut args = vec![self.service.short().into(), "run".into()];
+        if self.service == Service::Bridge {
+            args.push("--launchd-keychain".into());
+        }
         let spec = Spec {
             service: self.service,
             program: exe.into(),
-            args: vec![self.service.short().into(), "run".into()],
+            args,
             env: vec![
                 ("PATH".into(), self.path(exe)),
                 (
@@ -549,6 +553,11 @@ mod tests {
         ] {
             let path = fixture.join(format!("Library/LaunchDaemons/{}.plist", s.label()));
             let plist = fs::read_to_string(path).unwrap();
+            assert_eq!(
+                plist.contains("<key>SessionCreate</key>\n  <true/>"),
+                s == Service::Bridge
+            );
+            assert_eq!(plist.contains("--launchd-keychain"), s == Service::Bridge);
             assert!(plist.contains(&format!("<key>UserName</key>\n  <string>{user}</string>")));
             assert!(plist.contains(&format!(
                 "<string>{}</string>\n    <string>run</string>",

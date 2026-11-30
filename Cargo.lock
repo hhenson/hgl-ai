@@ -1525,6 +1525,7 @@ dependencies = [
  "hgl-ai-proto",
  "libc",
  "nkeys",
+ "security-framework 3.7.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1532,6 +1533,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml",
+ "zeroize",
 ]
 
 [[package]]
