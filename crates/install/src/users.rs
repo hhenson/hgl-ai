@@ -215,8 +215,9 @@ impl Row {
 /// The roles a host's hub credential (`hub.token`) has, which `doctor` runs as: each reads
 /// the canary (`hub boundary`). The screen roles are services' own, with exact rights
 /// (hgl-ai#184), and no host's.
-pub const DOCTOR_ROLES: [Role; 5] = [
+pub const DOCTOR_ROLES: [Role; 6] = [
     Role::Seat,
+    Role::Lander,
     Role::Coord,
     Role::Builder,
     Role::Console,
@@ -575,6 +576,7 @@ mod tests {
         for (n, r) in [
             ("hub", Role::Seat),
             ("lab2", Role::Seat),
+            ("hub-lander", Role::Lander),
             ("hub-coord", Role::Coord),
             ("lab1-builder", Role::Builder),
             ("console", Role::Console),
@@ -982,7 +984,7 @@ mod tests {
             crate::nats::render_conf("127.0.0.1", 4222, Path::new("/s"), auth)
         };
         let users = audit(&conf(&crate::nats::Auth::Users(&reg)), &reg).unwrap();
-        assert_eq!(users.layout, Layout::OneAccount { users: 10 });
+        assert_eq!(users.layout, Layout::OneAccount { users: 11 });
         let token = audit(&conf(&crate::nats::Auth::Token("t")), &reg).unwrap();
         assert_eq!(token.layout, Layout::Token);
         let text = conf(&crate::nats::Auth::Accounts(&reg));
@@ -994,12 +996,19 @@ mod tests {
         with_viewer.issue("viewer", Role::Viewer, false).unwrap();
         assert!(audit(&text, &with_viewer).unwrap().problems.is_empty());
 
-        let seat_only = exports()
+        let (service, roles) = exports()
             .into_iter()
-            .find(|(_, roles)| roles == &[Role::Seat, Role::Coord, Role::Builder])
-            .unwrap()
-            .0
-            .subject;
+            .find(|(service, _)| service.subject == "$KV.HGL_BUILD.run.>")
+            .unwrap();
+        let seat_only = service.subject;
+        let accounts = format!(
+            "accounts: [{}]",
+            roles
+                .iter()
+                .map(|role| role.account())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         let seat_line = text
             .lines()
             .find(|l| l.contains(&format!("\"{seat_only}\"")) && l.contains("service:"))
@@ -1032,17 +1041,11 @@ mod tests {
                 format!("HUB exports {seat_only} to SLACK, beyond the access table"),
             ),
             (
-                text.replace(
-                    &seat_line,
-                    &seat_line.replace(", accounts: [SEAT, COORD, BUILDER]", ""),
-                ),
+                text.replace(&seat_line, &seat_line.replace(&format!(", {accounts}"), "")),
                 format!("HUB exports {seat_only} to every account"),
             ),
             (
-                text.replace(
-                    &seat_line,
-                    &seat_line.replace("accounts: [SEAT, COORD, BUILDER]", "accounts: []"),
-                ),
+                text.replace(&seat_line, &seat_line.replace(&accounts, "accounts: []")),
                 format!("HUB exports {seat_only} to every account"),
             ),
             (
