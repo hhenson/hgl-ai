@@ -125,6 +125,9 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 ),
             ));
             out.push(Check::ok("owner timezone", c.owner.timezone.name()));
+            if let Ok(text) = sys.read_to_string(&env.config_path) {
+                out.push(github_defaults_check(&text, &c));
+            }
             Some(c)
         }
         Ok(None) if managed_client.is_some() => None,
@@ -1029,6 +1032,34 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     out
 }
 
+// Inspect presence, not values: an explicitly configured empty map disables defaults.
+fn github_defaults_check(text: &str, cfg: &Config) -> Check {
+    let parsed = text.parse::<toml::Value>().ok();
+    let github = parsed.as_ref().and_then(|v| v.get("github"));
+    let mut missing: Vec<&str> = ["owner", "repos", "wrapper", "gate", "pins", "pin_branch"]
+        .into_iter()
+        .filter(|key| github.and_then(|g| g.get(key)).is_none())
+        .collect();
+    if (cfg.github.repos.iter().any(|r| r == "hgl-ai") || cfg.github.gate.contains_key("hgl-ai"))
+        && github
+            .and_then(|g| g.get("gate"))
+            .and_then(|g| g.get("hgl-ai"))
+            .and_then(|g| g.get("tier3_paths"))
+            .is_none()
+    {
+        missing.push("gate.hgl-ai.tier3_paths");
+    }
+    if missing.is_empty() {
+        Check::ok("github defaults", "migration settings are explicit")
+    } else {
+        Check::warn(
+            "github defaults",
+            format!("compiled defaults in use: {}", missing.join(", ")),
+            "set these [github] keys explicitly; see examples/hgl-github.toml for the HGL fleet",
+        )
+    }
+}
+
 // Task trees use `git show-ref --exists` (2.43.0) to distinguish missing refs
 // from lookup failures. `merge-tree --write-tree` (2.38.0) and
 // `merge --no-overwrite-ignore` (1.7.9) already work at this floor.
@@ -1202,6 +1233,27 @@ fn hub_version_check(version: &str) -> Check {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn github_defaults_warns_for_omissions_and_accepts_explicit_settings() {
+        use super::*;
+        let minimal = "host = \"example\"\n";
+        let cfg: Config = toml::from_str(minimal).unwrap();
+        let check = github_defaults_check(minimal, &cfg);
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.detail.contains("owner") && check.detail.contains("pins"));
+
+        let example = format!(
+            "{minimal}{}",
+            include_str!("../../../examples/hgl-github.toml")
+        );
+        let cfg: Config = toml::from_str(&example).unwrap();
+        assert_eq!(github_defaults_check(&example, &cfg).level, Level::Ok);
+
+        let missing_tier = example.replace("tier3_paths = [", "other_paths = [");
+        let check = github_defaults_check(&missing_tier, &cfg);
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.detail.contains("gate.hgl-ai.tier3_paths"));
+    }
     use std::path::PathBuf;
 
     use super::*;
@@ -1349,6 +1401,8 @@ mod tests {
         )
         .unwrap();
         let mut cfg = Config::new("build-1");
+        cfg.github.gate.get_mut("hgl-ai").unwrap().tier3_paths =
+            Some(hgl_ai_config::github::default_tier3_paths("hgl-ai"));
         cfg.seats = toml::from_str::<Config>(
             "host = \"x\"\n[[seat]]\nname = \"w1\"\nrole = \"implementor\"\nruntime = \"codex\"\ntier = \"frontier\"\nfallback = [{runtime=\"claude\", tier=\"frontier\"}]\n",
         )
