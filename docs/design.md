@@ -162,6 +162,8 @@ queue_priority = ["hgl-compiler"]      # optional: these repositories first in t
 # [github.implementor_pool] (place after the other github keys)
 # seats = ["worker-a", "worker-b"]     # explicit allowlist, in fallback order
 # exclude = ["worker-b"]               # optional; exclusions always win
+# max_active = 2                       # free below this many active tasks; 0 disables picking
+# count_in_review = false              # whether a task waiting on review counts
 # prefer_balanced = true               # default false
 # balanced_models = ["gpt-6.1-terra"] # optional extra active model slugs
 # frontier_models = []                 # optional extra active model slugs
