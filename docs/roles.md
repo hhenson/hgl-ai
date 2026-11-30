@@ -10,9 +10,9 @@ to reduce errrors" and "also save it in the project role notes".
 
 1. **Error reduction through tooling** (all roles): when an error or manual step recurs,
    the fix is a tooling or consistency change (a gate, a check, automation) that makes it
-   impossible, not a note or a workaround. Implementors and reviewers flag recurrence; the
-   controller and architect file the fix; the daily ledger lists the day's error classes
-   and their fixes.
+   impossible, not a note or a workaround. Implementors and reviewers flag recurrence;
+   triage and the architect file the fix; the controller routes it with priority; the daily
+   review ledger (hgl-ai#195) lists the day's error classes and their fixes.
 2. **Generic by design** (the principle in [design.md](design.md)): HGL's needs drive
    features, but nothing is hard-coded to them.
 
