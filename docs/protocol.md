@@ -180,8 +180,11 @@ in numeric order.
 For repositories with an automatic `[github.review_pools.<repo>]` on the sender and
 the coordinator, `note send --to controller` routes `ready` and structured review
 receipts through the coordinator. The coordinator validates against the current PR
-round and forwards exceptions with the original sender, kind, head and body. It sends
-the controller a digest of routine routes and clean landing candidates after each round.
+round and forwards exceptions with the original sender, kind and head. It sends the
+controller a digest of routine routes and clean landing candidates after each round.
+An escalated Ready opens with the reason the controller must arrange review, followed
+by the original body or its stream sequence if the body will not fit. The digest
+also records the escalation.
 A `ready` or receipt at a head the pull request has left is dropped with one digest
 line, once GitHub has the same pull request open into `main` (on the branch the `ready`
 was matched through) at another head and the repository still routes automatically. A
@@ -198,6 +201,12 @@ Automatic routing caps each reviewer at two distinct outstanding PRs. If the pri
 reviewer already has two other PRs, the Ready goes to the controller. The controller
 also gets Readys after two distinct heads received reviews and Readys for PRs labeled
 `risk-high`.
+
+For an automatic pool, a standing Ready from an allowed GitHub author is checked
+against retained review requests at the exact PR head. After 30 minutes (or the
+configured pre-check bot wait if longer), the coordinator alerts the controller
+when a Ready still stands without a review request. An escalation leaves the
+watchdog active. The alert is sent once per standing Ready while it is retained.
 
 - **PROTO-20 — Owner and screen notes.** A note with sender `owner` travels on
   `hgl.notes.owner.<recipient>`, which only the console's hub user may publish. The
@@ -720,7 +729,9 @@ lets a retry reuse completed runs, including failures.
 
 For an automatically routed Ready, the coordinator parks the source note
 sequence and PR number in `coord.routing`. Under the routing lease it checks
-the current implementor, PR head, main and standing Ready. The hub record
+the current implementor, PR head, main and standing Ready. If those checks still
+hold but the batch cannot supply a review route, it hands the Ready to the controller.
+The hub record
 `coord.precheck.<digest>` tracks the bot wait and at most two sendbacks per PR.
 A sendback reserves its slot before posting a marked PR comment. A retry
 recognizes the allowed author's marker and the retained note's message ID.

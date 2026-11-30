@@ -689,9 +689,11 @@ async fn pending_ready_rechecks_pr_owner_and_withdrawal_even_with_risk_high() {
         f.run(&gh, &()).await.unwrap();
         let outputs = f.outputs(seq).await;
         if case == "foreign withdrawal" {
-            assert_eq!(outputs.len(), 1);
+            assert_eq!(outputs.len(), 2);
             assert_eq!(outputs[0].kind, Kind::Ready);
             assert_eq!(outputs[0].recipient, f.settings.controller);
+            assert!(outputs[0].body.starts_with("[coord] Escalated Ready:"));
+            assert!(outputs[1].body.contains("forwarded Ready to controller"));
             // Restart after forwarding the Ready with the previous checkpoint.
             f.bus
                 .state_put("coord.routing", &parked.value)
@@ -966,9 +968,217 @@ async fn advancing_main_during_forward_keeps_ready_for_retry() {
     assert!(f.outputs(seq).await.is_empty());
     f.run(&gh, &()).await.unwrap();
     let outputs = f.outputs(seq).await;
-    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs.len(), 2);
     assert_eq!(outputs[0].kind, Kind::Ready);
     assert_eq!(outputs[0].recipient.as_str(), "controller");
+    assert!(outputs[0].body.contains("Controller review required"));
+}
+
+#[tokio::test]
+async fn parked_ready_missing_from_the_batch_is_forwarded_at_the_current_head() {
+    let Some(mut f) = Flow::new(&[]).await else {
+        return;
+    };
+    let seq = f.ready("test missing PR batch row").await;
+    f.run(&f.gh(FakeGh::default()), &()).await.unwrap();
+    assert!(f.outputs(seq).await.is_empty());
+    f.infos.clear();
+    f.comment("testbot", "reached your Codex usage limits");
+    f.run(&f.gh(FakeGh::default()), &()).await.unwrap();
+    let outputs = f.outputs(seq).await;
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0].kind, Kind::Ready);
+    assert_eq!(outputs[0].recipient, f.settings.controller);
+    assert_eq!(outputs[0].head.as_deref(), Some(HEAD));
+    assert!(
+        outputs[0]
+            .body
+            .contains("PR batch cannot supply a review route")
+    );
+    assert!(
+        outputs[1]
+            .body
+            .contains("PR batch cannot supply a review route")
+    );
+    f.run(&f.gh(FakeGh::default()), &()).await.unwrap();
+    assert_eq!(f.outputs(seq).await, outputs);
+}
+
+#[tokio::test]
+async fn capacity_handoff_survives_interruptions_and_concurrent_rounds() {
+    let Some(mut f) = Flow::new(&[]).await else {
+        return;
+    };
+    let r1 = Seat::new("r1").unwrap();
+    for pr in [8, 9] {
+        let mut info = f.infos[0].clone();
+        info.row.number = pr;
+        info.branch = format!("codex/q{pr}");
+        f.infos.push(info);
+    }
+    for (pr, head) in [(7, "b".repeat(40)), (8, HEAD.into()), (9, HEAD.into())] {
+        let mut review = Note::new(
+            f.settings.controller.clone(),
+            r1.clone(),
+            Kind::Review,
+            "Review",
+        );
+        review.repo = Some("alpha".into());
+        review.issue = pr;
+        review.head = Some(head);
+        f.bus.send(&review).await.unwrap();
+    }
+    let gh = FakeGh::default();
+    for published in [false, true] {
+        let seq = f
+            .ready(&format!(
+                "test capacity, routed output already published: {published}"
+            ))
+            .await;
+        let (notes, _) = f
+            .bus
+            .read_page(std::slice::from_ref(&f.settings.coord_seat), seq, 1)
+            .await
+            .unwrap();
+        let mut forwarded = notes[0].note.clone();
+        forwarded.recipient = f.settings.controller.clone();
+        forwarded.body = format!(
+            "[coord] Escalated Ready: alpha#7 at {HEAD}. Controller review required (reviewer at capacity).\n\n{}",
+            forwarded.body
+        );
+        let action = if published {
+            f.bus
+                .send_with_id(&forwarded, &crate::routing::routed_id(seq))
+                .await
+                .unwrap();
+            json!({"Forward": {"to": f.settings.controller, "ready": {"pr": 7, "reason": "AtCapacity"}}})
+        } else {
+            json!({"Review": {"pr": 7, "to": r1, "earlier": null, "url": ""}})
+        };
+        f.bus
+            .state_put(
+                "coord.routing",
+                &json!({
+                    "after": seq - 1,
+                    "digest": [],
+                    "outbox": {"seq": seq, "action": action, "line": null}
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let (first, second) = tokio::join!(f.run(&gh, &()), f.run(&gh, &()));
+        first.unwrap();
+        second.unwrap();
+        let outputs = f.outputs(seq).await;
+        assert_eq!(outputs.len(), 2, "{outputs:?}");
+        assert_eq!(outputs[0], forwarded);
+        assert!(outputs[1].body.contains(&format!(
+            "alpha#7 at {HEAD} → forwarded Ready to controller (reviewer at capacity)"
+        )));
+        f.run(&gh, &()).await.unwrap();
+        assert_eq!(f.outputs(seq).await, outputs);
+    }
+    assert!(gh.calls().is_empty());
+}
+
+#[tokio::test]
+async fn no_review_alert_survives_a_cursor_advance_and_a_controller_handoff() {
+    let Some(mut f) = Flow::new(&[]).await else {
+        return;
+    };
+    let now = chrono::Utc::now();
+    let old = (now - chrono::Duration::hours(2)).to_rfc3339();
+    let other = "b".repeat(40);
+    let prs = [
+        (7, HEAD, "fleet", &old),
+        (8, HEAD, "fleet", &old),
+        (9, HEAD, "foreign", &old),
+        (10, HEAD, "fleet", &old),
+        (11, other.as_str(), "fleet", &old),
+        (12, HEAD, "fleet", &now.to_rfc3339()),
+    ]
+    .map(|(pr, head, login, at)| {
+        json!({
+            "number": pr, "headRefOid": head, "headRefName": format!("codex/q{pr}"),
+            "baseRefName": "main",
+            "late": {"nodes": [{"databaseId": pr, "author": {"login": login}, "createdAt": at,
+                "body": format!("[codex] Ready: alpha#{pr} at {head}\nprivate Ready text")}]}
+        })
+    });
+    f.infos = crate::table::parse_batch(
+        &json!({"data":{"rateLimit":{"remaining":1000},"r0":{"pullRequests":{"nodes":prs}}}}),
+        &f.settings.repos,
+        &f.settings.review_bot,
+        &f.settings.note_authors,
+        &f.settings.owner,
+        "",
+    )
+    .unwrap()
+    .0;
+    for (pr, head) in [(7, &other), (10, &HEAD.to_owned())] {
+        let mut review = Note::new(
+            f.settings.controller.clone(),
+            Seat::new("r1").unwrap(),
+            Kind::Review,
+            "Review",
+        );
+        review.repo = Some("alpha".into());
+        review.issue = pr;
+        review.head = Some(head.clone());
+        f.bus.send(&review).await.unwrap();
+    }
+    let seq = f.ready("test already consumed").await;
+    let mut forwarded = Note::new(
+        Seat::new("w1").unwrap(),
+        f.settings.controller.clone(),
+        Kind::Ready,
+        "[coord] Escalated Ready: alpha#11",
+    );
+    forwarded.repo = Some("alpha".into());
+    forwarded.issue = 11;
+    forwarded.head = Some(other.clone());
+    f.bus.send(&forwarded).await.unwrap();
+    f.bus
+        .state_put(
+            "coord.routing",
+            &json!({"after": seq, "digest": []}).to_string(),
+        )
+        .await
+        .unwrap();
+    let gh = FakeGh::default()
+        .on("pulls/7", &fixture("pr-open.json"))
+        .on(
+            "pulls/8",
+            &fixture("pr-open.json")
+                .replace(HEAD, &other)
+                .replace("\"number\": 7", "\"number\": 8"),
+        )
+        .on(
+            "pulls/11",
+            &fixture("pr-open.json")
+                .replace(HEAD, &other)
+                .replace("\"number\": 7", "\"number\": 11"),
+        );
+    f.run(&gh, &()).await.unwrap();
+    f.run(&gh, &()).await.unwrap();
+    let outputs = f.outputs(seq).await;
+    let alerts: Vec<_> = outputs.iter().filter(|n| n.kind == Kind::Note).collect();
+    assert_eq!(alerts.len(), 2, "{outputs:?}");
+    assert_eq!(alerts[0].issue, 7);
+    assert_eq!(alerts[0].head.as_deref(), Some(HEAD));
+    assert_eq!(alerts[1].issue, 11);
+    assert_eq!(alerts[1].head.as_deref(), Some(other.as_str()));
+    assert!(
+        alerts
+            .iter()
+            .all(|n| n.body.contains("without a review request"))
+    );
+    assert!(!alerts[0].body.contains("private Ready text"));
+    assert_eq!(
+        gh.calls().iter().filter(|c| c.contains("pulls/7")).count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1235,9 +1445,10 @@ async fn tier_one_controller_adjudication_survives_a_later_head() {
     f.bus.state_put("coord.routing", &checkpoint).await.unwrap();
     f.run(&gh, &judge).await.unwrap();
     let forwarded = f.outputs(seq).await;
-    assert_eq!(forwarded.len(), 1);
+    assert_eq!(forwarded.len(), 2);
     assert_eq!(forwarded[0].kind, Kind::Ready);
     assert_eq!(forwarded[0].recipient, f.settings.controller);
+    assert!(forwarded[0].body.contains("Controller review required"));
     assert!(forwarded[0].body.contains("Disputed pre-check findings:"));
     let mut note = Note::new(
         f.settings.controller.clone(),
