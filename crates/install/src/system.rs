@@ -913,9 +913,22 @@ pub fn control(sys: &dyn System, verb: &str, print_only: bool) -> Result<Option<
     Ok(print_only.then(|| root.script.join("\n")))
 }
 
+/// Whether launchd has the daemon's job.
+fn daemon_loaded(sys: &dyn System, s: Service) -> bool {
+    matches!(
+        service::system_state(sys, s),
+        service::State::Running | service::State::Stopped
+    )
+}
+
+/// How often, and how far apart, a booted out job is looked for until launchd has
+/// released it (as `client/macos-install.sh` waits).
+const RELEASE_LOOKS: u32 = 50;
+const RELEASE_PAUSE: Duration = Duration::from_millis(100);
+
 /// Remove the server side's services; with `purge`, its user and home too. On macOS
 /// only a loaded daemon is booted out, and every installed plist is removed even if
-/// that fails; a daemon still loaded is then an error, and nothing is purged.
+/// that fails; a daemon loaded after that is an error, and nothing is purged.
 pub fn uninstall(
     sys: &dyn System,
     su: &hgl_ai_config::ServerUser,
@@ -928,13 +941,14 @@ pub fn uninstall(
         print_only,
         script: Vec::new(),
     };
-    let mut still_loaded = Vec::new();
-    for s in [
+    let services = [
         Service::Slack,
         Service::Console,
         Service::Coord,
         Service::Hub,
-    ] {
+    ];
+    let mut failed = Vec::new();
+    for s in services {
         let path = service::system_unit_path(os, s).display().to_string();
         match os {
             Os::Linux => {
@@ -965,32 +979,43 @@ pub fn uninstall(
                         )
                     })
                     .transpose()?;
+                // `bootout` can return before launchd releases the job.
+                if !print_only && matches!(bootout, Some(Ok(()))) {
+                    for _ in 0..RELEASE_LOOKS {
+                        if !daemon_loaded(sys, s) {
+                            break;
+                        }
+                        sys.sleep(RELEASE_PAUSE);
+                    }
+                }
                 root.step(
                     &format!("remove {path}"),
                     Cmd::new("rm").args(["-f", &path]),
                 )?;
-                // Ask again unless this run unloaded it: a failed `bootout` of a job
-                // gone meanwhile is no failure, and another process may have loaded one.
-                if !print_only
-                    && !matches!(bootout, Some(Ok(())))
-                    && matches!(
-                        service::system_state(sys, s),
-                        service::State::Running | service::State::Stopped
-                    )
-                {
-                    let why = bootout
-                        .and_then(Result::err)
-                        .map_or_else(|| "loaded since it was checked".into(), |e| e.to_string());
-                    still_loaded.push(format!("{}: {why}", s.label()));
+                if let Some(Err(e)) = bootout {
+                    failed.push((s, e));
                 }
             }
         }
     }
-    if !still_loaded.is_empty() {
-        return Err(other(format!(
-            "still loaded, though the plists are removed (nothing purged; run `hgl-ai server uninstall` again):\n  {}",
-            still_loaded.join("\n  ")
-        )));
+    // Ask about every daemon once the plists are gone and before anything is purged:
+    // another process can load one again, even one this run booted out. A failed
+    // `bootout` of a job gone by now is no failure.
+    if os == Os::MacOs && !print_only {
+        let still: Vec<String> = services
+            .into_iter()
+            .filter(|s| daemon_loaded(sys, *s))
+            .map(|s| match failed.iter().find(|(f, _)| *f == s) {
+                Some((_, e)) => format!("{}: {e}", s.label()),
+                None => format!("{}: loaded", s.label()),
+            })
+            .collect();
+        if !still.is_empty() {
+            return Err(other(format!(
+                "still loaded after the plists were removed (nothing purged; run `hgl-ai server uninstall` again):\n  {}",
+                still.join("\n  ")
+            )));
+        }
     }
     if os == Os::Linux {
         root.step(
@@ -1930,6 +1955,10 @@ mod tests {
         fail: Option<&'static str>,
         /// Another process unloads the job just before the next `bootout`.
         gone: bool,
+        /// The next `bootout` returns before the job is released: it takes this many
+        /// more `print`s.
+        linger: Option<u32>,
+        releasing: Option<(String, u32)>,
         /// Another process loads the job just before the next `bootstrap`.
         race: bool,
     }
@@ -1981,13 +2010,28 @@ mod tests {
                 return Output::failure(1, "interrupted");
             }
             match a.as_slice() {
-                ["print", t] if l.loaded.contains(&label(t)) => Output::success("state = running"),
-                ["print", _] => Output::failure(113, "Could not find service"),
+                ["print", t] => {
+                    match l.releasing.take() {
+                        Some((name, 0)) => {
+                            l.loaded.remove(&name);
+                        }
+                        Some((name, left)) => l.releasing = Some((name, left - 1)),
+                        None => {}
+                    }
+                    if l.loaded.contains(&label(t)) {
+                        Output::success("state = running")
+                    } else {
+                        Output::failure(113, "Could not find service")
+                    }
+                }
                 ["bootout", t] => {
                     if std::mem::take(&mut l.gone) {
                         l.loaded.remove(&label(t));
                     }
-                    if l.loaded.remove(&label(t)) {
+                    if let Some(left) = l.linger.take() {
+                        l.releasing = Some((label(t), left));
+                        Output::success("")
+                    } else if l.loaded.remove(&label(t)) {
                         Output::success("")
                     } else {
                         Output::failure(3, "No such process")
@@ -2222,6 +2266,18 @@ mod tests {
         assert!(l.borrow().loaded.is_empty());
     }
 
+    /// Another process loads `job` while the owner reads the step ending in `step`.
+    fn load_at(f: &Fake, state: &Rc<RefCell<Launchd>>, step: &str, job: &'static str) {
+        let (state, step) = (state.clone(), format!("{step}.plist"));
+        let answer = f.respond.replace(Box::new(|_| Output::success("")));
+        f.on(move |c| {
+            if c.args.last().is_some_and(|a| a.ends_with(&step)) {
+                state.borrow_mut().loaded.insert(job.into());
+            }
+            answer(c)
+        });
+    }
+
     /// Another process changes a job between the check and the step: gone is no
     /// failure, loaded again is one.
     #[test]
@@ -2232,27 +2288,37 @@ mod tests {
         removed(&f, false).0.unwrap();
         assert!(f.present.borrow().is_empty() && l.borrow().loaded.is_empty());
 
-        let (f, l) = launchd(d.path());
-        l.borrow_mut().loaded.remove(COORD);
-        // Loaded while the owner reads the `rm` step.
-        let state = l.clone();
-        let answer = f.respond.replace(Box::new(|_| Output::success("")));
-        f.on(move |c| {
-            if c.args
-                .last()
-                .is_some_and(|a| a.ends_with(&format!("{COORD}.plist")))
-            {
-                state.borrow_mut().loaded.insert(COORD.into());
+        // Loaded before its own `rm` (never loaded, or booted out by this run), or
+        // after it, while the hub is removed.
+        for (was_loaded, step) in [(false, COORD), (true, COORD), (true, HUB)] {
+            let (f, l) = launchd(d.path());
+            if !was_loaded {
+                l.borrow_mut().loaded.remove(COORD);
             }
-            answer(c)
-        });
-        let why = removed(&f, true).0.unwrap_err().to_string();
-        assert!(why.contains(&format!("{COORD}: loaded since")), "{why}");
-        assert!(
-            !f.runs().iter().any(|r| r.contains("-rf")),
-            "{:?}",
-            f.runs()
-        );
+            load_at(&f, &l, step, COORD);
+            let (result, runs) = removed(&f, true);
+            let why = result.expect_err(step).to_string();
+            assert!(why.contains(&format!("{COORD}: loaded")), "{why}");
+            assert!(why.contains("nothing purged"), "{why}");
+            assert!(!runs.iter().any(|r| r.contains("-rf")), "{runs:?}");
+        }
+    }
+
+    /// `bootout` can return before launchd releases the job: wait for that, a bounded
+    /// time.
+    #[test]
+    fn macos_uninstall_waits_for_a_booted_out_job_to_go() {
+        let d = tempfile::tempdir().unwrap();
+        for (left, released) in [(3, true), (u32::MAX, false)] {
+            let (f, l) = launchd(d.path());
+            // Only the hub is loaded: the last step before the purge.
+            l.borrow_mut().loaded.retain(|j| j == HUB);
+            l.borrow_mut().linger = Some(left);
+            let (result, runs) = removed(&f, true);
+            assert_eq!(result.is_ok(), released, "{result:?}");
+            assert_eq!(runs.iter().any(|r| r.contains("-rf")), released);
+            assert_eq!(f.slept.get(), if released { 3 } else { 50 });
+        }
     }
 
     /// A run stopped between unloading a daemon and removing its plist is finished by

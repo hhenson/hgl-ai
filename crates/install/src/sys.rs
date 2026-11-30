@@ -210,6 +210,10 @@ pub trait System {
     /// Run a command that changes nothing (status, version, listing).
     fn query(&self, cmd: &Cmd) -> io::Result<Output>;
     fn port_open(&self, host: &str, port: u16) -> bool;
+    /// Wait between two looks at the host.
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
 
     /// Write atomically with `mode`, creating parent directories.
     fn write(&self, p: &Path, data: &[u8], mode: u32) -> io::Result<()>;
@@ -750,6 +754,8 @@ pub(crate) mod fake {
         pub ports_open: std::cell::Cell<bool>,
         /// The answer to every confirmation.
         pub confirms: std::cell::Cell<bool>,
+        /// How often [`System::sleep`] was asked for; nothing waits.
+        pub slept: std::cell::Cell<u32>,
         /// Paths outside the fake's root that exist (installed system units).
         pub present: std::rc::Rc<RefCell<std::collections::BTreeSet<PathBuf>>>,
         /// Paths outside the fake's root this process may read.
@@ -772,6 +778,7 @@ pub(crate) mod fake {
                 respond: RefCell::new(Box::new(|_| Output::success(""))),
                 ports_open: std::cell::Cell::new(true),
                 confirms: std::cell::Cell::new(true),
+                slept: Default::default(),
                 present: Default::default(),
                 readable: RefCell::new(std::collections::BTreeSet::new()),
                 secrets: RefCell::new(std::collections::VecDeque::new()),
@@ -845,6 +852,9 @@ pub(crate) mod fake {
         }
         fn port_open(&self, _host: &str, _port: u16) -> bool {
             self.ports_open.get()
+        }
+        fn sleep(&self, _d: Duration) {
+            self.slept.set(self.slept.get() + 1);
         }
         fn write(&self, p: &Path, data: &[u8], mode: u32) -> io::Result<()> {
             self.guard(p);
