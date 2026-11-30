@@ -1,0 +1,22 @@
+ARG TOOLCHAIN
+FROM ${TOOLCHAIN}
+USER root
+ARG CLAUDE
+ARG CODEX
+ARG AGY_URL
+ARG AGY_SHA512
+ENV DISABLE_AUTOUPDATER=1 AGY_CLI_DISABLE_AUTO_UPDATE=true
+RUN npm install --global --no-audit --no-fund "@anthropic-ai/claude-code@$CLAUDE" "@openai/codex@$CODEX" \
+    && npm cache clean --force
+RUN set -eu; curl --retry 3 -fsSLo agy.tgz "$AGY_URL"; \
+    echo "$AGY_SHA512  agy.tgz" | sha512sum -c -; tar -xzf agy.tgz antigravity; \
+    install antigravity /usr/local/bin/agy; rm agy.tgz antigravity
+RUN mkdir -p /etc/claude-code /etc/codex \
+    && echo '{"sandbox":{"enabled":false}}' > /etc/claude-code/managed-settings.json \
+    && echo 'check_for_update_on_startup = false' > /etc/codex/config.toml
+COPY skill/SKILL.md /usr/local/share/hgl-ai/skill/SKILL.md
+USER ubuntu
+RUN for dir in .claude/skills .codex/skills .gemini/config/skills; do \
+        install -Dm644 /usr/local/share/hgl-ai/skill/SKILL.md "$HOME/$dir/hgl-ai/SKILL.md" || exit 1; \
+    done
+CMD ["hgl-ai", "bridge", "run"]
