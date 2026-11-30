@@ -710,6 +710,12 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     if let Some(task) = task {
         let home = cargo_home::prepare(&task, &src).context("preparing the task Cargo home")?;
         env.push(("CARGO_HOME".into(), home.display().to_string()));
+        // This also takes precedence over build.build-dir in Cargo configuration.
+        let intermediates = std::path::absolute(task.join("build/intermediates"))?;
+        env.push((
+            "CARGO_BUILD_BUILD_DIR".into(),
+            intermediates.display().to_string(),
+        ));
     }
     let opts = Options {
         only: a.steps.clone(),

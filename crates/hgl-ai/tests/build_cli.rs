@@ -1549,28 +1549,50 @@ fn local_task_builds_use_the_inherited_config_relative_wrapper() {
     let recipe = dir.0.join("recipe.toml");
     std::fs::write(
         &recipe,
-        "repo = 'demo'\n[[step]]\nname = 'check'\nrun = 'cargo check --locked --offline'\n",
+        r#"repo = "demo"
+[[step]]
+name = "check"
+run = '''
+set -eu
+test "$CARGO_BUILD_BUILD_DIR" = "$HGL_AI_TASK_DIR/build/intermediates"
+cargo check --locked --offline
+'''
+"#,
     )
     .unwrap();
-    for name in ["config.toml", "config"] {
+    // A task must be able to build even when the host builder and the copied Cargo
+    // config point to intermediate paths that cannot be used as directories.
+    let builder_intermediates = dir.0.join("builder-intermediates");
+    let config_intermediates = inherited.join("config-intermediates");
+    std::fs::write(&builder_intermediates, "builder\n").unwrap();
+    std::fs::write(&config_intermediates, "config\n").unwrap();
+    for (name, inherited_intermediates) in [
+        ("config.toml", Some(&builder_intermediates)),
+        ("config", None),
+    ] {
         let conf = shared.join(name);
-        std::fs::write(&conf, "[build]\nrustc-wrapper = 'tools/wrapper'\n").unwrap();
+        std::fs::write(
+            &conf,
+            "[build]\nrustc-wrapper = 'tools/wrapper'\nbuild-dir = 'config-intermediates'\n",
+        )
+        .unwrap();
         let task = dir.0.join(name);
-        let o = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
-            .args(["build", "run", "demo", "--recipe"])
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai"));
+        cmd.args(["build", "run", "demo", "--recipe"])
             .arg(&recipe)
             .arg("--dir")
             .arg(&src)
             .env("HGL_AI_TASK_DIR", &task)
             .env("HGL_AI_CONFIG", dir.0.join("missing"))
             .env("CARGO_HOME", &shared)
-            // Cached builder jobs share an intermediate directory. This fixture needs
-            // a fresh compilation for each config filename to observe the wrapper.
-            .env("CARGO_BUILD_BUILD_DIR", task.join("build/intermediates"))
             .env_remove("RUSTC_WRAPPER")
-            .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
-            .output()
-            .unwrap();
+            .env_remove("CARGO_BUILD_RUSTC_WRAPPER");
+        if let Some(inherited_intermediates) = inherited_intermediates {
+            cmd.env("CARGO_BUILD_BUILD_DIR", inherited_intermediates);
+        } else {
+            cmd.env_remove("CARGO_BUILD_BUILD_DIR");
+        }
+        let o = cmd.output().unwrap();
         assert!(o.status.success(), "{}", text(&o));
         assert!(
             task.join("build/wrapper-used").is_file(),
