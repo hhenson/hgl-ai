@@ -656,17 +656,25 @@ pub fn reload_hub(sys: &dyn System, store_dir: &Path) -> Result<bool> {
     }
     let pid = sys.read_to_string(&pid_file).map_err(io_at(&pid_file))?;
     let pid = pid.trim();
-    if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+    // Digits only (no sign, no `0`, not 1): never a process group or every process.
+    let Some(n) = pid
+        .chars()
+        .all(|c| c.is_ascii_digit())
+        .then(|| pid.parse::<u32>().ok())
+        .flatten()
+        .filter(|n| *n > 1)
+    else {
         return Ok(false);
-    }
+    };
     // A stale pid file (the hub stopped): no such process, or another program now.
     let alive = sys
-        .query(&Cmd::new("ps").args(["-p", pid, "-o", "comm="]))
-        .is_ok_and(|o| o.ok() && o.stdout.trim().ends_with("nats-server"));
+        .process_exe(n)
+        .is_some_and(|exe| exe.file_name() == Some(std::ffi::OsStr::new("nats-server")));
     if !alive {
         return Ok(false);
     }
-    match sys.run(&Cmd::new("kill").args(["-HUP", pid])) {
+    let pid = n.to_string();
+    match sys.run(&Cmd::new("kill").args(["-HUP", &pid])) {
         Ok(o) if o.ok() => Ok(true),
         // It went between the two.
         _ => Ok(false),
@@ -1213,5 +1221,45 @@ WantedBy=default.target
             )),
             "{c:?}"
         );
+    }
+
+    /// Only the process in the pid file that is `nats-server` gets SIGHUP (hgl-ai#407:
+    /// looked up through the process table, not `ps`, which a Seatbelt profile cannot run).
+    #[test]
+    fn a_reload_signals_only_the_hub() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::MacOs);
+        let store = f.env.home.join("nats");
+        let pid_file = crate::nats::pid_path(&store);
+        assert!(!reload_hub(&f, &store).unwrap(), "no pid file");
+        f.procs
+            .borrow_mut()
+            .insert(4242, "/opt/homebrew/bin/nats-server".into());
+        f.procs.borrow_mut().insert(5151, "/bin/sleep".into());
+        f.procs
+            .borrow_mut()
+            .insert(6161, "/tmp/not-nats-server".into());
+        f.procs.borrow_mut().insert(1, "nats-server".into());
+        for refused in [
+            "",
+            "5151",
+            "6161",
+            "7171",
+            "0",
+            "1",
+            "-1",
+            "+4242",
+            "4242 5151",
+            "4242x",
+            "99999999999",
+        ] {
+            std::fs::create_dir_all(&store).unwrap();
+            std::fs::write(&pid_file, format!("{refused}\n")).unwrap();
+            assert!(!reload_hub(&f, &store).unwrap(), "{refused:?}");
+        }
+        assert_eq!(f.runs(), Vec::<String>::new(), "nothing signalled");
+        std::fs::write(&pid_file, " 4242\n").unwrap();
+        assert!(reload_hub(&f, &store).unwrap());
+        assert_eq!(f.runs(), ["kill -HUP 4242"]);
     }
 }

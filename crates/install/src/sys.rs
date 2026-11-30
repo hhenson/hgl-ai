@@ -197,6 +197,10 @@ pub trait System {
     }
     /// Run a command that changes nothing (status, version, listing).
     fn query(&self, cmd: &Cmd) -> io::Result<Output>;
+    /// The executable of a running process: a full path on macOS, the command name on
+    /// Linux. `None` when it is gone or not visible here. Not `ps`, which a macOS
+    /// Seatbelt profile cannot run (hgl-ai#407).
+    fn process_exe(&self, pid: u32) -> Option<PathBuf>;
     fn port_open(&self, host: &str, port: u16) -> bool;
 
     /// Write atomically with `mode`, creating parent directories.
@@ -276,6 +280,9 @@ impl System for RealSystem {
     }
     fn query(&self, cmd: &Cmd) -> io::Result<Output> {
         exec(cmd)
+    }
+    fn process_exe(&self, pid: u32) -> Option<PathBuf> {
+        hgl_ai_cap::procs::exe(pid)
     }
     fn port_open(&self, host: &str, port: u16) -> bool {
         use std::net::{TcpStream, ToSocketAddrs};
@@ -365,6 +372,9 @@ impl System for DryRun<'_> {
     }
     fn query(&self, cmd: &Cmd) -> io::Result<Output> {
         self.inner.query(cmd)
+    }
+    fn process_exe(&self, pid: u32) -> Option<PathBuf> {
+        self.inner.process_exe(pid)
     }
     fn port_open(&self, host: &str, port: u16) -> bool {
         self.inner.port_open(host, port)
@@ -733,6 +743,8 @@ pub(crate) mod fake {
         pub readable: RefCell<std::collections::BTreeSet<PathBuf>>,
         /// The answers to `read_secret`, in order; none left is no terminal.
         pub secrets: RefCell<std::collections::VecDeque<String>>,
+        /// `process_exe`: the running processes.
+        pub procs: RefCell<BTreeMap<u32, PathBuf>>,
     }
 
     impl Fake {
@@ -751,6 +763,7 @@ pub(crate) mod fake {
                 confirms: std::cell::Cell::new(true),
                 readable: RefCell::new(std::collections::BTreeSet::new()),
                 secrets: RefCell::new(std::collections::VecDeque::new()),
+                procs: RefCell::new(BTreeMap::new()),
             }
         }
         pub fn tool(&self, name: &str) -> PathBuf {
@@ -818,6 +831,9 @@ pub(crate) mod fake {
         fn query(&self, cmd: &Cmd) -> io::Result<Output> {
             self.cmds.borrow_mut().push((false, cmd.clone()));
             Ok((self.respond.borrow())(cmd))
+        }
+        fn process_exe(&self, pid: u32) -> Option<PathBuf> {
+            self.procs.borrow().get(&pid).cloned()
         }
         fn port_open(&self, _host: &str, _port: u16) -> bool {
             self.ports_open.get()

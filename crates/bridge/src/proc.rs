@@ -473,10 +473,12 @@ fn signal_group(t: &TreeId, sig: libc::c_int) {
     }
 }
 
-/// Processes found through `ps` and `lsof`: what a system without `/proc` offers. Built
-/// everywhere (and tested on Linux); used where there is no `/proc`.
+/// Processes found through the process table ([`hgl_ai_cap::procs`]: libproc on macOS,
+/// never `ps`, which a Seatbelt profile cannot run) and `lsof`: what a system without
+/// `/proc` offers. Built everywhere (and tested on Linux); used where there is no `/proc`.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) mod ps {
+    use hgl_ai_cap::procs;
     use std::io::Read as _;
     use std::path::Path;
     use std::process::{Command, Stdio};
@@ -502,16 +504,16 @@ pub(crate) mod ps {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
-    /// `(pid, pgid, zombie)` of every process.
+    /// `(pid, pgid, zombie)` of every process visible here.
     pub fn table() -> Vec<(i32, i32, bool)> {
-        listing(Command::new("ps").args(["-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="]))
-            .lines()
-            .filter_map(|l| {
-                let mut f = l.split_whitespace();
-                let pid = f.next()?.parse().ok()?;
-                let pgid = f.next()?.parse().ok()?;
-                let zombie = f.next().is_some_and(|s| s.starts_with('Z'));
-                Some((pid, pgid, zombie))
+        procs::list()
+            .into_iter()
+            .filter_map(|p| {
+                Some((
+                    i32::try_from(p.pid).ok()?,
+                    i32::try_from(p.pgid).ok()?,
+                    p.zombie,
+                ))
             })
             .collect()
     }
@@ -519,8 +521,10 @@ pub(crate) mod ps {
     /// Whether `pid` is a zombie (or gone).
     #[cfg(test)]
     pub fn zombie(pid: i32) -> bool {
-        let out = listing(Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]));
-        out.trim().is_empty() || out.trim_start().starts_with('Z')
+        u32::try_from(pid)
+            .ok()
+            .and_then(procs::get)
+            .is_none_or(|p| p.zombie)
     }
 
     /// The processes that have `path` open.
@@ -631,7 +635,7 @@ mod imp {
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
-    //! Without `/proc`: the turn's process group (`ps`) and the turn lock's holders (`lsof`).
+    //! Without `/proc`: the turn's process group (libproc) and the turn lock's holders (`lsof`).
     use super::{TreeId, ps, signal_group};
     use std::collections::BTreeSet;
 
@@ -843,7 +847,10 @@ mod tests {
             if t.iter().any(|(p, g, z)| *p == pid && *g == pid && !z) {
                 break t;
             }
-            assert!(std::time::Instant::now() < end, "ps does not list {pid}");
+            assert!(
+                std::time::Instant::now() < end,
+                "the table does not list {pid}"
+            );
             std::thread::sleep(Duration::from_millis(50));
         };
         assert!(
