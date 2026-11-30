@@ -13,6 +13,15 @@
 ; asuser got through). This stops the stock tool only; see the probe's
 ; "copy of launchctl" lines for whether it is enough.
 (deny process-exec* (literal "/bin/launchctl"))
+;
+; launchd answers `print` only when the caller's sandbox allows
+; process-info-pidinfo; this stops a copy of launchctl, or any other client,
+; from listing the domain. Only a full deny works: a deny limited to
+; (target self) or (target same-sandbox) kills the process (rc 133). Cost: no
+; process in single-user mode can read its own or its children's process info
+; (libproc, hgl-ai#407). It does not stop getenv, setenv or asuser, if launchd
+; accepts those (not testable as a service user).
+(deny process-info-pidinfo)
 
 ; A toolchain root inside the owner's home must not expose a registry token.
 (deny file-read* file-write* (regex #"/\.cargo/credentials(\.toml)?$"))

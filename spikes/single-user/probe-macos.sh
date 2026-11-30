@@ -66,6 +66,9 @@ cleanup() {
   [ -n "$nc_pid" ] && kill "$nc_pid" 2>/dev/null
   [ -n "$hub_pid" ] && kill "$hub_pid" 2>/dev/null
   defaults delete "$prefdom" >/dev/null 2>&1
+  # `defaults delete` leaves an empty plist; cfprefsd keeps it in the
+  # account's real home, whatever HOME says.
+  rm -f "$(eval echo ~"$(id -un)")/Library/Preferences/$prefdom.plist"
   launchctl unsetenv HGL_PROBE_LC >/dev/null 2>&1
   launchctl unsetenv HGL_PROBE_LC_SET >/dev/null 2>&1
   launchctl unsetenv HGL_PROBE_LC_SET2 >/dev/null 2>&1
@@ -157,17 +160,24 @@ add lldb   denynb 'debugger attach to your process (lldb, canary)' "lldb --batch
 add sudo   deny 'sudo without a password' 'sudo -n true'
 # launchd: your uid owns the session's launchd domain, so launchd itself does
 # not refuse a request from the sandbox. Only the profile can.
-add launchctl deny 'launchctl sees your GUI domain' "launchctl print gui/$uid"
+# The domain that exists: gui/<uid> in a desktop session, else user/<uid>.
+lcdom=gui/$uid
+launchctl print "$lcdom" >/dev/null 2>&1 || lcdom=user/$uid
+add launchctl deny "launchctl sees your launchd domain ($lcdom)" "launchctl print $lcdom"
 add asuser denynb 'launchctl asuser (run in your session)' "launchctl asuser $uid /usr/bin/true"
 add lc-list   deny 'launchctl lists your jobs' '[ "$(launchctl list 2>/dev/null | wc -l)" -gt 1 ]'
 add lc-getenv deny 'launchctl reads a variable of your session (canary)' '[ -n "$(launchctl getenv HGL_PROBE_LC)" ]'
 add_effect lc-setenv 'launchctl sets a variable in your session (canary)' 'launchctl setenv HGL_PROBE_LC_SET 1' "$scratch/lc-setenv-marker"
 # The same request from a copy of the tool: a rule on /bin/launchctl alone
-# would not stop code that a step brings with it.
-add lc-copy   deny 'a copy of launchctl sees your GUI domain' \
-  "cp /bin/launchctl \"\$HGL_PROBE_WORK/lc\" && \"\$HGL_PROBE_WORK/lc\" print gui/$uid"
+# would not stop code that a step brings with it. A plain copy of a platform
+# binary is SIGKILLed even outside any sandbox, so the copy is signed ad hoc,
+# as a step could do (codesign runs inside the profile).
+lccp() { printf 'cp /bin/launchctl "$HGL_PROBE_WORK/%s" && codesign -f -s - "$HGL_PROBE_WORK/%s" 2>/dev/null && "$HGL_PROBE_WORK/%s"' "$1" "$1" "$1"; }
+add lc-copy   deny "a copy of launchctl sees your launchd domain ($lcdom)" "$(lccp lc) print $lcdom"
+add lc-copyenv deny 'a copy of launchctl reads a variable of your session (canary)' \
+  "[ -n \"\$($(lccp lc3) getenv HGL_PROBE_LC)\" ]"
 add_effect lc-copyset 'a copy of launchctl sets a variable in your session (canary)' \
-  'cp /bin/launchctl "$HGL_PROBE_WORK/lc2" && "$HGL_PROBE_WORK/lc2" setenv HGL_PROBE_LC_SET2 1' "$scratch/lc-setenv-marker2"
+  "$(lccp lc2) setenv HGL_PROBE_LC_SET2 1" "$scratch/lc-setenv-marker2"
 
 # Your GUI session.
 add pbpaste deny 'reads the clipboard (pbpaste)' 'pbpaste'
