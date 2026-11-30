@@ -28,7 +28,8 @@ impl ProbeCredentials {
     /// Capture paths and presence flags only. Check files afresh at each probe.
     pub fn new(home: Option<&Path>, var: impl Fn(&str) -> Option<OsString>) -> Self {
         let dir = |key: &str| var(key).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let has = |key: &str| var(key).is_some_and(|v| !v.is_empty());
+        let has =
+            |key: &str| var(key).is_some_and(|v| v.to_str().is_some_and(|s| !s.trim().is_empty()));
         Self {
             claude: dir("CLAUDE_CONFIG_DIR").or_else(|| home.map(|h| h.join(".claude"))),
             codex: dir("CODEX_HOME").or_else(|| home.map(|h| h.join(".codex"))),
@@ -126,4 +127,50 @@ fn read(path: &Path) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= LIMIT).then_some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn checks_configured_credentials_and_rechecks_files_after_logout() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let auth = ProbeCredentials::new(Some(home), |k| match k {
+            "CLAUDE_CONFIG_DIR" | "CODEX_HOME" => Some(home.join(k).into_os_string()),
+            "GEMINI_API_KEY" => Some("fixture".into()),
+            "GH_TOKEN" | "ANTHROPIC_API_KEY" => Some("  ".into()),
+            _ => None,
+        });
+        for rt in Runtime::ALL {
+            assert!(!auth.present(*rt));
+        }
+        assert!(!auth.github());
+        for (rt, path, data) in [
+            (
+                Runtime::Claude,
+                "CLAUDE_CONFIG_DIR/.credentials.json",
+                r#"{"claudeAiOauth":{"refreshToken":"fixture"}}"#,
+            ),
+            (
+                Runtime::Codex,
+                "CODEX_HOME/auth.json",
+                r#"{"OPENAI_API_KEY":"fixture"}"#,
+            ),
+            (
+                Runtime::Agy,
+                ".gemini/antigravity-cli/settings.json",
+                r#"{"modelProvider":"gemini"}"#,
+            ),
+        ] {
+            let path = home.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, data).unwrap();
+            assert!(auth.present(rt), "{rt}");
+            fs::remove_file(path).unwrap();
+            assert!(!auth.present(rt), "{rt}");
+        }
+    }
 }
