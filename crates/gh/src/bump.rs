@@ -3,6 +3,8 @@
 mod config;
 mod execute;
 mod files;
+mod git;
+pub(crate) use git::push_owner_tag;
 mod publish;
 pub use execute::{Execution, Report, execute};
 pub(crate) use files::version_only;

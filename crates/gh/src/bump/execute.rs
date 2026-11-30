@@ -67,6 +67,7 @@ pub(super) struct Record {
     pr: Option<u64>,
     landed: Option<String>,
     tag_intent: bool,
+    tagged: bool,
     status_after: Option<u64>,
     report: Option<Report>,
     done: bool,
@@ -179,6 +180,7 @@ async fn run<G: Gh>(
     land: impl AsyncFn(u64, &str) -> Result<bool>,
 ) -> Result<Report> {
     let req = opts.plan;
+    let configuration_revision = req.revision;
     let repo = req.repo;
     let release = req.release;
     if !matches!(release.trigger.kind, TriggerKind::Tag)
@@ -197,7 +199,6 @@ async fn run<G: Gh>(
             "execution supports tag triggers with monitored workflows, GitHub assets and workflow-pr tap targets",
         ));
     }
-    publish::validate_targets(release)?;
     let full = s.full(repo);
     let api = format!("repos/{full}");
     guard.check("starting the release").await?;
@@ -287,7 +288,7 @@ async fn run<G: Gh>(
         }
     }
     let mut r = if let Some(r) = saved.filter(|r| !r.done) {
-        if r.name != name || r.revision != req.revision {
+        if r.name != name || (r.revision != req.revision && !r.tag_intent && r.report.is_none()) {
             return Err(invalid(
                 "an unfinished release requires its original named configuration and revision",
             ));
@@ -315,6 +316,7 @@ async fn run<G: Gh>(
             pr: None,
             landed: None,
             tag_intent: false,
+            tagged: false,
             status_after: None,
             report: None,
             done: false,
@@ -333,6 +335,7 @@ async fn run<G: Gh>(
                 "active release configuration differs from release.toml at current main",
             ));
         }
+        publish::validate_targets(gh, &full, release, &r).await?;
         publish::preflight(gh, &api, release).await?;
         guard.check("saving release intent").await?;
         journal.save(&r).await?;
@@ -340,182 +343,33 @@ async fn run<G: Gh>(
     };
     if r.report.is_none() {
         let pr = prepare(gh, s, guard, &mut journal, &mut r, repo, release).await?;
-        let head = r
-            .head
-            .as_deref()
-            .ok_or_else(|| invalid("missing planned bump commit"))?;
-        let deadline = hgl_ai_config::parse_duration(&release.trigger.timeout)
-            .and_then(|d| tokio::time::Instant::now().checked_add(d))
-            .ok_or_else(|| invalid("invalid release timeout"))?;
-        let merged = loop {
-            let pull: Value = get(gh, &format!("{api}/pulls/{pr}"), 1 << 20).await?;
-            check_pull(&pull, &full, &r.branch(), head, &s.owner)?;
-            if pull["merged"] == true {
-                let merged = sha(&pull["merge_commit_sha"])?.to_string();
-                let commit: Value =
-                    get(gh, &format!("{api}/git/commits/{merged}"), 1 << 20).await?;
-                let bump: Value = get(gh, &format!("{api}/git/commits/{head}"), 1 << 20).await?;
-                if commit["parents"][0]["sha"] != r.base
-                    || commit["tree"]["sha"] != sha(&bump["tree"]["sha"])?
-                {
-                    return Err(invalid(
-                        "landed commit differs from the approved version-only tree or base; tag refused",
-                    ));
-                }
-                if r.landed.as_deref() != Some(&merged) {
-                    if let Some(progress) = crate::progress::read(bus, repo, pr).await? {
-                        if progress.head != head {
-                            return Err(invalid("landing record names another bump head"));
-                        }
-                        guard.check("finishing delegated landing").await?;
-                        land(pr, head).await?;
-                        wait(
-                            deadline,
-                            opts.interval,
-                            "delegated landing still incomplete; rerun gh bump",
-                        )
-                        .await?;
-                        continue;
-                    }
-                    if crate::progress::logged_merges(bus, repo, pr).await? != [merged.as_str()] {
-                        return Err(invalid(
-                            "missing delegated landing for the merged bump PR; tag refused",
-                        ));
-                    }
-                    r.landed = Some(merged.clone());
-                    journal.save(&r).await?;
-                }
-                break merged;
-            }
-            if pull["state"] != "open" {
-                return Err(invalid("bump PR closed without merging; tag refused"));
-            }
-            fresh(gh, &full, &r, bus, repo).await?;
-            guard.check("requesting bump review").await?;
-            bot_request::request(gh, s, bus, repo, pr, head)
-                .await
-                .map_err(|e| sanitize(e, "could not request the exact-head bot review"))?;
-            let pull: Value = get(gh, &format!("{api}/pulls/{pr}"), 1 << 20).await?;
-            check_pull(&pull, &full, &r.branch(), head, &s.owner)?;
-            if pull["merged"] == true {
-                continue;
-            }
-            fresh(gh, &full, &r, bus, repo).await?;
-            // Apply the minimum only when absent; respect any higher review tier.
-            if pull["labels"].as_array().is_some_and(|l| {
-                !l.iter()
-                    .any(|v| matches!(v["name"].as_str(), Some("tier-1" | "tier-2" | "tier-3")))
-            }) {
-                write(
-                    gh,
-                    guard,
-                    "POST",
-                    &format!("{api}/issues/{pr}/labels"),
-                    json!({"labels":["tier-1"]}),
-                    "applying bump review tier",
-                )
-                .await?;
-            }
-            guard.check("delegating the bump landing").await?;
-            if !land(pr, head).await? {
-                wait(
-                    deadline,
-                    opts.interval,
-                    "bump PR still needs the landing gate; rerun gh bump to resume",
-                )
-                .await?;
-            } else if tokio::time::Instant::now() >= deadline {
-                return Err(invalid("timed out confirming bump landing; rerun gh bump"));
-            }
+        let pinned_config;
+        let release = if r.revision != configuration_revision {
+            let text = super::file_contents(gh, &api, &r.base, "release.toml").await?;
+            pinned_config = release::Config::parse(repo, &text)?;
+            let release::Entry::Sources(original) = pinned_config.select(repo, Some(&r.name))?
+            else {
+                return Err(invalid("missing recorded release sources"));
+            };
+            original
+        } else {
+            release
         };
-        let tag_lock = LandLock::acquire(
+        let operation = Operation {
+            gh,
+            s,
             bus,
+            guard,
+            release,
             repo,
-            &holder(s, "release tag and workflows"),
-            Duration::ZERO,
-        )
-        .await?;
-        let release_guard = Guard::new(Some(bus), Some(&tag_lock));
-        let result = async {
-            guard.check("authorising the release tag").await?;
-            let refpath = format!("{api}/git/ref/tags/{}", r.tag);
-            let current_tag = lookup(gh, &refpath).await?;
-            if current_tag.is_some() && !r.tag_intent {
-                return Err(invalid(
-                    "tag already exists before owner-authorised push; tag refused",
-                ));
-            }
-            if current_tag.is_none() {
-                let tip = crate::repo_config::main_head(gh, &full).await?;
-                if tip != merged {
-                    let ancestry: Value = get(
-                        gh,
-                        &format!("{api}/compare/{merged}...{tip}?per_page=1"),
-                        4 << 20,
-                    )
-                    .await?;
-                    if ancestry["status"] != "ahead"
-                        || ancestry["merge_base_commit"]["sha"] != merged
-                    {
-                        return Err(invalid("bump landing is no longer on main; tag refused"));
-                    }
-                    for source in &release.version.sources {
-                        if super::read_source(gh, &api, &tip, source).await? != r.next {
-                            return Err(invalid(
-                                "main contains a different release version; tag refused",
-                            ));
-                        }
-                    }
-                }
-                check_config(bus, repo, r.revision).await?;
-                publish::preflight(gh, &api, release).await?;
-                owner(gh, s).await?;
-                if crate::repo_config::main_head(gh, &full).await? != tip {
-                    return Err(invalid("main advanced during tag preflight; tag refused"));
-                }
-                r.tag_intent = true;
-                journal.save(&r).await?;
-                guard.check("pushing owner-authorised release tag").await?;
-                release_guard
-                    .check("pushing owner-authorised release tag")
-                    .await?;
-                gh.push_release_tag(&full, &r.tag, &merged)
-                    .await
-                    .map_err(|e| {
-                        sanitize(e, "tag push failed; rerun gh bump to reconcile the ref")
-                    })?;
-            }
-            confirm_tag(gh, &refpath, &merged).await?;
-            publish::watch(gh, &api, release, &r.tag, &merged, deadline, opts.interval).await?;
-            confirm_tag(gh, &refpath, &merged).await?;
-            let (assets, taps) = publish::verify(
-                gh,
-                s,
-                release_guard,
-                release,
-                &full,
-                &r,
-                &merged,
-                &r.merge_targets,
-                deadline,
-                opts.interval,
-            )
+            full: &full,
+            api: &api,
+            interval: opts.interval,
+        };
+        let merged = operation
+            .await_landing(&mut journal, &mut r, pr, land)
             .await?;
-            confirm_tag(gh, &refpath, &merged).await?;
-            Ok::<_, Error>(Report {
-                repo: repo.into(),
-                release: r.name.clone(),
-                version: r.next.clone(),
-                tag: r.tag.clone(),
-                commit: merged,
-                pr,
-                assets,
-                taps,
-            })
-        }
-        .await;
-        tag_lock.release().await;
-        r.report = Some(result?);
+        r.report = Some(operation.publish(&mut journal, &mut r, pr, merged).await?);
         r.status_after = Some(
             bus.owner_event_last(&hgl_ai_owner::event::status_subject())
                 .await?
@@ -540,6 +394,249 @@ async fn run<G: Gh>(
     r.done = true;
     journal.save(&r).await?;
     Ok(report)
+}
+
+struct Operation<'a, G> {
+    gh: &'a G,
+    s: &'a Settings,
+    bus: &'a Bus,
+    guard: Guard<'a>,
+    release: &'a Release,
+    repo: &'a str,
+    full: &'a str,
+    api: &'a str,
+    interval: Duration,
+}
+
+impl<G: Gh> Operation<'_, G> {
+    fn deadline(&self) -> Result<tokio::time::Instant> {
+        hgl_ai_config::parse_duration(&self.release.trigger.timeout)
+            .and_then(|d| tokio::time::Instant::now().checked_add(d))
+            .ok_or_else(|| invalid("invalid release timeout"))
+    }
+
+    async fn await_landing(
+        &self,
+        journal: &mut Journal<'_>,
+        r: &mut Record,
+        pr: u64,
+        land: impl AsyncFn(u64, &str) -> Result<bool>,
+    ) -> Result<String> {
+        let Self {
+            gh,
+            s,
+            bus,
+            guard,
+            repo,
+            full,
+            api,
+            ..
+        } = *self;
+        let deadline = self.deadline()?;
+        let head = r
+            .head
+            .as_deref()
+            .ok_or_else(|| invalid("missing planned bump commit"))?;
+        loop {
+            let pull: Value = get(gh, &format!("{api}/pulls/{pr}"), 1 << 20).await?;
+            check_pull(&pull, full, &r.branch(), head, &s.owner)?;
+            if pull["merged"] == true {
+                let merged = sha(&pull["merge_commit_sha"])?.to_string();
+                let commit: Value =
+                    get(gh, &format!("{api}/git/commits/{merged}"), 1 << 20).await?;
+                let bump: Value = get(gh, &format!("{api}/git/commits/{head}"), 1 << 20).await?;
+                if commit["parents"][0]["sha"] != r.base
+                    || commit["tree"]["sha"] != sha(&bump["tree"]["sha"])?
+                {
+                    return Err(invalid(
+                        "landed commit differs from the approved version-only tree or base; tag refused",
+                    ));
+                }
+                if r.landed.as_deref() != Some(&merged) {
+                    if let Some(progress) = crate::progress::read(bus, repo, pr).await? {
+                        if progress.head != head {
+                            return Err(invalid("landing record names another bump head"));
+                        }
+                        guard.check("finishing delegated landing").await?;
+                        land(pr, head).await?;
+                        wait(
+                            deadline,
+                            self.interval,
+                            "delegated landing still incomplete; rerun gh bump",
+                        )
+                        .await?;
+                        continue;
+                    }
+                    if crate::progress::logged_merges(bus, repo, pr).await? != [merged.as_str()] {
+                        return Err(invalid(
+                            "missing delegated landing for the merged bump PR; tag refused",
+                        ));
+                    }
+                    r.landed = Some(merged.clone());
+                    journal.save(r).await?;
+                }
+                return Ok(merged);
+            }
+            if pull["state"] != "open" {
+                return Err(invalid("bump PR closed without merging; tag refused"));
+            }
+            fresh(gh, full, r, bus, repo).await?;
+            guard.check("requesting bump review").await?;
+            bot_request::request(gh, s, bus, repo, pr, head)
+                .await
+                .map_err(|e| sanitize(e, "could not request the exact-head bot review"))?;
+            let pull: Value = get(gh, &format!("{api}/pulls/{pr}"), 1 << 20).await?;
+            check_pull(&pull, full, &r.branch(), head, &s.owner)?;
+            if pull["merged"] == true {
+                continue;
+            }
+            fresh(gh, full, r, bus, repo).await?;
+            // Apply the minimum only when absent; respect any higher review tier.
+            if pull["labels"].as_array().is_some_and(|l| {
+                !l.iter()
+                    .any(|v| matches!(v["name"].as_str(), Some("tier-1" | "tier-2" | "tier-3")))
+            }) {
+                write(
+                    gh,
+                    guard,
+                    "POST",
+                    &format!("{api}/issues/{pr}/labels"),
+                    json!({"labels":["tier-1"]}),
+                    "applying bump review tier",
+                )
+                .await?;
+            }
+            guard.check("delegating the bump landing").await?;
+            if !land(pr, head).await? {
+                wait(
+                    deadline,
+                    self.interval,
+                    "bump PR still needs the landing gate; rerun gh bump to resume",
+                )
+                .await?;
+            } else if tokio::time::Instant::now() >= deadline {
+                return Err(invalid("timed out confirming bump landing; rerun gh bump"));
+            }
+        }
+    }
+
+    async fn publish(
+        &self,
+        journal: &mut Journal<'_>,
+        r: &mut Record,
+        pr: u64,
+        merged: String,
+    ) -> Result<Report> {
+        let Self {
+            gh,
+            s,
+            bus,
+            guard,
+            release,
+            repo,
+            full,
+            api,
+            ..
+        } = *self;
+        let deadline = self.deadline()?;
+        let tag_lock = LandLock::acquire(
+            bus,
+            repo,
+            &holder(s, "release tag and workflows"),
+            Duration::ZERO,
+        )
+        .await?;
+        let release_guard = Guard::new(Some(bus), Some(&tag_lock));
+        let result = async {
+            guard.check("authorising the release tag").await?;
+            let refpath = format!("{api}/git/ref/tags/{}", r.tag);
+            let current_tag = lookup(gh, &refpath).await?;
+            if current_tag.is_some() && !r.tag_intent {
+                return Err(invalid(
+                    "tag already exists before owner-authorised push; tag refused",
+                ));
+            }
+            if current_tag.is_none() {
+                if r.tagged {
+                    return Err(invalid(
+                        "published tag was removed; owner intervention is required",
+                    ));
+                }
+                let tip = crate::repo_config::main_head(gh, full).await?;
+                if tip != merged {
+                    let ancestry: Value = get(
+                        gh,
+                        &format!("{api}/compare/{merged}...{tip}?per_page=1"),
+                        4 << 20,
+                    )
+                    .await?;
+                    if ancestry["status"] != "ahead"
+                        || ancestry["merge_base_commit"]["sha"] != merged
+                    {
+                        return Err(invalid("bump landing is no longer on main; tag refused"));
+                    }
+                    for source in &release.version.sources {
+                        if super::read_source(gh, api, &tip, source).await? != r.next {
+                            return Err(invalid(
+                                "main contains a different release version; tag refused",
+                            ));
+                        }
+                    }
+                }
+                check_config(bus, repo, r.revision).await?;
+                publish::preflight(gh, api, release).await?;
+                owner(gh, s).await?;
+                if crate::repo_config::main_head(gh, full).await? != tip {
+                    return Err(invalid("main advanced during tag preflight; tag refused"));
+                }
+                r.tag_intent = true;
+                journal.save(r).await?;
+                guard.check("pushing owner-authorised release tag").await?;
+                release_guard
+                    .check("pushing owner-authorised release tag")
+                    .await?;
+                gh.push_release_tag(full, &r.tag, &merged, &tip, release_guard)
+                    .await
+                    .map_err(|e| {
+                        sanitize(e, "tag push failed; rerun gh bump to reconcile the ref")
+                    })?;
+            }
+            confirm_tag(gh, &refpath, &merged).await?;
+            if !r.tagged {
+                r.tagged = true;
+                journal.save(r).await?;
+            }
+            publish::watch(gh, api, release, &r.tag, &merged, deadline, self.interval).await?;
+            confirm_tag(gh, &refpath, &merged).await?;
+            let (assets, taps) = publish::verify(
+                gh,
+                s,
+                release_guard,
+                release,
+                full,
+                r,
+                &merged,
+                &r.merge_targets,
+                deadline,
+                self.interval,
+            )
+            .await?;
+            confirm_tag(gh, &refpath, &merged).await?;
+            Ok::<_, Error>(Report {
+                repo: repo.into(),
+                release: r.name.clone(),
+                version: r.next.clone(),
+                tag: r.tag.clone(),
+                commit: merged,
+                pr,
+                assets,
+                taps,
+            })
+        }
+        .await;
+        tag_lock.release().await;
+        result
+    }
 }
 
 fn sanitize(e: Error, step: &'static str) -> Error {

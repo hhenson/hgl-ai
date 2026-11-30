@@ -85,7 +85,14 @@ fn lost() -> Error {
     Error::Invalid("ghp_untrusted_remote_response\nsecond line".into())
 }
 impl Gh for Github {
-    async fn push_release_tag(&self, full: &str, tag: &str, commit: &str) -> Result<()> {
+    async fn push_release_tag(
+        &self,
+        full: &str,
+        tag: &str,
+        commit: &str,
+        _main: &str,
+        _guard: crate::guard::Guard<'_>,
+    ) -> Result<()> {
         assert_eq!((full, tag, commit), ("hhenson/tool", "v1.2.4", MERGE));
         let mut r = self.0.lock().unwrap();
         r.pushes += 1;

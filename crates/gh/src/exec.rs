@@ -29,6 +29,8 @@ pub trait Gh: Sync {
         _full: &str,
         _tag: &str,
         _commit: &str,
+        _main: &str,
+        _guard: crate::guard::Guard<'_>,
     ) -> impl Future<Output = Result<()>> + Send {
         async { Err(crate::invalid("this runner cannot publish release tags")) }
     }
@@ -157,6 +159,8 @@ fn read_args(path: &str, include_headers: bool) -> Vec<String> {
 #[derive(Debug, Clone, Copy)]
 pub enum GhLaunch {
     Operator,
+    /// Owner release operations always address the same host as the credential lookup.
+    ReleaseOwner,
     Unattended,
 }
 
@@ -167,7 +171,7 @@ impl GhLaunch {
         has_probe_credential: impl FnOnce() -> bool,
     ) -> Result<std::process::Command> {
         match self {
-            Self::Operator => {
+            Self::Operator | Self::ReleaseOwner => {
                 let mut cmd = std::process::Command::new(program);
                 cmd.stdin(Stdio::null());
                 Ok(cmd)
@@ -246,56 +250,15 @@ impl GhCli {
 }
 
 impl Gh for GhCli {
-    async fn push_release_tag(&self, full: &str, tag: &str, commit: &str) -> Result<()> {
-        use crate::train::history::{success, success_authenticated};
-        let (owner, repo) = full
-            .split_once('/')
-            .ok_or_else(|| crate::invalid("invalid release repository"))?;
-        crate::bump::check_repo(owner)?;
-        crate::bump::check_repo(repo)?;
-        hgl_ai_proto::check_head(commit)?;
-        if !crate::bump::valid_tag(tag) {
-            return Err(crate::invalid("invalid release tag"));
-        }
-        let token = self.token.as_deref().ok_or_else(|| {
-            crate::invalid("release tag needs the authenticated owner's credential")
-        })?;
-        let dir = tempfile::tempdir()
-            .map_err(|_| crate::invalid("cannot create temporary Git repository"))?;
-        let path = dir.path();
-        success(path, &["init", "--bare", "--quiet", "--template="], None).await?;
-        let url = format!("https://github.com/{full}.git");
-        success_authenticated(
-            path,
-            &[
-                "fetch",
-                "--quiet",
-                "--depth=1",
-                "--no-tags",
-                "--",
-                &url,
-                commit,
-            ],
-            None,
-            Some(token),
-        )
-        .await?;
-        let target = format!("refs/tags/{tag}");
-        // An empty expected value makes a concurrent creator win without overwriting it.
-        success_authenticated(
-            path,
-            &[
-                "push",
-                "--quiet",
-                &format!("--force-with-lease={target}:"),
-                "--",
-                &url,
-                &format!("{commit}:{target}"),
-            ],
-            None,
-            Some(token),
-        )
-        .await
+    async fn push_release_tag(
+        &self,
+        full: &str,
+        tag: &str,
+        commit: &str,
+        main: &str,
+        guard: crate::guard::Guard<'_>,
+    ) -> Result<()> {
+        crate::bump::push_owner_tag(self, full, tag, commit, main, guard).await
     }
 
     async fn landing_write(&self, request: &MergeRequest, write: LandingWrite) -> Result<Output> {
@@ -349,8 +312,16 @@ impl Gh for GhCli {
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
         let shown = args.join(" ");
         let mut cmd = self.command()?;
-        cmd.args(&args)
-            .stdout(Stdio::piped())
+        if matches!(self.launch, GhLaunch::ReleaseOwner)
+            && args.first().is_some_and(|a| a == "api")
+            && !args.iter().any(|a| a == "--hostname")
+        {
+            cmd.args(["api", "--hostname", "github.com"])
+                .args(&args[1..]);
+        } else {
+            cmd.args(&args);
+        }
+        cmd.stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env("GH_PROMPT_DISABLED", "1")
             .env("NO_COLOR", "1")

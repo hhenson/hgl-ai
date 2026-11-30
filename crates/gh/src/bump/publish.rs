@@ -1,6 +1,6 @@
 //! Checks on the tagged commit and the exact tap PR head. Assets are identified
 //! by GitHub's digest of their uploaded bytes, including the checksum sidecars.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -38,17 +38,51 @@ fn archives(target: &Target, version: &str) -> Vec<(String, String)> {
     result
 }
 
-pub(super) fn validate_targets(r: &Release) -> Result<()> {
-    let mut assets = false;
-    for target in &r.targets {
+/// Check the full set of names and render the tagged template before creating
+/// a bump PR. A configuration error can then be fixed without publishing a tag.
+pub(super) async fn validate_targets<G: Gh>(
+    gh: &G,
+    full: &str,
+    release: &Release,
+    r: &Record,
+) -> Result<()> {
+    let mut names = BTreeSet::new();
+    let mut outputs = Outputs::new();
+    let has_tap = release
+        .targets
+        .iter()
+        .any(|t| matches!(t, Target::HomebrewTap { .. }));
+    let mut report_size = 0;
+    for target in &release.targets {
         match target {
-            Target::GithubRelease { .. } => assets = true,
-            Target::HomebrewTap { .. } if !assets => {
-                return Err(invalid(
-                    "tap verification requires a preceding GitHub asset target",
-                ));
+            Target::GithubRelease { .. } => {
+                for (key, name) in archives(target, &r.next) {
+                    if !component(&name)
+                        || !names.insert(name.clone())
+                        || !names.insert(format!("{name}.sha256"))
+                    {
+                        return Err(invalid("invalid or duplicate expanded release asset name"));
+                    }
+                    report_size += name.len() + 80;
+                    if report_size > hgl_ai_bus::MAX_NOTE_BYTES / 2 {
+                        return Err(invalid("asset report exceeds hub publication limit"));
+                    }
+                    if has_tap && outputs.insert(key, (name, "0".repeat(64))).is_some() {
+                        return Err(invalid("tap template has ambiguous asset targets"));
+                    }
+                }
             }
-            _ => (),
+            Target::HomebrewTap {
+                template,
+                formula: formula_name,
+                ..
+            } => {
+                let path = template
+                    .clone()
+                    .unwrap_or_else(|| format!("packaging/{formula_name}.rb.tmpl"));
+                let text = file_contents(gh, &format!("repos/{full}"), &r.base, &path).await?;
+                formula(&text, full, r, &outputs)?;
+            }
         }
     }
     Ok(())
@@ -309,9 +343,7 @@ pub(super) async fn verify<G: Gh>(
                     }
                     let digest = verify_asset(&files, &name)?;
                     assets.push(format!("{name} sha256:{digest}"));
-                    if outputs.insert(platform, (name, digest)).is_some() {
-                        return Err(invalid("ambiguous asset for a tap template target"));
-                    }
+                    outputs.insert(platform, (name, digest));
                 }
             }
             Target::HomebrewTap {

@@ -153,7 +153,7 @@ pub(super) async fn import(ctx: &Ctx, args: ImportArgs) -> anyhow::Result<i32> {
 /// before taking the execution lease and again immediately before publishing a tag.
 async fn owner_client() -> anyhow::Result<GhCli> {
     let mut gh = GhCli {
-        launch: GhLaunch::Operator,
+        launch: GhLaunch::ReleaseOwner,
         ..Default::default()
     };
     let result = gh
