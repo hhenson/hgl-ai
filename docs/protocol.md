@@ -198,8 +198,9 @@ round and forwards exceptions with the original sender, kind and head. It sends 
 controller a digest of routine routes and clean landing candidates after each round.
 A Ready with `(merge only)` on its first line can return to the prior reviewer
 after a clean receipt. Its new head must have exactly two parents, the reviewed
-head first and current main second. The coordinator queues the bot round at the
-new head and requests review of the merge and its resolution.
+head first and current main or the train's requested predecessor second. The
+coordinator queues the bot round at the new head and requests review of the
+merge and its resolution.
 A forwarded Ready opens with the reason the controller must arrange review, the
 round number and prior reviewer when known. The original body follows, or its
 stream sequence if the body will not fit. The digest records the same handoff.
@@ -469,6 +470,8 @@ appears in the routing digest. The train requests a merge only for its next
 conflicting car, against the proposed main from the cars already stacked.
 The request names the conflicting paths and commits. After 30 minutes at
 the same head and position, the coordinator alerts the controller once.
+Train poll routing events use trigger zero and an ID derived from the PR head
+and proposed main.
 
 `BOT` is `clean`, `findings`, `running`, `requested`, `none` or `limit`. `requested` means an owner-authored bot request marker for this head was seen; `none` is pending a request. The coordinator samples early and late comments, so the request command also checks all comments before posting. `CHECKS` is
 `pass`, `fail`, `pending` or `none`. A `#` line a reader does not know is skipped,

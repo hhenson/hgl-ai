@@ -183,6 +183,7 @@ pub struct Left {
 pub struct Snapshot {
     pub train: Train,
     revision: u64,
+    coordinator: bool,
 }
 
 fn key(repo: &str) -> Result<String> {
@@ -195,6 +196,7 @@ pub async fn read(bus: &Bus, repo: &str) -> Result<Snapshot> {
         return Ok(Snapshot {
             train: Train::default(),
             revision: 0,
+            coordinator: false,
         });
     };
     let train = serde_json::from_str(&entry.value)
@@ -202,6 +204,7 @@ pub async fn read(bus: &Bus, repo: &str) -> Result<Snapshot> {
     Ok(Snapshot {
         train,
         revision: entry.revision,
+        coordinator: false,
     })
 }
 
@@ -327,7 +330,12 @@ async fn predecessor_head<G: crate::exec::Gh>(
     prior: &Car,
 ) -> Result<Option<String>> {
     let pr = crate::gate::fetch_pr(gh, settings, repo, prior.pr).await?;
-    Ok((pr.state == "open" && !pr.draft && !pr.merged && pr.head == prior.head).then_some(pr.head))
+    Ok((pr.state == "open"
+        && !pr.draft
+        && !pr.merged
+        && pr.base == "main"
+        && pr.head == prior.head)
+        .then_some(pr.head))
 }
 
 async fn proposed_main<G: crate::exec::Gh>(
@@ -356,6 +364,57 @@ async fn position_is_current<G: crate::exec::Gh>(
             .await?
             .as_deref()
             == Some(base))
+}
+
+/// Recognize an exact requested predecessor that is still the car's train base,
+/// including after the predecessor lands or the author's Ready has been adopted.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn requested_merge_base(
+    gh: &impl crate::exec::Gh,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    prior: &str,
+    head: &str,
+    base: &str,
+    main: &str,
+) -> Result<bool> {
+    let train = read(bus, repo).await?.train;
+    let Some((index, car)) = train.cars.iter().enumerate().find(|(_, car)| car.pr == pr) else {
+        return Ok(false);
+    };
+    if car.rebuild
+        || !((car.head == prior && car.asked.as_deref() == Some(base))
+            || (car.head == head
+                && car.merge == Some(MergeKind::Author)
+                && car.ahead.as_deref() == Some(base)))
+    {
+        return Ok(false);
+    }
+    if let Some(index) = index.checked_sub(1) {
+        let previous = &train.cars[index];
+        return Ok(previous.head == base
+            && predecessor_head(gh, settings, repo, previous)
+                .await
+                .map_err(crate::redacted_gh_error(
+                    "checking the requested train predecessor",
+                ))?
+                .as_deref()
+                == Some(base));
+    }
+    let comparison = crate::exec::get(
+        gh,
+        &format!("repos/{}/compare/{base}...{main}", settings.full(repo)),
+    )
+    .await
+    .map_err(crate::redacted_gh_error(
+        "checking the landed train predecessor",
+    ))?;
+    Ok(matches!(
+        comparison["status"].as_str(),
+        Some("ahead" | "identical")
+    ))
 }
 
 /// A departed car may enter again only after a newer Ready.
@@ -813,10 +872,27 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
     hgl_ai_proto::check_head(&car.head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     let full_repo = settings.full(repo);
     let pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
-    let first = format!(
-        "[{}] Sent back: {}#{} at {} merge {}",
-        settings.controller_runtime, repo, car.pr, car.head, ahead
-    );
+    let coordinator = snapshot
+        .train
+        .pending
+        .as_ref()
+        .and_then(|pending| pending.notes.first())
+        .map_or(snapshot.coordinator, |note| {
+            note.sender == settings.coord_seat
+        });
+    let heading = |runtime: &str| {
+        format!(
+            "[{runtime}] Sent back: {repo}#{} at {} merge {ahead}",
+            car.pr, car.head
+        )
+    };
+    let manual_heading = heading(&settings.controller_runtime);
+    let coord_heading = heading(settings.coord_seat.as_str());
+    let first = if coordinator {
+        &coord_heading
+    } else {
+        &manual_heading
+    };
     if let Some(p) = &snapshot.train.pending {
         if p.op != Operation::Sendback
             || p.pr != car.pr
@@ -893,7 +969,11 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
             }
         }
         let mut note = Note::new(
-            settings.controller.clone(),
+            if coordinator {
+                settings.coord_seat.clone()
+            } else {
+                settings.controller.clone()
+            },
             seat.clone(),
             Kind::Sendback,
             body,
@@ -921,15 +1001,25 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
         .as_ref()
         .expect("intent was recorded");
     let body = &pending.notes[0].body;
+    let id = sendback_id(repo, car.pr, &car.head, ahead);
+    let has_comment = |comments: &[bot::Comment]| {
+        bot::by_note_authors(comments, &settings.note_authors)
+            .iter()
+            .any(|comment| {
+                comment
+                    .body
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line == manual_heading || line == coord_heading)
+            })
+    };
     let path = format!("repos/{full_repo}/issues/{}/comments?per_page=100", car.pr);
     let comments = exec::get_list(gh, &path)
         .await?
         .iter()
         .map(bot::Comment::from_rest)
         .collect::<Vec<_>>();
-    let exists = bot::by_note_authors(&comments, &settings.note_authors)
-        .iter()
-        .any(|c| c.body.lines().next() == Some(first.as_str()));
+    let exists = has_comment(&comments);
     if !exists {
         let current = gate::fetch_pr(gh, settings, repo, car.pr).await?;
         let current_ahead = if index == 0 {
@@ -958,6 +1048,19 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
         }
         if !inspector.inspect(&car, ahead).await?.can_sendback() {
             return Err(Error::Invalid("train gate changed before sendback".into()));
+        }
+        if coordinator {
+            crate::routing::events::record_train(
+                bus,
+                lock,
+                settings,
+                repo,
+                car.pr,
+                &id,
+                pending.notes[0].recipient.as_str(),
+                false,
+            )
+            .await?;
         }
         let final_pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
         let final_ahead = if index == 0 {
@@ -995,14 +1098,24 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
             .iter()
             .map(bot::Comment::from_rest)
             .collect::<Vec<_>>();
-        if !bot::by_note_authors(&read_back, &settings.note_authors)
-            .iter()
-            .any(|c| c.body.lines().next() == Some(first.as_str()))
-        {
+        if !has_comment(&read_back) {
             return Err(Error::Invalid(
                 "train sendback comment not yet visible".into(),
             ));
         }
+    }
+    if coordinator && exists {
+        crate::routing::events::record_train(
+            bus,
+            lock,
+            settings,
+            repo,
+            car.pr,
+            &id,
+            pending.notes[0].recipient.as_str(),
+            false,
+        )
+        .await?;
     }
     if let Some(main) = &pending.result {
         let current = gate::fetch_pr(gh, settings, repo, car.pr).await?;
@@ -1026,7 +1139,7 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
         }
         lock.confirm("train sendback note").await?;
         let id = if pending.result.is_some() {
-            sendback_id(repo, car.pr, &car.head, ahead)
+            id.clone()
         } else {
             note.msg_id()
         };
@@ -1090,6 +1203,17 @@ async fn alert_stalled_author(
     note.head = Some(car.head.clone());
     lock.confirm("alerting on a stalled merge-only request")
         .await?;
+    crate::routing::events::record_train(
+        bus,
+        lock,
+        settings,
+        repo,
+        car.pr,
+        &id,
+        settings.controller.as_str(),
+        true,
+    )
+    .await?;
     bus.send_with_id(&note, &id).await?;
     Ok(())
 }
@@ -2329,16 +2453,18 @@ async fn external_departure<G: crate::exec::Gh>(
     let Some((state, _)) = crate::bot::note_header(first) else {
         return Ok(false);
     };
-    let prefix = format!(
-        "[{}] Sent back: {}#{} at ",
-        settings.controller_runtime, repo, car.pr
-    );
-    let own = first
-        .strip_prefix(&prefix)
-        .and_then(|rest| rest.split_once(" merge "))
-        .is_some_and(|(head, ahead)| {
-            hgl_ai_proto::check_head(head).is_ok() && hgl_ai_proto::check_head(ahead).is_ok()
-        });
+    let own = [
+        settings.controller_runtime.as_str(),
+        settings.coord_seat.as_str(),
+    ]
+    .into_iter()
+    .find_map(|runtime| {
+        first.strip_prefix(&format!("[{runtime}] Sent back: {repo}#{} at ", car.pr))
+    })
+    .and_then(|rest| rest.split_once(" merge "))
+    .is_some_and(|(head, ahead)| {
+        hgl_ai_proto::check_head(head).is_ok() && hgl_ai_proto::check_head(ahead).is_ok()
+    });
     Ok(matches!(state, crate::bot::NoteState::Blocked)
         || (state == crate::bot::NoteState::Sendback && !own))
 }
@@ -2551,7 +2677,7 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             break;
         }
         if car.asked.as_deref() == Some(&ahead) {
-            if !dry_run {
+            if !dry_run && snapshot.coordinator {
                 alert_stalled_author(settings, bus, lock, repo, &car, &ahead, chrono::Utc::now())
                     .await?;
             }
@@ -2702,6 +2828,42 @@ pub async fn step<G: crate::exec::Gh>(
     url: &str,
     dry_run: bool,
     builds: Option<&crate::gate::GateBuilds>,
+) -> Result<Pass> {
+    step_pass(gh, settings, bus, repo, url, dry_run, builds, false).await
+}
+
+/// Run the configured coordinator's pass with routing events before merge-only effects.
+pub async fn step_coordinator<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    url: &str,
+    builds: Option<&crate::gate::GateBuilds>,
+) -> Result<Pass> {
+    step_pass(gh, settings, bus, repo, url, false, builds, true)
+        .await
+        .map_err(|error| match error {
+            Error::Command { .. }
+            | Error::Response { .. }
+            | Error::RateLimited(_)
+            | Error::Auth(_) => {
+                crate::redacted_gh_error("GitHub failed during the coordinator train pass")(error)
+            }
+            error => error,
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn step_pass<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    url: &str,
+    dry_run: bool,
+    builds: Option<&crate::gate::GateBuilds>,
+    coordinator: bool,
 ) -> Result<Pass> {
     use crate::{gate, lock::holder};
     use std::time::Duration;
@@ -2988,6 +3150,7 @@ pub async fn step<G: crate::exec::Gh>(
             builds: builds.map(|b| (b, &lock)),
         };
         let mut snapshot = read(bus, repo).await?;
+        snapshot.coordinator = coordinator;
         if snapshot.train.pending.is_some() {
             return step_existing(
                 gh,

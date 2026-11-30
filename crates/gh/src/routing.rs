@@ -8,7 +8,7 @@ use hgl_ai_proto::{Family, HostRecord, Kind, Note, Role, Seat, TaskKey, TreeReco
 use serde::{Deserialize, Serialize};
 
 mod checks;
-mod events;
+pub(crate) mod events;
 mod watchdog;
 pub mod worker;
 use crate::bot::{self, Comment, NoteState};
@@ -410,9 +410,12 @@ fn sendback_pr(note: &Note, repo: &str, head: &str) -> Option<u64> {
     let prefix = format!("[{}] Sent back: {repo}#", note.sender);
     let line = note.body.lines().next()?.strip_prefix(&prefix)?;
     let (pr, named_head) = line.split_once(" at ")?;
-    (named_head == short(head))
-        .then(|| pr.parse().ok())
-        .flatten()
+    (named_head == short(head)
+        || named_head
+            .split_once(" merge ")
+            .is_some_and(|(from, to)| from == head && hgl_ai_proto::check_head(to).is_ok()))
+    .then(|| pr.parse().ok())
+    .flatten()
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -440,6 +443,7 @@ enum Action {
         to: Seat,
         prior: String,
         main: String,
+        merge_base: String,
         branch: String,
         #[serde(default)]
         existing_review: bool,
@@ -566,6 +570,7 @@ impl Action {
 
 struct Facts<'a> {
     settings: &'a Settings,
+    bus: Option<&'a Bus>,
     pulls: Vec<Pull<'a>>,
     hosts: Vec<HostRecord>,
     trees: Vec<TreeRecord>,
@@ -733,18 +738,44 @@ impl Facts<'_> {
             .map_err(crate::redacted_gh_error("reading merge-only Ready commit"))?;
         let commit: serde_json::Value = serde_json::from_str(&response)
             .map_err(|_| invalid("invalid merge-only Ready commit response"))?;
-        let parents = commit["parents"].as_array().map(Vec::as_slice);
-        if commit["sha"].as_str() != Some(head)
-            || !matches!(parents, Some([first, second])
-                if first["sha"].as_str() == Some(prior) && second["sha"].as_str() == Some(&main))
-        {
+        let Some([first, second]) = commit["parents"].as_array().map(Vec::as_slice) else {
             return Ok(None);
+        };
+        let Some(merge_base) = second["sha"]
+            .as_str()
+            .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
+        else {
+            return Ok(None);
+        };
+        if commit["sha"].as_str() != Some(head) || first["sha"].as_str() != Some(prior) {
+            return Ok(None);
+        }
+        if merge_base != main {
+            let Some(bus) = self.bus.filter(|_| self.settings.train_allowed(repo)) else {
+                return Ok(None);
+            };
+            if !crate::train::requested_merge_base(
+                gh,
+                self.settings,
+                bus,
+                repo,
+                pull.number(),
+                prior,
+                head,
+                merge_base,
+                &main,
+            )
+            .await?
+            {
+                return Ok(None);
+            }
         }
         Ok(Some(Action::MergeReview {
             pr: pull.number(),
             to: to.clone(),
             prior: prior.clone(),
             main,
+            merge_base: merge_base.to_owned(),
             branch: info.branch.clone(),
             existing_review: past.reviews.keys().any(|(sha, _)| sha == head),
         }))
@@ -853,7 +884,11 @@ impl Facts<'_> {
         }
     }
 
-    async fn load<'a>(bus: &Bus, settings: &'a Settings, infos: &'a [PrInfo]) -> Result<Facts<'a>> {
+    async fn load<'a>(
+        bus: &'a Bus,
+        settings: &'a Settings,
+        infos: &'a [PrInfo],
+    ) -> Result<Facts<'a>> {
         let (hosts, trees) = tokio::try_join!(bus.hosts(), bus.trees())?;
         let pulls: Vec<_> = infos
             .iter()
@@ -877,6 +912,7 @@ impl Facts<'_> {
 
         Ok(Facts {
             settings,
+            bus: Some(bus),
             pulls,
             hosts,
             trees,
@@ -1379,7 +1415,9 @@ async fn merge_review_current(
         pr,
         to,
         branch,
+        prior,
         main,
+        merge_base,
         ..
     } = action
     else {
@@ -1412,7 +1450,8 @@ async fn merge_review_current(
     let current = crate::gate::Pr::from_rest(&data).map_err(crate::redacted_gh_error(
         "invalid pull request for merge-only Ready",
     ))?;
-    Ok(current.state == "open"
+    Ok(current.number == *pr
+        && current.state == "open"
         && !current.merged
         && !current.draft
         && current.base == "main"
@@ -1425,7 +1464,21 @@ async fn merge_review_current(
                     .is_some_and(|name| name.eq_ignore_ascii_case("risk-high"))
             })
         })
-        && merge_review_main(gh, s, repo).await? == *main)
+        && merge_review_main(gh, s, repo).await? == *main
+        && (merge_base == main
+            || (s.train_allowed(repo)
+                && crate::train::requested_merge_base(
+                    gh,
+                    s,
+                    bus,
+                    repo,
+                    *pr,
+                    prior,
+                    &current.head,
+                    merge_base,
+                    main,
+                )
+                .await?)))
 }
 
 async fn execute_merge_review(
@@ -1441,6 +1494,7 @@ async fn execute_merge_review(
         to,
         prior,
         main,
+        merge_base,
         existing_review,
         ..
     } = &pending.action
@@ -1478,21 +1532,29 @@ async fn execute_merge_review(
         };
         let changed = || (Some(format!("{repo}#{pr} at {head} → merge-only Ready changed")), None);
         if !merge_review_current(gh, settings, bus, note, &pending.action).await? {
+            events::record(bus, lease, settings, item, repo, *pr, "ready-merge-only-stale",
+                "superseded", None, "pull request, main, or participant changed").await?;
             return Ok(changed());
         }
+        events::record(
+            bus, lease, settings, item, repo, *pr, "ready-merge-only-review",
+            "review", Some(to.as_str()), "one merge of the requested base after the prior clean review",
+        ).await?;
         lease.confirm("queueing bot review request").await?;
         crate::bot_request::enqueue(bus, settings, repo, *pr, head).await?;
         if already_requested || *existing_review {
             return Ok((None, None));
         }
         if !merge_review_current(gh, settings, bus, note, &pending.action).await? {
+            events::record(bus, lease, settings, item, repo, *pr, "ready-merge-only-stale",
+                "superseded", None, "pull request, main, or participant changed").await?;
             return Ok(changed());
         }
         if let Some(lock) = &landing {
             lock.confirm("routing a train merge-only review").await?;
         }
         let body = format!(
-            "[coord] Review: {repo}#{pr} at {head}\n\nReview only the merge of {main} and its resolution since {prior}.\n"
+            "[coord] Review: {repo}#{pr} at {head}\n\nReview only the merge of {merge_base} and its resolution since {prior}.\nCurrent main {main}.\n"
         );
         let review = routed_note(to, note, Kind::Review, *pr, body);
         deliver(bus, lease, item.seq, pending.line.clone(), review).await
@@ -2266,6 +2328,7 @@ mod tests {
             .collect();
         Facts {
             settings,
+            bus: None,
             pulls,
             hosts,
             trees,

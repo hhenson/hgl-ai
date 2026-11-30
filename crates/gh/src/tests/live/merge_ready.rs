@@ -54,6 +54,7 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
     let bus = self::bus(&hub).await;
     let mut settings = settings();
     settings.repos = vec!["alpha".into()];
+    settings.gates.entry("alpha".into()).or_default().train = true;
     let reviewer = Seat::new("r1").unwrap();
     settings.review_pools.insert(
         "alpha".into(),
@@ -95,10 +96,19 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
         .unwrap()
         .0
     };
-    let gh = |head: &str, first_parent: &str| {
-        FakeGh::default().on("git/ref/heads/main", &main_ref).on(
+    let commit = |start: FakeGh, head: &str, first_parent: &str, second_parent: &str| {
+        start.on(
             "git/commits/",
-            &json!({"sha": head, "parents": [{"sha": first_parent}, {"sha": main}]}).to_string(),
+            &json!({"sha": head, "parents": [{"sha": first_parent}, {"sha": second_parent}]})
+                .to_string(),
+        )
+    };
+    let gh = |head: &str, first_parent: &str| {
+        commit(
+            FakeGh::default().on("git/ref/heads/main", &main_ref),
+            head,
+            first_parent,
+            &main,
         )
     };
 
@@ -147,11 +157,30 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
             .0
             .is_empty()
     );
+    let stale_main = "2".repeat(40);
+    let stale_seq = bus.send(&ready("w1", &stale_main)).await.unwrap().seq;
+    let moved_main = FakeGh::default()
+        .once("git/ref/heads/main", &main_ref)
+        .on(
+            "git/ref/heads/main",
+            &json!({"object": {"sha": stale_main}}).to_string(),
+        )
+        .on(
+            "pulls/7",
+            &fixture("pr-open.json").replace(HEAD, &stale_main),
+        );
+    let moved_main = commit(moved_main, &stale_main, &previous, &main);
+    crate::routing::round(&moved_main, &settings, &bus, &infos(&stale_main))
+        .await
+        .unwrap();
+    assert_eq!(
+        bus.routing_last(stale_seq).await.unwrap().unwrap().rule,
+        "ready-merge-only-stale"
+    );
     assert!(bus.state_keys("botreq.").await.unwrap().is_empty());
 
     let head = "1".repeat(40);
-    let ready = ready("w1", &head);
-    let seq = bus.send(&ready).await.unwrap().seq;
+    let seq = bus.send(&ready("w1", &head)).await.unwrap().seq;
     let live_pr = fixture("pr-open.json").replace(HEAD, &head);
     let ended = gh(&head, &previous).fail("pulls/7", "gh: read interrupted (HTTP 502)");
     let current_infos = infos(&head);
@@ -162,6 +191,25 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
     );
     let planned = bus.state_get("coord.routing").await.unwrap().unwrap().value;
     assert!(planned.contains("MergeReview"));
+    assert!(bus.routing_last(seq).await.unwrap().is_none());
+
+    let midway = gh(&head, &previous)
+        .once("pulls/7", &live_pr)
+        .fail("pulls/7", "gh: read interrupted (HTTP 502)");
+    assert!(
+        crate::routing::round(&midway, &settings, &bus, &current_infos)
+            .await
+            .is_err()
+    );
+    let queued_event = bus.routing_last(seq).await.unwrap().unwrap();
+    assert_eq!(bus.state_keys("botreq.").await.unwrap().len(), 1);
+    assert!(
+        bus.read_page(prior_reviewer, seq, 20)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
 
     let restarted = self::bus(&hub).await;
     let github = gh(&head, &previous).on("pulls/7", &live_pr);
@@ -185,6 +233,10 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
         .unwrap()
         .0;
     assert_eq!(reviews.len(), 1);
+    let event = restarted.routing_last(seq).await.unwrap().unwrap();
+    assert_eq!(event.id, queued_event.id);
+    assert_eq!(event.rule, "ready-merge-only-review");
+    assert_eq!(event.to.as_deref(), Some(reviewer.as_str()));
     assert_eq!(reviews[0].note.head.as_deref(), Some(head.as_str()));
     assert!(reviews[0].note.body.contains(&format!(
         "Review only the merge of {main} and its resolution since {previous}"
@@ -199,5 +251,61 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
             .unwrap()
             .value
             .contains(&head)
+    );
+
+    // The exact requested predecessor is also valid when it is still stacked.
+    let predecessor = "3".repeat(40);
+    let author_merge = "4".repeat(40);
+    let lock = LandLock::acquire(&bus, "alpha", "test train", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = crate::train::read(&bus, "alpha").await.unwrap();
+    for (pr, sha, asked) in [
+        (8, &predecessor, None),
+        (7, &previous, Some(predecessor.clone())),
+    ] {
+        snapshot.train.cars.push(crate::train::Car {
+            pr,
+            own: sha.clone(),
+            head: sha.clone(),
+            asked,
+            ready_at: utc_now_stamp(),
+            asked_at: None,
+            review_asked: None,
+            ahead: None,
+            merge: None,
+            rebuild: false,
+            unproven: false,
+            tool_merges: vec![],
+        });
+    }
+    crate::train::write(&bus, "alpha", &lock, &mut snapshot)
+        .await
+        .unwrap();
+    lock.release().await;
+    let github = FakeGh::default()
+        .on("git/ref/heads/main", &main_ref)
+        .on(
+            "pulls/7",
+            &fixture("pr-open.json").replace(HEAD, &author_merge),
+        )
+        .on(
+            "pulls/8",
+            &fixture("pr-open.json")
+                .replace(HEAD, &predecessor)
+                .replace("\"number\": 7", "\"number\": 8"),
+        );
+    let github = commit(github, &author_merge, &previous, &predecessor);
+    let seq = bus.send(&ready("w1", &author_merge)).await.unwrap().seq;
+    crate::routing::round(&github, &settings, &bus, &infos(&author_merge))
+        .await
+        .unwrap();
+    let (reviews, _) = bus.read_page(prior_reviewer, seq, 20).await.unwrap();
+    assert_eq!(reviews.len(), 1);
+    assert!(
+        reviews[0]
+            .note
+            .body
+            .contains(&format!("Review only the merge of {predecessor}"))
     );
 }
