@@ -1,6 +1,53 @@
 //! Priority dispatch wakes promptly even when the inbox normally waits much longer.
 
 use super::*;
+use crate::{BusApi, InboxApi};
+
+#[tokio::test(start_paused = true)]
+async fn backlog_batches_allow_ack_extensions_and_lease_loss() {
+    let mut h = harness();
+    h.opts.in_progress_every = Duration::from_secs(10);
+    h.bus.delay_ended_reads(Duration::from_secs(1));
+    let seat = Arc::new(crate::SeatRt::new(h.cfg.seats[0].clone(), Arc::default()));
+    let bridge = h.bridge(&h.cfg, h.bus.clone());
+    let count = 4 * crate::DELIVERY_BATCH;
+    let seqs: Vec<_> = (0..count)
+        .map(|_| h.bus.push("w1", note(Kind::Assign, "w1", 7, "backlog")))
+        .collect();
+    let (tx, rx) = tokio::sync::mpsc::channel(count);
+    let mut inbox = h.bus.inbox(seat.name()).await.unwrap();
+    for d in inbox.fetch(count, Duration::ZERO).await.unwrap() {
+        tx.try_send(Some(d))
+            .unwrap_or_else(|_| panic!("buffer the backlog"));
+    }
+    let (sync_tx, _sync_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (fetch_stop, mut stopped) = watch::channel(false);
+    let fetcher = tokio::spawn(async move {
+        crate::down(&mut stopped).await;
+        drop(tx);
+    });
+    let (_control, state) = watch::channel(RunState::Serving);
+    let serving = bridge.serve_inbox(&seat, state, rx, sync_tx, fetch_stop, fetcher);
+    tokio::pin!(serving);
+
+    // Step the lookups through a full batch while the inbox stays nonempty.
+    assert!(futures::poll!(&mut serving).is_pending());
+    for _ in 0..crate::DELIVERY_BATCH {
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(futures::poll!(&mut serving).is_pending());
+    }
+    assert!(
+        h.bus.progressed(seqs[0]),
+        "the ACK extension ran during the backlog"
+    );
+    assert!(h.bus.events(seqs[count - 1]).is_empty());
+
+    seat.lost.send_replace(true);
+    assert_eq!(serving.await.lost, Some(false));
+    for seq in seqs {
+        assert!(h.bus.events(seq).contains(&Ev::Nak(h.opts.nak_delay)));
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sync_wakes_a_long_idle_fetch() {
@@ -324,6 +371,91 @@ impl Drop for LiveHub {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[tokio::test]
+async fn live_control_close_bounds_delivery_processing_and_returns_held_notes() {
+    let Some(hub) = LiveHub::start() else { return };
+    let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
+        .await
+        .unwrap();
+    bus.provision().await.unwrap();
+    let mut h = harness();
+    h.opts.nak_delay = Duration::ZERO;
+    let seat = Arc::new(crate::SeatRt::new(h.cfg.seats[0].clone(), Arc::default()));
+    let bridge = h.bridge(&h.cfg, bus);
+    let bus = bridge.bus();
+    let mut inbox = bus.inbox(seat.name()).await.unwrap();
+    let buffered = 4 * crate::DELIVERY_BATCH;
+    // The first note must survive shutdown. Processing one of the following
+    // notes ACKs it as moot, so the restart can count work done after shutdown.
+    let mut sent = Vec::new();
+    for i in 0..2 * buffered {
+        let issue = if i == 0 { 7 } else { 8 };
+        let n = note(Kind::Assign, "w1", issue, &format!("backlog {i}"));
+        sent.push(bus.send(&n).await.unwrap().seq);
+    }
+    let moot = TaskKey {
+        repo: "demo".into(),
+        issue: 8,
+    };
+    bus.ended_put(seat.name(), &moot, sent.last().unwrap() + 1)
+        .await
+        .unwrap();
+
+    let (tx, rx) = tokio::sync::mpsc::channel(buffered);
+    let deliveries = inbox.fetch(buffered, Duration::ZERO).await.unwrap();
+    assert_eq!(deliveries.len(), buffered);
+    for d in deliveries {
+        tx.try_send(Some(d))
+            .unwrap_or_else(|_| panic!("buffer the backlog"));
+    }
+    let (sync_tx, sync_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (fetch_stop, stopped) = watch::channel(false);
+    let fetcher = tokio::spawn(crate::fetch_inbox(
+        seat.name().clone(),
+        tx.clone(),
+        sync_rx,
+        stopped,
+        inbox,
+        8,
+        Duration::ZERO,
+    ));
+    let (control, state) = watch::channel(RunState::Serving);
+    let serving = bridge
+        .clone()
+        .serve_inbox(&seat, state, rx, sync_tx, fetch_stop, fetcher);
+    tokio::pin!(serving);
+    // This runtime cannot service the first note's KV lookup during this poll.
+    // Close control during that lookup, with the backlog already in the channel.
+    assert!(futures::poll!(&mut serving).is_pending());
+    assert_eq!(tx.capacity(), 1);
+    drop(control);
+    drop(tx);
+    serving.await;
+
+    let mut restarted = bus.inbox(seat.name()).await.unwrap();
+    let remaining = restarted.fetch(sent.len(), Duration::ZERO).await.unwrap();
+    assert_eq!(
+        restarted.startup_pending(),
+        0,
+        "no delivery was left in flight"
+    );
+    let mut recovered: Vec<_> = remaining.iter().map(|d| d.seq).collect();
+    recovered.sort_unstable();
+    let processed = sent.len() - recovered.len();
+    assert!(
+        processed <= crate::DELIVERY_BATCH,
+        "processed {processed} deliveries after shutdown was requested"
+    );
+    assert_eq!(recovered[0], sent[0]);
+    assert_eq!(recovered[1..], sent[processed + 1..]);
+    for d in remaining {
+        if d.seq <= sent[buffered - 1] {
+            assert!(d.delivered > 1, "held delivery {} was returned", d.seq);
+        }
+        d.ack().await.unwrap();
     }
 }
 

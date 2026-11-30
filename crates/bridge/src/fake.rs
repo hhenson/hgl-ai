@@ -61,6 +61,7 @@ struct Inner {
     /// Make the `HGL_ENDED` reads, or writes, fail.
     ended_reads_down: AtomicBool,
     ended_writes_down: AtomicBool,
+    ended_read_delay: Mutex<Duration>,
     /// The next inbox fetch panics.
     inbox_broken: AtomicBool,
     /// Lease refreshes and takes fail as if the hub did not answer.
@@ -259,6 +260,10 @@ impl FakeBus {
         self.0.ended_writes_down.store(writes, Ordering::SeqCst);
     }
 
+    pub fn delay_ended_reads(&self, delay: Duration) {
+        *g(&self.0.ended_read_delay) = delay;
+    }
+
     /// Lease refreshes and takes fail without an answer (`true`), as in a partition, or
     /// work. Set under the leases' lock, which a refresh or take checks it under: once this
     /// returns none started before it can still succeed.
@@ -435,6 +440,10 @@ impl BusApi for FakeBus {
         self.take_lease(name, holder, Some(stale))
     }
     async fn ended_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
+        let delay = *g(&self.0.ended_read_delay);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         self.ended_up(&self.0.ended_reads_down)?;
         Ok(g(&self.0.ended).get(&ended_key(seat, task)).copied())
     }
