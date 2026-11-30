@@ -51,9 +51,16 @@ pub fn pick(
                 .flat_map(|h| &h.seats)
                 .find(|s| &s.seat == *seat)
                 .is_some_and(|s| {
-                    cfg.models
-                        .get(&s.family)
-                        .is_some_and(|models| models.get(tier) == s.model)
+                    let aliases = match tier {
+                        Tier::Balanced => &pool.balanced_models,
+                        Tier::Frontier => &pool.frontier_models,
+                        Tier::Fast => return false,
+                    };
+                    aliases.contains(&s.model)
+                        || cfg
+                            .models
+                            .get(&s.family)
+                            .is_some_and(|models| models.get(tier) == s.model)
                 })
         })
     });
@@ -192,5 +199,23 @@ mod tests {
         );
         hosts.push(hosts[0].clone());
         assert!(selected(&cfg, &hosts, &[]).seat.is_none());
+    }
+
+    #[test]
+    fn configured_model_alias_can_be_preferred() {
+        let (mut cfg, mut hosts) = fixtures();
+        hosts[0].seats[1].model = "gpt-6.1-terra".into();
+        assert_eq!(
+            selected(&cfg, &hosts, &[]).seat.unwrap().as_str(),
+            "frontier"
+        );
+        cfg.github
+            .implementor_pool
+            .balanced_models
+            .push("gpt-6.1-terra".into());
+        assert_eq!(
+            selected(&cfg, &hosts, &[]).seat.unwrap().as_str(),
+            "balanced"
+        );
     }
 }

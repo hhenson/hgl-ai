@@ -14,6 +14,9 @@ pub struct ImplementorPool {
     pub seats: Vec<Seat>,
     pub exclude: Vec<Seat>,
     pub prefer_balanced: bool,
+    /// Additional model slugs treated as balanced or frontier by the picker.
+    pub balanced_models: Vec<String>,
+    pub frontier_models: Vec<String>,
 }
 
 impl ImplementorPool {

@@ -155,6 +155,8 @@ queue_priority = ["hgl-compiler"]      # optional: these repositories first in t
 # seats = ["worker-a", "worker-b"]     # explicit allowlist, in fallback order
 # exclude = ["worker-b"]               # optional; exclusions always win
 # prefer_balanced = true               # default false
+# balanced_models = ["gpt-6.1-terra"] # optional extra active model slugs
+# frontier_models = []                 # optional extra active model slugs
 
 # hgl_spec and hgl_core always go to the controller. List additional spec repos here.
 # spec_repos = ["another-spec"]

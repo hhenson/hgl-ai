@@ -267,7 +267,8 @@ implementation assignment. Configure `[github.implementor_pool]` with an allowli
 exclusions and optional `prefer_balanced`. When enabled, routine issues prefer a
 balanced model and complex, tier-3 or risk-high issues prefer frontier. Otherwise pool order
 decides; if the preferred tier is unavailable, pool order is the fallback. Model
-tiers are matched to `[models]` by family and active model slug. The command reads
+tiers are matched to `[models]` by family and active model slug, or to the pool's
+explicit `balanced_models` and `frontier_models` slug lists. The command reads
 live seats and registered trees, but reserves nothing: recheck availability before
 sending the assignment. An empty pool chooses none.
 
