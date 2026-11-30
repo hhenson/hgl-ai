@@ -1,0 +1,15 @@
+[package]
+name = "hgl-ai-seatbelt"
+description = "macOS seat and builder-step launch policies"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tempfile.workspace = true
+rustix.workspace = true
+libc.workspace = true
+
+[features]
+integration-tests = []

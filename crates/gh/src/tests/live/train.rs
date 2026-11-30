@@ -8,6 +8,7 @@ pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
         inbox: builder_inbox("parked").unwrap(),
         platform: Platform::current().unwrap(),
         arch: String::new(),
+        image_digest: None,
         executor: "local".into(),
         proxy: None,
         reachable: true,
@@ -25,6 +26,7 @@ pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
 
 #[test]
 fn conflicting_train_pair_skips_build_and_resumes_sendback_after_not_run() {
+    // Keep the 2 MiB budget that exposed #423 even if the harness stack changes.
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {

@@ -298,9 +298,9 @@ pub struct Github {
         skip_serializing_if = "github::is_hygiene_lines"
     )]
     pub hygiene_lines: Vec<String>,
-    #[serde(default = "github::gates", skip_serializing_if = "github::is_gates")]
+    #[serde(default = "github::gates")]
     pub gate: BTreeMap<String, RepoGate>,
-    #[serde(default = "github::pins", skip_serializing_if = "github::is_pins")]
+    #[serde(default = "github::pins")]
     pub pins: Vec<Pin>,
     /// Title and branch (after `branch_prefix`) of a pin pull request; `{sha8}` is replaced.
     #[serde(
@@ -308,10 +308,7 @@ pub struct Github {
         skip_serializing_if = "github::is_pin_title"
     )]
     pub pin_title: String,
-    #[serde(
-        default = "github::pin_branch",
-        skip_serializing_if = "github::is_pin_branch"
-    )]
+    #[serde(default = "github::pin_branch")]
     pub pin_branch: String,
     #[serde(
         default = "github::release",
@@ -1306,7 +1303,7 @@ model = "claude-opus-5-5-high"
 
     #[test]
     fn github_service_keys() {
-        // Defaults fill in, and a saved file does not repeat them.
+        // Defaults fill in, and migration-sensitive defaults survive a save.
         let c: Config = toml::from_str("host = \"h\"\n").unwrap();
         assert_eq!(c.github, Github::default());
         assert_eq!(c.controller_inbox_overdue(), Duration::from_secs(20 * 60));
@@ -1314,7 +1311,7 @@ model = "claude-opus-5-5-high"
         assert_eq!(c.github.gate["hgl-compiler"].verdicts.len(), 3);
         let text = toml::to_string_pretty(&c).unwrap();
         assert!(
-            !text.contains("review_bot") && !text.contains("pins"),
+            !text.contains("review_bot") && text.contains("pins"),
             "{text}"
         );
 
@@ -1358,5 +1355,28 @@ anchor = "x"
         assert!(bad.validate().is_err());
         let unknown = "host = \"h\"\n[github]\nowner=\"o\"\nrepos=[]\nbranch_prefix=\"\"\nwrapper=\"w\"\nbogus=1\n";
         assert!(toml::from_str::<Config>(unknown).is_err());
+    }
+
+    #[test]
+    fn hgl_example_preserves_compiled_github_defaults() {
+        let text = format!(
+            "host = \"example\"\n{}",
+            include_str!("../../../examples/hgl-github.toml")
+        );
+        let cfg: Config = toml::from_str(&text).unwrap();
+        cfg.validate().unwrap();
+        let mut expected = Github {
+            spec_repos: vec!["hgl_spec".into(), "hgl_core".into()],
+            ..Github::default()
+        };
+        expected.gate.get_mut("hgl-ai").unwrap().tier3_paths =
+            Some(github::default_tier3_paths("hgl-ai"));
+        assert_eq!(cfg.github, expected);
+        let saved = toml::to_string(&cfg).unwrap();
+        let reloaded: Config = toml::from_str(&saved).unwrap();
+        assert_eq!(reloaded.github, cfg.github);
+        assert!(
+            saved.contains("pin_branch") && saved.contains("pins") && saved.contains("tier3_paths")
+        );
     }
 }

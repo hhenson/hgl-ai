@@ -158,7 +158,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     ];
     let mut deny = Vec::new();
     match role {
-        Role::Seat | Role::Coord | Role::Builder => {
+        Role::Seat | Role::Lander | Role::Coord | Role::Builder => {
             allow.push(format!("{SUBJECT_PREFIX}.*"));
             allow.push(format!("{CONSOLE_PREFIX}.>"));
             for b in [KV_STATE, KV_HOSTS, KV_TREES, KV_LOCKS, KV_ENDED, KV_USAGE] {
@@ -166,10 +166,14 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             }
             // Usage records and their history (PROTO-23).
             allow.push(format!("{USAGE_PREFIX}.>"));
-            // `HGL_BUILD`: the run summaries builders and `build run` keep. The recipes,
-            // which every builder runs, only the admin user writes: seats share their
-            // host's credential, so no seat may (docs/build.md BUILD-1).
+            // `HGL_BUILD`: run summaries, and active configuration for the dedicated lander.
             allow.push(format!("$KV.{KV_BUILD}.run.>"));
+            if role == Role::Lander {
+                allow.extend([
+                    format!("$KV.{KV_BUILD}.recipe.>"),
+                    format!("$KV.{KV_BUILD}.release.>"),
+                ]);
+            }
             if role == Role::Builder {
                 allow.push(format!("$KV.{KV_VERDICTS}.>"));
             }

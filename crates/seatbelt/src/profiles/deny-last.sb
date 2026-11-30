@@ -1,0 +1,48 @@
+; Part 4 of 4. Stated last so that no earlier part can allow them.
+
+; No reach into anyone's GUI session.
+(deny lsopen)
+(deny appleevent-send)
+(deny job-creation)
+(deny mach-lookup
+  (global-name "com.apple.coreservices.launchservicesd")
+  (global-name "com.apple.coreservices.quarantine-resolver")
+  (global-name "com.apple.coreservices.appleevents")
+  (global-name "com.apple.windowserver.active")
+  (global-name "com.apple.pasteboard.1")
+  (global-name "com.apple.tccd")
+  (global-name "com.apple.tccd.system")
+  (global-name "com.apple.dock.server")
+  (global-name "com.apple.usernotifications.usernotificationservice")
+  (global-name-regex #"^com\.apple\.lsd\.")
+  (global-name-regex #"^com\.apple\.CoreServices\.coreservicesd"))
+
+; No keychain: credentials are files or environment values.
+; com.apple.SecurityServer is not denied here: codex's TLS stack needs it
+; (hgl-ai#404 check 6.2), and role-seat.sb allows it. Keychain items stay out
+; of reach because the client opens keychain files itself, and the file rules
+; below deny them (checked: the login keychain item is not found, and
+; show-keychain-info gives EPERM, with SecurityServer allowed).
+(deny mach-lookup
+  (global-name "com.apple.securityd.xpc")
+  (global-name "com.apple.secd")
+  (global-name "com.apple.security.agent")
+  (global-name "com.apple.security.authhost"))
+(deny file-read* file-write*
+  (subpath "/Library/Keychains")
+  (regex #"^/Users/[^/]+/Library/Keychains(/|$)"))
+
+; No other process: no task ports, no debugging, no signals outside the sandbox.
+(deny mach-priv-task-port)
+(deny process-info-codesignature (target others))
+; libproc lists every process of the uid, and common.sb's allowances did not
+; stop it (hgl-ai#421). Hide processes outside the sandbox: self and children
+; (same sandbox) stay visible, which the cap watchdog needs; the parent outside
+; does not. Unfiltered deny, then the allow: `(deny ... (target others))`
+; hides only other users' processes (pid 1), not the owner's own outside the
+; sandbox (checked on macOS 27.2, hgl-ai#404). listpids gives pid numbers
+; only, and without it proc_listallpids returns nothing, not even self: the
+; cap watchdog then sees no children (hgl-ai#421's cap tests fail).
+(deny process-info*)
+(allow process-info* (target same-sandbox))
+(allow process-info-listpids)

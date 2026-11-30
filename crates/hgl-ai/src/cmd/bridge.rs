@@ -7,7 +7,7 @@ use std::time::Duration;
 use hgl_ai_bridge::{Bridge, Deps, IssueTitle, Options, RunState, Statvfs};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::Config;
-use hgl_ai_gh::exec::{self, Gh, GhCli};
+use hgl_ai_gh::exec::{self, Gh, GhCli, GhLaunch};
 use hgl_ai_proto::Seat;
 use hgl_ai_tree::{Git, Trees};
 use tokio::sync::watch;
@@ -41,6 +41,9 @@ struct RunArgs {
     /// Record the installed macOS bridge's sign-in checks for doctor.
     #[arg(long, hide = true)]
     record_sign_in: bool,
+    /// Validate the installed macOS seat profile before serving.
+    #[arg(long, hide = true)]
+    require_seatbelt: bool,
     /// Wait for systemd's readiness handshake when started as its managed unit.
     #[arg(long, hide = true)]
     systemd_notify: bool,
@@ -60,6 +63,9 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
 }
 
 async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
+    if a.require_seatbelt {
+        hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::Seat)?;
+    }
     let notify_socket = if a.systemd_notify {
         anyhow::ensure!(
             cfg!(target_os = "linux"),
@@ -108,11 +114,13 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
     let bus = Bus::connect(&cfg).await?;
     let trees = Trees::new(&cfg, Git::default())?;
     let deps = Deps {
-        closed: Arc::new(super::tree::GhClosed::new(&cfg)),
+        closed: Arc::new(super::tree::GhClosed::new(&cfg, GhLaunch::Unattended)),
         title: Arc::new(GhTitle::new(&cfg)),
         disk: Arc::new(Statvfs),
     };
-    let opts = Options::from_config(&cfg);
+    let mut opts = Options::from_config(&cfg);
+    opts.require_seatbelt = a.require_seatbelt;
+    opts.config_path = Some(ctx.config_path()?);
     let bridge = Bridge::new(cfg, bus, trees, deps, opts);
     if let Some((screen, controller)) = screen {
         let (tx, rx) = watch::channel(false);

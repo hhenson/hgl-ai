@@ -165,7 +165,11 @@ fn handoff(tree: &TreeRecord) -> Option<u64> {
     tree.handoff_seq.max(tree.seq)
 }
 
-fn current_trees<'a>(trees: &'a [TreeRecord], repo: &str, issue: u64) -> Vec<&'a TreeRecord> {
+pub(crate) fn current_trees<'a>(
+    trees: &'a [TreeRecord],
+    repo: &str,
+    issue: u64,
+) -> Vec<&'a TreeRecord> {
     let mine = |t: &&TreeRecord| t.task.repo == repo && !t.review && t.task.issue == issue;
     let newest = trees.iter().filter(mine).filter_map(handoff).max();
     trees

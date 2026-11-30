@@ -9,6 +9,9 @@ license.workspace = true
 [features]
 integration-tests = []
 
+[lints]
+workspace = true
+
 [dependencies]
 libc.workspace = true
 tempfile.workspace = true

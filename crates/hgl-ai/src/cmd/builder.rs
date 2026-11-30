@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use hgl_ai_build::service::{self, Settings, gate_key};
 use hgl_ai_bus::Bus;
+use hgl_ai_gh::exec::GhLaunch;
 use tokio::sync::watch;
 
 use super::{Ctx, EXIT_OK};
@@ -18,7 +19,10 @@ pub struct Args {
 #[derive(clap::Subcommand)]
 enum Cmd {
     /// Take `build` jobs until SIGTERM or SIGINT (the user service runs this).
-    Run,
+    Run {
+        #[arg(long, hide = true)]
+        require_seatbelt: bool,
+    },
     /// The fleet's builders and their health.
     List,
     /// Take no new jobs on builder LABEL; running ones finish.
@@ -43,7 +47,7 @@ async fn pr_ended(
             return None;
         }
     };
-    let gh = match super::gh::gh_client(cfg).await {
+    let gh = match super::gh::gh_client(cfg, GhLaunch::Unattended).await {
         Ok(g) => Arc::new(g),
         Err(e) => {
             tracing::warn!("`gh` cannot read GitHub here ({e}): verdict keys go by age only");
@@ -65,11 +69,19 @@ async fn pr_ended(
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
+    if matches!(
+        args.cmd,
+        Cmd::Run {
+            require_seatbelt: true
+        }
+    ) {
+        hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::BuilderStep)?;
+    }
     let cfg = ctx.load_config()?;
     // The builder's own hub user, where it has one: it alone writes the verdicts.
     let builder_cred =
         match (&args.cmd, &cfg.builder.credential) {
-            (Cmd::Run, Some(p)) => {
+            (Cmd::Run { .. }, Some(p)) => {
                 let path = hgl_ai_config::expand(p)?;
                 Some(hgl_ai_bus::read_credential(&path)?.ok_or_else(|| {
                     anyhow::anyhow!("[builder] credential {}: empty", path.display())
@@ -82,7 +94,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         None => Bus::connect(&cfg).await?,
     };
     match args.cmd {
-        Cmd::Run => {
+        Cmd::Run { require_seatbelt } => {
             // A `builder` hub user writes verdicts; so does any client of a hub with one
             // shared token. A seat's user does not (docs/build.md BUILD-15). The hub, not
             // the file, says which: a bare NKey seed names no role.
@@ -100,10 +112,15 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             if let Some(reason) = &verdict_write_denial {
                 tracing::warn!("gate builds will be reported not run: {reason}");
             }
-            let lanes = service::lanes(&cfg, service::ssh_program())?;
+            let lanes = service::configured_lanes(
+                &cfg,
+                service::ssh_program(),
+                require_seatbelt,
+                hgl_ai_build::exec::ssh::Conn::new,
+            )?;
             let github = cfg.github.clone();
             let bus = Arc::new(bus);
-            let pr_ended = if verdict_write_denial.is_none() {
+            let pr_ended = if verdict_write_denial.is_none() && cfg.builder.image_digest.is_none() {
                 pr_ended(&cfg, bus.clone()).await
             } else {
                 None

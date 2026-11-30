@@ -238,9 +238,15 @@ Telemetry is read-only. Details: [owner channel](owner.md#3-telemetry).
 | `#hgl-qa` | One message per question. Answer with its buttons, or reply in the thread. Mention the app to start a conversation. |
 | `#hgl-design` | Mention `@HGL AI` to start a design talk with the architect. Needs a seat named `architect`. Close it with the Close button. |
 | `#hgl-status` | Hourly digest from the bot. Replies there do nothing. |
+| `#hgl-alerts` | Console notifications, such as `p1` question alerts: text plus a link. Replies there do nothing. |
 
 An answer or a close in Slack counts the same as one in the console. Formal
-approvals stay in the console. An alerts-only channel is planned (#42).
+approvals stay in the console.
+
+`#hgl-alerts` uses a Slack incoming webhook, set as a `[[console.notify]]` channel
+([console setup](install-profiles.md#console-hub-host), step 6). The webhook URL is
+a secret: keep it in `webhook_file`, mode 0600. Notification channels are tried in
+order, so the alert reaches Slack only if no earlier channel accepts it.
 
 ### Questions and answers
 

@@ -149,3 +149,119 @@ fn pruning_keeps_unfinished_runs() {
     assert!(!logs.join("20261127-110000-000000").exists());
     assert!(logs.join("20261127-120000-000000").exists());
 }
+
+#[test]
+fn artifacts_are_regular_files_opened_within_the_workspace() {
+    use hgl_ai_build::exec::{Cancel, Workspace};
+    use std::{fs, os::unix::fs::symlink};
+    let root = tempfile::tempdir().unwrap();
+    let job = root.path().join("job");
+    let src = job.join("src");
+    let build = job.join("build");
+    let other = root.path().join("other");
+    for path in [&src, &build, &other] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(build.join("inside.xml"), b"inside").unwrap();
+    fs::write(other.join("outside.xml"), b"outside").unwrap();
+    symlink(&other, src.join("alias")).unwrap();
+    symlink(other.join("outside.xml"), src.join("leaf.xml")).unwrap();
+    let env = vec![
+        ("OTHER".into(), other.display().to_string()),
+        ("BUILD".into(), build.display().to_string()),
+    ];
+    let patterns = [
+        "alias/*.xml",
+        "$OTHER/*.xml",
+        "*.xml",
+        "../../other/*.xml",
+        "$BUILD/*.xml",
+    ]
+    .map(str::to_owned);
+    let ex = Local::new(
+        root.path().join("builder"),
+        Default::default(),
+        Git::default(),
+    );
+    for daemon in [true, false] {
+        let ws = Workspace {
+            src: src.display().to_string(),
+            build: build.display().to_string(),
+            tmp: job.join("tmp").display().to_string(),
+            job: daemon.then(|| job.display().to_string()),
+            clone: None,
+            base_sha: None,
+        };
+        let dest = root.path().join(format!("collected-{daemon}"));
+        let saved = ex.collect(&ws, ".", &patterns, &env, &dest, &Cancel::default());
+        assert_eq!(saved, [dest.join("inside.xml")]);
+        assert_eq!(fs::read(&saved[0]).unwrap(), b"inside");
+    }
+}
+
+#[test]
+fn macos_remote_is_refused_before_connect_or_advertisement() {
+    let mut cfg = hgl_ai_config::Config::new("hub");
+    cfg.builder.remote.push(
+        toml::from_str("platform = 'macos'\nssh = 'mac'\nwork_dir = '/work'\nshell = 'sh'")
+            .unwrap(),
+    );
+    let result = hgl_ai_build::service::lanes_with(&cfg, "ssh".into(), |_, _, _, _, _| {
+        panic!("unexpected remote connection")
+    });
+    assert!(
+        result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("native macOS builder")
+    );
+}
+
+#[test]
+fn remote_macos_prepare_and_shell_refuse_before_ssh() {
+    use hgl_ai_build::exec::{
+        Prep, Workspace,
+        ssh::{Conn, Dialect, Ssh},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let conn = Conn::direct(
+        "mac",
+        "fixture",
+        dir.path().join("unused-ssh"),
+        dir.path(),
+        Dialect::Posix,
+    )
+    .unwrap();
+    let remote = Ssh::new(
+        hgl_ai_proto::build::Platform::Macos,
+        Dialect::Posix,
+        "work",
+        Default::default(),
+        conn,
+    );
+    let checkout = Checkout {
+        id: "fixture".into(),
+        repo: "demo".into(),
+        url: String::new(),
+        head: String::new(),
+        base: None,
+        issue: 0,
+        shell: false,
+    };
+    assert!(
+        matches!(remote.prepare(&checkout), Err(Prep::NotRun(reason)) if reason.contains("native macOS"))
+    );
+    let ws = Workspace {
+        src: "src".into(),
+        build: "build".into(),
+        tmp: "tmp".into(),
+        job: None,
+        clone: None,
+        base_sha: None,
+    };
+    assert_eq!(
+        remote.shell(&ws, &[]).unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+}

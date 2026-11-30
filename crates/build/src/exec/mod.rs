@@ -119,6 +119,8 @@ pub enum Prep {
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {
+    /// Cache lease assigned by the builder, before recipe environment overrides.
+    pub cargo_slot: Option<PathBuf>,
     pub name: String,
     pub script: String,
     /// Relative to the checkout.
@@ -170,8 +172,11 @@ impl From<HostError> for Prep {
 }
 
 pub trait Executor: Send + Sync {
-    /// `local` or `ssh`.
+    /// `local`, `container` or `ssh`.
     fn kind(&self) -> &'static str;
+    fn image_digest(&self) -> Option<&str> {
+        None
+    }
     fn platform(&self) -> Platform;
     /// The prefix of SDK `name` on the executor's host, if configured.
     fn sdk(&self, name: &str) -> Option<String>;

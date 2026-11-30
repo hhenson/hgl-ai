@@ -20,6 +20,7 @@ impl Role {
     pub fn account(self) -> &'static str {
         match self {
             Role::Seat => "SEAT",
+            Role::Lander => "LANDER",
             Role::Coord => "COORD",
             Role::Builder => "BUILDER",
             Role::Console => "CONSOLE",
