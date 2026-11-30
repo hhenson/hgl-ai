@@ -4,6 +4,56 @@ use hgl_ai_proto::build::{BuilderRecord, Platform, builder_inbox};
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
+async fn admission_skips_configured_labels_and_unreadable_labels() {
+    use crate::{bot::NoteState, candidates::Candidate, train::Admission};
+    use serde_json::json;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let mut s = settings();
+    s.repos = vec!["demo".into()];
+    s.gates
+        .entry("demo".into())
+        .or_default()
+        .auto_land_block_labels
+        .push("manual-only".into());
+    let pr = json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":r.head,"ref":"feature","repo":{"full_name":s.full("demo")}},"base":{"ref":"main"},"draft":false}).to_string();
+    let candidate = Candidate {
+        repo: "demo".into(),
+        number: 7,
+        head: r.head.clone(),
+        note: NoteState::Ready,
+        ready_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+        url: String::new(),
+    };
+    for labels in [
+        r#"[{"name":"risk-high"}]"#,
+        r#"[{"name":"hold"}]"#,
+        r#"[{"name":"needs-native-check"}]"#,
+        r#"[{"name":"manual-only"}]"#,
+        "{}",
+    ] {
+        let gh = auto_land_fixture(
+            FakeGh::default()
+                .on("issues/7/labels?per_page=100", labels)
+                .on("pulls/7", &pr),
+            &s.full("demo"),
+            &r.m1,
+        );
+        let gate = train::GateAdapter {
+            gh: &gh,
+            settings: &s,
+            bus: &r.b,
+            repo: "demo",
+            url: "unused",
+            builds: None,
+        };
+        assert!(!gate.approved(&candidate, &r.m1).await.unwrap(), "{labels}");
+    }
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
 async fn train_step_admits_listed_ready_before_unlisted_and_skips_nonready() {
     use serde_json::json;
     let Some(r) = GateRig::start(false).await else {
@@ -45,6 +95,7 @@ async fn train_step_admits_listed_ready_before_unlisted_and_skips_nonready() {
         .on("compare/", r#"{"ahead_by":0}"#)
         .on("/check-runs?", r#"{"check_runs":[]}"#)
         .on("/status?", r#"{"statuses":[]}"#);
+    let gh = auto_land_fixture(gh, &s.full("demo"), &r.m1);
     let origin = r.seed.parent().unwrap().join("origin.git");
     let pass = train::step(
         &gh,
@@ -154,22 +205,26 @@ async fn conflicting_train_pair() {
     };
     let review = |head: &str| fixture("comments-clean.json").replace(HEAD, head);
     let github = || {
-        FakeGh::default()
-            .on(
-                "pullRequest(number:",
-                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
-            )
-            .on("api graphql", &batch)
-            .on("pulls/7", &pr(7, &r.head, "feature"))
-            .on("pulls/8", &pr(8, &follower, branch))
-            .on(
-                "git/ref/heads/main",
-                &json!({"object":{"sha":r.m1}}).to_string(),
-            )
-            .on("issues/7/comments?", &review(&r.head))
-            .on("compare/", r#"{"ahead_by":0}"#)
-            .on("/check-runs?", r#"{"check_runs":[]}"#)
-            .on("/status?", r#"{"statuses":[]}"#)
+        auto_land_fixture(
+            FakeGh::default()
+                .on(
+                    "pullRequest(number:",
+                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+                )
+                .on("api graphql", &batch)
+                .on("pulls/7", &pr(7, &r.head, "feature"))
+                .on("pulls/8", &pr(8, &follower, branch))
+                .on(
+                    "git/ref/heads/main",
+                    &json!({"object":{"sha":r.m1}}).to_string(),
+                )
+                .on("issues/7/comments?", &review(&r.head))
+                .on("compare/", r#"{"ahead_by":0}"#)
+                .on("/check-runs?", r#"{"check_runs":[]}"#)
+                .on("/status?", r#"{"statuses":[]}"#),
+            &s.full("demo"),
+            &r.m1,
+        )
     };
     let comments = review(&follower);
     let gh = github().on("issues/8/comments?", &comments);
@@ -456,6 +511,7 @@ async fn train_removes_car_with_stored_not_run_after_restart() {
         .on("issues/7/comments?", &json!(posted).to_string())
         .on("issues/8/comments?", &reviewed)
         .on("-X POST", "{}");
+    let gh = auto_land_fixture(gh, &s.full("demo"), &r.m1);
     let origin = r.seed.parent().unwrap().join("origin.git");
     let other = bus(&r.h).await;
     let lines = train::step(
@@ -565,6 +621,7 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
         .on("compare/", r#"{"ahead_by":0}"#)
         .on("/check-runs?", r#"{"check_runs":[]}"#)
         .on("/status?", r#"{"statuses":[]}"#);
+    let gh = auto_land_fixture(gh, &s.full("demo"), &r.m1);
     let origin = r.seed.parent().unwrap().join("origin.git");
     let url = origin.to_str().unwrap();
     let builds = controller_builds();
@@ -1921,6 +1978,66 @@ async fn admission_appends_and_refuses_intervening_push() {
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
+async fn excluded_car_leaves_and_followers_rebuild() {
+    struct Excluded;
+    impl train::Inspect for Excluded {
+        async fn auto_land_block(&self, _: &train::Car) -> crate::Result<Option<String>> {
+            Ok(Some("hold".into()))
+        }
+        async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
+            panic!("excluded car reached gate")
+        }
+    }
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let head = "a".repeat(40);
+    let gh = FakeGh::default().on("pulls/7", &serde_json::json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string());
+    let lock = LandLock::acquire(&b, "alpha", "excluded car", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&b, "alpha").await.unwrap();
+    let car = train::Car {
+        pr: 7,
+        own: head.clone(),
+        head: head.clone(),
+        ready_at: "20261129T000000Z".into(),
+        ahead: None,
+        merge: None,
+        asked: None,
+        asked_at: None,
+        review_asked: None,
+        rebuild: false,
+        unproven: false,
+        tool_merges: vec![],
+    };
+    snapshot.train.cars = vec![car.clone(), train::Car { pr: 8, ..car }];
+    train::write(&b, "alpha", &lock, &mut snapshot)
+        .await
+        .unwrap();
+    let pass = train::step_existing(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snapshot,
+        &Excluded,
+        &[],
+        "unused",
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pass.lines, ["#7: automatic landing excluded"]);
+    assert_eq!(snapshot.train.cars.len(), 1);
+    assert_eq!(snapshot.train.cars[0].pr, 8);
+    assert!(snapshot.train.cars[0].rebuild);
+    lock.release().await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
 async fn preferred_order_survives_restart_and_concurrent_edits() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
@@ -2678,6 +2795,7 @@ async fn dry_run_predicts_three_car_train_without_writes() {
         .on("pulls/2", &pr(2, &two))
         .on("pulls/3", &pr(3, &three))
         .on("git/ref/heads/main", &main_json);
+    let gh = auto_land_fixture(gh, &s.full("alpha"), &main);
     let lock = LandLock::acquire(&b, "alpha", "setup", Duration::ZERO)
         .await
         .unwrap();

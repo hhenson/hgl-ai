@@ -2284,6 +2284,35 @@ async fn merge_step<G: Gh>(
     }
     // The intent first, fenced: no request when it cannot be written.
     change(&begun.change).await?;
+    if opts.by == Lander::Coordinator {
+        let checked = crate::guard::Checked::new(gh, g);
+        let safe = async {
+            if main_head(&checked, s, repo).await? != main {
+                return Ok(false);
+            }
+            let eligible = crate::tier::auto_land_block(&checked, s, repo, number, head)
+                .await?
+                .is_none();
+            Ok::<_, Error>(eligible && main_head(&checked, s, repo).await? == main)
+        }
+        .await;
+        if !matches!(safe, Ok(true)) {
+            if begun.fresh {
+                change(&Change::Delete).await?;
+            }
+            if let Err(e) = safe
+                && crate::guard::not_github(&e)
+            {
+                return Err(e);
+            }
+            return Ok(Outcome::new(
+                Kind::Wait,
+                "automatic landing labels or target changed WAIT".into(),
+                true,
+                head,
+            ));
+        }
+    }
     let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
     let target = exec::MergeRequest::new(&s.full(repo), number, head)?;
     let (submission, approval_id) =
