@@ -21,6 +21,7 @@ pub struct ReviewReceipt {
     pub head: String,
     pub main: String,
     pub reviewer: Seat,
+    #[serde(deserialize_with = "receipt_family")]
     pub family: Family,
     pub model: String,
     pub verdict: Verdict,
@@ -56,6 +57,7 @@ pub struct BatchReviewReceipt {
     pub main: String,
     pub members: Vec<BatchMemberVerdict>,
     pub reviewer: Seat,
+    #[serde(deserialize_with = "receipt_family")]
     pub family: Family,
     pub model: String,
     #[serde(default)]
@@ -69,6 +71,14 @@ pub struct BatchMemberVerdict {
     pub head: String,
     pub verdict: Verdict,
     pub evidence: String,
+}
+
+fn receipt_family<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Family, D::Error> {
+    let family = String::deserialize(d)?;
+    family
+        .to_ascii_lowercase()
+        .parse()
+        .map_err(|_| serde::de::Error::custom("receipt family must be claude, gpt or gemini"))
 }
 
 /// Desk exit codes (PROTO-18).

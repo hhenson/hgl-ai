@@ -62,15 +62,6 @@ impl Judgement for () {
     }
 }
 
-pub(super) async fn screen_pr(bus: &Bus, action: &Action) -> Result<Option<u64>> {
-    if let Action::Review { pr, .. } = action
-        && bus.precheck_rules_get().await?.is_some()
-    {
-        return Ok(Some(*pr));
-    }
-    Ok(None)
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Finding {
     mechanical: bool,

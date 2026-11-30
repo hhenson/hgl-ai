@@ -455,14 +455,14 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
             ..n
         };
         let mut early = receipt(&g);
-        let mut body = state::routed_receipt(&early).unwrap();
+        let mut body = state::routed_receipt(&s.owner, &early).unwrap();
         body.pr = pr;
         body.evidence = String::new();
         early.body = serde_json::to_string(&body).unwrap();
         let mut early = at_g(early);
         let second = {
             let mut r = answer(&r2, Family::Gemini, "Second opinion on G.");
-            let mut body = state::routed_receipt(&r).unwrap();
+            let mut body = state::routed_receipt(&s.owner, &r).unwrap();
             body.pr = pr;
             body.head = g.clone();
             r.body = serde_json::to_string(&body).unwrap();

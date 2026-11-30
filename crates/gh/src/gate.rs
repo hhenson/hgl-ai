@@ -35,7 +35,7 @@ mod carry;
 use std::collections::BTreeMap;
 
 use hgl_ai_bus::Bus;
-use hgl_ai_proto::{Family, Kind as NoteKind, ReviewReceipt, Verdict};
+use hgl_ai_proto::{Family, ReviewReceipt, Verdict};
 use serde_json::Value;
 
 use crate::bot::{BotView, Comment, Review};
@@ -1524,14 +1524,8 @@ pub async fn receipts(bus: &Bus, s: &Settings, repo: &str, pr: u64) -> Result<Ve
         };
         from = last + 1;
         for sn in got {
-            if sn.note.kind != NoteKind::Receipt {
-                continue;
-            }
-            let receipt = if sn.note.recipient == s.controller {
-                state::parse_receipt(&sn.note.body)
-            } else {
-                state::routed_receipt(&sn.note)
-            };
+            let receipt =
+                state::bound_receipt(&s.owner, &sn.note, sn.note.recipient == s.controller);
             if let Some(r) = receipt
                 && r.repo == repo
                 && r.pr == pr
@@ -2818,6 +2812,33 @@ mod tests {
             ..Opts::default()
         };
         assert!(matches!(decide(&f, REPO, HEAD, &r, &tool), Step::Merge(_)));
+    }
+
+    #[test]
+    fn role_11_uses_the_same_family_for_mixed_case_receipts() {
+        use hgl_ai_proto::{Kind, Note, Seat};
+
+        let seat = Seat::new("r1").unwrap();
+        let mut body = json("receipt.json");
+        body["repo"] = "Owner/alpha".into();
+        for family in ["claude", "Claude"] {
+            body["family"] = family.into();
+            let mut note = Note::new(
+                seat.clone(),
+                Seat::new("coord").unwrap(),
+                Kind::Receipt,
+                body.to_string(),
+            );
+            note.repo = Some("alpha".into());
+            note.issue = 7;
+            note.head = Some(HEAD.into());
+            let receipt = state::bound_receipt("owner", &note, false).unwrap();
+            assert_eq!(receipt.repo, "alpha");
+            let receipts = Ok(vec![seen("r1", receipt)]);
+            assert!(receipt_check(&Ok(vec![Family::Gpt]), &receipts, HEAD).is_ok());
+            assert!(receipt_check(&Ok(vec![Family::Claude]), &receipts, HEAD).is_err());
+            assert!(receipt_check(&Ok(vec![Family::Gpt]), &receipts, MAIN).is_err());
+        }
     }
 
     #[test]
