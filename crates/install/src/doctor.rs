@@ -280,7 +280,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             out.push(match hub.slack_startup(&health_cfg).await {
                 Ok(Some(error)) if error != "ok" => Check::warn(
                     "Slack startup", error,
-                    format!("logs: {log}; for missing_scope, use groups:history, chat:write and app_mentions:read; the app token needs connections:write; remove channels:history, im:history and mpim:history, then reinstall the app. If the channel was made private, check its scopes and app membership; for not_in_channel invite the app; for channel_not_found check the channel ID"),
+                    format!("logs: {log}; for missing_scope, use groups:history, chat:write and app_mentions:read; the app token needs connections:write; remove channels:history, im:history and mpim:history, then reinstall the app. If the channel was made private, check its scopes and app membership; for not_in_channel invite the app; for channel_not_found check the channel ID, including [slack] design_channel when configured"),
                 ),
                 Ok(Some(_)) => Check::ok("Slack startup", "startup succeeded"),
                 Ok(None) => Check::warn("Slack startup", "no startup status recorded", format!("logs: {log}; check that the adapter is running and refresh hub user permissions with `hgl-ai server install --slack --keep-token`")),
@@ -1498,6 +1498,7 @@ mod tests {
         cfg.slack = Some(hgl_ai_config::slack::Slack {
             team: "TQA".into(),
             channel: "CQA".into(),
+            design_channel: None,
             status_channel: None,
             user: "UQA".into(),
             handle: "Owner".into(),
@@ -1971,11 +1972,14 @@ mod tests {
         let unrecorded = get(&run(&f, &hub).await, "Slack startup");
         assert_eq!(unrecorded.level, Level::Warn);
         assert!(unrecorded.detail.contains("no startup status"));
-        hub.slack_error = Some("conversations.history: missing_scope".into());
+        hub.slack_error =
+            Some("checking [slack] design_channel: conversations.history: missing_scope".into());
         let checks = run(&f, &hub).await;
         let startup = get(&checks, "Slack startup");
         assert_eq!(startup.level, Level::Warn);
-        assert!(startup.detail.contains("missing_scope"));
+        assert!(
+            startup.detail.contains("design_channel") && startup.detail.contains("missing_scope")
+        );
         let hint = startup.fix.unwrap();
         for expected in [
             "groups:history",
@@ -2079,6 +2083,7 @@ mod tests {
         cfg.slack = Some(hgl_ai_config::slack::Slack {
             team: "TTEST".into(),
             channel: "CTEST".into(),
+            design_channel: None,
             status_channel: None,
             user: "UTEST".into(),
             handle: "Owner".into(),

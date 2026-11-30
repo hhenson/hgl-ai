@@ -59,7 +59,7 @@ needed to keep server-side credentials from agents.
   use a separate OS user from seats because it runs PR code.
 - [Auto-land](install-profiles.md#auto-land-owner-setup): delegate merge authority
   to the lander, separate from agents.
-- [Console](install-profiles.md#console-hub-host), [Slack](install-profiles.md#slack-qa-and-status)
+- [Console](install-profiles.md#console-hub-host), [Slack](install-profiles.md#slack-qa-design-and-status)
   and [notifications](install-profiles.md#console-hub-host): add owner access,
   Q&A, hourly Slack status digests and ntfy or other notifications.
 
