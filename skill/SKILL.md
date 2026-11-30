@@ -168,8 +168,9 @@ with the exact head. Run local builds in the foreground. When resolving merge
 conflicts, keep the merge commit separate from other fixes. Answer `sendback`
 with new commits; never force-push reviewed history unless told.
 
-Before `ready`, answer each item by ID in the Ready body with `n/a` or what
-you ran:
+Before `ready`, answer each item from the turn's author checklist by ID in the
+Ready body with `n/a` or what you ran. For an interactive turn without a bridge
+prompt, use these items:
 - **PC-10 Restart:** stop between durable writes; restart and check each step finishes once.
 - **PC-11 Race:** run two turns or processes on one key; protect read, decide and write with one lock or revision check.
 - **PC-1 Stale head:** check verdicts, checks, labels and receipts against the exact current head and main when acting; test that an intervening push is refused.
