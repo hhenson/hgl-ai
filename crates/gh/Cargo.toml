@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+hgl-ai-usage.workspace = true
 hgl-ai-proto.workspace = true
 hgl-ai-config.workspace = true
 hgl-ai-bus.workspace = true

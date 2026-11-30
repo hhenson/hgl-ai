@@ -92,6 +92,8 @@ const PROBE: Duration = Duration::from_secs(20);
 mod codex;
 mod console;
 mod host;
+mod macos;
+pub use macos::record_bridge_sign_in;
 mod separation;
 
 pub use codex::*;
@@ -104,6 +106,13 @@ use separation::*;
 pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     let env = sys.env();
     let mut out = Vec::new();
+    let me = user_name(sys);
+    let managed_client = (env.os == crate::Os::MacOs
+        && me.is_some()
+        && macos::installing_owner(sys, Service::Bridge) == me)
+        .then(|| service::system_account(sys, Service::Bridge))
+        .flatten()
+        .map(|(user, _)| user);
     let cfg = match crate::load_config(sys, env) {
         Ok(Some(c)) => {
             out.push(Check::ok(
@@ -118,6 +127,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             out.push(Check::ok("owner timezone", c.owner.timezone.name()));
             Some(c)
         }
+        Ok(None) if managed_client.is_some() => None,
         Ok(None) => {
             out.push(Check::fail(
                 "config",
@@ -144,7 +154,9 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             )
         },
     );
-    let me = user_name(sys);
+    if env.os == crate::Os::MacOs {
+        out.extend(macos::checks(sys, cfg.as_ref(), me.as_deref()));
+    }
     let su = cfg
         .as_ref()
         .and_then(|c| server_user(sys, c, me.as_deref()));
@@ -154,6 +166,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         .as_ref()
         .and_then(|c| c.server_user.as_ref())
         .and_then(|s| s.client_user.clone())
+        .or(managed_client)
         .filter(|u| Some(u.as_str()) != me.as_deref());
     if let Some(u) = &client_user {
         // A service account may have no login shell: `env HOME=`, not `sudo -i` (nor
@@ -167,6 +180,10 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                  `sudo -u {u} env HOME={home} hgl-ai doctor`"
             ),
         ));
+    }
+
+    if cfg.is_none() && client_user.is_some() {
+        return out;
     }
 
     let no_seats = cfg.as_ref().is_some_and(|c| c.seats.is_empty());
@@ -535,31 +552,29 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     });
     let no_client = server_side || client_user.is_some() || no_seats;
     let path = client_path(sys);
-    let clis: Vec<(Runtime, std::path::PathBuf)> = if no_client {
-        Vec::new()
-    } else {
-        Runtime::ALL
-            .iter()
-            .filter_map(|&rt| sys.which_on(&path, rt.as_str()).map(|p| (rt, p)))
-            .collect()
-    };
-    for rt in Runtime::ALL.iter().copied().filter(|_| !no_client) {
+    let mut signed_in_codex = None;
+    for rt in Runtime::ALL
+        .iter()
+        .copied()
+        .filter(|&rt| !no_client && seat_uses(cfg.as_ref(), rt))
+    {
         let name = format!("cli {rt}");
-        let used = seat_uses(cfg.as_ref(), rt);
-        let Some((_, bin)) = clis.iter().find(|(r, _)| *r == rt) else {
-            out.push(if used {
-                Check::fail(name, "not on PATH; a seat uses it", format!("install {rt}"))
-            } else {
-                Check::new(name, Level::Warn, "not on PATH", None)
-            });
+        let Some(bin) = sys.which_on(&path, rt.as_str()) else {
+            out.push(Check::fail(
+                name,
+                "not on PATH; a seat uses it",
+                format!("install {rt}"),
+            ));
             continue;
         };
-        out.push(match signed_in(sys, rt, bin) {
-            Some(true) => Check::ok(name, format!("{} (signed in)", bin.display())),
-            Some(false) if used => {
-                Check::fail(name, "not signed in; a seat uses it", sign_in_fix(rt))
+        out.push(match signed_in(sys, rt, &bin) {
+            Some(true) => {
+                if rt == Runtime::Codex {
+                    signed_in_codex = Some(bin.clone());
+                }
+                Check::ok(name, format!("{} (signed in)", bin.display()))
             }
-            Some(false) => Check::warn(name, "not signed in", sign_in_fix(rt)),
+            Some(false) => Check::fail(name, "not signed in; a seat uses it", sign_in_fix(rt)),
             None => Check::new(
                 name,
                 Level::Warn,
@@ -623,33 +638,58 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         let system = |s: Service| system_units || (!client(s) && su.is_some());
         for (s, install) in svcs {
             let name = format!("service {}", s.short());
+            // launchctl print only knows loaded jobs. A daemon plist can still
+            // be installed when bootstrap failed, and leftover GUI plists can
+            // outlive migration.
+            if env.os == crate::Os::MacOs && client(s) {
+                let state = service::system_state(sys, s);
+                let account = service::system_account(sys, s);
+                let plist = service::system_unit_path(env.os, s);
+                if state != State::NotInstalled || account.is_some() || sys.exists(&plist) {
+                    let user = account.as_ref().map(|(user, _)| user.as_str());
+                    let expected = match s {
+                        Service::Builder => c.builder.user.as_deref(),
+                        _ => None,
+                    };
+                    out.push(if expected.is_some() && expected != user {
+                        Check::fail(
+                            name,
+                            "system service user differs from the configured account",
+                            "correct the LaunchDaemon UserName",
+                        )
+                    } else {
+                        let detail =
+                            user.map_or_else(|| "system".into(), |u| format!("system, user {u}"));
+                        match state {
+                            State::Running => Check::ok(name, format!("running ({detail})")),
+                            State::Stopped => Check::fail(
+                                name,
+                                format!("installed, not running ({detail})"),
+                                service::system_log_hint(env.os, s),
+                            ),
+                            State::NotInstalled => Check::fail(
+                                name,
+                                format!("installed, not loaded ({detail})"),
+                                format!(
+                                    "run `sudo launchctl bootstrap system {}`",
+                                    plist.display()
+                                ),
+                            ),
+                        }
+                    });
+                    if service::system_log_unsafe(sys, s).is_some() {
+                        out.push(Check::fail(
+                            format!("service {} log", s.short()),
+                            "daemon log is outside the root-owned log directory",
+                            "rerun the macOS client installer as the owner",
+                        ));
+                    }
+                    continue;
+                }
+            }
             if s == Service::Builder
                 && let Some(user) = c.builder.user.as_deref()
             {
-                if env.os == crate::Os::MacOs {
-                    let state = service::system_state(sys, s);
-                    if state != State::NotInstalled {
-                        let account = service::system_account(sys, s);
-                        out.push(
-                            if account.as_ref().is_none_or(|(actual, _)| actual != user) {
-                                Check::fail(
-                                    name,
-                                    format!("system service user does not match {user}"),
-                                    "correct the LaunchDaemon UserName",
-                                )
-                            } else if state == State::Running {
-                                Check::ok(name, format!("running (system, user {user})"))
-                            } else {
-                                Check::fail(
-                                    name,
-                                    format!("not running (system, user {user})"),
-                                    format!("check the builder service as {user}"),
-                                )
-                            },
-                        );
-                        continue;
-                    }
-                }
                 // Query the system manager once, including its configured service user.
                 let result = match env.os {
                     crate::Os::Linux => sys
@@ -744,6 +784,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             let use_system = system(s)
                 || (s == Service::Builder
                     && c.builder.user.is_none()
+                    && env.os == crate::Os::Linux
                     && local == State::NotInstalled
                     && service::system_state(sys, s) != State::NotInstalled);
             let st = if use_system {
@@ -865,16 +906,11 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 ),
             }
         });
-        if !no_client
-            && sys.exists(&wr)
-            && let Some((_, bin)) = clis.iter().find(|(r, _)| *r == Runtime::Codex)
+        if sys.exists(&wr)
+            && let Some(bin) = &signed_in_codex
+            && sys.env().probe_credentials.present(Runtime::Codex)
         {
-            out.extend(codex_checks(
-                sys,
-                bin,
-                &wr,
-                seat_uses(Some(c), Runtime::Codex),
-            ));
+            out.extend(codex_checks(sys, bin, &wr));
         }
     }
 
@@ -952,7 +988,16 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         out.push(Check::fail("gh", "not on PATH", "install gh"));
         return out;
     };
-    let auth = Cmd::new(gh.display().to_string())
+    if gh_token.is_none() && (token_file.is_some() || !env.probe_credentials.github()) {
+        out.push(Check::fail(
+            "gh",
+            "not signed in",
+            "configure the fleet bot credential",
+        ));
+        return out;
+    }
+    let auth = Cmd::unattended(gh.display().to_string())
+        .env("GH_PROMPT_DISABLED", "1")
         .args(["auth", "status"])
         .timeout(PROBE);
     let auth = match &gh_token {
@@ -1051,7 +1096,7 @@ fn github_tier_labels(sys: &dyn System, gh: &Path, owner: &str, token: String) -
         return Check::fail(NAME, "invalid GitHub owner", "correct [github] owner");
     }
     let repo = format!("repos/{owner}/hgl-ai");
-    let api = Cmd::new(gh.display().to_string())
+    let api = Cmd::unattended(gh.display().to_string())
         .args(["api", "--hostname", "github.com"])
         .env("GH_TOKEN", token)
         .env("GH_DEBUG", "")
@@ -1285,9 +1330,27 @@ mod tests {
             f.tool(t);
         }
         let home = f.env.home.clone();
+        f.write(
+            &home.join(".codex/auth.json"),
+            br#"{"tokens":{"access_token":"fixture"}}"#,
+            0o600,
+        )
+        .unwrap();
+        f.write(
+            &home.join(".claude/.credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"fixture"}}"#,
+            0o600,
+        )
+        .unwrap();
+        f.write(
+            &home.join(".config/gh/hosts.yml"),
+            b"github.com:\n    oauth_token: fixture\n",
+            0o600,
+        )
+        .unwrap();
         let mut cfg = Config::new("build-1");
         cfg.seats = toml::from_str::<Config>(
-            "host = \"x\"\n[[seat]]\nname = \"w1\"\nrole = \"implementor\"\nruntime = \"codex\"\ntier = \"frontier\"\n",
+            "host = \"x\"\n[[seat]]\nname = \"w1\"\nrole = \"implementor\"\nruntime = \"codex\"\ntier = \"frontier\"\nfallback = [{runtime=\"claude\", tier=\"frontier\"}]\n",
         )
         .unwrap()
         .seats;
@@ -1551,6 +1614,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn macos_bridge_reports_running_or_unloaded_daemon_over_old_login_plist() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = healthy(d.path());
+        f.env.os = Os::MacOs;
+        let svc = Service::Bridge;
+        f.write(&service::unit_path(&f.env, svc), b"old agent", 0o644)
+            .unwrap();
+        for (loaded, level, detail) in [
+            (true, Level::Ok, "running (system, user agents)"),
+            (
+                false,
+                Level::Fail,
+                "installed, not loaded (system, user agents)",
+            ),
+        ] {
+            let home = d.path().join("owner");
+            f.on(move |cmd| {
+                let args: Vec<_> = cmd.args.iter().map(String::as_str).collect();
+                match (cmd.program.as_str(), args.as_slice()) {
+                    ("stat", ["-f", "%u", "/dev/console"]) => Output::success("501"),
+                    ("id", ["-un", "501"]) => Output::success("owner"),
+                    ("id", ["-u", "owner"]) => Output::success("501"),
+                    ("dscl", [".", "-read", record, "NFSHomeDirectory"])
+                        if *record == crate::sys::fake::dscl_user("owner") =>
+                    {
+                        Output::success(format!("NFSHomeDirectory: {}", home.display()))
+                    }
+                    ("stat", ["-f", "%Lp", path]) if Path::new(path) == home => {
+                        Output::success("755")
+                    }
+                    ("id", ["-un"]) => Output::success("agents"),
+                    ("plutil", ["-extract", "UserName", .., p])
+                        if p.ends_with("hgl-ai.bridge.plist") =>
+                    {
+                        Output::success("agents")
+                    }
+                    ("launchctl", ["print", t])
+                        if *t == format!("system/{}", svc.label()) && loaded =>
+                    {
+                        Output::success("state = running")
+                    }
+                    _ => Output::failure(113, ""),
+                }
+            });
+            let checks = run(&f, &FakeHub::up()).await;
+            let bridge = check(&checks, "service bridge").unwrap();
+            assert_eq!(bridge.level, level);
+            assert_eq!(bridge.detail, detail);
+            let home = check(&checks, "home permissions").unwrap();
+            assert!(home.detail.contains("755"));
+            assert!(home.fix.as_deref().unwrap().contains("chmod 700"));
+        }
+    }
+
+    #[tokio::test]
     async fn macos_configured_builder_checks_system_daemon_and_user() {
         let d = tempfile::tempdir().unwrap();
         let f = Fake::new(d.path(), Os::MacOs);
@@ -1572,7 +1690,7 @@ mod tests {
                         Output::success(format!("state = {state}\n"))
                     }
                     ("launchctl", ["print", target]) if target.starts_with("gui/") => {
-                        panic!("system daemon was shadowed by user agent")
+                        Output::failure(113, "no login job")
                     }
                     ("plutil", ["-extract", "UserName", ..]) => Output::success(user),
                     _ => Output::failure(1, "not found"),
@@ -1697,6 +1815,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn doctor_skips_unassigned_runtimes_and_never_starts_a_cli_without_a_credential() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        // agy is installed but unassigned. The other runtimes have stale
+        // metadata from an earlier sign-in, including an inactive gh account.
+        f.tool("agy");
+        f.write(
+            &f.env.home.join(".codex/auth.json"),
+            br#"{"tokens":{"account_id":"old"}}"#,
+            0o600,
+        )
+        .unwrap();
+        f.write(&f.env.home.join(".claude/.credentials.json"), b"{}", 0o600)
+            .unwrap();
+        f.write(
+            &f.env.home.join(".config/gh/hosts.yml"),
+            b"github.com:\n  user: fleet\n  users:\n    other:\n      oauth_token: old\n",
+            0o600,
+        )
+        .unwrap();
+        let checks = run(&f, &FakeHub::up()).await;
+        for name in ["cli claude", "cli codex", "gh"] {
+            let check = check(&checks, name).unwrap();
+            assert_eq!(check.level, Level::Fail);
+            assert!(check.detail.contains("not signed in"));
+        }
+        assert!(check(&checks, "cli agy").is_none());
+        assert!(!f.cmds.borrow().iter().any(|(_, c)| matches!(
+            c.program.as_str(),
+            "/usr/bin/agy" | "/usr/bin/claude" | "/usr/bin/codex" | "/usr/bin/gh"
+        )));
+    }
+
+    #[tokio::test]
     async fn all_good() {
         let d = tempfile::tempdir().unwrap();
         let f = healthy(d.path());
@@ -1714,10 +1866,21 @@ mod tests {
             .collect();
         assert!(bad.is_empty(), "{bad:?}");
         assert!(!any_fail(&cs));
-        assert_eq!(
-            levels(&cs).iter().find(|(n, _)| n == "cli agy").unwrap().1,
-            Level::Warn
-        );
+        assert!(check(&cs, "cli agy").is_none());
+        for (_, cmd) in f.cmds.borrow().iter().filter(|(_, c)| {
+            matches!(
+                c.program.as_str(),
+                "/usr/bin/codex" | "/usr/bin/claude" | "/usr/bin/gh"
+            )
+        }) {
+            for name in ["BROWSER", "GH_BROWSER"] {
+                assert!(
+                    cmd.env
+                        .iter()
+                        .any(|(k, v)| k == name && v == "/usr/bin/false")
+                );
+            }
+        }
         assert!(
             cs.iter()
                 .any(|c| c.name == "work_root" && c.detail.contains("536 GB free"))
@@ -2933,8 +3096,8 @@ mod tests {
         assert_eq!(get("hub").fix.as_deref(), Some("`hgl-ai init`"));
         assert_eq!(
             get("cli claude").level,
-            Level::Warn,
-            "not signed in, no seat uses it"
+            Level::Fail,
+            "not signed in, a fallback uses it"
         );
         assert_eq!(
             get("cli codex").level,
@@ -2954,15 +3117,13 @@ mod tests {
         assert_eq!(get("lingering").level, Level::Warn);
         assert_eq!(get("work_root").level, Level::Fail, "10 GB is below 200");
         assert_eq!(get("gh").level, Level::Fail);
-        assert_eq!(get("codex profile").level, Level::Fail);
-        assert!(get("codex profile").detail.contains("read-only"));
-        assert_eq!(get("codex config").level, Level::Fail);
-        assert!(get("codex config").detail.contains("'--strict-config'"));
+        assert!(check(&cs, "codex profile").is_none());
+        assert!(check(&cs, "codex config").is_none());
         assert!(any_fail(&cs));
     }
 
     /// The CLI runs the sandbox but ignores the profile (read-only), and `config.toml`
-    /// has a field this CLI does not know: both fail for a seat's runtime, warn otherwise.
+    /// has a field this CLI does not know: both fail for a seat's runtime.
     #[test]
     fn codex_profile_ignored_or_config_rejected() {
         let d = tempfile::tempdir().unwrap();
@@ -2977,7 +3138,7 @@ mod tests {
                  field `not_a_field`\n  |\n2 | not_a_field = 1",
             ),
         });
-        let cs = codex_checks(&f, Path::new("/usr/bin/codex"), &work, true);
+        let cs = codex_checks(&f, Path::new("/usr/bin/codex"), &work);
         assert_eq!(
             levels(&cs),
             [
@@ -2999,9 +3160,6 @@ mod tests {
             "{strict:?}"
         );
         assert_eq!(strict.last().map(String::as_str), Some("-"));
-        drop(q);
-        let cs = codex_checks(&f, Path::new("/usr/bin/codex"), &work, false);
-        assert!(cs.iter().all(|c| c.level == Level::Warn), "{cs:?}");
     }
 
     #[tokio::test]

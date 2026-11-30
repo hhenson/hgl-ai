@@ -5,10 +5,9 @@ async fn quota_refusal_naks_fails_over_and_tells_the_controller() {
     let mut h = harness();
     h.cfg.seats[0].fallback[0].effort = Some("low".into());
     let home = h.opts.usage_sources.codex_home.as_ref().unwrap();
-    std::fs::create_dir(home).unwrap();
     std::fs::write(
         home.join("auth.json"),
-        r#"{"tokens":{"account_id":"codex-account"}}"#,
+        r#"{"tokens":{"account_id":"codex-account","access_token":"fixture"}}"#,
     )
     .unwrap();
     h.script(
@@ -105,13 +104,21 @@ async fn usage_runs_periodically_and_only_for_the_finished_turns_runtime() {
         "applyAuthResult: email=example@example.test\n",
     )
     .unwrap();
-    let probe = &usage_sources.agy;
-    std::fs::write(probe, "#!/bin/sh\nprintf 'Gemini Models\\tFive Hour Limit Remaining\\t80%%\\t1970-01-01T00:00:00Z\\n'\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    h.script(
+        "agy-usage",
+        &format!(
+            "cat <<'JSON'\n{}JSON",
+            include_str!("../../../usage/fixtures/agy-usage.json")
+        ),
+    );
+    h.script("claude-usage", "exit 1");
     let (tx, j) = h.start(&["w1"]);
     eventually("two periodic agy probes", || h.bus.usage().len() >= 2).await;
     stop(tx, j).await;
+    assert!(
+        h.calls("claude-usage").is_empty(),
+        "only the unserved r1 uses Claude"
+    );
 
     // With the next tick far off, a Codex turn adds only a Codex observation.
     h.opts.usage_every = Duration::from_secs(900);
@@ -119,7 +126,7 @@ async fn usage_runs_periodically_and_only_for_the_finished_turns_runtime() {
     std::fs::create_dir_all(home.join("sessions")).unwrap();
     std::fs::write(
         home.join("auth.json"),
-        r#"{"tokens":{"account_id":"codex-account"}}"#,
+        r#"{"tokens":{"account_id":"codex-account","access_token":"fixture"}}"#,
     )
     .unwrap();
     h.script(
@@ -673,10 +680,13 @@ async fn handover_stops_periodic_probes_and_returns_quota_work_without_failover(
         "applyAuthResult: email=example@example.test\n",
     )
     .unwrap();
-    let probe = &h.opts.usage_sources.agy;
-    std::fs::write(probe, "#!/bin/sh\nprintf 'Gemini Models\\tFive Hour Limit Remaining\\t80%%\\t1970-01-01T00:00:00Z\\n'\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    h.script(
+        "agy-usage",
+        &format!(
+            "cat <<'JSON'\n{}JSON",
+            include_str!("../../../usage/fixtures/agy-usage.json")
+        ),
+    );
     let release = h.root.join("release");
     h.script(
         "codex",

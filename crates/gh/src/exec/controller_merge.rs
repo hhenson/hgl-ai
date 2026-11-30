@@ -151,21 +151,24 @@ async fn send(
     token: &str,
 ) -> Result<Output> {
     let failed = || crate::invalid("could not complete the controller merge request");
-    let mut child = tokio::process::Command::new(&gh.program)
-        .args(request.args(write))
-        .args(["--hostname", "github.com"])
-        .env_clear()
-        .current_dir("/")
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("GH_CONFIG_DIR", "/etc/hgl-ai/gh-empty")
-        .env("GH_TOKEN", token)
-        .env("GH_PROMPT_DISABLED", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| failed())?;
+    let mut child = tokio::process::Command::from(
+        hgl_ai_usage::unattended::command(&gh.program).map_err(|_| failed())?,
+    )
+    .args(request.args(write))
+    .args(["--hostname", "github.com"])
+    .env_clear()
+    .envs(hgl_ai_usage::unattended::ENV.iter().copied())
+    .current_dir("/")
+    .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+    .env("GH_CONFIG_DIR", "/etc/hgl-ai/gh-empty")
+    .env("GH_TOKEN", token)
+    .env("GH_PROMPT_DISABLED", "1")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true)
+    .spawn()
+    .map_err(|_| failed())?;
 
     // A closed pipe or timeout can follow an accepted PUT. Leave the intent for
     // read-back on retry. Never report the child environment or its raw diagnostics.

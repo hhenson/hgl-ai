@@ -344,7 +344,7 @@ A model's family comes from the `[models.<family>]` table that names it; an
     tmp/        TMPDIR
     task.json   seat, repo, issue, head, branch, created, session ids, seq of the note that made it,
                 families of the turns that ran (implementor trees)
-    turn.lock   flock held for a turn; the agent's stdin, holding the turn's input
+    turn.lock   flock held for a turn; inherited by the agent while it reads the prompt from a pipe
     log/        the last turns' stdout and stderr
     prompts/    the last turns' prompts, <UTC>-<runtime>.md beside their logs
   clones/<repo>/  one bare-ish clone per repository and host, shared by seats

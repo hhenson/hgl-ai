@@ -974,7 +974,9 @@ impl<B: BusApi> Bridge<B> {
         let before = if added_author { clean_head(&cwd) } else { None };
         // Running from here: the task is valid, its tree ready and its lock ours (hgl-ai#173).
         let _running = crate::TurnMark::new(&job.seat, &job.target, &self.beat_now);
-        let run = proc::run(
+        let run = proc::run_agent(
+            r.runtime,
+            &self.opts.usage_sources.credentials,
             &spec,
             limits,
             job.stop.clone(),

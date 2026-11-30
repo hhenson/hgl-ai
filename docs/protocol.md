@@ -676,7 +676,7 @@ A builder writes `HGL_HOSTS/builder.<label>` with the same heartbeat and TTL
 
 The bridge requests background collection after a turn for its runtime, coalescing pending
 requests and waiting at least one minute after each collection. With no turn it collects
-again 15 minutes after the last run. Quota events are published independently and drained
+again 15 minutes after the last run, only for primary and fallback runtimes of the seats it serves. Quota events are published independently and drained
 on shutdown. `hgl-ai usage collect` also runs it by hand. The collector reads each
 selected CLI of the host's agent user, by slash command or file, never a model prompt:
 
@@ -684,7 +684,7 @@ selected CLI of the host's agent user, by slash command or file, never a model p
 | --- | --- | --- |
 | `claude` | `claude -p "/usage"`: `Current week\|session (<scope>): N% used · resets <time> (<zone>)` lines; the breakdown after them is ignored | `orgId/email` of `claude auth status` |
 | `codex` | the newest `rate_limits` (by event time) over the recently written `~/.codex/sessions/**/rollout-*.jsonl` whose `session_meta` is of the account; a rollout is read from its tail | `tokens.account_id` of `~/.codex/auth.json` |
-| `agy` | `agy -p "/usage"`: `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started | the `applyAuthResult: email=` line of its newest log |
+| `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started | the `applyAuthResult: email=` line of its newest log |
 
 - **PROTO-23 — One record per login.** `HGL_USAGE/<runtime>.<account>`, where
   `<account>` is the first 12 hex digits of the SHA-256 of the account id. No id, email
