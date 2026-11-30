@@ -48,18 +48,46 @@ fn on_pr(mut note: Note, head: &str) -> Note {
     note
 }
 
+fn pr_at(settings: &crate::Settings, head: &str, main: &str) -> String {
+    let mut pr = crate::testutil::tiered_pr(settings, head, main, &[]);
+    for side in ["base", "head"] {
+        pr[side]["repo"]["full_name"] = settings.full("alpha").into();
+    }
+    pr.to_string()
+}
+
+fn tier_reads(
+    gh: FakeGh,
+    settings: &crate::Settings,
+    head: &str,
+    main: &str,
+    path: &str,
+    labels: &[&str],
+) -> FakeGh {
+    gh.on(
+        &format!("compare/{main}...{head}?per_page=1"),
+        &json!({"files": [{"filename": path, "status":"modified","additions":1,"deletions":0}]}).to_string(),
+    )
+    .on("closingIssuesReferences", &json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}).to_string())
+    .on("/events?per_page=100", "[]")
+    .on("issues/980", &json!({"number":980,"labels":labels.iter().map(|name| json!({"name":name})).collect::<Vec<_>>(),"repository_url":format!("https://api.github.com/repos/{}",settings.full("alpha"))}).to_string())
+}
+
 #[tokio::test]
 async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_restart() {
     let Some(hub) = hub() else { return };
     let bus = self::bus(&hub).await;
     let mut settings = settings();
     settings.repos = vec!["alpha".into()];
-    settings.gates.entry("alpha".into()).or_default().train = true;
+    let gate = settings.gates.entry("alpha".into()).or_default();
+    gate.train = true;
+    gate.tier3_paths = Some(vec!["sensitive/".into()]);
     let reviewer = Seat::new("r1").unwrap();
     settings.review_pools.insert(
         "alpha".into(),
         hgl_ai_config::ReviewPool {
             seats: vec![reviewer.clone()],
+            tier3: Some(vec![Seat::new("r2").unwrap()]),
             ..Default::default()
         },
     );
@@ -168,8 +196,20 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
     );
     let stale_main = "2".repeat(40);
     let stale_seq = bus.send(&ready("w1", &stale_main)).await.unwrap().seq;
+    let lock = LandLock::acquire(&bus, "alpha", "concurrent landing", Duration::ZERO)
+        .await
+        .unwrap();
+    let waiting = crate::routing::round(
+        &gh(&stale_main, &previous),
+        &settings,
+        &bus,
+        &infos(&stale_main),
+    )
+    .await;
+    assert!(matches!(waiting, Err(Error::Locked(_))));
+    let pending = bus.state_get("coord.routing").await.unwrap().unwrap().value;
+    lock.release().await;
     let moved_main = FakeGh::default()
-        .once("git/ref/heads/main", &main_ref)
         .on(
             "git/ref/heads/main",
             &json!({"object": {"sha": stale_main}}).to_string(),
@@ -178,13 +218,25 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
             "pulls/7",
             &fixture("pr-open.json").replace(HEAD, &stale_main),
         );
-    let moved_main = commit(moved_main, &stale_main, &previous, &main);
     crate::routing::round(&moved_main, &settings, &bus, &infos(&stale_main))
         .await
         .unwrap();
     assert_eq!(
         bus.routing_last(stale_seq).await.unwrap().unwrap().rule,
-        "ready-merge-only-stale"
+        "ready-merge-only-forward"
+    );
+    bus.state_put("coord.routing", &pending).await.unwrap();
+    crate::routing::round(&FakeGh::default(), &settings, &bus, &infos(&stale_main))
+        .await
+        .unwrap();
+    let forwarded = bus.read_page(controller, stale_seq, 20).await.unwrap().0;
+    assert_eq!(
+        forwarded
+            .iter()
+            .filter(|item| item.note.kind == Kind::Ready
+                && item.note.head.as_deref() == Some(&stale_main))
+            .count(),
+        1
     );
     let untrusted = "5".repeat(40);
     let untrusted_seq = bus.send(&ready("w1", &untrusted)).await.unwrap().seq;
@@ -199,13 +251,52 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
         .unwrap();
     assert_eq!(
         bus.routing_last(untrusted_seq).await.unwrap().unwrap().rule,
-        "ready-merge-only-stale"
+        "ready-merge-only-forward"
     );
+    for (sha, path, labels, rule) in [
+        (
+            "6",
+            "sensitive/changed.rs",
+            &[][..],
+            "ready-merge-only-forward",
+        ),
+        ("7", "src/changed.rs", &["risk-high"][..], "ready-risk-high"),
+    ] {
+        let head = sha.repeat(40);
+        let seq = bus.send(&ready("w1", &head)).await.unwrap().seq;
+        let github = gh(&head, &previous)
+            .on("pulls/7", &pr_at(&settings, &head, &main))
+            .on(
+                "issues/7/comments",
+                &mirror(&head, &settings.note_authors[0]),
+            );
+        let github = tier_reads(github, &settings, &head, &main, path, labels);
+        crate::routing::round(&github, &settings, &bus, &infos(&head))
+            .await
+            .unwrap();
+        assert_eq!(bus.routing_last(seq).await.unwrap().unwrap().rule, rule);
+        assert!(
+            bus.read_page(controller, seq, 20)
+                .await
+                .unwrap()
+                .0
+                .iter()
+                .any(|item| item.note.kind == Kind::Ready
+                    && item.note.head.as_deref() == Some(&head))
+        );
+        assert!(
+            bus.read_page(prior_reviewer, seq, 20)
+                .await
+                .unwrap()
+                .0
+                .is_empty()
+        );
+    }
     assert!(bus.state_keys("botreq.").await.unwrap().is_empty());
 
     let head = "1".repeat(40);
     let seq = bus.send(&ready("w1", &head)).await.unwrap().seq;
-    let live_pr = fixture("pr-open.json").replace(HEAD, &head);
+    let live_pr = pr_at(&settings, &head, &main);
     let ended = gh(&head, &previous).fail("pulls/7", "gh: read interrupted (HTTP 502)");
     let current_infos = infos(&head);
     assert!(
@@ -218,19 +309,15 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
     assert!(bus.routing_last(seq).await.unwrap().is_none());
 
     let midway = gh(&head, &previous)
-        .once("pulls/7", &live_pr)
-        .fail("pulls/7", "gh: read interrupted (HTTP 502)")
-        .on(
-            "issues/7/comments",
-            &mirror(&head, &settings.note_authors[0]),
-        );
+        .on("pulls/7", &live_pr)
+        .fail("issues/7/comments", "gh: read interrupted (HTTP 502)");
     assert!(
         crate::routing::round(&midway, &settings, &bus, &current_infos)
             .await
             .is_err()
     );
-    let queued_event = bus.routing_last(seq).await.unwrap().unwrap();
-    assert_eq!(bus.state_keys("botreq.").await.unwrap().len(), 1);
+    assert!(bus.routing_last(seq).await.unwrap().is_none());
+    assert!(bus.state_keys("botreq.").await.unwrap().is_empty());
     assert!(
         bus.read_page(prior_reviewer, seq, 20)
             .await
@@ -244,12 +331,14 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
         "issues/7/comments",
         &mirror(&head, &settings.note_authors[0]),
     );
+    let github = tier_reads(github, &settings, &head, &main, "src/changed.rs", &[]);
     let (first, second) = tokio::join!(
         crate::routing::round(&github, &settings, &bus, &current_infos),
         crate::routing::round(&github, &settings, &restarted, &current_infos)
     );
     first.unwrap();
     second.unwrap();
+    let queued_event = restarted.routing_last(seq).await.unwrap().unwrap();
     // Lose the cursor once more, after the effect was acknowledged.
     restarted
         .state_put("coord.routing", &planned)
@@ -284,7 +373,7 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
             .contains(&head)
     );
 
-    // The exact requested predecessor is also valid when it is still stacked.
+    // An exact predecessor that landed may still be present in the train snapshot.
     let predecessor = "3".repeat(40);
     let author_merge = "4".repeat(40);
     let lock = LandLock::acquire(&bus, "alpha", "test train", Duration::ZERO)
@@ -316,19 +405,28 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
     lock.release().await;
     let github = FakeGh::default()
         .on("git/ref/heads/main", &main_ref)
-        .on(
-            "pulls/7",
-            &fixture("pr-open.json").replace(HEAD, &author_merge),
-        )
+        .on("pulls/7", &pr_at(&settings, &author_merge, &main))
         .on(
             "pulls/8",
-            &fixture("pr-open.json")
+            &fixture("pr-merged.json")
                 .replace(HEAD, &predecessor)
                 .replace("\"number\": 7", "\"number\": 8"),
+        )
+        .on(
+            &format!("compare/{predecessor}...{main}"),
+            r#"{"status":"ahead"}"#,
         );
     let github = commit(github, &author_merge, &previous, &predecessor).on(
         "issues/7/comments",
         &mirror(&author_merge, &settings.note_authors[0]),
+    );
+    let github = tier_reads(
+        github,
+        &settings,
+        &author_merge,
+        &main,
+        "src/changed.rs",
+        &[],
     );
     let seq = bus.send(&ready("w1", &author_merge)).await.unwrap().seq;
     crate::routing::round(&github, &settings, &bus, &infos(&author_merge))

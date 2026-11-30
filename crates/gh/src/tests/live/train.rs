@@ -764,6 +764,112 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
 }
 
 struct AllowMerge;
+
+#[tokio::test]
+async fn sendback_refuses_a_retargeted_predecessor_before_recording_or_posting() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let main = "a".repeat(40);
+    let ahead = "b".repeat(40);
+    let branch = "codex/980-format-patterns";
+    let pr = fixture("pr-open.json");
+    let preceding = pr
+        .replace(HEAD, &ahead)
+        .replace("\"number\": 7", "\"number\": 8");
+    let moved = preceding.replace("\"ref\": \"main\"", "\"ref\": \"other\"");
+    assert_ne!(moved, preceding);
+    let gh = FakeGh::default()
+        .once("pulls/8", &preceding)
+        .on("pulls/8", &moved)
+        .on("pulls/7", &pr)
+        .on(
+            "git/ref/heads/main",
+            &serde_json::json!({"object":{"sha":main}}).to_string(),
+        )
+        .on("issues/7/comments?", "[]");
+    let lock = LandLock::acquire(&b, "alpha", "test sendback", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&b, "alpha").await.unwrap();
+    for (pr, head) in [(8, ahead.as_str()), (7, HEAD)] {
+        snapshot.train.cars.push(train::Car {
+            pr,
+            own: head.into(),
+            head: head.into(),
+            ready_at: "20261129T000000Z".into(),
+            ahead: None,
+            merge: None,
+            asked: None,
+            asked_at: None,
+            review_asked: None,
+            rebuild: false,
+            unproven: false,
+            tool_merges: vec![],
+        });
+    }
+    let author = Seat::new("w1").unwrap();
+    let mut note = Note::new(
+        s.coord_seat.clone(),
+        author.clone(),
+        Kind::Sendback,
+        format!(
+            "[{}] Sent back: alpha#7 at {HEAD} merge {ahead}",
+            s.coord_seat
+        ),
+    );
+    note.repo = Some("alpha".into());
+    note.issue = 980;
+    note.head = Some(HEAD.into());
+    note.branch = Some(branch.into());
+    snapshot.train.pending = Some(train::Pending {
+        op: train::Operation::Sendback,
+        pr: 7,
+        from: HEAD.into(),
+        to: ahead.clone(),
+        notes: vec![note],
+        result: Some(main),
+        tree: None,
+        at: None,
+        refused: false,
+    });
+    train::write(&b, "alpha", &lock, &mut snapshot)
+        .await
+        .unwrap();
+    let error = train::sendback(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snapshot,
+        1,
+        &ahead,
+        &AllowMerge,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "train heads changed after gate");
+    assert!(snapshot.train.pending.is_some());
+    assert!(gh.calls().iter().all(|call| !call.contains("-X POST")));
+    assert!(
+        b.history(
+            hgl_ai_proto::STREAM_ROUTING,
+            "hgl.routing.event.alpha.7",
+            chrono::DateTime::UNIX_EPOCH,
+            10
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    train::resume(&gh, &s, &b, "alpha", &lock, &mut snapshot, "unused")
+        .await
+        .unwrap();
+    assert!(snapshot.train.pending.is_none());
+    assert!(b.read_page(&[author], 1, 20).await.unwrap().0.is_empty());
+    lock.release().await;
+}
 impl train::Inspect for AllowMerge {
     async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
         Ok(train::CarGate::Ready)

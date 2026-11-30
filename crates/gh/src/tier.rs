@@ -568,20 +568,22 @@ pub(crate) async fn for_routing<G: exec::Gh>(
     ready: &PrInfo,
     task: u64,
 ) -> Result<Option<Assessment>> {
+    let main = crate::gate::main_head(gh, s, &ready.row.repo).await?;
+    for_routing_at(gh, s, ready, task, &main).await
+}
+
+pub(crate) async fn for_routing_at<G: exec::Gh>(
+    gh: &G,
+    s: &Settings,
+    ready: &PrInfo,
+    task: u64,
+    main: &str,
+) -> Result<Option<Assessment>> {
     let repo = &ready.row.repo;
     let number = ready.row.number;
     let full = s.full(repo);
-    let main = crate::gate::main_head(gh, s, repo).await?;
-    let Some((mut assessment, assessed, _)) = assess(
-        gh,
-        s,
-        repo,
-        number,
-        &ready.row.head,
-        Some(&main),
-        Some(task),
-    )
-    .await?
+    let Some((mut assessment, assessed, _)) =
+        assess(gh, s, repo, number, &ready.row.head, Some(main), Some(task)).await?
     else {
         return Ok(None);
     };

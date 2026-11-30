@@ -620,14 +620,23 @@ pub(crate) async fn requested_merge_base(
     }
     if let Some(index) = index.checked_sub(1) {
         let previous = &train.cars[index];
-        return Ok(previous.head == base
-            && predecessor_head(gh, settings, repo, previous)
-                .await
-                .map_err(crate::redacted_gh_error(
-                    "checking the requested train predecessor",
-                ))?
-                .as_deref()
-                == Some(base));
+        if previous.head != base {
+            return Ok(false);
+        }
+        let current = crate::gate::fetch_pr(gh, settings, repo, previous.pr)
+            .await
+            .map_err(crate::redacted_gh_error(
+                "checking the requested train predecessor",
+            ))?;
+        if current.head != base || current.draft || current.base != "main" {
+            return Ok(false);
+        }
+        if current.state == "open" && !current.merged {
+            return Ok(true);
+        }
+        if !current.merged {
+            return Ok(false);
+        }
     }
     let comparison = crate::exec::get(
         gh,
@@ -1239,6 +1248,15 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
         .pending
         .as_ref()
         .expect("intent was recorded");
+    let prior = index.checked_sub(1).map(|i| &snapshot.train.cars[i]);
+    let current_target = |pr: &crate::gate::Pr| {
+        pr.head == car.head
+            && pr.state == "open"
+            && !pr.merged
+            && !pr.draft
+            && pr.base == "main"
+            && pending.sendback_branch_is_current(pr, &full_repo)
+    };
     let body = &pending.notes[0].body;
     let id = sendback_id(repo, car.pr, &car.head, ahead);
     let has_comment = |comments: &[bot::Comment]| {
@@ -1260,24 +1278,18 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
         .collect::<Vec<_>>();
     let exists = has_comment(&comments);
     if !exists {
+        let gate_main = gate::main_head(gh, settings, repo).await?;
         let current = gate::fetch_pr(gh, settings, repo, car.pr).await?;
-        let current_ahead = if index == 0 {
-            gate::main_head(gh, settings, repo).await?
-        } else {
-            gate::fetch_pr(gh, settings, repo, snapshot.train.cars[index - 1].pr)
+        if !current_target(&current)
+            || proposed_main(gh, settings, repo, prior, &gate_main)
                 .await?
-                .head
-        };
-        if current.head != car.head
-            || current.state != "open"
-            || current.draft
-            || current_ahead != ahead
+                .as_deref()
+                != Some(ahead)
         {
             return Err(Error::Invalid(
                 "train head changed before sendback comment".into(),
             ));
         }
-        let gate_main = gate::main_head(gh, settings, repo).await?;
         if pending
             .result
             .as_ref()
@@ -1287,6 +1299,17 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
         }
         if !inspector.inspect(&car, ahead).await?.can_sendback() {
             return Err(Error::Invalid("train gate changed before sendback".into()));
+        }
+        let final_pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
+        if !current_target(&final_pr)
+            || !position_is_current(gh, settings, repo, prior, &gate_main, ahead).await?
+        {
+            return Err(Error::Invalid("train heads changed after gate".into()));
+        }
+        if hold_now(bus).await?.is_some() {
+            return Err(Error::Locked(
+                "train deferred while GitHub is on hold".into(),
+            ));
         }
         if coordinator {
             crate::routing::events::record_train(
@@ -1300,29 +1323,6 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
                 false,
             )
             .await?;
-        }
-        let final_pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
-        let final_ahead = if index == 0 {
-            gate::main_head(gh, settings, repo).await?
-        } else {
-            gate::fetch_pr(gh, settings, repo, snapshot.train.cars[index - 1].pr)
-                .await?
-                .head
-        };
-        if final_pr.head != car.head
-            || final_pr.state != "open"
-            || final_pr.draft
-            || final_pr.base != "main"
-            || !pending.sendback_branch_is_current(&final_pr, &full_repo)
-            || final_ahead != ahead
-            || gate::main_head(gh, settings, repo).await? != gate_main
-        {
-            return Err(Error::Invalid("train heads changed after gate".into()));
-        }
-        if hold_now(bus).await?.is_some() {
-            return Err(Error::Locked(
-                "train deferred while GitHub is on hold".into(),
-            ));
         }
         lock.confirm("train sendback comment").await?;
         exec::write(
@@ -1343,6 +1343,22 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
             ));
         }
     }
+    let current = gate::fetch_pr(gh, settings, repo, car.pr).await?;
+    let position_matches = current_target(&current)
+        && match &pending.result {
+            Some(main) => position_is_current(gh, settings, repo, prior, main, ahead).await?,
+            None => {
+                let main = gate::main_head(gh, settings, repo).await?;
+                proposed_main(gh, settings, repo, prior, &main)
+                    .await?
+                    .as_deref()
+                    == Some(ahead)
+            }
+        };
+    if !position_matches {
+        snapshot.train.pending = None;
+        return write(bus, repo, lock, snapshot).await;
+    }
     if coordinator && exists {
         crate::routing::events::record_train(
             bus,
@@ -1355,20 +1371,6 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
             false,
         )
         .await?;
-    }
-    if let Some(main) = &pending.result {
-        let current = gate::fetch_pr(gh, settings, repo, car.pr).await?;
-        let prior = index.checked_sub(1).map(|i| &snapshot.train.cars[i]);
-        if current.head != car.head
-            || current.state != "open"
-            || current.draft
-            || current.base != "main"
-            || !pending.sendback_branch_is_current(&current, &full_repo)
-            || !position_is_current(gh, settings, repo, prior, main, ahead).await?
-        {
-            snapshot.train.pending = None;
-            return write(bus, repo, lock, snapshot).await;
-        }
     }
     for note in &pending.notes {
         if hold_now(bus).await?.is_some() {
@@ -2507,17 +2509,12 @@ pub async fn resume<G: crate::exec::Gh>(
     };
     let pr = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
     let open = pr.state == "open" && !pr.draft && !pr.merged;
-    let prior_pr = index.checked_sub(1).map(|i| snapshot.train.cars[i].pr);
-    let ahead = async move {
-        if let Some(prior_pr) = prior_pr {
-            let p = crate::gate::fetch_pr(gh, settings, repo, prior_pr).await?;
-            Ok(if p.state == "open" && !p.draft && !p.merged {
-                p.head
-            } else {
-                String::new()
-            })
+    let prior = index.checked_sub(1).map(|i| &snapshot.train.cars[i]);
+    let ahead = async || {
+        if let Some(prior) = prior {
+            predecessor_head(gh, settings, repo, prior).await
         } else {
-            crate::gate::main_head(gh, settings, repo).await
+            crate::gate::main_head(gh, settings, repo).await.map(Some)
         }
     };
     let stale = match pending.op {
@@ -2567,7 +2564,7 @@ pub async fn resume<G: crate::exec::Gh>(
             } else if pending.op == Operation::Sendback {
                 if !pending.sendback_branch_is_current(&pr, &settings.full(repo))
                     || pr.base != "main"
-                    || ahead.await? != pending.to
+                    || ahead().await?.as_deref() != Some(pending.to.as_str())
                     || (match &pending.result {
                         Some(main) => crate::gate::main_head(gh, settings, repo).await? != *main,
                         None => false,
@@ -2580,7 +2577,7 @@ pub async fn resume<G: crate::exec::Gh>(
             } else {
                 let base = pending.result.as_deref().unwrap_or(&pending.to);
                 crate::gate::main_head(gh, settings, repo).await? != pending.to
-                    || ahead.await? != base
+                    || ahead().await?.as_deref() != Some(base)
                     || !matches!(inspector.inspect(&car, base).await?, CarGate::Failed(_))
             }
         }

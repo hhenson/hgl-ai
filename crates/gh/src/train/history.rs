@@ -110,7 +110,7 @@ pub(crate) async fn count_conflicts(
     for head in heads {
         let output = run(
             dir.path(),
-            &["merge-tree", "--write-tree", "--quiet", head, main],
+            &["merge-tree", "--write-tree", "--no-messages", head, main],
             Some(head),
         )
         .await?;

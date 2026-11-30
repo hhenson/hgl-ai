@@ -327,18 +327,20 @@ impl History {
                 .max_by_key(|(_, seq)| **seq)
                 .map(|((sha, seat), _)| (seat.clone(), sha.clone()));
             past.older_pending = older_pending;
-            // Choose the latest answered review before looking at its verdict.
-            // A newer finding must not revive an earlier clean receipt.
-            past.prior_clean = past
-                .receipts
-                .iter()
-                .filter_map(|(review, (seq, verdict))| {
-                    let request = past.reviews.get(review)?;
-                    (&review.0 != head && request < seq).then_some((request, seq, review, verdict))
-                })
+            let answered = past.receipts.iter().filter_map(|(review, (seq, verdict))| {
+                let request = past.reviews.get(review)?;
+                (&review.0 != head && request < seq).then_some((request, seq, review, verdict))
+            });
+            // Another reviewer's findings at this head prevent a focused review.
+            past.prior_clean = answered
+                .clone()
                 .max_by_key(|(request, seq, _, _)| (*request, *seq))
                 .and_then(|(_, _, (sha, seat), verdict)| {
-                    (*verdict == Verdict::Clean).then(|| (seat.clone(), sha.clone()))
+                    (*verdict == Verdict::Clean
+                        && !answered.clone().any(|(_, _, (head, _), verdict)| {
+                            head == sha && *verdict == Verdict::Findings
+                        }))
+                    .then(|| (seat.clone(), sha.clone()))
                 });
             past.receipts.retain(|(sha, seat), (seq, verdict)| {
                 if sha == head {
@@ -533,10 +535,11 @@ enum ReadyReason {
     NoReviewer,
     NoAutomaticRoute,
     PrecheckSnapshotChanged,
+    MergeOnlyChanged,
 }
 
 impl ReadyReason {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::RiskHigh,
         Self::ReviewedTwice,
         Self::AtCapacity,
@@ -544,6 +547,7 @@ impl ReadyReason {
         Self::NoReviewer,
         Self::NoAutomaticRoute,
         Self::PrecheckSnapshotChanged,
+        Self::MergeOnlyChanged,
     ];
 
     fn text(&self) -> &'static str {
@@ -555,6 +559,7 @@ impl ReadyReason {
             Self::NoReviewer => "no eligible reviewer",
             Self::NoAutomaticRoute => "no automatic review route",
             Self::PrecheckSnapshotChanged => "pre-check snapshot changed",
+            Self::MergeOnlyChanged => "merge-only review could not be confirmed",
         }
     }
 }
@@ -650,7 +655,7 @@ impl Facts<'_> {
                     if past.merge_reviews.contains(head) {
                         return Ok(Action::AlreadyRouted);
                     }
-                    if let Some(action) = self.merge_review(gh, pull, past, &authors).await? {
+                    if let Some(action) = self.merge_review(gh, pull, past, &authors, pool).await? {
                         return Ok(action);
                     }
                 }
@@ -717,6 +722,7 @@ impl Facts<'_> {
         pull: &Pull<'_>,
         past: &PullHistory,
         authors: &[Family],
+        pool: &hgl_ai_config::ReviewPool,
     ) -> Result<Option<Action>> {
         let Some((to, prior)) = &past.prior_clean else {
             return Ok(None);
@@ -725,6 +731,7 @@ impl Facts<'_> {
         let repo = &info.row.repo;
         let head = &info.row.head;
         if !self.eligible(pull, to, authors)
+            || !pool.all_seats().any(|seat| seat == to)
             || hgl_ai_proto::check_branch(&info.branch).is_err()
             || crate::precheck::sensitive(&info.branch)
         {
@@ -996,11 +1003,11 @@ impl Pending {
         match &self.action {
             Action::Forward { to, .. }
             | Action::RejectReceipt { to, .. }
-            | Action::Review { to, .. }
-            | Action::MergeReview { to, .. } => Some(to),
+            | Action::Review { to, .. } => Some(to),
             // Either the implementor got the sendback or the controller got the receipt.
             // A superseded note is dropped or, if GitHub says it is current, forwarded.
             Action::Sendback { .. }
+            | Action::MergeReview { .. }
             | Action::Candidate { .. }
             | Action::Superseded { .. }
             | Action::AlreadyRouted => None,
@@ -1015,6 +1022,9 @@ impl Pending {
                 ready_forward_line(note, ready.as_ref())
             }
             (Action::Superseded { .. }, Kind::Ready) => ready_forward_line(note, None),
+            (Action::MergeReview { pr, .. }, Kind::Ready) => {
+                ready_forward_line(note, ReadyHandoff::from_header(note, *pr).as_ref())
+            }
             _ => None,
         }
     }
@@ -1409,13 +1419,20 @@ async fn merge_review_main(gh: &impl Gh, s: &Settings, repo: &str) -> Result<Str
         ))
 }
 
+enum MergeReady {
+    Review,
+    Forward(ReadyReason),
+    Superseded,
+}
+
 async fn merge_review_current(
     gh: &impl Gh,
     s: &Settings,
     bus: &Bus,
     n: &Note,
     action: &Action,
-) -> Result<bool> {
+    infos: &[PrInfo],
+) -> Result<MergeReady> {
     let Action::MergeReview {
         pr,
         to,
@@ -1429,62 +1446,84 @@ async fn merge_review_current(
         unreachable!("merge review plan")
     };
     let repo = n.repo.as_deref().expect("merge review repo");
-    if !automatic(s, repo) {
-        return Ok(false);
-    }
+    let head = n.head.as_deref().expect("merge review head");
+    let fallback = MergeReady::Forward(ReadyReason::MergeOnlyChanged);
     if let Some(until) = crate::train::hold_now(bus).await? {
         return Err(Error::Held {
             until,
             before: "checking merge-only Ready".into(),
         });
     }
+    let current = crate::gate::fetch_pr(gh, s, repo, *pr)
+        .await
+        .map_err(crate::redacted_gh_error("checking merge-only Ready head"))?;
+    if current.head != head
+        || current.state != "open"
+        || current.merged
+        || current.draft
+        || current.base != "main"
+    {
+        return Ok(MergeReady::Superseded);
+    }
+    let Some(pool) = s
+        .review_pools
+        .get(repo)
+        .filter(|p| p.automatic(repo, &s.spec_repos))
+    else {
+        return Ok(fallback);
+    };
+    let Some(info) = infos.iter().find(|info| {
+        info.row.repo == repo
+            && info.row.number == *pr
+            && info.row.head == head
+            && info.branch == *branch
+            && info.base == "main"
+            && !info.row.draft
+    }) else {
+        return Ok(fallback);
+    };
+    if info.risk_high {
+        return Ok(MergeReady::Forward(ReadyReason::RiskHigh));
+    }
+    if current.branch != *branch || !pool.all_seats().any(|seat| seat == to) {
+        return Ok(fallback);
+    }
     let (trees, hosts) = tokio::try_join!(bus.trees(), bus.hosts())?;
     let issue = state::pr_task(&trees, repo, branch, *pr);
     if state::current_seats(&trees, repo, branch, issue, &[], &[])
         != std::slice::from_ref(&n.sender)
     {
-        return Ok(false);
+        return Ok(fallback);
     }
     let author_families = state::author_families(&trees, repo, issue);
     if !independent(&hosts, &trees, repo, issue, to, &author_families) {
-        return Ok(false);
+        return Ok(fallback);
     }
-    let data = exec::get(gh, &format!("repos/{}/pulls/{pr}", s.full(repo)))
-        .await
-        .map_err(crate::redacted_gh_error("checking merge-only Ready head"))?;
-    let current = crate::gate::Pr::from_rest(&data).map_err(crate::redacted_gh_error(
-        "invalid pull request for merge-only Ready",
-    ))?;
-    Ok(current.number == *pr
-        && current.state == "open"
-        && !current.merged
-        && !current.draft
-        && current.base == "main"
-        && current.branch == *branch
-        && Some(current.head.as_str()) == n.head.as_deref()
-        && !data["labels"].as_array().is_some_and(|labels| {
-            labels.iter().any(|label| {
-                label["name"]
-                    .as_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("risk-high"))
-            })
-        })
-        && merge_review_main(gh, s, repo).await? == *main
-        && checks::merge_ready_mirrored(gh, s, repo, *pr, &current.head).await?
-        && (merge_base == main
-            || (s.train_allowed(repo)
-                && crate::train::requested_merge_base(
-                    gh,
-                    s,
-                    bus,
-                    repo,
-                    *pr,
-                    prior,
-                    &current.head,
-                    merge_base,
-                    main,
+    if merge_review_main(gh, s, repo).await? != *main
+        || !checks::merge_ready_mirrored(gh, s, repo, *pr, head).await?
+        || (merge_base != main
+            && (!s.train_allowed(repo)
+                || !crate::train::requested_merge_base(
+                    gh, s, bus, repo, *pr, prior, head, merge_base, main,
                 )
-                .await?)))
+                .await?))
+    {
+        return Ok(fallback);
+    }
+    // Classify against the same main as the focused review. This also checks
+    // linked task labels and manual tier raises at the exact current PR head.
+    match crate::tier::for_routing_at(gh, s, info, issue, main).await {
+        Ok(Some(assessment)) if assessment.risk_high => {
+            Ok(MergeReady::Forward(ReadyReason::RiskHigh))
+        }
+        Ok(Some(assessment)) if pool.seats_for(assessment.tier).contains(to) => {
+            Ok(MergeReady::Review)
+        }
+        Err(error @ (Error::RateLimited(_) | Error::Auth(_))) => Err(crate::redacted_gh_error(
+            "checking the merge-only review tier",
+        )(error)),
+        _ => Ok(fallback),
+    }
 }
 
 async fn execute_merge_review(
@@ -1494,6 +1533,7 @@ async fn execute_merge_review(
     lease: &LandLock,
     item: &StreamNote,
     pending: &Pending,
+    infos: &[PrInfo],
 ) -> Result<(Option<String>, Option<StreamNote>)> {
     let Action::MergeReview {
         pr,
@@ -1536,11 +1576,23 @@ async fn execute_merge_review(
         } else {
             false
         };
-        let changed = || (Some(format!("{repo}#{pr} at {head} → merge-only Ready changed")), None);
-        if !merge_review_current(gh, settings, bus, note, &pending.action).await? {
-            events::record(bus, lease, settings, item, repo, *pr, "ready-merge-only-stale",
-                "superseded", None, "pull request, main, or participant changed").await?;
-            return Ok(changed());
+        match merge_review_current(gh, settings, bus, note, &pending.action, infos).await? {
+            MergeReady::Review => {}
+            MergeReady::Forward(reason) => {
+                let handoff = ReadyHandoff::without_history(*pr, reason);
+                let forwarded = forward_ready(&settings.controller, item, Some(&handoff));
+                record_handoff(bus, lease, settings, item, &handoff, &forwarded).await?;
+                let line = ready_forward_line(&forwarded, Some(&handoff));
+                return deliver(bus, lease, item.seq, line, forwarded).await;
+            }
+            MergeReady::Superseded => {
+                events::record(bus, lease, settings, item, repo, *pr, "ready-merge-only-stale",
+                    "superseded", None, "pull request no longer open at the requested head on main").await?;
+                return Ok((Some(format!("{repo}#{pr} at {head} → merge-only Ready superseded")), None));
+            }
+        }
+        if let Some(lock) = &landing {
+            lock.confirm("routing a train merge-only review").await?;
         }
         let (rule, action, target) = if already_requested || *existing_review {
             ("ready-merge-only-bot", "bot_request", None)
@@ -1555,14 +1607,6 @@ async fn execute_merge_review(
         crate::bot_request::enqueue(bus, settings, repo, *pr, head).await?;
         if already_requested || *existing_review {
             return Ok((None, None));
-        }
-        if !merge_review_current(gh, settings, bus, note, &pending.action).await? {
-            events::record(bus, lease, settings, item, repo, *pr, "ready-merge-only-stale",
-                "superseded", None, "pull request, main, or participant changed").await?;
-            return Ok(changed());
-        }
-        if let Some(lock) = &landing {
-            lock.confirm("routing a train merge-only review").await?;
         }
         let body = format!(
             "[coord] Review: {repo}#{pr} at {head}\n\nReview only the merge of {merge_base} and its resolution since {prior}.\nCurrent main {main}.\n"
@@ -1607,7 +1651,7 @@ async fn execute<G: Gh>(
         ),
         action @ Action::Review { url, .. } => review_note(action, n, url),
         Action::MergeReview { .. } => {
-            return execute_merge_review(gh, s, bus, lease, item, pending).await;
+            return execute_merge_review(gh, s, bus, lease, item, pending, infos).await;
         }
         Action::Sendback {
             pr,
@@ -1793,6 +1837,7 @@ async fn record_handoff(
         ReadyReason::NoReviewer => "ready-no-reviewer",
         ReadyReason::NoAutomaticRoute => "ready-no-automatic-route",
         ReadyReason::PrecheckSnapshotChanged => "ready-precheck-snapshot-changed",
+        ReadyReason::MergeOnlyChanged => "ready-merge-only-forward",
     };
     let repo = item.note.repo.as_deref().unwrap_or("");
     events::record(
@@ -2345,6 +2390,35 @@ mod tests {
             trees,
             history: History::default(),
         }
+    }
+
+    #[test]
+    fn findings_on_the_prior_head_prevent_a_merge_only_review() {
+        let mut settings = crate::testutil::settings();
+        let mut infos = Vec::new();
+        let current = "a".repeat(40);
+        let prior = "b".repeat(40);
+        let branch = "codex/q7-review";
+        let mut facts = facts(
+            &mut settings,
+            &mut infos,
+            &[(7, &current, branch)],
+            &[(7, branch)],
+        );
+        let key = TaskKey {
+            repo: "alpha".into(),
+            issue: 7,
+        };
+        let reviewer = |seat| (prior.clone(), Seat::new(seat).unwrap());
+        let past = facts.history.pulls.entry(key.clone()).or_default();
+        past.reviews
+            .extend([(reviewer("r1"), 10), (reviewer("r2"), 11)]);
+        past.receipts.extend([
+            (reviewer("r1"), (20, Verdict::Findings)),
+            (reviewer("r2"), (15, Verdict::Clean)),
+        ]);
+        facts.history.keep_current(&facts.pulls);
+        assert!(facts.history.pulls[&key].prior_clean.is_none());
     }
 
     fn ready(issue: u64, head: &str) -> Note {
