@@ -51,6 +51,13 @@ needed to keep server-side credentials from agents.
    describe starting the interactive controller. You approve and merge in GitHub;
    solo does not set up the delegated lander.
 
+   Compiled GitHub fleet defaults are being retired. Before upgrading, set the
+   keys reported by `hgl-ai doctor` explicitly on every host, including service
+   accounts. [The HGL example](../examples/hgl-github.toml) records the current
+   fleet gates, pin mappings and tier-three paths; merge it with each host's
+   existing settings, preserving intentional overrides. Set `spec_repos` before
+   removing the built-in owner-merged repositories. Restart services after changes.
+
 ## Profiles and boundaries
 
 - [Guarded server](install-profiles.md#guarded-server-one-host): run hub services
