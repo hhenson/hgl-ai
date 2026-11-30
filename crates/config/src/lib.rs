@@ -107,13 +107,13 @@ impl SingleUser {
     pub fn signing_keys(&self) -> Result<BTreeMap<Seat, nkeys::KeyPair>> {
         let invalid = || {
             ConfigError::Invalid(
-                "expected a fleet seat or screen and its public user NKey in single_user.seat_keys"
+                "expected a permitted sender and its public user NKey in single_user.seat_keys"
                     .into(),
             )
         };
         let mut keys = BTreeMap::new();
         for (sender, public) in &self.seat_keys {
-            if sender.is_reserved() && !sender.is_screen() {
+            if sender.is_owner() || sender.is_broadcast() {
                 return Err(invalid());
             }
             let key = nkeys::KeyPair::from_public_key(public).map_err(|_| invalid())?;

@@ -257,7 +257,7 @@ impl Bus {
         Ok(oldest)
     }
 
-    async fn stream_raw<I>(
+    pub(super) async fn stream_raw<I>(
         &self,
         name: &str,
         stream: &Stream<I>,

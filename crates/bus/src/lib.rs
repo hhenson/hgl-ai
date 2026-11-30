@@ -527,6 +527,7 @@ impl Bus {
         note: &Note,
         msg_id: &str,
         expected: Option<u64>,
+        origin: Option<(&Seat, &str)>,
     ) -> Result<SendReceipt> {
         let payload = encode_note(note)?;
         let subject = note.subject();
@@ -534,8 +535,22 @@ impl Bus {
         if let Some(key) = &self.note_signer {
             publish = publish.header(
                 note_auth::SIGNATURE,
-                note_auth::sign(key, msg_id, chrono::Utc::now().timestamp(), &payload)?,
+                note_auth::sign(
+                    key,
+                    msg_id,
+                    chrono::Utc::now().timestamp(),
+                    &payload,
+                    origin,
+                )?,
             );
+            if let Some((_, public)) = origin {
+                publish = publish.header(note_auth::ORIGINAL_KEY, public);
+            } else if matches!(
+                note.kind,
+                hgl_ai_proto::Kind::Ready | hgl_ai_proto::Kind::Receipt
+            ) {
+                publish = publish.header(note_auth::SIGNER, key.public_key());
+            }
         }
         publish = publish.payload(payload.into());
         if let Some(seq) = expected {

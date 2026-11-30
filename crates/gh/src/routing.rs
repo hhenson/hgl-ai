@@ -1287,15 +1287,15 @@ async fn execute<G: Gh>(
                 || crate::precheck::sensitive(branch)
                 || !automatic(s, repo)
             {
-                return deliver(bus, lease, item.seq, None, forward(fallback, item)).await;
+                return deliver(bus, lease, item, None, forward(fallback, item)).await;
             }
             let trees = bus.trees().await?;
             let issue = state::pr_task(&trees, repo, branch, *pr);
             let Some(owner) = state::current_implementor(&trees, repo, issue) else {
-                return deliver(bus, lease, item.seq, None, forward(fallback, item)).await;
+                return deliver(bus, lease, item, None, forward(fallback, item)).await;
             };
             let Some(receipt) = state::routed_receipt(&s.owner, n) else {
-                return deliver(bus, lease, item.seq, None, forward(fallback, item)).await;
+                return deliver(bus, lease, item, None, forward(fallback, item)).await;
             };
             let findings = format!(
                 "Review findings from {} ({} {}).\n\n{}\n\nLimitations: {}",
@@ -1357,14 +1357,14 @@ async fn execute<G: Gh>(
                 }
             }
             let note = forward_ready(&s.controller, item, None);
-            return deliver(bus, lease, item.seq, pending.delivered_line(&note), note).await;
+            return deliver(bus, lease, item, pending.delivered_line(&note), note).await;
         }
         Action::Candidate { .. } | Action::AlreadyRouted => return Ok((line, None)),
     };
     if note.kind == Kind::Ready {
         line = pending.delivered_line(&note);
     }
-    deliver(bus, lease, item.seq, line, note).await
+    deliver(bus, lease, item, line, note).await
 }
 
 fn ready_identity(note: &Note) -> Option<(Option<&str>, &str)> {
@@ -1427,12 +1427,13 @@ fn forward_ready(to: &Seat, item: &StreamNote, handoff: Option<&ReadyHandoff>) -
 async fn deliver(
     bus: &Bus,
     lease: &LandLock,
-    seq: u64,
+    item: &StreamNote,
     line: Option<String>,
     note: Note,
 ) -> Result<(Option<String>, Option<StreamNote>)> {
     lease.confirm("routing").await?;
-    let sent = bus.send_with_id(&note, &routed_id(seq)).await?;
+    let seq = item.seq;
+    let sent = bus.send_routed(item, &note, &routed_id(seq)).await?;
     if !sent.duplicate
         && let Some((repo, head)) = ready_identity(&note)
     {

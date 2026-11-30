@@ -510,10 +510,16 @@ expected bot login in `github.note_authors`. Under `[single_user.seat_keys]`,
 map each permitted sender name to its publishing host's **public** user NKey.
 To receive screen answers and digests, set `screen` in that table to the
 screen-role credential's public NKey. The bridge publishes these messages
-on its screen connection.
-Install the note-signing client on those publishers first. A key shared by
+on its screen connection. For controller ticks, map `console` to the
+console-role key. For forwarded Ready and Receipt notes, map the original
+sender and the configured coordinator seat to their respective public keys.
+The coordinator verifies the stored source signature before signing the
+forward with the original publisher's key identity.
+
+Install the signing update on the publishers and coordinator first. A key shared by
 several seats authenticates the host for all names mapped to that key. Owner
-notes use the console's protected subject. Setting `single_user.sleep_capable`
+notes use the console's protected subject. Single-user clients require a hub
+with separate role accounts. Setting `single_user.sleep_capable`
 to true requires a host without the hub or controller.
 
 From the console login, run
@@ -533,6 +539,12 @@ the following files beneath it with mode 0600, then rerun the command.
 | `cli-home/.codex/auth.json` | A Codex file login. The installer initializes `cli-home/.codex/config.toml` with file storage. |
 | `claude.oauth` | A Claude setup token for the CLI process. |
 | `gemini.key` | A Gemini API key for agy. All agy bindings, including fallbacks, must use Gemini. |
+
+When the source configuration includes a screen, install also verifies and
+copies its screen-role credential and checks the logins for its bindings.
+Plain `hgl-ai doctor` uses the private installed configuration and seat key
+for its hub boundary check, including when an older default configuration
+exists.
 
 The bot token is required on every client. Vendor credentials are required
 for the configured runtimes. Keep the personal CLI homes and login keychain

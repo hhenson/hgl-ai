@@ -253,9 +253,13 @@ async fn doctor_reports_the_stack_identity_and_profile_without_personal_cli_prob
     use crate::doctor::{self, Level};
     let f = Fixture::new();
     f.install(false).await.unwrap();
+    // This is the default path the next plain doctor would see, even when
+    // install took its fleet configuration from an explicit --config path.
+    crate::save_config(&f.sys, f.sys.env(), &Config::new("old-client")).unwrap();
     f.jobs.login.replace("personal".into());
     let checks = doctor::run(&f.sys, &FakeHub::up()).await;
     for (name, level) in [
+        ("hub boundary", Level::Warn),
         ("stack credentials", Level::Fail),
         ("single-user Seatbelt", Level::Fail),
         ("single-user Mac", Level::Warn),
@@ -266,4 +270,86 @@ async fn doctor_reports_the_stack_identity_and_profile_without_personal_cli_prob
         c.program.as_str(),
         "claude" | "codex" | "agy" | "security" | "open"
     )));
+}
+
+#[tokio::test]
+async fn doctor_fails_closed_for_incomplete_stack_and_unverified_boundary() {
+    use crate::doctor::{self, Level};
+    let f = Fixture::new();
+    f.install(false).await.unwrap();
+    crate::save_config(&f.sys, f.sys.env(), &Config::new("older-client")).unwrap();
+    for failure in [
+        Ok(Some(crate::hub::Boundary {
+            accounts: false,
+            wrote: Vec::new(),
+        })),
+        Ok(Some(crate::hub::Boundary {
+            accounts: true,
+            wrote: vec!["directly"],
+        })),
+        Ok(None),
+        Err("sensitive fixture diagnostic".to_string()),
+    ] {
+        let mut hub = FakeHub::up();
+        hub.boundary = failure;
+        let checks = doctor::run(&f.sys, &hub).await;
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.name == "hub boundary" && c.level == Level::Fail)
+        );
+        assert!(!format!("{checks:?}").contains("sensitive fixture"));
+    }
+    fs::remove_file(state(&f.sys).join("config.toml")).unwrap();
+    f.sys.cmds.borrow_mut().clear();
+    let checks = doctor::run(&f.sys, &FakeHub::up()).await;
+    assert!(
+        checks
+            .iter()
+            .any(|c| c.name == "config" && c.level == Level::Fail)
+    );
+    assert!(f.sys.cmds.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn install_stages_screen_key_bindings_and_login_checks() {
+    let f = Fixture::new();
+    let root = state(&f.sys);
+    let mut cfg = crate::load_config(&f.sys, f.sys.env()).unwrap().unwrap();
+    let key = hgl_ai_bus::Credential::render_nkey(
+        "test",
+        "screen",
+        &nkeys::KeyPair::new_user().seed().unwrap(),
+    );
+    f.sys
+        .write(&f.sys.env.home.join("source-screen"), key.as_bytes(), 0o600)
+        .unwrap();
+    cfg.github.screen_intake = Some(Seat::screen());
+    cfg.screen = Some(hgl_ai_config::Screen {
+        credential_file: "~/source-screen".into(),
+        bindings: vec![Binding {
+            runtime: Runtime::Claude,
+            family: None,
+            tier: Some(Tier::Fast),
+            model: None,
+            effort: None,
+        }],
+    });
+    crate::save_config(&f.sys, f.sys.env(), &cfg).unwrap();
+    assert!(f.install(false).await.is_err());
+    f.sys
+        .write(&root.join("claude.oauth"), b"fixture", 0o600)
+        .unwrap();
+    f.install(false).await.unwrap();
+    let installed = installed_config(&f.sys).unwrap();
+    assert_eq!(cfg.github.screen_intake, installed.github.screen_intake);
+    let settings = installed.screen.unwrap();
+    assert_eq!(settings.bindings, cfg.screen.unwrap().bindings);
+    assert_eq!(Path::new(&settings.credential_file), root.join("screen.nk"));
+    assert_eq!(
+        private_file(&root.join("screen.nk"), 16384).unwrap(),
+        key.as_bytes()
+    );
+    uninstall(&f.sys, true).unwrap();
+    assert!(!root.join("screen.nk").exists());
 }

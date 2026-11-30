@@ -14,17 +14,32 @@ use crate::{Cmd, Os, Result, System, other};
 pub const STATE: &str = ".hgl-ai-single-user";
 // Exact owner-run revision from #404, required again after every executable upgrade.
 const PROFILE_REVISION: &str = "bcfd2cbfb80188a1e90ce338ffbe2246fae8f01a";
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 const ROLES: [Service; 2] = [Service::Bridge, Service::Builder];
 
 mod credentials;
 mod files;
 pub(crate) use credentials::check_credentials;
-use credentials::hub_key;
+pub(crate) use credentials::hub_key;
 use files::{directory, private_file};
 
 fn state(sys: &dyn System) -> PathBuf {
     sys.env().home.join(STATE)
+}
+
+/// Doctor uses the installed stack even if the caller's default configuration
+/// still describes an older client. Fail closed during an incomplete install.
+pub(crate) fn installed_config(sys: &dyn System) -> Result<Config> {
+    let dir = directory(&state(sys), false)?;
+    let bytes = files::read_at(&dir, "config.toml", MAX_CONFIG_BYTES)?;
+    let config: Config = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| toml::from_str(text).ok())
+        .filter(|c: &Config| c.single_user.is_some())
+        .ok_or_else(|| other("invalid private stack configuration"))?;
+    config.validate()?;
+    Ok(config)
 }
 
 fn paths(root: &Path, role: Service) -> (PathBuf, PathBuf) {
@@ -237,6 +252,15 @@ pub async fn install(
     cfg.github.controller = source.github.controller;
     cfg.github.coord_seat = source.github.coord_seat;
     cfg.github.branch_prefix = source.github.branch_prefix;
+    cfg.github.screen_intake = source.github.screen_intake;
+    cfg.screen = source.screen;
+    let screen_key = if let Some(screen) = &mut cfg.screen {
+        let key = hub_key(&sys.env().expand(&screen.credential_file), "screen")?;
+        screen.credential_file = root.join("screen.nk").display().to_string();
+        Some(key)
+    } else {
+        None
+    };
     cfg.seats = source.seats;
     cfg.models = source.models;
     cfg.limits = source.limits;
@@ -249,8 +273,16 @@ pub async fn install(
     cfg.builder.credential =
         builder_key.map(|_| paths(&root, Service::Builder).1.display().to_string());
     cfg.validate()?;
-    let runtimes: std::collections::BTreeSet<_> =
-        cfg.seats.iter().flat_map(|s| s.runtimes()).collect();
+    let runtimes: std::collections::BTreeSet<_> = cfg
+        .seats
+        .iter()
+        .flat_map(|s| s.runtimes())
+        .chain(
+            cfg.screen
+                .iter()
+                .flat_map(|s| s.bindings.iter().map(|b| b.runtime)),
+        )
+        .collect();
     for rt in runtimes {
         files::install_skill(&home, rt)?;
     }
@@ -258,20 +290,24 @@ pub async fn install(
     let builder = builder_key
         .map(|key| hub_key(&sys.env().expand(key), "builder"))
         .transpose()?;
-    if builder
-        .as_ref()
-        .is_some_and(|(_, c)| c.inbox_prefix() == seat.1.inbox_prefix())
+    let mut distinct = std::collections::BTreeSet::new();
+    for (_, cred) in std::iter::once(&seat)
+        .chain(builder.iter())
+        .chain(screen_key.iter())
     {
-        return Err(other("the seat and builder need separate hub NKeys"));
-    }
-    for (_, cred) in std::iter::once(&seat).chain(builder.iter()) {
+        if !distinct.insert(cred.inbox_prefix()) {
+            return Err(other("each role needs its own hub NKey"));
+        }
         hub.check_credential(&cfg, cred.clone())
             .await
-            .map_err(|_| other("the hub did not authenticate the supplied role credential"))?;
+            .map_err(|_| other("expected a role credential on a role-account hub"))?;
     }
     check_credentials(sys, &cfg, &root)?;
     let config =
         toml::to_string_pretty(&cfg).map_err(|_| other("cannot render stack configuration"))?;
+    if config.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(other("stack configuration exceeds the size limit"));
+    }
     let config_path = root.join("config.toml");
     let mut files = vec![
         (config_path, config.as_bytes()),
@@ -279,6 +315,9 @@ pub async fn install(
     ];
     if let Some((key, _)) = &builder {
         files.push((paths(&root, Service::Builder).1, key));
+    }
+    if let Some((key, _)) = &screen_key {
+        files.push((root.join("screen.nk"), key));
     }
     // Stop all consumers before the first changed write. If the installer dies,
     // the next run can finish the copies and bootstrap each missing job once.
@@ -290,7 +329,7 @@ pub async fn install(
     }
     let updates: Vec<_> = files
         .into_iter()
-        .filter(|(p, b)| private_file(p, 1024 * 1024).ok().as_deref() != Some(*b))
+        .filter(|(p, b)| private_file(p, MAX_CONFIG_BYTES).ok().as_deref() != Some(*b))
         .collect();
     if !updates.is_empty() {
         for role in ROLES {
@@ -359,7 +398,7 @@ pub fn uninstall(sys: &dyn System, purge: bool) -> Result<()> {
         reconcile(sys, &domain, role, None)?;
     }
     if purge {
-        for name in ["config.toml", "seat.nk", "builder.nk"] {
+        for name in ["config.toml", "seat.nk", "builder.nk", "screen.nk"] {
             sys.remove_file(&root.join(name))
                 .map_err(|_| other("cannot purge private client configuration"))?;
         }

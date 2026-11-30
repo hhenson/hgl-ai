@@ -19,7 +19,7 @@ fn secret_line(path: &Path) -> Result<Vec<u8>> {
     Ok(line.as_bytes().to_vec())
 }
 
-pub(super) fn hub_key(path: &Path, role: &str) -> Result<(Vec<u8>, hgl_ai_bus::Credential)> {
+pub(crate) fn hub_key(path: &Path, role: &str) -> Result<(Vec<u8>, hgl_ai_bus::Credential)> {
     let bytes = private_file(path, 16384)?;
     let cred = std::str::from_utf8(&bytes)
         .ok()
@@ -50,7 +50,7 @@ pub(crate) fn check_credentials(sys: &dyn System, cfg: &Config, root: &Path) -> 
         match rt {
             Runtime::Codex => {
                 let dir = child_dir(&cli_home, ".codex", false)?;
-                let bytes = read_at(&dir, "auth.json")?;
+                let bytes = read_at(&dir, "auth.json", 256 * 1024)?;
                 let v: serde_json::Value = serde_json::from_slice(&bytes)
                     .map_err(|_| other("invalid Codex file login"))?;
                 if ![
@@ -63,7 +63,7 @@ pub(crate) fn check_credentials(sys: &dyn System, cfg: &Config, root: &Path) -> 
                 {
                     return Err(other("missing Codex file login"));
                 }
-                let bytes = read_at(&dir, "config.toml")?;
+                let bytes = read_at(&dir, "config.toml", 256 * 1024)?;
                 let conf = std::str::from_utf8(&bytes)
                     .ok()
                     .and_then(|s| toml::from_str::<toml::Table>(s).ok());

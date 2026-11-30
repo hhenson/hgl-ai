@@ -27,6 +27,18 @@ stored publish time. Restricted single-user intake verifies the signature
 against the key configured for the sender, checks the stored subject and
 matches any repository against the fleet list. Unsigned fleet notes require a
 publisher upgrade. The owner subject retains its console-only publish ACL.
+Restricted clients require the imported JetStream API on a role-account hub.
+
+For Ready and Receipt notes the original publisher also supplies its public
+NKey in `Hgl-Note-Signer`. Before forwarding, the coordinator reads the input
+stream sequence and verifies that key's signature over the stored note. It
+puts the verified key in `Hgl-Original-Key`, or `unverified` if the input
+has no valid signature. It signs the outgoing envelope using the same time,
+ID and payload encoding. The prefix consists of `hgl-ai routed note v1`,
+the original recipient seat, and the original key header, each followed by
+NUL. Restricted controllers require both the configured coordinator signature
+and the configured original sender key. A console tick uses the console key
+and the configured controller recipient. Screen notes use the screen key.
 
 ## 2. Access
 

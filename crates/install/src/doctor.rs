@@ -107,9 +107,19 @@ use separation::*;
 pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     let env = sys.env();
     let mut out = Vec::new();
+    if env.os == crate::Os::MacOs && crate::client::single_user::present(sys) {
+        return match crate::client::single_user::installed_config(sys) {
+            Ok(c) => single_user::checks(sys, hub, &c).await,
+            Err(_) => vec![Check::fail(
+                "config",
+                "private stack configuration missing or invalid",
+                "complete the single-user client install",
+            )],
+        };
+    }
     let config = crate::load_config(sys, env);
     match &config {
-        Ok(Some(c)) if c.single_user.is_some() => return single_user::checks(sys, c),
+        Ok(Some(c)) if c.single_user.is_some() => return single_user::checks(sys, hub, c).await,
         Err(_) if env.os == crate::Os::MacOs => {
             return vec![Check::fail(
                 "config",

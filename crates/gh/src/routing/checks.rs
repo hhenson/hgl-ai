@@ -854,7 +854,7 @@ impl<G: Gh> Job<'_, G> {
     ) -> Result<bool> {
         let note = forward_ready(&self.s.controller, self.item, Some(&handoff));
         let line = ready_forward_line(&note, Some(&handoff));
-        deliver(self.bus, self.lease, self.item.seq, None, note).await?;
+        deliver(self.bus, self.lease, self.item, None, note).await?;
         *digest = line;
         Ok(true)
     }

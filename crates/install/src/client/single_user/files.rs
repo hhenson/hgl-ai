@@ -86,7 +86,7 @@ pub(super) fn child_dir(parent: &File, name: &str, create: bool) -> Result<File>
     Ok(dir)
 }
 
-pub(super) fn read_at(parent: &File, name: &str) -> Result<Vec<u8>> {
+pub(super) fn read_at(parent: &File, name: &str, limit: u64) -> Result<Vec<u8>> {
     let file = openat(
         parent,
         name,
@@ -94,7 +94,7 @@ pub(super) fn read_at(parent: &File, name: &str) -> Result<Vec<u8>> {
         Mode::empty(),
     )
     .map_err(|_| other("missing stack CLI file"))?;
-    read_private(file.into(), 256 * 1024)
+    read_private(file.into(), limit)
 }
 
 pub(super) fn initialize_codex(home: &File) -> Result<()> {
@@ -117,7 +117,7 @@ pub(super) fn install_skill(home: &File, runtime: hgl_ai_proto::Runtime) -> Resu
             |parent, component| child_dir(&parent, component, true),
         )?;
     let bytes = crate::skill::SKILL.as_bytes();
-    if read_at(&parent, "SKILL.md").is_ok_and(|b| b == bytes) {
+    if read_at(&parent, "SKILL.md", 256 * 1024).is_ok_and(|b| b == bytes) {
         return Ok(());
     }
     put_file(&parent, "SKILL.md", bytes, true)

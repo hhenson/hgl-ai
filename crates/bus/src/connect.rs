@@ -24,6 +24,11 @@ impl Bus {
             format!("hgl-ai {}", cfg.host),
         ))
         .await?;
+        if cfg.single_user.is_some() && bus.api_prefix != HUB_API_PREFIX {
+            return Err(BusError::Nats(
+                "single-user intake requires a role-account hub".into(),
+            ));
+        }
         bus.intake = Arc::new(intake);
         Ok(bus)
     }
