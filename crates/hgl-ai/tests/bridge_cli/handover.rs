@@ -362,12 +362,13 @@ fn short_sleep_keeps_a_running_turn_and_delivers_queued_work_once() {
     use hgl_ai_bus::power::PowerEvent;
     let d = Scratch::new("sleep");
     let Some(hub) = Hub::start(&d.0) else { return };
-    let gate = d.0.join("release");
+    // The confined agent reads only its own CLI state: release it from there.
     let (a, _, cfg) = deploy_paths(
         &d.0,
         &hub,
-        &format!("while [ ! -e '{}' ]; do sleep 0.05; done", gate.display()),
+        "while [ ! -e \"$CODEX_HOME/release\" ]; do sleep 0.05; done",
     );
+    let gate = codex_home(&a).join("release");
     let mut conf = Config::load(&cfg).unwrap();
     conf.power.can_sleep = true;
     conf.save(&cfg).unwrap();

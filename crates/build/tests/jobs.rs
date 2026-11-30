@@ -1616,35 +1616,42 @@ async fn short_sleep_finishes_each_build_step_once_under_the_original_lease() {
     else {
         return;
     };
-    let trace = r.root.join("trace");
-    let release = r.root.join("release");
-    let recipe = format!(
-        r#"repo = "demo"
+    // A confined step writes only inside its job: keep the trace and the release
+    // signal in the job's build directory, which the job removes when it ends.
+    let recipe = r#"repo = "demo"
 [[step]]
 name = "first"
-run = "echo first >> '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; echo finished >> '{}'"
+run = 'echo first >> "$HGL_AI_BUILD_DIR/trace"; while [ ! -e "$HGL_AI_BUILD_DIR/release" ]; do sleep 0.05; done; echo finished >> "$HGL_AI_BUILD_DIR/trace"'
 memcap_gb = 1
 time = "2m"
 [[step]]
 name = "second"
-run = "echo second >> '{}'"
+run = '''
+test "$(cat "$HGL_AI_BUILD_DIR/trace")" = "$(printf 'first\nfinished')" || exit 1
+echo second >> "$HGL_AI_BUILD_DIR/trace"
+'''
 memcap_gb = 1
 time = "2m"
-"#,
-        trace.display(),
-        release.display(),
-        trace.display(),
-        trace.display()
-    );
-    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+"#;
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
     let j = r.job("20261127-140000-aaaabc", &r.heads[0]);
     r.send(&j).await;
+    let jobs = r.root.join("work/builder/jobs");
+    let build = || {
+        std::fs::read_dir(&jobs)
+            .ok()?
+            .flatten()
+            .next()
+            .map(|e| e.path().join("build"))
+    };
+    let trace = || {
+        build()
+            .and_then(|b| std::fs::read_to_string(b.join("trace")).ok())
+            .unwrap_or_default()
+    };
     let wait = async |word: &str| {
         tokio::time::timeout(Duration::from_secs(30), async {
-            while !std::fs::read_to_string(&trace)
-                .unwrap_or_default()
-                .contains(word)
-            {
+            while !trace().contains(word) {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
@@ -1660,7 +1667,7 @@ time = "2m"
             .unwrap()
             .awake()
     );
-    std::fs::write(&release, "").unwrap();
+    std::fs::write(build().unwrap().join("release"), "").unwrap();
     wait("finished").await;
     assert!(
         r.bus
@@ -1668,10 +1675,7 @@ time = "2m"
             .await
             .is_err()
     );
-    assert_eq!(
-        std::fs::read_to_string(&trace).unwrap(),
-        "first\nfinished\n"
-    );
+    assert_eq!(trace(), "first\nfinished\n");
     assert!(
         r.lane
             .power_event(&r.bus, PowerEvent::Wake)
@@ -1679,11 +1683,8 @@ time = "2m"
             .unwrap()
             .awake()
     );
+    // `second` passes only if it runs once, after one full run of `first`.
     assert_eq!(r.receipt(&j.id).await.status, BuildStatus::Pass);
-    assert_eq!(
-        std::fs::read_to_string(&trace).unwrap(),
-        "first\nfinished\nsecond\n"
-    );
     assert_eq!(r.bus.lock_get("builder.lab1").await.unwrap(), Some(lease));
     r.stop().await;
 }
