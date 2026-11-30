@@ -2,8 +2,12 @@
 
 use std::fmt::Write as _;
 
+use hgl_ai_proto::precheck::{RuleList, Status, StoredRules};
+use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{Family, Note, Role, Runtime, Seat, TaskClass};
 use hgl_ai_tree::TaskFile;
+
+use crate::bus::BusApi;
 
 /// Upper bound of the whole prompt, which goes on the agent's stdin: one note at the bus's
 /// limit fits whole beside the preamble; the notes of a batch share it.
@@ -28,6 +32,76 @@ pub struct Context<'a> {
     pub hold: Option<&'a str>,
     /// `HGL_STATE/mode`, when present.
     pub mode: Option<&'a str>,
+    /// The rendered active rules for this implementor turn, or the fallback on absence.
+    pub author_checklist: Option<&'a str>,
+}
+
+const CHECKLIST_INTRO: &str =
+    "Before `ready`, answer each item by ID in the Ready body with `n/a` or what you ran:\n";
+const FALLBACK_CHECKLIST: &str = "\
+    - PC-10 Restart: stop between durable writes; restart and check each step finishes once.\n\
+    - PC-11 Race: run two turns or processes on one key; protect read, decide and write with one lock or revision check.\n\
+    - PC-1 Stale head: check verdicts, checks, labels and receipts against the exact current head and main when acting; test that an intervening push is refused.\n\
+    - PC-12 Foreign sender: test that only allowed authors' GitHub text is acted on and sender identity is authenticated.\n\
+    - PC-4 Secrets: check that untrusted titles, branches, bodies and logs are bounded, escaped and redacted before output, including errors.\n\
+    - PC-22 Proof: name a test that fails without the fix; report validation scope (unit tests or live NATS JetStream).\n";
+
+pub(super) async fn load_author_checklist(
+    bus: &impl BusApi,
+    seat: &Seat,
+    owner: &str,
+    repo: Option<&str>,
+) -> Option<String> {
+    match bus.precheck_rules_get().await {
+        Ok(Some((value, revision))) => {
+            let full = repo.map(|repo| format!("{owner}/{repo}"));
+            match author_checklist(&value, revision, repo.zip(full.as_deref())) {
+                Ok(checklist) => return Some(checklist),
+                Err(()) => {
+                    tracing::warn!(%seat, "invalid hub rules; using the fallback author checklist")
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(_) => {
+            tracing::warn!(%seat, "could not read hub rules; using the fallback author checklist")
+        }
+    }
+    None
+}
+
+fn author_checklist(value: &str, revision: u64, repo: Option<(&str, &str)>) -> Result<String, ()> {
+    let stored: StoredRules = serde_json::from_str(value).map_err(|_| ())?;
+    let list = RuleList {
+        rules: stored.rules,
+    };
+    list.validate().map_err(|_| ())?;
+    let mut text = format!("Author checklist from hub rules revision {revision}.\n");
+    let rules: Vec<_> = list
+        .rules
+        .iter()
+        .filter(|r| {
+            matches!(r.status, Status::Active)
+                && repo.map_or_else(
+                    || r.repos.is_none(),
+                    |(repo, full)| r.applies_to_repo(repo, full),
+                )
+        })
+        .collect();
+    if rules.is_empty() {
+        text.push_str("No active checklist rules apply to this turn.\n");
+    } else {
+        text.push_str(CHECKLIST_INTRO);
+        for rule in rules {
+            let _ = writeln!(
+                text,
+                "- {}: {}",
+                rule.id,
+                single_line(rule.ask.trim(), 1024)
+            );
+        }
+    }
+    Ok(text)
 }
 
 /// One delivered note: stream sequence, delivery count, the note.
@@ -105,17 +179,18 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
              then ends; never run `hgl-ai note wait`. Start from `hgl-ai decision tail`, \
              `hgl-ai thread list --open` and `hgl-ai state get main` (OWN-8).\n",
         ),
-        Role::Implementor => s.push_str(
-            "Run local builds in the foreground, never background them in the shell; wait for and report their summaries before ending the turn. When resolving merge conflicts, \
-             keep the merge commit separate from other fixes.\n\
-             Before `ready`, answer each item by ID in the Ready body with `n/a` or what you ran:\n\
-             - PC-10 Restart: stop between durable writes; restart and check each step finishes once.\n\
-             - PC-11 Race: run two turns or processes on one key; protect read, decide and write with one lock or revision check.\n\
-             - PC-1 Stale head: check verdicts, checks, labels and receipts against the exact current head and main when acting; test that an intervening push is refused.\n\
-             - PC-12 Foreign sender: test that only allowed authors' GitHub text is acted on and sender identity is authenticated.\n\
-             - PC-4 Secrets: check that untrusted titles, branches, bodies and logs are bounded, escaped and redacted before output, including errors.\n\
-             - PC-22 Proof: name a test that fails without the fix; report validation scope (unit tests or live NATS JetStream).\n",
-        ),
+        Role::Implementor => {
+            s.push_str(
+                "Run local builds in the foreground, never background them in the shell; wait for and report their summaries before ending the turn. When resolving merge conflicts, \
+                 keep the merge commit separate from other fixes.\n",
+            );
+            if let Some(checklist) = c.author_checklist {
+                s.push_str(checklist);
+            } else {
+                s.push_str(CHECKLIST_INTRO);
+                s.push_str(FALLBACK_CHECKLIST);
+            }
+        }
         Role::Reviewer => s.push_str(
             "Post each receipt's findings as a PR review comment at the exact head \
              and send the receipt note. For a focused re-review (hgl-ai#118), check \
@@ -283,6 +358,94 @@ mod tests {
             pushed_pr_head: None,
             hold: None,
             mode: None,
+            author_checklist: None,
+        }
+    }
+
+    #[test]
+    fn author_checklist_uses_active_scoped_asks_and_sanitizes_them() {
+        let mut rules = Vec::new();
+        for (id, status, repos) in [
+            (91, "active", None),
+            (92, "active", Some(["Owner/Demo"])),
+            (93, "trial", None),
+            (94, "retired", None),
+            (95, "active", Some(["other"])),
+        ] {
+            rules.push(serde_json::json!({
+                "id": format!("PC-{id}"), "status": status, "kind": "judgement",
+                "catches": "catches", "check": "check", "example": "example",
+                "applies": ["*"], "sources": ["source"], "repos": repos,
+                "ask": format!("Test {id}\npassword={} \x1b {}", "synthetic".repeat(4), "é".repeat(600)),
+            }));
+        }
+        let stored = serde_json::json!({"reason": "private reason", "rules": rules}).to_string();
+        let checklist = author_checklist(&stored, 7, Some(("demo", "owner/demo"))).unwrap();
+        assert!(checklist.contains("revision 7"));
+        assert!(checklist.contains(r"- PC-91: Test 91\n[redacted]"));
+        assert!(checklist.contains(r"- PC-92: Test 92\n[redacted]"));
+        for absent in [
+            "PC-93",
+            "PC-94",
+            "PC-95",
+            "synthetic",
+            "private reason",
+            "source",
+        ] {
+            assert!(!checklist.contains(absent));
+        }
+        assert!(checklist.contains(r"\u{1b}"));
+        for line in checklist.lines().filter(|line| line.starts_with("- PC-")) {
+            let (_, ask) = line.split_once(": ").unwrap();
+            assert!(ask.len() <= 1024);
+        }
+        assert!(
+            !author_checklist(&stored, 7, None)
+                .unwrap()
+                .contains("PC-92")
+        );
+        assert!(author_checklist("bad rule data", 7, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn implementor_prompt_refreshes_the_author_checklist_from_the_hub() {
+        let bus = crate::fake::FakeBus::default();
+        let worker = seat("w1");
+        let mut rule = serde_json::json!({
+            "id": "PC-99", "status": "active", "kind": "judgement", "catches": "failure",
+            "check": "check", "ask": "Prove this check.", "example": "example",
+            "applies": ["*"], "sources": ["source"], "repos": ["demo"],
+        });
+        for (i, status) in ["missing", "active", "trial", "invalid"]
+            .into_iter()
+            .enumerate()
+        {
+            let revision = i as u64;
+            if status == "invalid" {
+                bus.set_precheck_rules("invalid rules".into(), revision);
+            } else if status != "missing" {
+                rule["status"] = status.into();
+                bus.set_precheck_rules(
+                    serde_json::json!({"reason": "test", "rules": [rule]}).to_string(),
+                    revision,
+                );
+            }
+            let checklist = load_author_checklist(&bus, &worker, "owner", Some("demo")).await;
+            let mut c = ctx(None, &worker);
+            c.author_checklist = checklist.as_deref();
+            let prompt = build(&c, &[]);
+            assert_eq!(
+                prompt.contains("PC-10 Restart:"),
+                matches!(status, "missing" | "invalid")
+            );
+            assert_eq!(
+                prompt.contains("PC-99: Prove this check."),
+                status == "active"
+            );
+            assert_eq!(
+                prompt.contains("No active checklist rules"),
+                status == "trial"
+            );
         }
     }
 
