@@ -183,6 +183,7 @@ jobs:
           }
           find_release() {
             # A draft can have a pending tag that REST lookups by tag omit.
+            # shellcheck disable=SC2016 # GraphQL variables are literal here.
             gh api graphql -f owner="${GITHUB_REPOSITORY%/*}" -f repo="${GITHUB_REPOSITORY#*/}" -f tag="$tag" \
               -f query='query($owner: String!, $repo: String!, $tag: String!) {
                 repository(owner: $owner, name: $repo) { release(tagName: $tag) { databaseId isDraft } }
