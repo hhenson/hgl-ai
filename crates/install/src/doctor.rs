@@ -968,7 +968,22 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             .iter()
             .any(|repo| repo.eq_ignore_ascii_case("hgl-ai"))
     {
-        out.push(github_tier_labels(sys, &gh, &cfg.github.owner, token));
+        let label = cfg.github.label_token_file.as_ref().and_then(|file| {
+            let path = env.expand(file);
+            match (sys.mode(&path), sys.read_to_string(&path)) {
+                (Ok(mode), Ok(value)) if token::mode_ok(mode) && !value.trim().is_empty() => {
+                    Some(value.trim().to_string())
+                }
+                _ => None,
+            }
+        });
+        out.push(github_tier_labels(
+            sys,
+            &gh,
+            &cfg.github.owner,
+            token,
+            label,
+        ));
     }
     out
 }
@@ -1030,7 +1045,13 @@ fn git_version(stdout: &str) -> Option<(u32, u32, u32)> {
     ))
 }
 
-fn github_tier_labels(sys: &dyn System, gh: &Path, owner: &str, token: String) -> Check {
+fn github_tier_labels(
+    sys: &dyn System,
+    gh: &Path,
+    owner: &str,
+    token: String,
+    label_token: Option<String>,
+) -> Check {
     const NAME: &str = "github tier labels";
     if owner.is_empty()
         || !owner
@@ -1039,6 +1060,13 @@ fn github_tier_labels(sys: &dyn System, gh: &Path, owner: &str, token: String) -
     {
         return Check::fail(NAME, "invalid GitHub owner", "correct [github] owner");
     }
+    let Some(label_token) = label_token else {
+        return Check::fail(
+            NAME,
+            "missing or unreadable fleet bot label token",
+            "configure [github] label_token_file with a mode 0600 token",
+        );
+    };
     let repo = format!("repos/{owner}/hgl-ai");
     let api = Cmd::new(gh.display().to_string())
         .args(["api", "--hostname", "github.com"])
@@ -1073,6 +1101,7 @@ fn github_tier_labels(sys: &dyn System, gh: &Path, owner: &str, token: String) -
     // The label write route checks access before looking up the label. A blank label
     // cannot exist, so the specific missing-label response exercises it without a change.
     let probe = api
+        .env("GH_TOKEN", label_token)
         .args(["-X", "DELETE"])
         .arg(format!("{repo}/issues/{number}/labels/%20"));
     match sys.query(&probe) {
@@ -1081,15 +1110,15 @@ fn github_tier_labels(sys: &dyn System, gh: &Path, owner: &str, token: String) -
                 && serde_json::from_str::<serde_json::Value>(&out.stdout)
                     .is_ok_and(|body| body["message"].as_str() == Some("Label does not exist")) =>
         {
-            Check::ok(NAME, "coordinator can write hgl-ai PR labels")
+            Check::ok(NAME, "fleet bot can write hgl-ai PR labels")
         }
         Ok(out) if out.timed_out => {
             Check::warn(NAME, "label write probe timed out", "retry doctor")
         }
         _ => Check::fail(
             NAME,
-            "label write probe failed with the coordinator token",
-            "ensure the token in [github] token_file has Issues: write on hgl-ai, then rerun doctor",
+            "label write probe failed with the fleet bot token",
+            "ensure [github] label_token_file has Pull requests: write on hgl-ai, then rerun doctor",
         ),
     }
 }
@@ -2306,16 +2335,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn doctor_probes_tier_label_access_with_the_coordinator_token() {
+    async fn doctor_probes_pr_labels_with_the_fleet_bot_token() {
         let d = tempfile::tempdir().unwrap();
         let f = healthy(d.path());
         let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
         cfg.github.owner = "example".into();
         cfg.github.repos = vec!["hgl-ai".into()];
         cfg.github.token_file = Some("~/.config/hgl-ai/github.token".into());
+        cfg.github.label_token_file = Some("~/.config/hgl-ai/label.token".into());
         crate::save_config(&f, &f.env, &cfg).unwrap();
         let token = f.env.home.join(".config/hgl-ai/github.token");
         crate::sys::write_atomic(&token, b"github_pat_example\n", 0o600).unwrap();
+        crate::sys::write_atomic(
+            &f.env.home.join(".config/hgl-ai/label.token"),
+            b"bot_secret\n",
+            0o600,
+        )
+        .unwrap();
 
         for allowed in [false, true] {
             f.on(move |cmd| {
@@ -2338,7 +2374,7 @@ mod tests {
                     assert!(
                         cmd.env
                             .iter()
-                            .any(|(k, v)| k == "GH_TOKEN" && v == "github_pat_example")
+                            .any(|(k, v)| k == "GH_TOKEN" && v == "bot_secret")
                     );
                     assert!(cmd.args.windows(2).any(|args| args == ["-X", "DELETE"]));
                     if allowed {
@@ -2359,7 +2395,7 @@ mod tests {
                 assert_eq!(result.level, Level::Ok);
             } else {
                 assert_eq!(result.level, Level::Fail);
-                assert!(result.line().contains("Issues: write"));
+                assert!(result.line().contains("Pull requests: write"));
                 assert!(!result.line().contains("github_pat_example"));
             }
         }

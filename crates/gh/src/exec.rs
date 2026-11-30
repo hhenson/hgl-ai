@@ -38,6 +38,16 @@ pub trait Gh: Sync {
         stdin: Option<Vec<u8>>,
     ) -> impl Future<Output = Result<Output>> + Send;
 
+    /// Dedicated transport for Ready tier label writes.
+    fn label_write(
+        &self,
+        _token_file: Option<&str>,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+    ) -> impl Future<Output = Result<Output>> + Send {
+        self.exec(args, stdin)
+    }
+
     /// Only a runner with an explicit controller transport may approve or merge.
     fn landing_write(
         &self,
@@ -193,6 +203,22 @@ impl GhCli {
 }
 
 impl Gh for GhCli {
+    async fn label_write(
+        &self,
+        token_file: Option<&str>,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+    ) -> Result<Output> {
+        let path = token_file.ok_or_else(|| crate::invalid("missing label token"))?;
+        let path =
+            hgl_ai_config::expand(path).map_err(|_| crate::invalid("invalid label token path"))?;
+        let runner = self
+            .clone()
+            .with_token_file(&path)
+            .map_err(|_| crate::invalid("cannot read label token"))?;
+        runner.exec(args, stdin).await
+    }
+
     async fn landing_write(&self, request: &MergeRequest, write: LandingWrite) -> Result<Output> {
         controller_merge::submit(self, request, write).await
     }
@@ -258,6 +284,7 @@ impl Gh for GhCli {
             .stderr(Stdio::piped())
             .env("GH_PROMPT_DISABLED", "1")
             .env("NO_COLOR", "1")
+            .env_remove("GH_DEBUG")
             .kill_on_drop(true);
         if let Some(t) = &self.token {
             cmd.env("GH_TOKEN", t);
@@ -340,6 +367,15 @@ pub fn is_read_only(args: &[String]) -> bool {
 }
 
 impl<G: Gh> Gh for ReadOnly<G> {
+    async fn label_write(
+        &self,
+        _: Option<&str>,
+        _: Vec<String>,
+        _: Option<Vec<u8>>,
+    ) -> Result<Output> {
+        Err(crate::invalid("dry run: refused label write"))
+    }
+
     fn git_read_token(&self) -> Option<&str> {
         self.0.git_read_token()
     }
@@ -929,6 +965,43 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn label_transport_uses_separate_token_and_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("gh");
+        std::fs::write(&script, "#!/bin/sh\n[ \"$GH_TOKEN\" = bot_secret ]\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "bot_secret\n").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let gh = GhCli {
+            program: script.display().to_string(),
+            token: Some("coordinator_secret".into()),
+            ..GhCli::default()
+        };
+        assert!(
+            gh.label_write(Some(token.to_str().unwrap()), vec![], None)
+                .await
+                .unwrap()
+                .ok
+        );
+        assert!(gh.label_write(None, vec![], None).await.is_err());
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            gh.label_write(Some(token.to_str().unwrap()), vec![], None)
+                .await
+                .is_err()
+        );
+        assert!(
+            ReadOnly(gh)
+                .label_write(Some(token.to_str().unwrap()), vec![], None)
+                .await
+                .is_err()
+        );
+    }
 
     fn a(v: &str) -> Vec<String> {
         v.split(' ').map(String::from).collect()

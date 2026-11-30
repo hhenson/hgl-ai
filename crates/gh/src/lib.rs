@@ -157,6 +157,7 @@ pub struct Settings {
     /// This host's label: it names the holder of a landing lock.
     pub host: String,
     pub owner: String,
+    label_token_file: Option<String>,
     pub(crate) receipt_carry_url: String,
     clone_url: String,
     pub repos: Vec<String>,
@@ -248,6 +249,7 @@ impl Settings {
         Ok(Settings {
             host: cfg.host.clone(),
             owner: g.owner.clone(),
+            label_token_file: g.label_token_file.clone(),
             receipt_carry_url: g.clone_url_for(gate::RECEIPT_CARRY_REPO),
             clone_url: g.clone_url.clone(),
             repos: g.repos.clone(),

@@ -73,19 +73,21 @@ The server user's step of `server install`:
 `server uninstall` removes them, keeping the server user's home and JetStream store
 unless `--purge`, which also removes the user.
 
-Give the coordinator its own fine-grained token with Metadata, Contents, Issues,
-Pull requests, Checks, Actions, and Commit statuses read access for the repositories.
-Grant **Issues: write** on `hgl-ai` for automatic tier labels on Ready PRs, and on
-the routed repositories for automatic sendback comments. Keep **Pull requests: read**
-on every non-bot coordinator token. With read-only Issues access the coordinator
-forwards sendback findings to the controller.
+Use separate fine-grained GitHub tokens, stored as mode 0600 files:
 
-The token step above stores the credential as the server user (`[github] token_file`).
-Run that step again to replace it. Run `hgl-ai doctor` as the coordinator user.
-Its `github tier labels` check probes the configured credential's access on
-`hgl-ai` by requesting removal of an impossible blank label from a PR.
-If tier processing fails, the controller receives a note and `coord.tiers` records
-the Ready head, timestamp and failure reason. The coordinator retries on later rounds.
+| Configuration | Repository permissions | Purpose |
+| --- | --- | --- |
+| Coordinator `[github] token_file` | Metadata, Contents, Issues, Pull requests, Checks, Actions and Commit statuses: read on routed repositories; Issues: write there if automatic sendback comments are enabled | Read PRs, checks, files and issues; post sendbacks. With Issues: read, sendbacks go to the controller. |
+| Fleet bot `[github] label_token_file` | Metadata: read and Pull requests: read and write on `hgl-ai` | Apply and remove Ready PR tier labels. |
+| Lander `[github] token_file` | Metadata, Contents, Issues, Pull requests, Checks, Actions and Commit statuses: read on routed repositories | Ordinary gate reads using the fleet bot. |
+| Lander `[github] merge_token_file` | Metadata: read, Contents and Pull requests: read and write on `hgl-ai` | Approve and merge a gated head. |
+
+Keep Pull requests: read on the coordinator's non-bot token. The installer token
+step stores `[github] token_file`; provision the separate fleet bot label token as
+the server user and set `[github] label_token_file`. Run `hgl-ai doctor` as that
+user. Its `github tier labels` check selects a PR using the coordinator token and
+probes the bot token by removing an impossible blank label from that PR. Failures
+are recorded at the Ready head and reported to the controller; later rounds retry.
 
 ### Owner setup for automated landing
 

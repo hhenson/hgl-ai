@@ -518,12 +518,47 @@ pub(crate) async fn label_ready<G: exec::Gh>(
                 break;
             }
             lock.confirm("writing Ready labels").await?;
-            let write = if add {
-                let body = serde_json::json!({"labels": [label]});
-                exec::write_json(gh, "POST", &labels_path, &body).await
+            let (args, body) = if add {
+                (
+                    vec![
+                        "api".into(),
+                        "-X".into(),
+                        "POST".into(),
+                        labels_path.clone(),
+                        "--input".into(),
+                        "-".into(),
+                    ],
+                    Some(
+                        serde_json::json!({"labels": [label]})
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                )
             } else {
-                exec::write(gh, "DELETE", &format!("{labels_path}/{label}"), &[]).await
+                (
+                    vec![
+                        "api".into(),
+                        "-X".into(),
+                        "DELETE".into(),
+                        format!("{labels_path}/{label}"),
+                    ],
+                    None,
+                )
             };
+            let write = gh
+                .label_write(s.label_token_file.as_deref(), args, body)
+                .await
+                .and_then(|out| {
+                    if out.ok {
+                        Ok(())
+                    } else if exec::is_rate_limit_text(&out.stderr)
+                        || exec::is_rate_limit_text(&out.stdout)
+                    {
+                        Err(Error::RateLimited("label write".into()))
+                    } else {
+                        Err(invalid("label write failed"))
+                    }
+                });
             write.map_err(|error| Error::ReadyTierWrite {
                 number,
                 rate_limited: matches!(error, Error::RateLimited(_)),

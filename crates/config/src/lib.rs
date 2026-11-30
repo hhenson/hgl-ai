@@ -316,10 +316,12 @@ pub struct Github {
     /// Clone URL template; `{owner}` and `{repo}` are replaced.
     #[serde(default = "default_clone_url")]
     pub clone_url: String,
-    /// The coordinator's GitHub token, mode 0600. Use Issues: write for automatic Ready tier
-    /// labels and sendbacks. Without this file, use `gh`'s own sign-in.
+    /// The coordinator's GitHub token, mode 0600. Without it, use `gh`'s sign-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<String>,
+    /// Fleet bot token used only for Ready PR tier label writes, mode 0600.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_token_file: Option<String>,
     /// Private controller or coordinator file, opened only to approve and merge a gated head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_token_file: Option<String>,
@@ -434,6 +436,7 @@ impl Default for Github {
             clone_url: default_clone_url(),
             token_file: None,
             merge_token_file: None,
+            label_token_file: None,
             landing_via_sudo: false,
         }
     }
