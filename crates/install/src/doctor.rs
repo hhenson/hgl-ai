@@ -667,7 +667,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                                 format!("installed, not running ({detail})"),
                                 service::system_log_hint(env.os, s),
                             ),
-                            State::NotInstalled => Check::fail(
+                            State::Unloaded | State::NotInstalled => Check::fail(
                                 name,
                                 format!("installed, not loaded ({detail})"),
                                 format!(
@@ -822,6 +822,14 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                     },
                 ),
                 State::Stopped => Check::fail(name, "installed, not running", hint),
+                State::Unloaded => Check::fail(
+                    name,
+                    "installed, not loaded",
+                    format!(
+                        "`sudo launchctl bootstrap system {}`",
+                        service::system_unit_path(env.os, s).display()
+                    ),
+                ),
                 State::NotInstalled if s == Service::Coord => {
                     Check::new(name, Level::Warn, "not installed on this hub host", None)
                 }
@@ -1666,6 +1674,36 @@ mod tests {
             assert!(home.detail.contains("755"));
             assert!(home.fix.as_deref().unwrap().contains("chmod 700"));
         }
+    }
+
+    /// An unloaded server daemon needs `bootstrap`; `kickstart` fails on it (hgl-ai#450).
+    #[tokio::test]
+    async fn macos_unloaded_server_daemon_is_installed_not_missing() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = healthy(d.path());
+        f.env.os = Os::MacOs;
+        let mut cfg = Config::new("hub");
+        cfg.server_user = Some(hgl_ai_config::ServerUser {
+            name: "_hgl-ai".into(),
+            home: "/Library/hgl-ai".into(),
+            console_url: None,
+            slack: false,
+            client_user: None,
+        });
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let plist = service::system_unit_path(Os::MacOs, Service::Hub);
+        f.present.borrow_mut().insert(plist.clone());
+        f.on(|cmd| match cmd.program.as_str() {
+            "id" => Output::success("501\n"),
+            "df" => Output::success(DF),
+            _ => Output::failure(113, ""),
+        });
+        let checks = run(&f, &FakeHub::up()).await;
+        let hub = check(&checks, "service hub").unwrap();
+        assert_eq!(hub.level, Level::Fail);
+        assert_eq!(hub.detail, "installed, not loaded");
+        let fix = format!("`sudo launchctl bootstrap system {}`", plist.display());
+        assert_eq!(hub.fix.as_deref(), Some(fix.as_str()));
     }
 
     #[tokio::test]
