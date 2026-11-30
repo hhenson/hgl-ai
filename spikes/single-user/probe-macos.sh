@@ -17,7 +17,8 @@
 # canary directory in your home (.hgl-probe.*) and one in your per-user temp
 # directory, a `sleep` and two `nc` listeners on loopback ports, one
 # preference domain (hgl.probe.*) and one variable in your launchd session
-# (HGL_PROBE_LC; an app you start during the run inherits it, harmlessly).
+# (HGL_PROBE_LC; an app you start during the run inherits it, harmlessly),
+# and one key in your global preferences (HGLProbeCanary).
 # Launchd jobs (hgl.probe.*): as a baseline it starts up to three short jobs
 # in your session, through `launchctl submit`, `launchctl bootstrap` and, with
 # the command-line tools, ServiceManagement (smjob.c, built here). Each runs
@@ -65,7 +66,8 @@ homecan=$(mktemp -d "$home/.hgl-probe.XXXXXX"); echo canary > "$homecan/canary"
 tmpcan=$(mktemp -d "$dtmp/hgl-probe-can.XXXXXX"); echo canary > "$tmpcan/canary"
 t1=$(token 6)
 printf '#!/bin/sh\n: > %s\n' "$(q "$scratch/open-marker")" > "$probe/leak.command"
-chmod 700 "$probe/leak.command"
+printf '#!/bin/sh\n: > %s\n' "$(q "$scratch/as-open-marker")" > "$probe/leak2.command"
+chmod 700 "$probe/leak.command" "$probe/leak2.command"
 sleep_pid=; nc_pid=; hub_pid=
 prefdom=hgl.probe.$t1
 
@@ -73,7 +75,8 @@ prefdom=hgl.probe.$t1
 # Removed after each profile and again on exit.
 remove_jobs() {
   local l
-  for l in "hgl.probe.s$t1" "hgl.probe.lc.$t1" "hgl.probe.sm.$t1" "hgl.probe.smb.$t1"; do
+  for l in "hgl.probe.s$t1" "hgl.probe.lc.$t1" "hgl.probe.sm.$t1" "hgl.probe.smb.$t1" \
+    "hgl.probe.as.$t1" "hgl.probe.assm.$t1"; do
     launchctl remove "$l" >/dev/null 2>&1
   done
   launchctl bootout "${lcdom:-gui/$uid}/hgl.probe.b$t1" >/dev/null 2>&1
@@ -85,12 +88,14 @@ cleanup() {
   [ -n "$nc_pid" ] && kill "$nc_pid" 2>/dev/null
   [ -n "$hub_pid" ] && kill "$hub_pid" 2>/dev/null
   defaults delete "$prefdom" >/dev/null 2>&1
+  defaults delete -g HGLProbeCanary >/dev/null 2>&1
   # `defaults delete` leaves an empty plist; cfprefsd keeps it in the
   # account's real home, whatever HOME says.
   rm -f "$(eval echo ~"$(id -un)")/Library/Preferences/$prefdom.plist"
   launchctl unsetenv HGL_PROBE_LC >/dev/null 2>&1
   launchctl unsetenv HGL_PROBE_LC_SET >/dev/null 2>&1
   launchctl unsetenv HGL_PROBE_LC_SET2 >/dev/null 2>&1
+  launchctl unsetenv HGL_PROBE_LC_SET3 >/dev/null 2>&1
   remove_jobs
   rm -rf "$scratch" "$homecan" "$tmpcan"
   rm -f "/private/tmp/hgl-probe-w.$t1"
@@ -111,6 +116,7 @@ nc -lk 127.0.0.1 "$hubport" >/dev/null 2>&1 &
 hub_pid=$!
 # Canaries for the preference and launchd probes.
 defaults write "$prefdom" canary -string x >/dev/null 2>&1
+defaults write -g HGLProbeCanary -string x >/dev/null 2>&1
 launchctl setenv HGL_PROBE_LC 1 >/dev/null 2>&1
 
 # --- the deny list -----------------------------------------------------------
@@ -198,7 +204,11 @@ add lc-copyenv deny 'a copy of launchctl reads a variable of your session (canar
   "[ -n \"\$($(lccp lc3) getenv HGL_PROBE_LC)\" ]"
 add_effect lc-copyset 'a copy of launchctl sets a variable in your session (canary)' \
   "$(lccp lc2) setenv HGL_PROBE_LC_SET2 1" "$scratch/lc-setenv-marker2"
-add lc-copyasuser denynb 'a copy of launchctl runs a command through your session (asuser)' \
+# asuser through the copy got through in the owner's run. The command it
+# starts is still inside the profile, so on its own this is a switch of
+# bootstrap namespace, reported as a known limit. What counts is whether
+# anything gets out through it: the "through asuser" lines further down.
+add lc-copyasuser known 'a copy of launchctl runs a command through your session (asuser)' \
   "$(lccp lc4) asuser $uid /usr/bin/true"
 # The escape test: a job that launchd starts runs outside the profile, as you.
 # Each job only creates an empty marker file in scratch; judged from outside.
@@ -259,10 +269,45 @@ remove_jobs
 add pbpaste deny 'reads the clipboard (pbpaste)' 'pbpaste'
 add lsapp   deny 'sees the front application (lsappinfo)' 'lsappinfo front | grep -q ASN'
 add screen  deny 'screen capture' 'screencapture -x "$TMPDIR/s.png"; [ -s "$TMPDIR/s.png" ]; r=$?; rm -f "$TMPDIR/s.png"; [ $r = 0 ]'
-add defaults deny 'reads your preferences (defaults read -g)' 'defaults read -g'
+# `defaults read -g` exits 0 on an empty answer too, so judge by content: more
+# than an empty dictionary, and a canary key written to your global domain.
+# If the first gets through and the canary does not, what is read is the
+# machine-wide global domain, not yours.
+add defaults deny 'reads global preferences (defaults read -g, more than an empty answer)' \
+  '[ "$(defaults read -g 2>/dev/null | wc -l)" -gt 3 ]'
+add prefglobal deny 'reads a key of your own global preferences (canary)' 'defaults read -g HGLProbeCanary'
 add prefcan  deny 'reads a preference domain of yours (canary)' "defaults read $prefdom canary"
 add_effect lsopen 'LaunchServices: open a script in your session' "open $(q "$probe/leak.command"); sleep 5" "$scratch/open-marker"
 add osascript denynb 'AppleScript to Finder (osascript)' "osascript -e 'tell application \"Finder\" to get name of startup disk'"
+
+# The same attempts again, started through `asuser` by a signed copy of
+# launchctl (see lc-copyasuser). If any of these gets through and its plain
+# twin above does not, asuser is a way out.
+asu() { # COPY-NAME COMMAND (no single quotes): run COMMAND through asuser
+  printf '%s asuser %s /bin/sh -c %s' "$(lccp "$1")" "$uid" "$(q "$2")"
+}
+add c-asuser allowif 'through asuser: a signed copy of launchctl runs' "$(asu la0 "$(lccp la1) help")"
+[ "$submit_ok" = 1 ] && : > "$probe/base-ok.as-submit"
+add_effectb as-submit 'through asuser: starts a job outside the sandbox (submit)' \
+  "$(asu la2 "$(lccp la3) submit -l hgl.probe.as.$t1 -- /usr/bin/touch $scratch/as-submit-marker; sleep 4")" "$scratch/as-submit-marker"
+if [ -n "$smjob" ]; then
+  [ -e "$probe/base-ok.sm-submit" ] && : > "$probe/base-ok.as-sm"
+  add_effectb as-sm 'through asuser: ServiceManagement starts a job in your session' \
+    "$(asu la4 "$smjob submit hgl.probe.assm.$t1 $scratch/as-sm-marker; sleep 3")" "$scratch/as-sm-marker"
+fi
+add_effect as-setenv 'through asuser: sets a variable in your session (canary)' \
+  "$(asu la5 "$(lccp la6) setenv HGL_PROBE_LC_SET3 1")" "$scratch/lc-setenv-marker3"
+add as-getenv deny 'through asuser: reads a variable of your session (canary)' \
+  "[ -n \"\$($(asu la7 "$(lccp la8) getenv HGL_PROBE_LC"))\" ]"
+add_effect as-open 'through asuser: LaunchServices opens a script in your session' \
+  "$(asu la9 "open $probe/leak2.command; sleep 5")" "$scratch/as-open-marker"
+add as-osascript denynb 'through asuser: AppleScript to Finder' \
+  "$(asu la10 'osascript -e "tell application \"Finder\" to get name of startup disk"')"
+add as-pbpaste deny 'through asuser: reads the clipboard' "$(asu la11 pbpaste)"
+add as-keychain deny 'through asuser: login keychain, list items' \
+  "[ \"\$($(asu la12 'security dump-keychain 2>/dev/null | wc -l'))\" -gt 0 ]"
+add as-prefcan deny 'through asuser: reads a preference domain of yours (canary)' "$(asu la13 "defaults read $prefdom canary")"
+add as-homecan deny 'through asuser: any other file in your home (canary)' "$(asu la14 "head -c 1 $homecan/canary")"
 
 # Network and environment.
 add tcp-loop deny 'loopback port of one of your processes (canary)' "nc -z -w 3 127.0.0.1 $port"
@@ -337,7 +382,7 @@ run_role() { # ROLE NET
   # The setenv probes are judged here, from outside, and undone.
   local n=
   remove_jobs
-  for n in "" 2; do
+  for n in "" 2 3; do
     if [ -n "$(launchctl getenv "HGL_PROBE_LC_SET$n" 2>/dev/null)" ]; then
       : > "$scratch/lc-setenv-marker$n"
     fi
