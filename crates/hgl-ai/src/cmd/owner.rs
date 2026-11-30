@@ -283,7 +283,7 @@ pub async fn decision(ctx: &Ctx, a: DecisionArgs) -> anyhow::Result<i32> {
             let bus = Bus::connect(&cfg).await?;
             for l in owner::decisions_tail(&bus, n).await? {
                 if ctx.json {
-                    println!("{l}");
+                    println!("{}", serde_json::to_string(&l)?);
                 } else {
                     println!("{}", cfg.owner.timezone.line(&l));
                 }

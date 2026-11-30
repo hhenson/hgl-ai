@@ -294,6 +294,7 @@ timezone = "Asia/Dubai"
 The default is UTC. The console, Slack digest and the lists above use the configured
 IANA zone. Console timestamps show the UTC instant on hover. Slack shows the
 configured offset to every reader. Stored timestamps and `--json` output use UTC.
+`hgl-ai --json decision tail` emits one JSON string per decision line.
 
 The owner can answer in the console or in Slack, as agreed in §2. Console pages
 include status reports (newest first), questions (open first, by priority; accept,
