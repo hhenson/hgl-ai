@@ -5,27 +5,29 @@
 class HglAi < Formula
   desc "Coordination tooling for a mixed fleet of coding agents"
   homepage "https://github.com/hhenson/hgl-ai"
-  version "0.1.0"
+  version "2026.11.1"
   license "MIT"
+
+  depends_on "git"
 
   on_macos do
     on_arm do
-      url "https://github.com/hhenson/hgl-ai/releases/download/v0.1.0/hgl-ai-0.1.0-aarch64-apple-darwin.tar.gz"
+      url "https://github.com/hhenson/hgl-ai/releases/download/2026.11.1/hgl-ai-2026.11.1-aarch64-apple-darwin.tar.gz"
       sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     end
     on_intel do
-      url "https://github.com/hhenson/hgl-ai/releases/download/v0.1.0/hgl-ai-0.1.0-x86_64-apple-darwin.tar.gz"
+      url "https://github.com/hhenson/hgl-ai/releases/download/2026.11.1/hgl-ai-2026.11.1-x86_64-apple-darwin.tar.gz"
       sha256 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/hhenson/hgl-ai/releases/download/v0.1.0/hgl-ai-0.1.0-aarch64-unknown-linux-musl.tar.gz"
+      url "https://github.com/hhenson/hgl-ai/releases/download/2026.11.1/hgl-ai-2026.11.1-aarch64-unknown-linux-musl.tar.gz"
       sha256 "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
     end
     on_intel do
-      url "https://github.com/hhenson/hgl-ai/releases/download/v0.1.0/hgl-ai-0.1.0-x86_64-unknown-linux-musl.tar.gz"
+      url "https://github.com/hhenson/hgl-ai/releases/download/2026.11.1/hgl-ai-2026.11.1-x86_64-unknown-linux-musl.tar.gz"
       sha256 "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
     end
   end
