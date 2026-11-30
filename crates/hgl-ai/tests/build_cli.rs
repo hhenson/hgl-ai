@@ -1332,6 +1332,94 @@ fn missing_detached_status_reports_dead_process() {
 }
 
 #[test]
+fn local_task_builds_seed_and_reuse_an_isolated_cargo_home() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = Scratch::new("cargo-home");
+    let shared = dir.0.join("shared");
+    let archive = "registry/cache/demo/old.crate";
+    let index = "registry/index/demo/.cache/old";
+    for part in [
+        archive,
+        index,
+        "git/db/demo/HEAD",
+        "registry/src/demo/lib.rs",
+    ] {
+        let path = shared.join(part);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "seed\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    symlink("old.crate", shared.join("registry/cache/demo/alias")).unwrap();
+    let task = dir.0.join("task");
+    std::fs::create_dir_all(task.join("src")).unwrap();
+    // Simulate interruption before the staged home was published.
+    let partial = task.join("cargo-home.seed");
+    std::fs::create_dir(&partial).unwrap();
+    std::fs::write(partial.join("partial"), "").unwrap();
+    let recipe = dir.0.join("recipe.toml");
+    std::fs::write(
+        &recipe,
+        r#"repo = "demo"
+[[step]]
+name = "cached"
+run = '''
+set -eu
+test "$CARGO_HOME" = "$HGL_AI_TASK_DIR/cargo-home"
+test -s "$CARGO_HOME/registry/cache/demo/old.crate"
+test -s "$CARGO_HOME/registry/index/demo/.cache/old"
+test -s "$CARGO_HOME/git/db/demo/HEAD"
+test ! -e "$CARGO_HOME/partial"
+test ! -e "$CARGO_HOME/registry/cache/demo/alias"
+test ! -e "$CARGO_HOME/registry/src"
+'''
+[[step]]
+name = "download"
+run = 'printf new > "$CARGO_HOME/registry/cache/demo/$HGL_AI_BUILD_ID.crate"'
+"#,
+    )
+    .unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+            .args(["--json", "build", "run", "demo", "--recipe"])
+            .arg(&recipe)
+            .env("HGL_AI_TASK_DIR", &task)
+            .env("HGL_AI_CONFIG", dir.0.join("missing"))
+            .env("CARGO_HOME", &shared)
+            .env_remove("HGL_AI_TURN")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = run();
+    let second = run();
+    let local = task.join("cargo-home");
+    for build in [first, second] {
+        let o = build.wait_with_output().unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+        let s: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        let id = s["id"].as_str().unwrap();
+        let downloaded = format!("registry/cache/demo/{id}.crate");
+        assert!(local.join(&downloaded).is_file());
+        assert!(!shared.join(&downloaded).exists());
+    }
+    assert!(!partial.exists());
+
+    std::fs::write(local.join(archive), "local\n").unwrap();
+    let o = run().wait_with_output().unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(
+        std::fs::read_to_string(local.join(archive)).unwrap(),
+        "local\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(shared.join(archive)).unwrap(),
+        "seed\n"
+    );
+}
+
+#[test]
 fn local_run_isolates_environment_without_a_task() {
     let dir = Scratch::new("env");
     let src = dir.0.join("src");

@@ -26,6 +26,8 @@ use hgl_ai_tree::layout::{CLONES, INBOX, SALVAGE, parse_task_dir_name};
 use super::note::{duration, read_bounded};
 use super::{Ctx, EXIT_FAIL, EXIT_OK, NotReady};
 
+mod cargo_home;
+
 #[derive(clap::Args)]
 pub struct Args {
     #[command(subcommand)]
@@ -651,10 +653,11 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         ],
     );
     let dirty = status.as_ref().is_some_and(|s| !s.is_empty());
+    let task = task_dir();
     let build = a
         .build_dir
         .clone()
-        .or_else(|| task_dir().map(|t| t.join("build")))
+        .or_else(|| task.as_ref().map(|t| t.join("build")))
         .unwrap_or_else(|| data_dir(cfg.as_ref()).join("build-cache").join(&repo));
     std::fs::create_dir_all(&build)?;
     let build = std::path::absolute(&build).unwrap_or(build);
@@ -691,11 +694,16 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         requester: Some(requester(cfg.as_ref())),
         recipe_rev: rev,
     };
+    let mut env = driver::build_env(&id, &ws);
+    if let Some(task) = task {
+        let home = cargo_home::prepare(&task, &src).context("preparing the task Cargo home")?;
+        env.push(("CARGO_HOME".into(), home.display().to_string()));
+    }
     let opts = Options {
         only: a.steps.clone(),
         keep_going: a.keep_going,
         trigger: local_trigger(a.pr_base, status.as_deref() == Some("")),
-        env: driver::build_env(&id, &ws),
+        env,
         log_dir: run_dir.clone(),
     };
     let cancel = Cancel::default();
