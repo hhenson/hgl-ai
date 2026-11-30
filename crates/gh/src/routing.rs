@@ -978,16 +978,23 @@ pub(crate) async fn round_with<G: Gh>(
         Err(e) => return Err(e),
     };
     let result = run(gh, settings, bus, infos, &lease, judgement).await;
-    let alerts = if matches!(result, Err(Error::RateLimited(_) | Error::Held { .. })) {
-        Ok(())
+    let result = if result.as_ref().is_err_and(stop_round) {
+        result
     } else {
-        watchdog::alert(gh, settings, bus, infos, &lease, chrono::Utc::now()).await
+        match watchdog::alert(gh, settings, bus, infos, &lease, chrono::Utc::now()).await {
+            Err(e) if stop_round(&e) => Err(e),
+            alerts => result.and(alerts),
+        }
     };
     lease.release().await;
-    match alerts {
-        Err(e @ Error::RateLimited(_)) => Err(e),
-        _ => result.and(alerts),
-    }
+    result
+}
+
+fn stop_round(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::RateLimited(_) | Error::Held { .. } | Error::LeaseLost(_) | Error::Auth(_)
+    )
 }
 
 async fn run<G: Gh>(

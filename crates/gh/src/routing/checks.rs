@@ -1041,6 +1041,8 @@ impl<G: Gh> Job<'_, G> {
         if ready_digest(id, body) != delivered.ready || self.main().await? != delivered.main {
             return Ok(false);
         }
+        // This is a new event. The Ready may have been sent before its GitHub mirror.
+        note.created_at = hgl_ai_proto::utc_now_stamp();
         self.deliver_observed(note).await?;
         Ok(true)
     }
@@ -1073,7 +1075,11 @@ impl<G: Gh> Job<'_, G> {
     }
 }
 
-fn bot_expired(note: &Note, wait: std::time::Duration, now: chrono::DateTime<chrono::Utc>) -> bool {
+pub(super) fn bot_expired(
+    note: &Note,
+    wait: std::time::Duration,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
     hgl_ai_proto::parse_stamp(&note.created_at)
         .is_some_and(|at| (now - at).to_std().is_ok_and(|age| age >= wait))
 }
@@ -1115,7 +1121,7 @@ pub(super) async fn drain(
             match job.advance(infos, judgement, &mut line).await {
                 Ok(true) => (),
                 Ok(false) => continue,
-                Err(e @ crate::Error::RateLimited(_)) => return Err(e),
+                Err(e) if stop_round(&e) => return Err(e),
                 Err(e) => {
                     failed_prs.insert((repo.to_owned(), pr));
                     error = Some(e);

@@ -205,8 +205,9 @@ also gets Readys after two distinct heads received reviews and Readys for PRs la
 For an automatic pool, a standing Ready from an allowed GitHub author is checked
 against retained review requests at the exact PR head. After 30 minutes (or the
 configured pre-check bot wait if longer), the coordinator alerts the controller
-when a Ready still stands without a review request. An escalation leaves the
-watchdog active. The alert is sent once per standing Ready while it is retained.
+when a Ready still stands without a review request. A parked Ready gets the full
+bot wait from the source note. An escalation leaves the watchdog active. The
+alert is sent once per standing Ready while it is retained.
 
 - **PROTO-20 — Owner and screen notes.** A note with sender `owner` travels on
   `hgl.notes.owner.<recipient>`, which only the console's hub user may publish. The

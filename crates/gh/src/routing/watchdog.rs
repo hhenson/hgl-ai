@@ -87,6 +87,11 @@ pub(super) async fn alert(
     if waiting.is_empty() {
         return Ok(());
     }
+    let parked = bus
+        .state_get(CHECKPOINT)
+        .await?
+        .and_then(|entry| serde_json::from_str::<Checkpoint>(&entry.value).ok())
+        .map_or_else(BTreeMap::new, |checkpoint| checkpoint.waiting);
     let trees = bus.trees().await?;
     for w in waiting
         .values_mut()
@@ -106,7 +111,13 @@ pub(super) async fn alert(
             if let (Some(repo), Some(head)) = (n.repo.as_deref(), n.head.as_deref())
                 && let Some(matches) = waiting.get_mut(repo).and_then(|prs| prs.get_mut(head))
             {
-                matches.retain(|w| !w.resolved_by(n, id.as_deref(), s));
+                matches.retain(|w| {
+                    let awaiting_bot = n.kind == Kind::Ready
+                        && n.recipient == s.coord_seat
+                        && parked.get(&item.seq) == Some(&w.pr.row.number)
+                        && !checks::bot_expired(n, s.precheck_bot_wait, now);
+                    !awaiting_bot && !w.resolved_by(n, id.as_deref(), s)
+                });
             }
         }
         if waiting
@@ -121,6 +132,7 @@ pub(super) async fn alert(
     let mut error = None;
     for w in waiting.values().flat_map(BTreeMap::values).flatten() {
         let (repo, pr, head) = (&w.pr.row.repo, w.pr.row.number, &w.pr.row.head);
+        lease.confirm("rechecking stalled Ready PR").await?;
         let current =
             match crate::gate::fetch_pr(gh, s, repo, pr)
                 .await
@@ -128,8 +140,13 @@ pub(super) async fn alert(
                     "could not recheck stalled Ready PR",
                 )) {
                 Ok(current) => current,
-                Err(e @ Error::RateLimited(_)) => return Err(e),
                 Err(e) => {
+                    lease
+                        .confirm("handling stalled Ready PR recheck failure")
+                        .await?;
+                    if stop_round(&e) {
+                        return Err(e);
+                    }
                     error.get_or_insert(e);
                     continue;
                 }

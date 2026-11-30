@@ -54,6 +54,10 @@ impl Flow {
         self.ready_at(HEAD, body).await
     }
     async fn ready_at(&mut self, head: &str, body: &str) -> u64 {
+        let note = self.ready_note(head, body);
+        self.bus.send(&note).await.unwrap().seq
+    }
+    fn ready_note(&mut self, head: &str, body: &str) -> Note {
         let body = format!("[codex] (w1) Ready: alpha#7 at {head}\n{body}");
         self.comment("fleet", &body);
         let mut note = Note::new(
@@ -65,6 +69,17 @@ impl Flow {
         note.repo = Some("alpha".into());
         note.issue = 980;
         note.head = Some(head.into());
+        note
+    }
+    async fn aged_ready(&mut self, note_age_minutes: i64, comment_age_minutes: i64) -> u64 {
+        let mut note = self.ready_note(HEAD, "test Ready");
+        let now = chrono::Utc::now();
+        note.created_at =
+            hgl_ai_proto::utc_stamp(now - chrono::Duration::minutes(note_age_minutes));
+        let comment_at = (now - chrono::Duration::minutes(comment_age_minutes)).to_rfc3339();
+        self.comments.last_mut().unwrap()["created_at"] = json!(comment_at);
+        self.infos[0].note = Some(crate::bot::NoteState::Ready);
+        self.infos[0].ready_at = Some(comment_at);
         self.bus.send(&note).await.unwrap().seq
     }
     fn gh(&self, base: FakeGh) -> FakeGh {
@@ -1160,6 +1175,139 @@ async fn no_review_alert_survives_a_cursor_advance_and_a_controller_handoff() {
         gh.calls().iter().filter(|c| c.contains("pulls/7")).count(),
         1
     );
+}
+
+#[tokio::test]
+async fn watchdog_waits_for_the_parked_ready_notes_bot_deadline() {
+    let Some(mut f) = Flow::new(&[]).await else {
+        return;
+    };
+    f.settings.precheck_bot_wait = Duration::from_secs(30 * 60);
+    let seq = f.aged_ready(5, 60).await;
+    let gh = f.gh(FakeGh::default());
+    f.run(&gh, &()).await.unwrap();
+    assert!(f.outputs(seq).await.is_empty());
+    let checkpoint = f.bus.state_get("coord.routing").await.unwrap().unwrap();
+    let state: Value = serde_json::from_str(&checkpoint.value).unwrap();
+    assert_eq!(state["waiting"][seq.to_string()], 7);
+
+    // Move the bot deadline before the same source note age. A pending evaluator
+    // keeps the Ready parked, so the watchdog must now report the wait.
+    f.settings.precheck_bot_wait = Duration::from_secs(60);
+    f.run(&gh, &Pending).await.unwrap();
+    f.run(&gh, &Pending).await.unwrap();
+    let outputs = f.outputs(seq).await;
+    assert_eq!(outputs.len(), 1);
+    assert!(outputs[0].body.contains("without a review request"));
+}
+
+#[tokio::test]
+async fn watchdog_recognizes_sendback_of_a_ready_sent_before_its_github_comment() {
+    let Some(mut f) = Flow::new(&[("PC-5", "mechanical", "active")]).await else {
+        return;
+    };
+    let seq = f.aged_ready(120, 60).await;
+    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
+    f.run(&gh, &()).await.unwrap();
+    let outputs = f.outputs(seq).await;
+    assert_eq!(outputs.len(), 1, "{outputs:?}");
+    assert_eq!(outputs[0].kind, Kind::Sendback);
+    assert_eq!(outputs[0].head.as_deref(), Some(HEAD));
+    assert!(
+        outputs[0].created_at.as_str()
+            >= hgl_ai_proto::utc_stamp(
+                crate::table::parse_time(f.infos[0].ready_at.as_deref().unwrap()).unwrap()
+            )
+            .as_str()
+    );
+    // The next pass can still see the old GitHub snapshot after a restart.
+    f.run(&gh, &()).await.unwrap();
+    assert_eq!(f.outputs(seq).await, outputs);
+    assert_eq!(posts(&gh, "comments"), 1);
+}
+
+fn purge_routing_lease(url: &str) {
+    let purged: Value = serde_json::from_str(&js_api(
+        url,
+        "$JS.API.STREAM.PURGE.KV_HGL_LOCKS",
+        r#"{"filter":"$KV.HGL_LOCKS.lock.coord.routing"}"#,
+    ))
+    .unwrap();
+    assert_eq!(purged["purged"], 1, "{purged}");
+}
+
+#[tokio::test]
+async fn watchdog_stops_before_rechecks_if_routing_loses_the_lease_or_auth() {
+    for first_read in [
+        None,
+        Some("HTTP 502"),
+        Some("Bad credentials (HTTP 401): private response"),
+    ] {
+        let Some(mut f) = Flow::new(&[]).await else {
+            return;
+        };
+        let note_age = if first_read.is_none() { 5 } else { 120 };
+        let seq = f.aged_ready(note_age, 60).await;
+        let (script, trigger) = match first_read {
+            // The bot read is the last GitHub call before writing the parked job.
+            None => (FakeGh::default(), "pulls/7/reviews"),
+            Some(error) => (
+                FakeGh::default()
+                    .push_fail_once("pulls/7", error)
+                    .fail("pulls/7", "API rate limit exceeded"),
+                "pulls/7",
+            ),
+        };
+        let auth = first_read.is_some_and(|error| error.contains("401"));
+        let url = f._hub.url.clone();
+        let gh = Before::new(f.gh(script), trigger, async move {
+            if !auth {
+                purge_routing_lease(&url);
+            }
+        });
+        let err = crate::routing::round_with(&gh, &f.settings, &f.bus, &f.infos, &())
+            .await
+            .unwrap_err();
+        if auth {
+            assert!(matches!(err, Error::Auth(_)), "{err}");
+            assert!(!err.to_string().contains("private response"));
+        } else {
+            assert!(matches!(err, Error::LeaseLost(_)), "{err}");
+        }
+        let calls = gh.gh.calls();
+        assert!(calls.last().unwrap().contains(trigger), "{calls:?}");
+        if first_read.is_some() {
+            assert_eq!(calls.len(), 1, "{calls:?}");
+        }
+        assert!(f.outputs(seq).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn watchdog_recheck_rate_limit_cannot_hide_a_lost_routing_lease() {
+    let Some(mut f) = Flow::new(&[]).await else {
+        return;
+    };
+    let seq = f.aged_ready(120, 60).await;
+    f.bus
+        .state_put(
+            "coord.routing",
+            &json!({"after": seq, "digest": []}).to_string(),
+        )
+        .await
+        .unwrap();
+    let url = f._hub.url.clone();
+    let gh = Before::new(
+        FakeGh::default().fail("pulls/7", "API rate limit exceeded"),
+        "pulls/7",
+        async move { purge_routing_lease(&url) },
+    );
+    let err = crate::routing::round_with(&gh, &f.settings, &f.bus, &f.infos, &())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::LeaseLost(_)), "{err}");
+    assert_eq!(gh.gh.calls().len(), 1);
+    assert!(f.outputs(seq).await.is_empty());
 }
 
 #[tokio::test]
