@@ -140,6 +140,7 @@ pub struct GateRules {
     pub tier3_paths: Vec<String>,
     pub tier3_new_exceptions: Vec<String>,
     pub verdicts: Vec<String>,
+    pub hosted: hgl_ai_config::github::HostedChecks,
     /// Check names that must be present and passed (ROLE-20).
     pub required_checks: Vec<String>,
     pub relax_paths: Vec<Regex>,
@@ -150,6 +151,10 @@ pub struct GateRules {
 }
 
 impl GateRules {
+    pub(crate) fn hosted_advisory_after_builds(&self) -> bool {
+        self.hosted == hgl_ai_config::github::HostedChecks::Advisory && !self.verdicts.is_empty()
+    }
+
     pub fn relax_configured(&self) -> bool {
         !self.relax_paths.is_empty()
     }
@@ -305,6 +310,7 @@ impl Settings {
                 .unwrap_or_else(|| hgl_ai_config::github::default_tier3_paths(repo)),
             tier3_new_exceptions: r.tier3_new_exceptions,
             verdicts: r.verdicts.clone(),
+            hosted: r.hosted,
             required_checks: r.checks.clone(),
             // Checked in `from_config`.
             relax_paths: regexes("relax_paths", &r.relax_paths).unwrap_or_default(),

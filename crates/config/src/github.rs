@@ -93,6 +93,21 @@ impl ReviewPool {
     }
 }
 
+/// How hosted GitHub checks affect the landing gate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostedChecks {
+    #[default]
+    Required,
+    Advisory,
+}
+
+impl HostedChecks {
+    fn is_required(&self) -> bool {
+        *self == Self::Required
+    }
+}
+
 /// Gate settings of one repository: `[github.gate.<repo>]`. A repository not listed has
 /// the defaults ([`RepoGate::default`]): a review receipt is required.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +132,9 @@ pub struct RepoGate {
     /// (docs/build.md BUILD-15).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verdicts: Vec<String>,
+    /// Advisory checks are reported once all configured local build verdicts pass.
+    #[serde(default, skip_serializing_if = "HostedChecks::is_required")]
+    pub hosted: HostedChecks,
     /// The checks a merge needs (docs/roles.md ROLE-20): check-run names or commit-status
     /// contexts, each present at the head and passed. Every other check present must pass
     /// as well; with none listed and none present, a mergeable pull request merges.
@@ -174,6 +192,7 @@ impl Default for RepoGate {
             tier3_paths: None,
             tier3_new_exceptions: Vec::new(),
             verdicts: Vec::new(),
+            hosted: HostedChecks::Required,
             checks: Vec::new(),
             relax_paths: Vec::new(),
             relax_required: Vec::new(),
@@ -391,6 +410,7 @@ fn default_gates() -> BTreeMap<String, RepoGate> {
             RepoGate {
                 checks: strings(&["lint", "test (ubuntu-latest)"]),
                 verdicts: strings(&["macos"]),
+                hosted: HostedChecks::Advisory,
                 train: true,
                 ..RepoGate::default()
             },
@@ -526,6 +546,11 @@ tier3 = []"#,
         let of = |r: &str| all.get(r).map(|g| g.checks.clone()).unwrap_or_default();
         assert_eq!(of("hgl-ai"), ["lint", "test (ubuntu-latest)"]);
         assert_eq!(all["hgl-ai"].verdicts, ["macos"]);
+        assert_eq!(all["hgl-ai"].hosted, HostedChecks::Advisory);
+        assert!(
+            all.iter()
+                .all(|(repo, g)| repo == "hgl-ai" || g.hosted == HostedChecks::Required)
+        );
         assert!(all["hgl-ai"].train);
         assert_eq!(of("hgl-project"), ["docs/readthedocs.org:hgl-project"]);
         assert_eq!(of("homebrew-hgraph"), ["linux-formula"]);
@@ -547,6 +572,24 @@ tier3 = []"#,
         for o in ["test (macos-latest)", "test (windows-latest)"] {
             assert!(!compiler.iter().any(|c| c == o), "{o}");
         }
+    }
+
+    #[test]
+    fn hosted_checks_policy_defaults_to_required_and_round_trips() {
+        for (input, policy, output) in [
+            ("", HostedChecks::Required, ""),
+            (r#"hosted = "required""#, HostedChecks::Required, ""),
+            (
+                r#"hosted = "advisory""#,
+                HostedChecks::Advisory,
+                r#"hosted = "advisory""#,
+            ),
+        ] {
+            let gate: RepoGate = toml::from_str(input).unwrap();
+            assert_eq!(gate.hosted, policy);
+            assert_eq!(toml::to_string(&gate).unwrap().trim(), output);
+        }
+        assert!(toml::from_str::<RepoGate>(r#"hosted = "off""#).is_err());
     }
 
     #[test]

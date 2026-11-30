@@ -24,6 +24,7 @@ relax_optional = ['^test \((macos|windows)-latest\)$']
 [github.gate.hgl-ai]
 checks = ["lint", "test (ubuntu-latest)"]
 verdicts = ["macos"]
+hosted = "advisory"
 train = true
 tier3_paths = [
   "crates/gh/src/gate.rs", "crates/gh/src/land.rs", "crates/gh/src/merge.rs",

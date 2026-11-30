@@ -182,6 +182,7 @@ seats = ["r1", "r2"]                    # fallback for omitted tiers
 [github.gate.hgl-compiler]             # per repository; every key optional
 review_receipt = true                  # default: a clean receipt from another family (ROLE-11)
 verdicts = ["linux", "mac", "windows"] # local build verdicts the merge needs (a platform; `mac` is macOS)
+hosted = "required"                   # default: enforce hosted checks (ROLE-20)
 checks = ["lint", "test (ubuntu-latest)", "cpp (plain, runtime and core)", "cpp (plain, sdk)",
           "cpp (sanitize, runtime and core)", "cpp (sanitize, sdk)"]   # required (ROLE-20)
 relax_required = ["lint", "test (ubuntu-latest)", "cpp (plain, runtime and core)", "cpp (plain, sdk)",
@@ -190,6 +191,7 @@ relax_required = ["lint", "test (ubuntu-latest)", "cpp (plain, runtime and core)
 [github.gate.hgl-ai]
 checks = ["lint", "test (ubuntu-latest)"]
 verdicts = ["macos"]
+hosted = "advisory"                   # built-in hgl-ai setting, after all local verdicts pass
 train = true
 # coordinator_lands = true             # explicit opt-in, default false in every repository;
                                        # refused for hgl_spec, hgl_core and spec_repos (owner merges)
