@@ -2167,6 +2167,280 @@ async fn auto_land_blocks_registered_task_risk_on_custom_branch() {
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
+async fn excluded_proven_car_resets_before_departure_and_recovers() {
+    struct Excluded;
+    impl train::Inspect for Excluded {
+        async fn auto_land_block(&self, _: &train::Car) -> crate::Result<Option<String>> {
+            Ok(Some("hold".into()))
+        }
+        async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
+            panic!("excluded car reached gate")
+        }
+    }
+    let Some(h) = hub() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| -> String {
+        let o = Command::new("git")
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dir.path().join("none"))
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap().trim().into()
+    };
+    git(&["init", "-q", "--template=", "-b", "main"]);
+    git(&["commit", "-qm", "base", "--allow-empty"]);
+    git(&["switch", "-qc", "car"]);
+    std::fs::write(dir.path().join("own"), "own").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "own"]);
+    let own = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "main"]);
+    std::fs::write(dir.path().join("ahead"), "ahead").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "ahead"]);
+    let ahead = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "car"]);
+    git(&["merge", "--no-ff", "-qm", "train", &ahead]);
+    let built = git(&["rev-parse", "HEAD"]);
+    let remote = tempfile::tempdir().unwrap();
+    let url = remote.path().to_str().unwrap();
+    git(&["clone", "-q", "--bare", ".", url]);
+    let b = bus(&h).await;
+    let s = settings();
+    let pr = |sha: &str| {
+        serde_json::json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":sha,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
+    };
+    let before = FakeGh::default().on("pulls/7", &pr(&built));
+    let lock = LandLock::acquire(&b, "alpha", "exclude built car", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&b, "alpha").await.unwrap();
+    snapshot.train.cars.push(train::Car {
+        pr: 7,
+        own: own.clone(),
+        head: built.clone(),
+        ready_at: "20261129T000000Z".into(),
+        ahead: Some(ahead.clone()),
+        merge: Some(train::MergeKind::Tool),
+        asked: None,
+        asked_at: None,
+        review_asked: None,
+        rebuild: false,
+        unproven: false,
+        tool_merges: vec![train::ToolMerge {
+            from: own.clone(),
+            ahead,
+            head: built,
+        }],
+    });
+    train::write(&b, "alpha", &lock, &mut snapshot)
+        .await
+        .unwrap();
+    let pass = train::step_existing(
+        &before,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snapshot,
+        &Excluded,
+        &[],
+        url,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pass.lines, ["#7: restoring excluded car"]);
+    assert_eq!(
+        snapshot.train.pending.as_ref().unwrap().op,
+        train::Operation::Reset
+    );
+    lock.release().await;
+    let lock = LandLock::acquire(&b, "alpha", "restart", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&b, "alpha").await.unwrap();
+    let after = FakeGh::default().on("pulls/7", &pr(&own));
+    assert!(
+        train::resume(&after, &s, &b, "alpha", &lock, &mut snapshot, url)
+            .await
+            .unwrap()
+    );
+    assert_eq!(snapshot.train.cars[0].head, own);
+    assert!(snapshot.train.pending.is_none());
+    let pass = train::step_existing(
+        &after,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snapshot,
+        &Excluded,
+        &[],
+        url,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pass.lines, ["#7: automatic landing excluded"]);
+    assert!(snapshot.train.cars.is_empty());
+    assert!(snapshot.train.left.is_empty());
+    lock.release().await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn excluded_built_car_cannot_reenter_until_original_head_is_restored() {
+    use crate::{bot::NoteState, candidates::Candidate};
+    struct Excluded;
+    impl train::Inspect for Excluded {
+        async fn auto_land_block(&self, _: &train::Car) -> crate::Result<Option<String>> {
+            Ok(Some("hold".into()))
+        }
+        async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
+            panic!("excluded car reached gate")
+        }
+    }
+    struct Yes;
+    impl train::Admission for Yes {
+        async fn approved(&self, _: &Candidate, _: &str) -> crate::Result<bool> {
+            Ok(true)
+        }
+    }
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let own = "a".repeat(40);
+    let built = "b".repeat(40);
+    let main = "c".repeat(40);
+    let pr = |sha: &str| {
+        serde_json::json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":sha,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
+    };
+    let lock = LandLock::acquire(&b, "alpha", "exclude built car", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&b, "alpha").await.unwrap();
+    snapshot.train.cars.push(train::Car {
+        pr: 7,
+        own: own.clone(),
+        head: built.clone(),
+        ready_at: "20261129T000000Z".into(),
+        ahead: Some(main.clone()),
+        merge: Some(train::MergeKind::Tool),
+        asked: None,
+        asked_at: None,
+        review_asked: None,
+        rebuild: false,
+        unproven: true,
+        tool_merges: vec![],
+    });
+    train::write(&b, "alpha", &lock, &mut snapshot)
+        .await
+        .unwrap();
+    let gh = FakeGh::default().on("pulls/7", &pr(&built));
+    train::step_existing(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snapshot,
+        &Excluded,
+        &[],
+        "unused",
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(snapshot.train.cars.is_empty());
+    assert_eq!(
+        snapshot.train.left[0].restore_head.as_deref(),
+        Some(own.as_str())
+    );
+    lock.release().await;
+    let lock = LandLock::acquire(&b, "alpha", "restart", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&b, "alpha").await.unwrap();
+    let candidate = |head: String| Candidate {
+        repo: "alpha".into(),
+        number: 7,
+        head,
+        note: NoteState::Ready,
+        ready_at: chrono::DateTime::parse_from_rfc3339("2026-11-29T01:00:00Z")
+            .unwrap()
+            .into(),
+        url: String::new(),
+    };
+    assert!(
+        train::admit(
+            &gh,
+            &s,
+            &b,
+            "alpha",
+            &lock,
+            &mut snapshot,
+            &[candidate(built)],
+            &Yes,
+            false
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        train::admit(
+            &gh,
+            &s,
+            &b,
+            "alpha",
+            &lock,
+            &mut snapshot,
+            &[candidate("d".repeat(40))],
+            &Yes,
+            false
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    let gh = FakeGh::default().on("pulls/7", &pr(&own)).on(
+        "git/ref/heads/main",
+        &serde_json::json!({"object":{"sha":main}}).to_string(),
+    );
+    assert_eq!(
+        train::admit(
+            &gh,
+            &s,
+            &b,
+            "alpha",
+            &lock,
+            &mut snapshot,
+            &[candidate(own.clone())],
+            &Yes,
+            false
+        )
+        .await
+        .unwrap(),
+        [7]
+    );
+    assert_eq!(snapshot.train.cars[0].own, own);
+    assert!(
+        snapshot
+            .train
+            .left
+            .iter()
+            .all(|left| left.restore_head.is_none())
+    );
+    lock.release().await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
 async fn excluded_car_leaves_and_followers_rebuild() {
     struct Excluded;
     impl train::Inspect for Excluded {
