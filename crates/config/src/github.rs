@@ -8,21 +8,52 @@ use hgl_ai_proto::Seat;
 use serde::{Deserialize, Serialize};
 
 /// The reviewer pool for one repository: `[github.review_pools.<repo>]`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewPool {
+    /// Fallback when the routed tier has no configured list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seats: Vec<Seat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier1: Option<Vec<Seat>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier2: Option<Vec<Seat>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier3: Option<Vec<Seat>>,
     /// The controller handles all review routing for this repository.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub manual: bool,
 }
 
 impl ReviewPool {
+    pub fn has_tiers(&self) -> bool {
+        self.tier1.is_some() || self.tier2.is_some() || self.tier3.is_some()
+    }
+
+    pub fn seats_for(&self, tier: u8) -> &[Seat] {
+        match tier {
+            1 => self.tier1.as_deref(),
+            2 => self.tier2.as_deref(),
+            3 => self.tier3.as_deref(),
+            _ => return &[],
+        }
+        .unwrap_or(&self.seats)
+    }
+
+    pub fn all_seats(&self) -> impl Iterator<Item = &Seat> {
+        self.seats.iter().chain(
+            [&self.tier1, &self.tier2, &self.tier3]
+                .into_iter()
+                .flatten()
+                .flatten(),
+        )
+    }
+
     pub fn automatic(&self, repo: &str, spec_repos: &[String]) -> bool {
         !matches!(repo, "hgl_spec" | "hgl_core")
             && !spec_repos.iter().any(|spec| spec == repo)
             && !self.manual
-            && !self.seats.is_empty()
+            && self.all_seats().next().is_some()
     }
 }
 
@@ -408,6 +439,32 @@ pub fn validate_pins(pins: &[Pin]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewer_pool_tier_overrides_round_trip_and_fall_back_only_when_omitted() {
+        for config in [
+            r#"seats = ["r1"]"#,
+            r#"tier2 = ["r2"]"#,
+            r#"seats = ["r1"]
+tier2 = ["r2"]
+tier3 = []"#,
+        ] {
+            let pool: ReviewPool = toml::from_str(config).unwrap();
+            assert!(pool.automatic("alpha", &[]));
+            assert!(!pool.automatic("hgl_spec", &[]));
+            assert_eq!(pool.seats_for(1), pool.seats);
+            if pool.has_tiers() {
+                assert_eq!(pool.seats_for(2), [Seat::new("r2").unwrap()]);
+                assert!(pool.seats_for(3).is_empty());
+            } else {
+                assert_eq!(pool.seats_for(3), pool.seats);
+            }
+            assert_eq!(
+                toml::from_str::<ReviewPool>(&toml::to_string(&pool).unwrap()).unwrap(),
+                pool
+            );
+        }
+    }
 
     #[test]
     fn required_checks_of_the_fleet() {

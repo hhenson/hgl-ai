@@ -78,7 +78,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         "alpha".into(),
         ReviewPool {
             seats: vec![r1.clone(), r2.clone(), r3.clone()],
-            manual: false,
+            ..Default::default()
         },
     );
     let h = HostRecord {
@@ -554,7 +554,7 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         "alpha".into(),
         ReviewPool {
             seats: vec![reviewer.clone()],
-            manual: false,
+            ..Default::default()
         },
     );
     b.host_put(&HostRecord {
