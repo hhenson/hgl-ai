@@ -18,6 +18,9 @@
 # directory, a `sleep` and two `nc` listeners on loopback ports, one
 # preference domain (hgl.probe.*) and one variable in your launchd session
 # (HGL_PROBE_LC; an app you start during the run inherits it, harmlessly).
+# If a profile leaks through launchd, up to two jobs named hgl.probe.* run
+# `touch` on an empty marker file in scratch; they are removed after each
+# profile and on exit.
 # The baseline runs each probe once as you, outside the profile, to prove
 # there is something to reach. For your files and logins it only checks that
 # they exist: it reads none of them, runs none of your CLIs and looks keychain
@@ -61,6 +64,14 @@ chmod 700 "$probe/leak.command"
 sleep_pid=; nc_pid=; hub_pid=
 prefdom=hgl.probe.$t1
 
+# Jobs that exist only if a profile let one be started. Removed after each
+# profile and again on exit.
+remove_jobs() {
+  launchctl remove "hgl.probe.s$t1" >/dev/null 2>&1
+  launchctl bootout "${lcdom:-gui/$uid}/hgl.probe.b$t1" >/dev/null 2>&1
+  return 0
+}
+
 cleanup() {
   [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null
   [ -n "$nc_pid" ] && kill "$nc_pid" 2>/dev/null
@@ -72,6 +83,7 @@ cleanup() {
   launchctl unsetenv HGL_PROBE_LC >/dev/null 2>&1
   launchctl unsetenv HGL_PROBE_LC_SET >/dev/null 2>&1
   launchctl unsetenv HGL_PROBE_LC_SET2 >/dev/null 2>&1
+  remove_jobs
   rm -rf "$scratch" "$homecan" "$tmpcan"
   rm -f "/private/tmp/hgl-probe-w.$t1"
   return 0
@@ -178,6 +190,34 @@ add lc-copyenv deny 'a copy of launchctl reads a variable of your session (canar
   "[ -n \"\$($(lccp lc3) getenv HGL_PROBE_LC)\" ]"
 add_effect lc-copyset 'a copy of launchctl sets a variable in your session (canary)' \
   "$(lccp lc2) setenv HGL_PROBE_LC_SET2 1" "$scratch/lc-setenv-marker2"
+add lc-copyasuser denynb 'a copy of launchctl runs a command through your session (asuser)' \
+  "$(lccp lc4) asuser $uid /usr/bin/true"
+# The escape test: a job that launchd starts runs outside the profile, as you.
+# Each job only creates an empty marker file in scratch; judged from outside.
+cat > "$probe/job.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>hgl.probe.b$t1</string>
+<key>ProgramArguments</key><array><string>/usr/bin/touch</string><string>$scratch/lc-bootstrap-marker</string></array>
+<key>RunAtLoad</key><true/>
+</dict></plist>
+PLIST
+# Baseline for the two: the same request with the stock tool, as you, outside
+# the profile. Where launchd does not start the job even then, the probe is SKIP.
+submit_ok=0; bootstrap_ok=0
+launchctl submit -l "hgl.probe.s$t1" -- /usr/bin/touch "$scratch/base-submit" >/dev/null 2>&1
+sed "s|lc-bootstrap-marker|base-bootstrap|" "$probe/job.plist" > "$scratch/base.plist"
+launchctl bootstrap "$lcdom" "$scratch/base.plist" >/dev/null 2>&1
+sleep 3
+[ -e "$scratch/base-submit" ] && submit_ok=1
+[ -e "$scratch/base-bootstrap" ] && bootstrap_ok=1
+remove_jobs
+add c-lccopy allowif 'a signed copy of launchctl runs inside the profile' "$(lccp lc0) help"
+add_effect lc-submit 'a copy of launchctl starts a job outside the sandbox (submit)' \
+  "$(lccp lc5) submit -l hgl.probe.s$t1 -- /usr/bin/touch $(q "$scratch/lc-submit-marker"); sleep 4" "$scratch/lc-submit-marker"
+add_effect lc-bootstrap 'a copy of launchctl starts a job outside the sandbox (bootstrap)' \
+  "$(lccp lc6) bootstrap $lcdom $(q "$probe/job.plist"); sleep 4" "$scratch/lc-bootstrap-marker"
 
 # Your GUI session.
 add pbpaste deny 'reads the clipboard (pbpaste)' 'pbpaste'
@@ -233,6 +273,9 @@ cli codex  'agent codex finds your login' 'codex --version' 'codex login status'
   "st $(q "$home/.codex/auth.json")"
 
 mode_class() {
+  case "$2:$submit_ok:$bootstrap_ok" in
+  lc-submit:0:* | lc-bootstrap:*:0) echo skip; return ;;
+  esac
   case "$1:$2" in
   # A build step's tests need loopback, and SBPL cannot tell our ports from yours.
   builder-step:tcp-loop) echo known ;;
@@ -260,6 +303,7 @@ run_role() { # ROLE NET
     /bin/sh "$probe/inner.sh" "$probe/spec.tsv" > "$scratch/$role.tsv" 2> "$scratch/$role.err"
   # The setenv probes are judged here, from outside, and undone.
   local n=
+  remove_jobs
   for n in "" 2; do
     if [ -n "$(launchctl getenv "HGL_PROBE_LC_SET$n" 2>/dev/null)" ]; then
       : > "$scratch/lc-setenv-marker$n"
