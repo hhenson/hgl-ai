@@ -264,9 +264,14 @@ SEAT` (ROLE-15); no `assign` follows.
 
 Triage and the controller use `hgl-ai gh pick-worker REPO ISSUE` before an
 implementation assignment. Configure `[github.implementor_pool]` with an allowlist,
-exclusions and optional `prefer_balanced`. When enabled, routine issues prefer a
-balanced model and complex, tier-3 or risk-high issues prefer frontier. Otherwise pool order
-decides; if the preferred tier is unavailable, pool order is the fallback. Model
+exclusions and optional `prefer_balanced`. A free seat has one live implementor
+heartbeat, no running turn and fewer than `max_active` active tasks (default 2).
+Each distinct task with a current implementor tree counts once. A task with a
+standing Ready at the head of its open PR doesn't count unless `count_in_review`
+is enabled. `--json` lists every pool seat in order, with `excluded_by` naming its
+first exclusion rule or `null` if eligible. With tier preference enabled, routine
+issues prefer a balanced model and complex, tier-3 or risk-high issues prefer
+frontier. Pool order decides ties and provides the fallback. Model
 tiers are matched to `[models]` by family and active model slug, or to the pool's
 explicit `balanced_models` and `frontier_models` slug lists. The command reads
 live seats and registered trees, but reserves nothing: recheck availability before
