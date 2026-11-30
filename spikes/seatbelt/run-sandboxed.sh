@@ -8,7 +8,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 role=$1; net=$2; shift 2
 [ "$1" = "--" ] && shift
-: "${TMPDIR:?set TMPDIR to the run's scratch directory}"
+: "${TMPDIR:?set TMPDIR to the scratch directory of the run}"
 tmp=$(/bin/realpath "$TMPDIR")
 profile=$(/usr/bin/mktemp "$tmp/profile.XXXXXX")
 cat "$here/common.sb" "$here/role-$role.sb" "$here/net-$net.sb" "$here/deny-last.sb" > "$profile"
