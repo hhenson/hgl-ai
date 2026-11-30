@@ -54,6 +54,10 @@ impl Flow {
         self.ready_at(HEAD, body).await
     }
     async fn ready_at(&mut self, head: &str, body: &str) -> u64 {
+        let note = self.ready_note(head, body);
+        self.bus.send(&note).await.unwrap().seq
+    }
+    fn ready_note(&mut self, head: &str, body: &str) -> Note {
         let body = format!("[codex] (w1) Ready: alpha#7 at {head}\n{body}");
         self.comment("fleet", &body);
         let mut note = Note::new(
@@ -65,6 +69,17 @@ impl Flow {
         note.repo = Some("alpha".into());
         note.issue = 980;
         note.head = Some(head.into());
+        note
+    }
+    async fn aged_ready(&mut self, note_age_minutes: i64, comment_age_minutes: i64) -> u64 {
+        let mut note = self.ready_note(HEAD, "test Ready");
+        let now = chrono::Utc::now();
+        note.created_at =
+            hgl_ai_proto::utc_stamp(now - chrono::Duration::minutes(note_age_minutes));
+        let comment_at = (now - chrono::Duration::minutes(comment_age_minutes)).to_rfc3339();
+        self.comments.last_mut().unwrap()["created_at"] = json!(comment_at);
+        self.infos[0].note = Some(crate::bot::NoteState::Ready);
+        self.infos[0].ready_at = Some(comment_at);
         self.bus.send(&note).await.unwrap().seq
     }
     fn gh(&self, base: FakeGh) -> FakeGh {
@@ -689,9 +704,15 @@ async fn pending_ready_rechecks_pr_owner_and_withdrawal_even_with_risk_high() {
         f.run(&gh, &()).await.unwrap();
         let outputs = f.outputs(seq).await;
         if case == "foreign withdrawal" {
-            assert_eq!(outputs.len(), 1);
+            assert_eq!(outputs.len(), 2);
             assert_eq!(outputs[0].kind, Kind::Ready);
             assert_eq!(outputs[0].recipient, f.settings.controller);
+            assert!(
+                outputs[0]
+                    .body
+                    .starts_with("[coord] Escalated to controller:")
+            );
+            assert!(outputs[1].body.contains("forwarded to controller"));
             // Restart after forwarding the Ready with the previous checkpoint.
             f.bus
                 .state_put("coord.routing", &parked.value)
@@ -817,9 +838,14 @@ async fn lost_post_with_advanced_main_delivers_ready_to_controller_once() {
     f.run(&recovered, &()).await.unwrap();
     assert!(recovered.inputs.lock().unwrap().is_empty());
     let outputs = f.outputs(seq).await;
-    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs.len(), 2);
     assert_eq!(outputs[0].kind, Kind::Ready);
     assert_eq!(outputs[0].recipient.as_str(), "controller");
+    assert!(
+        outputs[0]
+            .body
+            .starts_with("[coord] Escalated to controller:")
+    );
 }
 
 #[tokio::test]
@@ -966,9 +992,322 @@ async fn advancing_main_during_forward_keeps_ready_for_retry() {
     assert!(f.outputs(seq).await.is_empty());
     f.run(&gh, &()).await.unwrap();
     let outputs = f.outputs(seq).await;
-    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs.len(), 2);
     assert_eq!(outputs[0].kind, Kind::Ready);
     assert_eq!(outputs[0].recipient.as_str(), "controller");
+    assert!(outputs[0].body.contains("Controller review required"));
+}
+
+#[tokio::test]
+async fn capacity_handoff_survives_interruptions_and_concurrent_rounds() {
+    let Some(mut f) = Flow::new(&[]).await else {
+        return;
+    };
+    let r1 = Seat::new("r1").unwrap();
+    for pr in [8, 9] {
+        let mut info = f.infos[0].clone();
+        info.row.number = pr;
+        info.branch = format!("codex/q{pr}");
+        f.infos.push(info);
+    }
+    for (pr, head) in [(7, "b".repeat(40)), (8, HEAD.into()), (9, HEAD.into())] {
+        let mut review = Note::new(
+            f.settings.controller.clone(),
+            r1.clone(),
+            Kind::Review,
+            "Review",
+        );
+        review.repo = Some("alpha".into());
+        review.issue = pr;
+        review.head = Some(head);
+        f.bus.send(&review).await.unwrap();
+    }
+    let gh = FakeGh::default();
+    for published in [false, true] {
+        let seq = f
+            .ready(&format!(
+                "test capacity, routed output already published: {published}"
+            ))
+            .await;
+        let (notes, _) = f
+            .bus
+            .read_page(std::slice::from_ref(&f.settings.coord_seat), seq, 1)
+            .await
+            .unwrap();
+        let mut forwarded = notes[0].note.clone();
+        forwarded.recipient = f.settings.controller.clone();
+        forwarded.body = format!(
+            "[coord] Escalated to controller: alpha#7 at {HEAD}. Controller review required (prior reviewer full; round 1; prior reviewer r1).\n\n{}",
+            forwarded.body
+        );
+        let action = if published {
+            f.bus
+                .send_with_id(&forwarded, &crate::routing::routed_id(seq))
+                .await
+                .unwrap();
+            json!({"Forward": {"to": f.settings.controller, "ready": {
+                "pr": 7, "reason": "PriorReviewerFull", "round": 1, "prior": r1
+            }}})
+        } else {
+            json!({"Review": {"pr": 7, "to": r1, "earlier": null, "url": ""}})
+        };
+        f.bus
+            .state_put(
+                "coord.routing",
+                &json!({
+                    "after": seq - 1,
+                    "digest": [],
+                    "outbox": {"seq": seq, "action": action, "line": null}
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let (first, second) = tokio::join!(f.run(&gh, &()), f.run(&gh, &()));
+        first.unwrap();
+        second.unwrap();
+        let outputs = f.outputs(seq).await;
+        assert_eq!(outputs.len(), 2, "{outputs:?}");
+        assert_eq!(outputs[0], forwarded);
+        assert!(outputs[1].body.contains(&format!(
+            "alpha#7 at {HEAD} → forwarded to controller (prior reviewer full; round 1; prior reviewer r1)"
+        )));
+        f.run(&gh, &()).await.unwrap();
+        assert_eq!(f.outputs(seq).await, outputs);
+    }
+    assert!(gh.calls().is_empty());
+}
+
+#[tokio::test]
+async fn no_review_alert_survives_a_cursor_advance_and_a_controller_handoff() {
+    let Some(mut f) = Flow::new(&[]).await else {
+        return;
+    };
+    let now = chrono::Utc::now();
+    let old = (now - chrono::Duration::hours(2)).to_rfc3339();
+    let other = "b".repeat(40);
+    let prs = [
+        (7, HEAD, "fleet", &old),
+        (8, HEAD, "fleet", &old),
+        (9, HEAD, "foreign", &old),
+        (10, HEAD, "fleet", &old),
+        (11, other.as_str(), "fleet", &old),
+        (12, HEAD, "fleet", &now.to_rfc3339()),
+    ]
+    .map(|(pr, head, login, at)| {
+        json!({
+            "number": pr, "headRefOid": head, "headRefName": format!("codex/q{pr}"),
+            "baseRefName": "main",
+            "late": {"nodes": [{"databaseId": pr, "author": {"login": login}, "createdAt": at,
+                "body": format!("[codex] Ready: alpha#{pr} at {head}\nprivate Ready text")}]}
+        })
+    });
+    f.infos = crate::table::parse_batch(
+        &json!({"data":{"rateLimit":{"remaining":1000},"r0":{"pullRequests":{"nodes":prs}}}}),
+        &f.settings.repos,
+        &f.settings.review_bot,
+        &f.settings.note_authors,
+        &f.settings.owner,
+        "",
+    )
+    .unwrap()
+    .0;
+    for (pr, head) in [(7, &other), (10, &HEAD.to_owned())] {
+        let mut review = Note::new(
+            f.settings.controller.clone(),
+            Seat::new("r1").unwrap(),
+            Kind::Review,
+            "Review",
+        );
+        review.repo = Some("alpha".into());
+        review.issue = pr;
+        review.head = Some(head.clone());
+        f.bus.send(&review).await.unwrap();
+    }
+    let seq = f.ready("test already consumed").await;
+    let mut forwarded = Note::new(
+        Seat::new("w1").unwrap(),
+        f.settings.controller.clone(),
+        Kind::Ready,
+        "[coord] Escalated to controller: alpha#11",
+    );
+    forwarded.repo = Some("alpha".into());
+    forwarded.issue = 11;
+    forwarded.head = Some(other.clone());
+    f.bus.send(&forwarded).await.unwrap();
+    f.bus
+        .state_put(
+            "coord.routing",
+            &json!({"after": seq, "digest": []}).to_string(),
+        )
+        .await
+        .unwrap();
+    let gh = FakeGh::default()
+        .on("pulls/7", &fixture("pr-open.json"))
+        .on(
+            "pulls/8",
+            &fixture("pr-open.json")
+                .replace(HEAD, &other)
+                .replace("\"number\": 7", "\"number\": 8"),
+        )
+        .on(
+            "pulls/11",
+            &fixture("pr-open.json")
+                .replace(HEAD, &other)
+                .replace("\"number\": 7", "\"number\": 11"),
+        );
+    f.run(&gh, &()).await.unwrap();
+    f.run(&gh, &()).await.unwrap();
+    let outputs = f.outputs(seq).await;
+    let alerts: Vec<_> = outputs.iter().filter(|n| n.kind == Kind::Note).collect();
+    assert_eq!(alerts.len(), 2, "{outputs:?}");
+    assert_eq!(alerts[0].issue, 7);
+    assert_eq!(alerts[0].head.as_deref(), Some(HEAD));
+    assert_eq!(alerts[1].issue, 11);
+    assert_eq!(alerts[1].head.as_deref(), Some(other.as_str()));
+    assert!(
+        alerts
+            .iter()
+            .all(|n| n.body.contains("without a review request"))
+    );
+    assert!(!alerts[0].body.contains("private Ready text"));
+    assert_eq!(
+        gh.calls().iter().filter(|c| c.contains("pulls/7")).count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn watchdog_waits_for_the_parked_ready_notes_bot_deadline() {
+    let Some(mut f) = Flow::new(&[]).await else {
+        return;
+    };
+    f.settings.precheck_bot_wait = Duration::from_secs(30 * 60);
+    let seq = f.aged_ready(5, 60).await;
+    let gh = f.gh(FakeGh::default());
+    f.run(&gh, &()).await.unwrap();
+    assert!(f.outputs(seq).await.is_empty());
+    let checkpoint = f.bus.state_get("coord.routing").await.unwrap().unwrap();
+    let state: Value = serde_json::from_str(&checkpoint.value).unwrap();
+    assert_eq!(state["waiting"][seq.to_string()], 7);
+
+    // Move the bot deadline before the same source note age. A pending evaluator
+    // keeps the Ready parked, so the watchdog must now report the wait.
+    f.settings.precheck_bot_wait = Duration::from_secs(60);
+    f.run(&gh, &Pending).await.unwrap();
+    f.run(&gh, &Pending).await.unwrap();
+    let outputs = f.outputs(seq).await;
+    assert_eq!(outputs.len(), 1);
+    assert!(outputs[0].body.contains("without a review request"));
+}
+
+#[tokio::test]
+async fn watchdog_recognizes_sendback_of_a_ready_sent_before_its_github_comment() {
+    let Some(mut f) = Flow::new(&[("PC-5", "mechanical", "active")]).await else {
+        return;
+    };
+    let seq = f.aged_ready(120, 60).await;
+    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
+    f.run(&gh, &()).await.unwrap();
+    let outputs = f.outputs(seq).await;
+    assert_eq!(outputs.len(), 1, "{outputs:?}");
+    assert_eq!(outputs[0].kind, Kind::Sendback);
+    assert_eq!(outputs[0].head.as_deref(), Some(HEAD));
+    assert!(
+        outputs[0].created_at.as_str()
+            >= hgl_ai_proto::utc_stamp(
+                crate::table::parse_time(f.infos[0].ready_at.as_deref().unwrap()).unwrap()
+            )
+            .as_str()
+    );
+    // The next pass can still see the old GitHub snapshot after a restart.
+    f.run(&gh, &()).await.unwrap();
+    assert_eq!(f.outputs(seq).await, outputs);
+    assert_eq!(posts(&gh, "comments"), 1);
+}
+
+fn purge_routing_lease(url: &str) {
+    let purged: Value = serde_json::from_str(&js_api(
+        url,
+        "$JS.API.STREAM.PURGE.KV_HGL_LOCKS",
+        r#"{"filter":"$KV.HGL_LOCKS.lock.coord.routing"}"#,
+    ))
+    .unwrap();
+    assert_eq!(purged["purged"], 1, "{purged}");
+}
+
+#[tokio::test]
+async fn watchdog_stops_before_rechecks_if_routing_loses_the_lease_or_auth() {
+    for first_read in [
+        None,
+        Some("HTTP 502"),
+        Some("Bad credentials (HTTP 401): private response"),
+    ] {
+        let Some(mut f) = Flow::new(&[]).await else {
+            return;
+        };
+        let note_age = if first_read.is_none() { 5 } else { 120 };
+        let seq = f.aged_ready(note_age, 60).await;
+        let (script, trigger) = match first_read {
+            // The bot read is the last GitHub call before writing the parked job.
+            None => (FakeGh::default(), "pulls/7/reviews"),
+            Some(error) => (
+                FakeGh::default()
+                    .push_fail_once("pulls/7", error)
+                    .fail("pulls/7", "API rate limit exceeded"),
+                "pulls/7",
+            ),
+        };
+        let auth = first_read.is_some_and(|error| error.contains("401"));
+        let url = f._hub.url.clone();
+        let gh = Before::new(f.gh(script), trigger, async move {
+            if !auth {
+                purge_routing_lease(&url);
+            }
+        });
+        let err = crate::routing::round_with(&gh, &f.settings, &f.bus, &f.infos, &())
+            .await
+            .unwrap_err();
+        if auth {
+            assert!(matches!(err, Error::Auth(_)), "{err}");
+            assert!(!err.to_string().contains("private response"));
+        } else {
+            assert!(matches!(err, Error::LeaseLost(_)), "{err}");
+        }
+        let calls = gh.gh.calls();
+        assert!(calls.last().unwrap().contains(trigger), "{calls:?}");
+        if first_read.is_some() {
+            assert_eq!(calls.len(), 1, "{calls:?}");
+        }
+        assert!(f.outputs(seq).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn watchdog_recheck_rate_limit_cannot_hide_a_lost_routing_lease() {
+    let Some(mut f) = Flow::new(&[]).await else {
+        return;
+    };
+    let seq = f.aged_ready(120, 60).await;
+    f.bus
+        .state_put(
+            "coord.routing",
+            &json!({"after": seq, "digest": []}).to_string(),
+        )
+        .await
+        .unwrap();
+    let url = f._hub.url.clone();
+    let gh = Before::new(
+        FakeGh::default().fail("pulls/7", "API rate limit exceeded"),
+        "pulls/7",
+        async move { purge_routing_lease(&url) },
+    );
+    let err = crate::routing::round_with(&gh, &f.settings, &f.bus, &f.infos, &())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::LeaseLost(_)), "{err}");
+    assert_eq!(gh.gh.calls().len(), 1);
+    assert!(f.outputs(seq).await.is_empty());
 }
 
 #[tokio::test]
@@ -1235,9 +1574,10 @@ async fn tier_one_controller_adjudication_survives_a_later_head() {
     f.bus.state_put("coord.routing", &checkpoint).await.unwrap();
     f.run(&gh, &judge).await.unwrap();
     let forwarded = f.outputs(seq).await;
-    assert_eq!(forwarded.len(), 1);
+    assert_eq!(forwarded.len(), 2);
     assert_eq!(forwarded[0].kind, Kind::Ready);
     assert_eq!(forwarded[0].recipient, f.settings.controller);
+    assert!(forwarded[0].body.contains("Controller review required"));
     assert!(forwarded[0].body.contains("Disputed pre-check findings:"));
     let mut note = Note::new(
         f.settings.controller.clone(),

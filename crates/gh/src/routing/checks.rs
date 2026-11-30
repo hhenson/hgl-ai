@@ -506,7 +506,12 @@ impl<G: Gh> Job<'_, G> {
         Ok(())
     }
 
-    async fn advance(&self, infos: &[PrInfo], evaluator: &impl Judgement) -> Result<bool> {
+    async fn advance(
+        &self,
+        infos: &[PrInfo],
+        evaluator: &impl Judgement,
+        digest: &mut Option<String>,
+    ) -> Result<bool> {
         let Self {
             gh,
             s,
@@ -518,6 +523,11 @@ impl<G: Gh> Job<'_, G> {
             head,
         } = *self;
         let seq = item.seq;
+        let task = TaskKey {
+            repo: repo.into(),
+            issue: pr,
+        };
+        let handoff = |reason| ReadyHandoff::without_history(pr, reason);
         if let Some(sent) = bus.retained_note(None, seq + 1, &routed_id(seq)).await? {
             let n = &sent.note;
             let ours = n.sender == s.coord_seat
@@ -529,14 +539,22 @@ impl<G: Gh> Job<'_, G> {
                         && n.sendback_class.is_some()));
             let forwarded = n == &forward(&s.controller, item);
             let observed = ledger::complete(bus, lease, &s.full(repo), pr, seq, &sent).await?;
-            if ours || forwarded || observed {
+            let escalation = ReadyHandoff::from_header(n, pr);
+            let escalated = escalation
+                .as_ref()
+                .is_some_and(|h| n == &forward_ready(&s.controller, item, Some(h)));
+            if ours || forwarded || observed || escalated {
+                if let Some(h) = &escalation {
+                    *digest = ready_forward_line(n, Some(h));
+                }
                 return Ok(true);
             }
             return Err(invalid("pre-check delivery ID belongs to a different note"));
         }
         if !automatic(s, repo) {
-            deliver(bus, lease, seq, None, forward(&s.controller, item)).await?;
-            return Ok(true);
+            return self
+                .finish_handoff(handoff(ReadyReason::NoAutomaticRoute), digest)
+                .await;
         }
         if self.owner().await?.is_none() {
             return Ok(true);
@@ -598,8 +616,12 @@ impl<G: Gh> Job<'_, G> {
                 && p.base == "main"
                 && p.risk_high
         }) {
-            deliver(bus, lease, seq, None, forward(&s.controller, item)).await?;
-            return Ok(true);
+            let facts = Facts::load(bus, s, infos).await?;
+            let empty = PullHistory::default();
+            let past = facts.history.pulls.get(&task).unwrap_or(&empty);
+            return self
+                .finish_handoff(past.handoff(pr, head, ReadyReason::RiskHigh), digest)
+                .await;
         }
         let stamp = ready_digest(id, ready);
         let main = self.main().await?;
@@ -614,7 +636,9 @@ impl<G: Gh> Job<'_, G> {
             // The posted comment used an older snapshot. Its slot stays charged,
             // but the current Ready still needs an explicit recipient.
             if self.owner().await?.is_some() {
-                deliver(bus, lease, seq, None, forward(&s.controller, item)).await?;
+                return self
+                    .finish_handoff(handoff(ReadyReason::PrecheckSnapshotChanged), digest)
+                    .await;
             }
             return Ok(true);
         }
@@ -734,14 +758,14 @@ impl<G: Gh> Job<'_, G> {
             return Ok(false);
         }
         let facts = Facts::load(bus, s, infos).await?;
-        if let Some(past) = facts.history.pulls.get(&TaskKey {
-            repo: repo.into(),
-            issue: pr,
-        }) && facts.pulls.iter().any(|pull| {
-            pull.number() == pr && pull.current_head(repo, head) && Facts::escalates(pull, past)
-        }) {
-            deliver(bus, lease, seq, None, forward(&s.controller, item)).await?;
-            return Ok(true);
+        if let Some(past) = facts.history.pulls.get(&task)
+            && let Some(pull) = facts
+                .pulls
+                .iter()
+                .find(|pull| pull.number() == pr && pull.current_head(repo, head))
+            && let Some(route) = Facts::escalation(pull, past)
+        {
+            return self.finish_handoff(route, digest).await;
         }
         if (!state.findings.is_empty() || bot_findings) && book.rounds.len() < 2 {
             observation.sendback = true;
@@ -768,7 +792,13 @@ impl<G: Gh> Job<'_, G> {
                 .iter()
                 .any(|i| i.row.repo == repo && i.row.number == pr && i.row.head == head)
         {
-            let mut note = forward(&s.controller, item);
+            let route = match action {
+                Action::Forward {
+                    ready: Some(route), ..
+                } if route.pr == pr => route,
+                _ => handoff(ReadyReason::NoAutomaticRoute),
+            };
+            let mut note = forward_ready(&s.controller, item, Some(&route));
             let original_len = note.body.len();
             state.append_review_details(&mut note.body);
             if check_note(&note).is_err() {
@@ -784,10 +814,12 @@ impl<G: Gh> Job<'_, G> {
             if !self.still_current(&path, &request).await? {
                 return Ok(false);
             }
+            let line = ready_forward_line(&note, Some(&route));
             self.deliver_observed(note).await?;
+            *digest = line;
             return Ok(true);
         }
-        if !matches!(action,Action::Review {pr: planned,..} if planned==pr) {
+        if !matches!(action, Action::Review { pr: planned, .. } if planned == pr) {
             return Ok(false);
         }
         let url = format!("https://github.com/{}/pull/{pr}", s.full(repo));
@@ -812,6 +844,18 @@ impl<G: Gh> Job<'_, G> {
             return Ok(false);
         }
         self.deliver_observed(note).await?;
+        Ok(true)
+    }
+
+    async fn finish_handoff(
+        &self,
+        handoff: ReadyHandoff,
+        digest: &mut Option<String>,
+    ) -> Result<bool> {
+        let note = forward_ready(&self.s.controller, self.item, Some(&handoff));
+        let line = ready_forward_line(&note, Some(&handoff));
+        deliver(self.bus, self.lease, self.item.seq, None, note).await?;
+        *digest = line;
         Ok(true)
     }
 
@@ -997,6 +1041,8 @@ impl<G: Gh> Job<'_, G> {
         if ready_digest(id, body) != delivered.ready || self.main().await? != delivered.main {
             return Ok(false);
         }
+        // This is a new event. The Ready may have been sent before its GitHub mirror.
+        note.created_at = hgl_ai_proto::utc_now_stamp();
         self.deliver_observed(note).await?;
         Ok(true)
     }
@@ -1029,7 +1075,11 @@ impl<G: Gh> Job<'_, G> {
     }
 }
 
-fn bot_expired(note: &Note, wait: std::time::Duration, now: chrono::DateTime<chrono::Utc>) -> bool {
+pub(super) fn bot_expired(
+    note: &Note,
+    wait: std::time::Duration,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
     hgl_ai_proto::parse_stamp(&note.created_at)
         .is_some_and(|at| (now - at).to_std().is_ok_and(|age| age >= wait))
 }
@@ -1067,20 +1117,29 @@ pub(super) async fn drain(
                 pr,
                 head,
             };
-            match job.advance(infos, judgement).await {
+            let mut line = None;
+            match job.advance(infos, judgement, &mut line).await {
                 Ok(true) => (),
                 Ok(false) => continue,
-                Err(e @ crate::Error::RateLimited(_)) => return Err(e),
+                Err(e) if stop_round(&e) => return Err(e),
                 Err(e) => {
                     failed_prs.insert((repo.to_owned(), pr));
                     error = Some(e);
                     continue;
                 }
             }
+            if line.is_some() {
+                c.checked_digest = Some(seq);
+                c.add_line(line);
+            }
         }
         c.waiting.remove(&seq);
         c.save(bus, lease, revision).await?;
+        if c.digest.len() == ROUND_NOTES {
+            c.flush(bus, s, lease, revision, false).await?;
+        }
     }
+    c.flush(bus, s, lease, revision, false).await?;
     error.map_or(Ok(()), Err)
 }
 

@@ -172,7 +172,7 @@ async fn only_an_omitted_tier_can_use_the_fallback() {
 async fn tiered_review_refuses_an_intervening_push_main_move_or_risk_raise() {
     let (mut s, mut infos) = (settings(), Vec::new());
     let first = pr(&s, FIRST, &[]).to_string();
-    let scripts = [
+    let stale = [
         FakeGh::default()
             .once("pulls/7", &first)
             .on("pulls/7", &pr(&s, SECOND, &[]).to_string()),
@@ -185,12 +185,31 @@ async fn tiered_review_refuses_an_intervening_push_main_move_or_risk_raise() {
                 "git/ref/heads/main",
                 &json!({"object":{"sha":SECOND}}).to_string(),
             ),
-        FakeGh::default().on("pulls/7", &pr(&s, FIRST, &["risk-high"]).to_string()),
     ];
+    let risk = FakeGh::default().on("pulls/7", &pr(&s, FIRST, &["risk-high"]).to_string());
     let f = facts(&mut s, &mut infos, &[(7, FIRST, BRANCH)], &[(980, BRANCH)]);
-    for gh in scripts {
+    for (gh, risk_raised) in stale
+        .into_iter()
+        .map(|gh| (gh, false))
+        .chain([(risk, true)])
+    {
         let gh = script(gh, f.settings, FIRST, "sensitive/gate.rs", &[]);
         let action = f.plan(&gh, &ready(980, FIRST)).await.unwrap();
-        assert!(matches!(action, Action::Forward { to, .. } if to == f.settings.controller));
+        let Action::Forward { to, ready } = action else {
+            panic!("expected a controller handoff, got {action:?}");
+        };
+        assert_eq!(to, f.settings.controller);
+        if risk_raised {
+            assert!(matches!(
+                ready,
+                Some(ReadyHandoff {
+                    pr: 7,
+                    reason: ReadyReason::RiskHigh,
+                    ..
+                })
+            ));
+        } else {
+            assert!(ready.is_none());
+        }
     }
 }

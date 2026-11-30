@@ -109,10 +109,11 @@ pub(crate) fn invalid(msg: impl Into<String>) -> Error {
     Error::Invalid(msg.into())
 }
 
-// Keep quota signals actionable without publishing raw GitHub diagnostics.
+// Keep quota and authentication failures actionable without publishing raw diagnostics.
 pub(crate) fn redacted_gh_error(context: &'static str) -> impl FnOnce(Error) -> Error {
     move |error| match error {
         Error::RateLimited(_) => Error::RateLimited(context.into()),
+        Error::Auth(_) => Error::Auth(context.into()),
         _ => invalid(context),
     }
 }
