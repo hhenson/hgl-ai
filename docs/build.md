@@ -177,7 +177,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `macos` or `mac`, `windows`). The gate waits while it builds, is blocked by a `fail` or
   a `not-run`, and asks again when `main` moves or the recipe changes. Dry runs only
   read. hgl-ai runs Linux CI on pull requests and `main`; its default gate requires a
-  macOS fleet verdict. Release tags (`YEAR.MONTH.COUNT`) also run macOS lint and tests (HPH,
+  macOS fleet verdict unless every changed path matches `verdicts_skip_paths`.
+  An exempt car still needs its review and hosted checks. Following cars build on
+  their proposed main. Release tags (`YEAR.MONTH.COUNT`) also run macOS lint and tests (HPH,
   2026-11-29, "only run a full set of platform builds when we do a release, and then
   run just linux builds for normal checkins. We can enforce full platform builds on
   our side", hgl-ai#342). Manual CI runs also include macOS. The recipe runs on
