@@ -233,6 +233,7 @@ pub fn default_tier3_paths(repo: &str) -> Vec<String> {
         "crates/bridge/src/cleanup.rs",
         "crates/config/src/github.rs",
         "crates/proto/",
+        ".github/CODEOWNERS",
         ".github/workflows/release.yml",
         "packaging/",
     ])
