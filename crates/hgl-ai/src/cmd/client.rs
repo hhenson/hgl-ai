@@ -69,7 +69,7 @@ struct InstallArgs {
     /// Fully qualified builder image pinned by its sha256 manifest digest.
     #[arg(long, requires = "builder_runtime")]
     builder_image: Option<String>,
-    /// Builder-role credential. Omit to reuse the builder's private copy.
+    /// Builder-role credential (Podman defaults to --token-file, macOS reuses its private copy).
     #[arg(long, conflicts_with = "no_builder")]
     builder_token_file: Option<String>,
     /// Print the owner's installation script without changing the host.

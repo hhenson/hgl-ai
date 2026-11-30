@@ -6,7 +6,7 @@ umask 077
 cd /
 exec 9>/run/hgl-ai-builder-podman.install.lock
 flock -x 9
-test -r "$credential" && test -s "$credential"
+test -f "$credential" && test -r "$credential" && test -s "$credential"
 if ! command -v podman >/dev/null || ! command -v newuidmap >/dev/null; then
     apt-get update
     apt-get install -y podman uidmap
@@ -36,6 +36,8 @@ role podman image exists "$image" || role podman pull "$image"
 # All operations below, including writes under the role home, belong to hgl_build.
 for volume in credential work logs; do
     role podman volume create --ignore "hgl-builder-$volume" >/dev/null
+    # An existing local volume can itself have bind or network driver options.
+    test "$(role podman volume inspect --format '{{.Driver}} {{len .Options}}' "hgl-builder-$volume")" = 'local 0'
 done
 provision() {
     role podman run --pull=never --rm -i --read-only --http-proxy=false --user 0:0 \
@@ -44,7 +46,8 @@ provision() {
         "$image" -eu -c "$1" provision "$config" "$hub" "$label"
 }
 # Validate the staged credential from inside the same network namespace setup.
-generation=$(provision 'cd /etc/hgl-builder; umask 077; chmod 700 .; cat > hub.next
+generation=$(provision 'cd /etc/hgl-builder; umask 077; chmod 700 .; head -c 16385 > hub.next
+    test "$(wc -c < hub.next)" -le 16384
     hgl-ai client configure-daemon --builder --check-credential --builder-runtime podman \
         --host "$3" --hub "$2" --token-file /etc/hgl-builder/hub.next >&2
     if ! cmp -s hub.next hub.cred; then

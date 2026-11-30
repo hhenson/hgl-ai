@@ -308,6 +308,7 @@ fn run_with_timeout(
     mut cmd: Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
+    output_limit: u64,
 ) -> std::io::Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
     cmd.stdin(if stdin.is_some() {
         Stdio::piped()
@@ -323,8 +324,8 @@ fn run_with_timeout(
             let _ = w.write_all(&data);
         });
     }
-    let out = child.stdout.take().map(reader);
-    let err = child.stderr.take().map(reader);
+    let out = child.stdout.take().map(|pipe| reader(pipe, output_limit));
+    let err = child.stderr.take().map(|pipe| reader(pipe, output_limit));
     let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(s) = child.try_wait()? {
@@ -341,15 +342,19 @@ fn run_with_timeout(
         h.and_then(|r| r.recv_timeout(Duration::from_secs(5)).ok())
             .unwrap_or_default()
     };
-    Ok((status, collect(out), collect(err)))
+    let (out, err) = (collect(out), collect(err));
+    if out.len() as u64 > output_limit || err.len() as u64 > output_limit {
+        return Err(std::io::Error::other("executor output exceeds limit"));
+    }
+    Ok((status, out, err))
 }
 
 /// Read a pipe to its end on a thread of its own; the result arrives on the channel.
-fn reader(mut r: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<Vec<u8>> {
+fn reader(mut r: impl Read + Send + 'static, limit: u64) -> std::sync::mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut b = Vec::new();
-        let mut input = (&mut r).take(4 << 20);
+        let mut input = (&mut r).take(limit.saturating_add(1));
         let _ = input.read_to_end(&mut b);
         let _ = std::io::copy(&mut r, &mut std::io::sink());
         let _ = tx.send(b);
@@ -540,7 +545,7 @@ impl Conn {
     ) -> std::io::Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
         let mut c = self.command(false);
         c.arg(cmdline);
-        run_with_timeout(c, stdin, timeout)
+        run_with_timeout(c, stdin, timeout, u64::MAX)
     }
 
     fn control(&self, op: &str) -> bool {
@@ -550,7 +555,7 @@ impl Conn {
             .args(["-O", op])
             .arg(&self.alias);
         matches!(
-            run_with_timeout(c, None, Duration::from_secs(10)),
+            run_with_timeout(c, None, Duration::from_secs(10), u64::MAX),
             Ok((Some(0), _, _))
         )
     }
@@ -937,34 +942,44 @@ impl ShellExecutor {
     }
 
     fn exec_line(&self, cmdline: &str, timeout: Duration) -> Result<Out, HostError> {
-        let conn = match &self.target {
-            Target::Ssh(conn) => Some(conn),
-            Target::Container { .. } => None,
+        let Target::Ssh(conn) = &self.target else {
+            let mut cmd = self.command(false);
+            cmd.arg(cmdline);
+            let (code, out, err) = run_with_timeout(cmd, None, timeout, 4 << 20)
+                .map_err(|e| HostError::Failed(format!("starting container command: {e}")))?;
+            let code =
+                code.ok_or_else(|| HostError::Failed("container command timed out".into()))?;
+            // A workspace's Git config, hooks and helpers can write arbitrary
+            // diagnostics. Preserve the stderr indicator used for path filters.
+            return Ok(Out {
+                ok: code == 0,
+                code: Some(code),
+                stdout: String::from_utf8_lossy(&out).into_owned(),
+                stderr: if err.is_empty() {
+                    String::new()
+                } else {
+                    format!("container command diagnostic (exit {code})")
+                },
+            });
         };
-        let g = conn.map(|c| c.generation());
-        let mut command = self.command(false);
-        command.arg(cmdline);
-        let (status, out, err) = run_with_timeout(command, None, timeout)
-            .map_err(|e| HostError::Failed(format!("starting executor: {e}")))?;
+        let g = conn.generation();
+        let (status, out, err) = conn
+            .run(cmdline, None, timeout)
+            .map_err(|e| HostError::Failed(format!("running ssh: {e}")))?;
         match status {
             // A command that never ended: the connection, unless the remote answers.
-            None if let Some(c) = conn
-                && !c.answers() =>
-            {
+            None if !conn.answers() => {
                 let why = format!("no answer within {timeout:?}");
-                c.mark_down(why.clone());
+                conn.mark_down(why.clone());
                 self.kick.notify_one();
                 Err(HostError::Unreachable(why))
             }
             None => Err(HostError::Failed(format!(
                 "a remote command took longer than {timeout:?}"
             ))),
-            Some(SSH_FAILED)
-                if let Some((c, g)) = conn.zip(g)
-                    && c.lost_since(g) =>
-            {
+            Some(SSH_FAILED) if conn.lost_since(g) => {
                 let why = last_line(&err);
-                c.mark_down(why.clone());
+                conn.mark_down(why.clone());
                 self.kick.notify_one();
                 Err(HostError::Unreachable(why))
             }

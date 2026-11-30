@@ -73,6 +73,22 @@ pub fn podman_checks(sys: &dyn System) -> Vec<Check> {
             )
         })
     });
+    let plain_volumes = [
+        "hgl-builder-credential",
+        "hgl-builder-work",
+        "hgl-builder-logs",
+    ]
+    .into_iter()
+    .all(|name| {
+        query(Cmd::new("podman").args([
+            "volume",
+            "inspect",
+            "--format",
+            "{{.Driver}} {{len .Options}}",
+            name,
+        ]))
+        .is_some_and(|out| out.trim() == "local 0")
+    });
     let template = include_str!("podman-probe.py");
     let probe = |step| {
         let mut cmd = Cmd::new("podman").args(["exec", NAME]);
@@ -102,7 +118,10 @@ pub fn podman_checks(sys: &dyn System) -> Vec<Check> {
             "Podman builder manifest digest",
             pin.is_some() && pin == inspect["ImageDigest"].as_str(),
         ),
-        check("Podman builder named volumes", mounts_ok(&inspect)),
+        check(
+            "Podman builder named volumes",
+            mounts_ok(&inspect) && plain_volumes,
+        ),
         check(
             "Podman builder read-only and unprivileged",
             host["Privileged"] == false && host["ReadonlyRootfs"] == true && guarded,
