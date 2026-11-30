@@ -26,6 +26,7 @@ use crate::table::{self, Alert, HoldChange, PrInfo, RateLimit, Row, Table};
 use crate::{Error, Result, Settings, intake, state, store};
 
 mod alerts;
+pub(crate) mod ended;
 mod harvest;
 mod tiers;
 
@@ -480,6 +481,25 @@ pub async fn run_with_judgement<G: Gh>(
                 Err(e @ Error::Auth(_)) => return Err(e),
                 Err(e) if o.once => return Err(e),
                 Err(e) => tracing::warn!("intake round failed: {e}"),
+            }
+        }
+        // Tasks merged or closed by any route: their trees go (hgl-ai#538).
+        if let Some(b) = bus
+            && !hold
+                .as_deref()
+                .is_some_and(|h| table::hold_active(h, Utc::now()))
+        {
+            match ended::round(gh, s, b).await {
+                Err(Error::RateLimited(m)) => {
+                    hold =
+                        Some(on_rate_limit(gh, bus, last_rate.as_ref(), &m, Utc::now(), out).await);
+                    if o.once {
+                        return Err(Error::RateLimited(m));
+                    }
+                }
+                Err(e @ Error::Auth(_)) => return Err(e),
+                Err(e) => tracing::warn!("ending merged and closed tasks: {e}"),
+                Ok(()) => {}
             }
         }
         if let Some(b) = bus
