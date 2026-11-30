@@ -1531,11 +1531,13 @@ fn local_task_builds_use_the_inherited_config_relative_wrapper() {
     )
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // CI places test scratch under the repository workspace's target directory.
+    std::fs::write(dir.0.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
     let src = dir.0.join("src");
     std::fs::create_dir_all(src.join("src")).unwrap();
     std::fs::write(
         src.join("Cargo.toml"),
-        "[package]\nname = 'wrapper-test'\nversion = '0.1.0'\nedition = '2021'\n",
+        "[package]\nname = 'wrapper-test'\nversion = '0.1.0'\nedition = '2021'\n\n[workspace]\n",
     )
     .unwrap();
     std::fs::write(
