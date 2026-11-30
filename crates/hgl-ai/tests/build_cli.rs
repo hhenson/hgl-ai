@@ -1115,7 +1115,6 @@ fn hgl_recipe_selects_crate_changes_and_skips_docs() {
     std::fs::create_dir(&src).unwrap();
     git(&src, &["init", "-q"]);
     git(&src, &["commit", "--allow-empty", "-qm", "base"]);
-    let base = git(&src, &["rev-parse", "HEAD"]);
 
     // Keep the checked-in path filters, but use cheap commands for the selected steps.
     let recipe = hgl_ai_build::Recipe::parse(include_str!("../../../recipes/hgl-ai.toml")).unwrap();
@@ -1131,10 +1130,13 @@ fn hgl_recipe_selects_crate_changes_and_skips_docs() {
     }
     let file = dir.0.join("recipe.toml");
     std::fs::write(&file, fixture).unwrap();
-    for (path, expected) in [
-        ("docs/guide.md", "skipped"),
-        ("crates/demo/src/lib.rs", "pass"),
+    let core_steps = ["fmt", "clippy", "test", "web"];
+    for (path, selected) in [
+        ("docs/guide.md", &[][..]),
+        ("crates/demo/src/lib.rs", &core_steps[..]),
+        ("examples/hgl-github.toml", &["clippy", "test"][..]),
     ] {
+        let base = git(&src, &["rev-parse", "HEAD"]);
         let changed = src.join(path);
         std::fs::create_dir_all(changed.parent().unwrap()).unwrap();
         std::fs::write(changed, "change").unwrap();
@@ -1166,11 +1168,16 @@ fn hgl_recipe_selects_crate_changes_and_skips_docs() {
         assert!(out.status.success(), "{}", text(&out));
         let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         let steps = summary["steps"].as_array().unwrap();
-        for name in ["fmt", "clippy", "test", "web"] {
+        for name in core_steps {
             let step = steps.iter().find(|s| s["name"] == name).unwrap();
+            let expected = if selected.contains(&name) {
+                "pass"
+            } else {
+                "skipped"
+            };
             assert_eq!(step["status"], expected, "{path} {name}");
         }
-        if expected == "skipped" {
+        if selected.is_empty() {
             assert!(steps.iter().all(|s| s["status"] == "skipped"));
         }
     }
