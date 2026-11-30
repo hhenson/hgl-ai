@@ -1611,6 +1611,7 @@ mod tests {
             inbox: Seat::new(format!("builder-{label}")).unwrap(),
             platform,
             arch: String::new(),
+            image_digest: None,
             executor: "local".into(),
             proxy: None,
             reachable,
@@ -1640,6 +1641,16 @@ mod tests {
             "an unreachable one holds the job"
         );
         assert!(choose(&b, Platform::Macos, None).is_none());
+        let mut comparison = b[0].clone();
+        comparison.state = "comparison".into();
+        comparison.executor = "container".into();
+        assert!(choose(std::slice::from_ref(&comparison), Platform::Linux, None).is_none());
+        assert_eq!(
+            choose(&[comparison], Platform::Linux, Some("a"))
+                .unwrap()
+                .executor,
+            "container"
+        );
         let mut r = b.clone();
         r[1].state = "draining".into();
         assert_eq!(choose(&r, Platform::Linux, None).unwrap().label, "a");
