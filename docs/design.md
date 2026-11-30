@@ -394,7 +394,8 @@ Fetch tags with `git fetch --tags origin`, then run
 for the current UTC month. Set the workspace version in `Cargo.toml` and run
 `cargo update --workspace` to refresh `Cargo.lock` in the release PR.
 
-The owner tags the release with the exact workspace version, such as `2026.11.1`.
+After the release PR merges, the owner tags the merged commit with its exact
+workspace version, such as `2026.11.1`.
 GitHub Actions builds the three targets, attaches their archives and SHA-256
 checksums, and opens a PR on `hhenson/homebrew-hgraph` for `Formula/hgl-ai.rb`.
 Manual dispatch verifies the packages and formula as a dry run.
