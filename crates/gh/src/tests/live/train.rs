@@ -2028,6 +2028,145 @@ async fn admission_appends_and_refuses_intervening_push() {
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
+async fn preferred_order_set_repairs_malformed_state() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    b.state_put("train.order.alpha", "bad data").await.unwrap();
+    assert!(
+        train::edit_order(&b, "alpha", train::OrderEdit::Remove(7))
+            .await
+            .is_err()
+    );
+    assert!(
+        train::edit_order(&b, "alpha", train::OrderEdit::Set(vec![1, 1]))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        b.state_get("train.order.alpha")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        "bad data"
+    );
+    assert_eq!(
+        train::edit_order(&b, "alpha", train::OrderEdit::Set(vec![7, 3]))
+            .await
+            .unwrap(),
+        [7, 3]
+    );
+    assert_eq!(train::preferred_order(&b, "alpha").await.unwrap(), [7, 3]);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn auto_land_blocks_registered_task_risk_on_custom_branch() {
+    use serde_json::json;
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    register_pr_author(&b, "alpha").await;
+    let mut tree = b
+        .trees()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.task.repo == "alpha")
+        .unwrap();
+    tree.branch = Some("custom-work".into());
+    b.tree_put(&tree).await.unwrap();
+    let head = "a".repeat(40);
+    let main = "b".repeat(40);
+    let pr = json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"custom-work","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string();
+    let gh = auto_land_fixture(
+        FakeGh::default()
+            .on(
+                "issues/980/labels?per_page=100",
+                r#"[{"name":"risk-high"}]"#,
+            )
+            .on("pulls/7", &pr),
+        &s.full("alpha"),
+        &main,
+    );
+    assert_eq!(
+        crate::tier::auto_land_block(&gh, &s, "alpha", 7, &head, Some(&b), None)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("risk-high")
+    );
+    assert_eq!(
+        crate::tier::auto_land_block(&gh, &s, "alpha", 7, &head, None, None)
+            .await
+            .unwrap(),
+        None
+    );
+    let missing = auto_land_fixture(
+        FakeGh::default()
+            .fail("issues/980", "gh: Not Found (HTTP 404)")
+            .on("pulls/7", &pr),
+        &s.full("alpha"),
+        &main,
+    );
+    assert!(
+        crate::tier::auto_land_block(&missing, &s, "alpha", 7, &head, Some(&b), None)
+            .await
+            .is_err()
+    );
+    tree.branch = Some("codex/123-example".into());
+    b.tree_put(&tree).await.unwrap();
+    let pr_branch = pr.replace("custom-work", "codex/123-example");
+    let gh = auto_land_fixture(FakeGh::default()
+        .on("issues/123/labels?per_page=100", r#"[{"name":"risk-high"}]"#)
+        .on("issues/123", &json!({"number":123,"labels":[],"repository_url":format!("https://api.github.com/repos/{}", s.full("alpha"))}).to_string())
+        .on("pulls/7", &pr_branch), &s.full("alpha"), &main);
+    assert_eq!(
+        crate::tier::auto_land_block(&gh, &s, "alpha", 7, &head, Some(&b), None)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("risk-high")
+    );
+    let gh = auto_land_fixture(
+        FakeGh::default()
+            .on("issues/980/labels?per_page=100", r#"[{"name":"risk-high"}]"#)
+            .on("issues/123/labels?per_page=100", "[]")
+            .on("issues/123/events?per_page=100", "[]")
+            .on("issues/123", &json!({"number":123,"labels":[],"repository_url":format!("https://api.github.com/repos/{}", s.full("alpha"))}).to_string())
+            .on("pulls/7", &pr_branch),
+        &s.full("alpha"),
+        &main,
+    );
+    assert_eq!(
+        crate::tier::auto_land_block(&gh, &s, "alpha", 7, &head, Some(&b), None)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("risk-high")
+    );
+    tree.branch = Some("custom-work".into());
+    b.tree_put(&tree).await.unwrap();
+    let gh = auto_land_fixture(
+        FakeGh::default()
+            .on("issues/123/labels?per_page=100", r#"[{"name":"risk-high"}]"#)
+            .on("issues/123", &json!({"number":123,"labels":[],"repository_url":format!("https://api.github.com/repos/{}", s.full("alpha"))}).to_string())
+            .on("pulls/7", &pr),
+        &s.full("alpha"),
+        &main,
+    );
+    assert_eq!(
+        crate::tier::auto_land_block(&gh, &s, "alpha", 7, &head, Some(&b), Some(123))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("risk-high")
+    );
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
 async fn excluded_car_leaves_and_followers_rebuild() {
     struct Excluded;
     impl train::Inspect for Excluded {

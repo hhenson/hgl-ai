@@ -298,7 +298,7 @@ async fn issue_labels<G: exec::Gh>(
     repo: &str,
     number: u64,
     pr: &Pull,
-    landing_task: Option<u64>,
+    landing_tasks: &[u64],
     use_branch_task: bool,
     complete_labels: bool,
 ) -> Result<(bool, bool)> {
@@ -324,27 +324,30 @@ async fn issue_labels<G: exec::Gh>(
         .repo
         .as_ref()
         .is_some_and(|source| source.full_name.eq_ignore_ascii_case(&full));
-    let task = if same_repo {
-        landing_task
-            .or_else(|| {
-                use_branch_task
-                    .then(|| state::issue_from_branch(&pr.head.branch, &s.branch_prefix))
-                    .flatten()
-            })
-            .map(|n| (full.clone(), n))
-    } else {
-        None
-    };
+    let mut tasks = BTreeSet::new();
+    if same_repo {
+        tasks.extend(landing_tasks.iter().map(|n| (full.clone(), *n)));
+        if use_branch_task
+            && (complete_labels || tasks.is_empty())
+            && let Some(n) = state::issue_from_branch(&pr.head.branch, &s.branch_prefix)
+        {
+            tasks.insert((full.clone(), n));
+        }
+    }
     let mut issue_risk = false;
-    let mut bug = same_repo && (!linked.is_empty() || task.is_some());
+    let mut bug = same_repo && (!linked.is_empty() || !tasks.is_empty());
     for key in linked
         .iter()
-        .chain(task.iter().filter(|key| !linked.contains(*key)))
+        .chain(tasks.iter().filter(|key| !linked.contains(*key)))
     {
         let path = format!("repos/{}/issues/{}", key.0, key.1);
         let mut issue = match exec::get(gh, &path).await {
             Ok(value) => decode::<Issue>(&path, &value)?,
-            Err(e) if !linked.contains(key) && exec::is_not_found(&e) => {
+            Err(e)
+                if !linked.contains(key)
+                    && !landing_tasks.contains(&key.1)
+                    && exec::is_not_found(&e) =>
+            {
                 bug = false;
                 continue;
             }
@@ -391,6 +394,8 @@ pub async fn auto_land_block<G: exec::Gh>(
     repo: &str,
     number: u64,
     head: &str,
+    bus: Option<&hgl_ai_bus::Bus>,
+    closes: Option<u64>,
 ) -> Result<Option<String>> {
     hgl_ai_proto::check_head(head)?;
     let full = s.full(repo);
@@ -420,7 +425,18 @@ pub async fn auto_land_block<G: exec::Gh>(
     let issue_risk = if pr_risk {
         false
     } else {
-        issue_labels(gh, s, repo, number, &pr, None, true, true)
+        let trees = match bus {
+            Some(bus) => bus.trees().await?,
+            None => Vec::new(),
+        };
+        let tasks = [
+            closes,
+            state::registered_pr_task(&trees, repo, &pr.head.branch, number),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        issue_labels(gh, s, repo, number, &pr, &tasks, true, true)
             .await?
             .0
     };
@@ -505,7 +521,7 @@ async fn assess<G: exec::Gh>(
         repo,
         number,
         &pr,
-        landing_task,
+        &landing_task.into_iter().collect::<Vec<_>>(),
         main.is_none(),
         false,
     )
@@ -930,7 +946,7 @@ mod tests {
                     .on("issues/41", &issue(&repo, 41, None)),
             );
             assert_eq!(
-                auto_land_block(&gh, &s, "hgl-ai", 7, HEAD)
+                auto_land_block(&gh, &s, "hgl-ai", 7, HEAD, None, None)
                     .await
                     .unwrap()
                     .as_deref(),
@@ -947,7 +963,7 @@ mod tests {
                 .on("issues/53", &issue(&repo, 53, Some("risk-high"))),
         );
         assert_eq!(
-            auto_land_block(&gh, &s, "hgl-ai", 7, HEAD)
+            auto_land_block(&gh, &s, "hgl-ai", 7, HEAD, None, None)
                 .await
                 .unwrap()
                 .as_deref(),
@@ -959,13 +975,13 @@ mod tests {
                 .on("issues/7/labels?per_page=100", "{}"),
         );
         assert!(
-            auto_land_block(&unreadable, &s, "hgl-ai", 7, HEAD)
+            auto_land_block(&unreadable, &s, "hgl-ai", 7, HEAD, None, None)
                 .await
                 .is_err()
         );
         let moved = ReadOnly(fake(&[]).on(PR_PATH, &pr(BASE, 1, &[]).to_string()));
         assert!(
-            auto_land_block(&moved, &s, "hgl-ai", 7, HEAD)
+            auto_land_block(&moved, &s, "hgl-ai", 7, HEAD, None, None)
                 .await
                 .is_err()
         );
