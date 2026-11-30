@@ -93,7 +93,9 @@ mod codex;
 mod console;
 mod host;
 mod macos;
+mod podman;
 pub use macos::record_bridge_sign_in;
+pub use podman::podman_checks;
 mod separation;
 
 pub use codex::*;
@@ -106,6 +108,9 @@ use separation::*;
 pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     let env = sys.env();
     let mut out = Vec::new();
+    if env.os == crate::Os::Linux && sys.exists(&podman::podman_unit(sys)) {
+        out.extend(podman_checks(sys));
+    }
     let me = user_name(sys);
     let managed_client = (env.os == crate::Os::MacOs
         && me.is_some()

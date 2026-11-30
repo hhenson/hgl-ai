@@ -40,6 +40,12 @@ enum Sub {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum BuilderRuntime {
+    Native,
+    Podman,
+}
+
 #[derive(clap::Args)]
 struct InstallArgs {
     /// Hub URL, `nats://<host>:<port>`.
@@ -57,10 +63,16 @@ struct InstallArgs {
     /// macOS bridge and seat account (default _hgl-bot).
     #[arg(long)]
     client_user: Option<String>,
-    /// macOS builder-role credential. Omit to reuse the builder's private copy.
+    /// Add a Linux Podman builder beside the native service.
+    #[arg(long, value_enum, conflicts_with = "no_builder")]
+    builder_runtime: Option<BuilderRuntime>,
+    /// Fully qualified builder image pinned by its sha256 manifest digest.
+    #[arg(long, requires = "builder_runtime")]
+    builder_image: Option<String>,
+    /// Builder-role credential. Omit to reuse the builder's private copy.
     #[arg(long, conflicts_with = "no_builder")]
     builder_token_file: Option<String>,
-    /// Print the macOS owner's installation script without changing the host.
+    /// Print the owner's installation script without changing the host.
     #[arg(long)]
     print_root_steps: bool,
     /// Enable lingering (`loginctl enable-linger`) so services survive logout.
@@ -119,6 +131,39 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         builder: !a.no_builder,
         builder_user: a.builder_user,
     };
+    if a.builder_runtime == Some(BuilderRuntime::Podman) {
+        anyhow::ensure!(real.env().os == Os::Linux, "Podman builder requires Linux");
+        if daemon == Some(Service::Builder) && check_credential {
+            client::check_container_credential(&real, &o)
+                .await
+                .map_err(lift)?;
+            return Ok(EXIT_OK);
+        }
+        anyhow::ensure!(
+            daemon.is_none()
+                && a.client_user.is_none()
+                && o.work_root.is_none()
+                && o.builder_user.as_deref().is_none_or(|u| u == "hgl_build"),
+            "Podman builder uses hgl_build and named volumes"
+        );
+        let image = a
+            .builder_image
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("supply --builder-image NAME@sha256:DIGEST"))?;
+        client::podman::install(
+            &real,
+            &o,
+            image,
+            a.builder_token_file.as_deref().unwrap_or(&o.token_file),
+            a.print_root_steps || a.dry_run,
+        )
+        .map_err(lift)?;
+        return Ok(EXIT_OK);
+    }
+    anyhow::ensure!(
+        a.builder_image.is_none(),
+        "--builder-image requires --builder-runtime podman"
+    );
     if let Some(service) = daemon.filter(|_| check_credential) {
         client::check_daemon_credential(&real, &o, service)
             .await
