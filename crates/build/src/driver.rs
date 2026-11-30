@@ -54,6 +54,7 @@ pub struct Options {
 /// A summary with no steps yet.
 pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStatus) -> Summary {
     Summary {
+        checkout_sha: None,
         v: BUILD_VERSION,
         id: meta.id.clone(),
         repo: meta.repo.clone(),
@@ -131,6 +132,21 @@ pub fn drive(
     let started = Instant::now();
     let log_dir = opts.log_dir.as_path();
     let mut s = start(meta, exec, log_dir, BuildStatus::Running);
+    s.checkout_sha = if meta.base.is_some() {
+        match exec.git(&ws.src, &["rev-parse", "--verify", "HEAD^{commit}"]) {
+            Ok(out) if out.ok && hgl_ai_proto::check_head(out.stdout.trim()).is_ok() => {
+                Some(out.stdout.trim().to_owned())
+            }
+            result => {
+                return Driven {
+                    summary: not_run(s, "could not identify the prepared checkout"),
+                    unreachable: matches!(result, Err(crate::exec::HostError::Unreachable(_))),
+                };
+            }
+        }
+    } else {
+        meta.head.clone()
+    };
     let platform = exec.platform();
     let plan = match recipe.plan(platform, opts.only.as_deref()) {
         Ok(p) if p.is_empty() => {
@@ -145,7 +161,15 @@ pub fn drive(
         Ok(p) => p,
         Err(e) => {
             return Driven {
-                summary: not_run(s, e.to_string()),
+                summary: not_run(
+                    s,
+                    match (&e, meta.recipe_rev) {
+                        (crate::recipe::RecipeError::MissingStep(name), Some(rev)) => {
+                            format!("step {name:?} is not in the imported recipe r{rev}")
+                        }
+                        _ => e.to_string(),
+                    },
+                ),
                 unreachable: false,
             };
         }

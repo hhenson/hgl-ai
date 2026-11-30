@@ -57,14 +57,29 @@ impl Bus {
     pub async fn build_get_revision(&self, key: &str, revision: u64) -> Result<Option<BuildEntry>> {
         check_kv_key(key)?;
         let store = self.build_store().await?;
-        let e = store
-            .entry_for_revision(key, revision)
+        // Ask for this subject so a revision belonging to another key never enters
+        // the client (or its diagnostics).
+        let subject = format!("{}{key}", store.prefix);
+        match store
+            .stream
+            .get_first_raw_message_by_subject(&subject, revision)
             .await
-            .map_err(|e| nats(&format!("reading {key} at revision {revision}"), e))?;
-        Ok(
-            e.filter(|e| e.operation == kv::Operation::Put && e.key == key)
-                .map(entry),
-        )
+        {
+            Ok(m)
+                if m.subject.as_str() == subject
+                    && m.sequence == revision
+                    && kv_read::is_put(Some(&m.headers)) =>
+            {
+                Ok(Some(BuildEntry {
+                    value: m.payload.to_vec(),
+                    revision: m.sequence,
+                    created: m.time.unix_timestamp(),
+                }))
+            }
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == RawMessageErrorKind::NoMessageFound => Ok(None),
+            Err(e) => Err(nats(&format!("reading {key} at revision {revision}"), e)),
+        }
     }
 
     /// Every kept revision of `key`, oldest first (deletes left out).
