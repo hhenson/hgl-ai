@@ -26,6 +26,12 @@ async fn coordinator_observes_the_oldest_note_without_touching_the_inbox() {
     let mut inbox = bus.inbox(&ctl).await.unwrap();
     let second = bus.send(&note("w1", "all", "new broadcast")).await.unwrap();
     let third = bus.send(&note("w1", "controller", "third")).await.unwrap();
+    // Consumer creation can return before JetStream has counted the existing
+    // backlog. Wait for all four matching messages before comparing snapshots.
+    within(5, "controller inbox has counted its backlog", async || {
+        stream.consumer_info(ctl.consumer()).await.unwrap().num_pending == 4
+    })
+    .await;
     let before = stream.consumer_info(ctl.consumer()).await.unwrap();
     let consumers = stream.info().await.unwrap().state.consumer_count;
     assert!(old.seq < first.seq);
