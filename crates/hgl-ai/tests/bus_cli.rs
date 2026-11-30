@@ -1320,6 +1320,63 @@ while kill -0 "$parent" 2>/dev/null; do /bin/sleep 0.1; done
 }
 
 #[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn killed_train_is_recovered_on_its_own_installation() {
+    let Some(hub) = Hub::start("train-stale") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    hub.install_configured_gh(
+        r#"#!/bin/sh
+[ "$1" = auth ] && exit 0
+parent=$PPID
+while kill -0 "$parent" 2>/dev/null; do /bin/sleep 0.1; done
+"#,
+    );
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.github.repos = vec!["hgl-ai".into()];
+    cfg.github.gate.entry("hgl-ai".into()).or_default().train = true;
+    cfg.github.landing_via_sudo = true;
+    cfg.save(&hub.config).unwrap();
+    let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
+    let key = "lock.land.hgl-ai";
+    let mut child = hub
+        .cmd(&["gh", "train", "hgl-ai"])
+        .env("PATH", &hub.dir.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bus.lock_get(key).await.unwrap().is_none() {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "train exited before taking the lock"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("train acquired lock");
+    assert_eq!(
+        hub.run(&["gh", "release-stale-land", "hgl-ai"])
+            .status
+            .code(),
+        Some(3)
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(
+        ok(&hub.run(&["gh", "release-stale-land", "hgl-ai", "--dry-run"]))
+            .contains("would release")
+    );
+    assert!(bus.lock_get(key).await.unwrap().is_some());
+    assert!(ok(&hub.run(&["gh", "release-stale-land", "hgl-ai"])).contains("released"));
+    assert!(bus.lock_get(key).await.unwrap().is_none());
+}
+
+#[cfg(feature = "integration-tests")]
 #[test]
 fn bot_run_uses_the_owners_keyring_login() {
     let Some(hub) = Hub::start("bot-keyring") else {

@@ -1024,9 +1024,7 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         )
                         .await
                     } else {
-                        if !cfg.github.landing_via_sudo {
-                            s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
-                        }
+                        s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
                         let builds = gate_builds(&cfg)?;
                         hgl_ai_gh::train::step(&gh, &s, &bus, &repo, &url, false, Some(&builds))
                             .await
@@ -1376,6 +1374,15 @@ mod tests {
                 }
             ));
         }
+        let parsed = Root::try_parse_from(["test", "train", "alpha", "--dry-run"]).unwrap();
+        assert!(matches!(
+            *parsed.args.cmd,
+            Cmd::Train {
+                dry_run: true,
+                cmd: None,
+                ..
+            }
+        ));
         assert!(Root::try_parse_from(["test", "train", "status", "alpha", "--dry-run"]).is_ok());
     }
 

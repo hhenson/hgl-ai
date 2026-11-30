@@ -203,8 +203,15 @@ pub(super) async fn release_stale(
 ) -> anyhow::Result<i32> {
     hgl_ai_proto::build::check_repo(repo).map_err(|_| anyhow::anyhow!("invalid repository"))?;
     if cfg.github.landing_via_sudo {
-        let cmd = stale_helper_command(repo, dry_run, ctx.json)?;
-        return supervise_client(cmd, &[], Duration::from_secs(30)).await;
+        let bus = Bus::connect(cfg).await?;
+        let key = hgl_ai_proto::land_lock_key(&hgl_ai_proto::repo_key(repo));
+        if let Some(lease) = bus.lock_snapshot(&key).await? {
+            let id = landing_host_id(cfg)?;
+            if !local_installation(lease.holder(), &cfg.host, &id) {
+                let cmd = stale_helper_command(repo, dry_run, ctx.json)?;
+                return supervise_client(cmd, &[], Duration::from_secs(30)).await;
+            }
+        }
     }
     release_local(ctx, cfg, repo, dry_run).await
 }
@@ -260,6 +267,10 @@ pub(super) async fn release_local(
         println!("{key}: {status}");
     }
     Ok(EXIT_OK)
+}
+
+fn local_installation(holder: &str, host: &str, id: &str) -> bool {
+    holder.starts_with(&format!("{host} pid ")) && holder.ends_with(&format!(") id {id}"))
 }
 
 fn dead_local_landing(holder: &str, host: &str, id: &str) -> bool {
