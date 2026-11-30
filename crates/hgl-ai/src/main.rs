@@ -143,7 +143,7 @@ fn dispatch(
         Command::Hosts => Box::pin(cmd::state::hosts(ctx)),
         Command::Tree(a) => Box::pin(cmd::tree::run(ctx, a)),
         Command::Cap(a) => Box::pin(cmd::cap::run(ctx, a)),
-        Command::Gh(a) => Box::pin(cmd::gh::run(ctx, a)),
+        Command::Gh(a) => cmd::gh::run(ctx, a),
         Command::Ask(a) => Box::pin(cmd::owner::ask(ctx, *a)),
         Command::Thread(a) => Box::pin(cmd::owner::thread(ctx, a)),
         Command::Status(a) => Box::pin(cmd::owner::status(ctx, a)),

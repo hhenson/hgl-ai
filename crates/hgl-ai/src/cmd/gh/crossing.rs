@@ -396,8 +396,10 @@ async fn execute(
     }
     let g = op.gate();
     let result = match &op {
-        Operation::Land(_) => land::land(gh, s, bus, &g.repo, g.pr, &g.head, &o).await,
-        Operation::Once(_) => land::merge_once(gh, s, bus, &g.repo, g.pr, &g.head, &o).await,
+        Operation::Land(_) => Box::pin(land::land(gh, s, bus, &g.repo, g.pr, &g.head, &o)).await,
+        Operation::Once(_) => {
+            Box::pin(land::merge_once(gh, s, bus, &g.repo, g.pr, &g.head, &o)).await
+        }
     };
     let mut landing = result.map_err(lift)?;
     if delegated.is_some() {

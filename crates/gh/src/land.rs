@@ -483,7 +483,7 @@ async fn land_locked<G: Gh>(
             ))
         } else {
             updating_head = None;
-            gate::evaluate(
+            Box::pin(gate::evaluate(
                 gh,
                 s,
                 Some(bus),
@@ -495,7 +495,7 @@ async fn land_locked<G: Gh>(
                 true,
                 Some(lock),
                 o.builds.as_deref(),
-            )
+            ))
             .await
         };
         let out = match result {
@@ -740,7 +740,7 @@ pub(crate) async fn merge_locked<G: Gh>(
         }
         Verdict::Merge(pr) => {
             let gate_opts = gate_options(s, repo, o);
-            let outcome = match gate::evaluate(
+            let outcome = match Box::pin(gate::evaluate(
                 gh,
                 s,
                 Some(bus),
@@ -752,7 +752,7 @@ pub(crate) async fn merge_locked<G: Gh>(
                 true,
                 Some(lock),
                 o.builds.as_deref(),
-            )
+            ))
             .await
             {
                 Ok(o) => o,
