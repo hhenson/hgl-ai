@@ -276,12 +276,15 @@ async fn ask_answer_converse_and_refuse_forgery() {
     let mut page = String::new();
     for _ in 0..100 {
         page = b.get("/").await.text().await.unwrap();
-        if page.contains("**Landed** hgl-compiler#980.") {
+        if page.contains("<strong>Landed</strong> hgl-compiler#980.") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(page.contains("**Landed** hgl-compiler#980."), "{page}");
+    assert!(
+        page.contains("<strong>Landed</strong> hgl-compiler#980."),
+        "{page}"
+    );
     assert!(page.contains("from claude"));
     assert!(page.contains(&format!("id=\"status-{report_seq}\"")));
     assert!(page.contains("id=\"decisions\""));

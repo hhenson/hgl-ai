@@ -581,6 +581,16 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     }
 
     if let Some(c) = &cfg {
+        if let Some(config) = &c.slack {
+            out.push(match &config.status_channel {
+                Some(id) => Check::ok("Slack status channel", format!("[slack] status_channel = {id}")),
+                None => Check::warn(
+                    "Slack status channel",
+                    "[slack] status_channel is unset; hourly digests are disabled",
+                    "to enable digests, invite the bot to a separate private channel and set [slack] status_channel to its ID",
+                ),
+            });
+        }
         let system_units = c
             .server
             .as_ref()
@@ -912,7 +922,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             Err(_) => Check::fail(
                 "github token",
                 format!("no {tf}"),
-                "write a fine-grained read-only token there, mode 0600 (docs/install.md)",
+                "write the coordinator's bot token there, mode 0600 (see docs/install.md#credentials)",
             ),
             Ok(m) if !token::mode_ok(m) => Check::fail(
                 "github token",
@@ -1436,6 +1446,34 @@ mod tests {
             cs.iter()
                 .any(|c| c.name == "builder credential" && c.level == Level::Fail)
         );
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_status_channel_from_config_even_offline() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.slack = Some(hgl_ai_config::slack::Slack {
+            team: "TQA".into(),
+            channel: "CQA".into(),
+            status_channel: None,
+            user: "UQA".into(),
+            handle: "Owner".into(),
+        });
+        for (channel, level, detail) in [
+            (None, Level::Warn, "unset"),
+            (Some("CSTATUS"), Level::Ok, "CSTATUS"),
+        ] {
+            cfg.slack.as_mut().unwrap().status_channel = channel.map(String::from);
+            crate::save_config(&f, &f.env, &cfg).unwrap();
+            let checks = run(&f, &FakeHub::down()).await;
+            let check = checks
+                .iter()
+                .find(|c| c.name == "Slack status channel")
+                .unwrap();
+            assert_eq!(check.level, level);
+            assert!(check.detail.contains(detail));
+        }
     }
 
     #[tokio::test]
@@ -2288,6 +2326,15 @@ mod tests {
         cfg.github.token_file = Some("~/.config/hgl-ai/github.token".into());
         crate::save_config(&f, &f.env, &cfg).unwrap();
         let tok = f.env.home.join(".config/hgl-ai/github.token");
+        let cs = run(&f, &FakeHub::up()).await;
+        let missing = cs.iter().find(|c| c.name == "github token").unwrap();
+        assert_eq!(missing.level, Level::Fail);
+        assert_eq!(
+            missing.fix.as_deref(),
+            Some(
+                "write the coordinator's bot token there, mode 0600 (see docs/install.md#credentials)"
+            )
+        );
         crate::sys::write_atomic(&tok, b"github_pat_example\n", 0o644).unwrap();
         let cs = run(&f, &FakeHub::up()).await;
         assert_eq!(
