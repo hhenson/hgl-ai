@@ -235,16 +235,11 @@ pub fn render_launchd_daemon(spec: &Spec, user: &str, home: &Path) -> String {
     sp.log = system_log_path(Os::MacOs, spec.service);
     sp.env
         .insert(0, ("HOME".into(), home.display().to_string()));
-    let session = if spec.service == Service::Bridge {
-        "  <key>SessionCreate</key>\n  <true/>\n"
-    } else {
-        ""
-    };
     let agent = render_launchd(&sp);
     agent.replacen(
         "  <key>ProgramArguments</key>",
         &format!(
-            "  <key>UserName</key>\n  <string>{}</string>\n  <key>Umask</key>\n  <integer>63</integer>\n{session}  <key>ProgramArguments</key>",
+            "  <key>UserName</key>\n  <string>{}</string>\n  <key>Umask</key>\n  <integer>63</integer>\n  <key>ProgramArguments</key>",
             xml(user)
         ),
         1,

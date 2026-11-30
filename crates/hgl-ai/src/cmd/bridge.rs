@@ -38,9 +38,6 @@ struct RunArgs {
     /// Time to let running turns finish after SIGHUP (defaults to the turn timeout).
     #[arg(long, value_name = "DURATION", value_parser = handover_timeout)]
     handover_timeout: Option<Duration>,
-    /// Prepare the client user's keychain inside the launchd security session.
-    #[arg(long, hide = true)]
-    launchd_keychain: bool,
     /// Wait for systemd's readiness handshake when started as its managed unit.
     #[arg(long, hide = true)]
     systemd_notify: bool,
@@ -77,9 +74,6 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
         None
     };
     let cfg = ctx.load_config()?;
-    if a.launchd_keychain {
-        hgl_ai_install::client::keychain::prepare(&super::server::real_system(ctx)?, &cfg)?;
-    }
     let timeout = a.handover_timeout.unwrap_or_else(|| cfg.turn_timeout());
     let control = if a.seats.iter().any(Seat::is_screen) {
         None

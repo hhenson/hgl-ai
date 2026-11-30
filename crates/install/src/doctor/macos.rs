@@ -58,7 +58,14 @@ fn identity(
     if groups.is_empty() || groups.split_whitespace().any(|g| g == "admin") {
         return Err("admin or unknown group membership");
     }
-    let pid = job_pid(job).ok_or("no running daemon PID")?;
+    let pid = job
+        .lines()
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("pid = ")
+                .and_then(|v| v.parse::<u32>().ok())
+        })
+        .ok_or("no running daemon PID")?;
     let live: Option<u32> = query(
         sys,
         Cmd::new("ps").args(["-o", "uid=", "-p", &pid.to_string()]),
@@ -68,50 +75,6 @@ fn identity(
         return Err("running process UID differs from the daemon UserName");
     }
     Ok(user)
-}
-
-fn job_pid(job: &str) -> Option<u32> {
-    job.lines()
-        .find_map(|l| l.trim().strip_prefix("pid = ")?.parse().ok())
-}
-
-fn keychain_checks(sys: &dyn System, job: &str, cfg: Option<&Config>) -> Vec<Check> {
-    use crate::client::keychain::REPORT;
-    let mut used = Runtime::ALL
-        .iter()
-        .copied()
-        .filter(|rt| seat_uses(cfg, *rt))
-        .peekable();
-    if used.peek().is_none() {
-        return Vec::new();
-    }
-    let reinstall = "rerun macOS client install as the owner and restart the bridge";
-    if service::daemon_property(sys, Service::Bridge, "SessionCreate").as_deref() != Some("true") {
-        return vec![Check::fail(
-            "bridge keychain",
-            "bridge plist does not create a user security session",
-            reinstall,
-        )];
-    }
-    // Ignore observations from an earlier bridge process.
-    let report = sys
-        .read_to_string(&sys.env().home.join(REPORT))
-        .unwrap_or_default();
-    let mut lines = report.lines();
-    let current = lines
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .is_some_and(|id| Some(id) == job_pid(job));
-    used.map(|rt| {
-        let name = format!("cli {rt} daemon keychain");
-        let state = lines.clone().filter_map(|s| s.split_once(' ')).find(|(r, _)| *r == rt.as_str());
-        match state.filter(|_| current).map(|(_, state)| state) {
-            Some("signed-in") => Check::ok(name, "signed in at bridge startup"),
-            Some("hidden") => Check::fail(name, "not signed in and the daemon could not see its user's login keychain", reinstall),
-            Some("signed-out") => Check::fail(name, "not signed in within the daemon session", "sign in as the client user, enable keychain unlock if needed and restart the bridge"),
-            _ => Check::fail(name, "cannot verify sign-in in this bridge process", reinstall),
-        }
-    }).collect()
 }
 
 pub(super) fn installing_owner(sys: &dyn System, s: Service) -> Option<String> {
@@ -188,9 +151,6 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
         match identity(sys, s, &job, expected, owner_uid, console_uid) {
             Err(reason) => out.push(Check::fail(name, reason, fix)),
             Ok(user) => {
-                if s == Service::Bridge && me == Some(user.as_str()) {
-                    out.extend(keychain_checks(sys, &job, cfg));
-                }
                 let role_uid = uid(sys, &user);
                 gui_users.extend(role_uid);
                 roles.push(role_uid);
@@ -282,62 +242,6 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
 mod tests {
     use super::*;
     use crate::{Os, Output, sys::fake::Fake};
-
-    #[test]
-    fn doctor_uses_the_running_daemons_keychain_observation() {
-        let d = tempfile::tempdir().unwrap();
-        let f = Fake::new(d.path(), Os::MacOs);
-        f.tool("agy");
-        let cfg: Config = toml::from_str(
-            r#"host = "test"
-[[seat]]
-name = "w1"
-role = "implementor"
-runtime = "agy"
-tier = "frontier"
-"#,
-        )
-        .unwrap();
-        let job = format!("pid = {}", std::process::id());
-        for (visible, signed_in, expected) in [
-            (false, false, "could not see"),
-            (true, false, "not signed in within"),
-            (true, true, "signed in at bridge startup"),
-        ] {
-            let login = f.env.home.join("Library/Keychains/login.keychain-db");
-            f.on(
-                move |cmd| match (cmd.program.as_str(), cmd.args[0].as_str()) {
-                    ("/usr/bin/security", "list-keychains") if visible => {
-                        Output::success(format!("  \"{}\"", login.display()))
-                    }
-                    ("/usr/bin/security", "list-keychains") => {
-                        Output::success("  \"/Library/Keychains/System.keychain\"")
-                    }
-                    ("/usr/bin/agy", "models") if signed_in => Output::success("model"),
-                    ("/usr/bin/agy", "models") => Output::failure(1, "private diagnostic"),
-                    ("plutil", "-extract") => Output::success("true"),
-                    _ => panic!("unexpected probe: {cmd}"),
-                },
-            );
-            crate::client::keychain::prepare(&f, &cfg).unwrap();
-            let result = keychain_checks(&f, &job, Some(&cfg));
-            assert_eq!(result.len(), 1);
-            assert!(result[0].detail.contains(expected), "{result:?}");
-            assert_eq!(any_fail(&result), !signed_in);
-            assert!(any_fail(&keychain_checks(&f, "pid = 0", Some(&cfg))));
-            assert!(
-                !f.read_to_string(&f.env.home.join(crate::client::keychain::REPORT))
-                    .unwrap()
-                    .contains("private diagnostic")
-            );
-        }
-        f.on(|_| Output::failure(1, "property missing"));
-        assert!(
-            keychain_checks(&f, &job, Some(&cfg))[0]
-                .detail
-                .contains("security session")
-        );
-    }
 
     #[test]
     fn rejects_uid_shared_with_each_installed_server_job() {

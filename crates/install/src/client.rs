@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 
-pub mod keychain;
 pub mod macos;
 
 use hgl_ai_bus::BusError;
