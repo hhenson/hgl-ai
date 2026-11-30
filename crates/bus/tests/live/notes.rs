@@ -29,7 +29,12 @@ async fn coordinator_observes_the_oldest_note_without_touching_the_inbox() {
     // Consumer creation can return before JetStream has counted the existing
     // backlog. Wait for all four matching messages before comparing snapshots.
     within(5, "controller inbox has counted its backlog", async || {
-        stream.consumer_info(ctl.consumer()).await.unwrap().num_pending == 4
+        stream
+            .consumer_info(ctl.consumer())
+            .await
+            .unwrap()
+            .num_pending
+            == 4
     })
     .await;
     let before = stream.consumer_info(ctl.consumer()).await.unwrap();
