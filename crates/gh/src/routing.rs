@@ -145,6 +145,27 @@ impl PullHistory {
             .get(review)
             .is_some_and(|(receipt, _)| *receipt > request)
     }
+
+    fn handoff(&self, pr: u64, head: &str, reason: ReadyReason) -> ReadyHandoff {
+        let round = self
+            .reviewed_heads
+            .iter()
+            .filter(|sha| *sha != head)
+            .count()
+            + 1;
+        let prior = self.outstanding.as_ref().map(|(seat, _)| seat).or_else(|| {
+            self.earlier
+                .iter()
+                .max_by_key(|(_, review)| review.seq)
+                .map(|(seat, _)| seat)
+        });
+        ReadyHandoff {
+            pr,
+            reason,
+            round: Some(round),
+            prior: prior.cloned(),
+        }
+    }
 }
 
 struct EarlierReview {
@@ -412,10 +433,58 @@ enum Action {
     AlreadyRouted,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ReadyHandoff {
     pr: u64,
     reason: ReadyReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    round: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior: Option<Seat>,
+}
+
+impl ReadyHandoff {
+    fn without_history(pr: u64, reason: ReadyReason) -> Self {
+        Self {
+            pr,
+            reason,
+            round: None,
+            prior: None,
+        }
+    }
+
+    fn detail(&self) -> String {
+        let mut text = self.reason.text().to_string();
+        if let Some(round) = self.round {
+            text.push_str(&format!("; round {round}"));
+        }
+        if let Some(prior) = &self.prior {
+            text.push_str(&format!("; prior reviewer {prior}"));
+        }
+        text
+    }
+
+    fn from_header(note: &Note, pr: u64) -> Option<Self> {
+        let label = escalation_label(note, pr)?;
+        let detail = note
+            .body
+            .lines()
+            .next()?
+            .strip_prefix(&label)?
+            .strip_suffix(").")?;
+        let mut parts = detail.split("; ");
+        let reason = parts.next()?;
+        let reason = ReadyReason::ALL.into_iter().find(|r| r.text() == reason)?;
+        let mut handoff = Self::without_history(pr, reason);
+        for part in parts {
+            if let Some(round) = part.strip_prefix("round ") {
+                handoff.round = Some(round.parse::<usize>().ok().filter(|&n| n > 0)?);
+            } else {
+                handoff.prior = Some(Seat::new(part.strip_prefix("prior reviewer ")?).ok()?);
+            }
+        }
+        (handoff.detail() == detail).then_some(handoff)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -423,26 +492,32 @@ enum ReadyReason {
     RiskHigh,
     ReviewedTwice,
     AtCapacity,
+    PriorReviewerFull,
     NoReviewer,
-    BatchUnavailable,
+    NoAutomaticRoute,
+    PrecheckSnapshotChanged,
 }
 
 impl ReadyReason {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::RiskHigh,
         Self::ReviewedTwice,
         Self::AtCapacity,
+        Self::PriorReviewerFull,
         Self::NoReviewer,
-        Self::BatchUnavailable,
+        Self::NoAutomaticRoute,
+        Self::PrecheckSnapshotChanged,
     ];
 
     fn text(&self) -> &'static str {
         match self {
             Self::RiskHigh => "risk-high or incomplete labels",
-            Self::ReviewedTwice => "two earlier heads reviewed",
-            Self::AtCapacity => "reviewer at capacity",
+            Self::ReviewedTwice => "repeat review escalation",
+            Self::AtCapacity => "reviewer pool full",
+            Self::PriorReviewerFull => "prior reviewer full",
             Self::NoReviewer => "no eligible reviewer",
-            Self::BatchUnavailable => "PR batch cannot supply a review route",
+            Self::NoAutomaticRoute => "no automatic review route",
+            Self::PrecheckSnapshotChanged => "pre-check snapshot changed",
         }
     }
 }
@@ -469,28 +544,22 @@ impl Facts<'_> {
         Action::forward(&self.settings.controller)
     }
 
-    fn handoff(&self, pull: &Pull<'_>, reason: ReadyReason) -> Action {
+    fn handoff(&self, ready: ReadyHandoff) -> Action {
         Action::Forward {
             to: self.settings.controller.clone(),
-            ready: Some(ReadyHandoff {
-                pr: pull.number(),
-                reason,
-            }),
+            ready: Some(ready),
         }
     }
 
-    fn escalation(pull: &Pull<'_>, past: &PullHistory) -> Option<ReadyReason> {
-        if pull.pr.risk_high {
-            return Some(ReadyReason::RiskHigh);
+    fn escalation(pull: &Pull<'_>, past: &PullHistory) -> Option<ReadyHandoff> {
+        let mut handoff = past.handoff(pull.number(), &pull.pr.row.head, ReadyReason::RiskHigh);
+        if !pull.pr.risk_high {
+            if handoff.round? < 3 {
+                return None;
+            }
+            handoff.reason = ReadyReason::ReviewedTwice;
         }
-        (past
-            .reviewed_heads
-            .iter()
-            .filter(|head| *head != &pull.pr.row.head)
-            .take(2)
-            .count()
-            == 2)
-            .then_some(ReadyReason::ReviewedTwice)
+        Some(handoff)
     }
 
     fn plan(&self, n: &Note) -> Action {
@@ -539,8 +608,8 @@ impl Facts<'_> {
 
         match n.kind {
             Kind::Ready if current.as_slice() == std::slice::from_ref(&n.sender) => {
-                if let Some(reason) = Self::escalation(pull, past) {
-                    return self.handoff(pull, reason);
+                if let Some(handoff) = Self::escalation(pull, past) {
+                    return self.handoff(handoff);
                 }
                 if past.reviews.keys().any(|(sha, _)| sha == head) {
                     return Action::AlreadyRouted;
@@ -662,10 +731,20 @@ impl Facts<'_> {
                 .min_by_key(|seat| (load(seat), *seat))
         });
         let Some(to) = to else {
-            return self.handoff(pull, ReadyReason::NoReviewer);
+            return self.handoff(past.handoff(
+                pull.number(),
+                &pull.pr.row.head,
+                ReadyReason::NoReviewer,
+            ));
         };
         if load(to) >= MAX_OUTSTANDING_PRS {
-            return self.handoff(pull, ReadyReason::AtCapacity);
+            let mut handoff =
+                past.handoff(pull.number(), &pull.pr.row.head, ReadyReason::AtCapacity);
+            if preferred.is_some() {
+                handoff.reason = ReadyReason::PriorReviewerFull;
+                handoff.prior = Some(to.clone());
+            }
+            return self.handoff(handoff);
         }
         Action::Review {
             pr: pull.number(),
@@ -777,13 +856,10 @@ impl Pending {
         match (&self.action, note.kind) {
             (Action::Review { .. }, Kind::Review) => self.line.clone(),
             (Action::Sendback { pr, .. }, Kind::Sendback) => Some(sendback_line(note, *pr)),
-            (
-                Action::Forward {
-                    ready: Some(handoff),
-                    ..
-                },
-                Kind::Ready,
-            ) => ready_forward_line(note, handoff),
+            (Action::Forward { ready, .. }, Kind::Ready) => {
+                ready_forward_line(note, ready.as_ref())
+            }
+            (Action::Superseded { .. }, Kind::Ready) => ready_forward_line(note, None),
             _ => None,
         }
     }
@@ -1157,7 +1233,7 @@ async fn execute<G: Gh>(
     let head = n.head.as_deref().unwrap_or("");
     let mut line = pending.line.clone();
     let note = match &pending.action {
-        Action::Forward { to, ready } => forward_ready(to, item, *ready),
+        Action::Forward { to, ready } => forward_ready(to, item, ready.as_ref()),
         Action::RejectReceipt { to, diagnostic } => Note::new(
             s.coord_seat.clone(),
             to.clone(),
@@ -1259,7 +1335,8 @@ async fn execute<G: Gh>(
                     return Ok((Some(superseded_line(n, *pr, &current.head)), None));
                 }
             }
-            return deliver(bus, lease, item.seq, None, forward(&s.controller, item)).await;
+            let note = forward_ready(&s.controller, item, None);
+            return deliver(bus, lease, item.seq, pending.delivered_line(&note), note).await;
         }
         Action::Candidate { .. } | Action::AlreadyRouted => return Ok((line, None)),
     };
@@ -1269,38 +1346,52 @@ async fn execute<G: Gh>(
     deliver(bus, lease, item.seq, line, note).await
 }
 
-fn ready_identity(note: &Note) -> Option<(&str, &str)> {
+fn ready_identity(note: &Note) -> Option<(Option<&str>, &str)> {
     if note.kind != Kind::Ready {
         return None;
     }
-    let (repo, head) = (note.repo.as_deref()?, note.head.as_deref()?);
-    hgl_ai_proto::build::check_repo(repo).ok()?;
+    let head = note.head.as_deref()?;
     hgl_ai_proto::check_head(head).ok()?;
+    let repo = note
+        .repo
+        .as_deref()
+        .filter(|repo| hgl_ai_proto::build::check_repo(repo).is_ok());
     Some((repo, head))
 }
 
-fn ready_forward_line(note: &Note, handoff: &ReadyHandoff) -> Option<String> {
+fn ready_label(note: &Note, pr: u64) -> Option<String> {
     let (repo, head) = ready_identity(note)?;
+    Some(match (repo, pr) {
+        (Some(repo), 0) => format!("{repo} at {head}"),
+        (Some(repo), _) => format!("{repo}#{pr} at {head}"),
+        (None, _) => format!("Ready at {head}"),
+    })
+}
+
+fn ready_forward_line(note: &Note, handoff: Option<&ReadyHandoff>) -> Option<String> {
+    let fallback = ReadyHandoff::without_history(note.issue, ReadyReason::NoAutomaticRoute);
+    let handoff = handoff.unwrap_or(&fallback);
+    let label = ready_label(note, handoff.pr)?;
     Some(format!(
-        "{repo}#{} at {head} → forwarded Ready to {} ({})",
-        handoff.pr,
+        "{label} → forwarded to {} ({})",
         note.recipient,
-        handoff.reason.text()
+        handoff.detail()
     ))
 }
 
-fn escalation_header(note: &Note, handoff: ReadyHandoff) -> Option<String> {
-    let (repo, head) = ready_identity(note)?;
+fn escalation_label(note: &Note, pr: u64) -> Option<String> {
+    let label = ready_label(note, pr)?;
     Some(format!(
-        "[coord] Escalated Ready: {repo}#{} at {head}. Controller review required ({}).",
-        handoff.pr,
-        handoff.reason.text()
+        "[coord] Escalated to controller: {label}. Controller review required ("
     ))
 }
 
-fn forward_ready(to: &Seat, item: &StreamNote, handoff: Option<ReadyHandoff>) -> Note {
+fn forward_ready(to: &Seat, item: &StreamNote, handoff: Option<&ReadyHandoff>) -> Note {
     let mut note = forward(to, item);
-    if let Some(header) = handoff.and_then(|h| escalation_header(&note, h)) {
+    let fallback = ReadyHandoff::without_history(note.issue, ReadyReason::NoAutomaticRoute);
+    let handoff = handoff.unwrap_or(&fallback);
+    if let Some(label) = escalation_label(&note, handoff.pr) {
+        let header = format!("{label}{}).", handoff.detail());
         note.body = format!("{header}\n\n{}", note.body);
         if check_note(&note).is_err() {
             note.body = format!(
@@ -1324,7 +1415,7 @@ async fn deliver(
     if !sent.duplicate
         && let Some((repo, head)) = ready_identity(&note)
     {
-        tracing::info!(seq, output = sent.seq, %repo, issue = note.issue, %head, to = %note.recipient, "forwarded Ready");
+        tracing::info!(seq, output = sent.seq, repo = repo.unwrap_or_default(), issue = note.issue, %head, to = %note.recipient, "forwarded Ready");
     }
     Ok((
         line,
@@ -1772,18 +1863,18 @@ mod tests {
         let forwarded = forward_ready(
             &controller,
             &item,
-            Some(ReadyHandoff {
+            Some(&ReadyHandoff {
                 pr: 7,
                 reason: ReadyReason::ReviewedTwice,
+                round: Some(3),
+                prior: Some(Seat::new("r7").unwrap()),
             }),
         );
         check_note(&forwarded).unwrap();
-        assert!(
-            forwarded
-                .body
-                .starts_with(&format!("[coord] Escalated Ready: alpha#7 at {head}"))
-        );
-        assert!(forwarded.body.contains("two earlier heads reviewed"));
+        assert!(forwarded.body.starts_with(&format!(
+            "[coord] Escalated to controller: alpha#7 at {head}"
+        )));
+        assert!(forwarded.body.contains("round 3; prior reviewer r7"));
         assert!(forwarded.body.contains("HGL_NOTES sequence 42"));
         assert_eq!(forwarded.sender, item.note.sender);
         assert_eq!(forwarded.head, item.note.head);
@@ -1835,7 +1926,8 @@ mod tests {
             Action::Forward {
                 ready: Some(ReadyHandoff {
                     pr: 7,
-                    reason: ReadyReason::AtCapacity
+                    reason: ReadyReason::PriorReviewerFull,
+                    ..
                 }),
                 ..
             }
@@ -2054,13 +2146,27 @@ mod tests {
             }
         }
         f.history.keep_current(&f.pulls);
-        assert!(matches!(
-            f.plan(&n),
-            Action::Forward {
-                to,
-                ready: Some(ReadyHandoff { pr: 7, reason: ReadyReason::ReviewedTwice }),
-            } if to == f.settings.controller
-        ));
+        let Action::Forward {
+            to,
+            ready: Some(handoff),
+        } = f.plan(&n)
+        else {
+            panic!("the third round must go to the controller");
+        };
+        assert_eq!(to, f.settings.controller);
+        assert_eq!(handoff.pr, 7);
+        assert!(matches!(handoff.reason, ReadyReason::ReviewedTwice));
+        assert_eq!(handoff.round, Some(3));
+        assert_eq!(handoff.prior.as_ref(), Some(&r1));
+        let note = forward_ready(&to, &StreamNote { seq: 8, note: n }, Some(&handoff));
+        assert!(note.body.starts_with("[coord] Escalated to controller:"));
+        let recovered = ReadyHandoff::from_header(&note, 7).unwrap();
+        assert_eq!(
+            ready_forward_line(&note, Some(&recovered)).unwrap(),
+            format!(
+                "alpha#7 at {current} → forwarded to controller (repeat review escalation; round 3; prior reviewer r1)"
+            )
+        );
     }
 
     #[test]

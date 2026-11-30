@@ -692,8 +692,12 @@ async fn pending_ready_rechecks_pr_owner_and_withdrawal_even_with_risk_high() {
             assert_eq!(outputs.len(), 2);
             assert_eq!(outputs[0].kind, Kind::Ready);
             assert_eq!(outputs[0].recipient, f.settings.controller);
-            assert!(outputs[0].body.starts_with("[coord] Escalated Ready:"));
-            assert!(outputs[1].body.contains("forwarded Ready to controller"));
+            assert!(
+                outputs[0]
+                    .body
+                    .starts_with("[coord] Escalated to controller:")
+            );
+            assert!(outputs[1].body.contains("forwarded to controller"));
             // Restart after forwarding the Ready with the previous checkpoint.
             f.bus
                 .state_put("coord.routing", &parked.value)
@@ -819,9 +823,14 @@ async fn lost_post_with_advanced_main_delivers_ready_to_controller_once() {
     f.run(&recovered, &()).await.unwrap();
     assert!(recovered.inputs.lock().unwrap().is_empty());
     let outputs = f.outputs(seq).await;
-    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs.len(), 2);
     assert_eq!(outputs[0].kind, Kind::Ready);
     assert_eq!(outputs[0].recipient.as_str(), "controller");
+    assert!(
+        outputs[0]
+            .body
+            .starts_with("[coord] Escalated to controller:")
+    );
 }
 
 #[tokio::test]
@@ -975,36 +984,6 @@ async fn advancing_main_during_forward_keeps_ready_for_retry() {
 }
 
 #[tokio::test]
-async fn parked_ready_missing_from_the_batch_is_forwarded_at_the_current_head() {
-    let Some(mut f) = Flow::new(&[]).await else {
-        return;
-    };
-    let seq = f.ready("test missing PR batch row").await;
-    f.run(&f.gh(FakeGh::default()), &()).await.unwrap();
-    assert!(f.outputs(seq).await.is_empty());
-    f.infos.clear();
-    f.comment("testbot", "reached your Codex usage limits");
-    f.run(&f.gh(FakeGh::default()), &()).await.unwrap();
-    let outputs = f.outputs(seq).await;
-    assert_eq!(outputs.len(), 2);
-    assert_eq!(outputs[0].kind, Kind::Ready);
-    assert_eq!(outputs[0].recipient, f.settings.controller);
-    assert_eq!(outputs[0].head.as_deref(), Some(HEAD));
-    assert!(
-        outputs[0]
-            .body
-            .contains("PR batch cannot supply a review route")
-    );
-    assert!(
-        outputs[1]
-            .body
-            .contains("PR batch cannot supply a review route")
-    );
-    f.run(&f.gh(FakeGh::default()), &()).await.unwrap();
-    assert_eq!(f.outputs(seq).await, outputs);
-}
-
-#[tokio::test]
 async fn capacity_handoff_survives_interruptions_and_concurrent_rounds() {
     let Some(mut f) = Flow::new(&[]).await else {
         return;
@@ -1043,7 +1022,7 @@ async fn capacity_handoff_survives_interruptions_and_concurrent_rounds() {
         let mut forwarded = notes[0].note.clone();
         forwarded.recipient = f.settings.controller.clone();
         forwarded.body = format!(
-            "[coord] Escalated Ready: alpha#7 at {HEAD}. Controller review required (reviewer at capacity).\n\n{}",
+            "[coord] Escalated to controller: alpha#7 at {HEAD}. Controller review required (prior reviewer full; round 1; prior reviewer r1).\n\n{}",
             forwarded.body
         );
         let action = if published {
@@ -1051,7 +1030,9 @@ async fn capacity_handoff_survives_interruptions_and_concurrent_rounds() {
                 .send_with_id(&forwarded, &crate::routing::routed_id(seq))
                 .await
                 .unwrap();
-            json!({"Forward": {"to": f.settings.controller, "ready": {"pr": 7, "reason": "AtCapacity"}}})
+            json!({"Forward": {"to": f.settings.controller, "ready": {
+                "pr": 7, "reason": "PriorReviewerFull", "round": 1, "prior": r1
+            }}})
         } else {
             json!({"Review": {"pr": 7, "to": r1, "earlier": null, "url": ""}})
         };
@@ -1074,7 +1055,7 @@ async fn capacity_handoff_survives_interruptions_and_concurrent_rounds() {
         assert_eq!(outputs.len(), 2, "{outputs:?}");
         assert_eq!(outputs[0], forwarded);
         assert!(outputs[1].body.contains(&format!(
-            "alpha#7 at {HEAD} → forwarded Ready to controller (reviewer at capacity)"
+            "alpha#7 at {HEAD} → forwarded to controller (prior reviewer full; round 1; prior reviewer r1)"
         )));
         f.run(&gh, &()).await.unwrap();
         assert_eq!(f.outputs(seq).await, outputs);
@@ -1133,7 +1114,7 @@ async fn no_review_alert_survives_a_cursor_advance_and_a_controller_handoff() {
         Seat::new("w1").unwrap(),
         f.settings.controller.clone(),
         Kind::Ready,
-        "[coord] Escalated Ready: alpha#11",
+        "[coord] Escalated to controller: alpha#11",
     );
     forwarded.repo = Some("alpha".into());
     forwarded.issue = 11;

@@ -221,8 +221,19 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
         &new[..8]
     )));
 
-    // A batch read before the push: GitHub has the note's head, so the controller gets
-    // the note as sent.
+    let assert_handoff = |notes: &[hgl_ai_bus::StreamNote], original: &Note| {
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        let mut forwarded = notes[0].note.clone();
+        let (header, body) = forwarded.body.split_once("\n\n").unwrap();
+        assert!(header.starts_with("[coord] Escalated to controller:"));
+        assert!(header.contains("no automatic review route"));
+        forwarded.body = body.into();
+        assert_eq!(&forwarded, original);
+        assert!(notes[1].note.body.contains("forwarded to controller"));
+    };
+
+    // A batch read before the push: GitHub has the note's head, so the controller
+    // takes the Ready.
     let latest = "d".repeat(40);
     let gh = FakeGh::default().on("pulls/7", &at(&latest));
     let mut stale = ready("alpha", &latest);
@@ -232,12 +243,11 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
         .unwrap();
     stale.recipient = s.controller.clone();
     let notes = after(seq).await;
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert_eq!(notes[0].note, stale);
+    assert_handoff(&notes, &stale);
     assert_eq!(gh.calls().len(), 1);
 
     // hgl_core (a pool, but never automatic) and beta (no pool): superseded notes go
-    // to the controller unchanged, without reading GitHub.
+    // to the controller without reading GitHub.
     for repo in ["hgl_core", "beta"] {
         let mut late = Note {
             body: "Ready again".into(),
@@ -249,8 +259,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
             .unwrap();
         late.recipient = s.controller.clone();
         let notes = after(seq).await;
-        assert_eq!(notes.len(), 1, "{repo}: {notes:?}");
-        assert_eq!(notes[0].note, late);
+        assert_handoff(&notes, &late);
     }
     // A seat without the branch's tree may be naming another pull request.
     let mut other = Note {
@@ -263,13 +272,12 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
         .unwrap();
     other.recipient = s.controller.clone();
     let notes = after(seq).await;
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert_eq!(notes[0].note, other);
+    assert_handoff(&notes, &other);
     assert!(no_gh.calls().is_empty());
 
     // r6: #7 closed and a replacement opened on its branch, which the batch still lacks.
     // GitHub has #7 closed at its old head: the replacement's ready goes to the
-    // controller as sent.
+    // controller.
     let closed = at(&newer).replace("\"state\": \"open\"", "\"state\": \"closed\"");
     assert_ne!(closed, at(&newer));
     let gh = FakeGh::default().on("pulls/7", &closed);
@@ -281,8 +289,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
         .unwrap();
     replacement.recipient = s.controller.clone();
     let notes = after(seq).await;
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert_eq!(notes[0].note, replacement);
+    assert_handoff(&notes, &replacement);
     assert_eq!(gh.calls().len(), 1);
 
     // r6: findings at the batch's head, but the sendback check finds a push: the receipt
