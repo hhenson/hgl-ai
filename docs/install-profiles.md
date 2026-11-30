@@ -508,6 +508,9 @@ Use a client configuration with the fleet's repository owner, bare repository
 names, GitHub note authors and seats. Set `single_user.fleet_bot` to the
 expected bot login in `github.note_authors`. Under `[single_user.seat_keys]`,
 map each permitted sender name to its publishing host's **public** user NKey.
+To receive screen answers and digests, set `screen` in that table to the
+screen-role credential's public NKey. The bridge publishes these messages
+on its screen connection.
 Install the note-signing client on those publishers first. A key shared by
 several seats authenticates the host for all names mapped to that key. Owner
 notes use the console's protected subject. Setting `single_user.sleep_capable`

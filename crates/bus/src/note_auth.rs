@@ -42,21 +42,9 @@ impl Intake {
         let Some(policy) = &cfg.single_user else {
             return Ok(Self::default());
         };
-        let mut seats = BTreeMap::new();
-        for (seat, public) in &policy.seat_keys {
-            let key = KeyPair::from_public_key(public)
-                .ok()
-                .filter(|key| {
-                    key.key_pair_type() == nkeys::KeyPairType::User && !seat.is_reserved()
-                })
-                .ok_or_else(|| {
-                    BusError::Nats("expected a fleet seat and its public user NKey".into())
-                })?;
-            seats.insert(seat.clone(), key);
-        }
         Ok(Self(Some(Restricted {
             repos: cfg.github.repos.clone(),
-            seats,
+            seats: policy.signing_keys()?,
         })))
     }
 

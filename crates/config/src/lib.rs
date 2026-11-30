@@ -97,9 +97,33 @@ pub struct Config {
 pub struct SingleUser {
     /// Expected GitHub identity for the isolated bot token.
     pub fleet_bot: String,
-    /// Fleet seat name to the public user NKey authorized to send as it.
+    /// Fleet sender name to its public user NKey. `screen` uses the screen-role key.
     pub seat_keys: BTreeMap<Seat, String>,
     pub sleep_capable: bool,
+}
+
+impl SingleUser {
+    /// Keys for signed intake, including the screen's dedicated publisher.
+    pub fn signing_keys(&self) -> Result<BTreeMap<Seat, nkeys::KeyPair>> {
+        let invalid = || {
+            ConfigError::Invalid(
+                "expected a fleet seat or screen and its public user NKey in single_user.seat_keys"
+                    .into(),
+            )
+        };
+        let mut keys = BTreeMap::new();
+        for (sender, public) in &self.seat_keys {
+            if sender.is_reserved() && !sender.is_screen() {
+                return Err(invalid());
+            }
+            let key = nkeys::KeyPair::from_public_key(public).map_err(|_| invalid())?;
+            if key.key_pair_type() != nkeys::KeyPairType::User {
+                return Err(invalid());
+            }
+            keys.insert(sender.clone(), key);
+        }
+        Ok(keys)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -886,15 +910,7 @@ impl Config {
                     "configure a list of bare fleet repository names".into(),
                 ));
             }
-            if policy.seat_keys.iter().any(|(seat, public)| {
-                seat.is_reserved()
-                    || !nkeys::KeyPair::from_public_key(public)
-                        .is_ok_and(|k| k.key_pair_type() == nkeys::KeyPairType::User)
-            }) {
-                return Err(ConfigError::Invalid(
-                    "single_user.seat_keys requires a fleet seat and its public user NKey".into(),
-                ));
-            }
+            policy.signing_keys()?;
             for b in self
                 .seats
                 .iter()
