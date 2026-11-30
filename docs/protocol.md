@@ -740,6 +740,20 @@ compare-and-set, with revision 0 for creation or recreation after deletion; the
 reason and list are committed together. PRECHECK_RULES holds no other write permission. A shared-token or
 single-account hub does not provide this isolation.
 
+At implementor turn start, the bridge reads the current revision and shows the
+`ask` for each applicable `active` rule. Trial and retired rules do not appear.
+The six original Ready items are the fallback when the rules are missing or
+unreadable. Answer the checklist items in Ready by ID.
+
+The `HGL_STATE/precheck.harvest.period` setting accepts a positive duration
+and defaults to `1d`. Under `HGL_LOCKS/lock.precheck.harvest`, the coordinator
+reserves the next window in `HGL_STATE/precheck.harvest.cursor` before sending
+its `assign` to `architect` for `hgl-ai#203`. A retry uses the same message ID
+and checks retained notes before resending, regardless of coordinator time.
+If the reservation is older than note retention, the next assignment expands
+the window from the same start. The coordinator defers assignments during
+`hold` or `drain`.
+
 `HGL_STATE/precheck.judgement.<digest>` holds one shadow result per repository,
 PR, base, head, Ready revision, rule revision, seat binding and validation version.
 It stores checked rule IDs, grounded findings, status and token counts when the runtime supplies
