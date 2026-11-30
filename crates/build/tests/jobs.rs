@@ -389,10 +389,11 @@ async fn cargo_cache_reuses_dependencies_and_isolates_parallel_heads() {
     else {
         return;
     };
-    let dep = r.root.join("dep");
+    // An immutable dependency in each checkout, readable by a confined Cargo
+    // and reusable even when the builder recreates the checkout.
     let seed = r.root.join("seed");
+    let dep = seed.join("vendor/cache-dep");
     std::fs::create_dir_all(dep.join("src")).unwrap();
-    git(&dep, &["init", "-q"]);
     std::fs::write(
         dep.join("Cargo.toml"),
         "[package]\nname = \"cache-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
@@ -403,21 +404,35 @@ async fn cargo_cache_reuses_dependencies_and_isolates_parallel_heads() {
         "pub fn prefix() -> &'static str { \"head=\" }",
     )
     .unwrap();
-    git(&dep, &["add", "."]);
-    git(&dep, &["commit", "-qm", "dependency"]);
+    std::fs::write(
+        dep.join(".cargo-checksum.json"),
+        r#"{"files":{},"package":null}"#,
+    )
+    .unwrap();
+    std::fs::create_dir(seed.join(".cargo")).unwrap();
+    std::fs::write(
+        seed.join(".cargo/config.toml"),
+        "[source.crates-io]\nreplace-with='fixture'\n[source.fixture]\ndirectory='vendor'\n",
+    )
+    .unwrap();
     std::fs::create_dir_all(seed.join("src")).unwrap();
     std::fs::write(
         seed.join("Cargo.toml"),
-        format!(
-            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
-             [dependencies]\ncache-dep = {{ git = \"file://{}\" }}\n",
-            dep.display()
-        ),
+        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\ncache-dep = \"=0.1.0\"\n",
     )
     .unwrap();
     std::fs::write(
         seed.join("src/main.rs"),
-        r#"fn main() { print!("{}{}", cache_dep::prefix(), include_str!("../f.txt")); }"#,
+        r#"fn main() {
+    use std::io::Read;
+    let head = include_str!("../f.txt");
+    if head != "base" {
+        let mut peer = std::net::TcpStream::connect(std::env::var("SYNC").unwrap()).unwrap();
+        peer.read_exact(&mut [0]).unwrap();
+    }
+    print!("{}{}", cache_dep::prefix(), head);
+}"#,
     )
     .unwrap();
     let mut heads = Vec::new();
@@ -429,30 +444,24 @@ async fn cargo_cache_reuses_dependencies_and_isolates_parallel_heads() {
     }
     git(&seed, &["push", "-q", "origin", "main"]);
 
-    let sync = r.root.join("sync");
-    std::fs::create_dir(&sync).unwrap();
+    // Hold both leases until both binaries run, without sharing a writable directory.
+    let sync = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
     let recipe = format!(
         r#"
 repo = "demo"
-env = {{ CARGO_HOME = {:?}, SYNC = {:?} }}
+env = {{ SYNC = "{}" }}
 [[step]]
 name = "compile"
-run = 'test ! -e "$CARGO_TARGET_DIR/debug/probe" && cargo build -v --color never'
+run = 'test ! -e "$CARGO_TARGET_DIR/debug/probe" && cargo build --offline -v --color never'
 memcap_gb = 4
 [[step]]
 name = "test"
-run = '''
-head=$(cat f.txt)
-if [ "$head" != base ]; then
-    touch "$SYNC/$head"
-    while [ ! -e "$SYNC/first" ] || [ ! -e "$SYNC/second" ]; do sleep 0.1; done
-fi
-test "$("$CARGO_TARGET_DIR/debug/probe")" = "head=$head"
-'''
+run = 'test "$("$CARGO_TARGET_DIR/debug/probe")" = "head=$(cat f.txt)"'
 time = "30s"
 "#,
-        r.root.join("cargo-home"),
-        sync
+        sync.local_addr().unwrap()
     );
     store::recipe_put(&r.bus, &recipe, None).await.unwrap();
     let submit = |head: &str| r.job(&hgl_ai_proto::build::new_build_id(), head);
@@ -465,6 +474,13 @@ time = "30s"
     let second = submit(&heads[2]);
     r.send(&first).await;
     r.send(&second).await;
+    let barrier = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let (mut a, _) = sync.accept().await.unwrap();
+        let (mut b, _) = sync.accept().await.unwrap();
+        a.write_all(&[1]).await.unwrap();
+        b.write_all(&[1]).await.unwrap();
+    });
     // Receipts carry portable summaries. The fixture owns the builder's local logs.
     let logs = r.root.join("work/builder/logs/lab1");
     let mut warm = 0;
@@ -474,6 +490,10 @@ time = "30s"
         let log = std::fs::read_to_string(logs.join(&job.id).join("compile.log")).unwrap();
         warm += usize::from(log.contains("Fresh cache-dep"));
     }
+    tokio::time::timeout(Duration::from_secs(30), barrier)
+        .await
+        .expect("both heads must reach the barrier")
+        .unwrap();
     assert_eq!(warm, 1, "one build reused the base build's dependency");
     let jobs = r.root.join("work/builder/jobs");
     assert_eq!(std::fs::read_dir(jobs).unwrap().count(), 0);
