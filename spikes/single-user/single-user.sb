@@ -4,7 +4,15 @@
 
 ; cfprefsd serves every preference domain of the uid, which is now the owner.
 (deny user-preference-read)
-(deny mach-lookup (global-name "com.apple.cfprefsd.agent"))
+(deny mach-lookup
+  (global-name "com.apple.cfprefsd.agent")
+  (global-name "com.apple.cfprefsd.daemon"))
+
+; launchd accepts management requests from the uid that owns the session
+; domain, and that is now the owner (hgl-ai#404, the owner's run: print and
+; asuser got through). This stops the stock tool only; see the probe's
+; "copy of launchctl" lines for whether it is enough.
+(deny process-exec* (literal "/bin/launchctl"))
 
 ; A toolchain root inside the owner's home must not expose a registry token.
 (deny file-read* file-write* (regex #"/\.cargo/credentials(\.toml)?$"))

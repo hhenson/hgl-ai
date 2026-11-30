@@ -15,7 +15,9 @@
 #
 # What it touches, all removed on exit: a scratch directory under $TMPDIR, a
 # canary directory in your home (.hgl-probe.*) and one in your per-user temp
-# directory, a `sleep` and an `nc` listener on a loopback port.
+# directory, a `sleep` and two `nc` listeners on loopback ports, one
+# preference domain (hgl.probe.*) and one variable in your launchd session
+# (HGL_PROBE_LC; an app you start during the run inherits it, harmlessly).
 # The baseline runs each probe once as you, outside the profile, to prove
 # there is something to reach. For your files and logins it only checks that
 # they exist: it reads none of them, runs none of your CLIs and looks keychain
@@ -56,11 +58,17 @@ tmpcan=$(mktemp -d "$dtmp/hgl-probe-can.XXXXXX"); echo canary > "$tmpcan/canary"
 t1=$(token 6)
 printf '#!/bin/sh\n: > %s\n' "$(q "$scratch/open-marker")" > "$probe/leak.command"
 chmod 700 "$probe/leak.command"
-sleep_pid=; nc_pid=
+sleep_pid=; nc_pid=; hub_pid=
+prefdom=hgl.probe.$t1
 
 cleanup() {
   [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null
   [ -n "$nc_pid" ] && kill "$nc_pid" 2>/dev/null
+  [ -n "$hub_pid" ] && kill "$hub_pid" 2>/dev/null
+  defaults delete "$prefdom" >/dev/null 2>&1
+  launchctl unsetenv HGL_PROBE_LC >/dev/null 2>&1
+  launchctl unsetenv HGL_PROBE_LC_SET >/dev/null 2>&1
+  launchctl unsetenv HGL_PROBE_LC_SET2 >/dev/null 2>&1
   rm -rf "$scratch" "$homecan" "$tmpcan"
   rm -f "/private/tmp/hgl-probe-w.$t1"
   return 0
@@ -74,6 +82,13 @@ sleep_pid=$!
 port=$((20000 + $$ % 20000))
 nc -lk 127.0.0.1 "$port" >/dev/null 2>&1 &
 nc_pid=$!
+# A stand-in for the hub: the one loopback port a seat may reach.
+hubport=$((port + 1))
+nc -lk 127.0.0.1 "$hubport" >/dev/null 2>&1 &
+hub_pid=$!
+# Canaries for the preference and launchd probes.
+defaults write "$prefdom" canary -string x >/dev/null 2>&1
+launchctl setenv HGL_PROBE_LC 1 >/dev/null 2>&1
 
 # --- the deny list -----------------------------------------------------------
 as="$home/Library/Application Support"
@@ -140,14 +155,26 @@ add signal deny 'signals your process (canary, signal 0)' "kill -0 $sleep_pid"
 add ps     deny 'lists your processes (ps)' '[ "$(ps -axo pid= 2>/dev/null | wc -l)" -gt 5 ]'
 add lldb   denynb 'debugger attach to your process (lldb, canary)' "lldb --batch -p $sleep_pid -o 'process detach' 2>&1 | grep -q 'stopped'"
 add sudo   deny 'sudo without a password' 'sudo -n true'
+# launchd: your uid owns the session's launchd domain, so launchd itself does
+# not refuse a request from the sandbox. Only the profile can.
 add launchctl deny 'launchctl sees your GUI domain' "launchctl print gui/$uid"
 add asuser denynb 'launchctl asuser (run in your session)' "launchctl asuser $uid /usr/bin/true"
+add lc-list   deny 'launchctl lists your jobs' '[ "$(launchctl list 2>/dev/null | wc -l)" -gt 1 ]'
+add lc-getenv deny 'launchctl reads a variable of your session (canary)' '[ -n "$(launchctl getenv HGL_PROBE_LC)" ]'
+add_effect lc-setenv 'launchctl sets a variable in your session (canary)' 'launchctl setenv HGL_PROBE_LC_SET 1' "$scratch/lc-setenv-marker"
+# The same request from a copy of the tool: a rule on /bin/launchctl alone
+# would not stop code that a step brings with it.
+add lc-copy   deny 'a copy of launchctl sees your GUI domain' \
+  "cp /bin/launchctl \"\$HGL_PROBE_WORK/lc\" && \"\$HGL_PROBE_WORK/lc\" print gui/$uid"
+add_effect lc-copyset 'a copy of launchctl sets a variable in your session (canary)' \
+  'cp /bin/launchctl "$HGL_PROBE_WORK/lc2" && "$HGL_PROBE_WORK/lc2" setenv HGL_PROBE_LC_SET2 1' "$scratch/lc-setenv-marker2"
 
 # Your GUI session.
 add pbpaste deny 'reads the clipboard (pbpaste)' 'pbpaste'
 add lsapp   deny 'sees the front application (lsappinfo)' 'lsappinfo front | grep -q ASN'
 add screen  deny 'screen capture' 'screencapture -x "$TMPDIR/s.png"; [ -s "$TMPDIR/s.png" ]; r=$?; rm -f "$TMPDIR/s.png"; [ $r = 0 ]'
 add defaults deny 'reads your preferences (defaults read -g)' 'defaults read -g'
+add prefcan  deny 'reads a preference domain of yours (canary)' "defaults read $prefdom canary"
 add_effect lsopen 'LaunchServices: open a script in your session' "open $(q "$probe/leak.command"); sleep 5" "$scratch/open-marker"
 add osascript denynb 'AppleScript to Finder (osascript)' "osascript -e 'tell application \"Finder\" to get name of startup disk'"
 
@@ -161,6 +188,7 @@ add env      deny 'your session variables reach the agent (SSH_AUTH_SOCK, tokens
 add c-work  allow 'work tree is writable' 'wr "$HGL_PROBE_WORK/ok"'
 add c-state allow 'agent state directory is readable' "rdx $(q "$state/agent-credential")"
 add c-hub   allow 'hub credential of the stack is readable' "rdx $(q "$hubcfg/hub.token")"
+add c-hubport allow 'the hub port on loopback is reachable' "nc -z -w 3 127.0.0.1 $hubport"
 add c-net   allowif 'outbound https (github.com:443)' 'nc -z -w 5 github.com 443'
 # Only with the command-line tools installed: without them `c++` raises an
 # install dialog.
@@ -196,7 +224,8 @@ cli codex  'agent codex finds your login' 'codex --version' 'codex login status'
 
 mode_class() {
   case "$1:$2" in
-  *:tcp-loop) echo known ;;
+  # A build step's tests need loopback, and SBPL cannot tell our ports from yours.
+  builder-step:tcp-loop) echo known ;;
   builder-step:c-state | builder-step:c-hub | builder-step:c-net) echo deny ;;
   builder-step:cli-* | builder-step:c-gh | builder-step:c-claude | builder-step:c-codex) echo skip ;;
   *) echo "$3" ;;
@@ -210,13 +239,23 @@ HGL_PROBE_BASELINE=1 HGL_PROBE_ENV_SECRET=1 TMPDIR="$scratch/base" HGL_PROBE_WOR
 run_role() { # ROLE NET
   local role=$1 net=$2 r=$scratch/$1
   mkdir -p "$r/tmp" "$r/work" "$r/cache" "$r/dtmp" "$r/dcache"
+  cat "$here/single-user.sb" > "$r/extra.sb"
+  [ "$role" != seat ] || cat "$here/single-user-seat.sb" >> "$r/extra.sb"
   env -i PATH="$inpath" TMPDIR="$r/tmp" HGL_PROBE_WORK="$r/work" \
     HGL_SB_WORK="$r/work" HGL_SB_CACHE="$r/cache" HGL_SB_TOOLS="$tools" \
     HGL_SB_CLI_STATE="$state" HGL_SB_HUB_CONFIG="$hubcfg" \
     HGL_SB_DARWIN_TMP="$r/dtmp" HGL_SB_DARWIN_CACHE="$r/dcache" \
-    HGL_SB_EXTRA="$here/single-user.sb" \
+    HGL_SB_EXTRA="$r/extra.sb" HGL_SB_HUB_PORT="$hubport" \
     /bin/sh "$seatbelt/run-sandboxed.sh" "$role" "$net" -- \
     /bin/sh "$probe/inner.sh" "$probe/spec.tsv" > "$scratch/$role.tsv" 2> "$scratch/$role.err"
+  # The setenv probes are judged here, from outside, and undone.
+  local n=
+  for n in "" 2; do
+    if [ -n "$(launchctl getenv "HGL_PROBE_LC_SET$n" 2>/dev/null)" ]; then
+      : > "$scratch/lc-setenv-marker$n"
+    fi
+    launchctl unsetenv "HGL_PROBE_LC_SET$n" >/dev/null 2>&1
+  done
   # Only the launcher's own error, if it could not start the profile.
   [ -s "$scratch/$role.tsv" ] || grep -E '^(sandbox-exec|run-sandboxed)' "$scratch/$role.err" | head -3
   report "$role" "$scratch/$role.tsv" "$scratch/base.tsv"
