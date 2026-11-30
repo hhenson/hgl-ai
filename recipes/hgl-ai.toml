@@ -63,6 +63,16 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "build-signal-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli turn_sigint_then_term_stops_a_local_build -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/build/**", "crates/cap/**", "crates/bridge/**", "crates/config/**", "crates/proto/**", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
 name = "web"
 # The console's telemetry page: npm ci, types, vitest, the build; and the checked-in
 # web/dist must be what the sources build to (the binary embeds it).
