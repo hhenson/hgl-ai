@@ -381,9 +381,7 @@ fn short_sleep_keeps_a_running_turn_and_delivers_queued_work_once() {
         ))
         .unwrap();
     send(&cfg, "w1", "First turn");
-    until("first turn running", 30, &logs, || {
-        lines(&a.join("calls")) == 1
-    });
+    until("first turn running", 30, &logs, || call_count(&a) == 1);
     let event = |ev| {
         rt.block_on(async {
             let e = bus.power_entries().await.unwrap().pop().unwrap();
@@ -404,7 +402,7 @@ fn short_sleep_keeps_a_running_turn_and_delivers_queued_work_once() {
     until("both turns completed", 40, &logs, || {
         log(&a).matches("outcome=Clean").count() == 2
     });
-    assert_eq!(lines(&a.join("calls")), 2);
+    assert_eq!(call_count(&a), 2);
     assert_eq!(rt.block_on(bus.lock_get("seat.w1")).unwrap(), Some(claim));
     stop_bridge(daemon, &logs);
     assert!(rt.block_on(bus.power_entries()).unwrap().is_empty());
@@ -486,5 +484,5 @@ fn late_wake_stops_the_bridge_and_salvages_the_running_tree_before_restart() {
             .trim(),
         ""
     );
-    assert_eq!(lines(&a.join("calls")), 1);
+    assert_eq!(call_count(&a), 1);
 }
