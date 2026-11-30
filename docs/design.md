@@ -462,7 +462,7 @@ judgement command only records results. A dry run lists bindings and applicable 
 
 `[precheck] bot_wait` defaults to `30m` from the Ready note's timestamp. At the
 deadline or a quota limit, routing proceeds and the review note identifies the
-missing round. The two-sendback cap still allows time for both checks. If a
+missing round. An unavailable active judgement run is named in the review note. The two-sendback cap still allows time for both checks. If a
 posted sendback names an obsolete main when delivery resumes, the coordinator
 forwards the current Ready to the controller. A pre-check is independent of review tier and landing receipts.
 

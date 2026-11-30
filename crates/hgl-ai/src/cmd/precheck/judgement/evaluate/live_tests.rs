@@ -823,4 +823,5 @@ async fn remote_judgement_with_no_worker_records_a_timeout_without_a_verdict() {
     };
     assert!(evaluation.findings.is_empty());
     assert!(evaluation.checked_rules.is_empty());
+    assert!(evaluation.missing_round);
 }

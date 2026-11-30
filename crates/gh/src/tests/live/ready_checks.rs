@@ -138,7 +138,10 @@ impl Judgement for FailedOpen {
         _: &Settings,
         _: CheckRequest,
     ) -> crate::Result<JudgementResult> {
-        Ok(JudgementResult::Finished(Default::default()))
+        Ok(JudgementResult::Finished(JudgementEvaluation {
+            missing_round: true,
+            ..Default::default()
+        }))
     }
 }
 
@@ -159,6 +162,7 @@ impl Judgement for Judge {
         }
         Ok(JudgementResult::Finished(JudgementEvaluation {
             checked_rules: ["PC-10".into(), "PC-11".into()].into(),
+            missing_round: false,
             findings: if self.clean {
                 Default::default()
             } else {
@@ -283,6 +287,10 @@ async fn no_open_finding_routes_clear_unknown_and_off_rules() {
         let routed = f.outputs(seq).await;
         assert_eq!(routed.len(), 1);
         assert_eq!(routed[0].kind, Kind::Review);
+        assert_eq!(
+            routed[0].body.contains("Judgement round missing."),
+            failed_open
+        );
         assert!(gh.inputs.lock().unwrap().is_empty());
 
         let keys = f.bus.state_keys("precheck.ready.").await.unwrap();

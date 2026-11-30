@@ -130,6 +130,12 @@ impl Report {
         }
         let mut evaluation = JudgementEvaluation::default();
         if !shadow {
+            evaluation.missing_round = self.runs.iter().any(|run| {
+                matches!(
+                    run.status,
+                    RunStatus::Failed | RunStatus::TimedOut | RunStatus::InvalidOutput
+                )
+            });
             for run in self.runs.iter().filter(|r| {
                 r.status == RunStatus::Complete
                     && r.repo == req.repo
