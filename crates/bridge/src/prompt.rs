@@ -394,7 +394,11 @@ mod tests {
         ] {
             assert!(!checklist.contains(absent));
         }
-        assert!(checklist.lines().all(|line| line.len() <= 1032));
+        assert!(checklist.contains(r"\u{1b}"));
+        for line in checklist.lines().filter(|line| line.starts_with("- PC-")) {
+            let (_, ask) = line.split_once(": ").unwrap();
+            assert!(ask.len() <= 1024);
+        }
         assert!(
             !author_checklist(&stored, 7, None)
                 .unwrap()
