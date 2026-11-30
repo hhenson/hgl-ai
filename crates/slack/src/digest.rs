@@ -78,7 +78,7 @@ fn report_sections(batch: &Digest, through: DateTime<Utc>) -> Vec<(u64, String)>
         .map(|report| {
             let at = parse_stamp(&report.at).unwrap_or(through);
             let heading = format!("{} UTC\n\n", at.format("%d %b %H:%M"));
-            let body = digest::preview(&report.body, digest::MARKDOWN_LIMIT - heading.len() - 1);
+            let body = digest::preview(&report.body, digest::MARKDOWN_LIMIT);
             (report.seq, format!("{heading}{body}"))
         })
         .collect();
@@ -194,6 +194,19 @@ fn section(text: &mut String, blocks: &mut Vec<Value>, part: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_at_slacks_limit_stays_intact() {
+        let prefix = "01 Jan 00:00 UTC\n\n";
+        let body = "z".repeat(digest::MARKDOWN_LIMIT - prefix.len());
+        let batch: Digest = serde_json::from_value(json!({
+            "v": digest::VERSION, "through": 0, "reports": [{"at": "", "seq": 1, "body": body}],
+            "questions": [], "decisions": [], "more_questions": 0, "more_decisions": 0, "more_reports": 0
+        })).unwrap();
+        let reports = report_sections(&batch, DateTime::UNIX_EPOCH);
+        assert_eq!(reports[0].1.chars().count(), digest::MARKDOWN_LIMIT);
+        assert!(reports[0].1.ends_with(&body));
+    }
 
     #[test]
     fn short_reports_leave_room_for_a_longer_report_in_full() {
