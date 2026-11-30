@@ -1,6 +1,9 @@
 //! `hgl-ai client`: configure this host as a client of a hub (docs/install.md).
 
-use hgl_ai_install::{BusHub, DryRun, System, client};
+use hgl_ai_install::{
+    BusHub, DryRun, Os, System, client,
+    service::{self, Service},
+};
 
 use super::server::{lift, real_system};
 use super::{Ctx, EXIT_OK, EXIT_UNREACHABLE};
@@ -16,6 +19,14 @@ enum Sub {
     /// Write config.toml, copy the token, check the hub, install the skill and the bridge
     /// and builder services.
     Install(InstallArgs),
+    /// Configure a LaunchDaemon's private home without installing a login service.
+    #[command(hide = true)]
+    ConfigureDaemon {
+        #[command(flatten)]
+        args: InstallArgs,
+        #[arg(long)]
+        builder: bool,
+    },
     /// Remove the bridge service and the skills; keep config.toml and the token unless --purge.
     Uninstall {
         /// Also remove config.toml and the token copy.
@@ -41,6 +52,15 @@ struct InstallArgs {
     /// Where task directories live (default ~/hgl-ai/work).
     #[arg(long)]
     work_root: Option<String>,
+    /// macOS bridge and seat account (default _hgl-bot).
+    #[arg(long)]
+    client_user: Option<String>,
+    /// macOS builder-role credential. Omit to reuse the builder's private copy.
+    #[arg(long, conflicts_with = "no_builder")]
+    builder_token_file: Option<String>,
+    /// Print the macOS owner's installation script without changing the host.
+    #[arg(long)]
+    print_root_steps: bool,
     /// Enable lingering (`loginctl enable-linger`) so services survive logout.
     #[arg(long)]
     linger: bool,
@@ -59,28 +79,60 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let real = real_system(ctx)?;
     let dry = DryRun::new(&real);
     let pick = |d: bool| -> &dyn System { if d { &dry } else { &real } };
-    match args.cmd {
-        Sub::Install(a) => {
-            let o = client::ClientOpts {
-                hub: a.hub,
-                token_file: a.token_file,
-                host: a.host,
-                work_root: a.work_root,
-                linger: a.linger,
-                builder: !a.no_builder,
-                builder_user: a.builder_user,
-            };
-            let out = client::install(pick(a.dry_run), &BusHub, &o)
-                .await
-                .map_err(lift)?;
-            if let Some(e) = out.hub_error {
-                eprintln!("hgl-ai: {e}");
-                return Ok(EXIT_UNREACHABLE);
-            }
-        }
+    let (a, daemon) = match args.cmd {
         Sub::Uninstall { purge, dry_run } => {
-            client::uninstall(pick(dry_run), purge).map_err(lift)?
+            if real.env().os == Os::MacOs
+                && [Service::Bridge, Service::Builder]
+                    .into_iter()
+                    .any(|s| real.exists(&service::system_unit_path(Os::MacOs, s)))
+            {
+                client::macos::uninstall(&real, purge, dry_run).map_err(lift)?;
+            } else {
+                client::uninstall(pick(dry_run), purge).map_err(lift)?;
+            }
+            return Ok(EXIT_OK);
         }
+        Sub::Install(a) => (a, None),
+        Sub::ConfigureDaemon { args, builder } => (
+            args,
+            Some(if builder {
+                Service::Builder
+            } else {
+                Service::Bridge
+            }),
+        ),
+    };
+
+    let o = client::ClientOpts {
+        hub: a.hub,
+        token_file: a.token_file,
+        host: a.host,
+        work_root: a.work_root,
+        linger: a.linger,
+        builder: !a.no_builder,
+        builder_user: a.builder_user,
+    };
+    if real.env().os == Os::MacOs && daemon.is_none() {
+        client::macos::install(
+            &real,
+            &o,
+            a.client_user.as_deref(),
+            a.builder_token_file.as_deref(),
+            a.print_root_steps || a.dry_run,
+        )
+        .map_err(lift)?;
+        return Ok(EXIT_OK);
+    }
+    anyhow::ensure!(
+        a.client_user.is_none() && a.builder_token_file.is_none() && !a.print_root_steps,
+        "--client-user, --builder-token-file and --print-root-steps require macOS client install"
+    );
+    let out = client::configure(pick(a.dry_run), &BusHub, &o, daemon)
+        .await
+        .map_err(lift)?;
+    if let Some(e) = out.hub_error {
+        eprintln!("hgl-ai: {e}");
+        return Ok(EXIT_UNREACHABLE);
     }
     Ok(EXIT_OK)
 }

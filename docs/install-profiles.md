@@ -395,6 +395,69 @@ A hub installed before hub users keeps its shared token (`[server] auth =
 
 ## Multi-host and builders: clients
 
+### macOS seat host and builder
+
+Run `client install` from the owner's login. On macOS it creates or verifies
+two non-admin accounts. The bridge and its seat processes run as `_hgl-bot`.
+The builder runs as `_hgl-build`, with its own home, configuration and hub
+credential. Both jobs run at boot from `/Library/LaunchDaemons`.
+
+Provision a seat-role and a builder-role credential on the hub. Copy them
+privately to the owner on the Mac. Install hgl-ai and the agent CLIs where the
+role users can execute them (Homebrew or the role user's own `~/.local/bin`).
+Restrict the owner's home permissions and ACLs so neither role can list or
+traverse it. From the owner's terminal, review the script:
+
+```sh
+hgl-ai client install --hub nats://<hub>:4222 --host <label> \
+  --token-file ~/seat.cred --client-user _hgl-bot \
+  --builder-user _hgl-build --builder-token-file ~/builder.cred --print-root-steps
+```
+
+Run the reviewed script as the same owner, or repeat the command without
+`--print-root-steps` and confirm. It removes the owner's bridge and builder
+LaunchAgents, unloads their jobs, verifies UIDs and admin membership, and
+configures each role as that user. It then loads root-owned plists with explicit
+`UserName` and private `HOME`. Existing accounts may use `/Users/NAME`.
+New role homes are `/Library/NAME`, mode 0700. A reinstall can reuse the
+builder's installed credential. For a seats-only host use `--no-builder` in
+place of both builder flags. This also retires an installed builder daemon.
+
+Open a clean shell as the bridge account. Substitute its registered home if
+using an existing account. The explicit shell works for role accounts with a
+disabled login shell.
+
+```sh
+sudo -u _hgl-bot /usr/bin/env -i HOME=/Library/_hgl-bot USER=_hgl-bot LOGNAME=_hgl-bot \
+  PATH=/Library/_hgl-bot/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin \
+  /bin/sh
+cd "$HOME"
+claude auth login
+codex login
+agy
+gh auth login
+gh api user --jq .login
+```
+
+Sign in to each runtime the seats use. For `gh`, select the fleet bot in the
+browser and verify the last command prints its exact login. Keep the owner's
+Keychain, SSH keys and GitHub credentials in the owner's account. Configure
+the desired seats (including seats from the former login) with `hgl-ai seat add`
+in the bridge shell. Configure builder SDKs and private-repository access
+separately in the builder account. Run `hgl-ai doctor` in each role's shell.
+Return to the owner and restart the bridge after changing its seats:
+
+```sh
+sudo launchctl kickstart -k system/io.github.hhenson.hgl-ai.bridge
+```
+
+Doctor checks the live daemon PID's UID, admin group, console service identity
+and access to the installing owner's home. To probe both accounts from the
+owner's shell, run `sudo -v` first. Service output goes to
+`/Library/Logs/hgl-ai/{bridge,builder}.log`.
+
+### Linux seat host and builder
+
 Seat hosts need Git 2.43.0 or newer on the bridge's `PATH` for the task tree's
 `git show-ref --exists` check. `hgl-ai doctor` checks the bridge service's recorded
 `PATH` when available. If the upgrade changes which directory provides Git, rerun

@@ -92,6 +92,7 @@ const PROBE: Duration = Duration::from_secs(20);
 mod codex;
 mod console;
 mod host;
+mod macos;
 mod separation;
 
 pub use codex::*;
@@ -104,6 +105,13 @@ use separation::*;
 pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     let env = sys.env();
     let mut out = Vec::new();
+    let me = user_name(sys);
+    let managed_client = (env.os == crate::Os::MacOs
+        && me.is_some()
+        && macos::installing_owner(sys, Service::Bridge) == me)
+        .then(|| service::system_account(sys, Service::Bridge))
+        .flatten()
+        .map(|(user, _)| user);
     let cfg = match crate::load_config(sys, env) {
         Ok(Some(c)) => {
             out.push(Check::ok(
@@ -117,6 +125,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             ));
             Some(c)
         }
+        Ok(None) if managed_client.is_some() => None,
         Ok(None) => {
             out.push(Check::fail(
                 "config",
@@ -143,7 +152,9 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             )
         },
     );
-    let me = user_name(sys);
+    if env.os == crate::Os::MacOs {
+        out.extend(macos::checks(sys, cfg.as_ref(), me.as_deref()));
+    }
     let su = cfg
         .as_ref()
         .and_then(|c| server_user(sys, c, me.as_deref()));
@@ -153,6 +164,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         .as_ref()
         .and_then(|c| c.server_user.as_ref())
         .and_then(|s| s.client_user.clone())
+        .or(managed_client)
         .filter(|u| Some(u.as_str()) != me.as_deref());
     if let Some(u) = &client_user {
         // A service account may have no login shell: `env HOME=`, not `sudo -i` (nor
@@ -166,6 +178,10 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                  `sudo -u {u} env HOME={home} hgl-ai doctor`"
             ),
         ));
+    }
+
+    if cfg.is_none() && client_user.is_some() {
+        return out;
     }
 
     let no_seats = cfg.as_ref().is_some_and(|c| c.seats.is_empty());
@@ -741,8 +757,8 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 service::state(sys, s)
             };
             let use_system = system(s)
-                || (s == Service::Builder
-                    && c.builder.user.is_none()
+                || ((s == Service::Builder && c.builder.user.is_none()
+                    || s == Service::Bridge && env.os == crate::Os::MacOs)
                     && local == State::NotInstalled
                     && service::system_state(sys, s) != State::NotInstalled);
             let st = if use_system {
@@ -1570,7 +1586,7 @@ mod tests {
                         Output::success(format!("state = {state}\n"))
                     }
                     ("launchctl", ["print", target]) if target.starts_with("gui/") => {
-                        panic!("system daemon was shadowed by user agent")
+                        Output::failure(113, "no login job")
                     }
                     ("plutil", ["-extract", "UserName", ..]) => Output::success(user),
                     _ => Output::failure(1, "not found"),

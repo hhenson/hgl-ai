@@ -741,13 +741,31 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
     if o.console {
         root.note(&console_page_step(hgl_ai_config::DEFAULT_WEBSOCKET_PORT));
     }
-    let next = format!(
+    let mut next = format!(
         "hgl-ai client install --hub {} --token-file {} --host {}",
         crate::server::local_url(&o.listen, o.port),
         shown,
         o.host
     );
-    let who = if client.is_some() {
+    let who = if os == Os::MacOs {
+        // The owner manages the system jobs. With --client-user the role
+        // already has its private hub.token and opens it in its own step.
+        let token = client.as_ref().map_or_else(
+            || env.client_token_path(),
+            |(_, h)| h.join(".config/hgl-ai/hub.token"),
+        );
+        let mut cmd = Cmd::new("hgl-ai")
+            .args(["client", "install", "--hub"])
+            .arg(crate::server::local_url(&o.listen, o.port))
+            .arg("--token-file")
+            .arg(token.display().to_string())
+            .args(["--host", &o.host, "--no-builder", "--print-root-steps"]);
+        if let Some((name, _)) = &client {
+            cmd = cmd.args(["--client-user", name]);
+        }
+        next = cmd.to_string();
+        "as yourself".to_string()
+    } else if client.is_some() {
         format!("as {to}")
     } else {
         "as yourself".to_string()
@@ -1853,6 +1871,8 @@ mod tests {
         );
         assert!(script.contains("/Library/LaunchDaemons/io.github.hhenson.hgl-ai.hub.plist"));
         assert!(script.contains("sudo launchctl bootstrap system"));
+        assert!(script.contains("# next, as yourself: hgl-ai client install"));
+        assert!(script.contains("--no-builder --print-root-steps"));
         let plist = std::fs::read_to_string(
             f.env
                 .home

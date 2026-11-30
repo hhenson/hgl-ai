@@ -246,6 +246,19 @@ pub fn render_launchd_daemon(spec: &Spec, user: &str, home: &Path) -> String {
     )
 }
 
+pub(crate) fn daemon_property(sys: &dyn System, s: Service, key: &str) -> Option<String> {
+    let plist = system_unit_path(Os::MacOs, s);
+    sys.query(
+        &Cmd::new("plutil")
+            .args(["-extract", key, "raw", "-o", "-"])
+            .arg(plist.display().to_string()),
+    )
+    .ok()
+    .filter(|o| o.ok())
+    .map(|o| o.stdout.trim().to_owned())
+    .filter(|s| !s.is_empty())
+}
+
 /// The OS user an installed system service runs as (`User=`, `UserName`) and the
 /// `HOME` it gives it (`Environment=HOME=`, `EnvironmentVariables.HOME`), read without
 /// privilege; `None` when it is not installed or names no user.
@@ -280,17 +293,10 @@ pub fn system_account(sys: &dyn System, s: Service) -> Option<(String, Option<Pa
             });
             (field("User=")?, home)
         }
-        Os::MacOs => {
-            let plist = system_unit_path(os, s).display().to_string();
-            let key = |k: &str| {
-                query(
-                    Cmd::new("plutil")
-                        .args(["-extract", k, "raw", "-o", "-"])
-                        .arg(plist.clone()),
-                )
-            };
-            (key("UserName")?, key("EnvironmentVariables.HOME"))
-        }
+        Os::MacOs => (
+            daemon_property(sys, s, "UserName")?,
+            daemon_property(sys, s, "EnvironmentVariables.HOME"),
+        ),
     };
     let home = home.filter(|h| h.starts_with('/')).map(PathBuf::from);
     (!user.is_empty()).then_some((user, home))
@@ -303,6 +309,9 @@ pub fn recorded_path(sys: &dyn System, s: Service) -> Option<String> {
     let mut path = unit_path(env, s);
     if env.os == Os::Linux && s == Service::Bridge {
         path.set_file_name(bridge_units::selected(sys).ok()?.name());
+    }
+    if env.os == Os::MacOs && sys.exists(&system_unit_path(env.os, s)) {
+        path = system_unit_path(env.os, s);
     }
     let text = sys.read_to_string(&path).ok()?;
     let path = match env.os {
