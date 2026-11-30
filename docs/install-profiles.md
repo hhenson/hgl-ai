@@ -82,7 +82,9 @@ The server user's step of `server install`:
 
 `server start|stop|status` manage the services (`start`, `stop` as root steps);
 `server uninstall` removes them, keeping the server user's home and JetStream store
-unless `--purge`, which also removes the user.
+unless `--purge`, which also removes the user. On macOS `stop` unloads each daemon
+(`launchctl bootout`); `status` then reports it `installed, not loaded`, and `start`
+loads it (`bootstrap`) before `kickstart`.
 
 For the coordinator token and its permissions, see the [credential table](install.md#credentials).
 
