@@ -19,6 +19,11 @@ impl Drop for Server {
     }
 }
 
+/// The conf line that has nats-server write its ports file into `dir`.
+fn ports_file_dir(dir: &std::path::Path) -> String {
+    format!("ports_file_dir: {:?}\n", dir.display().to_string())
+}
+
 struct Hub {
     _server: Server,
     url: String,
@@ -26,6 +31,9 @@ struct Hub {
     reg: std::sync::Mutex<Registry>,
     conf: std::path::PathBuf,
     store: std::path::PathBuf,
+    /// The nats-server it runs, and where that writes its ports file.
+    bin: std::path::PathBuf,
+    ports_dir: std::path::PathBuf,
     port: u16,
     /// One account per role (hgl-ai#141), not one account with permissions.
     accounts: bool,
@@ -115,22 +123,23 @@ impl Hub {
                     Some(&ws),
                 ),
             )
-            .replace("port: 0\n", "port: -1\n"),
+            .replace("port: 0\n", "port: -1\n")
+                // In the file, not on argv: the hub's argv is exactly `-c CONF`.
+                + &ports_file_dir(d.path()),
         )
         .unwrap();
         let stderr_path = d.path().join("stderr.log");
         let stderr = std::fs::File::create(&stderr_path).unwrap();
-        let child = Command::new(bin)
+        let child = Command::new(&bin)
             .arg("-c")
             .arg(&conf)
-            .arg("--ports_file_dir")
-            .arg(d.path())
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr))
             .spawn()
             .unwrap();
         let store = d.path().join("store");
         let conf_path = conf.clone();
+        let ports_dir = d.path().to_path_buf();
         let mut server = Server(child, d);
         let ports_path = server
             .1
@@ -177,6 +186,8 @@ impl Hub {
             reg: std::sync::Mutex::new(reg),
             conf: conf_path,
             store,
+            bin: bin.clone(),
+            ports_dir: ports_dir.clone(),
             port,
             accounts,
             ws,
@@ -195,13 +206,17 @@ impl Hub {
                 &self.store,
                 &Hub::auth(self.accounts, &reg),
                 Some(&self.ws),
-            ),
+            ) + &ports_file_dir(&self.ports_dir),
         )
         .unwrap();
         let env =
             hgl_ai_install::Env::from_process(self.conf.with_file_name("config.toml")).unwrap();
         let sys = hgl_ai_install::RealSystem::new(env);
-        assert!(hgl_ai_install::service::reload_hub(&sys, &self.conf, &self.store).unwrap());
+        let hub = hgl_ai_install::service::HubProcess {
+            program: self.bin.clone(),
+            conf: self.conf.clone(),
+        };
+        assert!(hgl_ai_install::service::reload_hub(&sys, &hub, &self.store).unwrap());
         std::thread::sleep(Duration::from_millis(500));
     }
 

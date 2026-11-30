@@ -660,14 +660,21 @@ pub fn start(sys: &dyn System, s: Service) -> Result<()> {
     }
 }
 
-/// Make the running hub reread `conf` (users and permissions) without dropping its
-/// connections: SIGHUP to the process in its pid file, when that process is the hub run
-/// with `conf`. `false` when there is no pid file (an older `nats.conf`, or the hub is
-/// down) or its process is not that hub; the caller restarts the service then.
+/// The hub as its unit starts it: `program -c conf` (see [`Spec::hub`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubProcess {
+    pub program: PathBuf,
+    pub conf: PathBuf,
+}
+
+/// Make the running hub reread its `nats.conf` (users and permissions) without dropping
+/// its connections: SIGHUP to the process in its pid file, when that process is `hub`.
+/// `false` when there is no pid file (an older `nats.conf`, or the hub is down) or its
+/// process is not exactly that hub; the caller restarts the service then.
 ///
 /// The process is checked and signalled through one handle on it (hgl-ai#407), never
 /// `ps` and `kill PID`: a process that gets the pid after the check gets nothing.
-pub fn reload_hub(sys: &dyn System, conf: &Path, store_dir: &Path) -> Result<bool> {
+pub fn reload_hub(sys: &dyn System, hub: &HubProcess, store_dir: &Path) -> Result<bool> {
     let pid_file = crate::nats::pid_path(store_dir);
     if !sys.exists(&pid_file) {
         return Ok(false);
@@ -684,36 +691,80 @@ pub fn reload_hub(sys: &dyn System, conf: &Path, store_dir: &Path) -> Result<boo
     else {
         return Ok(false);
     };
-    Ok(sys.signal_checked(pid, Some(libc::SIGHUP), &|id| is_hub(id, conf)))
+    Ok(sys.signal_checked(pid, Some(libc::SIGHUP), &|id| is_hub(id, hub)))
 }
 
-/// `nats-server -c CONF`: the executable's name and the configuration it was started with.
-fn is_hub(id: &crate::sys::Identity, conf: &Path) -> bool {
-    use std::ffi::OsStr;
-    if id.exe.file_name() != Some(OsStr::new("nats-server")) {
-        return false;
-    }
-    let same = |a: &OsStr| {
-        let a = Path::new(a);
-        a == conf
-            || (a.is_absolute()
-                && std::fs::canonicalize(a)
-                    .is_ok_and(|a| Some(a) == std::fs::canonicalize(conf).ok()))
+/// Exactly the unit's invocation: the same executable, and `-c CONF` as the only
+/// arguments. nats-server takes the last of several `-c`, and other flags change what it
+/// serves, so any other argument list is refused rather than interpreted.
+fn is_hub(id: &crate::sys::Identity, hub: &HubProcess) -> bool {
+    let same = |a: &Path, b: &Path| {
+        a.is_absolute()
+            && (a == b
+                || std::fs::canonicalize(a)
+                    .is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b)))
     };
-    let args = id.args.get(1..).unwrap_or_default();
-    args.iter().enumerate().any(|(i, a)| {
-        let flag = |f: &str| a == OsStr::new(f);
-        let value = |f: &str| {
-            use std::os::unix::ffi::OsStrExt as _;
-            a.as_bytes()
-                .strip_prefix(f.as_bytes())
-                .and_then(|r| r.strip_prefix(b"="))
-                .is_some_and(|v| same(OsStr::from_bytes(v)))
-        };
-        ["-c", "--c", "-config", "--config"]
-            .iter()
-            .any(|f| (flag(f) && args.get(i + 1).is_some_and(|v| same(v))) || value(f))
-    })
+    let [_, flag, conf] = id.args.as_slice() else {
+        return false;
+    };
+    flag == "-c" && same(Path::new(conf), &hub.conf) && same(&id.exe, &hub.program)
+}
+
+/// The program an installed unit starts (its first `ExecStart` word, or its first
+/// `ProgramArguments` string). `None` without a unit or with one this does not read.
+pub fn unit_program(sys: &dyn System, s: Service) -> Option<PathBuf> {
+    let text = sys.read_to_string(&unit_path(sys.env(), s)).ok()?;
+    let word = match sys.env().os {
+        Os::Linux => systemd_first_word(text.lines().find_map(|l| l.strip_prefix("ExecStart="))?)?,
+        Os::MacOs => {
+            let mut lines = text
+                .lines()
+                .skip_while(|l| l.trim() != "<key>ProgramArguments</key>");
+            lines.next()?;
+            let first = lines.find(|l| l.trim() != "<array>")?.trim();
+            unxml(first.strip_prefix("<string>")?.strip_suffix("</string>")?)?
+        }
+    };
+    (!word.is_empty()).then(|| PathBuf::from(word))
+}
+
+/// The inverse of [`systemd_word`] for the first word of a command line.
+fn systemd_first_word(line: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = line.chars().peekable();
+    if chars.peek() == Some(&'"') {
+        chars.next();
+        loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => out.push(chars.next()?),
+                c => out.push(c),
+            }
+        }
+    } else {
+        out.extend(chars.take_while(|c| !c.is_whitespace()));
+    }
+    Some(out.replace("%%", "%"))
+}
+
+/// The inverse of [`xml`]; `None` for any other entity.
+fn unxml(s: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let end = rest[i..].find(';')? + i;
+        out.push(match &rest[i..=end] {
+            "&amp;" => '&',
+            "&lt;" => '<',
+            "&gt;" => '>',
+            "&quot;" => '"',
+            _ => return None,
+        });
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// Restart an installed service (it rereads its configuration and credential).
@@ -1258,50 +1309,58 @@ WantedBy=default.target
         );
     }
 
-    /// Only the hub run with this `nats.conf`, named in the pid file, gets SIGHUP; another
-    /// NATS server, a look-alike or an unidentifiable pid gets nothing (hgl-ai#407).
+    /// Only the hub as its unit runs it (`program -c conf`), named in the pid file, gets
+    /// SIGHUP; another NATS server, a second `-c`, a look-alike or an unidentifiable pid
+    /// gets nothing (hgl-ai#407).
     #[test]
     fn a_reload_signals_only_the_configured_hub() {
         use crate::sys::Identity;
         let d = tempfile::tempdir().unwrap();
         let f = Fake::new(d.path(), Os::MacOs);
-        let store = f.env.home.join("nats");
-        let conf = f.env.home.join("nats.conf");
+        let home = std::fs::canonicalize(&f.env.home).unwrap();
+        let store = home.join("nats");
+        let conf = home.join("nats.conf");
+        let other = home.join("other.conf");
+        let bin = home.join("bin/nats-server");
+        let link = home.join("nats-server-link");
+        let alike = home.join("bin2/nats-server");
         std::fs::create_dir_all(&store).unwrap();
-        std::fs::write(&conf, "").unwrap();
-        let other_conf = f.env.home.join("other.conf");
-        std::fs::write(&other_conf, "").unwrap();
+        for p in [&conf, &other, &bin, &alike] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        }
+        std::os::unix::fs::symlink(&bin, &link).unwrap();
+        let hub = HubProcess {
+            program: link.clone(),
+            conf: conf.clone(),
+        };
         let pid_file = crate::nats::pid_path(&store);
-        assert!(!reload_hub(&f, &conf, &store).unwrap(), "no pid file");
-        let run = |exe: &str, args: &[&str]| Identity {
+        assert!(!reload_hub(&f, &hub, &store).unwrap(), "no pid file");
+        let run = |exe: &Path, args: &[&Path]| Identity {
             exe: exe.into(),
-            args: std::iter::once("nats-server")
+            args: std::iter::once(Path::new("nats-server"))
                 .chain(args.iter().copied())
-                .map(Into::into)
+                .map(|a| a.as_os_str().to_owned())
                 .collect(),
         };
-        let c = conf.to_str().unwrap();
+        let c = Path::new("-c");
         let mut procs = f.procs.borrow_mut();
-        procs.insert(4242, run("/opt/homebrew/bin/nats-server", &["-c", c]));
-        procs.insert(
-            4243,
-            run("/usr/bin/nats-server", &[&format!("--config={c}")]),
-        );
+        // The executable resolved (the unit names a link to it).
+        procs.insert(4242, run(&bin, &[c, &conf]));
         // Another hub on this host, with its own configuration.
+        procs.insert(5151, run(&bin, &[c, &other]));
+        // The hub's configuration first, another one last: nats-server takes the last.
+        procs.insert(5152, run(&bin, &[c, &conf, c, &other]));
         procs.insert(
-            5151,
-            run(
-                "/usr/bin/nats-server",
-                &["-c", other_conf.to_str().unwrap()],
-            ),
+            5153,
+            run(&bin, &[c, &conf, Path::new("-p"), Path::new("4333")]),
         );
-        procs.insert(5152, run("/usr/bin/nats-server", &[]));
-        procs.insert(5153, run("/usr/bin/nats-server", &["-c"]));
-        procs.insert(5154, run("/usr/bin/nats-server", &["--ports_file_dir", c]));
-        // Look-alikes.
-        procs.insert(6161, run("/tmp/not-nats-server", &["-c", c]));
-        procs.insert(6162, run("/bin/sleep", &["-c", c]));
-        procs.insert(1, run("/usr/bin/nats-server", &["-c", c]));
+        procs.insert(5154, run(&bin, &[Path::new("--config"), &conf]));
+        procs.insert(5155, run(&bin, &[c]));
+        procs.insert(5156, run(&bin, &[c, Path::new("nats.conf")]));
+        // The same name, another executable.
+        procs.insert(6161, run(&alike, &[c, &conf]));
+        procs.insert(1, run(&bin, &[c, &conf]));
         drop(procs);
         for refused in [
             "",
@@ -1309,8 +1368,9 @@ WantedBy=default.target
             "5152",
             "5153",
             "5154",
+            "5155",
+            "5156",
             "6161",
-            "6162",
             "7171",
             "0",
             "1",
@@ -1321,21 +1381,48 @@ WantedBy=default.target
             "99999999999",
         ] {
             std::fs::write(&pid_file, format!("{refused}\n")).unwrap();
-            assert!(!reload_hub(&f, &conf, &store).unwrap(), "{refused:?}");
+            assert!(!reload_hub(&f, &hub, &store).unwrap(), "{refused:?}");
         }
         assert_eq!(f.runs(), Vec::<String>::new(), "nothing signalled");
-        for (text, pid) in [(" 4242\n", 4242), ("4243", 4243)] {
-            std::fs::write(&pid_file, text).unwrap();
-            assert!(reload_hub(&f, &conf, &store).unwrap(), "{text:?}");
-            assert_eq!(
-                f.runs().last().unwrap(),
-                &format!("signal {} {pid}", libc::SIGHUP)
-            );
-        }
+        std::fs::write(&pid_file, " 4242\n").unwrap();
+        assert!(reload_hub(&f, &hub, &store).unwrap());
+        assert_eq!(f.runs(), [format!("signal {} 4242", libc::SIGHUP)]);
         // A dry run checks the process and signals nothing.
-        let before = f.runs().len();
-        assert!(reload_hub(&crate::DryRun::new(&f), &conf, &store).unwrap());
-        assert_eq!(f.runs().len(), before);
+        assert!(reload_hub(&crate::DryRun::new(&f), &hub, &store).unwrap());
+        assert_eq!(f.runs().len(), 1);
         assert!(f.output().contains("would send signal"));
+    }
+
+    /// The hub's program read back from the unit as either system writes it.
+    #[test]
+    fn the_program_is_read_back_from_the_unit() {
+        let d = tempfile::tempdir().unwrap();
+        for os in [Os::Linux, Os::MacOs] {
+            for program in [
+                "/usr/bin/nats-server",
+                "/my dir/a \"b\" & <c> 100%/nats-server",
+            ] {
+                let f = Fake::new(d.path(), os);
+                assert_eq!(unit_program(&f, Service::Hub), None, "no unit");
+                let spec = Spec::hub(
+                    Path::new(program),
+                    Path::new("/d/nats.conf"),
+                    Path::new("/d"),
+                );
+                let text = match os {
+                    Os::Linux => render_systemd(&spec),
+                    Os::MacOs => render_launchd(&spec),
+                };
+                let unit = unit_path(&f.env, Service::Hub);
+                std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+                std::fs::write(&unit, text).unwrap();
+                assert_eq!(
+                    unit_program(&f, Service::Hub).as_deref(),
+                    Some(Path::new(program)),
+                    "{os:?}"
+                );
+                std::fs::remove_file(&unit).unwrap();
+            }
+        }
     }
 }

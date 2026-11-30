@@ -516,13 +516,33 @@ mod integration {
         }
     }
 
+    /// A shell that has run (printed `ready`) and waits on its stdin: its memory is
+    /// resident when this returns. A child sampled right after exec can have none.
+    fn ready_child() -> std::process::Child {
+        use std::io::BufRead as _;
+        use std::process::Stdio;
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "echo ready; read x"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "ready\n");
+        child
+    }
+
     #[test]
     fn a_child_is_seen_with_its_group_then_as_a_zombie_then_not_at_all() {
-        let mut child = sleeper();
+        let mut child = ready_child();
         let pid = child.id();
         let p = get(pid).expect("the child is visible");
         assert_eq!((p.ppid, p.pgid, p.zombie), (std::process::id(), pid, false));
-        assert!(p.rss > 0);
+        assert!(p.rss > 0, "{p:?}");
         assert!(list().iter().any(|q| q.pid == pid));
         exit_unreaped(pid);
         let z = get(pid).expect("a zombie is listed");

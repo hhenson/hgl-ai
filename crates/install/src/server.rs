@@ -545,7 +545,13 @@ fn apply_users(
     );
     sys.write(&conf, text.as_bytes(), token::MODE)
         .map_err(io_at(&conf))?;
-    if service::reload_hub(sys, &conf, &env.expand(&srv.store_dir))? {
+    let hub = service::unit_program(sys, Service::Hub).map(|program| service::HubProcess {
+        program,
+        conf: conf.clone(),
+    });
+    if let Some(hub) = &hub
+        && service::reload_hub(sys, hub, &env.expand(&srv.store_dir))?
+    {
         done(sys, "hub: reloaded with the new users (connections kept)");
         return Ok(true);
     }
@@ -1083,7 +1089,7 @@ mod tests {
         f.procs.borrow_mut().insert(
             4242,
             crate::sys::Identity {
-                exe: "/usr/bin/nats-server".into(),
+                exe: service::unit_program(&f, Service::Hub).unwrap(),
                 args: vec!["nats-server".into(), "-c".into(), conf.into()],
             },
         );
