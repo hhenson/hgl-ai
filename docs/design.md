@@ -155,7 +155,10 @@ queue_priority = ["hgl-compiler"]      # optional: these repositories first in t
 # spec_repos = ["another-spec"]
 
 [github.review_pools.hgl-compiler]      # set this pool on the coordinator and sending hosts
-seats = ["r1", "r2"]
+seats = ["r1", "r2"]                    # fallback for omitted tiers
+# tier1 = ["r1"]                       # balanced reviewer seats
+# tier2 = ["r1"]
+# tier3 = ["r2"]                       # frontier reviewer seats
 
 # Defining [github.gate] (including any [github.gate.<repo>] table) replaces the
 # entire default gate map; include every repository whose defaults you need.

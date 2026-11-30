@@ -1,0 +1,196 @@
+use super::*;
+use crate::exec::fake::FakeGh;
+use serde_json::{Value, json};
+
+const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SECOND: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const MAIN: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const BRANCH: &str = "codex/q980-fix";
+
+fn seats(names: &[&str]) -> Vec<Seat> {
+    names.iter().map(|name| Seat::new(*name).unwrap()).collect()
+}
+
+fn settings() -> Settings {
+    let mut s = crate::testutil::settings();
+    s.gates.entry("alpha".into()).or_default().tier3_paths = Some(vec!["sensitive/".into()]);
+    s.review_pools.insert(
+        "alpha".into(),
+        ReviewPool {
+            tier1: Some(seats(&["r1"])),
+            tier2: Some(seats(&["r1"])),
+            tier3: Some(seats(&["r2"])),
+            ..Default::default()
+        },
+    );
+    s
+}
+
+fn pr(s: &Settings, head: &str, labels: &[&str]) -> Value {
+    let mut pr = crate::testutil::tiered_pr(s, head, MAIN, labels);
+    pr["head"]["ref"] = BRANCH.into();
+    for side in ["base", "head"] {
+        pr[side]["repo"]["full_name"] = s.full("alpha").into();
+    }
+    pr
+}
+
+fn script(gh: FakeGh, s: &Settings, head: &str, path: &str, labels: &[&str]) -> FakeGh {
+    let files = json!({"files": [{
+        "filename": path, "status": "modified", "additions": 1, "deletions": 0
+    }]});
+    let issue = json!({
+        "number": 980, "labels": [],
+        "repository_url": format!("https://api.github.com/repos/{}", s.full("alpha"))
+    });
+    let links = json!({"data": {"repository": {"pullRequest": {"closingIssuesReferences": {"nodes": []}}}}});
+    gh.on(
+        "git/ref/heads/main",
+        &json!({"object": {"sha": MAIN}}).to_string(),
+    )
+    .on("pulls/7", &pr(s, head, labels).to_string())
+    .on(
+        &format!("compare/{MAIN}...{head}?per_page=1"),
+        &files.to_string(),
+    )
+    .on("closingIssuesReferences", &links.to_string())
+    .on("/events?per_page=100", "[]")
+    .on("issues/980", &issue.to_string())
+}
+
+#[tokio::test]
+async fn selects_the_computed_tier_and_honors_higher_labels() {
+    for (path, labels, expected) in [
+        ("docs/readme.md", vec![], "r1"),
+        ("src/lib.rs", vec![], "r1"),
+        ("sensitive/gate.rs", vec!["tier-1"], "r2"),
+        ("docs/readme.md", vec!["tier-3"], "r2"),
+    ] {
+        let (mut s, mut infos) = (settings(), Vec::new());
+        let gh = script(FakeGh::default(), &s, FIRST, path, &labels);
+        let f = facts(&mut s, &mut infos, &[(7, FIRST, BRANCH)], &[(980, BRANCH)]);
+        let action = f.plan(&gh, &ready(980, FIRST)).await.unwrap();
+        assert!(
+            matches!(&action, Action::Review { to, .. } if to.as_str() == expected),
+            "{action:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_raised_tier_retargets_the_review_at_the_new_head() {
+    // r2 reviewed the first head. Keep it on the second head only if tier 3 includes it.
+    for (frontier, answered, expected) in [
+        (vec!["r1"], false, "r1"),
+        (vec!["r1"], true, "r1"),
+        (vec!["r1", "r2"], false, "r2"),
+        (vec!["r1", "r2"], true, "r2"),
+    ] {
+        let (mut s, mut infos) = (settings(), Vec::new());
+        let pool = s.review_pools.get_mut("alpha").unwrap();
+        pool.tier2 = Some(seats(&["r2"]));
+        pool.tier3 = Some(seats(&frontier));
+        let first = script(FakeGh::default(), &s, FIRST, "src/lib.rs", &[]);
+        let next = script(
+            FakeGh::default(),
+            &s,
+            SECOND,
+            "sensitive/gate.rs",
+            &["tier-2"],
+        );
+        let mut f = facts(&mut s, &mut infos, &[(7, FIRST, BRANCH)], &[(980, BRANCH)]);
+        let n = ready(980, FIRST);
+        let action = f.plan(&first, &n).await.unwrap();
+        let request = review_note(&action, &n, "");
+        assert_eq!(request.recipient.as_str(), "r2");
+        f.history.record(
+            StreamNote {
+                seq: 1,
+                note: request,
+            },
+            None,
+            &f.pulls,
+            f.settings,
+            &f.hosts,
+        );
+        let prior_seat = Seat::new("r2").unwrap();
+        if answered {
+            f.history
+                .pulls
+                .get_mut(&TaskKey {
+                    repo: "alpha".into(),
+                    issue: 7,
+                })
+                .unwrap()
+                .receipts
+                .insert((FIRST.into(), prior_seat.clone()), (2, Verdict::Clean));
+        }
+        let mut pushed = f.pulls[0].pr.clone();
+        pushed.row.head = SECOND.into();
+        f.pulls[0].pr = &pushed;
+        f.history.keep_current(&f.pulls);
+        let n = ready(980, SECOND);
+        let action = f.plan(&next, &n).await.unwrap();
+        let Action::Review { retargets, .. } = &action else {
+            panic!("expected a review, got {action:?}");
+        };
+        assert_eq!(*retargets, (!answered).then(|| (prior_seat, FIRST.into())));
+        let request = review_note(&action, &n, "");
+        assert_eq!(request.head.as_deref(), Some(SECOND));
+        assert_eq!(request.recipient.as_str(), expected);
+    }
+}
+
+#[tokio::test]
+async fn only_an_omitted_tier_can_use_the_fallback() {
+    for (tier, family, expected) in [
+        (None, Family::Claude, Some("r2")),
+        (Some(seats(&[])), Family::Claude, None),
+        (Some(seats(&["offline"])), Family::Claude, None),
+        (Some(seats(&["r1"])), Family::Gpt, None),
+    ] {
+        let (mut s, mut infos) = (settings(), Vec::new());
+        let pool = s.review_pools.get_mut("alpha").unwrap();
+        pool.tier1 = tier;
+        pool.seats = seats(&["r2"]);
+        let gh = script(FakeGh::default(), &s, FIRST, "docs/readme.md", &[]);
+        let mut f = facts(&mut s, &mut infos, &[(7, FIRST, BRANCH)], &[(980, BRANCH)]);
+        f.hosts[0].seats[0].family = family;
+        let action = f.plan(&gh, &ready(980, FIRST)).await.unwrap();
+        match action {
+            Action::Review { to, .. } => assert_eq!(Some(to.as_str()), expected),
+            Action::Forward { to, .. } => {
+                assert_eq!(to, f.settings.controller);
+                assert!(expected.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn tiered_review_refuses_an_intervening_push_main_move_or_risk_raise() {
+    let (mut s, mut infos) = (settings(), Vec::new());
+    let first = pr(&s, FIRST, &[]).to_string();
+    let scripts = [
+        FakeGh::default()
+            .once("pulls/7", &first)
+            .on("pulls/7", &pr(&s, SECOND, &[]).to_string()),
+        FakeGh::default()
+            .once(
+                "git/ref/heads/main",
+                &json!({"object":{"sha":MAIN}}).to_string(),
+            )
+            .on(
+                "git/ref/heads/main",
+                &json!({"object":{"sha":SECOND}}).to_string(),
+            ),
+        FakeGh::default().on("pulls/7", &pr(&s, FIRST, &["risk-high"]).to_string()),
+    ];
+    let f = facts(&mut s, &mut infos, &[(7, FIRST, BRANCH)], &[(980, BRANCH)]);
+    for gh in scripts {
+        let gh = script(gh, f.settings, FIRST, "sensitive/gate.rs", &[]);
+        let action = f.plan(&gh, &ready(980, FIRST)).await.unwrap();
+        assert!(matches!(action, Action::Forward { to, .. } if to == f.settings.controller));
+    }
+}

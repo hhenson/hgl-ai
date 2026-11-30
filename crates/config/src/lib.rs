@@ -1230,8 +1230,8 @@ model = "claude-opus-5-5-high"
                 g.review_pools.insert(
                     "Alpha".into(),
                     ReviewPool {
-                        seats: vec![],
                         manual: true,
+                        ..Default::default()
                     },
                 );
             },
