@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use hgl_ai_build::lock::FileLock;
 
+mod config;
+
 /// Seed a task's Cargo home once. Cargo handles locking its own cache after publication.
 pub(super) fn prepare(task: &Path, src: &Path) -> io::Result<PathBuf> {
     let source = std::env::var_os("CARGO_HOME")
@@ -54,7 +56,7 @@ fn copy_config(source: &Path, dest: &Path) -> io::Result<()> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        let data = rebase_source_paths(&data, source.parent()).unwrap_or(data);
+        let data = config::rebase(&data, source).unwrap_or(data);
         let mut staged = tempfile::NamedTempFile::new_in(dest)?;
         staged.write_all(&data)?;
         // Existing task homes may predate configuration seeding. Publish each missing
@@ -66,32 +68,6 @@ fn copy_config(source: &Path, dest: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// Cargo resolves directory sources relative to the parent of the config directory.
-fn rebase_source_paths(data: &[u8], base: Option<&Path>) -> Option<Vec<u8>> {
-    let base = base?;
-    let mut config: toml::Table = std::str::from_utf8(data).ok()?.parse().ok()?;
-    let sources = config.get_mut("source")?.as_table_mut()?;
-    let mut changed = false;
-    for source in sources
-        .iter_mut()
-        .filter_map(|(_, value)| value.as_table_mut())
-    {
-        for setting in ["directory", "local-registry"] {
-            if let Some(toml::Value::String(path)) = source.get_mut(setting)
-                && Path::new(path.as_str()).is_relative()
-                && let Some(absolute) = base.join(path.as_str()).to_str()
-            {
-                *path = absolute.to_owned();
-                changed = true;
-            }
-        }
-    }
-    if changed {
-        return toml::to_string(&config).ok().map(String::into_bytes);
-    }
-    None
 }
 
 fn copy_cache(source: &Path, dest: &Path) -> io::Result<()> {

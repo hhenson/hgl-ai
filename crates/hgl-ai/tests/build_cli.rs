@@ -1515,6 +1515,64 @@ run = 'printf new > "$CARGO_HOME/registry/cache/demo/$HGL_AI_BUILD_ID.crate"'
 }
 
 #[test]
+fn local_task_builds_use_the_inherited_config_relative_wrapper() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Scratch::new("cargo-wrapper");
+    let inherited = dir.0.join("inherited config");
+    let tools = inherited.join("tools");
+    let shared = inherited.join(".cargo");
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    let wrapper = tools.join("wrapper");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\nprintf used > \"$HGL_AI_BUILD_DIR/wrapper-used\"\nexec \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let src = dir.0.join("src");
+    std::fs::create_dir_all(src.join("src")).unwrap();
+    std::fs::write(
+        src.join("Cargo.toml"),
+        "[package]\nname = 'wrapper-test'\nversion = '0.1.0'\nedition = '2021'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("Cargo.lock"),
+        "version = 4\n[[package]]\nname = 'wrapper-test'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("src/lib.rs"), "pub fn example() {}\n").unwrap();
+    let recipe = dir.0.join("recipe.toml");
+    std::fs::write(
+        &recipe,
+        "repo = 'demo'\n[[step]]\nname = 'check'\nrun = 'cargo check --locked --offline'\n",
+    )
+    .unwrap();
+    for name in ["config.toml", "config"] {
+        let conf = shared.join(name);
+        std::fs::write(&conf, "[build]\nrustc-wrapper = 'tools/wrapper'\n").unwrap();
+        let task = dir.0.join(name);
+        let o = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+            .args(["build", "run", "demo", "--recipe"])
+            .arg(&recipe)
+            .arg("--dir")
+            .arg(&src)
+            .env("HGL_AI_TASK_DIR", &task)
+            .env("HGL_AI_CONFIG", dir.0.join("missing"))
+            .env("CARGO_HOME", &shared)
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+        assert!(task.join("build/wrapper-used").is_file());
+        std::fs::remove_file(conf).unwrap();
+    }
+}
+
+#[test]
 fn local_run_isolates_environment_without_a_task() {
     let dir = Scratch::new("env");
     let src = dir.0.join("src");
