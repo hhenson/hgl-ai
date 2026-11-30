@@ -3162,15 +3162,12 @@ async fn delegated_landing_finishes_its_own_branch_update() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn delegated_landing_returns_each_wait_and_merges_on_a_fresh_attempt() {
+async fn delegated_build_rig() -> Option<(GateRig, Bus)> {
     use hgl_ai_install::{
         nats::{Auth, render_conf},
         users::{Registry, Role},
     };
-    let Some(bin) = on_path("nats-server") else {
-        return;
-    };
+    let bin = on_path("nats-server")?;
     let dir = tempfile::tempdir().unwrap();
     let mut users = Registry::default();
     let lander = users.issue("lander", Role::Seat, false).unwrap();
@@ -3211,7 +3208,14 @@ async fn delegated_landing_returns_each_wait_and_merges_on_a_fresh_attempt() {
         connect(&lander).await,
     );
     admin.provision().await.unwrap();
-    let r = GateRig::with_hub(h, admin, Some(builder)).await;
+    Some((GateRig::with_hub(h, admin, Some(builder)).await, lander))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delegated_landing_returns_each_wait_and_merges_on_a_fresh_attempt() {
+    let Some((r, lander)) = Box::pin(delegated_build_rig()).await else {
+        return;
+    };
     let repo = "hgl-ai";
     let mut s = settings();
     s.pins.clear();

@@ -104,19 +104,23 @@ pub fn status_line(text: &str) -> String {
 }
 
 /// Report a slow delegated read once, while continuing the original future.
-pub(crate) async fn report_wait<F: Future>(
+pub(crate) fn report_wait<F: Future>(
     work: F,
     delegated: bool,
     stage: impl std::fmt::Debug,
-) -> F::Output {
-    tokio::pin!(work);
-    if delegated {
-        tokio::select! {
-            result = &mut work => return result,
-            _ = tokio::time::sleep(Duration::from_secs(2)) => eprintln!("landing helper waiting for {stage:?}"),
+) -> impl Future<Output = F::Output> {
+    // Keep the fenced gate future off the caller's stack, including while it
+    // races the status timer.
+    let mut work = Box::pin(work);
+    async move {
+        if delegated {
+            tokio::select! {
+                result = &mut work => return result,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => eprintln!("landing helper waiting for {stage:?}"),
+            }
         }
+        work.await
     }
-    work.await
 }
 
 /// Consult the shared table before running the gate. A bot limit or a delegated
