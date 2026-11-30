@@ -207,6 +207,15 @@ impl Synced {
 
 /// Read the pins and what they should be.
 pub async fn read_plan<G: Gh>(gh: &G, s: &Settings) -> Result<Plan> {
+    if s.pins.is_empty() {
+        return plan(&[], &[], &[], Vec::new());
+    }
+    let wrapper_head = gate::main_head(gh, s, &s.wrapper).await?;
+    read_plan_at(gh, s, &wrapper_head).await
+}
+
+/// Read every wrapper gitlink at the same commit, even if `main` moves during the plan.
+async fn read_plan_at<G: Gh>(gh: &G, s: &Settings, wrapper_head: &str) -> Result<Plan> {
     let mut mains = Vec::new();
     for repo in s.pin_sources() {
         mains.push((repo.to_string(), gate::main_head(gh, s, repo).await?));
@@ -235,7 +244,7 @@ pub async fn read_plan<G: Gh>(gh: &G, s: &Settings) -> Result<Plan> {
     for p in &s.pins {
         have.push((
             p.path.clone(),
-            submodule_at(gh, s, &s.wrapper, &p.path, "main").await?,
+            submodule_at(gh, s, &s.wrapper, &p.path, wrapper_head).await?,
         ));
     }
     plan(&s.pins, &mains, &subs, have)
@@ -487,18 +496,20 @@ async fn sync_pins<G: Gh>(
             }
         }
     }
-    let p = read_plan(gh, s).await?;
+    if s.pins.is_empty() {
+        return Ok(Synced::Current("no pins configured".into()));
+    }
+    let wrapper_head = gate::main_head(gh, s, &s.wrapper).await?;
+    let p = read_plan_at(gh, s, &wrapper_head).await?;
     let Some((_, primary, _)) = p.primary().cloned() else {
         return Ok(Synced::Current("no pins configured".into()));
     };
     if p.current() {
-        // Pins read current: reported so only with no pin landing between the scan above
-        // and that read. Under the wrapper's landing lock (not waited for), the pin
-        // records are assessed again.
-        if let Some(b) = bus
-            && !dry_run
-            && let Some(o) = unsettled(gh, s, b).await?
-        {
+        let stop = match bus {
+            Some(b) if !dry_run => unsettled(gh, s, b, &wrapper_head).await?,
+            _ => wrapper_mismatch(gh, s, &wrapper_head).await?,
+        };
+        if let Some(o) = stop {
             return Ok(Synced::NotLanded(o));
         }
         return Ok(match resumed {
@@ -715,12 +726,31 @@ fn land_opts(o: &PinOpts, what: Option<String>) -> LandOpts {
     }
 }
 
-/// Right before the pins are reported current: under the wrapper's landing lock, taken
-/// without waiting, the pin records' verdicts again. `Some` (WAIT, or the outcome that
-/// stops) when a pin landing holds the lock, or has merged since the scan, or stops: the
-/// source landing then stays PARTIAL. No pin landing is in flight while this holds the lock,
-/// so a pin intent whose pull request is open is none.
-async fn unsettled<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Option<Outcome>> {
+/// A current plan is stale if the wrapper's main moved since the gitlinks were read.
+async fn wrapper_mismatch<G: Gh>(gh: &G, s: &Settings, planned: &str) -> Result<Option<Outcome>> {
+    let current = gate::main_head(gh, s, &s.wrapper).await?;
+    Ok((planned != current).then(|| {
+        Outcome::new(
+            Kind::Wait,
+            format!(
+                "{}: pin plan is stale: read at {planned}, main is now {current} WAIT",
+                s.wrapper
+            ),
+            true,
+            "",
+        )
+    }))
+}
+
+/// Before reporting the pins current, reassess the pin records and confirm the planned
+/// wrapper revision under the wrapper's landing lock, taken without waiting. A stopped
+/// sync keeps the source landing PARTIAL.
+async fn unsettled<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    wrapper_head: &str,
+) -> Result<Option<Outcome>> {
     let wait = |why: String| {
         Some(Outcome::new(
             Kind::Wait,
@@ -751,6 +781,10 @@ async fn unsettled<G: Gh>(gh: &G, s: &Settings, bus: &Bus) -> Result<Option<Outc
                 "pin pull request {} merged since the scan, its landing not finished",
                 ns.join(", ")
             )));
+        }
+        let checked = Checked::new(gh, Guard::new(Some(bus), Some(&lock)));
+        if let Some(o) = wrapper_mismatch(&checked, s, wrapper_head).await? {
+            return Ok(Some(o));
         }
         // The scan counts only while the lease held: lost meanwhile (expired, taken by
         // another lander), a pin landing may have begun that the scan did not see.
@@ -1142,6 +1176,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pins_current_requires_one_wrapper_revision() {
+        let mut s = settings();
+        let mut pin = s.pins[0].clone();
+        pin.path = "left".into();
+        s.pins = vec![pin.clone()];
+        pin.path = "right".into();
+        s.pins.push(pin);
+        let old = sha('a');
+        let new = format!("{}b", "a".repeat(39));
+        let main = "hgl-project/git/ref/heads/main";
+        let git_ref = |sha: &str| json!({"object": {"sha": sha}}).to_string();
+        let sub = |c| json!({"type": "submodule", "sha": sha(c)}).to_string();
+
+        for (right_at_old, main_after) in [('b', new.as_str()), ('c', &old), ('c', &new)] {
+            let gh = FakeGh::default()
+                .on("hgl-compiler/git/ref/heads/main", &git_ref(&sha('c')))
+                .once(main, &git_ref(&old))
+                .on(main, &git_ref(main_after))
+                .on(&format!("hgl-project/contents/left?ref={old}"), &sub('c'))
+                .on(
+                    &format!("hgl-project/contents/right?ref={old}"),
+                    &sub(right_at_old),
+                )
+                .on(&format!("hgl-project/contents/left?ref={new}"), &sub('b'))
+                .on(&format!("hgl-project/contents/right?ref={new}"), &sub('c'))
+                // A mutable ref sees left before the push and right after it.
+                .on("hgl-project/contents/left?ref=main", &sub('c'))
+                .on("hgl-project/contents/right?ref=main", &sub('c'))
+                .on("hgl-project/pulls?state=open", "[]");
+            let r = sync(&gh, &s, None, &PinOpts::default(), true)
+                .await
+                .unwrap();
+            match (right_at_old, main_after == old) {
+                ('b', _) => assert!(matches!(r, Synced::Would(_)), "{r:?}"),
+                (_, true) => assert!(matches!(r, Synced::Current(_)), "{r:?}"),
+                (_, false) => assert!(
+                    matches!(&r, Synced::NotLanded(o) if o.kind() == Kind::Wait
+                        && o.line.contains(&old) && o.line.contains(&new)),
+                    "{r:?}"
+                ),
+            }
+            let calls = gh.calls();
+            let reads: Vec<_> = calls.iter().filter(|c| c.contains("/contents/")).collect();
+            assert_eq!(reads.len(), 2, "{calls:?}");
+            for path in ["left", "right"] {
+                assert!(
+                    reads
+                        .iter()
+                        .any(|c| c.ends_with(&format!("/{path}?ref={old}"))),
+                    "{reads:?}"
+                );
+            }
+            assert_eq!(
+                calls.iter().filter(|c| c.ends_with(main)).count(),
+                if right_at_old == 'b' { 1 } else { 2 },
+                "{calls:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn existing_pr_must_match_every_wanted_pin() {
         let s = settings();
         let sub = |c: char| format!("{{\"type\":\"submodule\",\"sha\":\"{}\"}}", sha(c));
@@ -1151,11 +1246,15 @@ mod tests {
                     "hgl-compiler/git/ref/heads/main",
                     &format!("{{\"object\":{{\"sha\":\"{}\"}}}}", sha('c')),
                 )
+                .on(
+                    "hgl-project/git/ref/heads/main",
+                    &json!({"object": {"sha": sha('a')}}).to_string(),
+                )
                 .on("hgl-compiler/contents/spec/hgl_spec", &sub('5'))
                 .on("hgl-compiler/contents/spec/hgl_core", &sub('6'))
-                .on("hgl-project/contents/hgl-compiler?ref=main", &sub('b'))
-                .on("hgl-project/contents/hgl_spec?ref=main", &sub('5'))
-                .on("hgl-project/contents/hgl_core?ref=main", &sub('6'))
+                .on("hgl-project/contents/hgl-compiler?ref=aaaaaaaa", &sub('b'))
+                .on("hgl-project/contents/hgl_spec?ref=aaaaaaaa", &sub('5'))
+                .on("hgl-project/contents/hgl_core?ref=aaaaaaaa", &sub('6'))
                 .on(
                     "hgl-project/pulls?state=open",
                     &format!("[{{\"number\":7,\"head\":{{\"sha\":\"{}\"}}}}]", sha('d')),
@@ -1187,6 +1286,10 @@ mod tests {
                 .on(
                     "hgl-compiler/git/ref/heads/main",
                     &format!("{{\"object\":{{\"sha\":\"{}\"}}}}", sha('c')),
+                )
+                .on(
+                    "hgl-project/git/ref/heads/main",
+                    &json!({"object": {"sha": sha('a')}}).to_string(),
                 )
                 .on("hgl-compiler/contents/spec/hgl_spec", &sub('5'))
                 .on("hgl-compiler/contents/spec/hgl_core", &sub('6'))
