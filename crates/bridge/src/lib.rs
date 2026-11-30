@@ -114,6 +114,8 @@ pub struct Options {
     pub keep_logs: usize,
     /// Installed service jobs always apply their own role profile.
     pub require_seatbelt: bool,
+    #[cfg(test)]
+    scripted_cli_root: Option<PathBuf>,
     pub config_path: Option<PathBuf>,
     pub bins: BTreeMap<Runtime, PathBuf>,
     /// How turns are capped; `None` detects it (`hgl_ai_cap::Method::detect`).
@@ -146,6 +148,8 @@ impl Options {
             max_line: 16 << 20,
             keep_logs: 10,
             require_seatbelt: false,
+            #[cfg(test)]
+            scripted_cli_root: None,
             config_path: Config::default_path().ok(),
             bins: Runtime::ALL
                 .iter()

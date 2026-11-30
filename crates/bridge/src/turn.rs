@@ -983,7 +983,14 @@ impl<B: BusApi> Bridge<B> {
             false,
         ) {
             Ok(sandbox) => sandbox,
-            Err(e) => return Outcome::PrepFailed(format!("Seatbelt seat: {e}")),
+            Err(e) => {
+                // A missing agent cannot acquire a program grant. Keep the same
+                // terminal outcome as a direct spawn instead of retrying setup.
+                return match proc::missing_program(&spec) {
+                    Some(why) => Outcome::CannotStart(why),
+                    None => Outcome::PrepFailed(format!("Seatbelt seat: {e}")),
+                };
+            }
         };
         let run = proc::run_agent(
             r.runtime,

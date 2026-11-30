@@ -17,6 +17,28 @@ pub(crate) fn seat(
     if !hgl_ai_seatbelt::needs_profile(opts.require_seatbelt)? {
         return Ok(None);
     }
+    let mut run = profile(cfg, opts, runtime, work, clone, screen)?;
+    let bin = opts
+        .bins
+        .get(&runtime)
+        .map(PathBuf::as_path)
+        .unwrap_or_else(|| Path::new(runtime.as_str()));
+    run.grant_program(bin)?;
+    Ok(Some(run))
+}
+
+fn profile(
+    cfg: &Config,
+    opts: &crate::Options,
+    runtime: Runtime,
+    work: &Path,
+    clone: Option<&PathBuf>,
+    screen: bool,
+) -> io::Result<Launch> {
+    #[cfg(test)]
+    if let Some(root) = &opts.scripted_cli_root {
+        return crate::tests::scripted_seat(work, root);
+    }
     let home = service_home()?;
     let (key, default) = match runtime {
         Runtime::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
@@ -49,16 +71,10 @@ pub(crate) fn seat(
     if runtime != Runtime::Agy {
         run.set_env(key, state.canonicalize()?);
     }
-    let bin = opts
-        .bins
-        .get(&runtime)
-        .map(PathBuf::as_path)
-        .unwrap_or_else(|| Path::new(runtime.as_str()));
-    run.grant_program(bin)?;
     run.toolchain(&home)?;
     run.set_env("CARGO_HOME", cache.join("cargo"));
     if screen {
-        return Ok(Some(run));
+        return Ok(run);
     }
     if let Some(path) = clone {
         run.grant(path, true)?;
@@ -95,5 +111,5 @@ pub(crate) fn seat(
     let home_paths = std::iter::once(cfg.work_root().map_err(io::Error::other)?)
         .chain((runtime == Runtime::Agy).then_some(state));
     run.map_seat_home(&home, home_paths, github_token.as_deref())?;
-    Ok(Some(run))
+    Ok(run)
 }

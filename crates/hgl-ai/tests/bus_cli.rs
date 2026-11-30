@@ -850,7 +850,7 @@ fn usage_collect_show_label() {
     // A previous turn left a sign-in log. The current credential has expired.
     let marker = root.join("browser-opened");
     std::fs::write(&agy, format!(r#"#!/bin/sh
-if [ "$BROWSER:$GH_BROWSER" != /usr/bin/false:/usr/bin/false ] || [ ! -p /dev/stdin ] || read -r line; then touch '{}'; exit 1; fi
+if [ "$BROWSER:$GH_BROWSER" != /usr/bin/false:/usr/bin/false ] || [ ! -p /dev/fd/0 ] || read -r line; then touch '{}'; exit 1; fi
 case "$*" in
   models) echo 'private diagnostic' >&2; exit 1 ;;
   '-p /usage --output-format json')

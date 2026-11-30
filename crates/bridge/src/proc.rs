@@ -531,7 +531,7 @@ fn not_started(ended: Ended) -> Run {
 
 /// Why `spec.program` cannot run: no such executable (on `PATH` for a bare name; a path
 /// is taken from the command's directory). `None` when it is there, or `PATH` is unset.
-fn missing_program(spec: &CmdSpec) -> Option<String> {
+pub(crate) fn missing_program(spec: &CmdSpec) -> Option<String> {
     let p = &spec.program;
     let bare = p.parent().is_none_or(|d| d.as_os_str().is_empty());
     let found = if bare {
@@ -1365,7 +1365,7 @@ mod tests {
         let lp = d.path().join("turn.lock");
         let lock = FileLock::turn(&lp).unwrap().unwrap();
         for (lock, out) in [(Some(&lock), "via-lock"), (None, "via-pipe")] {
-            let mut spec = sh(&format!("test -p /dev/stdin && cat > {out}"), d.path());
+            let mut spec = sh(&format!("test -p /dev/fd/0 && cat > {out}"), d.path());
             spec.input = input.clone();
             let r = run_plain(&spec, lock).await;
             assert!(r.ended.success(), "{:?}", r.ended);

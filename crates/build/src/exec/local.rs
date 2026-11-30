@@ -194,11 +194,12 @@ fn step_environment(
     Ok(())
 }
 
-fn inherited_step(step: &StepSpec, cwd: &Path) -> std::io::Result<Command> {
-    let paths = ["HOME", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME"]
+fn inherited_step(step: &StepSpec, cwd: &Path, tmp: &Path) -> std::io::Result<Command> {
+    let mut paths = ["HOME", "CARGO_HOME", "RUSTUP_HOME"]
         .into_iter()
         .filter_map(|key| std::env::var_os(key).map(|val| (key.into(), val)))
         .collect::<Vec<_>>();
+    paths.push(("TMPDIR".into(), tmp.as_os_str().to_owned()));
     let mut cmd = Command::new("/usr/bin/env");
     step_environment(&mut cmd, step, &paths)?;
     cmd.current_dir(cwd);
@@ -428,7 +429,11 @@ impl Executor for Local {
                 match mode {
                     MacStepMode::MultiUser => self.profiled_step(ws, step, log, cancel, spec),
                     MacStepMode::Inherited => {
-                        let cmd = inherited_step(step, &Path::new(&ws.src).join(&step.cwd))?;
+                        let cmd = inherited_step(
+                            step,
+                            &Path::new(&ws.src).join(&step.cwd),
+                            Path::new(&ws.tmp),
+                        )?;
                         Ok(run_capped(&cmd, spec, log, cancel))
                     }
                     MacStepMode::ConsoleUser => Ok(run_capped(&cmd, spec, log, cancel)),
@@ -688,15 +693,34 @@ mod tests {
     #[test]
     fn confined_steps_drop_credentials_and_preserve_explicit_environment() {
         let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let tmp = cwd.join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
         let step = StepSpec {
-            cargo_slot: None, name: "env".into(), cwd: ".".into(), env: vec![("RECIPE_VAR".into(), "kept".into())],
-            script: r#"test -z "${HGL_AI_HUB_CREDENTIAL+x}" && test -z "${CODEX_HOME+x}" && test "$RECIPE_VAR" = kept && test -n "$HOME""#.into(),
-            mem_bytes: 1 << 30, time: Duration::from_secs(10), address_limit: true,
+            name: "env".into(),
+            cwd: ".".into(),
+            env: vec![
+                ("RECIPE_VAR".into(), "kept".into()),
+                ("TMPDIR".into(), "wrong".into()),
+            ],
+            script: r#"set -e
+test -z "${HGL_AI_HUB_CREDENTIAL+x}"
+test -z "${CODEX_HOME+x}"
+test "$RECIPE_VAR" = kept
+test -n "$HOME"
+test "$TMPDIR" = "$PWD/tmp"
+touch "$TMPDIR/proof""#
+                .into(),
+            mem_bytes: 1 << 30,
+            time: Duration::from_secs(10),
+            address_limit: true,
+            cargo_slot: None,
         };
-        let mut cmd = inherited_step(&step, dir.path()).unwrap();
+        let mut cmd = inherited_step(&step, &cwd, &tmp).unwrap();
         cmd.env("HGL_AI_HUB_CREDENTIAL", "fixture")
             .env("CODEX_HOME", "fixture");
         assert!(cmd.status().unwrap().success());
+        assert!(tmp.join("proof").is_file());
     }
 
     #[test]
