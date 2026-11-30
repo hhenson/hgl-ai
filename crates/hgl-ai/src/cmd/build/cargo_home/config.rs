@@ -268,10 +268,7 @@ lockfile-path = 'locks/Cargo.lock'
 [doc]
 browser = 'bin/browser --flag'
 [env]
-OPENSSL_DIR = {
-  value = 'openssl',
-  relative = true,
-}
+OPENSSL_DIR = { value = 'openssl', relative = true }
 UNCHANGED = { value = 'fixture', relative = false }
 [patch.crates-io]
 pkg = { path = 'patch' }
@@ -295,8 +292,13 @@ helper = ['bin/alias-helper', '--flag']
 hgl-ai-task-provider-1 = ['existing']
 "#;
         let source = Path::new("/inherited base/.cargo");
-        let output = String::from_utf8(rebase(config, source).unwrap()).unwrap();
-        let output = Value::Table(output.parse().unwrap());
+        let rebased = rebase(config, source).expect("the Cargo fixture must parse and rebase");
+        let output = String::from_utf8(rebased).expect("rebased Cargo config must be UTF-8");
+        let output = Value::Table(
+            output
+                .parse()
+                .expect("rebased Cargo config must be valid TOML"),
+        );
         for (keys, expected) in [
             (&["build", "rustc"][..], "/inherited base/tools/rustc"),
             (&["build", "rustc-wrapper"], "/inherited base/tools/wrapper"),
