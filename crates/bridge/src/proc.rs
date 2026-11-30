@@ -18,7 +18,7 @@
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write as _};
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -300,6 +300,29 @@ impl AgentEnv {
     }
 }
 
+fn configure_child_env(
+    cmd: &mut Command,
+    policy: AgentEnv,
+    spec: &CmdSpec,
+    macos_inherited: Option<impl Iterator<Item = OsString>>,
+) {
+    if let Some(inherited) = macos_inherited
+        && !matches!(policy, AgentEnv::Host)
+    {
+        // CapCommand replays explicit environment edits when creating the child.
+        for key in inherited {
+            if !policy.allows(&key) {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.envs(unattended::ENV.iter().copied());
+    }
+    // Explicit task and sandbox settings override any removals of inherited values.
+    if !spec.isolated {
+        cmd.envs(spec.env.iter().map(|(key, value)| (key, value)));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_with_env(
     env: AgentEnv,
@@ -347,21 +370,16 @@ async fn run_with_env(
             cmd.arg(assignment);
         }
         cmd.arg(format!("{MARKER}={marker}"));
-    } else {
-        cmd.envs(spec.env.iter().map(|(key, value)| (key, value)));
     }
     if lock.is_some() || spec.isolated {
         cmd.arg(&spec.program);
     }
-    if cfg!(target_os = "macos") && !matches!(env, AgentEnv::Host) {
-        // CapCommand replays explicit environment edits when creating the child.
-        for (key, _) in std::env::vars_os() {
-            if !env.allows(&key) {
-                cmd.env_remove(key);
-            }
-        }
-        cmd.envs(unattended::ENV.iter().copied());
-    }
+    configure_child_env(
+        &mut cmd,
+        env,
+        spec,
+        cfg!(target_os = "macos").then(|| std::env::vars_os().map(|(key, _)| key)),
+    );
     cmd.args(&spec.args).current_dir(&spec.cwd);
     cmd.env(MARKER, marker);
     let (stdin, piped) = match lock {
@@ -1008,6 +1026,35 @@ mod tests {
                 *rt == Runtime::Codex
             );
         }
+    }
+
+    #[test]
+    fn macos_seat_keeps_task_environment_after_filtering_inherited_values() {
+        let mut spec = sh("", std::path::Path::new("."));
+        spec.env = vec![
+            ("CARGO_TARGET_DIR".into(), "task/build".into()),
+            ("HGL_AI_TASK_DIR".into(), "task".into()),
+        ];
+        let mut cmd = Command::new(&spec.program);
+        configure_child_env(
+            &mut cmd,
+            AgentEnv::Seat(Runtime::Codex),
+            &spec,
+            Some(
+                [
+                    "CARGO_TARGET_DIR",
+                    "HGL_AI_TASK_DIR",
+                    "HGL_AI_HUB_CREDENTIAL",
+                ]
+                .into_iter()
+                .map(OsString::from),
+            ),
+        );
+        let edits: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        let edit = |key: &str| edits.get(std::ffi::OsStr::new(key)).copied();
+        assert_eq!(edit("CARGO_TARGET_DIR"), Some(Some("task/build".as_ref())));
+        assert_eq!(edit("HGL_AI_TASK_DIR"), Some(Some("task".as_ref())));
+        assert_eq!(edit("HGL_AI_HUB_CREDENTIAL"), Some(None));
     }
 
     /// A value of `HGL_AI_TURN` unique per process and per call, as `Bridge::next_marker`
