@@ -474,8 +474,13 @@ impl System for DryRun<'_> {
     }
 }
 
-/// Connect to the hub at `url` with the NKey `seed`, retrying until `wait` passes. On a
-/// thread of its own with its own runtime: callers may already be inside one.
+/// Whether the hub at `url` serves the `nats.conf` that holds the probe key `seed`, by
+/// three answers together: a fresh key the file does not hold is refused as an
+/// authorization violation (so the endpoint checks keys at all: a hub that admits
+/// anonymous clients admits every key); the probe is admitted; and its publish is
+/// denied (the probe has no rights). Retried until `wait`, which bounds the whole check,
+/// handshakes included. On a thread of its own with its own runtime: callers may already
+/// be inside one.
 pub fn probe_hub(url: &str, seed: &str, wait: Duration) -> bool {
     let (url, seed) = (url.to_string(), seed.to_string());
     let probe = std::thread::spawn(move || {
@@ -486,23 +491,64 @@ pub fn probe_hub(url: &str, seed: &str, wait: Duration) -> bool {
             return false;
         };
         rt.block_on(async {
-            let end = tokio::time::Instant::now() + wait;
-            loop {
-                let opts = async_nats::ConnectOptions::with_nkey(seed.clone())
-                    .connection_timeout(Duration::from_secs(2));
-                if let Ok(c) = opts.connect(url.as_str()).await
-                    && c.flush().await.is_ok()
-                {
-                    return true;
+            let tries = async {
+                loop {
+                    if probe_once(&url, &seed).await {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                if tokio::time::Instant::now() >= end {
-                    return false;
-                }
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
+            };
+            tokio::time::timeout(wait, tries).await.is_ok()
         })
     });
     probe.join().unwrap_or(false)
+}
+
+/// One round of [`probe_hub`].
+async fn probe_once(url: &str, seed: &str) -> bool {
+    use std::sync::{Arc, Mutex};
+    let Ok(stranger) = nkeys::KeyPair::new_user().seed() else {
+        return false;
+    };
+    match async_nats::ConnectOptions::with_nkey(stranger)
+        .connect(url)
+        .await
+    {
+        Err(e) if e.kind() == async_nats::ConnectErrorKind::AuthorizationViolation => {}
+        _ => return false,
+    }
+    let denied = Arc::new(Mutex::new(false));
+    let seen = denied.clone();
+    let Ok(c) = async_nats::ConnectOptions::with_nkey(seed.to_string())
+        .event_callback(move |e| {
+            let seen = seen.clone();
+            async move {
+                if let async_nats::Event::ServerError(e) = e
+                    && e.to_string()
+                        .to_lowercase()
+                        .contains("permissions violation")
+                {
+                    *seen.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                }
+            }
+        })
+        .connect(url)
+        .await
+    else {
+        return false;
+    };
+    if c.publish("hgl.probe", "".into()).await.is_err() || c.flush().await.is_err() {
+        return false;
+    }
+    // The server answers a denied publish with an error line; the caller's deadline
+    // bounds the wait for it.
+    loop {
+        if *denied.lock().unwrap_or_else(|p| p.into_inner()) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// Search a `PATH` value for an executable file.

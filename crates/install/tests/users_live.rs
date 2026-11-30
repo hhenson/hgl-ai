@@ -648,6 +648,74 @@ impl Hub {
     }
 }
 
+/// A hub whose configuration admits anonymous clients admits every key, the probe's
+/// included: the probe proves nothing there and must say so (hgl-ai#407, r5).
+#[tokio::test]
+async fn a_hub_that_admits_anyone_does_not_pass_the_probe() {
+    let Some(bin) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join("nats-server"))
+        .find(|p| p.is_file())
+    else {
+        eprintln!("skipped: nats-server is not on PATH");
+        return;
+    };
+    let d = tempfile::tempdir().unwrap();
+    let conf = d.path().join("open.conf");
+    std::fs::write(&conf, format!("port: -1\n{}", ports_file_dir(d.path()))).unwrap();
+    let child = Command::new(&bin)
+        .arg("-c")
+        .arg(&conf)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let ports = d.path().join(format!("nats-server_{}.ports", child.id()));
+    let _server = Server(child, d);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let url = loop {
+        if let Ok(text) = std::fs::read(&ports)
+            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&text)
+        {
+            break v["nats"][0].as_str().unwrap().to_string();
+        }
+        assert!(Instant::now() < deadline, "nats-server did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let any = nkeys::KeyPair::new_user().seed().unwrap();
+    async_nats::ConnectOptions::with_nkey(any.clone())
+        .connect(&url)
+        .await
+        .expect("this endpoint admits any key");
+    assert!(!hgl_ai_install::sys::probe_hub(
+        &url,
+        &any,
+        Duration::from_secs(2)
+    ));
+}
+
+/// A listener that accepts the connection and never greets: the probe's deadline bounds
+/// the whole check, handshake included.
+#[test]
+fn a_silent_listener_cannot_hold_the_probe_past_its_deadline() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("nats://{}", listener.local_addr().unwrap());
+    let held = std::thread::spawn(move || {
+        let mut open = Vec::new();
+        for c in listener.incoming().take(64) {
+            open.push(c);
+        }
+    });
+    let seed = nkeys::KeyPair::new_user().seed().unwrap();
+    let t0 = Instant::now();
+    assert!(!hgl_ai_install::sys::probe_hub(
+        &url,
+        &seed,
+        Duration::from_secs(1)
+    ));
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    drop(held);
+}
+
 #[path = "users_live/accounts.rs"]
 mod accounts;
 #[path = "users_live/inboxes.rs"]

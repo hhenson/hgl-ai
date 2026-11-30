@@ -748,6 +748,11 @@ pub fn restart_hub(sys: &dyn System, units: hgl_ai_config::Units) -> Result<bool
     }
 }
 
+/// Whether [`restart_hub`] would run a restart here.
+pub fn hub_restart_runs_here(sys: &dyn System, units: hgl_ai_config::Units) -> bool {
+    matches!(hub_restart(sys, units), Some((_, true)))
+}
+
 /// What the person runs to restart the hub, for a change that is written but not applied.
 pub fn hub_restart_line(sys: &dyn System, units: hgl_ai_config::Units) -> String {
     match hub_restart(sys, units) {
