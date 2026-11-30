@@ -98,9 +98,9 @@ findings, and a `done` note.
   `main`. If the proposed base is still the head of a car ahead, let the cars ahead land
   and retry against current `main`. Verify exit 0 and each platform's `pass` for the
   required commits and recipe revision (BUILD-15). A removed car needs a newer Ready
-  before `hgl-ai gh train REPO` can admit it again. A car that left with a built or
-  uncertain merge must also return to its original head under the reset rules below;
-  `gh train status` shows that head.
+  before `hgl-ai gh train REPO` can admit it again. If it left with a built or
+  uncertain merge, the new head must not contain an unlanded predecessor;
+  `gh train status` shows the departed head.
   A pull request that fails leaves the train, and the ones behind it are rebuilt: only the
   train tool may reset a car's branch to the head it entered with, and only when the
   branch holds no commit but the train's own merges (HPH 2026-11-29); every other
