@@ -1858,7 +1858,16 @@ async fn leave_without_comment(
         ));
     }
     lock.confirm("train rebuild departure note").await?;
-    bus.send(&pending.notes[0]).await?;
+    let note = &pending.notes[0];
+    if op != Operation::ExcludedLeave
+        || bus
+            .retained_note(Some(&settings.controller), 1, &note.msg_id())
+            .await?
+            .is_none()
+    {
+        lock.confirm("train rebuild departure note").await?;
+        bus.send(note).await?;
+    }
     #[cfg(test)]
     if op == Operation::ExcludedLeave {
         crate::progress::fault(bus, "train-excluded-after-note").await?;
