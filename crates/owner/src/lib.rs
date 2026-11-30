@@ -351,6 +351,7 @@ pub async fn start_conversation(
         user,
         handle,
         Body::Start {
+            seat: None,
             title: title.trim().to_string(),
             issue,
             body: body.to_string(),
