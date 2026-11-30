@@ -291,7 +291,11 @@ OCI manifest digest for each image. It checks the installed versions offline
 as the role user on a read-only root, including a deliberately wrong NATS pin.
 
 `containers/versions.toml` lists supported native platforms, the Ubuntu
-base digest, package versions, Rust toolchains and CLI pins. The static
+base digest, dated Ubuntu snapshot, package versions, Rust toolchains and CLI pins.
+APT verifies package sources with Ubuntu archive keys. A quick snapshot probe
+precedes bounded attempts against Azure, archive and ports mirrors. Mirrors may
+have different contents, but every attempt uses the same exact package pins.
+The static
 `hgl-ai` binary is built from this checkout with Cargo.lock. Update its
 version in the image lock when the workspace version changes.
 
