@@ -146,9 +146,7 @@ requires the recorded host identity, a missing local PID, and the lease's
 observed revision. Older leases without an installation identity expire normally.
 
 Before applying the ruleset, merge a `CODEOWNERS` file on the PR base branch
-with a catch-all `* @<owner>` entry naming the single owner. On a test PR,
-verify that a non-owner approval cannot satisfy code-owner review and that the
-lander’s exact-head owner approval can.
+with a catch-all `* @<owner>` entry naming the single owner.
 
 After deploying the landing binary, the owner applies the following JSON with
 `POST /repos/{owner}/hgl-ai/rulesets`. Verify that all three GitHub Actions
@@ -167,6 +165,7 @@ Keep strict up-to-date checks disabled (HPH, 2026-11-29, "Turn strict off").
     {"type": "pull_request", "parameters": {
       "required_approving_review_count": 1, "dismiss_stale_reviews_on_push": true,
       "require_code_owner_review": true, "require_last_push_approval": true,
+      "require_extra_approval_for_unattributed_changes": true,
       "required_review_thread_resolution": false, "allowed_merge_methods": ["merge"]
     }},
     {"type": "required_status_checks", "parameters": {
@@ -184,13 +183,14 @@ Keep strict up-to-date checks disabled (HPH, 2026-11-29, "Turn strict off").
 The owner is the single code owner. Only the owner's approval satisfies the
 code-owner requirement; the lander supplies that approval at the exact head.
 With no bypass actors, a PR authored or last pushed by the owner cannot obtain
-the required code-owner approval, so agents author and push PRs. Verify the
-lander's owner approval on a test PR after the ruleset change.
+the required code-owner approval, so agents author and push PRs.
 
-GitHub requires approval from someone other than the last pusher. At cutover,
-use a test PR to verify that a new bot push requires fresh approval, including
-when the old head received its approval after the push. On the first merged PR,
-verify the approval's `commit_id`, the PR's `merged_by.login` and the merge commit.
+After applying the ruleset, use a test PR to verify that a non-owner approval
+leaves code-owner review pending and the lander's approval at the current head
+satisfies it. GitHub requires approval from someone other than the last pusher.
+Verify that a new bot push requires fresh approval, including when the old head
+received its approval after the push. On the first merged PR, verify the
+approval's `commit_id`, the PR's `merged_by.login` and the merge commit.
 
 During the intake cutover, deploy and verify the coordinator's triage delivery
 before disabling the interim `hgl-intakewatch` timer.

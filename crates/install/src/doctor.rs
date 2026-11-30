@@ -922,7 +922,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             Err(_) => Check::fail(
                 "github token",
                 format!("no {tf}"),
-                "write a fine-grained read-only token there, mode 0600 (docs/install.md)",
+                "write the coordinator's bot token there, mode 0600 (see docs/install.md#credentials)",
             ),
             Ok(m) if !token::mode_ok(m) => Check::fail(
                 "github token",
@@ -2322,6 +2322,15 @@ mod tests {
         cfg.github.token_file = Some("~/.config/hgl-ai/github.token".into());
         crate::save_config(&f, &f.env, &cfg).unwrap();
         let tok = f.env.home.join(".config/hgl-ai/github.token");
+        let cs = run(&f, &FakeHub::up()).await;
+        let missing = cs.iter().find(|c| c.name == "github token").unwrap();
+        assert_eq!(missing.level, Level::Fail);
+        assert_eq!(
+            missing.fix.as_deref(),
+            Some(
+                "write the coordinator's bot token there, mode 0600 (see docs/install.md#credentials)"
+            )
+        );
         crate::sys::write_atomic(&tok, b"github_pat_example\n", 0o644).unwrap();
         let cs = run(&f, &FakeHub::up()).await;
         assert_eq!(
