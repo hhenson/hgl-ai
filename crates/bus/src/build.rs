@@ -124,6 +124,17 @@ impl Bus {
         .await
     }
 
+    /// Include the latest delete marker when a trimmed build is redelivered.
+    pub async fn build_revision(&self, key: &str) -> Result<u64> {
+        check_kv_key(key)?;
+        let store = self.build_store().await?;
+        Ok(store
+            .entry(key)
+            .await
+            .map_err(|e| nats("reading build revision", e))?
+            .map_or(0, |e| e.revision))
+    }
+
     /// Commit a build summary against the revision read before its handoff check.
     pub async fn build_update(&self, key: &str, value: &[u8], revision: u64) -> Result<u64> {
         check_kv_key(key)?;

@@ -163,7 +163,7 @@ pub async fn run_put_claimed(
     let value = serde_json::to_vec(&bounded(s))
         .map_err(|_| StoreError::Other("encoding build summary".into()))?;
     for _ in 0..16 {
-        let revision = bus.build_get(&key).await?.map_or(0, |e| e.revision);
+        let revision = bus.build_revision(&key).await?;
         if !crate::request::owns_delivery(bus, job, &s.host, seq).await? {
             return Ok(false);
         }

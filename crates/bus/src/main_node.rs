@@ -8,8 +8,7 @@ use std::collections::BTreeMap;
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct MainNode {
     pub host: String,
-    pub portable: bool,
-    reporters: BTreeMap<String, i64>,
+    reporters: BTreeMap<String, (i64, bool)>,
     explicit: bool,
     incident: bool,
     pub alerts: Vec<MainAlarm>,
@@ -26,7 +25,7 @@ pub struct MainAlarm {
 
 impl MainNode {
     pub fn last_seen(&self) -> Option<i64> {
-        self.reporters.values().copied().max()
+        self.reporters.values().map(|(at, _)| *at).max()
     }
 
     fn gap(&self, now: i64) -> bool {
@@ -57,7 +56,7 @@ impl MainNode {
             host: self.host.clone(),
             policy: hgl_ai_proto::NodePolicy {
                 main_node: true,
-                portable: self.portable,
+                portable: self.reporters.values().any(|(_, laptop)| *laptop),
                 can_sleep: false,
             },
             power: Default::default(),
@@ -132,9 +131,8 @@ impl Bus {
                 m.incident = false;
             }
             m.reporters
-                .retain(|_, t| now.saturating_sub(*t) < HOSTS_TTL.as_secs() as i64);
-            m.reporters.insert(reporter.into(), now);
-            m.portable = portable;
+                .retain(|_, (t, _)| now.saturating_sub(*t) < HOSTS_TTL.as_secs() as i64);
+            m.reporters.insert(reporter.into(), (now, portable));
             true
         })
         .await

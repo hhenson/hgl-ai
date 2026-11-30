@@ -338,3 +338,35 @@ async fn main_node_sleep_and_missed_heartbeat_alert_once_without_parking() {
     );
     assert!(b.power_entries().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn public_power_projection_bounds_diagnostics_and_omits_private_claims() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let lease = bus
+        .lock_acquire("builder.mobile", "test holder")
+        .await
+        .unwrap();
+    let mut lane = builder("mobile");
+    lane.reason = Some(format!(
+        "auth failed: Bearer {}\n{}",
+        "x".repeat(40),
+        "z".repeat(1000)
+    ));
+    let p = record(ServiceRecord::Builder(lane), &lease);
+    bus.power_event("test", p, PowerEvent::Heartbeat)
+        .await
+        .unwrap();
+    crate::power::reconcile(&bus, &settings(), chrono::Utc::now().timestamp())
+        .await
+        .unwrap();
+    let raw = bus.state_get("power").await.unwrap().unwrap().value;
+    assert!(!raw.contains(&lease.record().token));
+    assert!(!raw.contains("test holder") && !raw.contains(&"x".repeat(40)));
+    let public: Vec<ServiceRecord> = serde_json::from_str(&raw).unwrap();
+    let ServiceRecord::Builder(b) = &public[0] else {
+        panic!("expected a builder")
+    };
+    let why = b.reason.as_deref().unwrap();
+    assert!(why.len() <= 256 && why.contains("[redacted]") && !why.contains('\n'));
+}

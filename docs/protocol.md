@@ -686,7 +686,8 @@ Set `[power] can_sleep = true` on a host to reserve its current seat and builder
 claims across sleep. `sleep_grace` is a duration and defaults to `45m`. Each
 bridge and each builder lane writes its own incarnation in file-backed
 `HGL_STATE/power.<id>`. The record includes the advertisement and the exact
-acquisitions it owns. The console reads the coordinator’s public `power`
+acquisitions it owns. A renewal records its preceding worklist so even a late
+write, timed by JetStream, leaves the original work available for recovery. The console reads the coordinator’s public `power`
 projection. Legacy advertisements with no power field read as `awake`.
 
 A sleep notification records `sleeping`. A heartbeat gap of two minutes on

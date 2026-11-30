@@ -128,7 +128,8 @@ impl Presence {
         let names = self.member.claim_names();
         match &self.member {
             ServiceRecord::Bridge(h) => {
-                Seat::new(&h.host)?;
+                Seat::new(&h.host)
+                    .map_err(|_| BusError::Nats("invalid power host label".into()))?;
                 if h.policy.main_node
                     || h.seats
                         .iter()
@@ -143,13 +144,14 @@ impl Presence {
                 }
             }
             ServiceRecord::Builder(b) => {
-                if hgl_ai_proto::build::builder_inbox(&b.label)? != b.inbox {
+                if hgl_ai_proto::build::builder_inbox(&b.label).as_ref() != Ok(&b.inbox) {
                     return Err(BusError::Nats("invalid power builder".into()));
                 }
             }
         }
         for tree in self.recovery.iter().flatten() {
-            hgl_ai_proto::build::check_repo(&tree.task.repo)?;
+            hgl_ai_proto::build::check_repo(&tree.task.repo)
+                .map_err(|_| BusError::Nats("invalid recovery repository".into()))?;
             if !names.contains(&hgl_ai_proto::seat_lock_key(&tree.seat)) || tree.task.issue == 0 {
                 return Err(BusError::Nats("invalid power recovery target".into()));
             }
@@ -180,6 +182,7 @@ pub enum PowerEvent {
 
 #[derive(Clone)]
 pub struct PowerEntry {
+    late_renewal: bool,
     pub key: String,
     pub presence: Presence,
     pub revision: u64,
@@ -191,9 +194,11 @@ impl PowerEntry {
         self.presence.effective(self.written, now)
     }
     pub fn expired(&self, now: i64) -> bool {
-        self.effective(now)
-            .grace_until()
-            .is_some_and(|end| now >= end)
+        self.late_renewal
+            || self
+                .effective(now)
+                .grace_until()
+                .is_some_and(|end| now >= end)
     }
 }
 
@@ -264,8 +269,11 @@ impl Bus {
             return Err(BusError::Nats("invalid power key".into()));
         }
         presence.check()?;
-        let json = serde_json::to_string(presence)
-            .map_err(|_| BusError::Nats("encoding power record".into()))?;
+        let json = serde_json::to_string(&Renewal {
+            current: presence.clone(),
+            previous: None,
+        })
+        .map_err(|_| BusError::Nats("encoding power record".into()))?;
         self.state_replace(key, &json, revision).await
     }
 
@@ -282,14 +290,14 @@ impl Bus {
             next.released = false;
             next.check()?;
             let mut since = now;
-            let mut previously_confirmed = Vec::new();
+            let mut previous = None;
+            let mut previous_at = 0;
             if let Some(raw) = entry {
                 let old = decode(key.clone(), raw)?;
                 let power = old.effective(now);
                 if old.presence.recovery.is_some() || old.presence.released || old.expired(now) {
                     return Err(BusError::LeaseLost { name: key });
                 }
-                previously_confirmed.clone_from(&old.presence.claims);
                 if !power.awake() || event == PowerEvent::Wake {
                     if matches!(power, Power::Sleeping { .. }) && event != PowerEvent::Wake {
                         return Ok(power);
@@ -308,14 +316,18 @@ impl Bus {
                         return Err(BusError::LeaseLost { name: key });
                     }
                 }
+                previous_at = old.written;
+                previous = Some(old.presence);
             } else if revision != 0 || event != PowerEvent::Heartbeat {
                 return Err(BusError::LeaseLost { name: key });
             }
-            for claim in next
+            let introduced: Vec<_> = next
                 .claims
                 .iter()
-                .filter(|c| !previously_confirmed.contains(c))
-            {
+                .filter(|c| previous.as_ref().is_none_or(|p| !p.claims.contains(c)))
+                .cloned()
+                .collect();
+            for claim in &introduced {
                 if self.power_claim(claim).await?.is_none() {
                     return Err(BusError::LeaseLost {
                         name: claim.name.clone(),
@@ -329,9 +341,48 @@ impl Bus {
                 },
                 PowerEvent::Heartbeat | PowerEvent::Wake => Power::Awake,
             };
-            match self.power_save(&key, &next, revision).await {
+            let renewal = Renewal {
+                current: next,
+                previous: previous.map(|p| (previous_at, p)),
+            };
+            let json = serde_json::to_string(&renewal)
+                .map_err(|_| BusError::Nats("encoding power renewal".into()))?;
+            match self.state_replace(&key, &json, revision).await {
                 Err(BusError::Conflict { .. }) => continue,
-                r => return r.map(|_| next.power),
+                Ok(saved) => {
+                    // A takeover can finish both its checks between our first
+                    // claim read and our CAS. Once the reservation is visible,
+                    // every new contender is fenced. Verify the acquisitions
+                    // inside that interval before allowing this owner to run.
+                    for claim in &introduced {
+                        if self.power_claim(claim).await?.is_none() {
+                            if let Some((_, old)) = &renewal.previous {
+                                self.power_save(&key, old, saved).await?;
+                            } else {
+                                self.state_update(&key, "", saved).await?;
+                            }
+                            return Err(BusError::LeaseLost {
+                                name: claim.name.clone(),
+                            });
+                        }
+                    }
+                    // Checking the broker's timestamp also fences a renewal that
+                    // was suspended between checking the deadline and the CAS.
+                    let raw = self
+                        .state_get(&key)
+                        .await?
+                        .ok_or_else(|| BusError::LeaseLost { name: key.clone() })?;
+                    let committed = decode(key.clone(), raw)?;
+                    let now = chrono::Utc::now().timestamp();
+                    if committed.presence.recovery.is_some()
+                        || committed.presence.released
+                        || committed.expired(now)
+                    {
+                        return Err(BusError::LeaseLost { name: key });
+                    }
+                    return Ok(committed.effective(now));
+                }
+                Err(e) => return Err(e),
             }
         }
         Err(BusError::Conflict { key, expected: 0 })
@@ -436,11 +487,43 @@ impl Bus {
     }
 }
 
+/// Store one previous worklist (never nested). A late CAS must remain
+/// recoverable even when its sender crashes before reading its acknowledgement.
+#[derive(Serialize, Deserialize)]
+struct Renewal {
+    current: Presence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<(i64, Presence)>,
+}
+
 fn decode(key: String, e: StateEntry) -> Result<PowerEntry> {
-    let presence: Presence = serde_json::from_str(&e.value)
+    let renewal: Renewal = serde_json::from_str(&e.value)
         .map_err(|_| BusError::Nats("invalid power record".into()))?;
+    let mut presence = renewal.current;
+    let mut late_renewal = false;
+    if let Some((written, mut previous)) = renewal.previous {
+        let before = previous.effective(written, e.created);
+        if before
+            .grace_until()
+            .is_some_and(|deadline| e.created >= deadline)
+        {
+            previous.power = before;
+            presence = previous;
+            late_renewal = true;
+        } else if matches!(presence.power, Power::Sleeping { .. }) {
+            let since = match before {
+                Power::Sleeping { since, .. } | Power::PresumedAsleep { since, .. } => since,
+                Power::Awake => e.created,
+            };
+            presence.power = Power::Sleeping {
+                since,
+                grace_until: since.saturating_add(presence.grace_secs),
+            };
+        }
+    }
     presence.check()?;
     Ok(PowerEntry {
+        late_renewal,
         key,
         presence,
         revision: e.revision,
@@ -460,12 +543,61 @@ impl PowerEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn presence(host: &str) -> Presence {
+        let member = serde_json::from_value(serde_json::json!({
+            "host":host, "seats":[], "updated_at":"now","memcap_gb":1,"work_root_free_gb":1
+        }))
+        .unwrap();
+        Presence {
+            member: ServiceRecord::Bridge(member),
+            claims: vec![],
+            jobs: vec![],
+            grace_secs: 2700,
+            power: Power::Awake,
+            released: false,
+            recovery: None,
+        }
+    }
+
+    #[test]
+    fn renewal_written_after_grace_keeps_the_previous_worklist_even_if_the_writer_crashes() {
+        let mut previous = presence("original");
+        previous.power = Power::Sleeping {
+            since: 100,
+            grace_until: 2800,
+        };
+        let value = serde_json::to_string(&Renewal {
+            current: presence("candidate"),
+            previous: Some((100, previous.clone())),
+        })
+        .unwrap();
+        let decode_at = |second| {
+            decode(
+                "power.test".into(),
+                StateEntry {
+                    value: value.clone(),
+                    revision: 7,
+                    created: second,
+                    created_nanos: i128::from(second) * 1_000_000_000,
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            decode_at(2799).presence.member,
+            presence("candidate").member
+        );
+        let late = decode_at(2800);
+        assert_eq!(late.presence, previous);
+        assert!(
+            late.expired(2700),
+            "a slow client clock cannot revive this record"
+        );
+    }
+
     #[test]
     fn heartbeat_gap_uses_last_write_and_dark_wake_keeps_original_deadline() {
-        let mut p = Presence {
-            member: ServiceRecord::Bridge(serde_json::from_str(r#"{"host":"test","seats":[],"updated_at":"now","memcap_gb":1,"work_root_free_gb":1}"#).unwrap()),
-            claims:vec![], jobs:vec![], grace_secs:2700, power:Power::Awake, released:false, recovery:None,
-        };
+        let mut p = presence("test");
         assert_eq!(p.effective(100, 219), Power::Awake);
         assert_eq!(
             p.effective(100, 220),
