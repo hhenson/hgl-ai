@@ -759,7 +759,7 @@ impl<G: Gh> Job<'_, G> {
             self.save(&book, &mut revision).await?;
             return self.sendback(&path, &mut book, &mut revision).await;
         }
-        let action = facts.plan(&item.note);
+        let action = facts.plan(gh, &item.note).await?;
         if matches!(action, Action::AlreadyRouted) {
             return Ok(true);
         }

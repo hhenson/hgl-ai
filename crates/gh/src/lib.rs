@@ -238,8 +238,7 @@ impl Settings {
         }
         for (repo, pool) in &g.review_pools {
             if pool
-                .seats
-                .iter()
+                .all_seats()
                 .any(|seat| seat.is_reserved() || *seat == controller || *seat == coord_seat)
             {
                 return Err(invalid(format!(

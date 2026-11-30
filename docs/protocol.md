@@ -194,6 +194,11 @@ has expired. A pending drop or sendback for a repository that no longer routes
 automatically forwards the note to the controller without reading GitHub.
 The controller handles findings following any earlier sendback so it can apply ROLE-15.
 The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.spec_repos`.
+A pool can set `tier1`, `tier2` and `tier3` reviewer lists. The coordinator computes
+the tier at the Ready head against current main and honors a higher PR tier label.
+An omitted tier uses `seats`. An empty or ineligible tier goes to the controller.
+A new head can move an outstanding review to another pool. The prior reviewer has
+preference within the eligible pool.
 Automatic routing caps each reviewer at two distinct outstanding PRs. If the prior
 reviewer already has two other PRs, the Ready goes to the controller. The controller
 also gets Readys after two distinct heads received reviews and Readys for PRs labeled

@@ -1,5 +1,5 @@
-// The telemetry page, built into `dist/` and embedded in the console (crates/console/src/lib.rs),
-// which serves it at /telemetry and its files under /app/. The console's CSP allows only
+// The console SPA, built into `dist/` and embedded in the console (crates/console/src/lib.rs),
+// which serves its pages at / and its files under /app/. The console's CSP allows only
 // itself, so nothing may be inline: no `data:` URL in the CSS (written out as files here)
 // and no asset inlined into the script.
 

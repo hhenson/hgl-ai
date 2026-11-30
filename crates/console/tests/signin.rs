@@ -82,10 +82,10 @@ async fn github_then_passkey_then_sign_out_and_in() {
         .unwrap()
         .to_string();
     assert!(csp.contains("script-src 'self'") && csp.contains("frame-ancestors 'none'"));
-    let page = page.text().await.unwrap();
-    assert!(
-        page.contains("This Dude (owner@example.com)") && page.contains("The hub is not reachable")
-    );
+    assert!(page.text().await.unwrap().contains("id=\"root\""));
+    let info: serde_json::Value = b.get("/api/session").await.json().await.unwrap();
+    assert_eq!(info["user"], "This Dude");
+    assert_eq!(b.get("/api/questions").await.status(), 503);
 
     // The passkeys file is private and holds no session.
     #[cfg(unix)]
@@ -99,7 +99,7 @@ async fn github_then_passkey_then_sign_out_and_in() {
     }
 
     // Sign-out needs the session's CSRF token and the console's origin.
-    let token = b.csrf("/").await;
+    let token = b.csrf().await;
     let r = b
         .post_form("/auth/signout", &[("csrf", "wrong")], Some(ORIGIN))
         .await;
@@ -207,15 +207,13 @@ async fn refusals() {
     assert_eq!(r.status(), 400);
     assert!(r.text().await.unwrap().contains("GitHub or Apple first"));
 
-    // Owner pages refuse a POST without a session.
     let r = b
-        .post_form(
-            "/conversations",
-            &[("csrf", "x"), ("title", "t"), ("body", "b")],
-            Some(ORIGIN),
+        .post_json(
+            "/api/conversations",
+            &serde_json::json!({"csrf":"x","title":"t","body":"b"}),
         )
         .await;
-    assert_eq!(r.status(), 403);
+    assert_eq!(r.status(), 401);
     assert_eq!(b.get("/api/session").await.status(), 401);
     assert_eq!(b.get("/api/viewer").await.status(), 401);
 }
@@ -346,11 +344,8 @@ async fn sign_in_with_google() {
     assert!(r.text().await.unwrap().contains("google:owner@example.com"));
     let mut key = SoftPasskey::new(true);
     assert_eq!(register(&mut b, &mut key).await.status(), 200);
-    let page = b.get("/").await.text().await.unwrap();
-    assert!(
-        page.contains("This Dude (owner@example.com)"),
-        "the handle is shown"
-    );
+    let info: serde_json::Value = b.get("/api/session").await.json().await.unwrap();
+    assert_eq!(info["user"], "This Dude");
 
     // Refused: a token signed by a key Google never published, one for another client,
     // an unverified email, and an email not on the list.
@@ -399,8 +394,8 @@ async fn every_provider_reaches_the_same_user_by_email() {
     let mut key2 = SoftPasskey::new(true);
     assert_eq!(register(&mut go, &mut key2).await.status(), 200);
     for b in [&mut gh, &mut go] {
-        let page = b.get("/").await.text().await.unwrap();
-        assert!(page.contains("This Dude (owner@example.com)"), "{page}");
+        let info: serde_json::Value = b.get("/api/session").await.json().await.unwrap();
+        assert_eq!(info["user"], "This Dude");
     }
     // Apple's own address is not this user's Apple link (the relay is).
     let mut ap = Browser::new(&base);

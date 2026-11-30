@@ -1,5 +1,4 @@
-// hgl-ai console: passkey ceremonies and the answer form on the server-rendered pages.
-// Embedded in the binary; the telemetry page is its own (crates/console/web).
+// Passkey ceremonies for the server-rendered sign-in pages.
 "use strict";
 
 function b64urlToBuf(s) {
@@ -95,23 +94,7 @@ function wire(id, fn) {
   });
 }
 
-function answerForm() {
-  const form = document.querySelector("form.answer");
-  if (!form) return;
-  const opt = form.querySelector(".when-option");
-  const other = form.querySelector(".when-other");
-  const sync = () => {
-    const c = form.querySelector("input[name=choice]:checked");
-    const v = c ? c.value : "";
-    if (opt) opt.hidden = v !== "option";
-    if (other) other.hidden = v !== "other";
-  };
-  form.querySelectorAll("input[name=choice]").forEach((r) => r.addEventListener("change", sync));
-  sync();
-}
-
 document.addEventListener("DOMContentLoaded", () => {
   wire("passkey-register", register);
   wire("passkey-signin", signin);
-  answerForm();
 });
