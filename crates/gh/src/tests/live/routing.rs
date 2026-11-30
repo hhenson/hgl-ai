@@ -279,6 +279,22 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
             .unwrap()
             .contains("The retry loses a checkpoint.")
     );
+    let events = b
+        .history(
+            hgl_ai_proto::STREAM_ROUTING,
+            "hgl.routing.event.alpha.7",
+            chrono::DateTime::UNIX_EPOCH,
+            100,
+        )
+        .await
+        .unwrap();
+    let before: Vec<hgl_ai_proto::routing::RoutingEvent> = events
+        .iter()
+        .map(|e| serde_json::from_slice(&e.payload).unwrap())
+        .filter(|e: &hgl_ai_proto::routing::RoutingEvent| e.trigger == sequence)
+        .collect();
+    assert_eq!(before.len(), 1, "decision precedes the failed comment");
+    assert_eq!(before[0].to.as_deref(), Some("w1"));
     let checkpoint = b.state_get("coord.routing").await.unwrap().unwrap().value;
     let mut moved = tree(&w2, first.seq + 10);
     moved.task.issue = 981; // The new tree matches by branch, using its own task key.
@@ -300,6 +316,23 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
     crate::routing::round(&recovered, &s, &b, &read(HEAD))
         .await
         .unwrap();
+    let events = b
+        .history(
+            hgl_ai_proto::STREAM_ROUTING,
+            "hgl.routing.event.alpha.7",
+            chrono::DateTime::UNIX_EPOCH,
+            100,
+        )
+        .await
+        .unwrap();
+    let after: Vec<hgl_ai_proto::routing::RoutingEvent> = events
+        .iter()
+        .map(|e| serde_json::from_slice(&e.payload).unwrap())
+        .filter(|e: &hgl_ai_proto::routing::RoutingEvent| e.trigger == sequence)
+        .collect();
+    assert_eq!(after.len(), 2, "replan creates one linked decision");
+    assert_eq!(after[1].supersedes.as_deref(), Some(before[0].id.as_str()));
+    assert_eq!(after[1].to.as_deref(), Some("w2"));
     let notes = b
         .read_notes(
             &[w1.clone(), w2.clone(), s.controller.clone()],
@@ -823,4 +856,54 @@ async fn routing_recovers_retained_outputs_and_drains_a_disabled_pool() {
         4
     );
     assert!(gh.calls().is_empty());
+}
+
+#[tokio::test]
+async fn dotted_repositories_and_forwarded_note_kinds_do_not_wedge_routing() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let gh = FakeGh::default();
+    for (repo, kind) in [
+        ("alpha.", Kind::Note),
+        ("a..b", Kind::Sendback),
+        ("foo.bar", Kind::Review),
+    ] {
+        let mut note = Note::new(
+            Seat::new("w1").unwrap(),
+            s.coord_seat.clone(),
+            kind,
+            "forward this",
+        );
+        note.repo = Some(repo.into());
+        note.issue = 7;
+        note.head = Some(HEAD.into());
+        let seq = b.send(&note).await.unwrap().seq;
+        crate::routing::round(&gh, &s, &b, &[]).await.unwrap();
+        let event = b.routing_last(seq).await.unwrap().unwrap();
+        assert_eq!(event.task.repo, repo);
+        assert_eq!(event.action, "forward");
+        let token = hgl_ai_proto::routing::repo_token(repo).unwrap();
+        let subject = format!("hgl.routing.event.{token}.7");
+        assert_eq!(
+            b.history(
+                hgl_ai_proto::STREAM_ROUTING,
+                &subject,
+                chrono::DateTime::UNIX_EPOCH,
+                10
+            )
+            .await
+            .unwrap()
+            .len(),
+            1
+        );
+    }
+    for subject in [
+        "hgl.routing.event.alpha..7",
+        "hgl.routing.event.*.7",
+        "hgl.routing.event.alpha .7",
+        "hgl.routing.event.alpha.7.extra",
+    ] {
+        assert!(b.publish_routing(subject, b"{}", "invalid").await.is_err());
+    }
 }
