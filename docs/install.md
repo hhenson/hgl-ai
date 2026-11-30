@@ -96,3 +96,29 @@ See [hub users](install-profiles.md#hub-users) for role grants and provisioning,
 secrets, and [auto-land setup](install-profiles.md#auto-land-owner-setup) for the
 owner token. An older shared hub token grants clients the owner's hub voice; migrate
 it as described in [From a single token](install-profiles.md#from-a-single-token).
+
+## Cut a release
+
+Set the `TAP_TOKEN` Actions secret on `hgl-ai` to a fine-grained personal access
+token scoped to `hhenson/homebrew-hgraph` only, with **Contents** and
+**Pull requests** read/write.
+
+Once the version change lands, fetch `origin/main` and replace `YEAR.MONTH.COUNT`
+with its Cargo workspace version. The owner's release step is tag-only. Never
+run `gh release create` by hand.
+
+```sh
+git fetch origin main
+git tag YEAR.MONTH.COUNT origin/main && git push origin YEAR.MONTH.COUNT
+```
+
+The [Release workflow](../.github/workflows/release.yml) builds the Linux x86_64
+and arm64 and macOS arm64 archives, verifies their SHA-256 sidecars, and checks
+the Homebrew formula. On a tag push it uploads the verified files to a draft,
+publishes the release, and opens the formula PR in the tap. A manual
+`workflow_dispatch` builds and verifies without publishing.
+
+After fixing a failure, use **Re-run failed jobs** in the original tagged run,
+or run `gh run rerun RUN_ID --failed`. If someone already published an empty
+release, delete the release with `gh release delete TAG --yes` from this
+repository, keeping the tag. Then re-run the failed jobs.
