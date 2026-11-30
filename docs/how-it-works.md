@@ -1,0 +1,300 @@
+# How it works
+
+The architecture in plain language. To install and run it, read the
+[user guide](user-guide.md). The exact rules are in [protocol.md](protocol.md),
+[roles.md](roles.md) and [design.md](design.md).
+
+## In one paragraph
+
+Agents do not talk to each other directly. They send short notes through a hub.
+A **bridge** on each host receives a seat's notes and starts an agent turn to
+handle them. The agent works in its own git worktree and replies with another
+note. GitHub holds the record. Deterministic services, not agents, route reviews,
+run builds and check the merge rules.
+
+```mermaid
+flowchart TB
+    Owner([Owner])
+    GitHub[(GitHub: issues, PRs, reviews)]
+    subgraph HubHost[Hub host]
+        Hub[(Hub: NATS JetStream)]
+        Coord[Coordinator]
+        Console[Console and Slack]
+    end
+    subgraph Client[Client hosts]
+        Bridge --> Agents[Agent turns]
+        Builder
+    end
+    Owner --> Console
+    Owner --> GitHub
+    Console <--> Hub
+    Coord <--> Hub
+    Coord <--> GitHub
+    Hub <--> Bridge
+    Hub <--> Builder
+    Agents <--> GitHub
+    Agents --> Hub
+```
+
+## The hub
+
+One `nats-server` with JetStream. It carries:
+
+- **Notes**, each seat having its own inbox.
+- **Shared state**: where `main` is, open pull requests, `hold`, `mode`, the
+  landing log, the decision log.
+- **Live records** of hosts, seats, builders and task directories.
+- **Build recipes, results and verdicts**, usage figures, locks, and the owner's
+  threads.
+
+The hub is transport, not the record. Notes expire after 14 days. Anything that
+decides a matter is also on GitHub. Each client is its own hub user, with a key
+and a role that limits what it may write.
+
+## Notes
+
+A note has a sender, a recipient, a kind and a Markdown body. Notes about code
+name the exact 40-character commit.
+
+| Kind | Meaning |
+| --- | --- |
+| `assign` | Take this issue. |
+| `ready` | My pull request passes my checks at this commit. |
+| `review`, `receipt` | Review this commit; here is the verdict. |
+| `sendback`, `approved` | Fix these findings; signed off. |
+| `blocked`, `question`, `answer` | Cannot go on; ask; reply. |
+| `landed`, `closed` | The task is over. |
+
+Only the console can send a note from `owner`.
+Full list: [protocol](protocol.md#4-notes).
+
+## Bridges and seats
+
+A **seat** is a name, a role and a model binding (`claude`, `codex` or `agy`) on
+one host. The bridge is the daemon that serves a host's seats.
+
+1. A note arrives. An idle seat has cost nothing so far.
+2. For a new task the bridge makes a worktree with its own scratch and build
+   directories.
+3. It starts one headless turn with the notes in the prompt, under a memory and
+   time limit.
+4. The agent works, uses the `hgl-ai` command (taught by an installed skill), and
+   replies.
+5. A clean exit acknowledges the notes. A failure retries them; after five, the
+   controller gets a dead letter.
+6. Later notes on the task resume the same session. Reviews always start fresh.
+7. On `landed` or `closed` the bridge saves any unpushed work as a patch and
+   removes the worktree.
+
+If a model's quota runs out, the bridge moves the seat to a configured fallback
+that keeps review independence, and returns it later. One lease per seat stops
+two hosts serving it. Details: [worktrees](protocol.md#5-worktrees),
+[failover](protocol.md#6-seats-and-failover).
+
+## Roles
+
+| Role | Does | Does not |
+| --- | --- | --- |
+| Owner (you) | Priorities, specification questions, release tags, budget. | |
+| Controller | Judges, approves, merges, updates pins, reports to you. | Review in place of an independent family. |
+| Triage | Labels and slices issues, sets the task class, orders the queue. | Write code. |
+| Architect | Designs with you; splits an agreed design into tasks. | Approve or merge. |
+| Implementor | One issue at a time: code, checks, pull request. | Merge. |
+| Reviewer | Fresh context; tries to break one commit; sends one receipt. | Review work it helped write. |
+| Documentation (planned, #420) | Own the user-facing documents and keep them current. | |
+
+The coordinator, bridge and builder are services with no model. Which model suits
+which work: [model assignment](roles.md#3-model-assignment).
+
+## A change from issue to merge
+
+```mermaid
+sequenceDiagram
+    participant T as Triage
+    participant I as Implementor
+    participant C as Coordinator
+    participant R as Reviewer
+    participant K as Controller
+    participant G as GitHub
+    T->>I: assign (issue, class)
+    I->>G: branch and pull request
+    I->>C: ready (commit)
+    C->>R: review (commit)
+    R->>C: receipt (clean or findings)
+    alt findings
+        C->>I: sendback
+        I->>C: ready (new commit)
+    else clean
+        C->>K: landing candidate
+        K->>G: gate, then merge
+        K->>I: landed
+    end
+```
+
+## The coordinator: routing and review pools
+
+The coordinator is a program on the hub host. It reads GitHub in batches, raises
+alerts for failed checks and review-bot findings, tells triage about new issues,
+and routes reviews.
+
+Without a review pool, `ready` goes to the controller, who arranges review. With
+`[github.review_pools.<repo>]`, the coordinator does it.
+`hgl_spec`, `hgl_core` and other specification repositories always go to the
+controller.
+
+**Tiers.** For `hgl-ai`, each Ready gets a minimum risk tier from the paths it
+changes, shown as a `tier-N` label.
+
+| Tier | Typically | Needed to land |
+| --- | --- | --- |
+| 1 | Documents, tests, very small bug fixes | A clean review-bot round and passing checks. |
+| 2 | The default | A clean receipt from another model family. |
+| 3 | Sensitive paths, or `risk-high` | The same, with the reviewer drawn from the tier 3 pool. |
+
+Some documents that set rules (`AGENTS.md`, `docs/roles.md`,
+`docs/protocol.md`) need at least tier 2. Other repositories need a clean
+other-family receipt unless their gate turns it off. Exact rules:
+[design](design.md#3-configuration).
+
+**Families.** Models are grouped by vendor: `claude`, `gpt`, `gemini`. A receipt
+must come from a family that did not write any of the task. If none is free, the
+change waits.
+
+**Choosing a reviewer.** It must be a live reviewer seat in the tier's pool, of
+another family, with no part in the task, and holding fewer than two other pull
+requests. The previous reviewer is preferred.
+
+**Escalation.** The controller takes over when a pull request is `risk-high`, has
+already had two reviewed commits, has no eligible or free reviewer, or gets
+findings after an earlier sendback. Work sent back twice for the same finding
+moves up a task class, to a stronger seat.
+
+For `hgl-ai`, the controller can also batch three to five tier 2 pull requests
+for one review by an independent reviewer. More: [gates](roles.md#2-gates).
+
+## Builders and the gate
+
+Building and testing are done by a tool, not judged by a model.
+
+- A **recipe** lists a repository's build and test steps. It is stored on the
+  hub. Only the hub's admin imports it, since every builder runs it.
+- `hgl-ai build run` runs the steps under limits and returns a short summary.
+  Agents read the summary, not the logs.
+- A **builder** is a service that takes build jobs for its platform. A Windows
+  machine is driven over SSH by a proxy builder.
+- A **local verdict** is a builder's pass or fail for one exact trio: the pull
+  request commit, the current `main` and the recipe revision. If any changes, the
+  verdict no longer counts. Only builder users may write verdicts.
+
+The **gate** is the check run before any merge. It requires, as configured for
+the repository:
+
+- the exact commit that was reviewed;
+- results against the current `main`;
+- a mergeable pull request, required checks passed and none failed;
+- review threads resolved and the review required by the tier;
+- the local build verdicts (for `hgl-ai`, macOS).
+
+Landings happen one at a time per repository under a hub lock. Each step is
+recorded, so an interrupted landing can be finished by running it again.
+
+A **landing train** (`hgl-ai gh train`) stacks approved `hgl-ai` pull requests in
+Ready order and lands the front one through `gh land`. It is switched on per
+repository. Today someone, normally the controller, runs each pass. Having the
+coordinator run the train and land on its own is planned (#231, #123). A merge
+queue that builds batches on every platform is proposed, with no issue yet
+([build.md §3](build.md#3-the-merge-queue)).
+
+More: [builds](build.md).
+
+## The delegated lander
+
+Merging needs the owner's approval, and agents must not hold the owner's token.
+So a separate OS user, the **lander**, holds it. The controller may run only
+one helper program as that user. The lander runs the whole gate itself with its own
+configuration, approves that exact commit and merges. A push in between voids the
+approval. It handles `hgl-ai` only. Without it, you approve and merge in GitHub.
+[Setup](install-profiles.md#auto-land-owner-setup).
+
+## Receipts and pre-checks
+
+A **review receipt** is structured data: repository, pull request, commit, the
+`main` it was reviewed on, reviewer, model, verdict, evidence and limitations.
+The gate reads it from the hub and checks the family against the authors'. A new
+commit needs a new receipt. On `hgl-ai`, the exception is a merge of `main`
+that is clean, or conflicts only in documents ([ROLE-11](roles.md#2-gates)).
+
+**Pre-checks** (`PC-1`, `PC-2`, …) are rules drawn from past review findings, so
+the same mistake is caught before a reviewer spends time on it.
+
+- Implementors are asked to answer a fixed set before `ready`: restart, races,
+  stale commit, foreign senders, secrets, and a test that proves the change.
+- A rule list on the hub lets the coordinator screen a Ready. Active findings go
+  back to the author, at most twice per pull request.
+- Building the author's checklist from the hub's rules is planned (#209).
+
+[Pre-check details](protocol.md#pre-check-rule-store).
+
+## The owner channel
+
+The console serves status, questions and conversations, with passkey sign-in.
+Slack mirrors them. Your answers travel on subjects that no seat is meant to
+write, so an agent cannot speak as you. See the limits below. Details:
+[owner channel](owner.md).
+
+An optional **screen** seat uses a fast model to suggest which controller notes
+need no attention. It only records suggestions today. Letting rules act is
+planned (#187, #189).
+
+## Sandboxing and isolation
+
+What protects what today:
+
+| Layer | Linux | macOS |
+| --- | --- | --- |
+| Hub, coordinator, console | Own OS user | Own OS user |
+| Seats | Your user, or a separate one | Separate non-admin account |
+| Builder | A separate user where verdicts gate merges | Separate non-admin account |
+| Memory and time limits | systemd scopes | A watchdog |
+| Agent CLI sandbox | `codex`: may write only the task directory and clone; reads the disk; has network. `claude`, `agy`: all the user's permissions. | Same |
+
+So, for `claude` and `agy` seats, **the OS user is the boundary**.
+
+Planned:
+
+- **macOS:** Seatbelt profiles around seats and build steps (#411), then a
+  single-user install mode relying on them (#412).
+- **Linux:** long-lived rootless containers for the builder and the seats
+  (design #384). Container images exist. Running the builder (#388), memory limits
+  inside a container (#389) and the seats (#390–#393) are planned, as are the
+  image registry (#427) and SDK layers (#426).
+- **Both:** hosts that sleep stop taking new work (#413, #414).
+
+Limits to know:
+
+- With all hub users in one NATS account, any of them can write any subject
+  through JetStream replies (#141). Moving to separate accounts is #147.
+- Seats on a host share its hub credential, so one can send as another (#9, #16).
+- A builder sharing an OS user with agents lets an agent forge a verdict.
+- A single shared hub token gives every client the owner's voice. Move to
+  [hub users](install-profiles.md#from-a-single-token).
+
+## Who holds which credential
+
+| Holder | Holds |
+| --- | --- |
+| Owner | Own GitHub sign-in, console passkeys, rule-writing keys. |
+| Server user (hub, coordinator, console, Slack) | Hub keys: admin, coordinator, console, viewer (also given to the signed-in console page) and Slack. The coordinator's GitHub token. Sign-in, Slack and notification secrets. |
+| Seat user | Bot GitHub sign-in, agent CLI sign-ins, a `seat` hub key. |
+| Builder user | A `builder` hub key. No agent sign-ins. |
+| Lander user | Bot token, the owner's merge token, a `seat` hub key. |
+
+Exact scopes and file rules: [credentials](install.md#credentials).
+
+## Also planned
+
+- Hosts registering with the hub, which then assigns seats and roles
+  ([fleet.md](fleet.md); proposed, no issue yet).
+- A build agent that maintains recipes and toolchains
+  ([ROLE-8](roles.md#1-team); proposed). An interim build-watch role is #101.
+- Everything else: the [roadmap](https://github.com/hhenson/hgl-ai/issues/422).
