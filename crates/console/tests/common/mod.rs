@@ -393,11 +393,20 @@ impl Browser {
 
     /// A POST from the console's own page (its `Origin`).
     pub async fn post_json(&mut self, path: &str, body: &serde_json::Value) -> reqwest::Response {
+        self.post_json_from(path, body, ORIGIN).await
+    }
+
+    pub async fn post_json_from(
+        &mut self,
+        path: &str,
+        body: &serde_json::Value,
+        origin: &str,
+    ) -> reqwest::Response {
         let r = self
             .http
             .post(format!("{}{path}", self.base))
             .header("cookie", self.cookie_header())
-            .header("origin", ORIGIN)
+            .header("origin", origin)
             .json(body)
             .send()
             .await
@@ -425,14 +434,9 @@ impl Browser {
         r
     }
 
-    /// The CSRF token in a page's forms.
-    pub async fn csrf(&mut self, path: &str) -> String {
-        let html = self.get(path).await.text().await.unwrap();
-        let at = html
-            .find("name=\"csrf\" value=\"")
-            .expect("a form with a csrf field");
-        let rest = &html[at + 19..];
-        rest[..rest.find('"').unwrap()].to_string()
+    pub async fn csrf(&mut self) -> String {
+        let info: serde_json::Value = self.get("/api/session").await.json().await.unwrap();
+        info["csrf"].as_str().unwrap().to_string()
     }
 }
 

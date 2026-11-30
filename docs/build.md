@@ -101,6 +101,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   configured work root. Use `--log-dir` for logs saved elsewhere.
   Shared summaries omit host-local log paths; local status files retain them.
   Exit status 0 pass, 1 fail, 3 not run. Build ids are `YYYYMMDD-HHMMSS-xxxxxx` (UTC).
+  To review a proposed step before changing the gate, an admin inspects its commands
+  and runs `hgl-ai build recipe import --review FILE`. This returns a revision in
+  `review-recipe.<repo>`. From the review checkout, run
+  `hgl-ai build run REPO --recipe-rev REV --steps STEP`. Add `--platform P --head SHA
+  --base BASE_SHA` to have a builder prepare the merge. Explicit revision selection
+  runs the named steps even if their path filters would skip them. The summary records
+  the checkout SHA, imported revision and step results. Use `build recipe show REPO
+  --rev REV` to inspect the import. An absent step reports `not-run`.
+  Gate jobs always read the current `recipe.<repo>` and refuse pinned revisions.
+
 - **BUILD-5 — Detached.** `--detach` returns a build id at once; `hgl-ai build status ID`
   and `hgl-ai build wait ID` report progress and the summary. A long build costs an agent no
   tokens while it runs. Inside an agent turn a local `--detach` is refused (the bridge

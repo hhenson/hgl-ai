@@ -5,6 +5,7 @@
 
 mod common;
 
+use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -108,23 +109,37 @@ async fn ask_answer_converse_and_refuse_forgery() {
         "a notification never carries the context"
     );
 
-    let page = b.get("/questions").await.text().await.unwrap();
-    assert!(page.contains("Pick the lowering rule") && page.contains("Questions (1 open)"));
-    let token = b.csrf(&format!("/t/{id}")).await;
-    let r = b
-        .post_form(
-            &format!("/t/{id}/answer"),
-            &[
-                ("csrf", &token),
-                ("choice", "accept"),
-                ("option", ""),
-                ("text", ""),
-                ("note", "keep it simple"),
-            ],
-            Some(ORIGIN),
+    let questions: Value = b.get("/api/questions").await.json().await.unwrap();
+    assert_eq!(questions["open"][0]["title"], "Pick the lowering rule");
+    assert!(questions["open"][0].get("context").is_none());
+    let token = b.csrf().await;
+    let answer = format!("/api/threads/{id}/answer");
+    assert_eq!(
+        b.post_json(&answer, &json!({"csrf":"wrong","choice":"accept"}))
+            .await
+            .status(),
+        403
+    );
+    let fields = json!({"csrf":token,"choice":"accept","note":"keep it simple","user":"impostor"});
+    assert_eq!(
+        b.post_json_from(&answer, &fields, "https://other.example")
+            .await
+            .status(),
+        403
+    );
+    let unknown_option = format!("token=private-value {}", "x".repeat(1500));
+    let rejected = b
+        .post_json(
+            &answer,
+            &json!({"csrf":token,"choice":"option","option":unknown_option}),
         )
         .await;
-    assert_eq!(r.status(), 303, "{}", r.text().await.unwrap());
+    assert_eq!(rejected.status(), 400);
+    let diagnostic: Value = rejected.json().await.unwrap();
+    let diagnostic = diagnostic["error"].as_str().unwrap();
+    assert!(diagnostic.len() <= 512 && !diagnostic.contains("private-value"));
+    let r = b.post_json(&answer, &fields).await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
     let t = owner::show(&seat_bus, &id).await.unwrap().unwrap();
     assert_eq!(t.state, ThreadState::Answered);
     assert_eq!(t.answer.as_ref().unwrap().user, "owner@example.com");
@@ -220,22 +235,16 @@ async fn ask_answer_converse_and_refuse_forgery() {
     );
 
     // A conversation from the owner reaches the controller; its reply shows in the thread.
-    let token = b.csrf("/conversations").await;
     let r = b
-        .post_form(
-            "/conversations",
-            &[
-                ("csrf", &token),
-                ("title", "Release timing"),
-                ("issue", ""),
-                ("body", "Can we tag this week?"),
-            ],
-            Some(ORIGIN),
+        .post_json(
+            "/api/conversations",
+            &json!({"csrf":token,"title":"Release timing","body":"Can we tag this week?"}),
         )
         .await;
-    assert_eq!(r.status(), 303);
-    let loc = r.headers()["location"].to_str().unwrap().to_string();
-    let cid = loc.trim_start_matches("/t/").to_string();
+    assert_eq!(r.status(), 200);
+    let created: Value = r.json().await.unwrap();
+    let cid = created["id"].as_str().unwrap().to_string();
+    let loc = format!("/api/threads/{cid}");
     let got = inbox.fetch(10, Duration::from_secs(5)).await.unwrap();
     let conv = got
         .iter()
@@ -255,39 +264,57 @@ async fn ask_answer_converse_and_refuse_forgery() {
             .filter(|t| t.seq >= seq)
     })
     .await;
-    let page = b.get(&loc).await.text().await.unwrap();
-    assert!(
-        page.contains("Thursday, after #980 lands.")
-            && page.contains("This Dude, ")
-            && page.contains(" (owner)")
-    );
-    let page = b
-        .get("/conversations?q=release&state=open")
+    let detail: Value = b.get(&loc).await.json().await.unwrap();
+    assert_eq!(detail["messages"][0]["author"], "This Dude");
+    assert_eq!(detail["messages"][0]["owner"], true);
+    assert_eq!(detail["messages"][1]["body"], "Thursday, after #980 lands.");
+    assert!(!detail.to_string().contains("owner@example"));
+    let hits: Value = b
+        .get("/api/conversations?kind=conversation&q=release&state=open")
         .await
-        .text()
+        .json()
         .await
         .unwrap();
-    assert!(page.contains("1 found") && page.contains("Release timing"));
+    assert_eq!(hits["count"], 1);
+    assert_eq!(hits["threads"][0]["title"], "Release timing");
 
-    // A status report shows on the front page.
+    let reply = b
+        .post_json(
+            &format!("{loc}/message"),
+            &json!({"csrf":token,"body":"Thursday works."}),
+        )
+        .await;
+    assert_eq!(reply.status(), 200);
+    // Two console clients race on the same record. The fold's revision check permits
+    // one close. A published loser can return 202 while its fold is refused.
+    let mut other = Browser::new(&base);
+    other.jar = b.jar.clone();
+    let close = format!("{loc}/close");
+    let payload = json!({"csrf":token});
+    let (first, second) = tokio::join!(
+        b.post_json(&close, &payload),
+        other.post_json(&close, &payload)
+    );
+    let codes = [first.status().as_u16(), second.status().as_u16()];
+    assert!(
+        codes.contains(&200) && codes.iter().all(|s| matches!(s, 200 | 202 | 400)),
+        "{codes:?}"
+    );
+    let detail: Value = b.get(&loc).await.json().await.unwrap();
+    assert_eq!(detail["thread"]["state"], "closed");
+    assert_eq!(detail["messages"][2]["body"], "Thursday works.");
+    let messages = detail["messages"].as_array().unwrap();
+    assert_eq!(messages.iter().filter(|m| m["body"] == "closed").count(), 1);
+
     let report_seq = owner::status_post(&seat_bus, &claude, "**Landed** hgl-compiler#980.")
         .await
         .unwrap();
-    let mut page = String::new();
-    for _ in 0..100 {
-        page = b.get("/").await.text().await.unwrap();
-        if page.contains("<strong>Landed</strong> hgl-compiler#980.") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(
-        page.contains("<strong>Landed</strong> hgl-compiler#980."),
-        "{page}"
-    );
-    assert!(page.contains("from claude"));
-    assert!(page.contains(&format!("id=\"status-{report_seq}\"")));
-    assert!(page.contains("id=\"decisions\""));
+    let reports: Value = b.get("/api/reports").await.json().await.unwrap();
+    assert_eq!(reports[0]["seq"], report_seq.to_string());
+    assert_eq!(reports[0]["sender"], "claude");
+    assert_eq!(reports[0]["body"], "**Landed** hgl-compiler#980.");
+    let decisions: Vec<String> = b.get("/api/decisions").await.json().await.unwrap();
+    assert!(decisions.iter().any(|line| line.contains(&id)));
 
     // The page's API counts open questions by priority, read as the console's user.
     let mut snap = serde_json::Value::Null;
@@ -368,7 +395,8 @@ async fn sessions_and_the_p2_batch_survive_a_restart() {
     let (second, base2) = start().await;
     b.base = base2;
     assert_eq!(b.get("/telemetry").await.status(), 200, "still signed in");
-    let page = b.get("/questions").await.text().await.unwrap();
+    let info: Value = b.get("/api/session").await.json().await.unwrap();
+    let page = info["notification_warning"].as_str().unwrap();
     assert!(
         page.contains("Not delivered yet") && page.contains("p1 Now"),
         "kept across the restart"
@@ -393,7 +421,7 @@ async fn sessions_and_the_p2_batch_survive_a_restart() {
 
     // Sign-out reaches the hub: a third start does not bring the session back, and
     // the sent batch stays sent.
-    let token = b.csrf("/").await;
+    let token = b.csrf().await;
     let before = b.jar.clone();
     let r = b
         .post_form("/auth/signout", &[("csrf", &token)], Some(ORIGIN))

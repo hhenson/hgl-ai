@@ -34,6 +34,8 @@ pub enum RecipeError {
     Parse(String),
     #[error("recipe: {0}")]
     Invalid(String),
+    #[error("recipe: no step {0:?} in the recipe")]
+    MissingStep(String),
 }
 
 pub const DEFAULT_MEMCAP_GB: u64 = 32;
@@ -331,12 +333,12 @@ impl Recipe {
     pub fn plan(&self, p: Platform, only: Option<&[String]>) -> Result<Vec<&Step>, RecipeError> {
         if let Some(only) = only {
             for n in only {
+                if !name_ok(n) {
+                    return Err(RecipeError::Invalid("invalid requested step name".into()));
+                }
                 match self.steps.iter().find(|s| &s.name == n) {
                     None => {
-                        return Err(RecipeError::Invalid(format!(
-                            "no step {n:?} in the recipe of {}",
-                            self.repo
-                        )));
+                        return Err(RecipeError::MissingStep(n.clone()));
                     }
                     Some(s) if !s.applies(p) => {
                         return Err(RecipeError::Invalid(format!(
@@ -378,6 +380,19 @@ needs = ["step:build", "sdk:hgraph", "tool:cmake"]
 memcap_gb = 32
 time = "40m"
 "#;
+
+    #[test]
+    fn unavailable_step_names_are_bounded_before_reporting() {
+        let recipe = Recipe::parse(R).unwrap();
+        for name in ["fixture-sensitive\x1b\n".to_owned(), "a".repeat(512)] {
+            let err = recipe.plan(Platform::Linux, Some(&[name])).unwrap_err();
+            assert_eq!(err.to_string(), "recipe: invalid requested step name");
+        }
+        let err = recipe
+            .plan(Platform::Linux, Some(&["new-step".into()]))
+            .unwrap_err();
+        assert_eq!(err, RecipeError::MissingStep("new-step".into()));
+    }
 
     #[test]
     fn parse_and_plan() {

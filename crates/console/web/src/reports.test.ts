@@ -2,13 +2,14 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
+import { OwnerTimeZone } from "./OwnerTime";
 import { StatusReports } from "./StatusReports";
 import { TABS } from "./tables";
 
 function renderReport(body: string) {
   const client = new QueryClient();
   client.setQueryData(["reports"], [{ seq: "7", at: "20261130T020000Z", sender: "controller", body }]);
-  return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(StatusReports, { timezone: "Asia/Dubai" })));
+  return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(OwnerTimeZone.Provider, { value: "Asia/Dubai" }, createElement(StatusReports))));
 }
 
 it("renders status Markdown, including GFM tables and disabled tasks", () => {

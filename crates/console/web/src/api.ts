@@ -6,6 +6,7 @@ export interface Session {
   user: string;
   csrf: string;
   open_questions: Record<string, number> | null;
+  notification_warning?: string | null;
   stale_after_secs: number;
   hosts_ttl_secs: number;
   /** `[owner] timezone`: IANA zone for display. */
@@ -16,20 +17,22 @@ export interface Session {
   github_repos?: string[];
 }
 
-async function get<T>(path: string): Promise<T> {
-  const r = await fetch(path, { credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(10_000) });
+export class SessionExpired extends Error {}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const r = await fetch(path, { ...init, credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(10_000) });
   if (r.status === 401) {
     window.location.assign("/signin");
-    throw new Error("not signed in");
+    throw new SessionExpired("not signed in");
   }
   const body = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(body.error ?? `HTTP ${r.status}`);
   return body as T;
 }
 
-export const getSession = () => get<Session>("/api/session");
+export const getSession = () => request<Session>("/api/session");
 /** Held in memory only (TanStack Query's cache), never in storage. */
-export const getViewer = () => get<Viewer>("/api/viewer");
+export const getViewer = () => request<Viewer>("/api/viewer");
 
 export interface StatusReport {
   seq: string;
@@ -38,4 +41,44 @@ export interface StatusReport {
   body: string;
 }
 
-export const getReports = () => get<StatusReport[]>("/api/reports");
+export const getReports = () => request<StatusReport[]>("/api/reports");
+
+export interface ThreadSummary {
+  id: string;
+  kind: "question" | "conversation";
+  title: string;
+  issue: string | null;
+  priority: string | null;
+  state: "open" | "answered" | "withdrawn" | "closed";
+  seat: string;
+  created_at: string;
+}
+
+interface Statement {
+  author: string;
+  at: string;
+  body: string;
+}
+
+export interface ThreadDetail {
+  thread: ThreadSummary;
+  slack: string | null;
+  context: string;
+  question: string;
+  options: { label: string; line: string }[];
+  suggested: string | null;
+  answer: Statement | null;
+  messages: (Statement & { source: string; owner: boolean; signed_answer: boolean })[];
+}
+
+export const getQuestions = () => request<{ open: ThreadSummary[]; done: ThreadSummary[] }>("/api/questions");
+export const getConversations = (filters: string) =>
+  request<{ count: number; threads: ThreadSummary[] }>(`/api/conversations?${filters}`);
+export const getThread = (id: string) => request<ThreadDetail>(`/api/threads/${encodeURIComponent(id)}`);
+export const getDecisions = () => request<string[]>("/api/decisions");
+
+export function postOwner(path: string, csrf: string, fields: Record<string, string>) {
+  return request<{ id: string; filed: boolean }>(path, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...fields, csrf }),
+  });
+}

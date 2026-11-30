@@ -499,8 +499,29 @@ fn removal_refuses_a_link_out_of_work_root() {
 
 /// Carbon's check 7a (hgl-ai PR 1): a git killed in the tree left `index.lock`; the tree is
 /// still salvaged and removed, and the lock no longer stops git in it.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_stale_index_lock_does_not_stop_the_removal() {
+    // Isolate PATH changes from other tests, and exercise launchd's restricted PATH on macOS.
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("HGL_TREE_LOCK_CHILD").is_none() {
+        let path = std::env::join_paths(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .filter(|p| p != std::path::Path::new("/usr/sbin")),
+        )
+        .unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::a_stale_index_lock_does_not_stop_the_removal",
+            ])
+            .env("PATH", path)
+            .env("HGL_TREE_LOCK_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let e = env();
     let c = e
         .trees
@@ -2748,4 +2769,15 @@ fn adoption_refuses_when_pr_advances_after_lookup() {
         observed
     );
     assert_ne!(pushed, observed);
+}
+
+#[test]
+fn failed_lock_probe_uses_age_fallback() {
+    use std::time::Duration;
+    let failed = || Err(std::io::Error::other("spawn failed"));
+    assert!(held_open_or_age(failed(), None));
+    assert!(held_open_or_age(failed(), Some(Duration::from_secs(3599))));
+    assert!(!held_open_or_age(failed(), Some(Duration::from_secs(3600))));
+    assert!(held_open_or_age(Ok(true), Some(Duration::from_secs(3600))));
+    assert!(!held_open_or_age(Ok(false), None));
 }

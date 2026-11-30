@@ -766,7 +766,7 @@ async fn run_job(
         host: lane.label.clone(),
         proxy: lane.proxy.clone(),
         requester: Some(job.requester.clone()),
-        recipe_rev: job.recipe_rev,
+        recipe_rev: None,
     };
     let log_dir = lane.logs.join(&job.id);
     let mut s0 = driver::start(&meta, lane.exec.as_ref(), &log_dir, BuildStatus::Running);
@@ -781,10 +781,7 @@ async fn run_job(
         Ok(None) => {
             return Some(driver::not_run(
                 s0,
-                format!(
-                    "no recipe for {} on the hub; add one with `hgl-ai build recipe import`",
-                    job.repo
-                ),
+                store::missing_recipe(&job.repo, job.recipe_rev),
             ));
         }
         Err(e) => return Some(driver::not_run(s0, format!("reading the recipe: {e}"))),

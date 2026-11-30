@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 mod checks;
 mod watchdog;
+pub mod worker;
 use crate::bot::{self, Comment, NoteState};
 use crate::exec::{self, Gh};
 use crate::lock::LandLock;
