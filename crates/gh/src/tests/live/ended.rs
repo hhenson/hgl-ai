@@ -164,7 +164,7 @@ fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
 }
 
 async fn controller_notes(b: &Bus, s: &crate::Settings) -> Vec<String> {
-    b.read_notes(&[s.controller.clone()], 1, 100, Duration::ZERO)
+    b.read_notes(std::slice::from_ref(&s.controller), 1, 100, Duration::ZERO)
         .await
         .unwrap()
         .into_iter()

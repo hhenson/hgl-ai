@@ -126,7 +126,7 @@ fn largest(trees: &[TreeRecord], host: &str) -> String {
         .iter()
         .filter(|t| clean(&t.host) == host && t.size_bytes > 0)
         .collect();
-    mine.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    mine.sort_by_key(|t| std::cmp::Reverse(t.size_bytes));
     if mine.is_empty() {
         return "none measured".into();
     }
