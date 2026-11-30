@@ -291,11 +291,7 @@ impl AgentEnv {
         match self {
             Self::Host => true,
             Self::Screen => key == "CLAUDE_CONFIG_DIR",
-            Self::Seat(runtime)
-                if runtime != Runtime::Kimi && matches!(key, "GH_TOKEN" | "GITHUB_TOKEN") =>
-            {
-                true
-            }
+            Self::Seat(_) if matches!(key, "GH_TOKEN" | "GITHUB_TOKEN") => true,
             Self::Seat(Runtime::Claude) => matches!(
                 key,
                 "CLAUDE_CONFIG_DIR"
@@ -305,7 +301,21 @@ impl AgentEnv {
             ),
             Self::Seat(Runtime::Codex) => matches!(key, "CODEX_HOME" | "OPENAI_API_KEY"),
             Self::Seat(Runtime::Agy) => key == "GEMINI_API_KEY",
-            Self::Seat(Runtime::Kimi) => matches!(key, "KIMI_CODE_HOME" | "HGL_AI_CONFIG"),
+            Self::Seat(Runtime::Kimi) => {
+                // On macOS the Seatbelt profile supplies its own tool paths.
+                matches!(key, "KIMI_CODE_HOME" | "HGL_AI_CONFIG")
+                    || (cfg!(target_os = "linux")
+                        && matches!(
+                            key,
+                            "CARGO_HOME"
+                                | "RUSTUP_HOME"
+                                | "GH_CONFIG_DIR"
+                                | "GIT_CONFIG_GLOBAL"
+                                | "XDG_CONFIG_HOME"
+                                | "XDG_RUNTIME_DIR"
+                                | "DBUS_SESSION_BUS_ADDRESS"
+                        ))
+            }
         }
     }
 }
@@ -1044,6 +1054,8 @@ mod tests {
         assert!(!AgentEnv::Screen.allows("CLAUDE_CODE_OAUTH_TOKEN".as_ref()));
         for rt in Runtime::ALL {
             assert!(AgentEnv::Seat(*rt).allows("PATH".as_ref()));
+            assert!(AgentEnv::Seat(*rt).allows("GH_TOKEN".as_ref()));
+            assert!(AgentEnv::Seat(*rt).allows("GITHUB_TOKEN".as_ref()));
             assert!(!AgentEnv::Seat(*rt).allows("HGL_AI_HUB_CREDENTIAL".as_ref()));
             assert!(!AgentEnv::Seat(*rt).allows("SSH_AUTH_SOCK".as_ref()));
             assert_eq!(
@@ -1061,7 +1073,28 @@ mod tests {
         }
         let kimi = AgentEnv::Seat(Runtime::Kimi);
         assert!(!kimi.allows("KIMI_MODEL_API_KEY".as_ref()));
-        assert!(!kimi.allows("GH_TOKEN".as_ref()));
+        assert!(!kimi.allows("GEMINI_API_KEY".as_ref()));
+    }
+
+    #[test]
+    fn seat_environment_preserves_kimi_linux_tool_config() {
+        let kimi = AgentEnv::Seat(Runtime::Kimi);
+        for key in [
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "GH_CONFIG_DIR",
+            "GIT_CONFIG_GLOBAL",
+            "XDG_CONFIG_HOME",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ] {
+            assert_eq!(
+                kimi.allows(key.as_ref()),
+                cfg!(target_os = "linux"),
+                "{key}"
+            );
+            assert!(!AgentEnv::Screen.allows(key.as_ref()), "{key}");
+        }
     }
 
     /// A value of `HGL_AI_TURN` unique per process and per call, as `Bridge::next_marker`

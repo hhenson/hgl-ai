@@ -17,8 +17,8 @@ const GLOBAL: &str = "https://api.kimi.ai/coding/v1";
 struct OAuth {
     storage: String,
     key: String,
-    #[serde(rename = "oauthHost")]
-    host: Option<String>,
+    #[serde(alias = "oauthHost")]
+    oauth_host: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +73,11 @@ pub(crate) fn signed_in(home: &Path) -> bool {
 }
 
 fn usage_base(provider: &Provider) -> Result<&'static str, String> {
+    let oauth_host = provider
+        .oauth
+        .oauth_host
+        .as_deref()
+        .map(|host| host.trim_end_matches('/'));
     match provider
         .base_url
         .as_deref()
@@ -80,7 +85,7 @@ fn usage_base(provider: &Provider) -> Result<&'static str, String> {
     {
         Some(MAINLAND) => Ok(MAINLAND),
         Some(GLOBAL) => Ok(GLOBAL),
-        None if provider.oauth.host.as_deref() == Some("https://auth.kimi.ai") => Ok(GLOBAL),
+        None if oauth_host == Some("https://auth.kimi.ai") => Ok(GLOBAL),
         None => Ok(MAINLAND),
         Some(_) => Err("Kimi usage requires a first-party managed provider".into()),
     }
@@ -234,6 +239,18 @@ mod tests {
             (buckets[2].scope.as_str(), buckets[2].window.as_str()),
             ("code", "month")
         );
+    }
+
+    #[test]
+    fn kimi_usage_routes_global_oauth_without_an_explicit_base_url() {
+        for key in ["oauth_host", "oauthHost"] {
+            for host in ["https://auth.kimi.ai", "https://auth.kimi.ai/"] {
+                let text =
+                    format!("[oauth]\nstorage = 'file'\nkey = 'oauth/kimi-code'\n{key} = '{host}'");
+                let provider: Provider = toml::from_str(&text).unwrap();
+                assert_eq!(usage_base(&provider).unwrap(), GLOBAL, "{key} = {host}");
+            }
+        }
     }
 
     #[test]
