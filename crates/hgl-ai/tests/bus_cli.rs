@@ -1344,7 +1344,8 @@ fn bot_run_uses_the_owners_keyring_login() {
     let now = chrono::Utc::now().to_rfc3339();
     let table = format!("# read {now}\nalpha\t7\t{head}\topen\tnone\t0\tpending\t{now}\n");
     ok(&hub.run_stdin(&["state", "put", "prs", "-"], &table));
-    hub.install_configured_gh(r#"#!/bin/sh
+    hub.install_configured_gh(
+        r#"#!/bin/sh
 test -z "$GH_TOKEN" || exit 1
 case "$*" in
     'api user') echo '{"login":"operator"}' ;;
@@ -1353,7 +1354,8 @@ case "$*" in
     'api repos/operator/alpha/pulls/7') exec /bin/cat "$GH_CONFIG_DIR/pull.json" ;;
     *) exit 1 ;;
 esac
-"#);
+"#,
+    );
     let output = hub
         .cmd(&["gh", "bot", "run", "--once", "--dry-run"])
         .env("PATH", dir)
