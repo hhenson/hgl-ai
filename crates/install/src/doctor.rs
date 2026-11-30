@@ -93,7 +93,9 @@ mod codex;
 mod console;
 mod host;
 mod macos;
+mod podman;
 pub use macos::record_bridge_sign_in;
+pub use podman::podman_checks;
 mod separation;
 
 pub use codex::*;
@@ -106,6 +108,9 @@ use separation::*;
 pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     let env = sys.env();
     let mut out = Vec::new();
+    if env.os == crate::Os::Linux && sys.exists(&podman::podman_unit(sys)) {
+        out.extend(podman_checks(sys));
+    }
     let me = user_name(sys);
     let managed_client = (env.os == crate::Os::MacOs
         && me.is_some()
@@ -991,7 +996,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     if gh_token.is_none() && (token_file.is_some() || !env.probe_credentials.github()) {
         out.push(Check::fail(
             "gh",
-            "not signed in",
+            "no credential for unattended gh (operator commands can use the keyring)",
             "configure the fleet bot credential",
         ));
         return out;
@@ -1836,11 +1841,14 @@ mod tests {
         )
         .unwrap();
         let checks = run(&f, &FakeHub::up()).await;
-        for name in ["cli claude", "cli codex", "gh"] {
+        for name in ["cli claude", "cli codex"] {
             let check = check(&checks, name).unwrap();
             assert_eq!(check.level, Level::Fail);
             assert!(check.detail.contains("not signed in"));
         }
+        let gh = check(&checks, "gh").unwrap();
+        assert_eq!(gh.level, Level::Fail);
+        assert!(gh.detail.contains("unattended") && gh.detail.contains("keyring"));
         assert!(check(&checks, "cli agy").is_none());
         assert!(!f.cmds.borrow().iter().any(|(_, c)| matches!(
             c.program.as_str(),

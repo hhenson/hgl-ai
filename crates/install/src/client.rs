@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 pub mod macos;
+pub mod podman;
 
 use hgl_ai_bus::BusError;
 use hgl_ai_config::Config;
@@ -104,6 +105,16 @@ pub async fn check_daemon_credential(
     service: Service,
 ) -> Result<()> {
     let (_, cred) = daemon_credential(sys, &o.token_file, service)?;
+    hgl_ai_bus::Bus::connect_with(&o.hub, Some(cred)).await?;
+    Ok(())
+}
+
+/// Validate a Podman builder credential before it replaces the installed copy.
+pub async fn check_container_credential(sys: &dyn System, o: &ClientOpts) -> Result<()> {
+    let (_, cred) = daemon_credential(sys, &o.token_file, Service::Builder)?;
+    if cred.role() != Some("builder") {
+        return Err(other("supply the labelled builder-role NKey file"));
+    }
     hgl_ai_bus::Bus::connect_with(&o.hub, Some(cred)).await?;
     Ok(())
 }
