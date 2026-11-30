@@ -133,6 +133,7 @@ After deploying the landing binary, the owner applies the following JSON with
 `POST /repos/{owner}/hgl-ai/rulesets`. Verify that all three GitHub Actions
 checks are required on `main` before retiring `merge_by_admin`. Keep
 `protect_main` active for deletion and force-push protection.
+Keep strict up-to-date checks disabled (HPH, 2026-11-29, "Turn strict off").
 
 ```json
 {
@@ -148,7 +149,7 @@ checks are required on `main` before retiring `merge_by_admin`. Keep
       "required_review_thread_resolution": false, "allowed_merge_methods": ["merge"]
     }},
     {"type": "required_status_checks", "parameters": {
-      "strict_required_status_checks_policy": true,
+      "strict_required_status_checks_policy": false,
       "required_status_checks": [
         {"context": "lint", "integration_id": 15368},
         {"context": "test (ubuntu-latest)", "integration_id": 15368},

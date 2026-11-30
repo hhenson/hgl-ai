@@ -24,6 +24,14 @@ Open decisions are issues in this repository.
   pins. Judges receipts, adds a few probes of its own, sends back or approves,
   lands one change at a time against the current `main`, and updates `main`
   and `landed.log`.
+  On hgl-ai, the controller lands only through the delegated lander's exact-head
+  approval with `gh land` and `landing_via_sudo` (see `docs/install.md`).
+  `gated_main` requires one approval, dismisses stale reviews, requires approval
+  of the last push and requires `lint`, `test (ubuntu-latest)` and `web`.
+  Strict up-to-date checks, admin merges and bypasses are disabled (HPH,
+  2026-11-29, "Ultimately we need to remove the admin merge and rather use fine
+  grained tokens with appropriate rights to manage this. I don't like the having
+  to force to merge", hgl-ai#342).
 - **Screen** (seat and hub role `screen`). The bridge checks a fast model's
   shadow decisions against active rules, the note kind, the sender role and
   the decision log. It forwards sensitive or uncertain notes and records
@@ -91,6 +99,13 @@ Open decisions are issues in this repository.
   moved in files it does not touch and in no global path; otherwise the review
   bot reviews the new head. Receipt carry requires the bot and checks to pass
   at the merge head.
+  Before each hgl-ai landing, the controller runs the full workspace tests (`ci/test-workspace.py`)
+  on a trial merge of the exact head onto current `main` and requires the macOS gate verdict
+  for that pair (BUILD-15). That local run lets GitHub use Linux-only PR CI and skip rebuilding
+  the merge result with strict up-to-date checks off (HPH, 2026-11-30, "The full local tests is what
+  supports the remote exception of not needing a full test run. This should be documented as a
+  balancing act to reduce wasted builds a local build is faster than remote, if the balance were
+  the other way we would wait for the remote build instead.", hgl-ai#342).
 - **ROLE-11 — Independence.** On hgl-ai, tier 1 requires a clean bot review at
   the landing head and passing ROLE-20 checks. A clean receipt is optional.
   Unresolved receipt findings at the landing head or the requested head block
