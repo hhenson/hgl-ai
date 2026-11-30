@@ -568,6 +568,14 @@ fn train_error(e: hgl_ai_gh::Error) -> anyhow::Error {
 }
 
 /// One train pass per opted-in repository. Each pass can hand off only its front.
+fn coordinator_train_repos(settings: &Settings) -> impl Iterator<Item = &str> {
+    settings
+        .repos
+        .iter()
+        .map(String::as_str)
+        .filter(|repo| settings.train_allowed(repo) && settings.coordinator_lands(repo))
+}
+
 async fn coordinator_train_round(
     ctx: &Ctx,
     cfg: &hgl_ai_config::Config,
@@ -592,10 +600,7 @@ async fn coordinator_train_round(
             }
         }
     }
-    for repo in &settings.repos {
-        if !settings.train_allowed(repo) {
-            continue;
-        }
+    for repo in coordinator_train_repos(&settings) {
         let url = cfg.github.clone_url_for(repo);
         match hgl_ai_gh::train::step(gh, &settings, bus, repo, &url, false, Some(&builds)).await {
             Ok(pass) => {
@@ -1385,6 +1390,34 @@ fn formula(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coordinator_train_requires_both_repository_opt_ins() {
+        let mut default_cfg = hgl_ai_config::Config::new("test");
+        default_cfg.github.repos.push("hgl-ai".into());
+        let default = Settings::from_config(&default_cfg).unwrap();
+        assert!(default.train_allowed("hgl-ai"));
+        assert!(!default.coordinator_lands("hgl-ai"));
+        assert!(!coordinator_train_repos(&default).any(|repo| repo == "hgl-ai"));
+        let mut cfg = hgl_ai_config::Config::new("test");
+        cfg.github.repos = vec!["alpha".into(), "beta".into(), "gamma".into()];
+        cfg.github.gate.clear();
+        cfg.github.gate.entry("alpha".into()).or_default().train = true;
+        cfg.github
+            .gate
+            .entry("beta".into())
+            .or_default()
+            .coordinator_lands = true;
+        let both = cfg.github.gate.entry("gamma".into()).or_default();
+        both.train = true;
+        both.coordinator_lands = true;
+        let settings = Settings::from_config(&cfg).unwrap();
+        assert!(settings.train_allowed("alpha"));
+        assert_eq!(
+            coordinator_train_repos(&settings).collect::<Vec<_>>(),
+            ["gamma"]
+        );
+    }
 
     #[test]
     fn batch_hold_is_not_ready_and_reports_until() {
