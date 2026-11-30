@@ -3,6 +3,26 @@
 Status: proposed; implemented, except where a rule says it is proposed (`docs/build.md`).
 Open decisions are issues in this repository.
 
+## Standing principles
+
+HPH, 2026-11-30 (hgl-ai#466): "we should always work on improving consistency and tooling
+to reduce errrors" and "also save it in the project role notes".
+
+1. **Error reduction through tooling** (all roles): when an error or manual step recurs,
+   the fix is a tooling or consistency change (a gate, a check, automation) that makes it
+   impossible, not a note or a workaround. Implementors and reviewers flag recurrence;
+   triage and the architect file the fix; the controller routes it with priority; the daily
+   review ledger (hgl-ai#195) lists the day's error classes and their fixes.
+2. **Generic by design** (the principle in [design.md](design.md)): HGL's needs drive
+   features, but nothing is hard-coded to them.
+
+In practice:
+
+- **Implementor:** turn a repeated manual step into a check.
+- **Reviewer:** a finding that recurs gets a tooling issue.
+- **Triage and architect:** file the fix.
+- **Controller:** route it with priority.
+
 ## 1. Team
 
 ```
