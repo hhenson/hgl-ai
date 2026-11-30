@@ -1,0 +1,27 @@
+[Unit]
+Description=HGL Linux container builder
+
+[Container]
+Image=@IMAGE@
+Pull=never
+ContainerName=hgl-ai-builder-podman
+Label=io.hgl-ai.profile=@PROFILE@
+User=0:0
+Entrypoint=/usr/bin/tini
+Exec=-- /usr/local/bin/hgl-ai --config /etc/hgl-builder/@CONFIG@ builder run
+WorkingDir=/
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=all
+AddCapability=setuid setgid kill
+HttpProxy=false
+Volume=hgl-builder-credential:/etc/hgl-builder:ro
+Volume=hgl-builder-work:/work:rw
+Volume=hgl-builder-logs:/var/lib/hgl-builder:rw
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

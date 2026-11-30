@@ -31,7 +31,11 @@ enum Command {
     /// Provision the stream and buckets on the hub (idempotent).
     Init,
     /// Check configuration, hub, agent CLIs, skills, services and disk.
-    Doctor,
+    Doctor {
+        /// Check the Linux Podman builder as hgl_build.
+        #[arg(long, value_parser = ["podman"])]
+        builder_runtime: Option<String>,
+    },
     #[cfg(target_os = "macos")]
     #[command(hide = true)]
     SeatbeltProbe { role: String, console_uid: u32 },
@@ -167,7 +171,9 @@ fn dispatch(
             hgl_ai_seatbelt::probe::observe(&canary, &keychain, peer, console_uid)?;
             Ok(0)
         }),
-        Command::Doctor => Box::pin(cmd::doctor::run(ctx)),
+        Command::Doctor { builder_runtime } => {
+            Box::pin(cmd::doctor::run(ctx, builder_runtime.is_some()))
+        }
         Command::Seat(a) => Box::pin(cmd::seat::run(ctx, a)),
         Command::Agent(a) => Box::pin(cmd::agent::run(ctx, a)),
         Command::Bridge(a) => Box::pin(cmd::bridge::run(ctx, a, notify_socket)),

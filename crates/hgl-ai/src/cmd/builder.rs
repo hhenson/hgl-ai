@@ -119,7 +119,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             )?;
             let github = cfg.github.clone();
             let bus = Arc::new(bus);
-            let pr_ended = if verdict_write_denial.is_none() {
+            let pr_ended = if verdict_write_denial.is_none() && cfg.builder.image_digest.is_none() {
                 pr_ended(&cfg, bus.clone()).await
             } else {
                 None
