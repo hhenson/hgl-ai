@@ -442,7 +442,8 @@ fn refusal(out: &exec::Output, message: &str) -> Result<Merge> {
     }
     if exec::is_auth_text(&out.stderr) || exec::is_auth_text(&out.stdout) {
         return Err(Error::Auth(
-            "merge needs the merge token (see install.md)".into(),
+            "merge needs the merge token (see docs/install-profiles.md#auto-land-owner-setup)"
+                .into(),
         ));
     }
     Ok(Merge::Refused {

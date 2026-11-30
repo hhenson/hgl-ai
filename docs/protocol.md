@@ -64,7 +64,7 @@ hgl-ai tree list --stale
 
 All participants connect to one `nats-server -js` hub over an authenticated
 link (tailnet, WireGuard or an SSH forward). Each client is its own hub user, an
-NKey with its role's permissions (docs/install.md, Hub users); a hub installed
+NKey with its role's permissions (docs/install-profiles.md, Hub users); a hub installed
 before hub users takes one shared token until it moves.
 
 | Primitive | Name | Settings |
@@ -194,6 +194,10 @@ has expired. A pending drop or sendback for a repository that no longer routes
 automatically forwards the note to the controller without reading GitHub.
 The controller handles findings following any earlier sendback so it can apply ROLE-15.
 The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.spec_repos`.
+Automatic routing caps each reviewer at two distinct outstanding PRs. If the prior
+reviewer already has two other PRs, the Ready goes to the controller. The controller
+also gets Readys after two distinct heads received reviews and Readys for PRs labeled
+`risk-high`.
 
 - **PROTO-20 — Owner and screen notes.** A note with sender `owner` travels on
   `hgl.notes.owner.<recipient>`, which only the console's hub user may publish. The
