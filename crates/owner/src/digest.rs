@@ -8,6 +8,8 @@ pub const VERSION: u32 = 2;
 
 // At these window limits the digest fits in one Slack message (50 blocks).
 pub const REPORTS: usize = 6;
+/// Slack counts the text of every native Markdown block against one message limit.
+pub const MARKDOWN_LIMIT: usize = 12_000;
 pub const DECISIONS: usize = 6;
 pub const QUESTIONS: usize = 8;
 

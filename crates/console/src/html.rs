@@ -5,18 +5,9 @@ use std::fmt::Write as _;
 
 /// Escape text for HTML element content and quoted attribute values.
 pub fn esc(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => o.push_str("&amp;"),
-            '<' => o.push_str("&lt;"),
-            '>' => o.push_str("&gt;"),
-            '"' => o.push_str("&quot;"),
-            '\'' => o.push_str("&#39;"),
-            c => o.push(c),
-        }
-    }
-    o
+    let mut output = String::with_capacity(s.len());
+    pulldown_cmark_escape::escape_html(&mut output, s).expect("writing to a string");
+    output
 }
 
 /// `20261127T041100Z` → `2026-11-27 04:11 UTC`; other text as it is.
@@ -40,7 +31,7 @@ pub fn text_block(s: &str) -> String {
     format!("<div class=\"text\">{}</div>", esc(s.trim_end()))
 }
 
-/// The authenticated Reports tab and the Status page use this same HTML fragment.
+/// Status reports for the server-rendered page.
 pub fn status_reports(rows: &[(u64, hgl_ai_owner::Status)]) -> String {
     if rows.is_empty() {
         return "<p>No status report in the last 30 days.</p>".into();
@@ -53,7 +44,7 @@ pub fn status_reports(rows: &[(u64, hgl_ai_owner::Status)]) -> String {
             body,
             "<article id=\"status-{seq}\" class=\"report\"><h2>{at} from {}</h2>{}</article>",
             esc(status.sender.as_str()),
-            hgl_ai_owner::status_markdown::to_html(&status.body),
+            crate::status_markdown::to_html(&status.body),
         );
     }
     body

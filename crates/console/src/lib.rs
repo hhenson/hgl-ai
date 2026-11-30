@@ -16,6 +16,7 @@ mod html;
 pub mod jwt;
 mod pages;
 pub mod service;
+mod status_markdown;
 
 use std::sync::{Arc, Mutex};
 

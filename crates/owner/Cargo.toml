@@ -17,7 +17,6 @@ chrono.workspace = true
 sha2.workspace = true
 hex.workspace = true
 tokio.workspace = true
-pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -131,7 +131,8 @@ At the top of each hour the console batches the controller's status reports,
 including milestone reports, recent answers to questions and newly opened `p2`
 questions that are still open. The first batch reads the previous hour and takes
 over any pending `p2` notifications. The digest includes previews and links to the
-console's status reports, decisions and questions.
+console's status reports, decisions and questions. Slack renders reports in native
+Markdown blocks. Reports in a digest share the 12,000-character Markdown limit.
 Decision previews use the folded answer and its handle, or `owner` when the handle
 is absent. Entries recorded only in `decisions.log` stay in the console.
 

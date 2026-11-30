@@ -10,7 +10,6 @@
 pub mod digest;
 pub mod event;
 pub mod model;
-pub mod status_markdown;
 
 use std::time::Duration;
 

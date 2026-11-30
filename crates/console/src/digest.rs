@@ -151,7 +151,7 @@ pub(crate) async fn round(
                     queue.push_back(Report {
                         seq: message.seq,
                         at: status.at,
-                        body: preview(&status.body, 800),
+                        body: preview(&status.body, digest::MARKDOWN_LIMIT - 1),
                     });
                     report_count += 1;
                 }
