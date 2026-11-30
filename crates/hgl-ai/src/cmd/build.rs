@@ -128,6 +128,14 @@ struct RunArgs {
     /// A recipe file in place of the hub's (a local run).
     #[arg(long, value_name = "FILE", conflicts_with = "platform")]
     recipe: Option<PathBuf>,
+    /// Run these steps at an exact admin-imported revision (including review imports).
+    #[arg(
+        long,
+        value_name = "REV",
+        conflicts_with = "recipe",
+        requires = "steps"
+    )]
+    recipe_rev: Option<u64>,
     /// Run every step, not stopping at the first failure.
     #[arg(long)]
     keep_going: bool,
@@ -197,6 +205,9 @@ enum RecipeCmd {
     /// Store FILE as the recipe of the repository it names.
     Import {
         file: PathBuf,
+        /// Store for review by revision, leaving the active gate recipe in place.
+        #[arg(long)]
+        review: bool,
         #[arg(long, value_parser = crate::cmd::repo_arg)]
         repo: Option<String>,
     },
@@ -619,17 +630,18 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             let Some(b) = &bus else {
                 bail!("no configuration to reach the hub; give --recipe FILE");
             };
-            match store::recipe_get(b, &repo, None).await? {
+            match store::recipe_get(b, &repo, a.recipe_rev).await? {
                 Some(s) => (s.recipe, Some(s.revision)),
                 None => {
-                    return Err(NotReady(format!(
-                        "no recipe for {repo} on the hub; `hgl-ai build recipe import FILE`"
-                    ))
-                    .into());
+                    return Err(NotReady(store::missing_recipe(&repo, a.recipe_rev)).into());
                 }
             }
         }
     };
+    let head = git_out(&src, &["rev-parse", "--verify", "HEAD^{commit}"]);
+    if a.recipe_rev.is_some() && head.is_none() {
+        return Err(NotReady("a review build needs a checkout commit".into()).into());
+    }
     if a.detach {
         detach(&id, &run_dir, &root)?;
         if ctx.json {
@@ -642,7 +654,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     }
     std::fs::create_dir_all(&run_dir)?;
     write_pid(&run_dir, std::process::id())?;
-    let head = git_out(&src, &["rev-parse", "HEAD"]);
+
     let status = git_out(
         &src,
         &[
@@ -702,7 +714,11 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let opts = Options {
         only: a.steps.clone(),
         keep_going: a.keep_going,
-        trigger: local_trigger(a.pr_base, status.as_deref() == Some("")),
+        trigger: if a.recipe_rev.is_some() {
+            Trigger::Full
+        } else {
+            local_trigger(a.pr_base, status.as_deref() == Some(""))
+        },
         env,
         log_dir: run_dir.clone(),
     };
@@ -791,11 +807,11 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             &head[..12]
         );
     }
-    if store::recipe_get(&bus, &repo, None).await?.is_none() {
-        return Err(NotReady(format!(
-            "no recipe for {repo} on the hub; `hgl-ai build recipe import FILE`"
-        ))
-        .into());
+    if store::recipe_get(&bus, &repo, a.recipe_rev)
+        .await?
+        .is_none()
+    {
+        return Err(NotReady(store::missing_recipe(&repo, a.recipe_rev)).into());
     }
     let builders = bus.builders().await?;
     let Some(b) = choose(&builders, platform, a.builder.as_deref()) else {
@@ -830,7 +846,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         base: a.base.clone(),
         issue,
         steps: a.steps.clone(),
-        recipe_rev: None,
+        recipe_rev: a.recipe_rev,
         keep_going: a.keep_going,
         verdict: None,
         reply_to: reply.clone(),
@@ -1336,10 +1352,10 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             if ctx.json {
                 println!(
                     "{}",
-                    serde_json::json!({ "repo": repo, "revision": s.revision, "text": s.text })
+                    serde_json::json!({ "repo": repo, "key": s.key, "revision": s.revision, "text": s.text })
                 );
             } else {
-                eprintln!("# recipe.{repo} revision {}", s.revision);
+                eprintln!("# {} revision {}", s.key, s.revision);
                 print!("{}", s.text);
             }
         }
@@ -1356,14 +1372,15 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 None => print!("{}", s.text),
             }
         }
-        RecipeCmd::Import { file, repo } => {
+        RecipeCmd::Import { file, repo, review } => {
             let text = read_bounded(
                 std::fs::File::open(&file).with_context(|| format!("{}", file.display()))?,
                 "the recipe",
                 hgl_ai_bus::MAX_VALUE_BYTES,
             )?;
-            let (repo, rev) = store::recipe_put(&bus, &text, repo.as_deref()).await?;
-            println!("recipe.{repo} revision {rev}");
+            let (repo, rev) = store::recipe_import(&bus, &text, repo.as_deref(), review).await?;
+            let kind = if review { "review-recipe" } else { "recipe" };
+            println!("{kind}.{repo} revision {rev}");
         }
         RecipeCmd::Edit { repo } => {
             let repo = repo_or(repo)?;
