@@ -4,7 +4,38 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::process::Stdio;
+use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
+use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::time::Instant;
+
+const MAX_HELPER_TIME: Duration = Duration::from_secs(18 * 60);
+const TERM_GRACE: Duration = Duration::from_secs(10);
+
+struct Signals {
+    term: Signal,
+    interrupt: Signal,
+    hangup: Signal,
+}
+
+impl Signals {
+    fn install() -> std::io::Result<Self> {
+        Ok(Self {
+            term: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+            hangup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    async fn stop(&mut self, deadline: Instant) -> NotReady {
+        tokio::select! {
+            _ = self.term.recv() => NotReady("landing interrupted by SIGTERM".into()),
+            _ = self.interrupt.recv() => NotReady("landing interrupted by SIGINT".into()),
+            _ = self.hangup.recv() => NotReady("landing interrupted by SIGHUP".into()),
+            _ = tokio::time::sleep_until(deadline) => NotReady("landing helper deadline reached".into()),
+        }
+    }
+}
 
 const REQUEST_LIMIT: usize = 64 * 1024;
 const HELPER: &str = "/usr/local/libexec/hgl-approve-and-merge";
@@ -17,6 +48,13 @@ pub(super) enum Operation {
 }
 
 impl Operation {
+    fn budget(&self) -> Duration {
+        match self {
+            Self::Land(a) if !a.timeout.is_zero() => a.timeout.min(MAX_HELPER_TIME),
+            _ => MAX_HELPER_TIME,
+        }
+    }
+
     fn target(&self) -> (&str, u64, &str) {
         let g = match self {
             Self::Land(a) => &a.gate,
@@ -91,20 +129,9 @@ pub(super) async fn run(
                 .await
                 .map_err(lift)?,
         };
-        let mut cmd = tokio::process::Command::new("/usr/bin/sudo");
-        cmd.args([
-            "-n",
-            "-u",
-            "hgl-lander",
-            "--",
-            HELPER,
-            repo,
-            &pr.to_string(),
-            head,
-            &main,
-        ])
-        .stdin(Stdio::piped())
-        .kill_on_drop(true);
+        let mut cmd = sudo_helper();
+        cmd.args([repo, &pr.to_string(), head, &main]);
+        let budget = op.budget();
         let data = serde_json::to_vec(&Request {
             operation: op,
             json: ctx.json,
@@ -113,13 +140,131 @@ pub(super) async fn run(
             data.len() <= REQUEST_LIMIT,
             "landing options exceed size limit"
         );
-        let mut child = cmd.spawn()?;
-        let mut pipe = child.stdin.take().expect("piped");
-        pipe.write_all(&data).await?;
-        drop(pipe);
-        return Ok(child.wait().await?.code().unwrap_or(1));
+        return supervise_client(cmd, &data, budget + TERM_GRACE * 2).await;
     }
     execute(ctx, cfg, s, gh, &bus, op, None).await
+}
+
+fn sudo_helper() -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("/usr/bin/sudo");
+    cmd.args(["-n", "-u", "hgl-lander", "--", HELPER])
+        .stdin(Stdio::piped())
+        .kill_on_drop(true);
+    cmd
+}
+
+async fn supervise_client(
+    mut cmd: tokio::process::Command,
+    data: &[u8],
+    budget: Duration,
+) -> anyhow::Result<i32> {
+    let mut signals = Signals::install()?;
+    let mut child = cmd.spawn()?;
+    let pid = child.id().expect("just spawned") as libc::pid_t;
+    let result = tokio::select! {
+        biased;
+        why = signals.stop(Instant::now() + budget) => Err(why.into()),
+        r = async {
+            let mut pipe = child.stdin.take().expect("piped");
+            pipe.write_all(data).await?;
+            drop(pipe);
+            Ok(child.wait().await?.code().unwrap_or(1))
+        } => r,
+    };
+    if result.is_err() && child.try_wait()?.is_none() {
+        // The unreaped child owns this PID. sudo forwards TERM to the helper.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        match tokio::time::timeout(TERM_GRACE, child.wait()).await {
+            Ok(status) => {
+                status?;
+            }
+            Err(_) => child.kill().await?,
+        }
+    }
+    result
+}
+
+pub(super) fn landing_host_id(cfg: &hgl_ai_config::Config) -> anyhow::Result<String> {
+    let id = hgl_ai_bridge::holder::host_id(&cfg.data_dir()?);
+    // Two containers can share a data directory while seeing different live PIDs.
+    #[cfg(target_os = "linux")]
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{id}-{}", std::fs::metadata("/proc/self/ns/pid")?.ino())
+    };
+    Ok(id)
+}
+
+pub(super) async fn release_stale(
+    ctx: &Ctx,
+    cfg: &hgl_ai_config::Config,
+    repo: &str,
+    dry_run: bool,
+) -> anyhow::Result<i32> {
+    hgl_ai_proto::build::check_repo(repo).map_err(|_| anyhow::anyhow!("invalid repository"))?;
+    if cfg.github.landing_via_sudo {
+        anyhow::ensure!(repo == "hgl-ai", "invalid landing helper target");
+        // The same dedicated installation that recorded the holder checks its PID.
+        let mut cmd = sudo_helper();
+        cmd.args([
+            "release-stale",
+            if dry_run { "check" } else { "release" },
+            if ctx.json { "json" } else { "text" },
+        ]);
+        return supervise_client(cmd, &[], Duration::from_secs(30)).await;
+    }
+    release_local(ctx, cfg, repo, dry_run).await
+}
+
+pub(super) async fn release_local(
+    ctx: &Ctx,
+    cfg: &hgl_ai_config::Config,
+    repo: &str,
+    dry_run: bool,
+) -> anyhow::Result<i32> {
+    let key = hgl_ai_proto::land_lock_key(&hgl_ai_proto::repo_key(repo));
+    let bus = Bus::connect(cfg).await?;
+    let status = if let Some(lease) = bus.lock_snapshot(&key).await? {
+        let id = landing_host_id(cfg)?;
+        if !dead_local_landing(lease.holder(), &cfg.host, &id) {
+            return Err(NotReady(
+                "cannot prove the landing holder is gone on this installation".into(),
+            )
+            .into());
+        }
+        if dry_run {
+            "would release"
+        } else if lease.release_unchanged().await? {
+            "released"
+        } else {
+            return Err(NotReady("landing lease changed during recovery".into()).into());
+        }
+    } else {
+        "already free"
+    };
+    if ctx.json {
+        println!("{}", serde_json::json!({"lock":key, "status":status}));
+    } else {
+        println!("{key}: {status}");
+    }
+    Ok(EXIT_OK)
+}
+
+fn dead_local_landing(holder: &str, host: &str, id: &str) -> bool {
+    let Some((pid, _)) = holder
+        .strip_prefix(&format!("{host} pid "))
+        .and_then(|s| s.strip_suffix(&format!(") id {id}")))
+        .and_then(|s| s.split_once(" ("))
+    else {
+        return false;
+    };
+    let Ok(pid) = pid.parse::<libc::pid_t>() else {
+        return false;
+    };
+    // Signal zero only tests existence. EPERM and every uncertain result leave the lease.
+    pid > 0
+        && unsafe { libc::kill(pid, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 fn check_target(repo: &str, pr: u64, head: &str) -> anyhow::Result<()> {
@@ -178,7 +323,25 @@ pub(super) async fn receive(
     head: &str,
     main: &str,
 ) -> anyhow::Result<i32> {
-    let request = decode(std::io::stdin().lock(), repo, pr, head, main)?;
+    let start = Instant::now();
+    let mut signals = Signals::install()?;
+    // A caller can keep stdin open. A plain reader thread lets the helper exit even
+    // then (the Tokio runtime would wait for a blocking stdin task on shutdown).
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (repo_name, head_sha, main_sha) = (repo.to_owned(), head.to_owned(), main.to_owned());
+    std::thread::spawn(move || {
+        let _ = tx.send(decode(
+            std::io::stdin().lock(),
+            &repo_name,
+            pr,
+            &head_sha,
+            &main_sha,
+        ));
+    });
+    let request = tokio::select! {
+        why = signals.stop(start + MAX_HELPER_TIME) => return Err(why.into()),
+        r = rx => r??,
+    };
     anyhow::ensure!(
         cfg.github.merge_token_file.is_some(),
         "merge needs the merge token (see install.md)"
@@ -191,16 +354,30 @@ pub(super) async fn receive(
         config_path: None,
         json: request.json,
     };
-    execute(
-        &ctx,
-        cfg,
-        s,
-        gh,
-        &Bus::connect(cfg).await?,
-        request.operation,
-        Some(main.as_bytes().try_into()?),
-    )
+    let deadline = start + request.operation.budget();
+    let stop = signals.stop(deadline);
+    tokio::pin!(stop);
+    let bus = tokio::select! {
+        why = &mut stop => return Err(why.into()),
+        r = async {
+            // The train validates its handoff under the lease before its first GitHub call.
+            if !matches!(request.operation, Operation::TrainFront(_)) {
+                hgl_ai_gh::exec::check_auth(gh).await.map_err(lift)?;
+            }
+            Ok::<_, anyhow::Error>(Arc::new(Bus::connect(cfg).await?))
+        } => r?,
+    };
+    eprintln!("landing helper checking the landing lock for {repo} #{pr}");
+    hgl_ai_gh::lock::drain_on_exit(bus.clone(), TERM_GRACE / 2, async {
+        tokio::select! {
+            biased;
+            why = &mut stop => Err(why.into()),
+            result = execute(&ctx, cfg, s, gh, &bus, request.operation,
+                Some((main.as_bytes().try_into()?, deadline))) => result,
+        }
+    })
     .await
+    .map_err(lift)?
 }
 
 async fn execute(
@@ -210,12 +387,13 @@ async fn execute(
     gh: &GhCli,
     bus: &Bus,
     op: Operation,
-    main: Option<[u8; 40]>,
+    delegated: Option<([u8; 40], Instant)>,
 ) -> anyhow::Result<i32> {
     if let Operation::TrainFront(f) = &op {
-        let kind = hgl_ai_gh::train::land_front(gh, s, bus, f)
-            .await
-            .map_err(train_error)?;
+        let kind =
+            hgl_ai_gh::train::land_front(gh, s, bus, f, delegated.map(|(_, deadline)| deadline))
+                .await
+                .map_err(train_error)?;
         println!("#{}: front landing {}", f.pr, kind.word());
         return Ok(if kind.satisfied() {
             EXIT_OK
@@ -225,13 +403,25 @@ async fn execute(
     }
     let (g, mut o) = op.options().expect("ordinary landing options");
     o.builds = Some(gate_builds(cfg)?);
-    o.gate.pinned_main = main;
+    if let Some((main, deadline)) = delegated {
+        o.gate.pinned_main = Some(main);
+        o.gate.merge_until = Some(deadline);
+        o.interval = o.interval.min(MAX_HELPER_TIME);
+        o.lock_wait = g.lock_wait.unwrap_or(Duration::ZERO).min(MAX_HELPER_TIME);
+    }
     let result = match &op {
         Operation::Land(_) => land::land(gh, s, bus, &g.repo, g.pr, &g.head, &o).await,
         Operation::TrainFront(_) => unreachable!("handled above"),
         Operation::Once(_) => land::merge_once(gh, s, bus, &g.repo, g.pr, &g.head, &o).await,
     };
-    report(ctx, result.map_err(lift)?)
+    let mut landing = result.map_err(lift)?;
+    if delegated.is_some() {
+        landing.outcome.line = land::status_line(&landing.outcome.line);
+        for line in &mut landing.after {
+            *line = land::status_line(line);
+        }
+    }
+    report(ctx, landing)
 }
 
 #[cfg(test)]
@@ -309,6 +499,59 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn client_sends_term_and_reaps_child_after_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.current_dir(dir.path())
+            .args([
+                "-c",
+                "trap 'echo done > released; exit 0' TERM; while :; do sleep 0.1; done",
+            ])
+            .stdin(Stdio::piped())
+            .kill_on_drop(true);
+        let result = supervise_client(cmd, b"{}", Duration::from_secs(1)).await;
+        assert!(result.unwrap_err().is::<NotReady>());
+        assert!(
+            dir.path().join("released").is_file(),
+            "child finished TERM cleanup"
+        );
+    }
+
+    #[test]
+    fn stale_recovery_requires_a_dead_positive_local_pid() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        let holder = format!("fixture pid {pid} (land hgl-ai#7) id match");
+        assert!(dead_local_landing(&holder, "fixture", "match"));
+        assert!(!dead_local_landing(&holder, "fixture", "another"));
+        assert!(!dead_local_landing(&holder, "other", "match"));
+        assert!(!dead_local_landing(
+            holder.trim_end_matches(" id match"),
+            "fixture",
+            "match"
+        ));
+        for invalid in ["0", "-1", "4294967295", "garbage"] {
+            assert!(!dead_local_landing(
+                &format!("fixture pid {invalid} (land) id match"),
+                "fixture",
+                "match"
+            ));
+        }
+    }
+
+    #[test]
+    fn helper_status_is_bounded_redacted_and_single_line() {
+        let line = land::status_line(&format!(
+            "oops\n\x1b[2J token=private-marker {}",
+            "x".repeat(550)
+        ));
+        assert!(!line.contains("private-marker"));
+        assert!(!line.contains(char::is_control));
+        assert_eq!(line.len(), 512);
+    }
+
     #[test]
     fn delegated_train_front_pins_main_and_accepts_only_the_target() {
         let body = json!({"operation": {"TrainFront": {
@@ -377,7 +620,33 @@ mod tests {
                 MAIN
             ]
         );
+        let out = run(&["release-stale", "check", "json"]);
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "--config",
+                "/etc/hgl-ai/landing.toml",
+                "--json",
+                "gh",
+                "release-stale-local",
+                "--dry-run"
+            ]
+        );
+        let out = run(&["release-stale", "release", "text"]);
+        assert!(out.status.success());
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .ends_with("gh\nrelease-stale-local\n")
+        );
         for args in [
+            vec!["release-stale", "release", "--config"],
+            vec!["release-stale", "other", "text"],
+            vec!["release-stale", "check", "text", "other"],
             vec!["other", "7", HEAD, MAIN],
             vec!["hgl-ai", "--config", HEAD, MAIN],
             vec!["hgl-ai", "7", HEAD, "HEAD"],

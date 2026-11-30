@@ -320,6 +320,7 @@ pub struct Bus {
 mod connect;
 mod hosts;
 mod leases;
+pub use leases::LockSnapshot;
 mod notes;
 mod precheck;
 mod provision;

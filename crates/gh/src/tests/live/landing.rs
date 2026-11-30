@@ -471,6 +471,53 @@ async fn split_pr_gate_and_landing_use_the_registered_task() {
     }
 }
 
+#[tokio::test]
+async fn delegated_land_and_merge_once_poll_an_accepted_merge() {
+    let main = "0a".repeat(20);
+    let pending = r#"{"status":"pending","details":{"uuid":"u-1"}}"#;
+    let poll = "pulls/7/merge-async/u-1";
+    for full_landing in [true, false] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        authored_and_reviewed(&b).await;
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        s.pins.clear();
+        let gh = if full_landing {
+            landing_gh(|g| g)
+        } else {
+            merge_once_gh(|g| g)
+        };
+        put_first(&gh, FakeGh::default().on(poll, MERGED_ASYNC));
+        put_first(&gh, FakeGh::default().once(poll, pending));
+        put_first(&gh, FakeGh::default().once("merge-async --input", pending));
+        let o = land::LandOpts {
+            gate: crate::gate::Opts {
+                pinned_main: Some(main.as_bytes().try_into().unwrap()),
+                merge_until: Some(tokio::time::Instant::now() + Duration::from_secs(30)),
+                ..Default::default()
+            },
+            timeout: Duration::ZERO,
+            ..Default::default()
+        };
+        let landed = if full_landing {
+            land::land(&gh, &s, &b, "alpha", 7, HEAD, &o).await
+        } else {
+            land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o).await
+        }
+        .unwrap();
+        assert_eq!(gh.calls().iter().filter(|c| c.contains(poll)).count(), 2);
+        assert_eq!(posts(&gh, "merge-async"), 1);
+        assert_eq!(landed.outcome.merge_commit(), Some(MERGE));
+        let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap();
+        assert_eq!(
+            crate::progress::log_merges_of(&log.value, "alpha", 7),
+            [MERGE]
+        );
+        assert!(b.lock_get("lock.land.alpha").await.unwrap().is_none());
+    }
+}
+
 /// An accepted `merge-async` still pending at the deadline (#21): not refused, the landing
 /// record is kept and the lock released; a later run that finds the pull request merged
 /// finishes the landing.
@@ -3066,6 +3113,17 @@ async fn delegated_landing_finishes_its_own_branch_update() {
             assert_eq!(first.outcome.kind(), crate::gate::Kind::Updated);
             land::merge_once(&gh, &s, &bus(&h).await, repo, 7, &head, &opts).await
         } else {
+            let first = land::land(&gh, &s, &b, repo, 7, &head, &opts)
+                .await
+                .unwrap();
+            assert_eq!(
+                first.outcome.kind(),
+                crate::gate::Kind::Wait,
+                "{}",
+                first.outcome.line
+            );
+            assert!(first.outcome.line.contains("waiting for branch update"));
+            assert!(b.lock_get("lock.land.hgl-ai").await.unwrap().is_none());
             land::land(&gh, &s, &b, repo, 7, &head, &opts).await
         }
         .unwrap();
@@ -3102,4 +3160,190 @@ async fn delegated_landing_finishes_its_own_branch_update() {
             );
         }
     }
+}
+
+async fn delegated_build_rig() -> Option<(GateRig, Bus)> {
+    use hgl_ai_install::{
+        nats::{Auth, render_conf},
+        users::{Registry, Role},
+    };
+    let bin = on_path("nats-server")?;
+    let dir = tempfile::tempdir().unwrap();
+    let mut users = Registry::default();
+    let lander = users.issue("lander", Role::Seat, false).unwrap();
+    let builder = users.issue("builder", Role::Builder, false).unwrap();
+    let admin = users.issue("admin", Role::Admin, false).unwrap();
+    std::fs::create_dir(dir.path().join("store")).unwrap();
+    let conf = dir.path().join("nats.conf");
+    let rendered = render_conf(
+        "127.0.0.1",
+        0,
+        &dir.path().join("store"),
+        &Auth::Users(&users),
+    );
+    std::fs::write(&conf, rendered.replace("port: 0\n", "port: -1\n")).unwrap();
+    let child = Command::new(bin)
+        .arg("-c")
+        .arg(conf)
+        .arg("--ports_file_dir")
+        .arg(dir.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut h = Hub {
+        child,
+        _dir: dir,
+        url: String::new(),
+    };
+    h.url = hub_url(&h);
+    let connect = async |credential: &str| {
+        Bus::connect_with(&h.url, hgl_ai_bus::parse_credential(credential).unwrap())
+            .await
+            .unwrap()
+    };
+    let (admin, builder, lander) = (
+        connect(&admin).await,
+        connect(&builder).await,
+        connect(&lander).await,
+    );
+    admin.provision().await.unwrap();
+    Some((GateRig::with_hub(h, admin, Some(builder)).await, lander))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delegated_landing_returns_each_wait_and_merges_on_a_fresh_attempt() {
+    let Some((r, lander)) = Box::pin(delegated_build_rig()).await else {
+        return;
+    };
+    let repo = "hgl-ai";
+    let mut s = settings();
+    s.pins.clear();
+    let rules = s.gates.get_mut(repo).unwrap();
+    rules.verdicts = vec![r.name.into()];
+    rules.checks = vec!["lint".into()];
+    let (head, main) = (&r.head, &r.m1);
+    let rev = hgl_ai_build::store::recipe_put(&r.b, &GATE_RECIPE.replace("demo", repo), None)
+        .await
+        .unwrap()
+        .1;
+    let key = hgl_ai_proto::build::verdict_key(repo, 7, r.name, head, main, rev);
+    assert!(r.b.verdict_get(&key).await.unwrap().is_none());
+    let now = hgl_ai_proto::utc_now_stamp();
+    r.b.state_put(
+        state::KEY_PRS,
+        &format!("# read {now}\n{repo}\t7\t{head}\topen\tclean\t1\tpass\t{now}"),
+    )
+    .await
+    .unwrap();
+    let pr = tiered_pr(&s, head, main, &["tier-1"]).to_string();
+    let files = r#"{"ahead_by":0,"files":[{"filename":"docs/help.md","status":"modified","additions":1,"deletions":0}]}"#;
+    let approval =
+        serde_json::json!({"user":{"login":"hhenson"},"state":"APPROVED","commit_id":head,"id":12});
+    let gh = FakeGh::default()
+        .on("git/ref/heads/main", &serde_json::json!({"object":{"sha":main}}).to_string())
+        .on("pulls/7/files", &fixture("pr-files.json"))
+        .on("v3.diff", &fixture("pr.diff"))
+        .on("/events?per_page=100", "[]")
+        .on("issues/980", r#"{"number":980,"labels":[],"repository_url":"https://api.github.com/repos/hhenson/hgl-ai"}"#)
+        .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
+        .once("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"isResolved":false}]}}}}}"#)
+        .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#)
+        .on("compare/", files)
+        .once("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"in_progress","conclusion":null}]}"#)
+        .on("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
+        .on("/status?per_page", r#"{"statuses":[]}"#)
+        .on("reviews?per_page", "[]")
+        .on("-X POST repos/hhenson/hgl-ai/pulls/7/reviews", &approval.to_string())
+        .on("merge-async", MERGED_ASYNC);
+    let gh = BehindPr {
+        gh,
+        open: pr.clone(),
+        updated: pr,
+        merged: fixture("pr-merged.json").replace(HEAD, head),
+        lagged: false.into(),
+    };
+    let opts = land::LandOpts {
+        gate: crate::gate::Opts {
+            pinned_main: Some(main.as_bytes().try_into().unwrap()),
+            ..Default::default()
+        },
+        interval: Duration::from_secs(90),
+        timeout: Duration::from_secs(120),
+        notify: false,
+        comment: false,
+        ..Default::default()
+    };
+    let land = async || {
+        // Each controller retry starts a new helper with no in-memory build requests.
+        let opts = land::LandOpts {
+            builds: Some(std::sync::Arc::new(controller_builds())),
+            ..opts.clone()
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            Box::pin(land::land(&gh, &s, &lander, repo, 7, head, &opts)),
+        )
+        .await
+        .expect("no gate retry sleep")
+        .unwrap();
+        assert!(lander.lock_get("lock.land.hgl-ai").await.unwrap().is_none());
+        result
+    };
+    let table = land().await;
+    assert_eq!(table.outcome.kind(), crate::gate::Kind::Wait);
+    assert!(
+        table.outcome.line.contains("1 unresolved"),
+        "{}",
+        table.outcome.line
+    );
+    r.b.state_del(state::KEY_PRS).await.unwrap();
+    let blocked = land().await;
+    assert_eq!(blocked.outcome.kind(), crate::gate::Kind::Blocked);
+    assert!(blocked.outcome.line.contains("unresolved threads"));
+    assert!(r.b.build_keys("run.").await.unwrap().is_empty());
+    let building = land().await;
+    assert_eq!(building.outcome.kind(), crate::gate::Kind::Wait);
+    assert!(
+        building.outcome.line.contains("asked "),
+        "{}",
+        building.outcome.line
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if r.b
+                .verdict_get(&key)
+                .await
+                .unwrap()
+                .is_some_and(|entry| entry.value.starts_with(&format!("{head} {main} pass ")))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("builder wrote the passing verdict");
+    let checking = land().await;
+    assert_eq!(checking.outcome.kind(), crate::gate::Kind::Wait);
+    assert!(
+        checking.outcome.line.contains("lint"),
+        "{}",
+        checking.outcome.line
+    );
+    assert_eq!(posts(&gh.gh, "/reviews"), 0);
+    assert_eq!(posts(&gh.gh, "merge-async"), 0);
+    let merged = land().await;
+    assert_eq!(
+        merged.outcome.merge_commit(),
+        Some(MERGE),
+        "{}",
+        merged.outcome.line
+    );
+    let verdict = r.b.verdict_get(&key).await.unwrap().unwrap();
+    assert!(verdict.value.starts_with(&format!("{head} {main} pass ")));
+    assert_eq!(r.b.build_keys("run.").await.unwrap().len(), 1);
+    assert_eq!(posts(&gh.gh, "/reviews"), 1);
+    assert_eq!(posts(&gh.gh, "merge-async"), 1);
+    r.stop().await;
 }

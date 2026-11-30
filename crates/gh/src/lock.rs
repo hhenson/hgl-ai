@@ -27,6 +27,7 @@ use hgl_ai_bus::{Bus, BusError, Lease};
 use hgl_ai_proto::{check_state_key, land_lock_key};
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
+use tokio_util::task::TaskTracker;
 
 use crate::{Error, Result, Settings};
 
@@ -133,7 +134,36 @@ impl Shared {
 
 /// `<host> pid <pid> (<what>)`: who holds a lock, as a refused acquirer is told.
 pub fn holder(s: &Settings, what: &str) -> String {
-    format!("{} pid {} ({what})", s.host, std::process::id())
+    let holder = format!("{} pid {} ({what})", s.host, std::process::id());
+    match &s.landing_host_id {
+        Some(id) => format!("{holder} id {id}"),
+        None => holder,
+    }
+}
+
+tokio::task_local! {
+    static HELPER_LOCKS: (Arc<Bus>, TaskTracker);
+}
+
+/// Keep the helper runtime alive until every in-flight lease create and release has
+/// an answer, including locks dropped by a signal or deadline during a landing.
+pub async fn drain_on_exit<F: Future>(
+    bus: Arc<Bus>,
+    grace: Duration,
+    work: F,
+) -> Result<F::Output> {
+    let tasks = TaskTracker::new();
+    let result = HELPER_LOCKS.scope((bus, tasks.clone()), work).await;
+    tasks.close();
+    tokio::time::timeout(grace, tasks.wait())
+        .await
+        .map_err(|_| {
+            Error::LeaseLost(
+                "landing stopped; lease release unconfirmed, check the lease before retrying"
+                    .into(),
+            )
+        })?;
+    Ok(result)
 }
 
 impl LandLock {
@@ -289,22 +319,53 @@ impl LandLock {
     ) -> Result<LandLock> {
         let start = Instant::now();
         let mut told = false;
-        let lease = loop {
-            match bus.lock_acquire(name, holder).await {
-                Ok(l) => break l,
+        loop {
+            // An interrupted create may already be committed. Let this one attempt
+            // finish and construct its guard even if the waiter drops the handle.
+            let scope = HELPER_LOCKS
+                .try_with(Clone::clone)
+                .ok()
+                .filter(|(scoped, _)| std::ptr::eq(scoped.as_ref(), bus));
+            let attempt = if let Some((bus, tasks)) = scope {
+                let (name, holder) = (name.to_owned(), holder.to_owned());
+                tasks
+                    .clone()
+                    .spawn(async move {
+                        Self::try_lease(&bus, &name, &holder, refresh, Some(&tasks)).await
+                    })
+                    .await
+                    .expect("landing lease worker")
+            } else {
+                Self::try_lease(bus, name, holder, refresh, None).await
+            };
+            match attempt {
+                Ok(lock) => return Ok(lock),
                 Err(e @ BusError::Held { .. }) => {
                     if start.elapsed() + POLL > wait {
                         return Err(Error::Locked(format!("{e} (waited {wait:?})")));
                     }
                     if !told {
-                        eprintln!("{e}; waiting up to {wait:?}");
+                        eprintln!(
+                            "{}; waiting up to {wait:?}",
+                            crate::land::status_line(&e.to_string())
+                        );
                         told = true;
                     }
                     tokio::time::sleep(POLL).await;
                 }
                 Err(e) => return Err(e.into()),
             }
-        };
+        }
+    }
+
+    async fn try_lease(
+        bus: &Bus,
+        name: &str,
+        holder: &str,
+        refresh: Duration,
+        tasks: Option<&TaskTracker>,
+    ) -> hgl_ai_bus::Result<Self> {
+        let lease = bus.lock_acquire(name, holder).await?;
         let generation = lease.revision();
         let identity = lease.identity();
         let shared = Arc::new(Shared {
@@ -312,7 +373,11 @@ impl LandLock {
             lost: AtomicBool::new(false),
         });
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(keep(shared.clone(), refresh, stopped));
+        let worker = keep(shared.clone(), refresh, stopped);
+        let task = match tasks {
+            Some(tasks) => tasks.spawn(worker),
+            None => tokio::spawn(worker),
+        };
         Ok(LandLock {
             name: name.to_string(),
             shared,
@@ -445,7 +510,7 @@ async fn keep(shared: Arc<Shared>, every: Duration, mut stopped: oneshot::Receiv
                     eprintln!("warning: the landing lease is no longer ours; the landing stops before its next step");
                     lost = true;
                 }
-                Err(e) => eprintln!("warning: refreshing the landing lease: {e}; trying again"),
+                Err(e) => eprintln!("warning: refreshing the landing lease: {}; trying again", crate::land::status_line(&e.to_string())),
             },
         }
     }
@@ -459,7 +524,10 @@ async fn keep(shared: Arc<Shared>, every: Duration, mut stopped: oneshot::Receiv
     match lease.release().await {
         Ok(true) => {}
         Ok(false) => eprintln!("warning: {name} was no longer ours at release"),
-        Err(e) => eprintln!("warning: releasing {name}: {e}; it expires on its own"),
+        Err(e) => eprintln!(
+            "warning: releasing {name}: {}; it expires on its own",
+            crate::land::status_line(&e.to_string())
+        ),
     }
 }
 

@@ -1,5 +1,18 @@
 use super::*;
 
+/// The observed generation of a lease. Recovery can only delete that revision.
+pub struct LockSnapshot(Lease);
+
+impl LockSnapshot {
+    pub fn holder(&self) -> &str {
+        &self.0.record.holder
+    }
+
+    pub async fn release_unchanged(self) -> Result<bool> {
+        self.0.release_revision(false).await
+    }
+}
+
 impl Bus {
     /// Take the lease `name` for `holder` if nobody holds it (create-if-absent: of
     /// concurrent callers on any host, one wins). Fails with [`BusError::Held`], naming
@@ -125,6 +138,27 @@ impl Bus {
                 token: String::new(),
             })
         }))
+    }
+
+    /// Inspect a lease for recovery. Its revision and bucket identity fence the delete.
+    pub async fn lock_snapshot(&self, name: &str) -> Result<Option<LockSnapshot>> {
+        check_kv_key(name)?;
+        let store = self.store(&self.locks, KV_LOCKS).await?;
+        let identity = stream_identity(store, &self.url).await?;
+        let Some(entry) = live_entry(store, name).await? else {
+            return Ok(None);
+        };
+        let record = serde_json::from_slice(&entry.value)
+            .map_err(|_| BusError::Nats("unreadable lease record".into()))?;
+        Ok(Some(LockSnapshot(Lease {
+            store: store.clone(),
+            url: self.url.clone(),
+            name: name.to_owned(),
+            record,
+            value: entry.value,
+            revision: entry.revision,
+            identity: same_identity(store, &self.url, name, identity).await?,
+        })))
     }
 
     /// The end of `task` for `seat` recorded in `HGL_ENDED`, if any (within the bucket's
@@ -316,6 +350,10 @@ impl Lease {
     /// [`Lease::refresh`], it takes the later revision of a write of ours whose answer it
     /// never saw, once.
     pub async fn release(self) -> Result<bool> {
+        self.release_revision(true).await
+    }
+
+    async fn release_revision(self, adopt_refresh: bool) -> Result<bool> {
         if stream_identity(&self.store, &self.url).await? != self.identity {
             return Ok(false);
         }
@@ -328,7 +366,11 @@ impl Lease {
                 .await
             {
                 Ok(()) => return Ok(true),
-                Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision && !adopted => {
+                Err(e)
+                    if e.kind() == kv::UpdateErrorKind::WrongLastRevision
+                        && adopt_refresh
+                        && !adopted =>
+                {
                     match self.own_later_revision().await? {
                         Some(r) => revision = r,
                         None => return Ok(false),

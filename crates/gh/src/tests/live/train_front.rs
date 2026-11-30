@@ -183,14 +183,14 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
         .await
         .unwrap();
     assert!(matches!(
-        train::land_front(&plan, &s, &owner, &target).await,
+        train::land_front(&plan, &s, &owner, &target, None).await,
         Err(Error::Locked(_))
     ));
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     lock.release().await;
     let untouched = FakeGh::default();
     assert_eq!(
-        train::land_front(&untouched, &s, &owner, &target)
+        train::land_front(&untouched, &s, &owner, &target, None)
             .await
             .unwrap(),
         GateKind::Wait
@@ -214,7 +214,7 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
         ),
     ] {
         assert_eq!(
-            train::land_front(&gh, &s, &owner, &target).await.unwrap(),
+            train::land_front(&gh, &s, &owner, &target, None).await.unwrap(),
             GateKind::Blocked
         );
         assert_eq!(posts(&gh, "merge-async"), 0);
@@ -238,7 +238,7 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
         let mut outside_target = target.clone();
         outside_target.main = outside;
         assert_eq!(
-            train::land_front(&moved, &s, &owner, &outside_target)
+            train::land_front(&moved, &s, &owner, &outside_target, None)
                 .await
                 .unwrap(),
             GateKind::Blocked
@@ -252,7 +252,9 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
         &open,
     );
     assert_eq!(
-        train::land_front(&sent, &s, &owner, &target).await.unwrap(),
+        train::land_front(&sent, &s, &owner, &target, None)
+            .await
+            .unwrap(),
         GateKind::Wait
     );
     assert_eq!(posts(&sent, "merge-async"), 1);
@@ -270,7 +272,7 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
     let retry = pass(&resumed, false).await.front.unwrap();
     store::put_latest(&b, "test.fault.step", "1").await.unwrap();
     assert_eq!(
-        train::land_front(&resumed, &s, &owner, &retry)
+        train::land_front(&resumed, &s, &owner, &retry, None)
             .await
             .unwrap(),
         GateKind::Partial
@@ -280,7 +282,7 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
     store::put_latest(&b, "test.fault.train-advance", "1")
         .await
         .unwrap();
-    let error = train::land_front(&resumed, &s, &owner, &retry)
+    let error = train::land_front(&resumed, &s, &owner, &retry, None)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("injected train-advance failure"));
@@ -288,7 +290,7 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
     assert!(!crate::intent::record_exists(&b, "alpha", 7).await.unwrap());
     let logged = pass(&resumed, false).await.front.unwrap();
     assert_eq!(
-        train::land_front(&resumed, &s, &owner, &logged)
+        train::land_front(&resumed, &s, &owner, &logged, None)
             .await
             .unwrap(),
         GateKind::AlreadyMerged
@@ -376,7 +378,7 @@ async fn front_polls_queued_merges_and_retires_the_intent() {
         };
         let gh = github(gh, readback);
         let result = crate::merge::POLL_TICKS
-            .scope((0..1).into(), train::land_front(&gh, &s, &b, &target))
+            .scope((0..1).into(), train::land_front(&gh, &s, &b, &target, None))
             .await
             .unwrap();
         assert_eq!(gh.calls().iter().filter(|c| c.ends_with(poll)).count(), 1);
@@ -402,7 +404,9 @@ async fn unreadable_train_releases_the_landing_lock() {
             .unwrap();
     store::put_latest(&b, "train.alpha", "{").await.unwrap();
     let gh = FakeGh::default();
-    let err = train::land_front(&gh, &s, &b, &target).await.unwrap_err();
+    let err = train::land_front(&gh, &s, &b, &target, None)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("unreadable train state"));
     assert!(b.lock_get("lock.land.alpha").await.unwrap().is_none());
     assert!(gh.calls().is_empty());

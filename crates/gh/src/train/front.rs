@@ -7,7 +7,7 @@ use crate::gate::{self, Kind, Pr};
 use crate::intent::Lander;
 use crate::land::{self, LandOpts};
 use crate::landing::{self, Found, Put, Verdict};
-use crate::lock::LandLock;
+use crate::lock::{LandLock, holder};
 use crate::{Result, Settings, invalid};
 use hgl_ai_bus::Bus;
 use serde::{Deserialize, Serialize};
@@ -115,7 +115,13 @@ pub(crate) async fn can_land_open<G: Gh>(
 
 /// Execute in the landing user's configuration. Acquire the repository lock before
 /// checking the handoff, and pass that very lock to the normal fenced landing.
-pub async fn land_front<G: Gh>(gh: &G, s: &Settings, bus: &Bus, front: &Front) -> Result<Kind> {
+pub async fn land_front<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    front: &Front,
+    merge_until: Option<tokio::time::Instant>,
+) -> Result<Kind> {
     let repo = &front.repo;
     if !s.train_allowed(repo) || front.pr == 0 {
         return Err(invalid("train landing is not allowed"));
@@ -123,8 +129,8 @@ pub async fn land_front<G: Gh>(gh: &G, s: &Settings, bus: &Bus, front: &Front) -
     for sha in [&front.main, &front.head] {
         hgl_ai_proto::check_head(sha).map_err(|_| invalid("invalid train landing commit"))?;
     }
-    let merge_until = tokio::time::Instant::now() + crate::merge::POLL_LIMIT;
-    let lock = LandLock::acquire(bus, repo, "train land", Duration::ZERO).await?;
+    let who = holder(s, &format!("train land {repo}#{}", front.pr));
+    let lock = LandLock::acquire(bus, repo, &who, Duration::ZERO).await?;
     let snapshot = match read(bus, repo).await {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -139,13 +145,13 @@ pub async fn land_front<G: Gh>(gh: &G, s: &Settings, bus: &Bus, front: &Front) -
     let opts = LandOpts {
         gate: gate::Opts {
             pinned_main: Some(front.main.as_bytes().try_into().expect("validated SHA")),
-            merge_until: Some(merge_until),
+            merge_until,
             no_update: true,
             by: Lander::Coordinator,
             ..Default::default()
         },
-        // Return WAIT to the train after one gate attempt. An accepted PUT has its own poll deadline.
-        timeout: Duration::ZERO,
+        // The pinned gate returns its first deferral. Direct calls use the normal merge poll limit.
+        timeout: crate::merge::POLL_LIMIT,
         what: Some(format!("pull request #{}", car.pr)),
         ..Default::default()
     };
@@ -172,7 +178,7 @@ pub async fn land_front<G: Gh>(gh: &G, s: &Settings, bus: &Bus, front: &Front) -
     // revision before removing it. A restart in this gap gets Confirmed/Logged.
     #[cfg(test)]
     crate::progress::fault(bus, "train-advance").await?;
-    let lock = LandLock::acquire(bus, repo, "train landed", Duration::ZERO).await?;
+    let lock = LandLock::acquire(bus, repo, &who, Duration::ZERO).await?;
     let result = async {
         let mut snapshot = read(bus, repo).await?;
         if front.car(&snapshot).is_none() {

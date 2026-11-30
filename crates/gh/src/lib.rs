@@ -156,6 +156,8 @@ impl GateRules {
 pub struct Settings {
     /// This host's label: it names the holder of a landing lock.
     pub host: String,
+    /// Local installation identity recorded by landing commands for stale recovery.
+    pub landing_host_id: Option<String>,
     pub owner: String,
     pub(crate) receipt_carry_url: String,
     clone_url: String,
@@ -247,6 +249,7 @@ impl Settings {
         }
         Ok(Settings {
             host: cfg.host.clone(),
+            landing_host_id: None,
             owner: g.owner.clone(),
             receipt_carry_url: g.clone_url_for(gate::RECEIPT_CARRY_REPO),
             clone_url: g.clone_url.clone(),
