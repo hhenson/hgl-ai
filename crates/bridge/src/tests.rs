@@ -267,6 +267,14 @@ esac"#,
         watch::Sender<RunState>,
         tokio::task::JoinHandle<crate::Result<()>>,
     ) {
+        let bridge = self.bridge(cfg, self.bus.clone());
+        let (tx, rx) = watch::channel(RunState::Serving);
+        let only: Vec<Seat> = only.iter().map(|s| seat(s)).collect();
+        let h = tokio::spawn(async move { bridge.run(&only, rx).await });
+        (tx, h)
+    }
+
+    fn bridge<B: crate::BusApi>(&self, cfg: &Config, bus: B) -> Arc<Bridge<B>> {
         let trees = Trees::with(
             Layout::new(cfg.paths.work_root.clone()).unwrap(),
             &cfg.host,
@@ -278,17 +286,7 @@ esac"#,
             title: self.title.clone(),
             disk: self.disk.clone(),
         };
-        let bridge = Bridge::new(
-            cfg.clone(),
-            self.bus.clone(),
-            trees,
-            deps,
-            self.opts.clone(),
-        );
-        let (tx, rx) = watch::channel(RunState::Serving);
-        let only: Vec<Seat> = only.iter().map(|s| seat(s)).collect();
-        let h = tokio::spawn(async move { bridge.run(&only, rx).await });
-        (tx, h)
+        Bridge::new(cfg.clone(), bus, trees, deps, self.opts.clone())
     }
 }
 
