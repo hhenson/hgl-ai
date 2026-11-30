@@ -271,3 +271,236 @@ async fn late_verdict_after_return_to_the_same_builder_cannot_judge_or_skip_the_
     assert_eq!(bus.state_get(&key).await.unwrap().unwrap().value, pass);
     assert_eq!(bus.verdict_get(&key).await.unwrap().unwrap().value, pass);
 }
+
+#[tokio::test]
+async fn remote_run_drains_displaced_receipts_before_judging_the_current_delivery() {
+    use hgl_ai_proto::build::run_key;
+    use std::{process::Stdio, time::Duration};
+
+    for expired in [true, false] {
+        let (hub, bus, fixture) = setup("run-displaced").await;
+        store::recipe_put(
+            &bus,
+            "repo='demo'\n[[step]]\nname='check'\nrun='exit 0'\n",
+            None,
+        )
+        .await
+        .unwrap();
+        let old = builder("lab1");
+        let spare = builder("spare");
+        bus.builder_put(&old).await.unwrap();
+        let run = hub
+            .cmd(&[
+                "--json",
+                "build",
+                "run",
+                "demo",
+                "--platform",
+                platform(),
+                "--head",
+                &fixture.head,
+                "--timeout",
+                "15s",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (request, _) = bus
+            .next_build_reply(&old.inbox, 0, Duration::from_secs(10))
+            .await
+            .unwrap()
+            .unwrap();
+        let job: BuildJob = serde_json::from_str(&request.note.body).unwrap();
+        bus.builder_del(&old.label).await.unwrap();
+        handoff(&bus, &job, request.seq, &old.label, Some(&spare.label)).await;
+        let second = deliver(&bus, &job, &spare).await;
+        handoff(&bus, &job, second, &spare.label, Some(&old.label)).await;
+        let third = deliver(&bus, &job, &old).await;
+        handoff(
+            &bus,
+            &job,
+            third,
+            &old.label,
+            (!expired).then_some(spare.label.as_str()),
+        )
+        .await;
+        bus.build_del(&run_key(&job.id)).await.unwrap();
+
+        // No builders are registered. These three replies arrive together and
+        // precede the current result on the same reply address.
+        for (lane, seq) in [(&old, request.seq), (&spare, second), (&old, third)] {
+            let mut s = request::queued(&job, lane);
+            s.status = BuildStatus::Pass;
+            store::publish_receipt(
+                &bus,
+                &lane.inbox,
+                &job.reply_to,
+                &s,
+                job.issue,
+                Some(Delivery(seq)),
+            )
+            .await
+            .unwrap();
+        }
+        let (lane, generation, status) = if expired {
+            (&old, Expired(third), BuildStatus::NotRun)
+        } else {
+            (
+                &spare,
+                Delivery(deliver(&bus, &job, &spare).await),
+                BuildStatus::Fail,
+            )
+        };
+        let mut s = request::queued(&job, lane);
+        s.status = status;
+        store::publish_receipt(
+            &bus,
+            &lane.inbox,
+            &job.reply_to,
+            &s,
+            job.issue,
+            Some(generation),
+        )
+        .await
+        .unwrap();
+        let out = run.wait_with_output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(status.exit_code()),
+            "{}",
+            text(&out)
+        );
+        let result: Summary = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!((result.status, result.host), (status, lane.label.clone()));
+    }
+}
+
+#[tokio::test]
+async fn builder_commits_final_run_before_publishing_reply_or_notify() {
+    use super::Proc;
+    use std::{process::Stdio, time::Duration};
+    let (hub, bus, mut job) = setup("commit-before-receipt").await;
+    let notify = Seat::new("w5").unwrap();
+    job.notify = Some(notify.clone());
+    let lane = builder("lab1");
+    let mut s = request::queued(&job, &lane);
+    s.status = BuildStatus::Running;
+    store::run_put(&bus, &s).await.unwrap();
+
+    // Resume a locally completed delivery. Reject writes in the run bucket
+    // while keeping reads of the run, the handoff journal and receipt publishes available.
+    let dir = hub.dir.0.join("work/builder/logs/lab1").join(&job.id);
+    s.status = BuildStatus::Pass;
+    store::write_final(&dir, &s).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    let cfg = Config::load(&hub.config).unwrap();
+    let token = std::fs::read_to_string(&cfg.hub.token_file).unwrap();
+    let client = async_nats::ConnectOptions::with_token(token.trim().into())
+        .connect(&cfg.hub.url)
+        .await
+        .unwrap();
+    let js = async_nats::jetstream::new(client);
+    let stream = js.get_stream("KV_HGL_BUILD").await.unwrap();
+    let normal = stream.cached_info().config.clone();
+    let mut limited = normal.clone();
+    limited.max_message_size = 64;
+    js.update_stream(&limited).await.unwrap();
+    let seq = deliver(&bus, &job, &lane).await;
+    let log = hub.dir.0.join("builder.log");
+    let start_builder = || {
+        Proc(
+            hub.cmd(&["builder", "run"])
+                .env("HGL_AI_LOG", "warn")
+                .stdout(Stdio::null())
+                .stderr(
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&log)
+                        .unwrap(),
+                )
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut builder = start_builder();
+    let failure = format!("writing run {}:", job.id);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while std::fs::read_to_string(&log)
+            .unwrap()
+            .matches(&failure)
+            .count()
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("builder tried the final run write twice");
+    let recipients = [job.reply_to.clone(), notify];
+    assert_eq!(
+        store::run_get(&bus, &job.id).await.unwrap().unwrap().status,
+        BuildStatus::Running
+    );
+    assert!(
+        bus.read_notes(&recipients, seq, 10, Duration::ZERO)
+            .await
+            .unwrap()
+            .is_empty(),
+        "receipt published before final run commit"
+    );
+
+    // Stop between the local final and hub commit. JetStream redelivers the
+    // same sequence to a fresh builder, which resumes the saved result.
+    // SAFETY: the PID belongs to this test's live builder child.
+    assert_eq!(
+        unsafe { libc::kill(builder.0.id() as i32, libc::SIGTERM) },
+        0
+    );
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(status) = builder.0.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("builder stopped");
+    js.update_stream(&normal).await.unwrap();
+    let _restarted = start_builder();
+    for seat in &recipients {
+        let (reply, msg_id) = bus
+            .next_build_reply(seat, seq, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .expect("committed receipt");
+        assert_eq!(msg_id, Some(format!("build-receipt-{seq}-{seat}")));
+        assert_eq!(
+            store::parse_receipt(&reply.note, &job.id).unwrap().status,
+            BuildStatus::Pass
+        );
+        assert_eq!(
+            store::run_get(&bus, &job.id).await.unwrap().unwrap().status,
+            BuildStatus::Pass
+        );
+    }
+    let revisions = bus
+        .build_history(&hgl_ai_proto::build::run_key(&job.id))
+        .await
+        .unwrap();
+    let statuses: Vec<_> = revisions
+        .iter()
+        .map(|e| serde_json::from_slice::<Summary>(&e.value).unwrap().status)
+        .collect();
+    assert_eq!(statuses, [BuildStatus::Running, BuildStatus::Pass]);
+    assert_eq!(
+        bus.read_notes(&recipients, seq, 10, Duration::ZERO)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}

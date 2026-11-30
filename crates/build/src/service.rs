@@ -1251,12 +1251,14 @@ fn claim(lane: &Lane, job: &BuildJob, required_delivery: Option<u64>) -> Result<
     }
 }
 
-/// Worth trying again: the hub did not answer, not a refusal or a malformed value.
+/// The hub may recover or the competing writer may finish before the next attempt.
 fn transient(e: &store::StoreError) -> bool {
     matches!(
         e,
         store::StoreError::Bus(
-            hgl_ai_bus::BusError::Unreachable { .. } | hgl_ai_bus::BusError::Nats(_)
+            hgl_ai_bus::BusError::Unreachable { .. }
+                | hgl_ai_bus::BusError::Nats(_)
+                | hgl_ai_bus::BusError::Conflict { .. }
         )
     )
 }
@@ -1280,8 +1282,7 @@ async fn finish(
     let mut run_kept = false;
     // A hub user that may not write verdicts does not try (the run says why).
     let mut verdict_kept = job.verdict.is_none() || !verdicts;
-    let mut to = vec![job.reply_to.clone()];
-    to.extend(job.notify.clone());
+    let mut to = Vec::new();
     let mut pause = Duration::from_secs(1);
     loop {
         // The verdict before the final run: a requester that sees the run ended finds its
@@ -1307,13 +1308,18 @@ async fn finish(
         }
         if !run_kept && verdict_kept {
             match store::run_put_claimed(bus, s, job, seq).await {
-                Ok(true) => run_kept = true,
+                Ok(true) => {
+                    // Release the reply and notification only after the final run CAS.
+                    run_kept = true;
+                    to.push(job.reply_to.clone());
+                    to.extend(job.notify.clone());
+                }
                 Ok(false) => return false,
                 Err(e) if transient(&e) => tracing::warn!("writing run {}: {e}; retrying", s.id),
                 // A refusal or a malformed value stays so: not retried.
                 Err(e) => {
-                    tracing::warn!("writing run {}: {e}; not retried", s.id);
-                    run_kept = true;
+                    tracing::warn!("writing run {}: {e}; leaving delivery unacknowledged", s.id);
+                    return false;
                 }
             }
         }
@@ -1344,7 +1350,7 @@ async fn finish(
             }
         }
         to = left;
-        if run_kept && verdict_kept && to.is_empty() {
+        if run_kept && to.is_empty() {
             prune_logs(&lane.logs, LOGS_KEPT);
             return true;
         }

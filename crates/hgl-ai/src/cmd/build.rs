@@ -881,6 +881,7 @@ async fn wait_remote(
     let reply = reply_seat(id)?;
     let deadline = timeout.map(|t| Instant::now() + t);
     let mut gone = 0;
+    let mut last_generation = 0;
     let mut seen = 0;
     loop {
         let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
@@ -891,6 +892,7 @@ async fn wait_remote(
         // Only the builder's receipt of this build counts; another note on the address
         // (a stray or a forged one) is passed over once, the hub's copy standing in.
         let received = bus.next_build_reply(&reply, seen, step).await?;
+        let quiet_poll = received.is_none();
         let moved = hgl_ai_build::request::movement(bus, id).await?;
         if let Some((reply, msg_id)) = received {
             seen = reply.seq;
@@ -916,13 +918,27 @@ async fn wait_remote(
         {
             return Ok(Some(s));
         }
-        if let Some(l) = builder {
-            let label = moved.as_ref().and_then(|m| m.to.as_deref()).unwrap_or(l);
+        if quiet_poll && let Some(original) = builder {
+            let (generation, label) = match &moved {
+                None => (0, original),
+                Some(m) => {
+                    // Terminal expiry has no builder to monitor. Its retained receipt
+                    // may still be the only result after the run summary is trimmed.
+                    let Some(label) = m.to.as_deref() else {
+                        continue;
+                    };
+                    (m.through, label)
+                }
+            };
+            if generation != last_generation {
+                gone = 0;
+                last_generation = generation;
+            }
             let live = bus.builders().await?.iter().any(|b| b.label == label);
             gone = if live { 0 } else { gone + 1 };
             if gone >= 3 {
                 bail!(
-                    "builder {l} went away; the job waits in its inbox (`hgl-ai build status {id}`)"
+                    "builder {label} went away; the job waits in its inbox (`hgl-ai build status {id}`)"
                 );
             }
         }

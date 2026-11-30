@@ -714,9 +714,12 @@ Each interrupted build is reissued with its original id, head and base to anothe
 builder of its platform, or receives a final `not-run` summary. Durable build
 handoffs fence old deliveries. The coordinator changes the run revision and
 records its destination together before publishing the replacement request.
+The builder commits the final run before sending receipts to the requester and
+notification seat. A failed commit leaves the saved result available for retry.
 After handoff, waiters check the builder and the build-note sequence in the
 receipt’s JetStream message ID. Expiry without a replacement publishes a distinct
-terminal receipt for the retired sequence. On a sleep-capable builder, status
+terminal receipt for the retired sequence. Only empty polls count toward the
+missing-builder limit, and each handoff starts a fresh count. On a sleep-capable builder, status
 reads the hub’s committed summary while local logs remain available.
 A gate verdict carries the stream sequence of its build request. After handoff,
 the gate and builder accept a verdict only from the destination with a sequence

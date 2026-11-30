@@ -162,7 +162,9 @@ pub async fn run_put_claimed(
     let key = run_key(&s.id);
     let value = serde_json::to_vec(&bounded(s))
         .map_err(|_| StoreError::Other("encoding build summary".into()))?;
-    for _ in 0..16 {
+    let mut attempts_left = 16;
+    loop {
+        attempts_left -= 1;
         let revision = bus.build_revision(&key).await?;
         if !crate::request::owns_delivery(bus, job, &s.host, seq).await? {
             return Ok(false);
@@ -174,11 +176,10 @@ pub async fn run_put_claimed(
                 }
                 return Ok(true);
             }
-            Err(BusError::Conflict { .. }) => continue,
+            Err(BusError::Conflict { .. }) if attempts_left > 0 => continue,
             Err(e) => return Err(e.into()),
         }
     }
-    Err(StoreError::Other("build summary changed repeatedly".into()))
 }
 
 /// A displaced builder may have had a verdict CAS outstanding at handoff.
