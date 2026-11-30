@@ -432,14 +432,10 @@ fn the_process_group_reaches_an_orphan() {
 }
 
 fn zombie(pid: i32) -> bool {
-    Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
-        .is_ok_and(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .trim_start()
-                .starts_with('Z')
-        })
+    u32::try_from(pid)
+        .ok()
+        .and_then(hgl_ai_cap::procs::get)
+        .is_some_and(|p| p.zombie)
 }
 
 /// A turn's slice holds the turn's limit for the caps run inside it (Carbon's probe of

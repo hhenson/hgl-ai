@@ -110,8 +110,13 @@ struct InstallArgs {
     /// The console's listen address (default 127.0.0.1:8443, behind a TLS proxy).
     #[arg(long, value_name = "ADDR:PORT")]
     console_listen: Option<String>,
-    /// Who may sign in to the console: a GitHub login or an Apple email (repeatable).
-    #[arg(long = "console-user", value_name = "NAME", requires = "console_url")]
+    /// A console user: EMAIL=HANDLE, or a bare EMAIL with no handle yet (repeatable;
+    /// needs --console-url).
+    #[arg(
+        long = "console-user",
+        value_name = "EMAIL=HANDLE",
+        requires = "console_url"
+    )]
     console_users: Vec<String>,
     /// Enable lingering (`loginctl enable-linger`) so services survive logout.
     #[arg(long)]

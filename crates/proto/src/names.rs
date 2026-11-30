@@ -3,6 +3,10 @@ pub const NOTE_VERSION: u32 = 1;
 
 pub const STREAM_NOTES: &str = "HGL_NOTES";
 
+/// Coordinator routing decisions.
+pub const STREAM_ROUTING: &str = "HGL_ROUTING";
+pub const ROUTING_PREFIX: &str = "hgl.routing.event";
+
 pub const SUBJECT_PREFIX: &str = "hgl.notes";
 
 pub const KV_STATE: &str = "HGL_STATE";

@@ -268,7 +268,12 @@ async fn jetstream_of(cfg: &Config) -> Result<async_nats::jetstream::Context, St
 }
 
 /// Every stream `doctor` looks for, and every bucket.
-const STREAMS: [&str; 3] = [STREAM_NOTES, STREAM_OWNER, STREAM_USAGE];
+const STREAMS: [&str; 4] = [
+    STREAM_NOTES,
+    STREAM_OWNER,
+    STREAM_USAGE,
+    hgl_ai_proto::STREAM_ROUTING,
+];
 const BUCKETS: [&str; 17] = [
     KV_STATE,
     KV_HOSTS,
@@ -323,6 +328,42 @@ pub struct Boundary {
     pub accounts: bool,
     /// The routes by which a write reached `HGL_CANARY`: `directly`, `by the reply route`.
     pub wrote: Vec<&'static str>,
+}
+
+const DIRECT_ROUTE: &str = "directly";
+const REPLY_ROUTE: &str = "by the reply route";
+
+/// JetStream can store a canary after its first lookup. Keep any positive observation
+/// and give the other route the remaining read rounds.
+async fn read_boundary(
+    accounts: bool,
+    tries: &[(&'static str, String, Result<(), String>)],
+    read: impl AsyncFn(&str) -> Result<bool, String>,
+) -> Result<Boundary, String> {
+    let mut reads: Vec<_> = tries
+        .iter()
+        .map(|(route, ..)| (*route, Ok(false)))
+        .collect();
+    for round in 0..5 {
+        for ((_, key, sent), (_, result)) in tries.iter().zip(&mut reads) {
+            if *result == Ok(true) {
+                continue;
+            }
+            *result = match sent {
+                Err(e) => Err(format!("publishing: {e}")),
+                Ok(()) => read(key).await,
+            };
+        }
+        if round == 4
+            || [DIRECT_ROUTE, REPLY_ROUTE]
+                .into_iter()
+                .all(|route| reads.contains(&(route, Ok(true))))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    breach(accounts, reads)
 }
 
 /// What the probe read back: each try's route and whether its key is there. A write seen
@@ -493,7 +534,7 @@ impl Hub for BusHub {
     }
 
     /// Three writes at keys of this run's own, `doctor.<random>.<route>`, which no role may
-    /// make, then each read back (for up to a second; the first seen ends the wait):
+    /// make, then read back in up to five rounds, stopping once both routes are seen:
     /// - directly, on `$KV.HGL_CANARY.<k>` and on its name under the hub API prefix;
     /// - by the reply route: a lookup every role may make, `STREAM.MSG.GET` of a key that
     ///   is not there, with the key as its reply subject, which one account lets JetStream
@@ -535,7 +576,7 @@ impl Hub for BusHub {
                 .publish(local(&k, under), "hgl-ai doctor".into())
                 .await
                 .map_err(|e| e.to_string());
-            tries.push(("directly", k, sent));
+            tries.push((DIRECT_ROUTE, k, sent));
         }
         let k = format!("doctor.{tag}.reply");
         let body = format!(r#"{{"last_by_subj":"$KV.{KV_CANARY}.doctor.{tag}.none"}}"#);
@@ -548,40 +589,22 @@ impl Hub for BusHub {
             )
             .await
             .map_err(|e| e.to_string());
-        tries.push(("by the reply route", k, sent));
+        tries.push((REPLY_ROUTE, k, sent));
         let _ = c.client.flush().await;
 
         let canary =
             c.js.get_key_value(KV_CANARY)
                 .await
                 .map_err(|e| format!("no bucket {KV_CANARY}: {e}"));
-        let read = |k: String| {
-            let canary = canary.clone();
-            async move {
-                let store = canary?;
-                store
-                    .entry(k.as_str())
-                    .await
-                    .map(|e| e.is_some())
-                    .map_err(|e| format!("reading {KV_CANARY}: {e}"))
-            }
+        let read = async |key: &str| {
+            let store = canary.as_ref().map_err(Clone::clone)?;
+            store
+                .entry(key)
+                .await
+                .map(|e| e.is_some())
+                .map_err(|e| format!("reading {KV_CANARY}: {e}"))
         };
-        let mut reads = Vec::new();
-        for round in 0..5 {
-            reads.clear();
-            for (route, k, sent) in &tries {
-                let r = match sent {
-                    Err(e) => Err(format!("publishing: {e}")),
-                    Ok(()) => read(k.clone()).await,
-                };
-                reads.push((*route, r));
-            }
-            if round == 4 || reads.iter().any(|(_, r)| r == &Ok(true)) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        breach(c.accounts, reads).map(Some)
+        read_boundary(c.accounts, &tries, read).await.map(Some)
     }
 
     async fn hosts(&self, cfg: &Config) -> Result<Vec<HostRecord>, String> {
@@ -715,6 +738,34 @@ pub(crate) mod fake {
 mod breaches {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_does_not_end_the_wait_for_a_late_direct_write() {
+        let tries = [
+            (DIRECT_ROUTE, "direct".into(), Ok(())),
+            (DIRECT_ROUTE, "direct-api".into(), Ok(())),
+            (REPLY_ROUTE, "reply".into(), Ok(())),
+        ];
+        let direct_reads = std::cell::Cell::new(0);
+        let reply_reads = std::cell::Cell::new(0);
+        let boundary = read_boundary(false, &tries, async |key: &str| match key {
+            "direct" => {
+                direct_reads.set(direct_reads.get() + 1);
+                Ok(direct_reads.get() == 5)
+            }
+            "direct-api" => Ok(false),
+            "reply" => {
+                reply_reads.set(reply_reads.get() + 1);
+                Ok(reply_reads.get() == 1)
+            }
+            _ => unreachable!(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(boundary.wrote, [DIRECT_ROUTE, REPLY_ROUTE]);
+        assert_eq!(direct_reads.get(), 5);
+        assert_eq!(reply_reads.get(), 1);
+    }
+
     #[test]
     fn a_write_seen_wins_and_a_failed_read_is_no_result() {
         let ok = |w: Vec<&'static str>| {
@@ -837,7 +888,7 @@ mod probe {
 
 /// Against a real `nats-server` from `PATH` (skipped without one), started
 /// with the rendered `nats.conf` on a free port inside a temporary directory.
-#[cfg(test)]
+#[cfg(all(test, feature = "integration-tests"))]
 mod live {
     use std::net::TcpListener;
     use std::process::{Child, Command, Stdio};

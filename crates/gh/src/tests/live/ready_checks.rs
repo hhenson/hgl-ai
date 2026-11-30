@@ -530,6 +530,28 @@ async fn mechanical_lost_post_race_replay_and_two_round_limit() {
     assert!(f.run(&gh, &judge).await.is_err());
     assert_eq!(judge.calls.load(Ordering::Relaxed), 0);
     assert!(!gh.calls().iter().any(|c| c.contains("/reviews")));
+    let events = f
+        .bus
+        .history(
+            hgl_ai_proto::STREAM_ROUTING,
+            "hgl.routing.event.alpha.7",
+            chrono::DateTime::UNIX_EPOCH,
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        events.len(),
+        1,
+        "decision is recorded before the failed comment"
+    );
+    let event: hgl_ai_proto::routing::RoutingEvent =
+        serde_json::from_slice(&events[0].payload).unwrap();
+    assert_eq!(
+        (event.trigger, event.action.as_str(), event.to.as_deref()),
+        (seq, "sendback", Some("w1"))
+    );
+    assert!(!String::from_utf8_lossy(&events[0].payload).contains("missing validation"));
     let body = post(&gh);
     assert!(body.contains("PC-5"));
     let checkpoint = f
@@ -556,6 +578,21 @@ async fn mechanical_lost_post_race_replay_and_two_round_limit() {
     f.bus.state_put("coord.routing", &checkpoint).await.unwrap();
     f.run(&recovered, &judge).await.unwrap();
     assert!(recovered.inputs.lock().unwrap().is_empty());
+    let events = f
+        .bus
+        .history(
+            hgl_ai_proto::STREAM_ROUTING,
+            "hgl.routing.event.alpha.7",
+            chrono::DateTime::UNIX_EPOCH,
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        events.len(),
+        1,
+        "retries and concurrent rounds retain one decision"
+    );
     let sent = f.outputs(seq).await;
     assert_eq!(sent.len(), 1);
     assert_eq!(

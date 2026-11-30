@@ -771,6 +771,7 @@ mod tests {
         coord.insert(4, "$KV.HGL_METRICS.>".into());
         coord.insert(5, "$KV.HGL_PRECHECK.counter.>".into());
         coord.insert(6, "$KV.HGL_PRECHECK_REQUESTS.precheck.request.*.*".into());
+        coord.insert(coord.len() - 1, "hgl.routing.event.>".into());
         assert_eq!(writes(Role::Coord), coord);
         let mut builder = writes(Role::Seat);
         builder.insert(7, "$KV.HGL_VERDICTS.>".into());

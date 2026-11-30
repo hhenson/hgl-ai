@@ -281,7 +281,7 @@ fn notes_send_wait_peek() {
     };
     assert_eq!(
         ok(&hub.run(&["init"])),
-        "provisioned HGL_NOTES HGL_OWNER HGL_USAGE_LOG HGL_STATE HGL_HOSTS HGL_TREES HGL_LOCKS HGL_ENDED HGL_THREADS HGL_METRICS HGL_CONSOLE HGL_SLACK HGL_SCREEN HGL_PRECHECK HGL_PRECHECK_REQUESTS HGL_PRECHECK_RUNS HGL_USAGE HGL_BUILD HGL_VERDICTS\n"
+        "provisioned HGL_NOTES HGL_ROUTING HGL_OWNER HGL_USAGE_LOG HGL_STATE HGL_HOSTS HGL_TREES HGL_LOCKS HGL_ENDED HGL_THREADS HGL_METRICS HGL_CONSOLE HGL_SLACK HGL_SCREEN HGL_PRECHECK HGL_PRECHECK_REQUESTS HGL_PRECHECK_RUNS HGL_USAGE HGL_BUILD HGL_VERDICTS\n"
     );
     let json: serde_json::Value = serde_json::from_str(&ok(&hub.run(&["--json", "init"]))).unwrap();
     assert!(
@@ -1436,4 +1436,69 @@ esac
         );
         std::fs::remove_file(dir.join("main-read")).unwrap();
     }
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn route_list_and_show_filter_before_the_limit() {
+    let Some(hub) = Hub::start("route") else {
+        return;
+    };
+    let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
+    bus.provision().await.unwrap();
+    let event = |id: &str, repo: &str, action: &str| hgl_ai_proto::routing::RoutingEvent {
+        id: id.into(),
+        at: hgl_ai_proto::utc_now_stamp(),
+        task: hgl_ai_proto::TaskKey {
+            repo: repo.into(),
+            issue: 7,
+        },
+        trigger: 1,
+        rule: "test".into(),
+        action: action.into(),
+        to: None,
+        reason: "test".into(),
+        candidates: vec![],
+        state: "applied".into(),
+        by: "coord".into(),
+        supersedes: None,
+    };
+    let target = event("target", "foo.bar", "escalate");
+    bus.publish_routing(
+        "hgl.routing.event.foo=2ebar.7",
+        &serde_json::to_vec(&target).unwrap(),
+        "target",
+    )
+    .await
+    .unwrap();
+    let noise = serde_json::to_vec(&event("noise", "other", "review")).unwrap();
+    for i in 0..10_001 {
+        bus.publish_routing("hgl.routing.event.other.7", &noise, &format!("noise-{i}"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        bus.routing_find("target").await.unwrap(),
+        Some(target.clone())
+    );
+    assert!(bus.routing_find("missing").await.unwrap().is_none());
+    let list = ok(&hub.run(&[
+        "--json",
+        "route",
+        "list",
+        "--repo",
+        "FOO.BAR",
+        "--exceptions",
+    ]));
+    let found: Vec<hgl_ai_proto::routing::RoutingEvent> = serde_json::from_str(&list).unwrap();
+    assert_eq!(found, vec![target.clone()]);
+    assert!(ok(&hub.run(&["route", "list", "--repo", "foo.bar"])).contains("target"));
+    assert!(ok(&hub.run(&["route", "show", "target"])).contains("target"));
+    let show = ok(&hub.run(&["--json", "route", "show", "target"]));
+    assert_eq!(
+        serde_json::from_str::<hgl_ai_proto::routing::RoutingEvent>(&show).unwrap(),
+        target
+    );
+    assert!(out(&hub.run(&["route", "list", "--repo", "absent"])).is_empty());
+    assert!(!hub.run(&["route", "show", "missing"]).status.success());
 }

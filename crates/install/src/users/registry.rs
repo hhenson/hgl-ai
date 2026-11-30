@@ -108,6 +108,10 @@ pub struct User {
 pub struct Registry {
     #[serde(default, rename = "user")]
     pub users: Vec<User>,
+    /// A public key with no rights, new at each write of `nats.conf` and never stored:
+    /// the hub accepts it only once it serves that very file (`server user add`).
+    #[serde(skip)]
+    pub probe: Option<String>,
 }
 
 pub fn registry_path(data_dir: &Path) -> PathBuf {
