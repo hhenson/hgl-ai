@@ -20,7 +20,7 @@ env:
   RUST_TOOLCHAIN: 1.98.1
   TAP_REPO: hhenson/homebrew-hgraph
   RELEASE_TARGETS: >-
-    aarch64-apple-darwin x86_64-apple-darwin
+    aarch64-apple-darwin
     aarch64-unknown-linux-musl x86_64-unknown-linux-musl
 
 jobs:
@@ -62,9 +62,6 @@ jobs:
             os: ubuntu-24.04-arm
           - target: aarch64-apple-darwin
             os: macos-26
-          # Apple's toolchain on the arm64 runner builds Intel binaries too.
-          - target: x86_64-apple-darwin
-            os: macos-26
     runs-on: ${{ matrix.os }}
     env:
       TARGET: ${{ matrix.target }}
@@ -93,13 +90,9 @@ jobs:
           else
             # Ad hoc signature: arm64 macOS runs no unsigned code.
             codesign --force --sign - "$bin"
-            want=x86_64
-            [[ "$TARGET" == aarch64-* ]] && want=arm64
-            [[ "$(lipo -archs "$bin")" == "$want" ]] || { echo "::error::$bin is not built for $TARGET"; exit 1; }
+            [[ "$(lipo -archs "$bin")" == arm64 ]] || { echo "::error::$bin is not built for $TARGET"; exit 1; }
           fi
-          if [[ "$TARGET" != x86_64-apple-darwin ]]; then
-            "$bin" --version | grep -Fqx "hgl-ai $VERSION" || { echo "::error::$bin --version is not hgl-ai $VERSION"; exit 1; }
-          fi
+          "$bin" --version | grep -Fqx "hgl-ai $VERSION" || { echo "::error::$bin --version is not hgl-ai $VERSION"; exit 1; }
       - name: Package
         shell: bash
         run: |

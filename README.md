@@ -23,6 +23,8 @@ Proposed, not implemented:
 
 ## Install
 
+The Homebrew package supports Apple Silicon Macs and Linux on x86_64 or arm64.
+
 ```sh
 brew install hhenson/hgraph/hgl-ai
 ```
