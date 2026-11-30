@@ -688,6 +688,7 @@ async fn handover_stops_periodic_probes_and_returns_quota_work_without_failover(
             include_str!("../../../usage/fixtures/agy-usage.json")
         ),
     );
+    let release = h.root.join("release");
     h.script(
         "codex",
         &format!(
