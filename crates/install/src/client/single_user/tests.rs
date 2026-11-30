@@ -156,6 +156,33 @@ async fn single_user_restart_and_reinstall_bootstrap_each_login_item_once() {
 }
 
 #[tokio::test]
+async fn install_and_reinstall_keep_the_host_power_policy() {
+    use hgl_ai_config::Power;
+    let portable = Power {
+        can_sleep: true,
+        portable: true,
+        main_node: false,
+        sleep_grace: "12m".into(),
+    };
+    let main_node = Power {
+        main_node: true,
+        ..Power::default()
+    };
+    for power in [portable, main_node] {
+        let f = Fixture::new();
+        let mut source = crate::load_config(&f.sys, f.sys.env()).unwrap().unwrap();
+        source.power = power.clone();
+        crate::save_config(&f.sys, f.sys.env(), &source).unwrap();
+        for _ in 0..2 {
+            f.install(false).await.unwrap();
+            let staged = Config::load(&state(&f.sys).join("config.toml")).unwrap();
+            assert_eq!(staged.power, power);
+            assert_eq!(staged.node_policy(), source.node_policy());
+        }
+    }
+}
+
+#[tokio::test]
 async fn single_user_refuses_competing_install_unavailable_profile_and_personal_login() {
     let f = Fixture::new();
     let held = f.sys.macos_client_install_lock().unwrap();

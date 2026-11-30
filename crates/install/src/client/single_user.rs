@@ -264,6 +264,8 @@ pub async fn install(
     cfg.seats = source.seats;
     cfg.models = source.models;
     cfg.limits = source.limits;
+    // The bridge, builder and doctor read sleep, grace and main-node policy here.
+    cfg.power = source.power;
     cfg.single_user = source.single_user;
     cfg.github.token_file = Some(root.join("github.token").display().to_string());
     cfg.paths.work_root = root.join("work").display().to_string();
