@@ -55,6 +55,17 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "cap-integration"
+# Real child processes: the process table, zombies, and signals bound to one process.
+run = "cargo test -p hgl-ai-cap --locked --features integration-tests --lib procs::"
+platforms = ["linux", "macos"]
+paths = ["crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
 name = "build-signal-integration"
 run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli -- --exact turn_sigint_then_term_stops_a_local_build hgl_recipe_selects_crate_changes_and_skips_docs"
 platforms = ["linux", "macos"]

@@ -501,6 +501,7 @@ fn ensure_user(
 }
 
 /// What `server user add` did.
+#[derive(Debug)]
 pub struct UserAdded {
     /// The credential written, unless the user was added by its public key.
     pub cred: Option<PathBuf>,
@@ -536,25 +537,76 @@ fn apply_users(
     let env = sys.env();
     let data_dir = env.expand(&cfg.paths.data_dir);
     let conf = data_dir.join("nats.conf");
+    // A key only this file holds: the hub accepts it once it serves the file.
+    let probe = nkeys::KeyPair::new_user();
+    let seed = probe
+        .seed()
+        .map_err(|e| other(format!("reload probe key: {e}")))?;
+    let live = Registry {
+        probe: Some(probe.public_key()),
+        ..reg.clone()
+    };
     let text = nats::render_conf_ws(
         &srv.listen,
         srv.port,
         &env.expand(&srv.store_dir),
-        &nats::Auth::Users(reg),
+        &nats::Auth::Users(&live),
         nats::websocket_of(cfg).as_ref(),
     );
     sys.write(&conf, text.as_bytes(), token::MODE)
         .map_err(io_at(&conf))?;
-    if service::reload_hub(sys, &env.expand(&srv.store_dir))? {
-        done(sys, "hub: reloaded with the new users (connections kept)");
-        return Ok(true);
+    let url = local_url(&srv.listen, srv.port);
+    let store = env.expand(&srv.store_dir);
+    let restart_line = service::hub_restart_line(sys, srv.units);
+    if sys.dry_run() {
+        // Nothing was written, so nothing is pending: say what a real run would do.
+        let how = if service::reload_hub(sys, &conf, &store).unwrap_or(false) {
+            "would reload the hub (SIGHUP) and check that it serves the new nats.conf".into()
+        } else if service::hub_restart_runs_here(sys, srv.units) {
+            format!(
+                "would restart the hub and check that it serves the new nats.conf: {restart_line}"
+            )
+        } else {
+            format!("the hub would need a restart to apply the change: {restart_line}")
+        };
+        sys.say(&how);
+        return Ok(false);
     }
-    if sys.exists(&service::unit_path(env, Service::Hub)) {
-        service::restart(sys, Service::Hub)?;
-        done(sys, "hub: restarted with the new users");
-        return Ok(true);
+    let not_applied = |what: &str, cause: Option<&crate::Error>| {
+        other(format!(
+            "nats.conf is written, but the hub {what} and does not serve it yet: the change \
+             is not applied, and the hub keeps its previous users until it restarts: \
+             {restart_line}{}",
+            cause.map(|e| format!(" ({e})")).unwrap_or_default()
+        ))
+    };
+    // A pid file that cannot be read is a hub that cannot be reloaded: the restart below
+    // is the next way, and the cause stays for the report.
+    let reload_failed = match service::reload_hub(sys, &conf, &store) {
+        Ok(true) => {
+            // A delivered signal that did not take is not followed by a restart: a hub that
+            // refused the file would not start with it either.
+            if sys.hub_serves(&url, &seed) {
+                done(sys, "hub: reloaded with the new users (connections kept)");
+                return Ok(true);
+            }
+            return Err(not_applied("was signalled to reload", None));
+        }
+        Ok(false) => None,
+        Err(e) => Some(e),
+    };
+    match service::restart_hub(sys, srv.units) {
+        Ok(true) if sys.hub_serves(&url, &seed) => {
+            done(sys, "hub: restarted with the new users");
+            Ok(true)
+        }
+        Ok(true) => Err(not_applied("was restarted", None)),
+        Ok(false) => Err(not_applied(
+            "could not be reloaded here",
+            reload_failed.as_ref(),
+        )),
+        Err(e) => Err(not_applied("did not restart", Some(&e))),
     }
-    Ok(false)
 }
 
 /// `hgl-ai server user add NAME --role ROLE`: a hub user and its credential file (mode
@@ -1056,6 +1108,212 @@ mod tests {
         assert!(err.to_string().contains("requires a new key"));
     }
 
+    /// A hub run by system units (the default install): `user add` and `user remove` reload
+    /// it through its pid file, and count only once the hub serves the new `nats.conf`.
+    /// When it cannot reload and this is not root, or the hub does not take the file, the
+    /// change is reported as written and not applied, with the restart to run.
+    #[tokio::test]
+    async fn a_system_hub_reloads_or_the_change_is_reported_unapplied() {
+        for os in [Os::Linux, Os::MacOs] {
+            let d = tempfile::tempdir().unwrap();
+            let f = fake(d.path(), os);
+            let o = ServerOpts {
+                services: false,
+                brew: false,
+                units: hgl_ai_config::Units::System,
+                nats_server: Some(PathBuf::from("/usr/bin/nats-server")),
+                ..ServerOpts::default()
+            };
+            install(&f, &FakeHub::up(), &o).await.unwrap();
+            let data = f.env.home.join(".local/share/hgl-ai");
+            let conf = data.join("nats.conf");
+            let store = data.join("nats");
+            let restart = match os {
+                Os::Linux => "systemctl restart hgl-ai-hub.service",
+                Os::MacOs => "launchctl kickstart -k system/io.github.hhenson.hgl-ai.hub",
+            };
+            let err = user_add(&f, "a", Role::Seat, None, false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("not applied"),
+                "{os:?}: no hub service yet: {err}"
+            );
+            assert!(err.contains("no hub service is installed here"), "{err}");
+
+            // The root step of the install wrote the system unit; the hub runs.
+            f.system_files.borrow_mut().insert(
+                service::system_unit_path(os, Service::Hub),
+                "written by the root step".into(),
+            );
+            std::fs::write(crate::nats::pid_path(&store), "4242\n").unwrap();
+            f.procs.borrow_mut().insert(
+                4242,
+                crate::sys::Identity {
+                    exe: "/usr/bin/nats-server".into(),
+                    args: vec!["nats-server".into(), "-c".into(), conf.clone().into()],
+                },
+            );
+            let hup = format!("signal {} 4242", libc::SIGHUP);
+            let before = f.runs().len();
+            assert!(
+                user_add(&f, "b", Role::Seat, None, false)
+                    .unwrap()
+                    .hub_restarted
+            );
+            assert!(user_remove(&f, "a").unwrap());
+            assert_eq!(f.runs()[before..], [hup.clone(), hup.clone()], "{os:?}");
+            // The new file holds the probe, a key without rights, and the check used it.
+            let text = std::fs::read_to_string(&conf).unwrap();
+            assert!(text.contains("# reload probe (no rights)"), "{text}");
+            assert!(
+                f.queries()
+                    .iter()
+                    .any(|q| q == "probe nats://127.0.0.1:4222"),
+                "{:?}",
+                f.queries()
+            );
+
+            // Signalled, but the hub does not serve the new file: not applied, and no
+            // restart that would take it down.
+            f.serves.set(false);
+            let err = user_remove(&f, "b").unwrap_err().to_string();
+            assert!(err.contains("not applied"), "{err}");
+            assert!(err.contains(&format!("sudo {restart}")), "{err}");
+            assert!(
+                !std::fs::read_to_string(&conf)
+                    .unwrap()
+                    .contains("# b (seat)"),
+                "written"
+            );
+            assert_eq!(
+                f.runs().last().unwrap(),
+                &hup,
+                "signalled, nothing else run"
+            );
+            f.serves.set(true);
+
+            // The hub is gone (a stale pid file) and this is the server user, not root.
+            f.procs.borrow_mut().clear();
+            let before = f.runs().len();
+            let err = user_add(&f, "c", Role::Seat, None, false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("could not be reloaded here"), "{err}");
+            assert!(err.contains(&format!("sudo {restart}")), "{err}");
+            assert_eq!(f.runs().len(), before, "nothing run");
+
+            // As root, the system unit restarts; it counts once the hub serves the file.
+            f.on(|c| match c.program.as_str() {
+                "id" => Output::success("0\n"),
+                _ => Output::success(""),
+            });
+            assert!(
+                user_add(&f, "d", Role::Seat, None, false)
+                    .unwrap()
+                    .hub_restarted
+            );
+            assert_eq!(f.runs().last().unwrap(), restart, "{os:?}");
+            f.serves.set(false);
+            let err = user_add(&f, "e", Role::Seat, None, false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("was restarted"), "{err}");
+        }
+    }
+
+    /// After `nats.conf` is written, every way the hub can fail to take it reports the
+    /// change as not applied with the restart to run, and keeps the cause: a pid file
+    /// that cannot be read, a service manager that fails. A dry run writes nothing and
+    /// says what a real run would need, without failing.
+    #[tokio::test]
+    async fn errors_after_the_write_report_the_change_unapplied_and_dry_runs_preview() {
+        // A system install, not root: a pid file that cannot be read.
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path(), Os::Linux);
+        let o = ServerOpts {
+            services: false,
+            brew: false,
+            units: hgl_ai_config::Units::System,
+            nats_server: Some(PathBuf::from("/usr/bin/nats-server")),
+            ..ServerOpts::default()
+        };
+        install(&f, &FakeHub::up(), &o).await.unwrap();
+        let data = f.env.home.join(".local/share/hgl-ai");
+        let conf = data.join("nats.conf");
+        f.system_files.borrow_mut().insert(
+            service::system_unit_path(Os::Linux, Service::Hub),
+            "written by the root step".into(),
+        );
+        // A directory where the pid file should be: it exists and cannot be read.
+        std::fs::create_dir_all(crate::nats::pid_path(&data.join("nats"))).unwrap();
+        let err = user_add(&f, "a", Role::Seat, None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not applied"), "{err}");
+        assert!(
+            err.contains("sudo systemctl restart hgl-ai-hub.service"),
+            "{err}"
+        );
+        assert!(err.contains("nats.pid"), "the cause: {err}");
+        assert!(
+            std::fs::read_to_string(&conf)
+                .unwrap()
+                .contains("# a (seat)")
+        );
+
+        // A dry run: nothing written, the preview succeeds and says what is needed.
+        let before = std::fs::read_to_string(&conf).unwrap();
+        let added = user_add(&DryRun::new(&f), "b", Role::Seat, None, false).unwrap();
+        assert!(!added.hub_restarted);
+        assert_eq!(
+            std::fs::read_to_string(&conf).unwrap(),
+            before,
+            "nothing written"
+        );
+        let out = f.output();
+        assert!(out.contains("would write"), "{out}");
+        assert!(
+            out.contains("the hub would need a restart to apply the change: sudo systemctl restart hgl-ai-hub.service"),
+            "{out}"
+        );
+        assert!(!out.contains("is written"), "{out}");
+
+        // A user install whose service manager fails the restart.
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path(), Os::Linux);
+        install(&f, &FakeHub::up(), &ServerOpts::default())
+            .await
+            .unwrap();
+        f.on(
+            |c| match (c.program.as_str(), c.args.iter().any(|a| a == "restart")) {
+                ("id", _) => Output::success("1000\n"),
+                ("systemctl", true) => Output::failure(1, "Job for hgl-ai-hub.service failed"),
+                _ => Output::success(""),
+            },
+        );
+        let err = user_add(&f, "c", Role::Seat, None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("did not restart") && err.contains("not applied"),
+            "{err}"
+        );
+        assert!(
+            err.contains("systemctl --user restart hgl-ai-hub.service"),
+            "{err}"
+        );
+        assert!(err.contains("failed"), "the cause: {err}");
+        // A dry run of the same: it would restart.
+        let added = user_add(&DryRun::new(&f), "d", Role::Seat, None, false).unwrap();
+        assert!(!added.hub_restarted);
+        assert!(
+            f.output().contains("would restart the hub"),
+            "{}",
+            f.output()
+        );
+    }
+
     #[tokio::test]
     async fn users_are_added_and_removed() {
         let d = tempfile::tempdir().unwrap();
@@ -1081,26 +1339,32 @@ mod tests {
         // With the hub's pid file, a reload instead: connections stay.
         let store = f.env.home.join(".local/share/hgl-ai/nats");
         std::fs::write(crate::nats::pid_path(&store), "4242\n").unwrap();
+        let conf = f.env.home.join(".local/share/hgl-ai/nats.conf");
+        f.procs.borrow_mut().insert(
+            4242,
+            crate::sys::Identity {
+                exe: "/usr/bin/nats-server".into(),
+                args: vec!["nats-server".into(), "-c".into(), conf.into()],
+            },
+        );
         f.on(
             |c| match (c.program.as_str(), c.args.first().map(String::as_str)) {
-                ("ps", _) => Output::success("/usr/bin/nats-server\n"),
                 ("id", _) => Output::success("1000\n"),
                 _ => Output::success(""),
             },
         );
         let before = f.runs().len();
         user_add(&f, "build-2", Role::Seat, None, false).unwrap();
-        assert_eq!(f.runs()[before..], ["kill -HUP 4242"]);
+        assert_eq!(
+            f.runs()[before..],
+            [format!("signal {} 4242", libc::SIGHUP)]
+        );
         assert!(
             f.output()
                 .contains("reloaded with the new users (connections kept)")
         );
         // A stale pid file (no such process): a restart, not a failure.
-        f.on(|c| match c.program.as_str() {
-            "ps" => Output::failure(1, ""),
-            "id" => Output::success("1000\n"),
-            _ => Output::success(""),
-        });
+        f.procs.borrow_mut().clear();
         let before = f.runs().len();
         user_add(&f, "build-3", Role::Seat, None, false).unwrap();
         assert_eq!(

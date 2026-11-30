@@ -35,6 +35,8 @@
 //! it, and call the blocking [`CapChild::wait`] (from async code, inside
 //! `spawn_blocking`); [`Stopper::stop`] ends a run early from any thread.
 
+pub mod procs;
+
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -66,7 +68,7 @@ pub const SLICE_ENV: &str = "HGL_AI_SLICE";
 const SYSTEMCTL_WAIT: Duration = Duration::from_secs(10);
 /// Bound on any small file read here (`/proc` entries, the scope report).
 const SMALL_READ: u64 = 64 << 10;
-/// Bound on a process listing (`cgroup.procs`, `ps` output).
+/// Bound on a process listing (`cgroup.procs`).
 const LIST_READ: u64 = 16 << 20;
 
 /// Read at most `limit` bytes of a file as text; a longer file is cut off, never buffered whole.
@@ -1173,71 +1175,10 @@ fn signal_tree(
 
 /// `pid -> (ppid, resident bytes)` for every process visible here.
 fn process_table() -> HashMap<u32, (u32, u64)> {
-    if cfg!(target_os = "linux") {
-        proc_table()
-    } else {
-        ps_table()
-    }
-}
-
-/// From `/proc` (Linux).
-fn proc_table() -> HashMap<u32, (u32, u64)> {
-    let mut t = HashMap::new();
-    // SAFETY: sysconf has no preconditions.
-    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return t;
-    };
-    for e in dir.flatten() {
-        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        let Ok(stat) = read_limited(format!("/proc/{pid}/stat"), SMALL_READ) else {
-            continue;
-        };
-        // Fields after the command name, which is in parentheses and may hold spaces.
-        let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
-            continue;
-        };
-        let f: Vec<&str> = rest.split_whitespace().collect();
-        let ppid = f.get(1).and_then(|s| s.parse().ok());
-        let rss = f.get(21).and_then(|s| s.parse::<u64>().ok());
-        if let (Some(ppid), Some(rss)) = (ppid, rss) {
-            t.insert(pid, (ppid, rss * page));
-        }
-    }
-    t
-}
-
-/// From `ps` (macOS and other systems without `/proc`).
-fn ps_table() -> HashMap<u32, (u32, u64)> {
-    use std::io::Read;
-    let mut t = HashMap::new();
-    let ps = Command::new("ps")
-        .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "rss="])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let Ok(mut ps) = ps else { return t };
-    let mut buf = Vec::new();
-    if let Some(out) = ps.stdout.take() {
-        let _ = out.take(LIST_READ).read_to_end(&mut buf);
-    }
-    let _ = ps.kill();
-    let _ = ps.wait();
-    for line in String::from_utf8_lossy(&buf).lines() {
-        let f: Vec<u64> = line
-            .split_whitespace()
-            .filter_map(|s| s.parse().ok())
-            .collect();
-        if let [pid, ppid, rss_kib] = f[..]
-            && let (Ok(pid), Ok(ppid)) = (u32::try_from(pid), u32::try_from(ppid))
-        {
-            t.insert(pid, (ppid, rss_kib * 1024));
-        }
-    }
-    t
+    procs::list()
+        .into_iter()
+        .map(|p| (p.pid, (p.ppid, p.rss)))
+        .collect()
 }
 
 fn descendants_in(table: &HashMap<u32, (u32, u64)>, root: u32) -> Vec<u32> {
@@ -1648,12 +1589,8 @@ mod tests {
         let (members, rss) = tree_rss(std::process::id());
         assert!(members.contains(&std::process::id()));
         assert!(rss > 0);
-        // Both table sources see this process with its parent.
         let me = std::process::id();
         let ppid = std::os::unix::process::parent_id();
-        assert_eq!(ps_table().get(&me).map(|e| e.0), Some(ppid));
-        if cfg!(target_os = "linux") {
-            assert_eq!(proc_table().get(&me).map(|e| e.0), Some(ppid));
-        }
+        assert_eq!(process_table().get(&me).map(|e| e.0), Some(ppid));
     }
 }

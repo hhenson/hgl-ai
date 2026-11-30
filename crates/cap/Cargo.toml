@@ -9,6 +9,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Tests that start, signal and reap real processes (hgl-ai#305).
+integration-tests = []
+
 [dependencies]
 libc.workspace = true
 tempfile.workspace = true
