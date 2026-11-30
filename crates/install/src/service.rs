@@ -660,21 +660,15 @@ pub fn start(sys: &dyn System, s: Service) -> Result<()> {
     }
 }
 
-/// The hub as its unit starts it: `program -c conf` (see [`Spec::hub`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HubProcess {
-    pub program: PathBuf,
-    pub conf: PathBuf,
-}
-
-/// Make the running hub reread its `nats.conf` (users and permissions) without dropping
-/// its connections: SIGHUP to the process in its pid file, when that process is `hub`.
-/// `false` when there is no pid file (an older `nats.conf`, or the hub is down) or its
-/// process is not exactly that hub; the caller restarts the service then.
+/// Make the running hub reread `conf` (users and permissions) without dropping its
+/// connections: SIGHUP to the process in its pid file, when that process is the hub run
+/// with `conf`. `false` when there is no pid file (an older `nats.conf`, or the hub is
+/// down) or its process is not that hub. A delivered signal is not yet an applied change:
+/// the caller checks that the hub serves the new file.
 ///
 /// The process is checked and signalled through one handle on it (hgl-ai#407), never
 /// `ps` and `kill PID`: a process that gets the pid after the check gets nothing.
-pub fn reload_hub(sys: &dyn System, hub: &HubProcess, store_dir: &Path) -> Result<bool> {
+pub fn reload_hub(sys: &dyn System, conf: &Path, store_dir: &Path) -> Result<bool> {
     let pid_file = crate::nats::pid_path(store_dir);
     if !sys.exists(&pid_file) {
         return Ok(false);
@@ -691,177 +685,48 @@ pub fn reload_hub(sys: &dyn System, hub: &HubProcess, store_dir: &Path) -> Resul
     else {
         return Ok(false);
     };
-    Ok(sys.signal_checked(pid, Some(libc::SIGHUP), &|id| is_hub(id, hub)))
+    Ok(sys.signal_checked(pid, Some(libc::SIGHUP), &|id| is_hub(id, conf)))
 }
 
-/// Exactly the unit's invocation: the same executable, and `-c CONF` as the only
-/// arguments. nats-server takes the last of several `-c`, and other flags change what it
-/// serves, so any other argument list is refused rather than interpreted.
-fn is_hub(id: &crate::sys::Identity, hub: &HubProcess) -> bool {
-    let same = |a: &Path, b: &Path| {
-        a.is_absolute()
-            && (a == b
-                || std::fs::canonicalize(a)
-                    .is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b)))
-    };
-    let [_, flag, conf] = id.args.as_slice() else {
+/// The hub as the installer starts it ([`Spec::hub`]): an executable named `nats-server`
+/// (resolved) whose arguments are exactly `-c CONF`, CONF the configured file. nats-server
+/// takes the last of several `-c`, and other flags change what it serves, so any other
+/// argument list is refused rather than interpreted.
+fn is_hub(id: &crate::sys::Identity, conf: &Path) -> bool {
+    let [_, flag, arg] = id.args.as_slice() else {
         return false;
     };
-    flag == "-c" && same(Path::new(conf), &hub.conf) && same(&id.exe, &hub.program)
-}
-
-/// The hub's unit file for this kind of install: a user unit or agent, or a system unit
-/// or launch daemon.
-pub fn hub_unit_path(sys: &dyn System, units: hgl_ai_config::Units) -> PathBuf {
-    match units {
-        hgl_ai_config::Units::User => unit_path(sys.env(), Service::Hub),
-        hgl_ai_config::Units::System => system_unit_path(sys.env().os, Service::Hub),
-    }
-}
-
-/// The hub as its installed unit runs it, when that is exactly `PROGRAM -c CONF` with
-/// CONF the configured `conf` (resolved). `None` without such a unit: a unit that runs
-/// another invocation does not vouch for a process that matches this one.
-pub fn installed_hub(
-    sys: &dyn System,
-    units: hgl_ai_config::Units,
-    conf: &Path,
-) -> Option<HubProcess> {
-    let words = unit_command(sys, &hub_unit_path(sys, units))?;
-    let [program, flag, unit_conf] = words.as_slice() else {
-        return None;
-    };
-    let unit_conf = Path::new(unit_conf);
-    let same = unit_conf == conf
-        || (unit_conf.is_absolute()
-            && std::fs::canonicalize(unit_conf)
+    let arg = Path::new(arg);
+    let same = arg.is_absolute()
+        && (arg == conf
+            || std::fs::canonicalize(arg)
                 .is_ok_and(|a| std::fs::canonicalize(conf).is_ok_and(|b| a == b)));
-    (flag == "-c" && same && Path::new(program).is_absolute()).then(|| HubProcess {
-        program: PathBuf::from(program),
-        conf: conf.to_path_buf(),
-    })
+    flag == "-c" && same && id.exe.file_name() == Some(std::ffi::OsStr::new("nats-server"))
 }
 
-/// The command an installed unit at `path` starts, word by word: systemd's `ExecStart`,
-/// launchd's `ProgramArguments`. `None` for a unit this does not read exactly as the
-/// installer writes it ([`render_systemd`], [`render_launchd`] and their system forms).
-pub fn unit_command(sys: &dyn System, path: &Path) -> Option<Vec<String>> {
-    if !sys.exists(path) {
-        return None;
-    }
-    let text = sys.read_to_string(path).ok()?;
-    match sys.env().os {
-        Os::Linux => {
-            let mut execs = text.lines().filter_map(|l| l.strip_prefix("ExecStart="));
-            let line = execs.next()?;
-            if execs.next().is_some() {
-                return None;
-            }
-            systemd_words(line)
-        }
-        Os::MacOs => {
-            if text.contains("<key>Program</key>") {
-                return None;
-            }
-            let mut keys = text
-                .lines()
-                .enumerate()
-                .filter(|(_, l)| l.trim() == "<key>ProgramArguments</key>");
-            let (at, _) = keys.next()?;
-            if keys.next().is_some() {
-                return None;
-            }
-            let mut lines = text.lines().skip(at + 1).map(str::trim);
-            if lines.next()? != "<array>" {
-                return None;
-            }
-            let mut words = Vec::new();
-            for l in lines {
-                if l == "</array>" {
-                    return (!words.is_empty()).then_some(words);
-                }
-                words.push(unxml(
-                    l.strip_prefix("<string>")?.strip_suffix("</string>")?,
-                )?);
-            }
-            None
-        }
-    }
-}
-
-/// The inverse of [`systemd_word`] over a command line joined with single spaces. Only
-/// what that writes is read: bare words, or double-quoted words with `\\` and `\"`, and
-/// `%%`. Any other escape (`\x20`, `\s`, octal), a lone `%` (a specifier), a prefix such
-/// as `-` or `@`, or a continued line is `None`: systemd would run something else.
-fn systemd_words(line: &str) -> Option<Vec<String>> {
-    if line.ends_with('\\') {
-        return None;
-    }
-    let mut words = Vec::new();
-    let mut chars = line.chars().peekable();
-    loop {
-        let mut raw = String::new();
-        if chars.peek() == Some(&'"') {
-            chars.next();
-            loop {
-                match chars.next()? {
-                    '"' => break,
-                    '\\' => match chars.next()? {
-                        c @ ('\\' | '"') => raw.push(c),
-                        _ => return None,
-                    },
-                    c => raw.push(c),
-                }
-            }
-        } else {
-            while let Some(&c) = chars.peek() {
-                if c == ' ' {
-                    break;
-                }
-                if c.is_whitespace() || "\"'\\;$".contains(c) {
-                    return None;
-                }
-                raw.push(c);
-                chars.next();
-            }
-            if raw.is_empty() {
-                return None;
-            }
-        }
-        words.push(unpercent(&raw)?);
-        match chars.next() {
-            None => break,
-            Some(' ') if chars.peek().is_some() => {}
-            Some(_) => return None,
-        }
-    }
-    words
-        .first()
-        .is_some_and(|w| w.starts_with('/'))
-        .then_some(words)
-}
-
-/// `%%` is `%`; any other `%` is a systemd specifier this does not expand.
-fn unpercent(s: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '%' && chars.next()? != '%' {
-            return None;
-        }
-        out.push(c);
-    }
-    Some(out)
-}
-
-/// Restart the hub so it reads its new `nats.conf`, when [`reload_hub`] could not. A user
-/// unit restarts here. A system unit needs root: as root it restarts; otherwise the error
-/// says the running hub keeps its old users and names the command to run.
-pub fn restart_hub(sys: &dyn System, units: hgl_ai_config::Units) -> Result<()> {
+/// The hub's restart, as the installer recorded the kind of its units: the command, and
+/// whether this process may run it (a system unit needs root). `None` without the unit.
+fn hub_restart(sys: &dyn System, units: hgl_ai_config::Units) -> Option<(Cmd, bool)> {
+    let os = sys.env().os;
     match units {
-        hgl_ai_config::Units::User => restart(sys, Service::Hub),
+        hgl_ai_config::Units::User => {
+            if !sys.exists(&unit_path(sys.env(), Service::Hub)) {
+                return None;
+            }
+            let cmd = match os {
+                Os::Linux => user_systemctl(sys, &["restart", &Service::Hub.unit()]),
+                Os::MacOs => {
+                    let (_, target) = launchd_target(sys, Service::Hub).ok()?;
+                    Cmd::new("launchctl").args(["kickstart", "-k", &target])
+                }
+            };
+            Some((cmd, true))
+        }
         hgl_ai_config::Units::System => {
-            let cmd = match sys.env().os {
+            if !sys.exists(&system_unit_path(os, Service::Hub)) {
+                return None;
+            }
+            let cmd = match os {
                 Os::Linux => Cmd::new("systemctl").args(["restart", &Service::Hub.unit()]),
                 Os::MacOs => Cmd::new("launchctl").args([
                     "kickstart",
@@ -869,39 +734,27 @@ pub fn restart_hub(sys: &dyn System, units: hgl_ai_config::Units) -> Result<()> 
                     &format!("system/{}", Service::Hub.label()),
                 ]),
             };
-            if uid(sys).is_ok_and(|u| u == "0") {
-                return run_ok(sys, &cmd).map(drop);
-            }
-            if sys.dry_run() {
-                sys.say(&format!("would need root to restart the hub: sudo {cmd}"));
-                return Ok(());
-            }
-            Err(other(format!(
-                "nats.conf is updated, but the running hub did not reload and still has its \
-                 old users; apply it as root: sudo {cmd}"
-            )))
+            Some((cmd, uid(sys).is_ok_and(|u| u == "0")))
         }
     }
 }
 
-/// The inverse of [`xml`]; `None` for any other entity.
-fn unxml(s: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(i) = rest.find('&') {
-        out.push_str(&rest[..i]);
-        let end = rest[i..].find(';')? + i;
-        out.push(match &rest[i..=end] {
-            "&amp;" => '&',
-            "&lt;" => '<',
-            "&gt;" => '>',
-            "&quot;" => '"',
-            _ => return None,
-        });
-        rest = &rest[end + 1..];
+/// Restart the hub through its installed unit, when this process may. `false`: not run
+/// (no unit, or a system unit and not root); [`hub_restart_line`] says what to run.
+pub fn restart_hub(sys: &dyn System, units: hgl_ai_config::Units) -> Result<bool> {
+    match hub_restart(sys, units) {
+        Some((cmd, true)) => run_ok(sys, &cmd).map(|_| true),
+        _ => Ok(false),
     }
-    out.push_str(rest);
-    Some(out)
+}
+
+/// What the person runs to restart the hub, for a change that is written but not applied.
+pub fn hub_restart_line(sys: &dyn System, units: hgl_ai_config::Units) -> String {
+    match hub_restart(sys, units) {
+        Some((cmd, _)) if units == hgl_ai_config::Units::System => format!("sudo {cmd}"),
+        Some((cmd, _)) => cmd.to_string(),
+        None => "restart the hub (no hub service is installed here)".into(),
+    }
 }
 
 /// Restart an installed service (it rereads its configuration and credential).
@@ -1446,9 +1299,9 @@ WantedBy=default.target
         );
     }
 
-    /// Only the hub as its unit runs it (`program -c conf`), named in the pid file, gets
-    /// SIGHUP; another NATS server, a second `-c`, a look-alike or an unidentifiable pid
-    /// gets nothing (hgl-ai#407).
+    /// Only the hub in the pid file, run as `nats-server -c CONF` with this CONF, gets
+    /// SIGHUP; another NATS server, a second `-c`, other flags, a look-alike or an
+    /// unidentifiable pid gets nothing (hgl-ai#407).
     #[test]
     fn a_reload_signals_only_the_configured_hub() {
         use crate::sys::Identity;
@@ -1458,46 +1311,43 @@ WantedBy=default.target
         let store = home.join("nats");
         let conf = home.join("nats.conf");
         let other = home.join("other.conf");
-        let bin = home.join("bin/nats-server");
-        let link = home.join("nats-server-link");
-        let alike = home.join("bin2/nats-server");
+        let link = home.join("nats-link.conf");
         std::fs::create_dir_all(&store).unwrap();
-        for p in [&conf, &other, &bin, &alike] {
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        for p in [&conf, &other] {
             std::fs::write(p, "").unwrap();
         }
-        std::os::unix::fs::symlink(&bin, &link).unwrap();
-        let hub = HubProcess {
-            program: link.clone(),
-            conf: conf.clone(),
-        };
+        std::os::unix::fs::symlink(&conf, &link).unwrap();
         let pid_file = crate::nats::pid_path(&store);
-        assert!(!reload_hub(&f, &hub, &store).unwrap(), "no pid file");
-        let run = |exe: &Path, args: &[&Path]| Identity {
+        assert!(!reload_hub(&f, &conf, &store).unwrap(), "no pid file");
+        let run = |exe: &str, args: &[&Path]| Identity {
             exe: exe.into(),
             args: std::iter::once(Path::new("nats-server"))
                 .chain(args.iter().copied())
                 .map(|a| a.as_os_str().to_owned())
                 .collect(),
         };
+        let bin = "/opt/homebrew/Cellar/nats-server/2.15.3/bin/nats-server";
         let c = Path::new("-c");
         let mut procs = f.procs.borrow_mut();
-        // The executable resolved (the unit names a link to it).
-        procs.insert(4242, run(&bin, &[c, &conf]));
+        procs.insert(4242, run(bin, &[c, &conf]));
+        // The configuration through a link resolves to the same file.
+        procs.insert(4243, run(bin, &[c, &link]));
         // Another hub on this host, with its own configuration.
-        procs.insert(5151, run(&bin, &[c, &other]));
+        procs.insert(5151, run(bin, &[c, &other]));
         // The hub's configuration first, another one last: nats-server takes the last.
-        procs.insert(5152, run(&bin, &[c, &conf, c, &other]));
+        procs.insert(5152, run(bin, &[c, &conf, c, &other]));
         procs.insert(
             5153,
-            run(&bin, &[c, &conf, Path::new("-p"), Path::new("4333")]),
+            run(bin, &[c, &conf, Path::new("-p"), Path::new("4333")]),
         );
-        procs.insert(5154, run(&bin, &[Path::new("--config"), &conf]));
-        procs.insert(5155, run(&bin, &[c]));
-        procs.insert(5156, run(&bin, &[c, Path::new("nats.conf")]));
-        // The same name, another executable.
-        procs.insert(6161, run(&alike, &[c, &conf]));
-        procs.insert(1, run(&bin, &[c, &conf]));
+        procs.insert(5154, run(bin, &[Path::new("--config"), &conf]));
+        procs.insert(5155, run(bin, &[c]));
+        procs.insert(5156, run(bin, &[c, Path::new("nats.conf")]));
+        // Look-alikes, and a binary replaced under the running hub (Linux).
+        procs.insert(6161, run("/tmp/not-nats-server", &[c, &conf]));
+        procs.insert(6162, run("/bin/sleep", &[c, &conf]));
+        procs.insert(6163, run("/usr/bin/nats-server (deleted)", &[c, &conf]));
+        procs.insert(1, run(bin, &[c, &conf]));
         drop(procs);
         for refused in [
             "",
@@ -1508,6 +1358,8 @@ WantedBy=default.target
             "5155",
             "5156",
             "6161",
+            "6162",
+            "6163",
             "7171",
             "0",
             "1",
@@ -1518,149 +1370,21 @@ WantedBy=default.target
             "99999999999",
         ] {
             std::fs::write(&pid_file, format!("{refused}\n")).unwrap();
-            assert!(!reload_hub(&f, &hub, &store).unwrap(), "{refused:?}");
+            assert!(!reload_hub(&f, &conf, &store).unwrap(), "{refused:?}");
         }
         assert_eq!(f.runs(), Vec::<String>::new(), "nothing signalled");
-        std::fs::write(&pid_file, " 4242\n").unwrap();
-        assert!(reload_hub(&f, &hub, &store).unwrap());
-        assert_eq!(f.runs(), [format!("signal {} 4242", libc::SIGHUP)]);
-        // A dry run checks the process and signals nothing.
-        assert!(reload_hub(&crate::DryRun::new(&f), &hub, &store).unwrap());
-        assert_eq!(f.runs().len(), 1);
-        assert!(f.output().contains("would send signal"));
-    }
-
-    /// The hub's command read back from the unit, in all four forms the installer writes,
-    /// and refused where systemd or launchd would run something else (hgl-ai#407).
-    #[test]
-    fn the_command_is_read_back_from_the_unit() {
-        let d = tempfile::tempdir().unwrap();
-        let path = d.path().join("unit");
-        let home = Path::new("/var/lib/hgl-ai");
-        for os in [Os::Linux, Os::MacOs] {
-            let f = Fake::new(d.path(), os);
-            assert_eq!(unit_command(&f, &path), None, "no unit");
-            for (program, conf) in [
-                ("/usr/bin/nats-server", "/d/nats.conf"),
-                (
-                    "/my dir/a \"b\" & <c> 100%/nats-server",
-                    "/a b/%h \\x20.conf",
-                ),
-            ] {
-                let spec = Spec::hub(Path::new(program), Path::new(conf), Path::new("/d"));
-                let units = match os {
-                    Os::Linux => [
-                        render_systemd(&spec),
-                        render_systemd_system(&spec, "hgl-ai", "hgl-ai", home),
-                    ],
-                    Os::MacOs => [
-                        render_launchd(&spec),
-                        render_launchd_daemon(&spec, "hgl-ai", home),
-                    ],
-                };
-                for text in units {
-                    std::fs::write(&path, &text).unwrap();
-                    assert_eq!(
-                        unit_command(&f, &path),
-                        Some(vec![program.to_string(), "-c".into(), conf.into()]),
-                        "{os:?}\n{text}"
-                    );
-                }
-            }
-        }
-        let f = Fake::new(d.path(), Os::Linux);
-        for exec in [
-            // systemd decodes these to another path.
-            r#""/opt/nats\x20server" -c /d/nats.conf"#,
-            r#""/opt/nats\sserver" -c /d/nats.conf"#,
-            r#""/opt/nats\040server" -c /d/nats.conf"#,
-            r"/opt/nats\x20server -c /d/nats.conf",
-            // A specifier, a prefix, a relative program, quoting the installer never writes.
-            "/opt/%h/nats-server -c /d/nats.conf",
-            "-/usr/bin/nats-server -c /d/nats.conf",
-            "nats-server -c /d/nats.conf",
-            "/usr/bin/nats-server -c '/d/nats.conf'",
-            "/usr/bin/nats-server -c /d/nats.conf ; /bin/true",
-            "/usr/bin/nats-server  -c /d/nats.conf",
-            "/usr/bin/nats-server -c /d/nats.conf \\",
-            r#""/usr/bin/nats-server"-c /d/nats.conf"#,
-        ] {
-            std::fs::write(&path, format!("[Service]\nExecStart={exec}\n")).unwrap();
-            assert_eq!(unit_command(&f, &path), None, "{exec}");
-        }
-        std::fs::write(
-            &path,
-            "ExecStart=/usr/bin/nats-server -c /d/nats.conf\nExecStart=/bin/true\n",
-        )
-        .unwrap();
-        assert_eq!(unit_command(&f, &path), None, "two commands");
-        let m = Fake::new(d.path(), Os::MacOs);
-        let plist = |inner: &str| {
-            format!(
-                "<dict>\n  <key>ProgramArguments</key>\n  <array>\n{inner}  </array>\n</dict>\n"
-            )
-        };
-        for text in [
-            plist("    <string>/usr/bin/nats-server</string>\n    <string>a&#32;b</string>\n"),
-            plist("    <string>/usr/bin/nats-server</string>\n    <true/>\n"),
-            plist("").replace(
-                "</dict>",
-                "  <key>Program</key>\n  <string>/bin/sh</string>\n</dict>",
-            ),
-            "<key>ProgramArguments</key>\n<array>\n<string>/usr/bin/nats-server</string>\n".into(),
-        ] {
-            std::fs::write(&path, &text).unwrap();
-            assert_eq!(unit_command(&m, &path), None, "{text}");
-        }
-    }
-
-    /// Only a unit that runs exactly `PROGRAM -c CONF`, CONF the configured file, vouches
-    /// for a hub process.
-    #[test]
-    fn only_a_unit_running_the_configured_conf_names_the_hub() {
-        let d = tempfile::tempdir().unwrap();
-        let f = Fake::new(d.path(), Os::Linux);
-        let conf = d.path().join("nats.conf");
-        std::fs::write(&conf, "").unwrap();
-        let unit = unit_path(&f.env, Service::Hub);
-        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
-        let write = |args: Vec<String>| {
-            let spec = Spec {
-                args,
-                ..Spec::hub(Path::new("/usr/bin/nats-server"), &conf, d.path())
-            };
-            std::fs::write(&unit, render_systemd(&spec)).unwrap();
-        };
-        let c = conf.display().to_string();
-        write(vec!["-c".into(), c.clone()]);
-        assert_eq!(
-            installed_hub(&f, hgl_ai_config::Units::User, &conf),
-            Some(HubProcess {
-                program: "/usr/bin/nats-server".into(),
-                conf: conf.clone()
-            })
-        );
-        assert_eq!(
-            installed_hub(&f, hgl_ai_config::Units::System, &conf),
-            None,
-            "not that kind"
-        );
-        for args in [
-            vec![
-                "-c".to_string(),
-                d.path().join("other.conf").display().to_string(),
-            ],
-            vec!["-c".into(), c.clone(), "-p".into(), "4333".into()],
-            vec!["--config".into(), c.clone()],
-            vec!["-c".into(), "nats.conf".into()],
-            vec![c.clone()],
-        ] {
-            write(args.clone());
+        for (text, pid) in [(" 4242\n", 4242), ("4243", 4243)] {
+            std::fs::write(&pid_file, text).unwrap();
+            assert!(reload_hub(&f, &conf, &store).unwrap(), "{text:?}");
             assert_eq!(
-                installed_hub(&f, hgl_ai_config::Units::User, &conf),
-                None,
-                "{args:?}"
+                f.runs().last().unwrap(),
+                &format!("signal {} {pid}", libc::SIGHUP)
             );
         }
+        // A dry run checks the process and signals nothing.
+        let before = f.runs().len();
+        assert!(reload_hub(&crate::DryRun::new(&f), &conf, &store).unwrap());
+        assert_eq!(f.runs().len(), before);
+        assert!(f.output().contains("would send signal"));
     }
 }

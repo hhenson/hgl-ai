@@ -31,8 +31,7 @@ struct Hub {
     reg: std::sync::Mutex<Registry>,
     conf: std::path::PathBuf,
     store: std::path::PathBuf,
-    /// The nats-server it runs, and where that writes its ports file.
-    bin: std::path::PathBuf,
+    /// Where its nats-server writes its ports file.
     ports_dir: std::path::PathBuf,
     port: u16,
     /// One account per role (hgl-ai#141), not one account with permissions.
@@ -186,7 +185,6 @@ impl Hub {
             reg: std::sync::Mutex::new(reg),
             conf: conf_path,
             store,
-            bin: bin.clone(),
             ports_dir: ports_dir.clone(),
             port,
             accounts,
@@ -195,9 +193,28 @@ impl Hub {
     }
 
     /// Rewrite `nats.conf` from the registry and reload the hub as `server user add`
-    /// does: SIGHUP through the pid file.
+    /// does: SIGHUP through the pid file, then the probe key only this file holds (the
+    /// one-account layout; the accounts layout has no probe and gets time instead).
     fn reload(&self) {
-        let reg = self.reg.lock().unwrap();
+        let probe = nkeys::KeyPair::new_user();
+        self.reload_with(Some(&probe.public_key()));
+        if self.accounts {
+            std::thread::sleep(Duration::from_millis(500));
+        } else {
+            let seed = probe.seed().unwrap();
+            assert!(
+                hgl_ai_install::sys::probe_hub(&self.url, &seed, Duration::from_secs(10)),
+                "the hub serves the reloaded nats.conf"
+            );
+        }
+    }
+
+    /// Write `nats.conf` from the registry with `probe` and SIGHUP the hub.
+    fn reload_with(&self, probe: Option<&str>) {
+        let reg = Registry {
+            probe: probe.map(String::from),
+            ..self.reg.lock().unwrap().clone()
+        };
         std::fs::write(
             &self.conf,
             render_conf_ws(
@@ -212,12 +229,7 @@ impl Hub {
         let env =
             hgl_ai_install::Env::from_process(self.conf.with_file_name("config.toml")).unwrap();
         let sys = hgl_ai_install::RealSystem::new(env);
-        let hub = hgl_ai_install::service::HubProcess {
-            program: self.bin.clone(),
-            conf: self.conf.clone(),
-        };
-        assert!(hgl_ai_install::service::reload_hub(&sys, &hub, &self.store).unwrap());
-        std::thread::sleep(Duration::from_millis(500));
+        assert!(hgl_ai_install::service::reload_hub(&sys, &self.conf, &self.store).unwrap());
     }
 
     async fn bus(&self, who: &str) -> Bus {

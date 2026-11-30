@@ -221,6 +221,9 @@ pub trait System {
         accept: &dyn Fn(&Identity) -> bool,
     ) -> bool;
     fn port_open(&self, host: &str, port: u16) -> bool;
+    /// Whether the hub at `url` accepts the NKey `seed` within a few seconds: the reload
+    /// probe of `server user add`, whose key only the newly written `nats.conf` holds.
+    fn hub_serves(&self, url: &str, seed: &str) -> bool;
 
     /// Write atomically with `mode`, creating parent directories.
     fn write(&self, p: &Path, data: &[u8], mode: u32) -> io::Result<()>;
@@ -323,6 +326,9 @@ impl System for RealSystem {
             .into_iter()
             .any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(1)).is_ok())
     }
+    fn hub_serves(&self, url: &str, seed: &str) -> bool {
+        probe_hub(url, seed, Duration::from_secs(15))
+    }
     fn write(&self, p: &Path, data: &[u8], mode: u32) -> io::Result<()> {
         write_atomic(p, data, mode)
     }
@@ -418,6 +424,10 @@ impl System for DryRun<'_> {
     fn port_open(&self, host: &str, port: u16) -> bool {
         self.inner.port_open(host, port)
     }
+    fn hub_serves(&self, _url: &str, _seed: &str) -> bool {
+        self.say("would check that the hub serves the new nats.conf");
+        true
+    }
     fn write(&self, p: &Path, _data: &[u8], mode: u32) -> io::Result<()> {
         self.say(&format!("would write {} (mode {mode:o})", p.display()));
         Ok(())
@@ -462,6 +472,37 @@ impl System for DryRun<'_> {
         self.say(&format!("would run: {cmd}"));
         Ok(Output::success(""))
     }
+}
+
+/// Connect to the hub at `url` with the NKey `seed`, retrying until `wait` passes. On a
+/// thread of its own with its own runtime: callers may already be inside one.
+pub fn probe_hub(url: &str, seed: &str, wait: Duration) -> bool {
+    let (url, seed) = (url.to_string(), seed.to_string());
+    let probe = std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return false;
+        };
+        rt.block_on(async {
+            let end = tokio::time::Instant::now() + wait;
+            loop {
+                let opts = async_nats::ConnectOptions::with_nkey(seed.clone())
+                    .connection_timeout(Duration::from_secs(2));
+                if let Ok(c) = opts.connect(url.as_str()).await
+                    && c.flush().await.is_ok()
+                {
+                    return true;
+                }
+                if tokio::time::Instant::now() >= end {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+    });
+    probe.join().unwrap_or(false)
 }
 
 /// Search a `PATH` value for an executable file.
@@ -794,6 +835,8 @@ pub(crate) mod fake {
         /// Files outside the root at fixed system paths (`/etc/systemd/system/...`), read
         /// by `read` and `exists`.
         pub system_files: RefCell<BTreeMap<PathBuf, String>>,
+        /// The answer to `hub_serves` (recorded as the query `probe URL`).
+        pub serves: std::cell::Cell<bool>,
         /// `signal_checked`: the running processes. A signal is recorded as the `run`
         /// line `signal SIG PID`.
         pub procs: RefCell<BTreeMap<u32, Identity>>,
@@ -816,6 +859,7 @@ pub(crate) mod fake {
                 readable: RefCell::new(std::collections::BTreeSet::new()),
                 secrets: RefCell::new(std::collections::VecDeque::new()),
                 procs: RefCell::new(BTreeMap::new()),
+                serves: std::cell::Cell::new(true),
                 system_files: RefCell::new(BTreeMap::new()),
             }
         }
@@ -830,6 +874,15 @@ pub(crate) mod fake {
         }
         pub fn on(&self, f: impl Fn(&Cmd) -> Output + 'static) {
             *self.respond.borrow_mut() = Box::new(f);
+        }
+        /// `query` command lines, in order.
+        pub fn queries(&self) -> Vec<String> {
+            self.cmds
+                .borrow()
+                .iter()
+                .filter(|(m, _)| !*m)
+                .map(|(_, c)| c.line())
+                .collect()
         }
         /// `run` command lines, in order.
         pub fn runs(&self) -> Vec<String> {
@@ -908,6 +961,12 @@ pub(crate) mod fake {
         }
         fn port_open(&self, _host: &str, _port: u16) -> bool {
             self.ports_open.get()
+        }
+        fn hub_serves(&self, url: &str, _seed: &str) -> bool {
+            self.cmds
+                .borrow_mut()
+                .push((false, Cmd::new("probe").arg(url)));
+            self.serves.get()
         }
         fn write(&self, p: &Path, data: &[u8], mode: u32) -> io::Result<()> {
             self.guard(p);

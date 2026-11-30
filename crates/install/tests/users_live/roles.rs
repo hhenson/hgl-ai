@@ -258,6 +258,61 @@ async fn roles_hold_and_seats_cannot_speak_as_the_owner() {
     }
 }
 
+/// `server user add` counts a change as applied only once the hub accepts a key that
+/// only the new `nats.conf` holds (hgl-ai#407): refused before the reload, and after a
+/// reload of a file without it; accepted after the reload of the file with it. The key
+/// may connect and nothing more.
+#[tokio::test]
+async fn a_reload_is_proven_by_a_key_only_the_new_file_holds() {
+    use hgl_ai_install::sys::probe_hub;
+    let Some(hub) = Hub::start() else { return };
+    let probe = nkeys::KeyPair::new_user();
+    let seed = probe.seed().unwrap();
+    let short = Duration::from_millis(300);
+    assert!(
+        !probe_hub(&hub.url, &seed, short),
+        "not in the running file"
+    );
+    hub.reload_with(None);
+    assert!(
+        !probe_hub(&hub.url, &seed, short),
+        "reloaded, but not that file"
+    );
+    hub.reload_with(Some(&probe.public_key()));
+    assert!(
+        probe_hub(&hub.url, &seed, Duration::from_secs(10)),
+        "that file is served"
+    );
+
+    let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let e2 = errors.clone();
+    let c = async_nats::ConnectOptions::with_nkey(seed)
+        .event_callback(move |e| {
+            let e2 = e2.clone();
+            async move {
+                if let async_nats::Event::ServerError(e) = e {
+                    e2.lock().unwrap().push(e.to_string());
+                }
+            }
+        })
+        .connect(&hub.url)
+        .await
+        .unwrap();
+    c.publish("hgl.notes.claude", "x".into()).await.unwrap();
+    c.flush().await.unwrap();
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while errors.lock().unwrap().is_empty() && std::time::Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let errors = errors.lock().unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.to_lowercase().contains("permissions violation")),
+        "{errors:?}"
+    );
+}
+
 /// Adding or removing a hub user reloads the hub: connections that stay valid are kept.
 #[tokio::test]
 async fn a_reload_keeps_connections() {
