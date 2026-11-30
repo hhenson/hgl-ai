@@ -5,13 +5,15 @@
 //! | --- | --- | --- |
 //! | claude | `claude -p "/usage"` | `orgId/email` of `claude auth status` |
 //! | codex | the last `rate_limits` of the newest `~/.codex/sessions/**/rollout-*.jsonl` | `tokens.account_id` of `~/.codex/auth.json` |
-//! | agy | `agy -p "/usage"` | the `applyAuthResult: email=` line of its newest log |
+//! | agy | `agy -p "/usage" --output-format json` | the `applyAuthResult: email=` line of its newest log |
 //!
 //! Probing costs no model turn: slash commands only. A source that fails or does not parse
 //! skips its runtime or keeps the raw lines; it never fails the collection. No token is
 //! read into a kept value: the account files are parsed into the id fields alone.
 
+pub mod auth;
 pub mod parse;
+pub mod unattended;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -39,6 +41,7 @@ const MAX_FILE_BYTES: u64 = 64 << 20;
 /// Where the sources are; [`Sources::from_env`] gives the agent user's.
 #[derive(Debug, Clone)]
 pub struct Sources {
+    pub credentials: auth::ProbeCredentials,
     pub claude: PathBuf,
     pub agy: PathBuf,
     pub codex_home: Option<PathBuf>,
@@ -55,6 +58,7 @@ impl Sources {
         let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
         let home = var("HOME").map(PathBuf::from);
         Sources {
+            credentials: auth::ProbeCredentials::new(home.as_deref(), |k| std::env::var_os(k)),
             claude: var("HGL_AI_USAGE_CLAUDE").map_or_else(|| "claude".into(), PathBuf::from),
             agy: var("HGL_AI_USAGE_AGY").map_or_else(|| "agy".into(), PathBuf::from),
             codex_home: var("CODEX_HOME")
@@ -92,6 +96,13 @@ pub async fn collect(src: &Sources, runtimes: &[Runtime], host: &str) -> Vec<Col
     [c, x, a].into_iter().flatten().collect()
 }
 
+fn require_credential(src: &Sources, rt: Runtime) -> Result<(), String> {
+    src.credentials
+        .present(rt)
+        .then_some(())
+        .ok_or_else(|| "not signed in".into())
+}
+
 /// Collect one runtime, returning its skip reason if it cannot supply an observation.
 pub async fn collect_runtime(
     src: &Sources,
@@ -107,6 +118,7 @@ pub async fn collect_runtime(
 
 /// Resolve the signed-in account even when its usage source cannot supply an observation.
 pub async fn fingerprint(src: &Sources, runtime: Runtime) -> Result<String, String> {
+    require_credential(src, runtime)?;
     let id = match runtime {
         Runtime::Claude => return Ok(claude_account(src).await?.account),
         Runtime::Codex => {
@@ -153,6 +165,7 @@ pub struct ClaudeAccount {
 }
 
 pub async fn claude_account(src: &Sources) -> Result<ClaudeAccount, String> {
+    require_credential(src, Runtime::Claude)?;
     let login = parse::claude_login(&run(&src.claude, &["auth", "status"], src.timeout).await?)?;
     Ok(ClaudeAccount {
         account: account_fingerprint(&login.id),
@@ -166,6 +179,7 @@ pub async fn collect_claude(
     host: &str,
     login: ClaudeAccount,
 ) -> Result<UsageRecord, String> {
+    require_credential(src, Runtime::Claude)?;
     let text = run(&src.claude, &["-p", "/usage"], src.timeout).await?;
     let now = Utc::now();
     Ok(record(
@@ -179,8 +193,44 @@ pub async fn collect_claude(
     ))
 }
 
+/// agy's structured quota response.
+const AGY_USAGE_ARGS: [&str; 4] = ["-p", "/usage", "--output-format", "json"];
+
+/// A structured authentication failure distinguishes a signed-out CLI from a failed probe.
+fn agy_signed_in(success: bool, result: &serde_json::Value) -> Option<bool> {
+    if success && result["status"] == "SUCCESS" {
+        Some(true)
+    } else if result["error"]
+        .as_str()
+        .is_some_and(|s| s.to_ascii_lowercase().contains("authenticat"))
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 async fn agy(src: &Sources, host: &str) -> Result<UsageRecord, String> {
-    let text = run(&src.agy, &["-p", "/usage"], src.timeout).await?;
+    if let Some(probe) = unattended::auth_probe(&src.credentials, Runtime::Agy)? {
+        let (ok, models) =
+            cli_output(&src.agy, &[probe], src.timeout.min(Duration::from_secs(20))).await?;
+        if !unattended::agy_has_models(ok, &models) {
+            return Err("not signed in".into());
+        }
+    }
+    // Request structured results. cli_output supplies the closed stdin pipe
+    // agy needs to return an auth error without starting interactive OAuth.
+    let (success, bytes) = cli_output(&src.agy, &AGY_USAGE_ARGS, src.timeout).await?;
+    let result: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| "agy returned an invalid usage result")?;
+    match agy_signed_in(success, &result) {
+        Some(true) => {}
+        Some(false) => return Err("not signed in".into()),
+        None => return Err("agy usage check failed".into()),
+    }
+    let text = result["response"]
+        .as_str()
+        .ok_or("agy returned no usage table")?;
     let now = Utc::now();
     let home = src.agy_home.clone().ok_or("no home for agy's logs")?;
     let id = blocking(move || agy_login(&home)).await?;
@@ -190,7 +240,7 @@ async fn agy(src: &Sources, host: &str) -> Result<UsageRecord, String> {
         host,
         None,
         now,
-        parse::agy_usage(&text),
+        parse::agy_usage(text),
         None,
     ))
 }
@@ -206,6 +256,7 @@ fn agy_login(home: &Path) -> Result<String, String> {
 }
 
 async fn codex(src: &Sources, host: &str) -> Result<UsageRecord, String> {
+    require_credential(src, Runtime::Codex)?;
     let home = src.codex_home.clone().ok_or("no codex home")?;
     let host = host.to_string();
     blocking(move || {
@@ -306,28 +357,61 @@ async fn blocking<T: Send + 'static>(
 
 /// Run a CLI (stdin closed, in the home directory) and return its standard output.
 async fn run(prog: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let shown = format!("{} {}", prog.display(), args.join(" "));
-    let mut cmd = tokio::process::Command::new(prog);
+    let (ok, bytes) = cli_output(prog, args, timeout).await?;
+    if !ok {
+        return Err(if args == ["auth", "status"] {
+            "not signed in"
+        } else {
+            "CLI usage check failed"
+        }
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+// Never relay a CLI diagnostic, which may contain an OAuth URL or credential.
+async fn cli_output(
+    prog: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(bool, Vec<u8>), String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt as _;
+    const LIMIT: u64 = 128 * 1024;
+    let base = unattended::command(prog).map_err(|_| "cannot prepare CLI")?;
+    let mut cmd = tokio::process::Command::from(base);
     cmd.args(args)
-        .stdin(std::process::Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true);
     if let Some(h) = std::env::var_os("HOME").filter(|h| Path::new(h).is_dir()) {
         cmd.current_dir(h);
     }
-    let out = match tokio::time::timeout(timeout, cmd.output()).await {
-        Err(_) => return Err(format!("`{shown}` took over {timeout:?}")),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!("{} is not installed", prog.display()));
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "CLI is not installed"
+        } else {
+            "could not start CLI"
         }
-        Ok(Err(e)) => return Err(format!("`{shown}`: {e}")),
-        Ok(Ok(o)) => o,
-    };
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-        return Err(format!("`{shown}` failed ({}): {first}", out.status));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    })?;
+    tokio::time::timeout(timeout, async {
+        let mut bytes = Vec::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| "could not read CLI output")?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("CLI output too large".into());
+        }
+        let status = child.wait().await.map_err(|_| "could not wait for CLI")?;
+        Ok((status.success(), bytes))
+    })
+    .await
+    .map_err(|_| "CLI check timed out")?
 }
 
 fn read_bounded(p: &Path) -> std::io::Result<String> {

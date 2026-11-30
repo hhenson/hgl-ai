@@ -717,7 +717,7 @@ handoffs fence old deliveries. Clean shutdown clears the incarnation by revision
 
 The bridge requests background collection after a turn for its runtime, coalescing pending
 requests and waiting at least one minute after each collection. With no turn it collects
-again 15 minutes after the last run. Quota events are published independently and drained
+again 15 minutes after the last run, only for primary and fallback runtimes of the seats it serves. Quota events are published independently and drained
 on shutdown. `hgl-ai usage collect` also runs it by hand. The collector reads each
 selected CLI of the host's agent user, by slash command or file, never a model prompt:
 
@@ -725,7 +725,7 @@ selected CLI of the host's agent user, by slash command or file, never a model p
 | --- | --- | --- |
 | `claude` | `claude -p "/usage"`: `Current week\|session (<scope>): N% used · resets <time> (<zone>)` lines; the breakdown after them is ignored | `orgId/email` of `claude auth status` |
 | `codex` | the newest `rate_limits` (by event time) over the recently written `~/.codex/sessions/**/rollout-*.jsonl` whose `session_meta` is of the account; a rollout is read from its tail | `tokens.account_id` of `~/.codex/auth.json` |
-| `agy` | `agy -p "/usage"`: `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started | the `applyAuthResult: email=` line of its newest log |
+| `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started | the `applyAuthResult: email=` line of its newest log |
 
 - **PROTO-23 — One record per login.** `HGL_USAGE/<runtime>.<account>`, where
   `<account>` is the first 12 hex digits of the SHA-256 of the account id. No id, email
@@ -737,7 +737,7 @@ selected CLI of the host's agent user, by slash command or file, never a model p
   `<minutes>m`; remaining is 100 − used), `limit_reached`, and `unparsed`: source lines
   that did not parse, kept as they were (at most 20). A source that fails skips its
   runtime; one that does not parse keeps its lines; neither fails the collection.
-  `HGL_USAGE/label.<account>` holds the owner's label (`hgl-ai usage label`).
+  `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear as “Unlabelled subscription” in the console.
 - **PROTO-24 — Newest observation wins.** Every host holding a login may report it. A
   record replaces its key only if its `observed_at` is newer (compare-and-set), so the
   record stays fresh while any of those hosts is up. Each record that replaces its key

@@ -1,6 +1,6 @@
 //! Usage probes and quota refusals run independently of each other and of seat turns.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -118,14 +118,17 @@ impl RefusalTasks {
 impl<B: BusApi> Bridge<B> {
     pub(crate) fn start_usage(
         self: &Arc<Self>,
+        runtimes: impl IntoIterator<Item = Runtime>,
         collectors: &mut JoinSet<()>,
         shutdown: watch::Receiver<bool>,
     ) -> (Arc<UsageQueues>, RefusalTasks) {
         let (close, closed) = watch::channel(false);
         let mut refusals = JoinSet::new();
-        let queues = Runtime::ALL
-            .iter()
-            .map(|&runtime| {
+        let queues = runtimes
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|runtime| {
                 let collection = Arc::new(CollectionRequests::default());
                 let requests = collection.clone();
                 let bridge = self.clone();
@@ -177,6 +180,9 @@ impl<B: BusApi> Bridge<B> {
                     if let Err(e) = self.bus.usage_put(record).await {
                         tracing::warn!(%runtime, "publishing a usage observation: {e}");
                     }
+                }
+                Err(why) if why == "not signed in" => {
+                    tracing::info!(%runtime, "skipping usage collection: not signed in")
                 }
                 Err(why) => tracing::debug!(%runtime, "skipping usage collection: {why}"),
             }

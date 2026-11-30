@@ -7,6 +7,9 @@ needed. The commands use the existing installer; no profile changes its behavior
 
 ## Solo
 
+For a macOS client use the [macOS seat host and builder profile](install-profiles.md#macos-seat-host-and-builder).
+The following solo client commands are for Linux.
+
 Agents run as you and can read everything you can on this machine, including hub
 and GitHub credentials. Do not use this setup when that access is unacceptable.
 The installer describes `--same-user` as development and tests, and `doctor`

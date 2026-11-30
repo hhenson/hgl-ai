@@ -40,18 +40,18 @@ pub fn check_account(a: &str) -> Result<(), ProtoError> {
     }
 }
 
-/// Owner-given labels: `[A-Za-z0-9][A-Za-z0-9_.-]{0,31}`.
+/// Owner-given human labels, without account identifiers or control characters.
 pub fn check_label(l: &str) -> Result<(), ProtoError> {
     let ok = !l.is_empty()
         && l.len() <= 32
         && l.starts_with(|c: char| c.is_ascii_alphanumeric())
         && l.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
+            .all(|c| c.is_ascii_alphanumeric() || "_.-, ".contains(c));
     if ok {
         Ok(())
     } else {
         Err(ProtoError::Unknown {
-            what: "usage label ([A-Za-z0-9][A-Za-z0-9_.-]{0,31})",
+            what: "usage label (up to 32 letters, digits, spaces, commas, dots, underscores or hyphens)",
             value: l.to_string(),
         })
     }
@@ -194,10 +194,10 @@ mod tests {
 
     #[test]
     fn labels() {
-        for ok in ["max-1", "a", "Team_B.2"] {
+        for ok in ["max-1", "a", "Team_B.2", "Claude, hub"] {
             assert!(check_label(ok).is_ok(), "{ok}");
         }
-        for bad in ["", "-a", "a b", "a*", &"x".repeat(33)] {
+        for bad in ["", "-a", "a@b", "a*", &"x".repeat(33)] {
             assert!(check_label(bad).is_err(), "{bad}");
         }
     }

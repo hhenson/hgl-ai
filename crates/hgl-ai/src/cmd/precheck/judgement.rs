@@ -107,7 +107,9 @@ impl Runner for LocalRunner {
             .to_string_lossy();
         let (_stop, rx) = tokio::sync::watch::channel(Stop::None);
         let mut events = Events::default();
-        let result = proc::run(
+        let result = proc::run_agent(
+            model.binding.runtime,
+            &hgl_ai_usage::auth::ProbeCredentials::from_env(),
             &spec,
             Limits {
                 mem_bytes: self.mem_bytes,

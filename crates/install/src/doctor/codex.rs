@@ -2,12 +2,15 @@ use super::*;
 
 /// Signed in, per the CLI's own status command; `None` when it cannot tell.
 pub fn signed_in(sys: &dyn System, rt: Runtime, bin: &Path) -> Option<bool> {
+    let Ok(probe) = hgl_ai_usage::unattended::auth_probe(&sys.env().probe_credentials, rt) else {
+        return Some(false);
+    };
     let b = bin.display().to_string();
     let cmd = match rt {
-        Runtime::Claude => Cmd::new(b).args(["auth", "status", "--json"]),
-        Runtime::Codex => Cmd::new(b).args(["login", "status"]),
-        // No status command: listing models needs a session but no model turn.
-        Runtime::Agy => Cmd::new(b).arg("models"),
+        Runtime::Claude => Cmd::unattended(b).args(["auth", "status", "--json"]),
+        Runtime::Codex => Cmd::unattended(b).args(["login", "status"]),
+        // models checks both subscription and Gemini API-key logins without starting OAuth.
+        Runtime::Agy => Cmd::unattended(b).arg(probe?),
     };
     let o = sys.query(&cmd.timeout(PROBE)).ok()?;
     if o.timed_out || o.code.is_none() {
@@ -19,12 +22,10 @@ pub fn signed_in(sys: &dyn System, rt: Runtime, bin: &Path) -> Option<bool> {
             .and_then(|v| v.get("loggedIn").and_then(serde_json::Value::as_bool))
             .or(if o.ok() { None } else { Some(false) }),
         Runtime::Codex => Some(o.ok()),
-        Runtime::Agy => Some(
-            o.ok()
-                && o.stdout
-                    .lines()
-                    .any(|l| !l.trim().is_empty() && !l.starts_with("Fetching")),
-        ),
+        Runtime::Agy => Some(hgl_ai_usage::unattended::agy_has_models(
+            o.ok(),
+            o.stdout.as_bytes(),
+        )),
     }
 }
 
@@ -45,18 +46,9 @@ const NO_SESSION: &str = "00000000-0000-0000-0000-000000000000";
 /// directory under `work_root` writable, writes there; a CLI without profiles ignores the
 /// overrides and runs read-only. `codex config`: the configuration (`config.toml` and the
 /// overrides) loads under `--strict-config`, which every turn passes.
-pub(super) fn codex_checks(
-    sys: &dyn System,
-    bin: &Path,
-    work_root: &Path,
-    used: bool,
-) -> Vec<Check> {
+pub(super) fn codex_checks(sys: &dyn System, bin: &Path, work_root: &Path) -> Vec<Check> {
     let bad = |name: &str, detail: String, fix: &str| {
-        if used {
-            Check::fail(name, format!("{detail}; a seat uses it"), fix)
-        } else {
-            Check::warn(name, detail, fix)
-        }
+        Check::fail(name, format!("{detail}; a seat uses it"), fix)
     };
     let unknown = |name: &str, detail: String| Check::new(name, Level::Warn, detail, None);
     let b = bin.display().to_string();
@@ -73,7 +65,7 @@ pub(super) fn codex_checks(
     out.push(match sys.mkdir(&dir) {
         Err(e) => unknown(name, format!("no probe directory {}: {e}", dir.display())),
         Ok(()) => {
-            let cmd = Cmd::new(b.clone())
+            let cmd = Cmd::unattended(b.clone())
                 .args(["sandbox", "-P", CODEX_PROFILE, "-C"])
                 .arg(dir.display().to_string())
                 .args(overrides.iter().cloned())
@@ -105,7 +97,7 @@ pub(super) fn codex_checks(
     });
 
     let name = "codex config";
-    let cmd = Cmd::new(b)
+    let cmd = Cmd::unattended(b)
         .args(["exec", "resume", "--strict-config"])
         .args(overrides)
         .args(["--skip-git-repo-check", NO_SESSION, "-"])
@@ -139,9 +131,5 @@ pub(super) fn codex_checks(
 }
 
 pub(super) fn seat_uses(cfg: Option<&Config>, rt: Runtime) -> bool {
-    cfg.is_some_and(|c| {
-        c.seats
-            .iter()
-            .any(|s| s.binding.runtime == rt || s.fallback.iter().any(|b| b.runtime == rt))
-    })
+    cfg.is_some_and(|c| c.seat_uses_runtime(rt))
 }

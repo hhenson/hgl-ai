@@ -987,7 +987,9 @@ impl<B: BusApi> Bridge<B> {
         {
             return Outcome::Busy("waiting for an awake claim".into());
         }
-        let run = proc::run(
+        let run = proc::run_agent(
+            r.runtime,
+            &self.opts.usage_sources.credentials,
             &spec,
             limits,
             job.stop.clone(),

@@ -575,7 +575,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     // The label in force, not the one the record was written with.
     const label = json(raw.HGL_USAGE.get(`label.${u.account}`) ?? "")?.label;
     const base = {
-      login: label ?? u.account,
+      login: typeof label === "string" && label ? label : "Unlabelled subscription",
       runtime: u.runtime,
       host: u.host,
       plan: opt(u.plan),
@@ -583,7 +583,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       limit: opt(u.limit_reached),
     };
     const buckets = (u.buckets ?? []) as Json[];
-    const none = { scope: null, window: null, used_pct: null, resets: null, risk: null, level: null, severity: null, projected: null };
+    const none = { scope: null, window: null, used_pct: null, resets: null, risk: null, level: null, severity: null, projected: null, limit_status: null };
     if (!buckets.length) out.usage.push({ id: key, ...base, ...none });
     for (const b of buckets) {
       const r = runOut(b.used_pct, stampMs(b.resets_at ?? ""), b.window, stampMs(u.observed_at ?? ""), ctx.now);
@@ -598,6 +598,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
         risk: r.text,
         level: r.level,
         severity: severity(b.used_pct, r.level),
+        limit_status: r.level === "reset" ? null : b.used_pct >= 100 ? "Limit reached" : b.used_pct >= 90 ? "Near limit" : null,
         projected: r.projected,
         // The limit the source said was reached is of a window that has since reset.
         ...(r.level === "reset" ? { limit: null } : {}),

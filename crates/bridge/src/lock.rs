@@ -1,7 +1,7 @@
 //! Exclusive `flock(2)` locks on files.
 //!
 //! - Turn lock `<task_dir>/turn.lock` ([`FileLock::turn`]): held for a turn. Its open
-//!   file is the agent's stdin, holding the turn's input ([`FileLock::input`]), so the
+//!   file is inherited by the agent, holding the turn's input ([`FileLock::input`]), so the
 //!   lock stays held while any process of the turn keeps it, even if the bridge itself
 //!   died; a second turn in that directory cannot start.
 //! - Seat lock `<data_dir>/seats/<seat>.lock` ([`FileLock::try_exclusive`]): held by
