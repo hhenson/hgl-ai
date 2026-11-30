@@ -1564,12 +1564,18 @@ fn local_task_builds_use_the_inherited_config_relative_wrapper() {
             .env("HGL_AI_TASK_DIR", &task)
             .env("HGL_AI_CONFIG", dir.0.join("missing"))
             .env("CARGO_HOME", &shared)
+            // Cached builder jobs share an intermediate directory. This fixture needs
+            // a fresh compilation for each config filename to observe the wrapper.
+            .env("CARGO_BUILD_BUILD_DIR", task.join("build/intermediates"))
             .env_remove("RUSTC_WRAPPER")
             .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
             .output()
             .unwrap();
         assert!(o.status.success(), "{}", text(&o));
-        assert!(task.join("build/wrapper-used").is_file());
+        assert!(
+            task.join("build/wrapper-used").is_file(),
+            "{name}: wrapper did not run"
+        );
         std::fs::remove_file(conf).unwrap();
     }
 }
