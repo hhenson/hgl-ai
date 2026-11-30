@@ -38,6 +38,11 @@ Roles and gates are in `docs/roles.md`; notes and worktrees in `docs/protocol.md
    `hgl-ai cap --no-address-limit`), against the pinned hgraph SDK. The list of
    unsupported cases does not grow. Run local builds in the foreground, never background
    them in the shell; wait for and report their summaries before ending the turn.
+   Use scripted or virtual time in unit tests. Put real-time and real-process tests
+   in the path-gated integration tier (hgl-ai#305). Fix flakes by moving the test or
+   fixing its race without widening the timeout (HPH, 2026-11-29, "I dislike realtime
+   tests in unit testing ... split these kinds of tests into an integration test
+   that we can run when we explicitly touch that code", hgl-ai#342).
 6. Open the pull request: what changed, the rule ids, the checks with counts, and
    `Closes #N` (in another repository `Part of hhenson/hgl-compiler#N`). Where Core and
    the compiler both change, Core's pull request comes first and the compiler pins it.
@@ -76,12 +81,16 @@ findings, and a `done` note.
   any file outside `docs/**` and `*.md` gets a review of the resolution only, when a
   clean receipt covers the work before the merge; otherwise the whole change is reviewed.
   On hgl-ai approved pull requests land as a train (HPH 2026-11-29). The first one is
-  gated on `main` as usual (ROLE-10). Each later one, in Ready order, merges the head of
-  the approved pull request ahead of it instead of `main`, and the original reviewer
-  checks only that merge. The controller may make a merge with no conflict or with
-  conflicts only in documentation. A code conflict goes to the author, unless the
-  controller's family is not the original reviewer's (ROLE-11); then the controller may
-  resolve it. They land in that order, so `main` only gains a pull request that
+  gated on `main` as usual (ROLE-10). In Ready order, each later car merges the exact
+  Ready head of the car ahead. Keep the PR base on `main`, since `gh land` merges
+  into the base branch. Write `Stacked on #N; lands after it` in the PR body and
+  review only the delta over the car ahead (HPH, 2026-11-30, "Since you intend to
+  merge 329 next you may as well start the stack onto 327", hgl-ai#342).
+  The author seat pushes every merge into its PR branch using the fleet bot account,
+  so the lander can approve the last push (HPH, 2026-11-29, hgl-ai#323 and hgl-ai#342).
+  A code conflict goes to the author. The controller may prepare the resolution
+  if its family differs from the original reviewer's (ROLE-11).
+  They land in that order, so `main` only gains a pull request that
   contains every one ahead of it. A car's merge of the car ahead with no conflict carries
   its receipt once the car ahead's head is reachable from `main` (ROLE-11, HPH 2026-11-29).
   A stored `not-run` blocks the same head, proposed base and recipe on later train passes.

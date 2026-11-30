@@ -24,6 +24,14 @@ Open decisions are issues in this repository.
   pins. Judges receipts, adds a few probes of its own, sends back or approves,
   lands one change at a time against the current `main`, and updates `main`
   and `landed.log`.
+  On hgl-ai, the controller lands only through the delegated lander's exact-head
+  approval with `gh land` and `landing_via_sudo` (see `docs/install.md`).
+  `gated_main` requires one approval, dismisses stale reviews, requires approval
+  of the last push and requires `lint`, `test (ubuntu-latest)` and `web`.
+  Strict up-to-date checks, admin merges and bypasses are disabled (HPH,
+  2026-11-29, "Ultimately we need to remove the admin merge and rather use fine
+  grained tokens with appropriate rights to manage this. I don't like the having
+  to force to merge", hgl-ai#342).
 - **Screen** (seat and hub role `screen`). The bridge checks a fast model's
   shadow decisions against active rules, the note kind, the sender role and
   the decision log. It forwards sensitive or uncertain notes and records

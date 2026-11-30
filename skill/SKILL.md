@@ -101,6 +101,11 @@ The first body line names runtime and action: `[codex] Ready: hgl-compiler#980 a
   it, so it outlives your turn), then `build wait ID`.
   Not run (a missing SDK, tool or recipe) goes to the controller as `blocked`; never work
   around it. A recipe change is a pull request to the repository's `recipes/`.
+- Use scripted or virtual time in unit tests. Put real-time and real-process tests
+  in the path-gated integration tier (hgl-ai#305). Fix flakes by moving the test or
+  fixing its race without widening the timeout (HPH, 2026-11-29, "I dislike realtime
+  tests in unit testing ... split these kinds of tests into an integration test
+  that we can run when we explicitly touch that code", hgl-ai#342).
 - Every other build, test, probe and generated program runs under
   `hgl-ai cap SIZE --time DUR -- ...`: 32G for one compiler run or program,
   64G for a C++ build or a whole-workspace build or test. A hit cap is a finding;
