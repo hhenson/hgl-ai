@@ -725,6 +725,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn github_codeowners_edit_is_tier_three() {
+        let path = ".github/CODEOWNERS";
+        let rules = settings().gate_rules("hgl-ai");
+        for bug in [false, true] {
+            assert_eq!(
+                classify("hgl-ai", &rules, &[file(path, 1)], false, bug),
+                (3, BTreeSet::from([path]))
+            );
+        }
+    }
+
     fn pr(head: &str, count: usize, labels: &[Value]) -> Value {
         let full = settings().full("hgl-ai");
         json!({
