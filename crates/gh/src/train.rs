@@ -250,7 +250,7 @@ impl BuildPosition<'_> {
     pub(crate) async fn conflicts<G: crate::exec::Gh>(self, gh: &G, head: &str) -> Result<bool> {
         Ok(matches!(
             history::predict_with_token(self.url, head, self.base, gh.git_read_token()).await?,
-            history::Prediction::Conflict
+            history::Prediction::Conflict(_)
         ))
     }
 }
@@ -777,6 +777,25 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
     ahead: &str,
     inspector: &I,
 ) -> Result<()> {
+    sendback_conflict(
+        gh, settings, bus, repo, lock, snapshot, index, ahead, inspector, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    index: usize,
+    ahead: &str,
+    inspector: &I,
+    conflict: Option<(&str, &[String])>,
+) -> Result<()> {
     use crate::{bot, exec, gate, land, state};
     use hgl_ai_proto::{Kind, Note};
     key(repo)?;
@@ -798,36 +817,33 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
         "[{}] Sent back: {}#{} at {} merge {}",
         settings.controller_runtime, repo, car.pr, car.head, ahead
     );
-    let body = format!(
-        "{first}\n\nMerge {ahead} into the branch at {} and resolve conflicts only; send Ready at the resulting head.\n",
-        car.head
-    );
     if let Some(p) = &snapshot.train.pending {
         if p.op != Operation::Sendback
             || p.pr != car.pr
             || p.from != car.head
             || p.to != ahead
             || p.notes.is_empty()
-            || p.notes.iter().any(|n| n.body != body)
+            || p.notes
+                .iter()
+                .any(|n| n.body.lines().next() != Some(first.as_str()))
         {
             return Err(Error::Invalid("another train operation is pending".into()));
         }
     } else {
-        let actual_ahead = if index == 0 {
-            gate::main_head(gh, settings, repo).await?
-        } else {
-            let previous = &snapshot.train.cars[index - 1];
-            let p = gate::fetch_pr(gh, settings, repo, previous.pr).await?;
-            if p.state != "open" || p.draft || p.head != previous.head {
-                return Err(Error::Invalid("car ahead changed".into()));
-            }
-            p.head
-        };
+        let main = gate::main_head(gh, settings, repo).await?;
+        if conflict.is_some_and(|(checked, _)| checked != main) {
+            return Err(Error::Invalid(
+                "main changed after checking conflicts".into(),
+            ));
+        }
+        let prior = index.checked_sub(1).map(|i| &snapshot.train.cars[i]);
+        let actual_ahead = proposed_main(gh, settings, repo, prior, &main).await?;
         if pr.state != "open"
             || pr.draft
             || pr.merged
             || pr.head != car.head
-            || actual_ahead != ahead
+            || pr.base != "main"
+            || actual_ahead.as_deref() != Some(ahead)
         {
             return Err(Error::Invalid("train heads changed before sendback".into()));
         }
@@ -859,34 +875,40 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
             true,
         )
         .await?;
-        if seats.is_empty() {
+        let [seat] = seats.as_slice() else {
             return Err(Error::Invalid(
-                "no author seat found for train sendback".into(),
+                "train sendback requires one current author seat".into(),
             ));
+        };
+        let mut body = format!(
+            "{first}\n\nMerge {ahead} into the branch at {} and resolve conflicts only; send Ready at the resulting head (merge only).\n",
+            car.head
+        );
+        if let Some((_, paths)) = conflict
+            && !paths.is_empty()
+        {
+            body.push_str("\nConflicting paths\n\n");
+            for path in paths {
+                body.push_str(&format!("    {path}\n"));
+            }
         }
-        let notes = seats
-            .into_iter()
-            .map(|seat| {
-                let mut note = Note::new(
-                    settings.controller.clone(),
-                    seat,
-                    Kind::Sendback,
-                    body.clone(),
-                );
-                note.repo = Some(repo.to_string());
-                note.issue = issue;
-                note.head = Some(car.head.clone());
-                note.branch = Some(pr.branch.clone());
-                note
-            })
-            .collect();
+        let mut note = Note::new(
+            settings.controller.clone(),
+            seat.clone(),
+            Kind::Sendback,
+            body,
+        );
+        note.repo = Some(repo.to_string());
+        note.issue = issue;
+        note.head = Some(car.head.clone());
+        note.branch = Some(pr.branch.clone());
         snapshot.train.pending = Some(Pending {
             op: Operation::Sendback,
             pr: car.pr,
             from: car.head.clone(),
             to: ahead.to_string(),
-            notes,
-            result: None,
+            notes: vec![note],
+            result: Some(main),
             tree: None,
             at: None,
             refused: false,
@@ -898,6 +920,7 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
         .pending
         .as_ref()
         .expect("intent was recorded");
+    let body = &pending.notes[0].body;
     let path = format!("repos/{full_repo}/issues/{}/comments?per_page=100", car.pr);
     let comments = exec::get_list(gh, &path)
         .await?
@@ -926,6 +949,13 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
             ));
         }
         let gate_main = gate::main_head(gh, settings, repo).await?;
+        if pending
+            .result
+            .as_ref()
+            .is_some_and(|main| main != &gate_main)
+        {
+            return Err(Error::Invalid("main changed before sendback".into()));
+        }
         if !inspector.inspect(&car, ahead).await?.can_sendback() {
             return Err(Error::Invalid("train gate changed before sendback".into()));
         }
@@ -940,6 +970,7 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
         if final_pr.head != car.head
             || final_pr.state != "open"
             || final_pr.draft
+            || final_pr.base != "main"
             || !pending.sendback_branch_is_current(&final_pr, &full_repo)
             || final_ahead != ahead
             || gate::main_head(gh, settings, repo).await? != gate_main
@@ -956,7 +987,7 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
             gh,
             "POST",
             &format!("repos/{full_repo}/issues/{}/comments", car.pr),
-            &[("body", &body)],
+            &[("body", body)],
         )
         .await?;
         let read_back = exec::get_list(gh, &path)
@@ -973,6 +1004,20 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
             ));
         }
     }
+    if let Some(main) = &pending.result {
+        let current = gate::fetch_pr(gh, settings, repo, car.pr).await?;
+        let prior = index.checked_sub(1).map(|i| &snapshot.train.cars[i]);
+        if current.head != car.head
+            || current.state != "open"
+            || current.draft
+            || current.base != "main"
+            || !pending.sendback_branch_is_current(&current, &full_repo)
+            || !position_is_current(gh, settings, repo, prior, main, ahead).await?
+        {
+            snapshot.train.pending = None;
+            return write(bus, repo, lock, snapshot).await;
+        }
+    }
     for note in &pending.notes {
         if hold_now(bus).await?.is_some() {
             return Err(Error::Locked(
@@ -980,12 +1025,72 @@ pub async fn sendback<G: crate::exec::Gh, I: Inspect>(
             ));
         }
         lock.confirm("train sendback note").await?;
-        bus.send(note).await?;
+        let id = if pending.result.is_some() {
+            sendback_id(repo, car.pr, &car.head, ahead)
+        } else {
+            note.msg_id()
+        };
+        if bus
+            .retained_note(Some(&note.recipient), 1, &id)
+            .await?
+            .is_none()
+        {
+            bus.send_with_id(note, &id).await?;
+        }
     }
     snapshot.train.cars[index].asked = Some(ahead.to_string());
     snapshot.train.cars[index].asked_at = pending.notes.first().map(|n| n.created_at.clone());
     snapshot.train.pending = None;
     write(bus, repo, lock, snapshot).await?;
+    Ok(())
+}
+
+fn sendback_id(repo: &str, pr: u64, head: &str, ahead: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let key = format!("{repo}#{pr} {head} {ahead}");
+    format!("train-conflict-{:x}", Sha256::digest(key))
+}
+
+async fn alert_stalled_author(
+    settings: &crate::Settings,
+    bus: &Bus,
+    lock: &LandLock,
+    repo: &str,
+    car: &Car,
+    ahead: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    if !car
+        .asked_at
+        .as_deref()
+        .and_then(crate::table::parse_time)
+        .is_some_and(|at| now - at >= chrono::Duration::minutes(30))
+    {
+        return Ok(());
+    }
+    let id = format!("{}-stalled", sendback_id(repo, car.pr, &car.head, ahead));
+    if bus
+        .retained_note(Some(&settings.controller), 1, &id)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let mut note = hgl_ai_proto::Note::new(
+        settings.coord_seat.clone(),
+        settings.controller.clone(),
+        hgl_ai_proto::Kind::Note,
+        format!(
+            "[coord] Merge-only request still waiting after 30 minutes for {repo}#{} at {} against {ahead}.",
+            car.pr, car.head
+        ),
+    );
+    note.repo = Some(repo.to_owned());
+    note.issue = car.pr;
+    note.head = Some(car.head.clone());
+    lock.confirm("alerting on a stalled merge-only request")
+        .await?;
+    bus.send_with_id(&note, &id).await?;
     Ok(())
 }
 
@@ -2086,7 +2191,12 @@ pub async fn resume<G: crate::exec::Gh>(
                 true
             } else if pending.op == Operation::Sendback {
                 if !pending.sendback_branch_is_current(&pr, &settings.full(repo))
+                    || pr.base != "main"
                     || ahead.await? != pending.to
+                    || (match &pending.result {
+                        Some(main) => crate::gate::main_head(gh, settings, repo).await? != *main,
+                        None => false,
+                    })
                 {
                     true
                 } else {
@@ -2423,15 +2533,11 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             }
             break;
         }
-        let ahead = if index == 0 {
-            crate::gate::main_head(gh, settings, repo).await?
-        } else {
-            let prior = &snapshot.train.cars[index - 1];
-            let Some(head) = predecessor_head(gh, settings, repo, prior).await? else {
-                lines.push(format!("#{}: waiting for car ahead", car.pr));
-                break;
-            };
-            head
+        let main = crate::gate::main_head(gh, settings, repo).await?;
+        let prior = index.checked_sub(1).map(|i| &snapshot.train.cars[i]);
+        let Some(ahead) = proposed_main(gh, settings, repo, prior, &main).await? else {
+            lines.push(format!("#{}: waiting for car ahead", car.pr));
+            break;
         };
         let gate = inspector.inspect(&car, &ahead).await?;
         // A non-retryable gate failure removes a car before any branch build.
@@ -2444,7 +2550,11 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             }
             break;
         }
-        if car.asked.is_some() {
+        if car.asked.as_deref() == Some(&ahead) {
+            if !dry_run {
+                alert_stalled_author(settings, bus, lock, repo, &car, &ahead, chrono::Utc::now())
+                    .await?;
+            }
             lines.push(format!("#{}: waiting for author", car.pr));
             break;
         }
@@ -2476,14 +2586,23 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                 // A durable merge intent ends this pass. The next pass settles it.
                 break;
             }
-            history::Prediction::Conflict => {
+            history::Prediction::Conflict(paths) => {
                 if !gate.can_sendback() {
                     lines.push(format!("#{}: gate waiting", car.pr));
                     break;
                 }
                 if !dry_run {
-                    sendback(
-                        gh, settings, bus, repo, lock, snapshot, index, &ahead, inspector,
+                    sendback_conflict(
+                        gh,
+                        settings,
+                        bus,
+                        repo,
+                        lock,
+                        snapshot,
+                        index,
+                        &ahead,
+                        inspector,
+                        Some((&main, &paths)),
                     )
                     .await?;
                 }
@@ -2752,7 +2871,7 @@ pub async fn step<G: crate::exec::Gh>(
                 stopped_at = Some(index);
                 break;
             }
-            if car.asked.is_some() {
+            if car.asked.as_deref() == Some(base) {
                 lines.push(format!("#{}: waiting for author", car.pr));
                 stopped_at = Some(index);
                 break;
@@ -2831,7 +2950,10 @@ pub async fn step<G: crate::exec::Gh>(
         }
         let predictions =
             history::predict_chain_with_token(url, &main, &cars, gh.git_read_token()).await?;
-        let blocked = matches!(predictions.last(), Some((_, history::Prediction::Conflict)));
+        let blocked = matches!(
+            predictions.last(),
+            Some((_, history::Prediction::Conflict(_)))
+        );
         let done = predictions.len();
         for (pr, prediction) in predictions {
             lines.push(match prediction {
@@ -2840,7 +2962,7 @@ pub async fn step<G: crate::exec::Gh>(
                 }
                 history::Prediction::Contained => format!("#{pr}: built"),
                 history::Prediction::Clean(_) => format!("#{pr}: would make clean merge"),
-                history::Prediction::Conflict => format!("#{pr}: would send merge-only request"),
+                history::Prediction::Conflict(_) => format!("#{pr}: would send merge-only request"),
             });
         }
         if blocked {

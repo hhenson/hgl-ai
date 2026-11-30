@@ -26,6 +26,7 @@ use crate::table::{self, Alert, HoldChange, PrInfo, RateLimit, Row, Table};
 use crate::{Error, Result, Settings, intake, state, store};
 
 mod alerts;
+mod conflicts;
 mod tiers;
 
 /// The shortest interval between rounds (docs/protocol.md §8).
@@ -43,15 +44,23 @@ pub struct CoordOpts {
 
 /// One round's read: the pull requests, the allowance, and repositories with no answer.
 pub async fn round<G: Gh>(gh: &G, s: &Settings) -> Result<(Vec<PrInfo>, RateLimit, Vec<String>)> {
+    parse_batch(s, &read_batch(gh, s).await?)
+}
+
+async fn read_batch(gh: &impl Gh, s: &Settings) -> Result<Value> {
     let q = table::batch_query(s.repos.len());
     let mut vars = vec![("owner".to_string(), s.owner.clone())];
     for (i, r) in s.repos.iter().enumerate() {
         vars.push((format!("r{i}"), r.clone()));
     }
     let vars: Vec<(&str, String)> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    let pages = exec::graphql(gh, &q, &vars, false).await?;
+    let mut pages = exec::graphql(gh, &q, &vars, false).await?;
+    Ok(pages.remove(0))
+}
+
+fn parse_batch(s: &Settings, batch: &Value) -> Result<(Vec<PrInfo>, RateLimit, Vec<String>)> {
     table::parse_batch(
-        &pages[0],
+        batch,
         &s.repos,
         &s.review_bot,
         &s.note_authors,
@@ -338,17 +347,35 @@ pub async fn run_with_judgement<G: Gh>(
         } else {
             Ok(())
         };
-        let read = round(gh, s).await;
+        let read = async {
+            let batch = read_batch(gh, s).await?;
+            let (infos, rate, missing) = parse_batch(s, &batch)?;
+            Ok((batch, infos, rate, missing))
+        }
+        .await;
         if read.is_err()
             && let Err(e) = retry_alerts(bus, s).await
         {
             tracing::warn!("retrying coordinator alerts: {e}");
         }
         match read {
-            Ok((infos, rate, missing)) => {
+            Ok((batch, infos, rate, missing)) => {
                 for m in &missing {
                     tracing::warn!("{}: no answer for this repository", s.full(m));
                 }
+                let change = table::hold_after(&rate, s.hold_below, hold.as_deref(), now);
+                let mut scan_error = None;
+                let conflicts = if matches!(change, HoldChange::Set(_)) {
+                    None
+                } else {
+                    match conflicts::survey(gh, s, &batch).await {
+                        Ok(counts) => counts,
+                        Err(error) => {
+                            scan_error = Some(error);
+                            None
+                        }
+                    }
+                };
                 let t = Table {
                     read: infos
                         .first()
@@ -356,8 +383,8 @@ pub async fn run_with_judgement<G: Gh>(
                         .unwrap_or_else(utc_now_stamp),
                     rate: Some(rate.clone()),
                     rows: infos.iter().map(|i| i.row.clone()).collect(),
+                    conflicts,
                 };
-                let change = table::hold_after(&rate, s.hold_below, hold.as_deref(), now);
                 match bus {
                     None => {
                         let _ = out.write_all(t.render().as_bytes());
@@ -391,6 +418,15 @@ pub async fn run_with_judgement<G: Gh>(
                     HoldChange::Set(v) => hold = Some(v),
                     HoldChange::Clear => hold = None,
                     HoldChange::Keep => {}
+                }
+                if let Some(Error::RateLimited(m)) = scan_error {
+                    hold =
+                        Some(on_rate_limit(gh, bus, last_rate.as_ref(), &m, Utc::now(), out).await);
+                    if o.once {
+                        return Err(Error::RateLimited(m));
+                    }
+                } else if let Some(error) = scan_error {
+                    tracing::warn!("checking PR conflicts: {error}");
                 }
                 if let Some(b) = bus
                     && !hold

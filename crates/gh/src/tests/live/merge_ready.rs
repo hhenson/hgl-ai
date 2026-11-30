@@ -1,0 +1,203 @@
+use super::*;
+use hgl_ai_proto::{Family, HostRecord, Role, Runtime, SeatRecord, utc_now_stamp};
+use serde_json::json;
+
+async fn history(bus: &Bus, settings: &crate::Settings, reviewer: &Seat, previous: &str) {
+    register_pr_author(bus, "alpha").await;
+    bus.host_put(&HostRecord {
+        host: "test".into(),
+        seats: vec![SeatRecord {
+            seat: reviewer.clone(),
+            role: Role::Reviewer,
+            runtime: Runtime::Agy,
+            family: Family::Claude,
+            model: "claude-test".into(),
+            effort: None,
+            turn: None,
+        }],
+        memcap_gb: 64,
+        work_root_free_gb: 200,
+        updated_at: utc_now_stamp(),
+        bridge: None,
+        accounts_capable: false,
+    })
+    .await
+    .unwrap();
+    for head in [HEAD, previous] {
+        let review = Note::new(
+            settings.controller.clone(),
+            reviewer.clone(),
+            Kind::Review,
+            "Review",
+        );
+        bus.send(&on_pr(review, head)).await.unwrap();
+        let receipt = Note::new(
+            reviewer.clone(),
+            settings.controller.clone(),
+            Kind::Receipt,
+            fixture("receipt.json").replace(HEAD, head),
+        );
+        bus.send(&on_pr(receipt, head)).await.unwrap();
+    }
+}
+
+fn on_pr(mut note: Note, head: &str) -> Note {
+    note.repo = Some("alpha".into());
+    note.issue = 7;
+    note.head = Some(head.into());
+    note
+}
+
+#[tokio::test]
+async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_restart() {
+    let Some(hub) = hub() else { return };
+    let bus = self::bus(&hub).await;
+    let mut settings = settings();
+    settings.repos = vec!["alpha".into()];
+    let reviewer = Seat::new("r1").unwrap();
+    settings.review_pools.insert(
+        "alpha".into(),
+        hgl_ai_config::ReviewPool {
+            seats: vec![reviewer.clone()],
+            ..Default::default()
+        },
+    );
+    let previous = "a".repeat(40);
+    let main = "b".repeat(40);
+    history(&bus, &settings, &reviewer, &previous).await;
+    let main_ref = json!({"object": {"sha": main}}).to_string();
+    let ready = |sender, head: &str| {
+        on_pr(
+            Note::new(
+                Seat::new(sender).unwrap(),
+                settings.coord_seat.clone(),
+                Kind::Ready,
+                format!("[codex] Ready: alpha#7 at {head} (merge only)"),
+            ),
+            head,
+        )
+    };
+    let infos = |head: &str| {
+        let batch = json!({"data": {
+            "rateLimit": {"cost": 1, "remaining": 1000, "resetAt": "2100-01-01T00:00:00Z"},
+            "r0": {"pullRequests": {"nodes": [{
+                "number": 7, "headRefOid": head, "headRefName": "codex/980-format-patterns", "baseRefName": "main"
+            }]}}
+        }});
+        crate::table::parse_batch(
+            &batch,
+            &settings.repos,
+            &settings.review_bot,
+            &settings.note_authors,
+            &settings.owner,
+            &utc_now_stamp(),
+        )
+        .unwrap()
+        .0
+    };
+    let gh = |head: &str, first_parent: &str| {
+        FakeGh::default().on("git/ref/heads/main", &main_ref).on(
+            "git/commits/",
+            &json!({"sha": head, "parents": [{"sha": first_parent}, {"sha": main}]}).to_string(),
+        )
+    };
+
+    let foreign = "c".repeat(40);
+    let no_gh = FakeGh::default();
+    bus.send(&ready("w2", &foreign)).await.unwrap();
+    crate::routing::round(&no_gh, &settings, &bus, &infos(&foreign))
+        .await
+        .unwrap();
+    assert!(no_gh.calls().is_empty());
+
+    let extra_commit = "d".repeat(40);
+    let rejected = bus.send(&ready("w1", &extra_commit)).await.unwrap().seq;
+    crate::routing::round(
+        &gh(&extra_commit, &foreign),
+        &settings,
+        &bus,
+        &infos(&extra_commit),
+    )
+    .await
+    .unwrap();
+    let controller = std::slice::from_ref(&settings.controller);
+    let (forwarded, _) = bus.read_page(controller, rejected, 20).await.unwrap();
+    assert!(
+        forwarded
+            .iter()
+            .any(|item| item.note.body.contains("repeat review escalation"))
+    );
+
+    let stale = "e".repeat(40);
+    let stale_seq = bus.send(&ready("w1", &stale)).await.unwrap().seq;
+    let moved = fixture("pr-open.json").replace(HEAD, &"f".repeat(40));
+    crate::routing::round(
+        &gh(&stale, &previous).on("pulls/7", &moved),
+        &settings,
+        &bus,
+        &infos(&stale),
+    )
+    .await
+    .unwrap();
+    let prior_reviewer = std::slice::from_ref(&reviewer);
+    assert!(
+        bus.read_page(prior_reviewer, stale_seq, 20)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert!(bus.state_keys("botreq.").await.unwrap().is_empty());
+
+    let head = "1".repeat(40);
+    let ready = ready("w1", &head);
+    let seq = bus.send(&ready).await.unwrap().seq;
+    let live_pr = fixture("pr-open.json").replace(HEAD, &head);
+    let ended = gh(&head, &previous).fail("pulls/7", "gh: read interrupted (HTTP 502)");
+    let current_infos = infos(&head);
+    assert!(
+        crate::routing::round(&ended, &settings, &bus, &current_infos)
+            .await
+            .is_err()
+    );
+    let planned = bus.state_get("coord.routing").await.unwrap().unwrap().value;
+    assert!(planned.contains("MergeReview"));
+
+    let restarted = self::bus(&hub).await;
+    let github = gh(&head, &previous).on("pulls/7", &live_pr);
+    let (first, second) = tokio::join!(
+        crate::routing::round(&github, &settings, &bus, &current_infos),
+        crate::routing::round(&github, &settings, &restarted, &current_infos)
+    );
+    first.unwrap();
+    second.unwrap();
+    // Lose the cursor once more, after the effect was acknowledged.
+    restarted
+        .state_put("coord.routing", &planned)
+        .await
+        .unwrap();
+    crate::routing::round(&github, &settings, &restarted, &current_infos)
+        .await
+        .unwrap();
+    let reviews = restarted
+        .read_page(prior_reviewer, seq, 20)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].note.head.as_deref(), Some(head.as_str()));
+    assert!(reviews[0].note.body.contains(&format!(
+        "Review only the merge of {main} and its resolution since {previous}"
+    )));
+    let requests = restarted.state_keys("botreq.").await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        restarted
+            .state_get(&requests[0])
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .contains(&head)
+    );
+}

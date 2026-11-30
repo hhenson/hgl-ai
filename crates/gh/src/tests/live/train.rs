@@ -132,6 +132,13 @@ async fn conflicting_train_pair() {
         .unwrap();
     assert_eq!(pending.op, train::Operation::Sendback);
     assert_eq!(pending.pr, 8);
+    assert!(
+        pending.notes[0]
+            .body
+            .contains(&format!("Merge {} into", r.head))
+    );
+    assert!(pending.notes[0].body.contains("    \"g.txt\"\n"));
+    assert_eq!(pending.result.as_deref(), Some(r.m1.as_str()));
     assert_eq!(runs().await.unwrap().len(), 1);
     let rev = r.rev().await;
     let key = hgl_ai_proto::build::verdict_key("demo", 8, r.name, &follower, &r.head, rev);
