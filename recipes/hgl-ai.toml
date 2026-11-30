@@ -95,6 +95,26 @@ parser = "lines"
 needs = ["tool:node", "tool:npm"]
 
 [[step]]
+name = "bridge-integration-linux"
+run = "cargo test --locked -p hgl-ai-bridge --lib the_portable_listing_finds_a_group_and_a_lock_holder -- --ignored"
+platforms = ["linux"]
+paths = ["crates/bridge/**", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "10m"
+parser = "cargo"
+needs = ["tool:cargo", "tool:lsof"]
+
+[[step]]
+name = "bridge-integration-macos"
+run = "cargo test --locked -p hgl-ai-bridge --lib the_portable_listing_finds_a_group_and_a_lock_holder -- --ignored"
+platforms = ["macos"]
+paths = ["crates/bridge/**", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "10m"
+parser = "cargo"
+needs = ["tool:cargo"]
+
+[[step]]
 name = "seatbelt-launch"
 run = "cargo test -p hgl-ai-seatbelt --locked --features integration-tests fake_launcher_refusal_never_executes_payload"
 platforms = ["linux", "macos"]
