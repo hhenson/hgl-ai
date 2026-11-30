@@ -106,13 +106,18 @@ Set the `TAP_TOKEN` Actions secret on `hgl-ai` to a fine-grained personal access
 token scoped to `hhenson/homebrew-hgraph` only, with **Contents** and
 **Pull requests** read/write.
 
-Once the version change lands, fetch `origin/main` and replace `YEAR.MONTH.COUNT`
-with its Cargo workspace version. The owner's release step is tag-only. Never
-run `gh release create` by hand.
+1. Fetch tags with `git fetch --tags origin` and run
+   `python3 ci/next-release-version.py` for the next `YEAR.MONTH.COUNT`.
+   Set that version in `Cargo.toml`, run `cargo update --workspace` to refresh
+   `Cargo.lock`, and update `hgl_ai` in `containers/versions.toml`. Open a
+   version bump PR with those changes.
+2. After the PR merges, fetch `origin/main`. The owner tags the commit that
+   merged the bump, using its exact workspace version. Replace `MERGED_COMMIT`
+   and `YEAR.MONTH.COUNT` below. Never run `gh release create` by hand.
 
 ```sh
 git fetch origin main
-git tag YEAR.MONTH.COUNT origin/main && git push origin YEAR.MONTH.COUNT
+git tag YEAR.MONTH.COUNT MERGED_COMMIT && git push origin YEAR.MONTH.COUNT
 ```
 
 The [Release workflow](../.github/workflows/release.yml) builds the Linux x86_64
@@ -121,7 +126,11 @@ the Homebrew formula. On a tag push it uploads the verified files to a draft,
 publishes the release, and opens the formula PR in the tap. A manual
 `workflow_dispatch` builds and verifies without publishing.
 
-After fixing a failure, use **Re-run failed jobs** in the original tagged run,
-or run `gh run rerun RUN_ID --failed`. If someone already published an empty
-release, delete the release with `gh release delete TAG --yes` from this
-repository, keeping the tag. Then re-run the failed jobs.
+If the tag points to the wrong commit, the owner recreates it at the commit
+that merged the version bump.
+
+After fixing a failure for a correctly tagged commit, use **Re-run failed jobs**
+in the original tagged run, or run `gh run rerun RUN_ID --failed`. If someone
+already published an empty release, delete the release with
+`gh release delete TAG --yes` from this repository, keeping the tag. Then re-run
+the failed jobs.
