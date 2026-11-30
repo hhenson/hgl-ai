@@ -109,6 +109,7 @@ it as described in [From a single token](install-profiles.md#from-a-single-token
 
 ## Cut a release
 
+Install the execution-capable CLI for the operator and delegated lander.
 Run the command with the owner's GitHub login and hub credentials that can
 write release progress and post status. The lander imports the reviewed
 `release.toml`. An admin can also run `hgl-ai gh release import REPO release.toml`.

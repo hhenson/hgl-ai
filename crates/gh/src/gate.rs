@@ -909,7 +909,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     }
     let main = need!(f.main, Need::Main).as_str();
     if head != asked {
-        if f.verdict_base.is_some() {
+        if f.verdict_base.is_some() || pr.branch.starts_with("release-bump/") {
             return done(Kind::Blocked, format!("{prefix} head moved BLOCKED"), false);
         }
         let parents = need!(f.parents, Need::Parents);
@@ -2561,6 +2561,15 @@ mod tests {
         assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
         assert!(o.line.contains(word), "{}", o.line);
         assert!(o.line.ends_with("BLOCKED"));
+    }
+
+    #[test]
+    fn release_gate_refuses_a_push_even_when_it_only_merges_current_main() {
+        let mut f = allowed();
+        f.pr.branch = format!("release-bump/alpha/1.2.3/{MAIN}");
+        f.pr.head = "b".repeat(40);
+        f.parents = Some(vec![HEAD.into(), MAIN.into()]);
+        blocked(&f, "head moved");
     }
 
     #[test]
