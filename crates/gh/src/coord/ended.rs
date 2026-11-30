@@ -10,13 +10,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::{Bus, BusError};
+use hgl_ai_config::Reclaim;
 use hgl_ai_proto::{Kind, Note, Seat, TreeRecord, check_head, utc_stamp};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::exec::{self, Gh};
 use crate::{Result, Settings, state};
 
-/// `HGL_STATE` key of the ends sent: a JSON object of `repo#number` to the end's stamp.
+/// `HGL_STATE` key of the ends sent and the last reclaim pass.
 pub const KEY_ENDED: &str = "coord.ended";
 /// Tasks asked about per query.
 const CHUNK: usize = 40;
@@ -35,6 +37,15 @@ pub(crate) struct Task {
     pub branches: Vec<String>,
     /// The newest `created_at` of the task's trees.
     pub newest_tree: Option<DateTime<Utc>>,
+    /// The last note about the task, when known (`HGL_STATE/tasks`).
+    pub last_note: Option<DateTime<Utc>>,
+}
+
+impl Task {
+    /// The later of the last note and the newest tree.
+    fn last_active(&self) -> Option<DateTime<Utc>> {
+        self.last_note.max(self.newest_tree)
+    }
 }
 
 /// A task GitHub says is over.
@@ -48,6 +59,8 @@ pub(crate) struct End {
     pub pr: Option<u64>,
     pub head: Option<String>,
     pub merge: Option<String>,
+    /// Reclaimed by the daily pass: how long the task saw no note.
+    pub idle: Option<chrono::Duration>,
 }
 
 impl End {
@@ -62,6 +75,12 @@ impl End {
     pub(crate) fn note(&self, s: &Settings) -> Note {
         let at = self.at.format("%Y-%m-%dT%H:%M:%SZ");
         let body = match (self.kind, self.pr) {
+            _ if let Some(idle) = self.idle => format!(
+                "[coord] Closed: {}#{}: reclaimed, no note for {} and no open pull request; the bridges remove the task's trees (unpushed work is salvaged).",
+                self.repo,
+                self.number,
+                days(idle)
+            ),
             (Kind::Landed, Some(pr)) if pr != self.number => format!(
                 "[coord] Landed: {}#{}: pull request #{pr} merged at {at} outside `gh land`; the bridges remove the task's trees.",
                 self.repo, self.number
@@ -101,6 +120,7 @@ pub(crate) fn tasks(trees: &[TreeRecord], repos: &[String]) -> Vec<Task> {
                 review: true,
                 branches: Vec::new(),
                 newest_tree: None,
+                last_note: None,
             });
         task.review &= t.review;
         if !t.review
@@ -185,6 +205,7 @@ fn pr_end(repo: &str, number: u64, p: &Value) -> Option<End> {
             .pointer("/mergeCommit/oid")
             .and_then(Value::as_str)
             .map(str::to_string),
+        idle: None,
     })
 }
 
@@ -218,6 +239,7 @@ pub(crate) fn decide(t: &Task, r: &Value) -> Option<End> {
                 pr: None,
                 head: None,
                 merge: None,
+                idle: None,
             }))
         }
         // The issue is open but its branch's pull request merged (no `Closes #N`): the
@@ -244,9 +266,41 @@ fn landed_by_gh_land(log: &str) -> BTreeSet<(String, u64)> {
         .collect()
 }
 
-/// The ends GitHub reports for `tasks`, in chunks of [`CHUNK`].
-pub(crate) async fn read<G: Gh>(gh: &G, s: &Settings, tasks: &[Task]) -> Result<Vec<End>> {
-    let mut out = Vec::new();
+/// What GitHub says of each task: its end, or that it is idle (open, no open pull request
+/// on its branch, no note since `idle_since`).
+pub(crate) struct Reading {
+    pub ends: Vec<End>,
+    pub idle: Vec<Task>,
+}
+
+/// Whether `t` is idle: an implementor task whose issue is open, with no open pull
+/// request on its branches, and no note or new tree since `since`.
+pub(crate) fn is_idle(t: &Task, r: &Value, since: DateTime<Utc>) -> bool {
+    let Some(item) = r.get("item").filter(|v| !v.is_null()) else {
+        return false;
+    };
+    let open_pr = (0..t.branches.len())
+        .flat_map(|j| crate::table::nodes(r, &[&format!("b{j}")]))
+        .any(|p| text(p, "state") == Some("OPEN"));
+    !t.review
+        && text(item, "__typename") == Some("Issue")
+        && text(item, "state") == Some("OPEN")
+        && !open_pr
+        && t.last_active().is_some_and(|at| at < since)
+}
+
+/// The ends GitHub reports for `tasks`, in chunks of [`CHUNK`]; idle tasks when
+/// `idle_since` is given.
+pub(crate) async fn read<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    tasks: &[Task],
+    idle_since: Option<DateTime<Utc>>,
+) -> Result<Reading> {
+    let mut out = Reading {
+        ends: Vec::new(),
+        idle: Vec::new(),
+    };
     for chunk in tasks.chunks(CHUNK) {
         let (q, vars) = query(&s.owner, chunk);
         let vars: Vec<(&str, String)> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
@@ -255,64 +309,179 @@ pub(crate) async fn read<G: Gh>(gh: &G, s: &Settings, tasks: &[Task]) -> Result<
             continue;
         };
         for (i, t) in chunk.iter().enumerate() {
-            if let Some(r) = data.get(format!("t{i}")).filter(|r| !r.is_null())
-                && let Some(e) = decide(t, r)
-            {
-                out.push(e);
+            let Some(r) = data.get(format!("t{i}")).filter(|r| !r.is_null()) else {
+                continue;
+            };
+            if let Some(e) = decide(t, r) {
+                out.ends.push(e);
+            } else if idle_since.is_some_and(|since| is_idle(t, r, since)) {
+                out.idle.push(t.clone());
             }
         }
     }
     Ok(out)
 }
 
-/// One round: read the tasks with trees, send the ends not sent yet, record them.
+/// `HGL_STATE/coord.ended`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Record {
+    /// `repo#number` to the stamp of the end sent.
+    #[serde(default)]
+    sent: BTreeMap<String, String>,
+    /// When the last reclaim pass ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reclaimed_at: Option<DateTime<Utc>>,
+}
+
+/// The last note about each task, from `HGL_STATE/tasks` (crates/gh/src/tasks.rs).
+fn last_notes(text: &str) -> BTreeMap<(String, u64), DateTime<Utc>> {
+    text.lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let at = parse_stamp(f.get(5)?)?;
+            Some(((f[0].to_string(), f.get(1)?.parse().ok()?), at))
+        })
+        .collect()
+}
+
+fn days(d: chrono::Duration) -> String {
+    format!("{}d", d.num_days())
+}
+
+/// The reclaim pass's end of an idle task: `closed`, stamped with the pass's time.
+fn reclaimed(t: &Task, now: DateTime<Utc>) -> End {
+    End {
+        repo: t.repo.clone(),
+        number: t.number,
+        kind: Kind::Closed,
+        at: now,
+        pr: None,
+        head: None,
+        merge: None,
+        idle: Some(
+            t.last_active()
+                .map_or(chrono::Duration::zero(), |at| now - at),
+        ),
+    }
+}
+
+/// The controller's list of what the dry run would reclaim.
+fn dry_run_note(s: &Settings, idle: &[Task], now: DateTime<Utc>) -> Note {
+    let list: Vec<String> = idle
+        .iter()
+        .map(|t| {
+            let quiet = t.last_active().map_or("?".into(), |at| days(now - at));
+            format!(
+                "- {}#{}: no note for {quiet}, no open pull request",
+                t.repo, t.number
+            )
+        })
+        .collect();
+    let mut n = Note::new(
+        s.coord_seat.clone(),
+        s.controller.clone(),
+        Kind::Note,
+        format!(
+            "[coord] Reclaim (dry run): {} idle tasks would get `closed`, and their trees go (unpushed work salvaged). `[limits] reclaim = \"on\"` does it.\n{}",
+            idle.len(),
+            list.join("\n")
+        ),
+    );
+    n.created_at = utc_stamp(now);
+    n
+}
+
+/// One round: read the tasks with trees, send the ends not sent yet, record them. Once a
+/// day (`[limits] reclaim`), the idle tasks too: listed to the controller (`dry-run`), or
+/// `closed` (`on`).
 pub(crate) async fn round<G: Gh>(gh: &G, s: &Settings, b: &Bus) -> Result<()> {
+    round_at(gh, s, b, Utc::now()).await
+}
+
+pub(crate) async fn round_at<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    b: &Bus,
+    now: DateTime<Utc>,
+) -> Result<()> {
     let trees = b.trees().await?;
-    let tasks = tasks(&trees, &s.repos);
-    let (mut sent, revision): (BTreeMap<String, String>, u64) = match b.state_get(KEY_ENDED).await?
-    {
+    let mut tasks = tasks(&trees, &s.repos);
+    let (mut rec, revision): (Record, u64) = match b.state_get(KEY_ENDED).await? {
         Some(e) => (
             serde_json::from_str(&e.value).unwrap_or_default(),
             e.revision,
         ),
-        None => (BTreeMap::new(), 0),
+        None => (Record::default(), 0),
     };
-    let before = sent.clone();
+    let before = rec.clone();
     // Forget the ends whose trees are gone: a reopened task may end again.
     let live: BTreeSet<String> = tasks
         .iter()
         .map(|t| format!("{}#{}", t.repo, t.number))
         .collect();
-    sent.retain(|k, _| live.contains(k));
+    rec.sent.retain(|k, _| live.contains(k));
+    let reclaim_due = s.reclaim != Reclaim::Off
+        && rec
+            .reclaimed_at
+            .is_none_or(|at| now - at >= chrono::Duration::hours(24));
     if !tasks.is_empty() {
         let landed = b
             .state_get(state::KEY_LANDED)
             .await?
             .map(|e| landed_by_gh_land(&e.value))
             .unwrap_or_default();
-        for e in read(gh, s, &tasks).await? {
+        let idle_since = if reclaim_due {
+            let notes = b
+                .state_get(state::KEY_TASKS)
+                .await?
+                .map(|e| last_notes(&e.value))
+                .unwrap_or_default();
+            for t in &mut tasks {
+                t.last_note = notes.get(&(t.repo.clone(), t.number)).copied();
+            }
+            chrono::Duration::from_std(s.reclaim_idle)
+                .ok()
+                .map(|idle| now - idle)
+        } else {
+            None
+        };
+        let reading = read(gh, s, &tasks, idle_since).await?;
+        let mut ends = reading.ends;
+        if reclaim_due {
+            match s.reclaim {
+                Reclaim::On => ends.extend(reading.idle.iter().map(|t| reclaimed(t, now))),
+                _ if !reading.idle.is_empty() => {
+                    b.send(&dry_run_note(s, &reading.idle, now)).await?;
+                }
+                _ => {}
+            }
+        }
+        for e in ends {
             let by_land = [Some(e.number), e.pr]
                 .into_iter()
                 .flatten()
                 .any(|n| landed.contains(&(e.repo.clone(), n)));
-            if by_land || sent.get(&e.key()) == Some(&e.stamp()) {
+            if by_land || rec.sent.contains_key(&e.key()) && e.idle.is_some() {
+                continue;
+            }
+            if rec.sent.get(&e.key()) == Some(&e.stamp()) {
                 continue;
             }
             // Sent before it is recorded: a restart in between resends the same message,
             // which the hub drops.
             b.send(&e.note(s)).await?;
             tracing::info!("sent {} for {} ({})", e.kind, e.key(), e.stamp());
-            sent.insert(e.key(), e.stamp());
+            rec.sent.insert(e.key(), e.stamp());
         }
     }
-    if sent == before {
+    if reclaim_due {
+        rec.reclaimed_at = Some(now);
+    }
+    if rec == before {
         return Ok(());
     }
-    let text = if sent.is_empty() {
-        String::new()
-    } else {
-        serde_json::to_string(&sent).expect("ends encode")
-    };
+    let text = serde_json::to_string(&rec).expect("ends encode");
     match b.state_update(KEY_ENDED, &text, revision).await {
         // Another coordinator recorded first; its notes have the same ids.
         Ok(_) | Err(BusError::Conflict { .. }) => Ok(()),
@@ -479,6 +648,45 @@ mod tests {
         assert_eq!(decide(&task(false), &json!({"item": issue})), None);
         // No answer for the task: nothing.
         assert_eq!(decide(&t, &json!({"item": null})), None);
+    }
+
+    #[test]
+    fn idle_tasks_are_open_with_no_open_pull_request_and_no_recent_note() {
+        let mut t = task(true);
+        let since = parse_stamp("20261201T000000Z").unwrap();
+        let issue = json!({"__typename": "Issue", "state": "OPEN", "closedAt": null});
+        let quiet =
+            json!({"item": issue, "b0": {"nodes": [pr(12, "CLOSED", "2026-11-20T00:00:00Z")]}});
+        assert!(is_idle(&t, &quiet, since), "the tree is older and no note");
+        t.last_note = parse_stamp("20261201T100000Z");
+        assert!(!is_idle(&t, &quiet, since), "a recent note");
+        t.last_note = None;
+        let open = json!({"item": issue, "b0": {"nodes": [pr(13, "OPEN", "")]}});
+        assert!(!is_idle(&t, &open, since), "an open pull request");
+        let mut review = t.clone();
+        review.review = true;
+        assert!(!is_idle(&review, &quiet, since));
+        let pr_task = json!({"item": {"__typename": "PullRequest", "number": 7, "state": "OPEN"}});
+        assert!(!is_idle(&t, &pr_task, since));
+        let n = reclaimed(&t, parse_stamp("20261214T100000Z").unwrap()).note(&settings());
+        assert_eq!(n.kind, Kind::Closed);
+        assert!(
+            n.body
+                .starts_with("[coord] Closed: alpha#7: reclaimed, no note for 14d"),
+            "{}",
+            n.body
+        );
+    }
+
+    #[test]
+    fn last_notes_read_the_tasks_key() {
+        let text = "alpha\t7\tready\tw1\tcontroller\t20261130T100000Z\n# tree\tlab1\tw1\talpha\t7\timplement\t20261128T000000Z\t-\t-\t-\t-\nbad\n";
+        let m = last_notes(text);
+        assert_eq!(m.len(), 1);
+        assert_eq!(
+            m[&("alpha".to_string(), 7)],
+            parse_stamp("20261130T100000Z").unwrap()
+        );
     }
 
     #[test]

@@ -206,6 +206,10 @@ pub struct Settings {
     /// First pause before a GitHub read that failed for a reason other than a rate limit or
     /// a missing object is tried again (doubled each time, three tries).
     pub api_retry: Duration,
+    /// `[limits] reclaim` and `reclaim_idle`: the coordinator's daily pass over idle tasks
+    /// (hgl-ai#538).
+    pub reclaim: hgl_ai_config::Reclaim,
+    pub reclaim_idle: Duration,
 }
 
 fn regexes(what: &str, v: &[String]) -> Result<Vec<Regex>> {
@@ -284,6 +288,8 @@ impl Settings {
             coord_seat,
             precheck_bot_wait: dur("precheck.bot_wait", &cfg.precheck.bot_wait)?,
             coord_interval: dur("github.coord_interval", &g.coord_interval)?,
+            reclaim: cfg.limits.reclaim,
+            reclaim_idle: dur("limits.reclaim_idle", &cfg.limits.reclaim_idle)?,
             hold_below: g.hold_below,
             queue_priority: g.queue_priority.clone(),
             review_pools: g.review_pools.clone(),

@@ -128,8 +128,120 @@ async fn a_ui_merge_and_closed_issues_end_their_tasks_once() {
     let gh = FakeGh::default().on("query Ended", &open.to_string());
     ended::round(&gh, &s, &b).await.unwrap();
     assert_eq!(ends(&b).await, want);
-    let left = b.state_get(KEY_ENDED).await.unwrap().map(|e| e.value);
-    assert!(left.as_deref().is_none_or(str::is_empty), "{left:?}");
+    let left = b.state_get(KEY_ENDED).await.unwrap().unwrap().value;
+    let left: serde_json::Value = serde_json::from_str(&left).unwrap();
+    assert_eq!(left["sent"], json!({}), "{left}");
+}
+
+/// Issue 983 open, no pull request on its branch, no note for ten days: idle.
+fn idle_github() -> FakeGh {
+    let data = json!({"data": {
+        "rateLimit": {"cost": 1, "remaining": 4900, "resetAt": "2026-11-30T13:00:00Z"},
+        "t0": {"item": {"__typename": "Issue", "state": "OPEN", "closedAt": null},
+               "b0": {"nodes": [{"number": 15, "state": "CLOSED", "closedAt": "2026-11-20T00:00:00Z", "headRefOid": HEAD}]}},
+    }});
+    FakeGh::default().on("query Ended", &data.to_string())
+}
+
+async fn idle_task(b: &Bus) {
+    let mut t = tree(983, false, "w4");
+    t.created_at = "20261101T000000Z".into();
+    b.tree_put(&t).await.unwrap();
+    // The last note about it, ten days before the pass.
+    store::put_latest(
+        b,
+        state::KEY_TASKS,
+        "alpha\t983\tsendback\tcontroller\tw4\t20261120T120000Z\n",
+    )
+    .await
+    .unwrap();
+}
+
+fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%SZ")
+        .unwrap()
+        .and_utc()
+}
+
+async fn controller_notes(b: &Bus, s: &crate::Settings) -> Vec<String> {
+    b.read_notes(&[s.controller.clone()], 1, 100, Duration::ZERO)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.note.body)
+        .collect()
+}
+
+#[tokio::test]
+async fn the_reclaim_dry_run_lists_idle_tasks_daily() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = alpha();
+    assert_eq!(s.reclaim, hgl_ai_config::Reclaim::DryRun, "the default");
+    idle_task(&b).await;
+    let gh = idle_github();
+    ended::round_at(&gh, &s, &b, at("20261130T120000Z"))
+        .await
+        .unwrap();
+    let notes = controller_notes(&b, &s).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with("[coord] Reclaim (dry run): 1 idle tasks"),
+        "{}",
+        notes[0]
+    );
+    assert!(notes[0].contains("- alpha#983: no note for 10d, no open pull request"));
+    assert!(ends(&b).await.is_empty(), "a dry run ends nothing");
+    // Later the same day: no second pass.
+    ended::round_at(&gh, &s, &b, at("20261130T180000Z"))
+        .await
+        .unwrap();
+    assert_eq!(controller_notes(&b, &s).await.len(), 1);
+    ended::round_at(&gh, &s, &b, at("20261201T120000Z"))
+        .await
+        .unwrap();
+    assert_eq!(controller_notes(&b, &s).await.len(), 2, "the next day");
+}
+
+#[tokio::test]
+async fn the_reclaim_pass_closes_idle_tasks_when_on() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = alpha();
+    s.reclaim = hgl_ai_config::Reclaim::On;
+    idle_task(&b).await;
+    let gh = idle_github();
+    // Six days quiet: kept.
+    let mut short = s.clone();
+    short.reclaim_idle = Duration::from_secs(11 * 86_400);
+    ended::round_at(&gh, &short, &b, at("20261130T120000Z"))
+        .await
+        .unwrap();
+    assert!(ends(&b).await.is_empty());
+    ended::round_at(&gh, &s, &b, at("20261201T130000Z"))
+        .await
+        .unwrap();
+    assert_eq!(ends(&b).await, [(Kind::Closed, 983, "coord".to_string())]);
+    let n = b
+        .read_notes(&[Seat::broadcast()], 1, 100, Duration::ZERO)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .note;
+    assert!(
+        n.body
+            .starts_with("[coord] Closed: alpha#983: reclaimed, no note for 11d"),
+        "{}",
+        n.body
+    );
+    // Off: no pass at all.
+    s.reclaim = hgl_ai_config::Reclaim::Off;
+    ended::round_at(&gh, &s, &b, at("20261203T130000Z"))
+        .await
+        .unwrap();
+    assert_eq!(ends(&b).await.len(), 1);
+    assert!(controller_notes(&b, &s).await.is_empty());
 }
 
 #[tokio::test]
