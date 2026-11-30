@@ -8,21 +8,37 @@ use hgl_ai_proto::Seat;
 use serde::{Deserialize, Serialize};
 
 /// The reviewer pool for one repository: `[github.review_pools.<repo>]`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewPool {
     pub seats: Vec<Seat>,
     /// The controller handles all review routing for this repository.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub manual: bool,
+    #[serde(default, skip_serializing_if = "ReadyRouting::is_legacy")]
+    pub ready_routing: ReadyRouting,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paused: Vec<Seat>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReadyRouting {
+    #[default]
+    Legacy,
+    DryRun,
+    Automatic,
+}
+
+impl ReadyRouting {
+    fn is_legacy(&self) -> bool {
+        *self == Self::Legacy
+    }
 }
 
 impl ReviewPool {
     pub fn automatic(&self, repo: &str, spec_repos: &[String]) -> bool {
-        !matches!(repo, "hgl_spec" | "hgl_core")
-            && !spec_repos.iter().any(|spec| spec == repo)
-            && !self.manual
-            && !self.seats.is_empty()
+        !owner_merged(repo, spec_repos) && !self.manual && !self.seats.is_empty()
     }
 }
 

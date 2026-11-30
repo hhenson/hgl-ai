@@ -2516,6 +2516,7 @@ mod tests {
             family: hgl_ai_proto::Family::Gpt,
             model: String::new(),
             effort: None,
+            unavailable: false,
             turn: Some(hgl_ai_proto::SeatTurn {
                 task: None,
                 review: false,

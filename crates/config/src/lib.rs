@@ -1232,6 +1232,7 @@ model = "claude-opus-5-5-high"
                     ReviewPool {
                         seats: vec![],
                         manual: true,
+                        ..ReviewPool::default()
                     },
                 );
             },

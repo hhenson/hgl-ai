@@ -340,6 +340,7 @@ async fn register(bus: &Bus, repo: &Repo) {
             family: Family::Claude,
             model: "test".into(),
             effort: None,
+            unavailable: false,
             turn: None,
         }],
     })

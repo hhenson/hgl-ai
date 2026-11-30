@@ -91,6 +91,9 @@ pub struct SeatRecord {
     /// Reasoning effort of the active binding, absent when unset or from older bridges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The bridge is holding this seat for quota or a blocked turn, or is retiring it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unavailable: bool,
     /// The turn the seat runs now; absent when it runs none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<SeatTurn>,

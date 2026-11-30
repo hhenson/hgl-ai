@@ -48,6 +48,28 @@ fn parse_intent(s: &Settings, key: &str, value: &str) -> Result<Intent> {
     Ok(intent)
 }
 
+/// Queue an exact-head request for the owner-authenticated worker. The worker
+/// rechecks the request under its bot lease and owns the GitHub comment.
+pub(crate) async fn enqueue(
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<()> {
+    validate(s, repo, pr, head)?;
+    let intent = Intent {
+        repo: repo.into(),
+        pr,
+        head: head.into(),
+    };
+    let value = serde_json::to_string(&intent).expect("bot request intent encodes");
+    match bus.state_create(&intent_key(repo, pr, head), &value).await {
+        Ok(_) | Err(hgl_ai_bus::BusError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// An owner-authored exact-head request marker.
 pub fn requested(comments: &[Comment], owner: &str, head: &str) -> bool {
     let marker = format!("<!-- hgl-ai-bot-request:v1 {head} -->");
@@ -65,10 +87,9 @@ pub async fn verify_owner<G: Gh>(gh: &G, s: &Settings) -> Result<()> {
     let user = exec::get(gh, "user").await?;
     let login = user["login"].as_str().unwrap_or("");
     if login.is_empty() || !login.eq_ignore_ascii_case(&s.owner) {
-        return Err(invalid(format!(
-            "authenticated GitHub login {login:?} is not configured owner {:?}",
-            s.owner
-        )));
+        return Err(invalid(
+            "authenticated GitHub login is not the configured owner",
+        ));
     }
     Ok(())
 }
@@ -170,6 +191,12 @@ pub async fn request<G: Gh>(
                 let encoded = serde_json::to_string(&intent).map_err(|e| invalid(format!("encoding bot request intent: {e}")))?;
                 crate::store::put_latest(bus, &intent_key(repo, pr, head), &encoded).await?;
                 check_hold(bus).await?;
+                let current = gate::fetch_pr(gh, s, repo, pr).await?;
+                if current.head != head || current.state != "open" || current.draft || current.merged {
+                    lock.confirm("obsolete bot request intent removal").await?;
+                    bus.state_del(&intent_key(repo, pr, head)).await?;
+                    return Ok(Request::Refused(format!("{repo}#{pr} changed before the bot request")));
+                }
                 lock.confirm("bot review request").await?;
                 let posted = exec::write(gh, "POST", &format!("repos/{}/issues/{pr}/comments", s.full(repo)), &[("body", &body(head))]).await?;
                 let created = posted["created_at"].as_str().filter(|s| !s.is_empty())

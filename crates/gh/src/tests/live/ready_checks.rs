@@ -28,6 +28,7 @@ impl Flow {
             ReviewPool {
                 seats: vec![Seat::new("r1").unwrap()],
                 manual: false,
+                ..ReviewPool::default()
             },
         );
         register_pr_author(&bus, "alpha").await;

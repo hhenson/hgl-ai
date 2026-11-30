@@ -63,7 +63,13 @@ impl Judgement for () {
 }
 
 pub(super) async fn screen_pr(bus: &Bus, action: &Action) -> Result<Option<u64>> {
-    if let Action::Review { pr, .. } = action
+    if let Action::AwaitCi { pr } = action {
+        return Ok(Some(*pr));
+    }
+    if let Action::Review { pr, ready, .. } = action
+        && ready
+            .as_ref()
+            .is_none_or(|route| route.mode == ReadyRouting::Automatic)
         && bus.precheck_rules_get().await?.is_some()
     {
         return Ok(Some(*pr));
@@ -164,12 +170,12 @@ async fn pages(gh: &impl Gh, path: &str) -> Result<Vec<Value>> {
     Ok(items)
 }
 
-struct Comments {
+pub(super) struct Comments {
     entries: Vec<(u64, Comment)>,
 }
 
 impl Comments {
-    async fn read(gh: &impl Gh, path: &str) -> Result<Self> {
+    pub(super) async fn read(gh: &impl Gh, path: &str) -> Result<Self> {
         let mut entries = Vec::new();
         for v in pages(gh, &format!("{path}?per_page=100")).await? {
             let id = v["id"]
@@ -228,6 +234,22 @@ impl Comments {
     fn snapshot<'a>(&'a self, s: &Settings, head: &str, seq: u64) -> (u64, &'a str) {
         self.ready(&s.note_authors, head, seq)
             .map_or((0, ""), |(id, c)| (id, c.body.as_str()))
+    }
+
+    pub(super) fn routing_ready(
+        &self,
+        s: &Settings,
+        n: &Note,
+        seq: u64,
+    ) -> Option<(u64, &Comment)> {
+        let (id, comment) = self.ready(&s.note_authors, n.head.as_deref()?, seq)?;
+        let (_, sha) = bot::note_header(comment.body.lines().next()?.trim())?;
+        if sha?.len() < 8 {
+            return None;
+        }
+        let signers = bot::ready_signers(std::slice::from_ref(comment));
+        (signers.is_empty() || signers.iter().any(|seat| seat == n.sender.as_str()))
+            .then_some((id, comment))
     }
 
     fn withdrawn(&self, s: &Settings, seq: u64, created_at: &str) -> bool {
@@ -547,6 +569,43 @@ impl<G: Gh> Job<'_, G> {
             deliver(bus, lease, seq, None, forward(&s.controller, item)).await?;
             return Ok(true);
         }
+        let mode = s.review_pools[repo].ready_routing;
+        if mode == ReadyRouting::DryRun {
+            deliver(bus, lease, seq, None, forward(&s.controller, item)).await?;
+            return Ok(true);
+        }
+        if mode == ReadyRouting::Automatic {
+            let facts = Facts::load(bus, s, infos).await?;
+            let action = facts.plan(&item.note);
+            match &action {
+                Action::AlreadyRouted => return Ok(true),
+                Action::AwaitCi { .. } => return Ok(false),
+                Action::Review {
+                    ready: Some(route), ..
+                } => {
+                    ready::unheld(bus).await?;
+                    let Some(verified) = ready::verify(gh, s, item, &action, route).await? else {
+                        deliver(bus, lease, seq, None, forward(&s.controller, item)).await?;
+                        return Ok(true);
+                    };
+                    ready::queue_bot(bus, lease, s, item, &verified).await?;
+                    if bus.precheck_rules_get().await?.is_none() {
+                        let note = if verified.still_current(gh, s, item).await? {
+                            verified.review_note(&action, &item.note)
+                        } else {
+                            forward(&s.controller, item)
+                        };
+                        deliver(bus, lease, seq, None, note).await?;
+                        return Ok(true);
+                    }
+                }
+                _ => {
+                    let pending = Pending::new(item, action);
+                    execute(gh, s, bus, lease, infos, item, &pending).await?;
+                    return Ok(true);
+                }
+            }
+        }
         if self.owner().await?.is_none() {
             return Ok(true);
         }
@@ -776,11 +835,28 @@ impl<G: Gh> Job<'_, G> {
             self.deliver_observed(note).await?;
             return Ok(true);
         }
-        if !matches!(action,Action::Review {pr: planned,..} if planned==pr) {
+        let Action::Review {
+            pr: planned,
+            ready: route,
+            ..
+        } = &action
+        else {
+            return Ok(false);
+        };
+        if *planned != pr {
             return Ok(false);
         }
         let url = format!("https://github.com/{}/pull/{pr}", s.full(repo));
-        let mut note = review_note(&action, &item.note, &url);
+        let mut note = if let Some(route) = route {
+            ready::unheld(bus).await?;
+            let Some(verified) = ready::verify(gh, s, item, &action, route).await? else {
+                deliver(bus, lease, seq, None, forward(&s.controller, item)).await?;
+                return Ok(true);
+            };
+            verified.review_note(&action, &item.note)
+        } else {
+            review_note(&action, &item.note, &url)
+        };
         let body = &mut note.body;
         if let Some(status) = bot_note {
             body.push_str(status);
@@ -1057,7 +1133,35 @@ pub(super) async fn drain(
                 head,
             };
             match job.advance(infos, judgement).await {
-                Ok(true) => (),
+                Ok(true) => {
+                    if s.review_pools
+                        .get(repo)
+                        .is_some_and(|pool| pool.ready_routing == ReadyRouting::Automatic)
+                        && let Some(sent) =
+                            bus.retained_note(None, seq + 1, &routed_id(seq)).await?
+                        && sent.note.kind == Kind::Review
+                        && sent.note.sender == s.coord_seat
+                    {
+                        let id = format!("coord-routing-review-digest-{seq}");
+                        if bus
+                            .retained_note(Some(&s.controller), seq + 1, &id)
+                            .await?
+                            .is_none()
+                        {
+                            let note = Note::new(
+                                s.coord_seat.clone(),
+                                s.controller.clone(),
+                                Kind::Note,
+                                format!(
+                                    "[coord] {repo}#{pr} at {head} → review by {}",
+                                    sent.note.recipient
+                                ),
+                            );
+                            lease.confirm("routing digest").await?;
+                            bus.send_with_id(&note, &id).await?;
+                        }
+                    }
+                }
                 Ok(false) => continue,
                 Err(e @ crate::Error::RateLimited(_)) => return Err(e),
                 Err(e) => {

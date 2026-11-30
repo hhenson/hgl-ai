@@ -264,6 +264,7 @@ mod tests {
                 family: Family::Gpt,
                 model: "gpt-6.1-sol".into(),
                 effort: None,
+                unavailable: false,
                 turn: None,
             }],
             memcap_gb: 64,

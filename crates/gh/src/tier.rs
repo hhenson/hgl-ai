@@ -376,7 +376,7 @@ pub async fn evaluate<G: exec::Gh>(
     hgl_ai_proto::check_head(head)?;
     assess(gh, s, repo, number, head, None, None)
         .await?
-        .map(|(assessment, _, _)| assessment)
+        .map(|(assessment, _, _, _)| assessment)
         .ok_or_else(|| {
             invalid(format!(
                 "{repo} #{number} moved while checking {head}; refresh its head and base"
@@ -392,7 +392,7 @@ async fn assess<G: exec::Gh>(
     head: &str,
     main: Option<&str>,
     landing_task: Option<u64>,
-) -> Result<Option<(Assessment, Pull, Value)>> {
+) -> Result<Option<(Assessment, Pull, Value, Vec<ChangedFile>)>> {
     let full = s.full(repo);
     let path = format!("repos/{full}/pulls/{number}");
     let pr: Pull = decode(&path, &exec::get(gh, &path).await?)?;
@@ -447,7 +447,39 @@ async fn assess<G: exec::Gh>(
         paths: paths.into_iter().map(String::from).collect(),
         risk_high,
     };
-    Ok(Some((assessment, current, raw)))
+    Ok(Some((assessment, current, raw, files)))
+}
+
+/// The read-only review brief uses the same immutable comparison and label rules as tiers.
+pub(crate) async fn routing_scope(
+    gh: &impl exec::Gh,
+    s: &Settings,
+    task: &hgl_ai_proto::TaskKey,
+    pr: u64,
+    head: &str,
+    main: &str,
+) -> Result<Option<(u8, bool, usize, Vec<String>)>> {
+    let Some((assessment, pull, _, files)) =
+        assess(gh, s, &task.repo, pr, head, Some(main), Some(task.issue)).await?
+    else {
+        return Ok(None);
+    };
+    let tier = highest_tier(&pull.labels).unwrap_or(0).max(assessment.tier);
+    let paths = files
+        .iter()
+        .flat_map(ChangedFile::paths)
+        .filter(|path| {
+            path.len() <= 120
+                && path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+                && !crate::precheck::sensitive(path)
+                && crate::precheck::redact(path) == *path
+        })
+        .take(8)
+        .map(str::to_owned)
+        .collect();
+    Ok(Some((tier, assessment.risk_high, files.len(), paths)))
 }
 
 /// Apply the minimum for a Ready head under the coordinator's lease. `false` leaves
@@ -470,7 +502,7 @@ pub(crate) async fn label_ready<G: exec::Gh>(
         let main = crate::gate::main_head(gh, s, repo).await?;
         let trees = bus.trees().await?;
         let task = state::registered_pr_task(&trees, repo, &ready.branch, number);
-        let Some((assessment, assessed, _)) =
+        let Some((assessment, assessed, _, _)) =
             assess(gh, s, repo, number, head, Some(&main), task).await?
         else {
             return Ok(false);
@@ -572,7 +604,7 @@ pub(crate) async fn for_landing<G: exec::Gh>(
         None => Vec::new(),
     };
     let task = closes.or_else(|| state::registered_pr_task(&trees, repo, &pr.branch, pr.number));
-    let Some((assessment, current, raw)) =
+    let Some((assessment, current, raw, _)) =
         assess(gh, s, repo, pr.number, &pr.head, Some(main), task)
             .await
             .map_err(landing_read_error)?
@@ -952,7 +984,7 @@ mod tests {
             )
             .on("issues/41", &issue(&repo, 41, Some("bug")))
             .on("issues/53", &issue(&repo, 53, Some("risk-high")));
-        let (assessment, _, _) = assess(&gh, &s, "hgl-ai", 7, HEAD, Some(BASE), Some(53))
+        let (assessment, _, _, _) = assess(&gh, &s, "hgl-ai", 7, HEAD, Some(BASE), Some(53))
             .await
             .unwrap()
             .unwrap();

@@ -4,10 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hgl_ai_bus::{Bus, StreamNote, check_note};
 use hgl_ai_config::Github;
+use hgl_ai_config::github::{ReadyRouting, ReviewPool};
 use hgl_ai_proto::{Family, HostRecord, Kind, Note, Role, Seat, TaskKey, TreeRecord, Verdict};
 use serde::{Deserialize, Serialize};
 
 mod checks;
+mod ready;
 use crate::bot::{self, Comment, NoteState};
 use crate::exec::{self, Gh};
 use crate::lock::LandLock;
@@ -122,7 +124,10 @@ struct PullHistory {
     /// The latest review request still without a receipt at the previously reviewed
     /// head, which the pull request has left: a `ready` at the new head retargets it.
     outstanding: Option<(Seat, String)>,
+    original: Option<Seat>,
     sent_back: bool,
+    escalated: bool,
+    rounds: Vec<String>,
 }
 
 impl PullHistory {
@@ -184,6 +189,7 @@ impl History {
                 let past = self.pulls.entry(key).or_default();
                 past.sent_back = true;
                 past.sendbacks.insert(head.clone());
+                past.escalated |= n.class.is_some();
             }
             return;
         }
@@ -234,6 +240,25 @@ impl History {
                 continue;
             };
             let head = &pull.pr.row.head;
+            past.original = past
+                .reviews
+                .iter()
+                .filter(|(review, seq)| &review.0 != head && past.answered(review, **seq))
+                .min_by_key(|(_, seq)| **seq)
+                .map(|((_, seat), _)| seat.clone());
+            let mut rounds: Vec<_> = past
+                .reviews
+                .iter()
+                .filter(|(review, seq)| &review.0 != head && past.answered(review, **seq))
+                .map(|((sha, _), seq)| (*seq, sha.clone()))
+                .collect();
+            rounds.sort_unstable();
+            let mut seen = BTreeSet::new();
+            past.rounds = rounds
+                .into_iter()
+                .filter_map(|(_, sha)| seen.insert(sha.clone()).then_some(sha))
+                .collect();
+            past.escalated |= past.sendbacks.len() >= 2;
             // A second opinion answered later must not hide the review still out.
             let previous = past
                 .reviews
@@ -289,6 +314,23 @@ impl History {
             })
             .sum()
     }
+
+    fn queued_elsewhere(&self, seat: &Seat, repo: &str, pr: u64) -> usize {
+        self.pulls
+            .iter()
+            .filter(|(key, past)| {
+                (key.repo != repo || key.issue != pr)
+                    && (past
+                        .outstanding
+                        .as_ref()
+                        .is_some_and(|(reviewer, _)| reviewer == seat)
+                        || past
+                            .reviews
+                            .iter()
+                            .any(|(review, seq)| &review.1 == seat && !past.answered(review, *seq)))
+            })
+            .count()
+    }
 }
 
 /// The `Nats-Msg-Id` of what the coordinator sends for the input at `seq`.
@@ -325,6 +367,9 @@ enum Action {
     Forward {
         to: Seat,
     },
+    AwaitCi {
+        pr: u64,
+    },
     Review {
         pr: u64,
         to: Seat,
@@ -333,6 +378,8 @@ enum Action {
         /// The review still out at an older head that this one replaces.
         #[serde(default)]
         retargets: Option<(Seat, String)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ready: Option<ready::Route>,
     },
     /// A `ready` or `receipt` at a head the pull request has left: dropped once GitHub
     /// confirms it, with a digest line.
@@ -383,6 +430,9 @@ impl Facts<'_> {
         else {
             return self.forward();
         };
+        if n.kind == Kind::Receipt && pool.ready_routing == ReadyRouting::DryRun {
+            return self.forward();
+        }
         let mut matching = self.pulls.iter().filter(|p| {
             p.current_head(&key.repo, head)
                 && match n.kind {
@@ -392,13 +442,23 @@ impl Facts<'_> {
                 }
         });
         let Some(pull) = matching.next() else {
+            if pool.ready_routing == ReadyRouting::DryRun {
+                return self.forward();
+            }
             return self.superseded(n, &key, head);
         };
         if matching.next().is_some() {
             return self.forward();
         }
         let pr = pull.number();
-        let authors = pull.authors(&self.trees);
+        let mut authors = pull.authors(&self.trees);
+        if n.kind == Kind::Ready
+            && pool.ready_routing != ReadyRouting::Legacy
+            && let Some(family) = ready::declared_family(&n.body)
+            && !authors.contains(&family)
+        {
+            authors.push(family);
+        }
         if authors.is_empty() {
             return self.forward();
         }
@@ -410,9 +470,16 @@ impl Facts<'_> {
         match n.kind {
             Kind::Ready if current.as_slice() == std::slice::from_ref(&n.sender) => {
                 if past.reviews.keys().any(|(sha, _)| sha == head) {
+                    if pool.ready_routing == ReadyRouting::DryRun {
+                        return self.forward();
+                    }
                     return Action::AlreadyRouted;
                 }
-                self.pick_reviewer(pull, &pool.seats, &authors, past)
+                if pool.ready_routing == ReadyRouting::Legacy {
+                    self.pick_reviewer(pull, &pool.seats, &authors, past)
+                } else {
+                    self.plan_ready(pull, pool, &authors, past, n)
+                }
             }
             Kind::Receipt => {
                 let Some(receipt) = state::routed_receipt(n) else {
@@ -521,6 +588,7 @@ impl Facts<'_> {
                 earlier: focus(seat),
                 url: pull.pr.url.clone(),
                 retargets,
+                ready: None,
             };
         }
         let earlier = past
@@ -535,6 +603,7 @@ impl Facts<'_> {
                 earlier: earlier.focused_head.clone(),
                 url: pull.pr.url.clone(),
                 retargets,
+                ready: None,
             };
         }
         pool.iter()
@@ -546,6 +615,7 @@ impl Facts<'_> {
                 earlier: None,
                 url: pull.pr.url.clone(),
                 retargets: retargets.clone(),
+                ready: None,
             })
     }
 
@@ -617,6 +687,7 @@ impl Pending {
                 item.note.sender
             )),
             Action::Forward { .. }
+            | Action::AwaitCi { .. }
             | Action::Sendback { .. }
             | Action::Superseded { .. }
             | Action::AlreadyRouted => None,
@@ -630,10 +701,13 @@ impl Pending {
 
     fn recipient(&self) -> Option<&Seat> {
         match &self.action {
-            Action::Forward { to } | Action::Review { to, .. } => Some(to),
+            Action::Forward { to } => Some(to),
             // Either the implementor got the sendback or the controller got the receipt.
             // A superseded note is dropped or, if GitHub says it is current, forwarded.
+            // A final Ready recheck may forward the planned review to the controller.
             Action::Sendback { .. }
+            | Action::Review { .. }
+            | Action::AwaitCi { .. }
             | Action::Candidate { .. }
             | Action::Superseded { .. }
             | Action::AlreadyRouted => None,
@@ -758,7 +832,7 @@ async fn run<G: Gh>(
 ) -> Result<()> {
     let (mut c, mut revision) = if let Some(e) = bus.state_get(CHECKPOINT).await? {
         let c = serde_json::from_str::<Checkpoint>(&e.value)
-            .map_err(|e| invalid(format!("{CHECKPOINT}: {e}")))?;
+            .map_err(|_| invalid("invalid review routing checkpoint"))?;
         (c, e.revision)
     } else {
         (Checkpoint::default(), 0)
@@ -962,10 +1036,53 @@ async fn execute<G: Gh>(
     let n = &item.note;
     let repo = n.repo.as_deref().unwrap_or("");
     let head = n.head.as_deref().unwrap_or("");
+    let mode = s.review_pools.get(repo).map(|pool| pool.ready_routing);
+    if let Action::Candidate { pr } | Action::Sendback { pr, .. } = pending.action
+        && (!automatic(s, repo)
+            || mode == Some(ReadyRouting::DryRun)
+            || (mode == Some(ReadyRouting::Automatic)
+                && !ready::receipt_current(gh, s, bus, n, pr).await?))
+    {
+        return deliver(bus, lease, item.seq, None, forward(&s.controller, item)).await;
+    }
     let mut line = pending.line.clone();
     let note = match &pending.action {
         Action::Forward { to } => forward(to, item),
-        action @ Action::Review { url, .. } => review_note(action, n, url),
+        action @ Action::Review { url, ready, .. } => {
+            if let Some(route) = ready {
+                ready::unheld(bus).await?;
+                let verified = ready::verify(gh, s, item, action, route).await;
+                if route.mode == ReadyRouting::DryRun {
+                    let Action::Review { pr, to, .. } = action else {
+                        unreachable!()
+                    };
+                    match verified {
+                        Ok(Some(_)) => tracing::info!(repo, pr, head, reviewer = %to,
+                            "Ready routing dry run: would route review"),
+                        Ok(None) => (),
+                        Err(e @ Error::RateLimited(_)) => return Err(e),
+                        Err(_) => tracing::info!(
+                            repo,
+                            pr,
+                            head,
+                            "Ready routing dry run: could not verify route"
+                        ),
+                    }
+                    return deliver(bus, lease, item.seq, None, forward(&s.controller, item)).await;
+                }
+                let Some(verified) = verified? else {
+                    return deliver(bus, lease, item.seq, None, forward(&s.controller, item)).await;
+                };
+                ready::queue_bot(bus, lease, s, item, &verified).await?;
+                if !verified.still_current(gh, s, item).await? {
+                    return deliver(bus, lease, item.seq, None, forward(&s.controller, item)).await;
+                }
+                ready::unheld(bus).await?;
+                verified.review_note(action, n)
+            } else {
+                review_note(action, n, url)
+            }
+        }
         Action::Sendback {
             pr,
             branch,
@@ -1056,7 +1173,9 @@ async fn execute<G: Gh>(
             }
             return deliver(bus, lease, item.seq, None, forward(&s.controller, item)).await;
         }
-        Action::Candidate { .. } | Action::AlreadyRouted => return Ok((line, None)),
+        Action::Candidate { .. } | Action::AlreadyRouted | Action::AwaitCi { .. } => {
+            return Ok((line, None));
+        }
     };
     deliver(bus, lease, item.seq, line, note).await
 }
@@ -1232,6 +1351,7 @@ mod tests {
         let pool = ReviewPool {
             seats: vec![Seat::new("r1").unwrap()],
             manual: false,
+            ..ReviewPool::default()
         };
         g.review_pools.insert("hgl-compiler".into(), pool.clone());
         for repo in ["hgl_spec", "hgl_core", "custom-spec"] {
@@ -1274,6 +1394,7 @@ mod tests {
             ReviewPool {
                 seats: vec![Seat::new("r1").unwrap()],
                 manual: false,
+                ..ReviewPool::default()
             },
         );
         let reviewer = Seat::new("r1").unwrap();
@@ -1335,6 +1456,7 @@ mod tests {
             ReviewPool {
                 seats: vec![seat("r1"), seat("r2")],
                 manual: false,
+                ..ReviewPool::default()
             },
         );
         let nodes: Vec<_> = pulls
@@ -1377,6 +1499,7 @@ mod tests {
                     family,
                     model: family.to_string(),
                     effort: None,
+                    unavailable: false,
                     turn: None,
                 })
                 .collect(),
@@ -1427,6 +1550,91 @@ mod tests {
         n.issue = issue;
         n.head = Some(head.into());
         n
+    }
+
+    #[test]
+    fn automatic_ready_caps_queue_and_preserves_the_original_reviewer() {
+        use crate::table::Checks;
+        let head = "a".repeat(40);
+        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+        let mut strict;
+        let mut ci;
+        let mut f = facts(
+            &mut s,
+            &mut infos,
+            &[(7, &head, "codex/q980-fix")],
+            &[(980, "codex/q980-fix")],
+        );
+        strict = f.settings.clone();
+        strict.review_pools.get_mut("alpha").unwrap().ready_routing = ReadyRouting::Automatic;
+        f.settings = &strict;
+        let n = ready(980, &head);
+        assert!(matches!(f.plan(&n), Action::AwaitCi { pr: 7 }));
+        ci = f.pulls[0].pr.clone();
+        ci.row.checks = Checks::Pending;
+        f.pulls[0].pr = &ci;
+        let r1 = Seat::new("r1").unwrap();
+        let r2 = Seat::new("r2").unwrap();
+        assert!(matches!(f.plan(&n), Action::Review { to, .. } if to == r1));
+
+        for issue in [8, 9] {
+            f.history
+                .pulls
+                .entry(TaskKey {
+                    repo: "alpha".into(),
+                    issue,
+                })
+                .or_default()
+                .outstanding = Some((r1.clone(), "b".repeat(40)));
+        }
+        assert!(matches!(f.plan(&n), Action::Review { to, .. } if to == r2));
+        let pr = TaskKey {
+            repo: "alpha".into(),
+            issue: 7,
+        };
+        f.history.pulls.entry(pr.clone()).or_default().original = Some(r1.clone());
+        assert!(matches!(f.plan(&n), Action::Forward { .. }));
+        f.history.pulls.remove(&TaskKey {
+            repo: "alpha".into(),
+            issue: 9,
+        });
+        assert!(matches!(f.plan(&n), Action::Review { to, .. } if to == r1));
+        f.history.pulls.get_mut(&pr).unwrap().rounds = vec!["b".repeat(40), "c".repeat(40)];
+        assert!(matches!(f.plan(&n), Action::Forward { .. }));
+    }
+
+    #[test]
+    fn automatic_ready_filters_families_paused_and_unavailable_seats() {
+        let head = "a".repeat(40);
+        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+        let mut strict;
+        let mut ci;
+        let mut f = facts(
+            &mut s,
+            &mut infos,
+            &[(7, &head, "codex/q980-fix")],
+            &[(980, "codex/q980-fix")],
+        );
+        strict = f.settings.clone();
+        let pool = strict.review_pools.get_mut("alpha").unwrap();
+        pool.ready_routing = ReadyRouting::Automatic;
+        pool.paused = vec![Seat::new("r1").unwrap()];
+        f.settings = &strict;
+        ci = f.pulls[0].pr.clone();
+        ci.row.checks = crate::table::Checks::Pending;
+        f.pulls[0].pr = &ci;
+        let mut n = ready(980, &head);
+        let r2 = Seat::new("r2").unwrap();
+        assert!(matches!(f.plan(&n), Action::Review { to, .. } if to == r2));
+        f.hosts[0].seats[1].unavailable = true;
+        assert!(matches!(f.plan(&n), Action::Forward { .. }));
+        f.hosts[0].seats[1].unavailable = false;
+        f.hosts[0].seats[1].model = "gemini-4-carbon-high".into();
+        assert!(matches!(f.plan(&n), Action::Forward { .. }));
+        n.body.push_str("\nReview seat: r2");
+        assert!(matches!(f.plan(&n), Action::Review { to, .. } if to == r2));
+        n.body.push_str("\nFamily: gemini");
+        assert!(matches!(f.plan(&n), Action::Forward { .. }));
     }
 
     /// hgl-ai#219 r6: a seat holding the tree of an old pull request sends a `ready` for

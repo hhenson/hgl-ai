@@ -195,6 +195,21 @@ automatically forwards the note to the controller without reading GitHub.
 The controller handles findings following any earlier sendback so it can apply ROLE-15.
 The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.spec_repos`.
 
+Set `ready_routing = "dry-run"` in a repository's review pool to log prospective routes
+at info level and forward the Ready to the controller. Set it to `"automatic"` to wait
+for CI at the exact head and route using the pool's live seats and retained review
+history. The original reviewer handles follow-ups when eligible. Each seat can have
+two outstanding PRs. The controller handles ROLE-15 escalations, third and later
+rounds, tier 3 with `risk-high`, and cases without an eligible seat. The review brief
+names the head, main, author families, tier, prior rounds and diff scope. Its one-line
+routing digest goes to the controller. Existing pools default to `"legacy"`.
+
+The `paused` list excludes pool seats. Automatic routing also skips seats whose
+bridge advertises quota or a blocked turn. A restricted seat (`r5` or `r6`) or a Carbon
+binding needs an explicit `Review seat: SEAT` line in the Ready note and its authenticated
+GitHub mirror. This still requires pool membership and independent family. The
+owner's `hgl-ai gh bot run` worker posts queued bot requests.
+
 - **PROTO-20 — Owner and screen notes.** A note with sender `owner` travels on
   `hgl.notes.owner.<recipient>`, which only the console's hub user may publish. The
   receiver accepts sender `owner` on that subject only, and only sender `owner` there;
@@ -419,7 +434,7 @@ The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.
 | `landing.<repo>.batch-<n>` | `gh batch` | Review batch main, tip, member heads and tasks, draft PR, drop history and pending operation. The largest allocated number is the repository's counter. The landing lock fences writes. |
 | `landing.<repo>.e` | the landing lock | The epoch: JSON `{"holder","at","generation","locks"}`, written when the lock is taken; its sequence is the holder's fence token. Never a record; scans skip it. |
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
-| `botreq.<digest>` | controller | A bot request intent (repository, PR and head), saved before posting and removed after the decision log is recorded. The bot loop retries intents independently of the PR table. |
+| `botreq.<digest>` | controller, coordinator | A bot request intent (repository, PR and head). The owner-authenticated bot loop checks and posts it independently of the PR table and removes it after recording the decision. |
 | `train.build.<repo>.<pr>.<name>` | train under the landing lock, builder for cleanup | Latest gate build request for the verdict. Records the head, base, recipe, job ID and builder before publishing the job. A later train pass resumes dispatch or waits for the recorded job. The builder purges the slot once GitHub confirms the PR merged or closed, even before train admission. |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |

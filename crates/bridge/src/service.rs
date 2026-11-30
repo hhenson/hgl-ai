@@ -83,6 +83,10 @@ impl<B: BusApi> Bridge<B> {
                         family: r.family,
                         model: r.model,
                         effort: r.effort,
+                        unavailable: *control.borrow() != RunState::Serving
+                            || lock(&s.quota_until)
+                                .is_some_and(|until| until > tokio::time::Instant::now())
+                            || !lock(&s.blocked_told).is_empty(),
                         turn: lock(&s.turn).as_ref().map(|(_, t)| t.clone()),
                     })
                 })

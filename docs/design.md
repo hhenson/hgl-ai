@@ -156,6 +156,9 @@ queue_priority = ["hgl-compiler"]      # optional: these repositories first in t
 
 [github.review_pools.hgl-compiler]      # set this pool on the coordinator and sending hosts
 seats = ["r1", "r2"]
+# ready_routing = "dry-run"            # log decisions at info level, forward the original Ready
+# ready_routing = "automatic"          # enable exact-head routing after the dry run
+# paused = ["r2"]                      # exclude a seat while it is paused
 
 # Defining [github.gate] (including any [github.gate.<repo>] table) replaces the
 # entire default gate map; include every repository whose defaults you need.

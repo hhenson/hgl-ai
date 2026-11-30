@@ -21,6 +21,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     let pool = ReviewPool {
         seats: vec![r1.clone(), r2.clone()],
         manual: false,
+        ..ReviewPool::default()
     };
     s.review_pools.insert("alpha".into(), pool.clone());
     s.review_pools.insert("hgl_core".into(), pool);
@@ -35,6 +36,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
                 family,
                 model: family.to_string(),
                 effort: None,
+                unavailable: false,
                 turn: None,
             })
             .collect(),
