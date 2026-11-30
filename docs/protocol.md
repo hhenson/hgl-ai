@@ -170,8 +170,8 @@ in numeric order.
 | `receipt` | reviewer or desk → controller, reviewer → coordinator | Gate result at `head` (§7). |
 | `sendback` | controller or coordinator → implementor | Findings at `head`; fix with new commits. The controller may set `class` to move the task up (ROLE-15). |
 | `approved` | controller → implementor | Sign-off for `head` on a verified `main`. |
-| `landed` | controller → seat, `all` | Merged; carries the merge commit. The bridge removes the issue's worktrees (§5). |
-| `closed` | controller → seat | Closed unmerged or superseded; same removal as `landed`. |
+| `landed` | controller → seat, `all`; coordinator → `all` | Merged; carries the merge commit. The bridge removes the issue's worktrees (§5). |
+| `closed` | controller → seat; coordinator → `all` | Closed unmerged or superseded, or reclaimed (PROTO-15); same removal as `landed`. |
 | `done` | any → controller | A bounded non-PR assignment finished, or a cleanup receipt. |
 | `note` | any → any | Operational fact: an alert, a `hold`, a `drain`. |
 | `build` | any → `builder-<label>` | Build `repo` at `head` (optionally merged onto `base`); the body is the job JSON (`docs/build.md`). The builder answers with a `receipt`. |
@@ -314,6 +314,26 @@ alert is sent once per standing Ready while it is retained.
   trees whose issue is closed or that are older than `stale_after` (default
   3 days). The bridge posts that list and the disk use of `work_root` to the
   controller daily.
+- **PROTO-25 — Ends by any route (hgl-ai#538).** Each coordinator round reads, in one
+  GraphQL query, every task with a tree in `HGL_TREES`. A pull request merged outside
+  `gh land` (the GitHub UI, any other route), an issue closed, or an open issue whose
+  branch's pull request merged after its trees were made, gets the `landed` or `closed`
+  note `gh land` would send, to `all`. Its `created_at` is GitHub's merge or close
+  time, so a resend is the same message and the hub drops it. A merge in `landed.log` is
+  left to `gh land`. Once a day (`[limits] reclaim`), an open implementor task with no
+  open pull request on its branch and no note for `reclaim_idle` is listed to the
+  controller (`dry-run`, the default) or gets `closed` (`on`). The bridge's daily report
+  lists cargo target directories (they hold `CACHEDIR.TAG`, at most three levels under
+  `work_root`) over `target_budget_gb` that no turn holds and cargo did not use for a
+  day, and removes them when `reclaim = "on"`.
+- **PROTO-26 — Low disk is told (hgl-ai#538).** A bridge tells the controller, naming the
+  largest directories under `work_root`, once when free space falls below twice
+  `min_free_gb`, once below it and hourly while that lasts, and once when it clears. Its
+  heartbeat carries `min_free_gb`. The coordinator checks the heartbeats every minute and
+  posts the same thresholds as owner status reports marked `disk_alert` (`low`,
+  `critical`, `clear`), naming the host's largest trees; the console sends `low` and
+  `critical` to its notification channels (`#hgl-alerts`). The telemetry page's Hosts
+  tab shows each host's free disk.
 
 ## 6. Seats and failover
 
@@ -454,6 +474,8 @@ alert is sent once per standing Ready while it is retained.
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
 | `botreq.<digest>` | coordinator, owner bot worker | An exact-head bot request queued by review routing. The owner worker uses the same intent for recovery, removes it after recording the request, and retries independently of the PR table. |
 | `train.build.<repo>.<pr>.<name>` | train under the landing lock, builder for cleanup | Latest gate build request for the verdict. Records the head, base, recipe, job ID and builder before publishing the job. A later train pass resumes dispatch or waits for the recorded job. The builder purges the slot once GitHub confirms the PR merged or closed, even before train admission. |
+| `coord.ended` | coordinator service | JSON `{"sent": {"repo#number": stamp}, "reclaimed_at"}`: the ends PROTO-25 sent, kept while the task's trees remain, and the last reclaim pass. |
+| `coord.disk` | coordinator service | JSON `{"hosts": {host: {level, last_alert}}, "pending": [...]}`: each low host's level and the disk reports (PROTO-26) not yet published, each anchored to the status subject's last sequence. |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
 | `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev> [until=<UTC>\|tree=<40 hex>] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree. The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |

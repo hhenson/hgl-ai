@@ -392,7 +392,7 @@ fn dry_run_note(s: &Settings, idle: &[Task], now: DateTime<Utc>) -> Note {
     n
 }
 
-/// One round: read the tasks with trees, send the ends not sent yet, record them. Once a
+/// One round (docs/protocol.md PROTO-25): read the tasks with trees, send the ends not sent yet, record them. Once a
 /// day (`[limits] reclaim`), the idle tasks too: listed to the controller (`dry-run`), or
 /// `closed` (`on`).
 pub(crate) async fn round<G: Gh>(gh: &G, s: &Settings, b: &Bus) -> Result<()> {

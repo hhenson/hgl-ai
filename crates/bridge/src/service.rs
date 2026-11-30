@@ -67,6 +67,76 @@ impl<B: BusApi> Bridge<B> {
         g
     }
 
+    /// The controller's low-disk alert (hgl-ai#538): once when free space under `work_root`
+    /// falls below twice `min_free_gb`, once below it and then every
+    /// [`Options::disk_alert_every`](crate::Options) while it lasts, once when it clears.
+    /// It names the largest directories, measured off the heartbeat.
+    pub(crate) fn disk_watch(self: &Arc<Self>) {
+        let min = self.cfg.limits.min_free_gb;
+        let Some(free) = self.free_gb().filter(|_| min > 0) else {
+            return;
+        };
+        let level = if free < min {
+            Some(DiskLevel::Critical)
+        } else if free < min.saturating_mul(2) {
+            Some(DiskLevel::Low)
+        } else {
+            None
+        };
+        let now = std::time::Instant::now();
+        let due = {
+            let mut last = lock(&self.disk_alert);
+            let due = match (level, *last) {
+                (None, prev) => prev.is_some(),
+                (Some(DiskLevel::Critical), Some((DiskLevel::Critical, at))) => {
+                    now.duration_since(at) >= self.opts.disk_alert_every
+                }
+                (Some(l), Some((p, _))) => l > p,
+                (Some(_), None) => true,
+            };
+            *last = match (level, *last) {
+                (None, _) => None,
+                (Some(l), _) if due => Some((l, now)),
+                (Some(l), Some((_, at))) => Some((l, at)),
+                (Some(l), None) => Some((l, now)),
+            };
+            due
+        };
+        if !due {
+            return;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            let host = &me.cfg.host;
+            let body = match level {
+                None => format!(
+                    "[bridge] {host}: disk clear, {free} GB free under work_root (min_free_gb {min})."
+                ),
+                Some(l) => {
+                    let root = me.trees.layout().root().to_path_buf();
+                    let largest = tokio::task::spawn_blocking(move || {
+                        crate::reclaim::largest(&root, crate::reclaim::LARGEST)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let what = match l {
+                        DiskLevel::Critical => format!(
+                            "disk critical, {free} GB free under work_root, under min_free_gb {min}: no new tree until it clears"
+                        ),
+                        DiskLevel::Low => format!(
+                            "disk low, {free} GB free under work_root, under twice min_free_gb {min}"
+                        ),
+                    };
+                    format!(
+                        "[bridge] {host}: {what}. Largest under work_root: {}. Reclaim with `landed`/`closed` notes or `[limits] reclaim = \"on\"` (hgl-ai#538).",
+                        crate::reclaim::render_largest(&largest)
+                    )
+                }
+            };
+            me.tell(&me.host_seat(), Kind::Note, None, body).await;
+        });
+    }
+
     /// Write this bridge's heartbeat with the seats it serves now (§9).
     pub(crate) async fn beat(&self, control: &watch::Receiver<RunState>) {
         let _heartbeat = self.heartbeat.lock().await;
@@ -119,6 +189,7 @@ impl<B: BusApi> Bridge<B> {
             self.beat(&control).await;
             if *control.borrow() == RunState::Serving {
                 self.gate_check().await;
+                self.disk_watch();
             }
             tokio::select! {
                 _ = tokio::time::sleep(self.opts.heartbeat_every) => {}
@@ -282,8 +353,40 @@ impl<B: BusApi> Bridge<B> {
                 );
             }
         }
+        let (root, budget, mode) = (
+            self.trees.layout().root().to_path_buf(),
+            self.cfg.limits.target_budget_gb.saturating_mul(GB),
+            self.cfg.limits.reclaim,
+        );
+        let over = tokio::task::spawn_blocking(move || {
+            crate::reclaim::reclaim_targets(&root, budget, mode, std::time::SystemTime::now())
+        })
+        .await
+        .unwrap_or_default();
+        if !over.is_empty() {
+            let _ = writeln!(
+                body,
+                "Target directories over {} GB (reclaim {}):",
+                self.cfg.limits.target_budget_gb,
+                match mode {
+                    hgl_ai_config::Reclaim::On => "on",
+                    hgl_ai_config::Reclaim::DryRun => "dry-run",
+                    hgl_ai_config::Reclaim::Off => "off",
+                }
+            );
+            for o in &over {
+                let _ = writeln!(body, "- {} {} {}", o.name, human_bytes(o.bytes), o.outcome);
+            }
+        }
         self.tell(&self.host_seat(), Kind::Note, None, body).await;
     }
+}
+
+/// The level of a low-disk alert (hgl-ai#538).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DiskLevel {
+    Low,
+    Critical,
 }
 
 /// Whether the listed tree is still the one on disk: its `task.json` is there and names

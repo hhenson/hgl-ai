@@ -196,3 +196,96 @@ async fn replacement_review_waits_for_disk_before_removing_old_tree() {
     assert!(!marker.exists());
     stop(tx, j).await;
 }
+
+/// hgl-ai#538: the controller hears of each threshold, with the largest directories;
+/// below `min_free_gb` again every `disk_alert_every`; then that it cleared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn low_disk_alerts_the_controller_at_each_threshold() {
+    let mut h = harness();
+    h.opts.disk_alert_every = Duration::from_secs(3600);
+    std::fs::create_dir_all(h.work().join("calibration")).unwrap();
+    std::fs::write(h.work().join("calibration/out"), vec![0u8; 5000]).unwrap();
+    let bridge = h.bridge(&h.cfg, h.bus.clone());
+    let alerts = |what: &str| h.bus.sent_containing(&format!("build-1: disk {what}"));
+    bridge.disk_watch();
+    h.disk.0.store(399 * crate::disk::GB, Ordering::SeqCst);
+    bridge.disk_watch();
+    eventually("low", || alerts("low").len() == 1).await;
+    let low = &alerts("low")[0];
+    assert_eq!(low.recipient, h.cfg.controller().unwrap());
+    assert!(
+        low.body.starts_with("[bridge] build-1: disk low, 399 GB free under work_root, under twice min_free_gb 200. Largest under work_root: calibration 5 kB"),
+        "{}",
+        low.body
+    );
+    bridge.disk_watch();
+    h.disk.0.store(150 * crate::disk::GB, Ordering::SeqCst);
+    bridge.disk_watch();
+    bridge.disk_watch();
+    eventually("critical", || alerts("critical").len() == 1).await;
+    assert!(
+        alerts("critical")[0]
+            .body
+            .contains("under min_free_gb 200: no new tree until it clears")
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!((alerts("low").len(), alerts("critical").len()), (1, 1));
+    h.disk.0.store(1000 * crate::disk::GB, Ordering::SeqCst);
+    bridge.disk_watch();
+    bridge.disk_watch();
+    eventually("clear", || alerts("clear").len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(alerts("clear").len(), 1);
+
+    // Repeated while critical, at the configured interval.
+    h.opts.disk_alert_every = Duration::ZERO;
+    let bridge = h.bridge(&h.cfg, h.bus.clone());
+    h.disk.0.store(crate::disk::GB, Ordering::SeqCst);
+    bridge.disk_watch();
+    bridge.disk_watch();
+    eventually("again", || alerts("critical").len() == 3).await;
+}
+
+/// hgl-ai#538: the daily report lists cargo target directories over the budget, and with
+/// `reclaim = "on"` removes the quiet ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_daily_report_reclaims_target_directories() {
+    let mut h = harness();
+    h.cfg.limits.target_budget_gb = 0;
+    let target = h.work().join("calibration/target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("CACHEDIR.TAG"), "Signature").unwrap();
+    std::fs::write(target.join("blob"), vec![0u8; 5000]).unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(3 * 86_400);
+    std::fs::File::open(&target)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(target.join("CACHEDIR.TAG"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    h.bridge(&h.cfg, h.bus.clone()).report(None).await;
+    let r = h
+        .bus
+        .sent_containing("Target directories over 0 GB (reclaim dry-run):");
+    assert_eq!(r.len(), 1);
+    assert!(
+        r[0].body
+            .contains("- calibration/target 5 kB would be removed (dry run)"),
+        "{}",
+        r[0].body
+    );
+    assert!(target.exists());
+    h.cfg.limits.reclaim = hgl_ai_config::Reclaim::On;
+    h.bridge(&h.cfg, h.bus.clone()).report(None).await;
+    let r = h.bus.sent_containing("(reclaim on):");
+    assert!(
+        r[0].body.contains("- calibration/target 5 kB removed"),
+        "{}",
+        r[0].body
+    );
+    assert!(!target.exists());
+}
