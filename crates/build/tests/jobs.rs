@@ -1551,3 +1551,51 @@ async fn log_access_is_limited_to_summary_steps_and_artifacts() {
     );
     r.stop().await;
 }
+
+#[tokio::test]
+async fn restart_abandons_owned_runs_and_skips_cancelled_deliveries() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    let builder = service::lanes(&r.cfg, PathBuf::from("ssh")).unwrap()[0].record();
+    r.halt().await;
+    let job = r.job("20261127-150000-ababab", &r.heads[0]);
+    let mut running = hgl_ai_build::request::queued(&job, &builder);
+    running.status = BuildStatus::Running;
+    store::run_put(&r.bus, &running).await.unwrap();
+    assert!(store::cancel_queued(&r.bus, &job.id).await.is_err());
+    r.send(&job).await;
+    let mut foreground = running.clone();
+    foreground.id = "20261127-150000-cacaca".into();
+    foreground.builder_job = false;
+    store::run_put(&r.bus, &foreground).await.unwrap();
+    let mut foreign = running.clone();
+    foreign.id = "20261127-150000-dadada".into();
+    foreign.host = "other".into();
+    store::run_put(&r.bus, &foreign).await.unwrap();
+    let cancelled = r.job("20261127-150000-bcbcbc", &r.heads[0]);
+    store::run_put(&r.bus, &hgl_ai_build::request::queued(&cancelled, &builder))
+        .await
+        .unwrap();
+    store::cancel_queued(&r.bus, &cancelled.id).await.unwrap();
+    r.send(&cancelled).await;
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    for (id, reason) in [
+        (&job.id, store::ABANDONED),
+        (&cancelled.id, store::CANCELLED),
+    ] {
+        let refusal = r.receipt(id).await;
+        assert_eq!(refusal.status, BuildStatus::NotRun);
+        assert_eq!(refusal.reason.as_deref(), Some(reason));
+        assert!(refusal.steps.is_empty());
+    }
+    for expected in [foreground, foreign] {
+        assert_eq!(
+            store::run_get(&r.bus, &expected.id).await.unwrap(),
+            Some(expected)
+        );
+    }
+    r.stop().await;
+}

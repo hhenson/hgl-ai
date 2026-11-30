@@ -290,19 +290,22 @@ impl<G: crate::exec::Gh> Admission for GateAdapter<'_, G> {
     }
 }
 
+fn car_gate(outcome: crate::gate::Outcome) -> CarGate {
+    use crate::gate::Kind;
+    match outcome.kind() {
+        Kind::Conflict | Kind::Behind | Kind::WouldUpdate if outcome.approved() => {
+            CarGate::Position
+        }
+        Kind::Blocked if !outcome.retry => CarGate::Failed(outcome.line),
+        Kind::WouldMerge if outcome.approved() => CarGate::Ready,
+        Kind::Wait if outcome.waiting_for_verdict => CarGate::BuildWait,
+        _ => CarGate::Wait,
+    }
+}
+
 impl<G: crate::exec::Gh> Inspect for GateAdapter<'_, G> {
     async fn inspect(&self, car: &Car, base: &str) -> Result<CarGate> {
-        use crate::gate::Kind;
-        let outcome = self.evaluate(car.pr, &car.head, base).await?;
-        Ok(match outcome.kind() {
-            Kind::Conflict | Kind::Behind | Kind::WouldUpdate if outcome.approved() => {
-                CarGate::Position
-            }
-            Kind::Blocked if !outcome.retry => CarGate::Failed(outcome.line),
-            Kind::WouldMerge if outcome.approved() => CarGate::Ready,
-            Kind::Wait if outcome.waiting_for_verdict => CarGate::BuildWait,
-            _ => CarGate::Wait,
-        })
+        Ok(car_gate(self.evaluate(car.pr, &car.head, base).await?))
     }
 
     async fn receipt_carries(&self, car: &Car, ahead: &str) -> Result<bool> {
@@ -2743,7 +2746,11 @@ pub async fn step<G: crate::exec::Gh>(
                 break;
             }
             let base = cars.last().map_or(main.as_str(), |(_, head)| head);
-            let verdict = gate.inspect(&car, base).await?;
+            let outcome = gate.evaluate(car.pr, &car.head, base).await?;
+            if outcome.waiting_for_verdict {
+                lines.push(outcome.line.clone());
+            }
+            let verdict = car_gate(outcome);
             if index == 0 && verdict == CarGate::Ready {
                 ready_front = Some(car.pr);
             }
@@ -2808,11 +2815,18 @@ pub async fn step<G: crate::exec::Gh>(
             if pr.state != "open" || pr.draft || pr.merged || pr.head != candidate.head {
                 continue;
             }
-            if !gate
-                .approved(&candidate, tail.as_deref().unwrap_or(&main))
-                .await?
-            {
+            let outcome = gate
+                .evaluate(
+                    candidate.number,
+                    &candidate.head,
+                    tail.as_deref().unwrap_or(&main),
+                )
+                .await?;
+            if !admits(&outcome) {
                 continue;
+            }
+            if outcome.waiting_for_verdict {
+                lines.push(outcome.line);
             }
             if gate::main_head(gh, settings, repo).await? != main
                 || same_repo_pr(gh, settings, repo, candidate.number)

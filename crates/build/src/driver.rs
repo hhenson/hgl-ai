@@ -25,6 +25,7 @@ pub const PARSE_LIMIT: u64 = 256 << 20;
 /// What the summary says about a run, besides its steps.
 #[derive(Debug, Clone, Default)]
 pub struct Meta {
+    pub builder_job: bool,
     pub id: String,
     pub repo: String,
     pub head: Option<String>,
@@ -56,6 +57,7 @@ pub struct Options {
 /// A summary with no steps yet.
 pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStatus) -> Summary {
     Summary {
+        builder_job: meta.builder_job,
         checkout_sha: None,
         tree: None,
         v: BUILD_VERSION,
@@ -198,6 +200,15 @@ pub fn drive(
             unreachable: false,
         };
     }
+    if meta.builder_job
+        && matches!(opts.trigger, Trigger::PullRequest { .. })
+        && let Some(why) = exec.gate_preflight(ws, &log_dir.join("cargo-preflight.log"), cancel)
+    {
+        return Driven {
+            summary: not_run(s, why),
+            unreachable: false,
+        };
+    }
     let mut collect = Collect::default();
     let mut stop_rest: Option<String> = None;
     let mut build_env = opts.env.clone();
@@ -323,6 +334,8 @@ pub fn drive(
         st.log_bytes = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
         st.status = if r.stopped {
             StepStatus::Stopped
+        } else if r.error.as_deref() == Some(crate::store::CARGO_CACHE_MISS) {
+            StepStatus::NotRun
         } else if r.error.is_none() && r.exit == Some(0) && r.limit.is_none() {
             StepStatus::Pass
         } else {
