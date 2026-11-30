@@ -33,7 +33,7 @@ Async runtime `tokio`; NATS client `async-nats`; errors `anyhow` at the edge,
 notifications), `ring` (`id_token` signatures), `lettre` (SMTP).
 TLS is `rustls` with `ring` only. Rust 1.89 or later.
 
-The console's telemetry page (`crates/console/web`) is a React 18 single-page app in
+The signed-in console (`crates/console/web`) is a React 18 single-page app in
 TypeScript (strict), built by Vite: AG Grid React (Community) for the tables, Tailwind
 and Radix for tabs and the light and dark theme, TanStack Query for the console's
 JSON API, and `@nats-io/nats-core` with `@nats-io/kv` to watch the hub's buckets over
@@ -150,6 +150,13 @@ controller = "controller"              # default; the seat that gets the bridge'
 queue_priority = ["hgl-compiler"]      # optional: these repositories first in the backlog's queue
 # note_authors = ["<fleet login>"]     # logins whose Ready/Approved/Sent back/Blocked/Landed comments
                                        # count; `owner` always does, nobody else (default: owner only)
+
+# [github.implementor_pool] (place after the other github keys)
+# seats = ["worker-a", "worker-b"]     # explicit allowlist, in fallback order
+# exclude = ["worker-b"]               # optional; exclusions always win
+# prefer_balanced = true               # default false
+# balanced_models = ["gpt-6.1-terra"] # optional extra active model slugs
+# frontier_models = []                 # optional extra active model slugs
 
 # hgl_spec and hgl_core always go to the controller. List additional spec repos here.
 # spec_repos = ["another-spec"]

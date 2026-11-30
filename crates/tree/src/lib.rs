@@ -1758,22 +1758,33 @@ fn held_open(path: &Path, meta: &std::fs::Metadata) -> bool {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        match std::process::Command::new("lsof")
-            .arg("-t")
-            .arg("--")
-            .arg(path)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-        {
-            Ok(o) => !String::from_utf8_lossy(&o.stdout).trim().is_empty(),
-            Err(_) => meta
-                .modified()
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_none_or(|age| age < std::time::Duration::from_secs(3600)),
-        }
+        let run = |program: &str| {
+            std::process::Command::new(program)
+                .arg("-t")
+                .arg("--")
+                .arg(path)
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        };
+        let probe = || {
+            #[cfg(target_os = "macos")]
+            {
+                run("/usr/sbin/lsof").or_else(|_| run("lsof"))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                run("lsof")
+            }
+        };
+        held_open_or_age(probe(), meta.modified().ok().and_then(|t| t.elapsed().ok()))
     }
+}
+
+#[cfg(any(test, not(target_os = "linux")))]
+fn held_open_or_age(probe: std::io::Result<bool>, age: Option<std::time::Duration>) -> bool {
+    probe.unwrap_or_else(|_| age.is_none_or(|age| age < std::time::Duration::from_secs(3600)))
 }
 
 pub fn read_task(dir: &Path) -> Result<TaskFile> {

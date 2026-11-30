@@ -29,6 +29,15 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
+    /// Recommend an available implementor for an open issue (does not reserve or assign).
+    PickWorker {
+        #[arg(value_parser = crate::cmd::repo_arg)]
+        repo: String,
+        issue: u64,
+        /// The picker is always read-only.
+        #[arg(long = "dry-run")]
+        _dry_run: bool,
+    },
     /// Request a bot review using the controller’s own GitHub sign-in.
     Bot {
         #[command(subcommand)]
@@ -687,6 +696,24 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         gh_client(&cfg).await?
     };
     match *args.cmd {
+        Cmd::PickWorker { repo, issue, .. } => {
+            let bus = Bus::connect(&cfg).await?;
+            let result =
+                hgl_ai_gh::routing::worker::recommend(&ReadOnly(gh), &bus, &cfg, &s, &repo, issue)
+                    .await
+                    .map_err(lift)?;
+            if ctx.json {
+                println!("{}", serde_json::to_string(&result)?);
+            } else if let Some(seat) = &result.seat {
+                println!(
+                    "{seat}: {} (snapshot; recheck before assigning)",
+                    result.reason
+                );
+            } else {
+                println!("none: {}", result.reason);
+            }
+            Ok(if result.seat.is_some() { EXIT_OK } else { 3 })
+        }
         Cmd::Bot {
             cmd:
                 BotCmd::Run {

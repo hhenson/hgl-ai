@@ -17,6 +17,7 @@ hgl-ai note send --to SEAT --kind KIND [--repo R] [--issue N] [--head SHA] [--cl
 hgl-ai note wait SEAT [--timeout DUR]   interactive controller only: block, print, ack
 hgl-ai state get KEY                    main, prs, landed.log, hold, mode
 hgl-ai hosts                            live hosts and their seats
+hgl-ai gh pick-worker REPO ISSUE        recommend an implementor; read-only snapshot
 hgl-ai tree list [--stale]              task worktrees
 hgl-ai cap SIZE --time DUR -- CMD ...   run CMD under a memory and time cap
 hgl-ai cap SIZE --time DUR --no-address-limit -- CMD ...   the same for sanitizer runs (ASan, TSan)
@@ -153,7 +154,8 @@ suggestion). Once agreed, split it into bounded tasks for triage in an order tha
 
 **Triage.** Label and slice new issues, fold duplicates, keep the ready
 backlog ordered, batch owner questions into one labelled list, and `assign`
-only issues labelled ready. Write no code.
+only issues labelled ready. Use `hgl-ai gh pick-worker REPO ISSUE` for an
+implementation seat, then recheck availability before assigning. Write no code.
 
 **Implementor.** One issue at a time in `$HGL_AI_TASK_DIR/src`, on the branch
 the bridge made. Format, lint and test under `cap`, push, then send `ready`

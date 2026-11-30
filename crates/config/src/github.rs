@@ -7,6 +7,24 @@ use std::collections::BTreeMap;
 use hgl_ai_proto::Seat;
 use serde::{Deserialize, Serialize};
 
+/// Seats considered by the read-only implementation assignment picker.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImplementorPool {
+    pub seats: Vec<Seat>,
+    pub exclude: Vec<Seat>,
+    pub prefer_balanced: bool,
+    /// Additional model slugs treated as balanced or frontier by the picker.
+    pub balanced_models: Vec<String>,
+    pub frontier_models: Vec<String>,
+}
+
+impl ImplementorPool {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// The reviewer pool for one repository: `[github.review_pools.<repo>]`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -3,11 +3,8 @@
 //! user service gives it the console's own hub user, the only one that may publish the
 //! owner's words (OWN-5).
 //!
-//! Status, questions and conversations are rendered on the server, with one small
-//! embedded script for the passkey ceremonies and the answer form. Telemetry is a page
-//! of its own (`web/`, React and TypeScript, built by Vite into `web/dist`, embedded
-//! here): it reads the hub's buckets over WebSocket as the `viewer` user, whose
-//! credential [`api`] hands to a signed-in page.
+//! The embedded SPA reads owner threads and reports through the signed-in console API.
+//! Telemetry uses the viewer's read-only hub connection. Passkey sign-in is server-rendered.
 
 pub mod api;
 pub mod auth;
@@ -16,7 +13,7 @@ mod html;
 pub mod jwt;
 mod pages;
 pub mod service;
-mod status_markdown;
+mod threads;
 
 use std::sync::{Arc, Mutex};
 
@@ -150,10 +147,7 @@ async fn security_headers(mut r: Response) -> Response {
     r
 }
 
-const STYLE: &[u8] = include_bytes!("../assets/style.css");
-const SCRIPT: &[u8] = include_bytes!("../assets/app.js");
-
-/// The telemetry page: `web/dist`, the output of `npm run build` in `web/`, checked in so
+/// The console SPA: `web/dist`, the output of `npm run build` in `web/`, checked in so
 /// that building the binary needs no Node (docs/design.md).
 static WEB: include_dir::Dir<'static> = include_dir::include_dir!("$CARGO_MANIFEST_DIR/web/dist");
 
@@ -182,15 +176,19 @@ async fn web_file(Path(file): Path<String>) -> Response {
     match WEB.get_file(&file) {
         Some(f) if file != "index.html" => asset(
             content_type(&file),
-            "public, max-age=31536000, immutable",
+            if file.starts_with("assets/") {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-cache"
+            },
             f.contents(),
         ),
         _ => (StatusCode::NOT_FOUND, "not found\n").into_response(),
     }
 }
 
-/// `/telemetry`: the page itself, for a signed-in browser.
-async fn telemetry(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
+/// The SPA shell, for a signed-in browser.
+async fn spa(State(app): State<Arc<App>>, h: HeaderMap) -> Response {
     let cookies = h.get(header::COOKIE).and_then(|v| v.to_str().ok());
     if app.auth.session(cookies).is_none() {
         return axum::response::Redirect::to("/signin").into_response();
@@ -211,17 +209,21 @@ async fn recent_reports(
 /// Every route of the console.
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
-        .route("/", get(pages::status))
-        .route("/questions", get(pages::questions))
+        .route("/", get(spa))
+        .route("/questions", get(spa))
+        .route("/conversations", get(spa))
+        .route("/t/{id}", get(spa))
+        .route("/telemetry", get(spa))
+        .route("/api/questions", get(threads::questions))
         .route(
-            "/conversations",
-            get(pages::conversations).post(pages::start),
+            "/api/conversations",
+            get(threads::conversations).post(threads::start),
         )
-        .route("/t/{id}", get(pages::thread))
-        .route("/t/{id}/answer", post(pages::answer))
-        .route("/t/{id}/message", post(pages::message))
-        .route("/t/{id}/close", post(pages::close))
-        .route("/telemetry", get(telemetry))
+        .route("/api/threads/{id}", get(threads::thread))
+        .route("/api/threads/{id}/answer", post(threads::answer))
+        .route("/api/threads/{id}/message", post(threads::message))
+        .route("/api/threads/{id}/close", post(threads::close))
+        .route("/api/decisions", get(threads::decisions))
         .route("/app/{*file}", get(web_file))
         .route("/api/session", get(api::session_info))
         .route("/api/reports", get(api::reports))
@@ -242,14 +244,6 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/auth/passkey/login/finish", post(pages::login_finish))
         .route("/auth/signout", post(pages::signout))
         .route("/healthz", get(|| async { "ok\n" }))
-        .route(
-            "/assets/style.css",
-            get(|| async { asset(content_type(".css"), "public, max-age=3600", STYLE) }),
-        )
-        .route(
-            "/assets/app.js",
-            get(|| async { asset(content_type(".js"), "public, max-age=3600", SCRIPT) }),
-        )
         .fallback(|| async { (StatusCode::NOT_FOUND, "not found\n") })
         .layer(axum::middleware::map_response(security_headers))
         .with_state(app)
