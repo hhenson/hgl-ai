@@ -170,8 +170,11 @@ impl From<HostError> for Prep {
 }
 
 pub trait Executor: Send + Sync {
-    /// `local` or `ssh`.
+    /// `local`, `container` or `ssh`.
     fn kind(&self) -> &'static str;
+    fn image_digest(&self) -> Option<&str> {
+        None
+    }
     fn platform(&self) -> Platform;
     /// The prefix of SDK `name` on the executor's host, if configured.
     fn sdk(&self, name: &str) -> Option<String>;

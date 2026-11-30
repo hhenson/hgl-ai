@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use hgl_ai_build::service::{self, Settings, gate_key};
 use hgl_ai_bus::Bus;
+use hgl_ai_gh::exec::GhLaunch;
 use tokio::sync::watch;
 
 use super::{Ctx, EXIT_OK};
@@ -43,7 +44,7 @@ async fn pr_ended(
             return None;
         }
     };
-    let gh = match super::gh::gh_client(cfg).await {
+    let gh = match super::gh::gh_client(cfg, GhLaunch::Unattended).await {
         Ok(g) => Arc::new(g),
         Err(e) => {
             tracing::warn!("`gh` cannot read GitHub here ({e}): verdict keys go by age only");
@@ -103,7 +104,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let lanes = service::lanes(&cfg, service::ssh_program())?;
             let github = cfg.github.clone();
             let bus = Arc::new(bus);
-            let pr_ended = if verdict_write_denial.is_none() {
+            let pr_ended = if verdict_write_denial.is_none() && cfg.builder.image_digest.is_none() {
                 pr_ended(&cfg, bus.clone()).await
             } else {
                 None
