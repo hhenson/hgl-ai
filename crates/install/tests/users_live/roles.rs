@@ -353,6 +353,16 @@ async fn seats_keep_build_runs_but_not_recipes() {
         admin.build_get("recipe.demo").await.unwrap().unwrap().value,
         recipe
     );
+    let review = admin.build_put("review-recipe.demo", recipe).await.unwrap();
+    assert!(
+        seat_bus
+            .build_get_revision("review-recipe.demo", review)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    denied(seat_bus.build_put("review-recipe.demo", recipe).await);
+    denied(seat_bus.build_del("review-recipe.demo").await);
     // No hub role but the admin writes recipes: seats share one host credential, so a
     // recipe-writing seat role would hand every seat of its host the fleet's builders
     // (Carbon's second review of #12, finding 1). Recipes change by pull request and the

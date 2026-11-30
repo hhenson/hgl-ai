@@ -257,6 +257,9 @@ pub struct Summary {
     pub repo: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// The prepared checkout, including any local merge made by a builder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
     /// The commit `base` resolved to when the checkout merged `head` onto it.
@@ -992,6 +995,7 @@ mod tests {
     #[test]
     fn summary_round_trip() {
         let s = Summary {
+            checkout_sha: None,
             v: BUILD_VERSION,
             id: new_build_id(),
             repo: "hgl-ai".into(),

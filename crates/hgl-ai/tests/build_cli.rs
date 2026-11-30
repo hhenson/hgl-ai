@@ -1042,6 +1042,73 @@ fn local_build_from_subdirectory_discovers_dirty_checkout() {
 }
 
 #[test]
+fn explicit_review_step_runs_despite_unrelated_pr_paths() {
+    let Some(hub) = Hub::start("review-step") else {
+        return;
+    };
+    let o = hub.run(&["init"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let src = hub.dir.0.join("checkout");
+    std::fs::create_dir(&src).unwrap();
+    git(&src, &["init", "-q"]);
+    git(&src, &["commit", "--allow-empty", "-qm", "review checkout"]);
+    let head = git(&src, &["rev-parse", "HEAD"]);
+    let file = hub.dir.0.join("review.toml");
+    std::fs::write(&file, "run = fixture-sensitive-data").unwrap();
+    let bad = hub.run(&[
+        "build",
+        "recipe",
+        "import",
+        "--review",
+        file.to_str().unwrap(),
+    ]);
+    assert!(!bad.status.success());
+    assert!(!text(&bad).contains("fixture-sensitive-data"));
+    std::fs::write(
+        &file,
+        "repo='demo'\n[[step]]\nname='new-step'\npaths=['tests/**']\nrun='true'\n",
+    )
+    .unwrap();
+    let o = hub.run(&[
+        "build",
+        "recipe",
+        "import",
+        "--review",
+        file.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", text(&o));
+    let output = String::from_utf8(o.stdout).unwrap();
+    let rev: u64 = output
+        .trim()
+        .strip_prefix("review-recipe.demo revision ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let o = hub
+        .cmd(&[
+            "--json",
+            "build",
+            "run",
+            "demo",
+            "--steps",
+            "new-step",
+            "--recipe-rev",
+            &rev.to_string(),
+            "--pr-base",
+            &head,
+        ])
+        .current_dir(&src)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let s: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(s["checkout_sha"], head);
+    assert_eq!(s["recipe_rev"], rev);
+    assert_eq!(s["steps"][0]["name"], "new-step");
+    assert_eq!(s["steps"][0]["status"], "pass");
+}
+
+#[test]
 fn local_build_selects_integration_by_pr_paths_and_event() {
     let dir = Scratch::new("path-selection");
     let src = dir.0.join("src");
