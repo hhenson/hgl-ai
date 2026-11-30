@@ -137,10 +137,10 @@ fn label_ok(l: &str) -> bool {
 pub fn validate(b: &Builder, host: &str) -> Result<(), String> {
     if b.user.as_ref().is_some_and(|u| {
         u.is_empty()
-            || u.starts_with('-')
+            || u.starts_with(['-', '.'])
             || !u
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
     }) {
         return Err("builder.user must be an OS user name".into());
     }
@@ -202,6 +202,23 @@ pub fn validate(b: &Builder, host: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builder_user_allows_dotted_shortnames() {
+        for (user, valid) in [
+            ("build.role", true),
+            (".", false),
+            ("..", false),
+            ("-x", false),
+            ("a/b", false),
+        ] {
+            let b = Builder {
+                user: Some(user.into()),
+                ..Builder::default()
+            };
+            assert_eq!(validate(&b, "host").is_ok(), valid, "{user}");
+        }
+    }
 
     #[test]
     fn remotes() {

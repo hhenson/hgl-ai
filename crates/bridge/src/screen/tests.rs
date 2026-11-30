@@ -106,6 +106,8 @@ impl Broker {
 fn scripted_bridge(dir: &Path, bus: Bus, fallback: bool) -> Arc<Bridge<Bus>> {
     let script = dir.join("scripted-claude");
     let source = r#"#!/bin/sh
+[ "$BROWSER:$GH_BROWSER:$GH_PROMPT_DISABLED" = /usr/bin/false:/usr/bin/false:1 ] || exit 2
+[ -p /dev/stdin ] && ! (exec </dev/tty) 2>/dev/null || exit 2
 valid=
 model=
 while [ "$#" -gt 0 ]; do
@@ -152,7 +154,11 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"```json\n{\"rule\"
         memcap_gb: None,
         headless: false,
     });
-    let mut bindings = vec![binding(Runtime::Codex, "gpt-test"), first];
+    let mut bindings = vec![
+        binding(Runtime::Agy, "unsupported-agy"),
+        binding(Runtime::Codex, "gpt-test"),
+        first,
+    ];
     if fallback {
         bindings.push(binding(Runtime::Claude, "claude-test-fallback"));
     }
@@ -167,6 +173,13 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"```json\n{\"rule\"
         disk: Arc::new(Statvfs),
     };
     let mut opts = Options::from_config(&cfg);
+    std::fs::create_dir_all(dir.join(".claude")).unwrap();
+    std::fs::write(
+        dir.join(".claude/.credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"fixture"}}"#,
+    )
+    .unwrap();
+    opts.usage_sources.credentials = hgl_ai_usage::auth::ProbeCredentials::new(Some(dir), |_| None);
     opts.heartbeat_every = Duration::from_millis(100);
     opts.bins.insert(Runtime::Claude, script);
     opts.bins.insert(Runtime::Codex, dir.join("must-not-run"));
@@ -369,6 +382,21 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
         7,
         "each protected case bypasses the runtime"
     );
+    // Removing the screen account's credential must stop the next model call.
+    std::fs::remove_file(hub._dir.path().join(".claude/.credentials.json")).unwrap();
+    assert!(
+        screen
+            .ask(0, "signed out", Duration::from_secs(2))
+            .await
+            .unwrap()
+            .1
+            .is_none()
+    );
+    assert_eq!(
+        std::fs::read_to_string(hub._dir.path().join("scripted-claude.calls")).unwrap(),
+        calls
+    );
+
     let once = scripted_bridge(hub._dir.path(), hub.bus().await, false);
     let worker = Screen {
         bridge: &once,

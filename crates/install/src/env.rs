@@ -24,6 +24,7 @@ impl Os {
 
 #[derive(Debug, Clone)]
 pub struct Env {
+    pub probe_credentials: hgl_ai_usage::auth::ProbeCredentials,
     pub home: PathBuf,
     /// The `config.toml` in use.
     pub config_path: PathBuf,
@@ -60,6 +61,9 @@ impl Env {
             .map_err(|e| other(format!("locating the hgl-ai executable: {e}")))?;
         let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
         Ok(Env {
+            probe_credentials: hgl_ai_usage::auth::ProbeCredentials::new(Some(&home), |k| {
+                std::env::var_os(k)
+            }),
             home,
             config_path,
             xdg_config_home,

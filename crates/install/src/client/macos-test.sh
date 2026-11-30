@@ -1,0 +1,112 @@
+# Shell doubles for the account database and service manager. Files in the
+# fixture directory represent users, loaded jobs and bootstrap failures.
+id() {
+    case "$1:${2:-}" in
+        -un:) echo owner ;;
+        -u:|-u:owner) echo 501 ;;
+        -u:server.role) echo 520 ;;
+        -u:_bot) [ -f "$fixture/user._bot" ] && echo 520 ;;
+        -u:_build) [ -f "$fixture/user._build" ] && echo 521 ;;
+        -Gn:*) if [ -e "$fixture/admin" ]; then echo "staff admin"; else echo staff; fi ;;
+        *) return 1 ;;
+    esac
+}
+sysadminctl() {
+    [ "$1" = -addUser ] && [ "$3" = -roleAccount ]
+    [ ! -e "$fixture/user.$2" ] || return 1
+    touch "$fixture/user.$2"
+    echo "$2" >> "$fixture/created"
+}
+dscl() {
+    if [ "$3" = "/Users/$(id -un)" ]; then echo "NFSHomeDirectory: $owner_home"
+    else echo "NFSHomeDirectory: $fixture/Library/${3##*/}"
+    fi
+}
+stat() {
+    if [ "$2" = %l ]; then perl -e 'print((lstat($ARGV[0]))[3])' "$3"
+    elif [ "${3%.log}" != "$3" ]; then id -u "$(cat "$fixture/log-owner.${3##*/}")"
+    elif [ "$3" = /dev/console ]; then echo 501
+    else id -u "${3##*/}"
+    fi
+}
+plutil() {
+    case "$2" in
+        EnvironmentVariables.HGL_AI_CLIENT_OWNER) echo owner ;;
+        UserName) case "$6" in *hub.plist|*coord.plist|*console.plist|*slack.plist) echo server.role ;; *bridge.plist) echo _bot ;; *builder.plist) echo _build ;; *) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+}
+launchctl() {
+    action=$1 key=${2##*/}
+    case "$action" in
+        print) test -f "$fixture/${2%%/*}.$key" || return 113 ;;
+        bootout) rm "$fixture/${2%%/*}.$key" ;;
+        enable) test ! -e "$fixture/gui.$key" ;;
+        bootstrap)
+            [ "$2" = system ] && [ -s "$3" ]
+            key=${3##*/}; key=${key%.plist}
+            [ ! -e "$fixture/system.$key" ] || return 5
+            log=$fixture/Library/Logs/hgl-ai/${key##*.}.log
+            role=$(plutil -extract UserName raw -o - "$3")
+            # launchctl can load the job successfully even when launchd cannot
+            # open its output and the job exits EX_CONFIG.
+            if ! { [ -f "$log" ] && [ ! -L "$log" ] &&
+                [ "$(cat "$fixture/log-owner.${key##*.}.log")" = "$role" ] &&
+                perl -e 'exit(((stat($ARGV[0]))[2] & 0777) != 0600)' "$log"; }; then
+                echo 'last exit code = 78' > "$fixture/system.$key"
+                return 0
+            fi
+            if [ "${key##*.}" = builder ] && [ -e "$fixture/interrupt" ]; then return 5; fi
+            echo "state = running" > "$fixture/system.$key" ;;
+        *) return 1 ;;
+    esac
+}
+fixture_configure() (
+    expected='private seat fixture'
+    check=false
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --token-file) file=$2; shift ;;
+            --builder) expected='private builder fixture' ;;
+            --check-credential) check=true ;;
+        esac
+        shift
+    done
+    if [ "$file" = - ]; then input=$(cat); else input=$(cat "$file"); fi
+    [ "$input" = "$expected" ] || exit 1
+    if ! "$check"; then
+        private_dir=$fixture/Library/$role/.config/hgl-ai
+        mkdir -p "$private_dir"
+        printf %s "$input" > "$private_dir/hub.token"
+        printf %s "$input" > "$fixture/input.$role"
+    fi
+)
+sudo() {
+    case "$1" in
+        -u)
+            role=$2; shift 2
+            case "$1" in
+                /bin/sh) test "$role" != owner ;; # owner home access probe
+                chmod|test) "$@" ;;
+                /usr/bin/env)
+                    case " $* " in
+                        *" HOME=$fixture/Library/$role "*" fixture_configure "*) ;;
+                        *) return 1 ;;
+                    esac
+                    while [ "$1" != fixture_configure ]; do shift; done
+                    "$@" ;;
+                *) return 1 ;;
+            esac ;;
+        chmod) if [ "$2" != -N ]; then "$@"; fi ;;
+        install)
+            for last in "$@"; do :; done
+            if [ "$2" = -d ]; then
+                mkdir -p "$last"
+            else
+                [ "$2" = -o ] && [ "$4" = -m ] && [ "$6" = /dev/null ] || return 1
+                install -m "$5" /dev/null "$last"
+                echo "$3" > "$fixture/log-owner.${last##*/}"
+            fi ;;
+        *) "$@" ;;
+    esac
+}
