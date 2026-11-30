@@ -1,0 +1,47 @@
+name: Role images
+on:
+  pull_request:
+    paths: &inputs
+      - containers/**
+      - .github/workflows/role-images.yml
+      - Cargo.toml
+      - Cargo.lock
+      - crates/**
+      - skill/SKILL.md
+      - packaging/**
+  push:
+    branches: [main]
+    paths: *inputs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  platforms:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.lock.outputs.platforms }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: lock
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, tomllib
+          with open("containers/versions.toml", "rb") as lock:
+              print("platforms=" + json.dumps(tomllib.load(lock)["platforms"]))
+          PY
+
+  images:
+    needs: platforms
+    strategy:
+      matrix:
+        platform: ${{ fromJSON(needs.platforms.outputs.list) }}
+    runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 containers/build.py all
