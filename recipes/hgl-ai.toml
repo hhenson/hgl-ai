@@ -76,6 +76,17 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "fetch-integration"
+# Real cargo fetch and npm ci: the dependency fetch runs no project code (hgl-ai#555).
+run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib exec::fetch::"
+platforms = ["linux", "macos"]
+paths = ["crates/build/src/exec/**", "crates/seatbelt/**", "crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
 name = "hub-health-integration"
 run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib hub::live::health_with_rendered_conf -- --exact"
 platforms = ["linux", "macos"]

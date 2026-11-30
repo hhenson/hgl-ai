@@ -68,6 +68,31 @@ async fn pr_ended(
     }))
 }
 
+/// Tell the controller about each `[[builder.remote]]` entry the lanes skipped. Once per
+/// start; a note that cannot be sent is logged, and the builder serves on.
+async fn alert_refused(bus: &Bus, cfg: &hgl_ai_config::Config) {
+    let refused = service::refused_remotes(cfg);
+    if refused.is_empty() {
+        return;
+    }
+    let to = match hgl_ai_proto::Seat::new(cfg.github.controller.clone()) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("no controller seat to alert ({e})");
+            return;
+        }
+    };
+    for (label, why) in refused {
+        let sent = match service::refusal_note(&cfg.host, &to, &label, &why) {
+            Ok(n) => bus.send(&n).await.map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = sent {
+            tracing::warn!("alerting {to} that builder {label} is refused: {e}");
+        }
+    }
+}
+
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     if matches!(
         args.cmd,
@@ -118,6 +143,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 require_seatbelt,
                 hgl_ai_build::exec::ssh::Conn::new,
             )?;
+            // A refused entry is skipped, not fatal: the others serve (hgl-ai#555).
+            alert_refused(&bus, &cfg).await;
             let github = cfg.github.clone();
             let bus = Arc::new(bus);
             let pr_ended = if verdict_write_denial.is_none() && cfg.builder.image_digest.is_none() {

@@ -436,9 +436,25 @@ the recipe's resource limits. A confined step starts with a clean environment
 containing recipe variables and tool paths. An unconfined foreground build by
 the logged-in console owner uses the owner's normal shell environment and the
 recipe's resource limits. Other unconfined callers require the multi-user
-profile. Set `HGL_AI_LOG=info` to log the selected macOS step mode. Prime the
-builder account's `~/.cache/hgl-ai/seatbelt-builder/cargo` and `npm` caches
-for offline builds. SSH-only macOS builders require a native builder installation.
+profile. Set `HGL_AI_LOG=info` to log the selected macOS step mode.
+
+Confined steps read the builder account's
+`~/.cache/hgl-ai/seatbelt-builder/cargo` and `npm` caches offline. Before the
+first step of a build, the builder fills them outside the profile, with
+network: `cargo fetch --locked` for the checkout's `Cargo.lock`, and
+`npm ci --ignore-scripts` on a copy of each `package.json` and
+`package-lock.json`. The fetch runs no project code. It starts outside the
+checkout with a clean environment and an empty `HOME`, so neither the
+checkout's `.cargo/`, `rust-toolchain.toml` or `.npmrc` nor the account's own
+configuration is read. A checkout with a symlink out of its tree is refused.
+Each fetched lockfile leaves a stamp in its cache, so an unchanged lockfile is
+not fetched again. A failed fetch reports the build `not-run`, never `fail`;
+its log is `fetch-*.log` beside the step logs. `doctor`, run as the builder
+account, warns when main's `Cargo.lock` has not been fetched yet.
+
+SSH-only macOS builders require a native builder installation. The builder
+skips such a `[[builder.remote]]` entry with a warning, alerts the controller,
+and serves its other lanes.
 
 Reinstall existing daemon plists to enable the startup confinement check.
 Doctor repeats it as each running role on every invocation, including after

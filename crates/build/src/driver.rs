@@ -204,7 +204,22 @@ pub fn drive(
     if let Some(cargo) = &opts.cargo {
         build_env.extend(cargo.environment());
     }
-    for (step, selection) in selection::plan(exec, ws, plan, &opts.trigger) {
+    let planned = selection::plan(exec, ws, plan, &opts.trigger);
+    // Dependencies before the first step, outside every step's profile (hgl-ai#555). A
+    // fetch that fails is the builder's, not the change's: the build is not run.
+    let runs_a_step = planned
+        .iter()
+        .any(|(_, sel)| *sel != Some(StepSelection::Unrelated));
+    if runs_a_step
+        && !cancel.is_cancelled()
+        && let Err(why) = exec.fetch_dependencies(ws, opts.cargo.as_ref(), log_dir, cancel)
+    {
+        return Driven {
+            summary: not_run(s, format!("dependency fetch: {why}")),
+            unreachable: false,
+        };
+    }
+    for (step, selection) in planned {
         let mut st = StepSummary::new(&step.name, StepStatus::Running);
         if cancel.is_cancelled() {
             st.status = StepStatus::Stopped;

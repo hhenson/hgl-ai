@@ -62,7 +62,7 @@ impl Local {
         } else {
             Path::new(&ws.tmp)
         };
-        let cache = home.join(".cache/hgl-ai/seatbelt-builder");
+        let cache = hgl_ai_seatbelt::builder_cache(&home);
         std::fs::create_dir_all(&cache)?;
         let mut run = Launch::new(
             Role::BuilderStep,
@@ -141,6 +141,70 @@ impl Local {
     fn cargo_cache_dir(&self) -> PathBuf {
         self.root.join("cargo-cache").join(self.platform.as_str())
     }
+
+    /// How this host's macOS steps for `ws` run.
+    fn mac_mode(&self, ws: &Workspace) -> std::io::Result<MacStepMode> {
+        let foreground = ws.job.is_none() && !self.require_seatbelt;
+        let needs_profile = hgl_ai_seatbelt::needs_profile(self.require_seatbelt)?;
+        MacStepMode::select(
+            needs_profile,
+            foreground,
+            hgl_ai_seatbelt::is_console_developer,
+        )
+    }
+
+    /// The fetch phase of profiled steps (hgl-ai#555): the caches [`Self::profiled_step`]
+    /// grants, filled outside its profile. Other modes have the network they need.
+    fn profiled_fetch(
+        &self,
+        ws: &Workspace,
+        cargo: Option<&CargoPaths>,
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<(), String> {
+        let home = hgl_ai_seatbelt::service_home().map_err(|e| e.to_string())?;
+        let cache = hgl_ai_seatbelt::builder_cache(&home);
+        let cargo_home = match cargo {
+            Some(CargoPaths::Task { home, .. }) => home.clone(),
+            _ => cache.join("cargo"),
+        };
+        let parent = Path::new(&ws.tmp);
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", ws.tmp))?;
+        let scratch = tempfile::Builder::new()
+            .prefix("fetch-")
+            .tempdir_in(parent)
+            .map_err(|e| format!("{}: {e}", ws.tmp))?;
+        let rustup_home = std::env::var_os("RUSTUP_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".rustup"));
+        let paths = super::fetch::Paths {
+            src: PathBuf::from(&ws.src),
+            cargo_home,
+            npm_cache: cache.join("npm"),
+            scratch: scratch.path().to_path_buf(),
+            rustup_home: rustup_home.is_dir().then_some(rustup_home),
+        };
+        let tools = super::fetch::Tools {
+            cargo: find_on_path("cargo"),
+            npm: find_on_path("npm"),
+        };
+        let fetches = super::fetch::plan(&paths, &tools)?;
+        if fetches.is_empty() {
+            return Ok(());
+        }
+        tracing::info!(
+            what = ?fetches.iter().map(|f| f.what.as_str()).collect::<Vec<_>>(),
+            "fetching dependencies outside the builder-step profile"
+        );
+        super::fetch::run(fetches, log_dir, cancel, |cmd, log| {
+            run_capped(cmd, fetch_cap(), log, cancel)
+        })
+    }
+}
+
+/// A fetch's memory and time.
+fn fetch_cap() -> CapSpec {
+    CapSpec::new(8 << 30).with_time(Duration::from_secs(30 * 60))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -289,6 +353,11 @@ impl HostOps for Local {
 
 /// Keep the command's own final diagnostic within the summary's output budget.
 fn step_diagnostic(log: &Path) -> String {
+    format!("Seatbelt builder-step: {}", log_tail(log))
+}
+
+/// The last non-blank line of `log`, redacted, escaped and bounded.
+pub(crate) fn log_tail(log: &Path) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let tail = || -> std::io::Result<String> {
         let mut file = std::fs::File::open(log)?;
@@ -310,10 +379,7 @@ fn step_diagnostic(log: &Path) -> String {
             .unwrap_or("see step log");
         Ok(hgl_ai_proto::redact::single_line(line.trim(), 384))
     };
-    format!(
-        "Seatbelt builder-step: {}",
-        tail().unwrap_or_else(|_| "see step log".into())
-    )
+    tail().unwrap_or_else(|_| "see step log".into())
 }
 
 /// User and system time of reaped children so far.
@@ -431,6 +497,23 @@ impl Executor for Local {
         checkout(self, &self.root.display().to_string(), c)
     }
 
+    fn fetch_dependencies(
+        &self,
+        ws: &Workspace,
+        cargo: Option<&CargoPaths>,
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<(), String> {
+        if self.platform != Platform::Macos {
+            return Ok(());
+        }
+        match self.mac_mode(ws) {
+            Ok(MacStepMode::MultiUser) => self.profiled_fetch(ws, cargo, log_dir, cancel),
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!("Seatbelt builder-step: {e}")),
+        }
+    }
+
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
@@ -439,15 +522,7 @@ impl Executor for Local {
             return run_capped(&direct_step(ws, step), spec, log, cancel);
         }
 
-        let foreground = ws.job.is_none() && !self.require_seatbelt;
-        hgl_ai_seatbelt::needs_profile(self.require_seatbelt)
-            .and_then(|needs_profile| {
-                MacStepMode::select(
-                    needs_profile,
-                    foreground,
-                    hgl_ai_seatbelt::is_console_developer,
-                )
-            })
+        self.mac_mode(ws)
             .and_then(|mode| {
                 tracing::info!(mode = mode.label(), "macOS local build step");
                 match mode {

@@ -53,6 +53,22 @@ pub fn service_home() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("service HOME is missing"))
 }
 
+/// The builder account's dependency caches, which confined steps read offline:
+/// `cargo` (the steps' `CARGO_HOME`) and `npm` (`npm_config_cache`).
+pub fn builder_cache(home: &Path) -> PathBuf {
+    home.join(".cache/hgl-ai/seatbelt-builder")
+}
+
+/// Proof that the dependencies of lockfile `lock` were fetched into `cache_dir` (a
+/// Cargo home or an npm cache): `<cache_dir>/.hgl-ai-fetched/<sha256 of lock>`. The
+/// builder's fetch phase writes it after a successful fetch; `doctor` looks up main's.
+pub fn fetch_stamp(cache_dir: &Path, lock: &[u8]) -> PathBuf {
+    use sha2::Digest as _;
+    cache_dir
+        .join(".hgl-ai-fetched")
+        .join(hex::encode(sha2::Sha256::digest(lock)))
+}
+
 /// Root at the login window is never an interactive console login.
 fn console_owner() -> io::Result<Option<u32>> {
     use std::os::unix::fs::MetadataExt;
