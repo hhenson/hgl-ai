@@ -3,6 +3,7 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::{Feed, StreamMsg};
+use hgl_ai_config::OwnerTimeZone;
 use hgl_ai_owner::check_id;
 use hgl_ai_owner::digest::{self, Digest};
 use hgl_ai_proto::{SLACK_STATUS_FEED, parse_stamp};
@@ -44,7 +45,7 @@ impl Adapter<'_> {
         if batch.v != digest::VERSION || batch.is_empty() {
             return Ok(());
         }
-        let (text, blocks) = render(&batch, through, &self.console_origin);
+        let (text, blocks) = render(&batch, through, &self.console_origin, self.timezone);
         let event = format!("status-{}-{channel}-{}", self.cfg.team, batch.through);
         let key = format!("{}.{}.digest.{}", self.cfg.team, channel, batch.through);
         let marker = Marker {
@@ -68,15 +69,27 @@ impl Adapter<'_> {
     }
 }
 
-fn render(batch: &Digest, through: DateTime<Utc>, console: &str) -> (String, Vec<Value>) {
-    let title = format!("Status digest · {} UTC", through.format("%d %b %H:%M"));
+fn render(
+    batch: &Digest,
+    through: DateTime<Utc>,
+    console: &str,
+    timezone: OwnerTimeZone,
+) -> (String, Vec<Value>) {
+    let end = timezone.format(through);
+    let title = match batch
+        .since
+        .and_then(|since| DateTime::from_timestamp(since, 0))
+    {
+        Some(start) => format!("Status digest · {} to {end}", timezone.format(start)),
+        None => format!("Status digest · through {end}"),
+    };
     let mut text = String::new();
     let mut blocks = Vec::new();
     section(&mut text, &mut blocks, &title);
 
     for report in &batch.reports {
         let at = parse_stamp(&report.at).unwrap_or(through);
-        let report_text = format!("{} UTC\n{}", at.format("%d %b %H:%M"), report.body);
+        let report_text = format!("{}\n{}", timezone.format(at), report.body);
         section(&mut text, &mut blocks, &report_text);
         blocks.push(interaction::console_link(&format!(
             "{console}/#status-{}",
@@ -93,7 +106,7 @@ fn render(batch: &Digest, through: DateTime<Utc>, console: &str) -> (String, Vec
     if !batch.decisions.is_empty() {
         section(&mut text, &mut blocks, "Decisions");
         for decision in &batch.decisions {
-            section(&mut text, &mut blocks, &decision.preview);
+            section(&mut text, &mut blocks, &timezone.line(&decision.preview));
             if check_id(&decision.thread).is_ok() {
                 blocks.push(interaction::console_link(&format!(
                     "{console}/t/{}",
@@ -142,4 +155,38 @@ fn section(text: &mut String, blocks: &mut Vec<Value>, part: &str) {
     }
     text.push_str(part);
     blocks.extend(interaction::text_blocks(part));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn digest_renders_window_reports_and_decisions_in_owner_zone() {
+        let start = parse_stamp("20261129T220000Z").unwrap();
+        let end = parse_stamp("20261130T010000Z").unwrap();
+        let mut stored = json!({
+            "v": digest::VERSION, "since": start.timestamp(), "through": end.timestamp(),
+            "reports": [{ "seq": 7, "at": "20261129T234000Z", "body": "Landed repo#1." }],
+            "decisions": [{ "thread": "q-00000001", "preview": "20261129T234000Z q-00000001 Owner: Proceed" }],
+            "questions": [], "more_reports": 0, "more_decisions": 0, "more_questions": 0,
+        });
+        let batch: Digest = serde_json::from_value(stored.clone()).unwrap();
+        let dubai = serde_json::from_str("\"Asia/Dubai\"").unwrap();
+        let console = "https://console.example.com";
+        let (text, blocks) = render(&batch, end, console, dubai);
+        let window = "Status digest · 2026-11-30 02:00 +04:00 to 2026-11-30 05:00 +04:00";
+        assert!(text.starts_with(window));
+        assert_eq!(blocks[0]["text"]["text"], window);
+        assert!(text.contains("2026-11-30 03:40 +04:00\nLanded repo#1."));
+        assert!(text.contains("2026-11-30 03:40 +04:00 q-00000001 Owner: Proceed"));
+        assert_eq!(serde_json::to_value(batch).unwrap(), stored);
+
+        stored.as_object_mut().unwrap().remove("since");
+        let legacy = serde_json::from_value(stored).unwrap();
+        let (text, _) = render(&legacy, end, console, OwnerTimeZone::default());
+        assert!(text.starts_with("Status digest · through 2026-11-30 01:00 UTC\n"));
+        assert!(text.contains("2026-11-29 23:40 UTC\nLanded repo#1."));
+    }
 }

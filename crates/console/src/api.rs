@@ -45,6 +45,8 @@ pub struct SessionOut {
     pub github_owner: String,
     /// `[github] repos`: the page shows a landing only of one of these.
     pub github_repos: Vec<String>,
+    /// `[owner] timezone`: IANA zone for display.
+    pub timezone: &'static str,
 }
 
 /// `GET /api/session`
@@ -78,6 +80,7 @@ pub async fn session_info(State(app): AppState, h: HeaderMap) -> Response {
         hosts_ttl_secs: hgl_ai_bus::HOSTS_TTL.as_secs(),
         github_owner: app.cfg.github.owner.clone(),
         github_repos: app.cfg.github.repos.clone(),
+        timezone: app.cfg.owner.timezone.name(),
     })
     .into_response()
 }

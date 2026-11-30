@@ -41,7 +41,7 @@ describe("Store", () => {
     ]);
     expect(seen.prs[0].add.map((r) => r.id)).toEqual(["alpha#12"]);
     expect(s.getMeta().counts).toEqual({ tasks: 1, prs: 1, queue: 0 });
-    expect(s.getMeta().notes.prs).toBe("Read 5m ago (2026-11-28 09:55 UTC).");
+    expect(s.getMeta().notes.prs.readAt).toBe(Date.UTC(2026, 10, 28, 9, 55));
 
     // One value changes: only the rows it changes move, in that table only.
     s.put("HGL_STATE", "prs", "# read 20261128T095500Z\nalpha\t12\t2222\topen\tclean\t0\tpass\tx\nalpha\t14\t4444\tdraft\tnone\t0\tnone\tx\n");
@@ -146,7 +146,7 @@ describe("Store", () => {
       merge: "0123abcd", merge_url: "https://github.com/o/alpha/commit/0123abcd",
     });
     expect(s.rows("queue")[0]).toMatchObject({ issue: "alpha #9", issue_url: "https://github.com/o/alpha/issues/9", class: "ready", title: "Nine" });
-    expect(s.getMeta().notes.queue).toContain("within each, beta first, then the other repositories; then oldest first");
+    expect(s.getMeta().notes.queue.prefix).toContain("within each, beta first, then the other repositories; then oldest first");
     expect(s.openByRepo().size).toBe(0);
     expect(s.githubOwner()).toBe("o");
   });

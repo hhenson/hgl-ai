@@ -45,6 +45,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 slack,
                 controller,
                 console.origin(),
+                cfg.owner.timezone,
                 &expand("~/.config/hgl-ai")?,
             )
             .await?;

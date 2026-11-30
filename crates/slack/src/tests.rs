@@ -322,6 +322,7 @@ impl FakeSlack {
             settings(),
             Seat::new("seat").unwrap(),
             "https://console.example.com".into(),
+            OwnerTimeZone::default(),
             Web::new(self.base.clone(), "xapp-test".into(), "xoxb-test".into()).unwrap(),
         )
         .await
@@ -1504,6 +1505,7 @@ async fn status_feed_recovers_a_post_without_blocking_qa() {
     let key = format!("TQA.CSTATUS.digest.{through}");
     let batch = Digest {
         v: digest::VERSION,
+        since: Some(through - 3600),
         through,
         reports: vec![Report {
             seq: 7,
@@ -1554,6 +1556,7 @@ async fn status_feed_recovers_a_post_without_blocking_qa() {
         assert!(fake.items().is_empty());
         let checkpoint = Digest {
             v: digest::VERSION,
+            since: None,
             through: through - 3600,
             reports: vec![],
             decisions: vec![],

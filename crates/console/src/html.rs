@@ -3,6 +3,8 @@
 
 use std::fmt::Write as _;
 
+use hgl_ai_config::OwnerTimeZone;
+
 /// Escape text for HTML element content and quoted attribute values.
 pub fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
@@ -19,19 +21,15 @@ pub fn esc(s: &str) -> String {
     o
 }
 
-/// `20261127T041100Z` → `2026-11-27 04:11 UTC`; other text as it is.
-pub fn when(stamp: &str) -> String {
-    hgl_ai_proto::parse_stamp(stamp)
-        .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
-        .unwrap_or_else(|| stamp.to_string())
-}
-
-/// A `<time>` element for a compact stamp.
-pub fn time(stamp: &str) -> String {
+/// A local time with its UTC instant in the tooltip and machine-readable attribute.
+pub fn time(stamp: &str, timezone: OwnerTimeZone) -> String {
+    let Some(at) = hgl_ai_proto::parse_stamp(stamp) else {
+        return esc(stamp);
+    };
+    let utc = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     format!(
-        "<time datetime=\"{}\">{}</time>",
-        esc(stamp),
-        esc(&when(stamp))
+        "<time datetime=\"{utc}\" title=\"{utc}\">{}</time>",
+        timezone.format(at)
     )
 }
 
@@ -115,13 +113,14 @@ mod tests {
             esc("<a href=\"x\">&'"),
             "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
         );
-        assert_eq!(when("20261127T041100Z"), "2026-11-27 04:11 UTC");
-        assert_eq!(when("soon"), "soon");
+        let utc = OwnerTimeZone::default();
+        let dubai: OwnerTimeZone = serde_json::from_str("\"Asia/Dubai\"").unwrap();
         assert_eq!(
-            when("aaa\u{e9}105T090000Z"),
-            "aaa\u{e9}105T090000Z",
-            "never sliced"
+            time("20261127T041159Z", dubai),
+            "<time datetime=\"2026-11-27T04:11:59Z\" title=\"2026-11-27T04:11:59Z\">2026-11-27 08:11 +04:00</time>"
         );
+        assert!(time("20261127T041100Z", utc).ends_with("2026-11-27 04:11 UTC</time>"));
+        assert_eq!(time("é<script>", dubai), "é&lt;script&gt;");
         let p = page("T<x>", None, Some("down"), "<p>b</p>");
         assert!(p.contains("<title>T&lt;x&gt; · hgl-ai console</title>"));
         assert!(p.contains("role=\"alert\">down</p>"));

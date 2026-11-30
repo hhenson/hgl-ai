@@ -20,6 +20,9 @@ pub fn is_subject(subject: &str) -> bool {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Digest {
     pub v: u32,
+    /// Inclusive start of the window in Unix seconds, absent on older batches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
     /// Exclusive end of the report and question window, in Unix seconds.
     pub through: i64,
     pub reports: Vec<Report>,

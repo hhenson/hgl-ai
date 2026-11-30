@@ -6,20 +6,14 @@ import type { ColDef, GridApi, ICellRendererParams } from "ag-grid-community";
 import { AgGridReact } from "ag-grid-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Row } from "./diff";
-import { age, relative, stampMs, when } from "./parse";
+import { age, utcStamp, when } from "./parse";
 import type { Store } from "./store";
 import type { Column, TableDef } from "./tables";
 
-/** A stamp as the page shows it: from now, `12m ago`; the stamp itself otherwise. */
-export function fromNow(v: unknown, now: number): string {
-  const ms = stampMs(String(v));
-  return ms === null ? String(v) : relative(ms, now);
-}
-
 /** A value as the grid shows it. */
-function shown(c: Column, v: unknown): string {
+function shown(c: Column, v: unknown, timezone: string): string {
   if (c.kind === "age") return age(Number(v));
-  if (c.kind === "stamp") return fromNow(v, Date.now());
+  if (c.kind === "stamp") return when(String(v), timezone);
   return String(v);
 }
 
@@ -31,10 +25,10 @@ export function byStamp(a: unknown, b: unknown, ra?: Row, rb?: Row): number {
 }
 
 /** At least as wide as the header and the first rows' text, up to a limit. */
-function width(c: Column, rows: Row[]): number {
+function width(c: Column, rows: Row[], timezone: string): number {
   const text = rows.slice(0, 200).reduce((n, r) => {
     const v = r[c.field];
-    return Math.max(n, v == null ? 0 : shown(c, v).length);
+    return Math.max(n, v == null ? 0 : shown(c, v, timezone).length);
   }, 0);
   return Math.min(c.kind === "long" ? 280 : 260, Math.max(80, c.header.length * 8 + 76, text * 8 + 36));
 }
@@ -52,14 +46,14 @@ function Link(p: ICellRendererParams<Row> & { href: string }) {
   );
 }
 
-export function columnDefs(def: TableDef, rows: Row[]): ColDef<Row>[] {
+export function columnDefs(def: TableDef, rows: Row[], timezone: string): ColDef<Row>[] {
   return def.columns.map((c) => {
     const numeric = c.kind === "num" || c.kind === "rank" || c.kind === "age";
     const col: ColDef<Row> = {
       field: c.field,
       headerName: c.header,
       headerTooltip: c.tip,
-      minWidth: width(c, rows),
+      minWidth: width(c, rows, timezone),
       // A position or an age moves without the value being news.
       enableCellChangeFlash: c.kind !== "rank" && c.kind !== "age",
       filter: numeric ? "agNumberColumnFilter" : "agTextColumnFilter",
@@ -68,9 +62,9 @@ export function columnDefs(def: TableDef, rows: Row[]): ColDef<Row>[] {
     };
     if (c.kind === "age") col.valueFormatter = (p) => (p.value == null ? "" : age(Number(p.value)));
     if (c.kind === "stamp") {
-      col.valueFormatter = (p) => (p.value == null ? "" : fromNow(p.value, Date.now()));
-      col.tooltipValueGetter = (p) => (p.value == null ? "" : when(String(p.value)));
-      col.filterValueGetter = (p) => (p.data?.[c.field] == null ? "" : when(String(p.data[c.field])));
+      col.valueFormatter = (p) => (p.value == null ? "" : when(String(p.value), timezone));
+      col.tooltipValueGetter = (p) => utcStamp(String(p.value));
+      col.filterValueGetter = (p) => (p.data?.[c.field] == null ? "" : when(String(p.data[c.field]), timezone));
       col.comparator = (a, b, na, nb) => byStamp(a, b, na?.data, nb?.data);
     }
     if (c.kind === "long") col.tooltipField = c.field;
@@ -83,15 +77,12 @@ export function columnDefs(def: TableDef, rows: Row[]): ColDef<Row>[] {
   });
 }
 
-/** How often times shown from now are written again. */
-const TICK_MS = 30_000;
-
-export function Grid({ def, store }: { def: TableDef; store: Store }) {
+export function Grid({ def, store, timezone }: { def: TableDef; store: Store; timezone: string }) {
   const api = useRef<GridApi<Row> | null>(null);
   const sized = useRef(false);
   const [picked, setPicked] = useState<string | null>(null);
   const [, rerender] = useState(0);
-  const cols = useMemo(() => columnDefs(def, store.rows(def.id)), [def, store]);
+  const cols = useMemo(() => columnDefs(def, store.rows(def.id), timezone), [def, store, timezone]);
   useEffect(() => {
     const s = store.subscribe(def.id, (t) => {
       const g = api.current;
@@ -104,18 +95,12 @@ export function Grid({ def, store }: { def: TableDef; store: Store }) {
       // Columns are sized from the first rows there are, before anyone changes them.
       if (!sized.current && t.add.length) {
         sized.current = true;
-        g.setGridOption("columnDefs", columnDefs(def, store.rows(def.id)));
+        g.setGridOption("columnDefs", columnDefs(def, store.rows(def.id), timezone));
       }
       if (def.detail) rerender((n) => n + 1);
     });
     return s.unsubscribe;
-  }, [def, store]);
-  useEffect(() => {
-    const stamps = def.columns.filter((c) => c.kind === "stamp").map((c) => c.field);
-    if (!stamps.length) return;
-    const t = setInterval(() => api.current?.refreshCells({ columns: stamps, force: true }), TICK_MS);
-    return () => clearInterval(t);
-  }, [def]);
+  }, [def, store, timezone]);
   // A row's class follows the pick.
   useEffect(() => {
     if (def.detail) api.current?.redrawRows();
@@ -149,7 +134,7 @@ export function Grid({ def, store }: { def: TableDef; store: Store }) {
       />
       {def.detail ? (
         row ? (
-          <Detail def={def} row={row} onClose={() => setPicked(null)} />
+          <Detail def={def} row={row} timezone={timezone} onClose={() => setPicked(null)} />
         ) : (
           <p className="meta -mt-2 mb-4">Select a row for its {def.detail.map((d) => d.header.toLowerCase()).join(", ")}.</p>
         )
@@ -173,7 +158,7 @@ function Key({ def }: { def: TableDef }) {
   );
 }
 
-function Detail({ def, row, onClose }: { def: TableDef; row: Row; onClose: () => void }) {
+function Detail({ def, row, timezone, onClose }: { def: TableDef; row: Row; timezone: string; onClose: () => void }) {
   // Named by its first column that is not a time, and its title.
   const first = def.columns.find((c) => c.kind !== "stamp") ?? def.columns[0];
   const name = `${String(row[first.field] ?? row.id)}${row.title ? ` ${String(row.title)}` : ""}`;
@@ -189,7 +174,8 @@ function Detail({ def, row, onClose }: { def: TableDef; row: Row; onClose: () =>
         {def.detail!.map((c) => {
           const v = row[c.field];
           const url = c.href ? row[c.href] : null;
-          const text = v == null ? "–" : c.kind === "stamp" ? `${fromNow(v, Date.now())} (${when(String(v))})` : String(v);
+          const utc = c.kind === "stamp" ? utcStamp(String(v)) : undefined;
+          const text = v == null ? "–" : utc ? <time dateTime={utc} title={utc}>{when(String(v), timezone)}</time> : String(v);
           return (
             <div key={c.field} className="contents">
               <dt className="text-muted">{c.header}</dt>

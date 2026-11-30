@@ -27,6 +27,7 @@ async fn console(viewer: Option<&std::path::Path>) -> (Providers, Harness, Strin
     let (pem, public) = apple_key();
     let providers = Providers::start(public).await;
     let mut h = Harness::new(&providers, &pem);
+    h.cfg.owner.timezone = serde_json::from_str("\"Asia/Dubai\"").unwrap();
     h.cfg.console.as_mut().unwrap().viewer_credential = viewer.map(|p| p.display().to_string());
     let app = Arc::new(App::new(h.cfg.clone()).unwrap());
     let base = serve(app).await;
@@ -147,6 +148,7 @@ async fn the_page_and_its_files_are_the_consoles_own() {
     assert!(s["open_questions"].is_null(), "no hub, no count");
     assert_eq!(s["stale_after_secs"], 3 * 86_400, "[limits] stale_after");
     assert_eq!(s["hosts_ttl_secs"], 120);
+    assert_eq!(s["timezone"], "Asia/Dubai");
     assert_eq!(s["github_owner"], "hhenson", "[github] owner");
     assert_eq!(
         s["github_repos"],

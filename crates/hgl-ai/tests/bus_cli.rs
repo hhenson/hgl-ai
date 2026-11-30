@@ -1083,10 +1083,18 @@ async fn screen_commands_audit_and_read_on_both_hub_layouts() {
             retired
         );
 
+        let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+        cfg.owner.timezone = serde_json::from_str("\"Asia/Dubai\"").unwrap();
+        cfg.save(&hub.config).unwrap();
         let lines = ok(&hub.run(&["decision", "tail"]));
         let lines: Vec<_> = lines.lines().collect();
         assert_eq!(lines.len(), 4);
-        assert_eq!(lines[0], existing);
+        assert_eq!(
+            lines[0],
+            "2026-01-01 04:00 +04:00 controller: Routine progress can close."
+        );
+        let machine = ok(&hub.run(&["--json", "decision", "tail"]));
+        assert_eq!(machine.lines().next(), Some(existing));
         assert!(lines[1].contains("screen rule add progress"));
         assert!(lines[2].contains("screen rule add other"));
         assert!(lines[3].contains("screen rule retire progress"));

@@ -10,6 +10,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 
 use axum::response::{Html, IntoResponse, Redirect, Response};
 
+use hgl_ai_config::OwnerTimeZone;
 use hgl_ai_owner::{self as owner, Body, Choice, Priority, Thread, ThreadKind, ThreadState};
 use serde::Deserialize;
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
@@ -129,7 +130,7 @@ fn prio(p: Option<Priority>) -> String {
     }
 }
 
-fn thread_item(t: &Thread) -> String {
+fn thread_item(t: &Thread, timezone: OwnerTimeZone) -> String {
     format!(
         "<li><a href=\"/t/{id}\">{title}</a> {prio} <span class=\"meta\">{state} · {issue} · {seat} · {at}</span></li>",
         id = esc(&t.id),
@@ -138,7 +139,7 @@ fn thread_item(t: &Thread) -> String {
         state = esc(t.state.as_str()),
         issue = esc(t.issue.as_deref().unwrap_or("no issue")),
         seat = esc(&t.seat),
-        at = time(&t.created_at),
+        at = time(&t.created_at, timezone),
     )
 }
 
@@ -162,7 +163,7 @@ pub async fn status(State(app): AppState, h: HeaderMap) -> Response {
                     let _ = write!(
                         body,
                         "<article id=\"status-{seq}\" class=\"report\"><h2>{} from {}</h2>{}</article>",
-                        time(&st.at),
+                        time(&st.at, app.cfg.owner.timezone),
                         esc(st.sender.as_str()),
                         text_block(&st.body)
                     );
@@ -173,7 +174,22 @@ pub async fn status(State(app): AppState, h: HeaderMap) -> Response {
         match decisions {
             Ok(lines) if !lines.is_empty() => {
                 body.push_str("<details id=\"decisions\"><summary>Recent decisions</summary>");
-                body.push_str(&text_block(&lines.join("\n")));
+                body.push_str("<div class=\"text\">");
+                for line in lines {
+                    if let Some((stamp, rest)) = line.split_once(' ')
+                        && hgl_ai_proto::parse_stamp(stamp).is_some()
+                    {
+                        let _ = writeln!(
+                            body,
+                            "{} {}",
+                            time(stamp, app.cfg.owner.timezone),
+                            esc(rest)
+                        );
+                    } else {
+                        let _ = writeln!(body, "{}", esc(&line));
+                    }
+                }
+                body.push_str("</div>");
                 body.push_str("</details>");
             }
             Err(e) if banner.is_none() => banner = Some(format!("Reading the decision log: {e}")),
@@ -206,13 +222,13 @@ pub async fn questions(State(app): AppState, h: HeaderMap) -> Response {
                 } else {
                     body.push_str("<ul class=\"threads\">");
                     for t in open {
-                        body.push_str(&thread_item(t));
+                        body.push_str(&thread_item(t, app.cfg.owner.timezone));
                     }
                     body.push_str("</ul>");
                 }
                 body.push_str("<h2>Answered or withdrawn</h2><ul class=\"threads\">");
                 for t in done.iter().take(50) {
-                    body.push_str(&thread_item(t));
+                    body.push_str(&thread_item(t, app.cfg.owner.timezone));
                 }
                 body.push_str("</ul>");
             }
@@ -320,7 +336,7 @@ pub async fn conversations(
                     hits.len()
                 );
                 for t in hits.iter().take(200) {
-                    body.push_str(&thread_item(t));
+                    body.push_str(&thread_item(t, app.cfg.owner.timezone));
                 }
                 body.push_str("</ul>");
             }
@@ -413,7 +429,7 @@ pub async fn thread(State(app): AppState, h: HeaderMap, Path(id): Path<String>) 
         esc(t.state.as_str()),
         esc(t.issue.as_deref().unwrap_or("no issue")),
         esc(&t.seat),
-        time(&t.created_at)
+        time(&t.created_at, app.cfg.owner.timezone)
     );
     if let Some(slack) = &app.cfg.slack
         && let Ok(Some((link, _))) = bus.slack_get::<String>(&slack.link_key(&id)).await
@@ -445,21 +461,28 @@ pub async fn thread(State(app): AppState, h: HeaderMap, Path(id): Path<String>) 
         body.push_str("</dl>");
     }
     if let Some(a) = &t.answer {
-        let _ = write!(body, "<h2>Answer</h2><p>{}</p>", esc(&t.answer_text(a)));
+        let who = a.handle.as_deref().unwrap_or(&a.user);
+        let _ = write!(
+            body,
+            "<h2>Answer</h2><p>{} [{}, {}]</p>",
+            esc(&t.answer_content(a)),
+            esc(who),
+            time(&a.at, app.cfg.owner.timezone)
+        );
     }
     if !t.messages.is_empty() {
         body.push_str("<h2>Messages</h2><ol class=\"messages\">");
         for m in &t.messages {
-            // `This Dude, 27 Nov 14:05` (OWN-10); an agent's messages by seat.
-            let who = if m.sender == hgl_ai_proto::OWNER {
-                format!("{} (owner)", m.signature())
+            let role = if m.sender == hgl_ai_proto::OWNER {
+                " (owner)"
             } else {
-                m.signature()
+                ""
             };
             let _ = write!(
                 body,
-                "<li><p class=\"meta\">{} · {}</p>{}</li>",
-                esc(&who),
+                "<li><p class=\"meta\">{}, {}{role} · {}</p>{}</li>",
+                esc(m.author()),
+                time(&m.at, app.cfg.owner.timezone),
                 m.source(),
                 text_block(&m.body)
             );
