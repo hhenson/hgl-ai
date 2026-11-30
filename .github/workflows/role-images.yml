@@ -1,6 +1,7 @@
 name: Role images
 on:
   pull_request:
+    # Includes every input copied into the compiled image.
     paths: &inputs
       - containers/**
       - .github/workflows/role-images.yml
@@ -44,4 +45,5 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: python3 -m unittest discover -s containers -p "test_*.py"
       - run: python3 containers/build.py all

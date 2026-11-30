@@ -1,9 +1,8 @@
 ARG BASE
 FROM ${BASE} AS tools
+COPY containers/apt-install.sh /usr/local/bin/apt-install
 ARG APT_PACKAGES
-RUN apt-get -o Acquire::Retries=3 update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $APT_PACKAGES \
-    && rm -rf /var/lib/apt/lists/*
+RUN sh /usr/local/bin/apt-install $APT_PACKAGES && rm -rf /var/lib/apt/lists/*
 
 # Keep the toolchains readable by any role uid. Cargo's registry and
 # build cache still belong to the calling user.
@@ -22,9 +21,7 @@ RUN set -eu; name="nats-server-v${NATS}-linux-$(dpkg --print-architecture)"; \
 
 FROM tools AS compile
 ARG BUILD_PACKAGES
-RUN apt-get -o Acquire::Retries=3 update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $BUILD_PACKAGES \
-    && rm -rf /var/lib/apt/lists/*
+RUN sh /usr/local/bin/apt-install $BUILD_PACKAGES && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
