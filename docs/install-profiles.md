@@ -4,6 +4,14 @@ Status: proposed; implemented.
 
 Add these profiles to the [solo install](install.md) as needed.
 
+Install `hgl-ai` with `brew install hhenson/hgraph/hgl-ai`. Until the first
+release's tap PR is merged, use the Cargo fallback wherever these profiles
+show the Homebrew command:
+
+```sh
+cargo install --locked --git https://github.com/hhenson/hgl-ai hgl-ai
+```
+
 ## Guarded server (one host)
 
 ```sh
@@ -124,7 +132,10 @@ controller-login ALL=(hgl-lander) NOPASSWD: NOSETENV: HGL_LAND
 number, head and current main SHA. It accepts only `hgl-ai`, resets the
 environment and working directory, acquires the normal landing lock and runs
 the gate with its own config. Delegated requests use the registered task and
-require automatic gate checks. Dry runs use the agent's bot account locally.
+require automatic gate checks. For a landing train, enable
+`[github.gate.hgl-ai] train = true` in both configurations and give the lander
+access to the train state. The helper rechecks the queued front under the lock.
+Dry runs use the agent's bot account locally.
 During setup, verify from the agent login that the token file is unreadable
 and that `sudo -l` grants only the intended landing command as this user.
 
@@ -213,7 +224,7 @@ pre-Ready author builds stay with the author. The cursor is on the hub.
 The server user's own commands run with `sudo -u hgl-ai env HOME=/var/lib/hgl-ai
 hgl-ai ...` (`server user add`, `doctor`).
 
-### Slack Q&A and status
+### Slack Q&A, design and status
 
 Use the existing Slack app with Socket Mode, `chat:write`, `groups:history`,
 `app_mentions:read`, and the `message.groups` and `app_mention` bot events.
@@ -248,6 +259,12 @@ connections. `server status` shows its service state and log location. `doctor`
 reports a recorded startup error and its fix. After upgrading an existing Slack
 install, rerun `hgl-ai server install --slack --keep-token --print-root-steps` and
 apply the reviewed root steps to refresh hub permissions and restart the services.
+
+For design conversations, invite the app to private `#hgl-design`, set
+`design_channel = "C12345680"` under `[slack]`, and restart the adapter.
+Use a different ID for each channel. At startup the adapter checks access to
+the design channel and records any error for `hgl-ai doctor`. Mention the app
+to open a thread with the architect.
 
 For hourly status digests, invite the Q&A bot to a separate private channel
 such as `#hgl-status`. Add its ID to the server user's existing `[slack]`

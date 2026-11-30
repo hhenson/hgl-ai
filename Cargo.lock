@@ -1283,7 +1283,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hgl-ai"
-version = "0.1.0"
+version = "2026.11.1"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -1318,7 +1318,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-bridge"
-version = "0.1.0"
+version = "2026.11.1"
 dependencies = [
  "chrono",
  "futures",
@@ -1342,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-build"
-version = "0.1.0"
+version = "2026.11.1"
 dependencies = [
  "async-nats",
  "base64 0.22.1",
@@ -1368,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-bus"
-version = "0.1.0"
+version = "2026.11.1"
 dependencies = [
  "async-nats",
  "bytes",
@@ -1390,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-cap"
-version = "0.1.0"
+version = "2026.11.1"
 dependencies = [
  "libc",
  "tempfile",
@@ -1399,7 +1399,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-config"
-version = "0.1.0"
+version = "2026.11.1"
 dependencies = [
  "hgl-ai-proto",
  "serde",
@@ -1410,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-console"
-version = "0.1.0"
+version = "2026.11.1"
 dependencies = [
  "axum",
  "axum-server",
@@ -1446,7 +1446,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-gh"
-version = "0.1.0"
+version = "2026.11.1"
 dependencies = [
  "async-nats",
  "base64 0.22.1",
@@ -1472,7 +1472,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-install"
-version = "0.1.0"
+version = "2026.11.1"
 dependencies = [
  "async-nats",
  "chrono",
@@ -1496,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-notify"
-version = "0.1.0"
+version = "2026.11.1"
 dependencies = [
  "base64 0.22.1",
  "hgl-ai-config",
@@ -1513,7 +1513,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-owner"
-version = "0.1.0"
+version = "2026.11.1"
 dependencies = [
  "chrono",
  "hex",
@@ -1530,7 +1530,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-proto"
-version = "0.1.0"
+version = "2026.11.1"
 dependencies = [
  "chrono",
  "hex",
@@ -1543,7 +1543,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-slack"
-version = "0.1.0"
+version = "2026.11.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1573,7 +1573,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-tree"
-version = "0.1.0"
+version = "2026.11.1"
 dependencies = [
  "chrono",
  "hgl-ai-bus",
@@ -1588,7 +1588,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-usage"
-version = "0.1.0"
+version = "2026.11.1"
 dependencies = [
  "chrono",
  "hgl-ai-proto",

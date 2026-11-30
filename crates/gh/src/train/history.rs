@@ -1,4 +1,5 @@
 //! Isolated Git history checks for train branch building.
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Output, Stdio};
 use std::time::Duration;
@@ -23,6 +24,17 @@ pub(crate) async fn predict_with_token(
     head: &str,
     ahead: &str,
     token: Option<&str>,
+) -> Result<Prediction> {
+    predict_position(url, head, ahead, token, false).await
+}
+
+/// At the front, main can be ahead only by merge commits for earlier cars.
+pub(super) async fn predict_position(
+    url: &str,
+    head: &str,
+    ahead: &str,
+    token: Option<&str>,
+    front: bool,
 ) -> Result<Prediction> {
     for sha in [head, ahead] {
         hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
@@ -77,11 +89,68 @@ pub(crate) async fn predict_with_token(
             let tree = output.lines().next().unwrap_or_default();
             hgl_ai_proto::check_head(tree)
                 .map_err(|_| Error::Invalid("invalid merge tree ID".into()))?;
+            if front && only_merge_commits_contained(path, head, ahead, tree).await? {
+                return Ok(Prediction::Contained);
+            }
             Ok(Prediction::Clean(tree.to_string()))
         }
         Some(1) => Ok(Prediction::Conflict),
         _ => Err(Error::Invalid("git merge-tree failed".into())),
     }
+}
+
+/// GitHub lands each predecessor with a merge commit. Keep the reviewed car
+/// head if merging main would leave its tree identical and it already contains
+/// every landed PR head. Only the first-parent chain of two-parent landing
+/// merges may be missing.
+async fn only_merge_commits_contained(
+    path: &Path,
+    head: &str,
+    main: &str,
+    merged_tree: &str,
+) -> Result<bool> {
+    let tree = run(path, &["rev-parse", &format!("{head}^{{tree}}")], None).await?;
+    if !tree.status.success() {
+        return Err(Error::Invalid("could not read train head tree".into()));
+    }
+    if tree.stdout.trim_ascii() != merged_tree.as_bytes() {
+        return Ok(false);
+    }
+    let range = format!("{head}..{main}");
+    let history = run(
+        path,
+        &[
+            "rev-list",
+            "--parents",
+            "--topo-order",
+            "--reverse",
+            &range,
+            "--",
+        ],
+        None,
+    )
+    .await?;
+    if !history.status.success() {
+        return Err(Error::Invalid("could not check train head history".into()));
+    }
+    let history = String::from_utf8(history.stdout)
+        .map_err(|_| Error::Invalid("git rev-list gave invalid output".into()))?;
+    // Parents precede their children. A PR parent missing from head must therefore
+    // already be in this set, even if the PR parent is itself a merge.
+    let mut missing = HashSet::new();
+    for line in history.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(commit), Some(_main_parent), Some(pr_parent), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Ok(false);
+        };
+        if missing.contains(pr_parent) {
+            return Ok(false);
+        }
+        missing.insert(commit);
+    }
+    Ok(true)
 }
 
 /// Read the exact remote branch head without relying on the PR cache.
@@ -213,6 +282,11 @@ pub(super) async fn predict_chain_with_token(
         let tree = stdout.lines().next().unwrap_or_default();
         hgl_ai_proto::check_head(tree)
             .map_err(|_| Error::Invalid("invalid merge tree ID".into()))?;
+        if output.is_empty() && only_merge_commits_contained(path, head, main, tree).await? {
+            output.push((*pr, Prediction::Contained));
+            ahead = head.clone();
+            continue;
+        }
         let commit = run(
             path,
             &[

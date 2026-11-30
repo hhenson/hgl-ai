@@ -379,9 +379,15 @@ use. `client install` copies it to each installed CLI:
 
 ## 8. Release
 
-A tag `vX.Y.Z` builds the four targets in GitHub Actions, attaches
-`hgl-ai-X.Y.Z-<target>.tar.gz` and its `.sha256` to the release, and opens a
-pull request on `hhenson/homebrew-hgraph` updating `Formula/hgl-ai.rb`.
+Fetch tags with `git fetch --tags origin`, then run
+`python3 ci/next-release-version.py` to get the next `YEAR.MONTH.COUNT` version
+for the current UTC month. Set the workspace version in `Cargo.toml` and run
+`cargo update --workspace` to refresh `Cargo.lock` in the release PR.
+
+The owner tags the release with the exact workspace version, such as `2026.11.1`.
+GitHub Actions builds the four targets, attaches their archives and SHA-256
+checksums, and opens a PR on `hhenson/homebrew-hgraph` for `Formula/hgl-ai.rb`.
+Manual dispatch verifies the packages and formula as a dry run.
 
 ## 9. The console's page
 

@@ -44,6 +44,7 @@ const HELPER: &str = "/usr/local/libexec/hgl-approve-and-merge";
 pub(super) enum Operation {
     Land(LandArgs),
     Once(GateArgs),
+    TrainFront(hgl_ai_gh::train::Front),
 }
 
 impl Operation {
@@ -54,24 +55,29 @@ impl Operation {
         }
     }
 
-    fn gate(&self) -> &GateArgs {
-        match self {
+    fn target(&self) -> (&str, u64, &str) {
+        let g = match self {
             Self::Land(a) => &a.gate,
             Self::Once(g) => g,
-        }
+            Self::TrainFront(f) => return (&f.repo, f.pr, &f.head),
+        };
+        (&g.repo, g.pr, &g.head)
     }
 
-    fn opts(&self) -> LandOpts {
-        let mut o = self.gate().opts();
-        if let Self::Land(a) = self {
-            o.timeout = a.timeout;
-            o.interval = a.interval;
-            o.sync_pins = !a.no_pins;
-            o.trailer = a.trailer.clone();
-            o.footer = a.footer.clone();
-            o.lock_wait = a.gate.lock_wait.unwrap_or(LandOpts::default().lock_wait);
-        }
-        o
+    fn options(&self) -> Option<(&GateArgs, LandOpts)> {
+        let a = match self {
+            Self::Land(a) => a,
+            Self::Once(g) => return Some((g, g.opts())),
+            Self::TrainFront(_) => return None,
+        };
+        let mut o = a.gate.opts();
+        o.timeout = a.timeout;
+        o.interval = a.interval;
+        o.sync_pins = !a.no_pins;
+        o.trailer = a.trailer.clone();
+        o.footer = a.footer.clone();
+        o.lock_wait = a.gate.lock_wait.unwrap_or(LandOpts::default().lock_wait);
+        Some((&a.gate, o))
     }
 }
 
@@ -89,8 +95,9 @@ pub(super) async fn run(
     gh: &GhCli,
     op: Operation,
 ) -> anyhow::Result<i32> {
-    let gate = op.gate();
-    if gate.dry_run {
+    if let Some((gate, opts)) = op.options()
+        && gate.dry_run
+    {
         let bus = dry_run_bus(cfg, "verdicts and receipts are").await;
         let result = land::plan(
             &ReadOnly(gh.clone()),
@@ -99,7 +106,7 @@ pub(super) async fn run(
             &gate.repo,
             gate.pr,
             &gate.head,
-            &op.opts(),
+            &opts,
         )
         .await
         .map_err(lift)?;
@@ -107,7 +114,8 @@ pub(super) async fn run(
     }
     let bus = Bus::connect(cfg).await?;
     if cfg.github.landing_via_sudo {
-        check_target(&gate.repo, gate.pr, &gate.head)?;
+        let (repo, pr, head) = op.target();
+        check_target(repo, pr, head)?;
         if bus
             .state_get(hgl_ai_gh::state::KEY_HOLD)
             .await?
@@ -115,11 +123,14 @@ pub(super) async fn run(
         {
             return Err(NotReady("landing deferred while GitHub is on hold".into()).into());
         }
-        let main = hgl_ai_gh::merge::current_main(gh, &s.full(&gate.repo))
-            .await
-            .map_err(lift)?;
+        let main = match &op {
+            Operation::TrainFront(f) => f.main.clone(),
+            _ => hgl_ai_gh::merge::current_main(gh, &s.full(repo))
+                .await
+                .map_err(lift)?,
+        };
         let mut cmd = sudo_helper();
-        cmd.args([&gate.repo, &gate.pr.to_string(), &gate.head, &main]);
+        cmd.args([repo, &pr.to_string(), head, &main]);
         let budget = op.budget();
         let data = serde_json::to_vec(&Request {
             operation: op,
@@ -298,15 +309,20 @@ fn decode(
     );
     let request: Request =
         serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid landing options"))?;
-    let g = request.operation.gate();
+
     anyhow::ensure!(
-        g.repo == repo && g.pr == pr && g.head == head && !g.dry_run,
+        request.operation.target() == (repo, pr, head),
         "landing target mismatch"
     );
-    anyhow::ensure!(
-        !g.triaged && !g.hygiene_read && g.closes.is_none(),
-        "delegated landings require the configured gate and registered task"
-    );
+    if let Operation::TrainFront(f) = &request.operation {
+        anyhow::ensure!(f.main == main, "train landing main mismatch");
+    }
+    if let Some((g, _)) = request.operation.options() {
+        anyhow::ensure!(
+            !g.dry_run && !g.triaged && !g.hygiene_read && g.closes.is_none(),
+            "delegated landings require the configured gate and registered task"
+        );
+    }
     Ok(request)
 }
 
@@ -356,7 +372,10 @@ pub(super) async fn receive(
     let bus = tokio::select! {
         why = &mut stop => return Err(why.into()),
         r = async {
-            hgl_ai_gh::exec::check_auth(gh).await.map_err(lift)?;
+            // The train validates its handoff under the lease before its first GitHub call.
+            if !matches!(request.operation, Operation::TrainFront(_)) {
+                hgl_ai_gh::exec::check_auth(gh).await.map_err(lift)?;
+            }
             Ok::<_, anyhow::Error>(Arc::new(Bus::connect(cfg).await?))
         } => r?,
     };
@@ -382,24 +401,39 @@ async fn execute(
     op: Operation,
     delegated: Option<([u8; 40], Instant)>,
 ) -> anyhow::Result<i32> {
-    let mut o = op.opts();
-    o.builds = Some(gate_builds(cfg)?);
+    let builds = gate_builds(cfg)?;
+    if let Operation::TrainFront(f) = &op {
+        let kind = Box::pin(hgl_ai_gh::train::land_front(
+            gh,
+            s,
+            bus,
+            f,
+            builds,
+            delegated.map(|(_, deadline)| deadline),
+        ))
+        .await
+        .map_err(train_error)?;
+        println!("#{}: front landing {}", f.pr, kind.word());
+        return Ok(if kind.satisfied() {
+            EXIT_OK
+        } else {
+            crate::cmd::EXIT_NOT_READY
+        });
+    }
+    let (g, mut o) = op.options().expect("ordinary landing options");
+    o.builds = Some(builds);
     if let Some((main, deadline)) = delegated {
         o.gate.pinned_main = Some(main);
         o.gate.merge_until = Some(deadline);
         o.interval = o.interval.min(MAX_HELPER_TIME);
-        o.lock_wait = op
-            .gate()
-            .lock_wait
-            .unwrap_or(Duration::ZERO)
-            .min(MAX_HELPER_TIME);
+        o.lock_wait = g.lock_wait.unwrap_or(Duration::ZERO).min(MAX_HELPER_TIME);
     }
-    let g = op.gate();
     let result = match &op {
         Operation::Land(_) => Box::pin(land::land(gh, s, bus, &g.repo, g.pr, &g.head, &o)).await,
         Operation::Once(_) => {
             Box::pin(land::merge_once(gh, s, bus, &g.repo, g.pr, &g.head, &o)).await
         }
+        Operation::TrainFront(_) => unreachable!("handled above"),
     };
     let mut landing = result.map_err(lift)?;
     if delegated.is_some() {
@@ -573,6 +607,33 @@ mod tests {
         assert!(!line.contains("private-marker"));
         assert!(!line.contains(char::is_control));
         assert_eq!(line.len(), 512);
+    }
+
+    #[test]
+    fn delegated_train_front_pins_main_and_accepts_only_the_target() {
+        let body = json!({"operation": {"TrainFront": {
+            "repo": "hgl-ai", "pr": 7, "head": HEAD, "main": MAIN, "revision": 42
+        }}, "json": false});
+        let parse = |value: &Value| decode(value.to_string().as_bytes(), "hgl-ai", 7, HEAD, MAIN);
+        assert!(parse(&body).is_ok());
+        for (key, value) in [
+            ("pr", json!(8)),
+            ("head", json!(MAIN)),
+            ("main", json!(HEAD)),
+            ("repo", json!("other")),
+            ("triaged", json!(true)),
+            ("what", json!("private-marker")),
+        ] {
+            let mut invalid = body.clone();
+            invalid["operation"]["TrainFront"][key] = value;
+            assert!(
+                !parse(&invalid)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("private-marker")
+            );
+        }
     }
 
     #[test]

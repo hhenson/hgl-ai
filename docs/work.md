@@ -104,8 +104,12 @@ findings, and a `done` note.
   branch holds no commit but the train's own merges (HPH 2026-11-29); every other
   force-push stays forbidden. The gate reports a conflicting pull request that is otherwise
   approved as `CONFLICT`, and every outcome says whether the gate got past the bot, the
-  threads and the receipt (`approved`). The controller runs the train by hand until hgl-ai#231 automates
-  it.
+  threads and the receipt (`approved`). With `[github.gate.<repo>] train = true`,
+  `hgl-ai gh train REPO --dry-run` previews a pass. A live pass can land one built
+  front through `gh land`. Run the train again after WAIT or PARTIAL to resume it.
+  If GitHub reports an asynchronous merge failure, read `last_failure.why` with
+  `hgl-ai state get landing.<repo>.<pr>` before the next landing attempt.
+  The next car advances once the exact front landing is confirmed and complete.
 - **WORK-7 — One conflict once.** Two tasks that turn out to touch the same code: finish
   one, then merge it into the other.
 

@@ -231,8 +231,8 @@ impl Adapter<'_> {
                 trigger_id,
             } => {
                 if !self.is_owner(&team, &user)
-                    || channel.id != self.cfg.channel
-                    || container.channel_id != self.cfg.channel
+                    || !self.cfg.owner_channel(&channel.id)
+                    || container.channel_id != channel.id
                     || container.kind != "message"
                     || container.is_ephemeral
                     || container.is_app_unfurl
@@ -243,7 +243,7 @@ impl Adapter<'_> {
                     return Ok(None);
                 }
                 if let [click] = actions.as_slice() {
-                    self.handle_click(&message, click, trigger_id.as_deref())
+                    self.handle_click(&channel.id, &message, click, trigger_id.as_deref())
                         .await?;
                 }
                 Ok(None)
@@ -259,6 +259,7 @@ impl Adapter<'_> {
 
     async fn handle_click(
         &self,
+        channel: &str,
         message: &Source,
         click: &Click,
         trigger: Option<&str>,
@@ -271,13 +272,14 @@ impl Adapter<'_> {
         if click.kind != "button" || !click.block_id.starts_with("hgl_actions_") || at <= root {
             return Ok(());
         }
-        let Some(id) = self.thread_for(parent).await? else {
+        let Some(id) = self.thread_for(channel, parent).await? else {
             return Ok(());
         };
         if click.action_id == CLOSE && click.value == "close" && id.starts_with("c-") {
-            self.publish_action(&id, &action_key(&click.action_ts), at, Body::Close)
+            self.publish_action(channel, &id, &action_key(&click.action_ts), at, Body::Close)
                 .await?;
         } else if let Some(trigger) = trigger
+            && channel == self.cfg.channel
             && id.starts_with("q-")
             && self
                 .bus
@@ -329,7 +331,7 @@ impl Adapter<'_> {
         if form.channel != self.cfg.channel || at <= root {
             return Ok(None);
         }
-        let Some(id) = self.thread_for(&form.parent).await? else {
+        let Some(id) = self.thread_for(&form.channel, &form.parent).await? else {
             return Ok(None);
         };
         let text = value(view, "text");
@@ -351,7 +353,7 @@ impl Adapter<'_> {
             note: value(view, "note").into(),
         };
         if !self
-            .publish_action(&id, &action_key(&form.action_ts), at, body)
+            .publish_action(&form.channel, &id, &action_key(&form.action_ts), at, body)
             .await?
         {
             return Ok(field_error(
