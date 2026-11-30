@@ -37,6 +37,94 @@ impl Local {
         &self.root
     }
 
+    fn profiled_step(
+        &self,
+        ws: &Workspace,
+        step: &StepSpec,
+        log: &Path,
+        cancel: &Cancel,
+        cap: CapSpec,
+    ) -> std::io::Result<StepRun> {
+        use hgl_ai_seatbelt::{Launch, Mode, Network, Role, service_home};
+        let home = service_home()?;
+        // Only the supervisor knows the grant roots. A recipe's cwd and env may
+        // select paths inside them but must never widen the profile.
+        let work = Path::new(ws.job.as_ref().unwrap_or(&ws.src));
+        let scratch = if ws.job.is_some() {
+            work
+        } else {
+            Path::new(&ws.tmp)
+        };
+        let cache = home.join(".cache/hgl-ai/seatbelt-builder");
+        std::fs::create_dir_all(&cache)?;
+        let mut run = Launch::new(
+            Role::BuilderStep,
+            Network::Local,
+            Mode::MultiUser,
+            work,
+            &cache,
+            scratch,
+            None,
+        )?;
+        if ws.job.is_none() {
+            run.grant(Path::new(&ws.build), true)?;
+        }
+        if let Some(clone) = &ws.clone {
+            run.grant(Path::new(clone), false)?;
+        }
+        if let Some(slot) = &step.cargo_slot {
+            if slot.parent() != Some(self.cargo_cache_dir().as_path()) {
+                return Err(std::io::Error::other("unexpected Cargo lease directory"));
+            }
+            std::fs::create_dir_all(slot)?;
+            run.grant(slot, true)?;
+        }
+        for sdk in self.sdk.keys().filter_map(|k| self.sdk(k)) {
+            run.grant(Path::new(&sdk), false)?;
+        }
+        run.toolchain(&home)?;
+        run.set_env("CARGO_HOME", cache.join("cargo"));
+        run.set_env("npm_config_cache", cache.join("npm"));
+        // Recipe variables reach only env inside the sandbox, never the launcher
+        // or dynamic loader. Drop the daemon's credentials before starting sh.
+        let mut cmd = run.command("/usr/bin/env")?;
+        cmd.arg("-i");
+        for name in ["PATH", "LANG", "LC_ALL", "DEVELOPER_DIR"] {
+            if let Some(val) = std::env::var_os(name) {
+                let mut pair = std::ffi::OsString::from(format!("{name}="));
+                pair.push(val);
+                cmd.arg(pair);
+            }
+        }
+        for (key, value) in &step.env {
+            if key.is_empty() || key.starts_with('-') || key.contains('=') {
+                return Err(std::io::Error::other("invalid recipe environment name"));
+            }
+            cmd.arg(format!("{key}={value}"));
+        }
+        for (key, val) in &run.env {
+            let mut pair = key.clone();
+            pair.push("=");
+            pair.push(val);
+            cmd.arg(pair);
+        }
+        let src = Path::new(&ws.src).canonicalize()?;
+        let cwd = src.join(&step.cwd).canonicalize()?;
+        if !cwd.starts_with(&src) || !src.starts_with(work.canonicalize()?) {
+            return Err(std::io::Error::other("step cwd outside checkout"));
+        }
+        cmd.args(["/bin/sh", "-c", &step.script]).current_dir(cwd);
+        let mut result = run_capped(&cmd, cap, log, cancel);
+        if result.exit != Some(0)
+            && result.error.is_none()
+            && result.limit.is_none()
+            && !result.stopped
+        {
+            result.error = Some("Seatbelt builder-step: see command output in step log".into());
+        }
+        Ok(result)
+    }
+
     fn cargo_cache_dir(&self) -> PathBuf {
         self.root.join("cargo-cache").join(self.platform.as_str())
     }
@@ -194,6 +282,14 @@ impl Executor for Local {
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
             .with_address_limit(step.address_limit);
+        if self.platform == Platform::Macos {
+            return self
+                .profiled_step(ws, step, log, cancel, spec)
+                .unwrap_or_else(|e| StepRun {
+                    error: Some(format!("Seatbelt builder-step: {e}")),
+                    ..Default::default()
+                });
+        }
         run_capped(&cmd, spec, log, cancel)
     }
 

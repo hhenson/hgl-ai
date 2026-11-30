@@ -32,6 +32,17 @@ enum Command {
     Init,
     /// Check configuration, hub, agent CLIs, skills, services and disk.
     Doctor,
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    SeatbeltProbe { role: String, console_uid: u32 },
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    SeatbeltObserve {
+        canary: std::path::PathBuf,
+        keychain: std::path::PathBuf,
+        peer: i32,
+        console_uid: u32,
+    },
     /// Manage this host's seats.
     Seat(cmd::seat::Args),
     /// Start or attach an interactive agent session for a seat.
@@ -134,6 +145,28 @@ fn dispatch(
         Command::Server(a) => Box::pin(cmd::server::run(ctx, a)),
         Command::Client(a) => Box::pin(cmd::client::run(ctx, a)),
         Command::Init => Box::pin(cmd::state::init(ctx)),
+        #[cfg(target_os = "macos")]
+        Command::SeatbeltProbe { role, console_uid } => Box::pin(async move {
+            use hgl_ai_seatbelt::Role;
+            let role = match role.as_str() {
+                "seat" => Role::Seat,
+                "builder-step" => Role::BuilderStep,
+                _ => anyhow::bail!("unknown Seatbelt role"),
+            };
+            hgl_ai_seatbelt::probe::run(role, console_uid)?;
+            println!("Seatbelt {} verified", role.name());
+            Ok(0)
+        }),
+        #[cfg(target_os = "macos")]
+        Command::SeatbeltObserve {
+            canary,
+            keychain,
+            peer,
+            console_uid,
+        } => Box::pin(async move {
+            hgl_ai_seatbelt::probe::observe(&canary, &keychain, peer, console_uid)?;
+            Ok(0)
+        }),
         Command::Doctor => Box::pin(cmd::doctor::run(ctx)),
         Command::Seat(a) => Box::pin(cmd::seat::run(ctx, a)),
         Command::Agent(a) => Box::pin(cmd::agent::run(ctx, a)),

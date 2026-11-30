@@ -18,7 +18,10 @@ pub struct Args {
 #[derive(clap::Subcommand)]
 enum Cmd {
     /// Take `build` jobs until SIGTERM or SIGINT (the user service runs this).
-    Run,
+    Run {
+        #[arg(long, hide = true)]
+        require_seatbelt: bool,
+    },
     /// The fleet's builders and their health.
     List,
     /// Take no new jobs on builder LABEL; running ones finish.
@@ -65,11 +68,19 @@ async fn pr_ended(
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
+    if matches!(
+        args.cmd,
+        Cmd::Run {
+            require_seatbelt: true
+        }
+    ) {
+        hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::BuilderStep)?;
+    }
     let cfg = ctx.load_config()?;
     // The builder's own hub user, where it has one: it alone writes the verdicts.
     let builder_cred =
         match (&args.cmd, &cfg.builder.credential) {
-            (Cmd::Run, Some(p)) => {
+            (Cmd::Run { .. }, Some(p)) => {
                 let path = hgl_ai_config::expand(p)?;
                 Some(hgl_ai_bus::read_credential(&path)?.ok_or_else(|| {
                     anyhow::anyhow!("[builder] credential {}: empty", path.display())
@@ -82,7 +93,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         None => Bus::connect(&cfg).await?,
     };
     match args.cmd {
-        Cmd::Run => {
+        Cmd::Run { .. } => {
             // A `builder` hub user writes verdicts; so does any client of a hub with one
             // shared token. A seat's user does not (docs/build.md BUILD-15). The hub, not
             // the file, says which: a bare NKey seed names no role.

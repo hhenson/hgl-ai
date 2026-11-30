@@ -130,6 +130,7 @@ pub async fn run_agent(
     runtime: Runtime,
     credentials: &ProbeCredentials,
     spec: &CmdSpec,
+    sandbox: Option<&hgl_ai_seatbelt::Launch>,
     limits: Limits,
     stop: watch::Receiver<Stop>,
     lock: Option<&FileLock>,
@@ -155,6 +156,10 @@ pub async fn run_agent(
             env: spec.env.clone(),
             args: vec![arg.into()],
             input: Vec::new(),
+        };
+        let probe = match sandbox_spec(&probe, sandbox) {
+            Ok(probe) => probe,
+            Err(e) => return not_started(Ended::CannotStart(format!("Seatbelt seat: {e}"))),
         };
         let mut has_models = false;
         let check = run(
@@ -189,10 +194,33 @@ pub async fn run_agent(
     if *stop.borrow() != Stop::None {
         return not_started(Ended::Stopped);
     }
+    let spec = match sandbox_spec(spec, sandbox) {
+        Ok(spec) => spec,
+        Err(e) => return not_started(Ended::CannotStart(format!("Seatbelt seat: {e}"))),
+    };
     run(
-        spec, limits, stop, lock, marker, slot, on_line, out_log, err_log,
+        &spec, limits, stop, lock, marker, slot, on_line, out_log, err_log,
     )
     .await
+}
+
+fn sandbox_spec<'a>(
+    spec: &'a CmdSpec,
+    sandbox: Option<&hgl_ai_seatbelt::Launch>,
+) -> std::io::Result<std::borrow::Cow<'a, CmdSpec>> {
+    let Some(sandbox) = sandbox else {
+        return Ok(std::borrow::Cow::Borrowed(spec));
+    };
+    let wrapper = sandbox.command(&spec.program)?;
+    let mut wrapped = spec.clone();
+    wrapped.program = wrapper.get_program().into();
+    wrapped.args = wrapper
+        .get_args()
+        .map(OsString::from)
+        .chain(spec.args.iter().cloned())
+        .collect();
+    wrapped.env.extend(sandbox.env.iter().cloned());
+    Ok(std::borrow::Cow::Owned(wrapped))
 }
 
 /// Run `spec` under the cap; see the module notes. `marker` tags the turn's processes.

@@ -11,6 +11,7 @@ name = "hgl-ai"
 path = "src/main.rs"
 
 [dependencies]
+hgl-ai-seatbelt.workspace = true
 hgl-ai-proto.workspace = true
 hgl-ai-config.workspace = true
 anyhow.workspace = true

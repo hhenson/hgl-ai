@@ -41,6 +41,9 @@ struct RunArgs {
     /// Record the installed macOS bridge's sign-in checks for doctor.
     #[arg(long, hide = true)]
     record_sign_in: bool,
+    /// Validate the installed macOS seat profile before serving.
+    #[arg(long, hide = true)]
+    require_seatbelt: bool,
     /// Wait for systemd's readiness handshake when started as its managed unit.
     #[arg(long, hide = true)]
     systemd_notify: bool,
@@ -60,6 +63,9 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
 }
 
 async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
+    if a.require_seatbelt {
+        hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::Seat)?;
+    }
     let notify_socket = if a.systemd_notify {
         anyhow::ensure!(
             cfg!(target_os = "linux"),
@@ -112,7 +118,8 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
         title: Arc::new(GhTitle::new(&cfg)),
         disk: Arc::new(Statvfs),
     };
-    let opts = Options::from_config(&cfg);
+    let mut opts = Options::from_config(&cfg);
+    opts.config_path = Some(ctx.config_path()?);
     let bridge = Bridge::new(cfg, bus, trees, deps, opts);
     if let Some((screen, controller)) = screen {
         let (tx, rx) = watch::channel(false);

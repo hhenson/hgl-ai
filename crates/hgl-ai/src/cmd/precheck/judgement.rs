@@ -111,6 +111,7 @@ impl Runner for LocalRunner {
             model.binding.runtime,
             &hgl_ai_usage::auth::ProbeCredentials::from_env(),
             &spec,
+            None,
             Limits {
                 mem_bytes: self.mem_bytes,
                 timeout: TIMEOUT,

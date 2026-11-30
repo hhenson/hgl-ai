@@ -1,0 +1,40 @@
+; Single-user mode: appended after deny-last.sb when a step or seat runs under
+; the owner's own uid (run-sandboxed.sh, HGL_SB_EXTRA). Run on macOS 27.2 as a
+; service user (hgl-ai#404).
+
+; cfprefsd serves every preference domain of the uid, which is now the owner.
+(deny user-preference-read)
+(deny mach-lookup
+  (global-name "com.apple.cfprefsd.agent")
+  (global-name "com.apple.cfprefsd.daemon"))
+
+; launchd accepts management requests from the uid that owns the session
+; domain, and that is now the owner (hgl-ai#404, the owner's run: print and
+; asuser got through). This stops the stock tool only; see the probe's
+; "copy of launchctl" lines for whether it is enough.
+(deny process-exec* (literal "/bin/launchctl"))
+;
+; launchd answers `print` only when the caller's sandbox allows
+; process-info-pidinfo; this stops a copy of launchctl, or any other client,
+; from listing the domain. Only a full deny works: a deny limited to
+; (target self) or (target same-sandbox) kills the process (rc 133). Cost: no
+; process in single-user mode can read its own or its children's process info
+; (libproc, hgl-ai#407). It does not stop getenv, setenv or asuser, if launchd
+; accepts those (not testable as a service user).
+(deny process-info-pidinfo)
+
+; A toolchain root inside the owner's home must not expose a registry token.
+(deny file-read* file-write* (regex #"/\.cargo/credentials(\.toml)?$"))
+
+; The clang driver makes its temporary objects in confstr(DARWIN_USER_TEMP_DIR)
+; and ignores TMPDIR; no variable moves that directory. In this mode it is the
+; owner's own, so allow only clang's temporary names there (<stem>-<6
+; characters>.<ext>), never the directory. SBPL regexes silently ignore {n}, so
+; the six characters are spelled out. Not xcrun_db: xcrun would rename onto the
+; cache the owner's own xcrun reads to find tools; without it, xcrun only warns.
+(allow file-read-metadata
+  (literal (param "USER_DARWIN_TMP"))
+  (path-ancestors (param "USER_DARWIN_TMP")))
+(allow file-read* file-write*
+  (regex (string-append "^" (param "USER_DARWIN_TMP_RE")
+    "/[^/]+-[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]\\.(o|s|i|ii|bc|ll|d|tmp)$")))

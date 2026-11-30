@@ -1112,6 +1112,12 @@ impl Executor for Ssh {
     }
 
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
+        if self.platform == Platform::Macos {
+            return StepRun {
+                error: Some("Seatbelt builder-step requires a native macOS builder".into()),
+                ..Default::default()
+            };
+        }
         let started = Instant::now();
         let mut r = StepRun::default();
         if let Err(HostError::Unreachable(_)) = self.reachable() {

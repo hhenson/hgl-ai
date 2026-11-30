@@ -417,6 +417,21 @@ two non-admin accounts. The bridge and its seat processes run as `_hgl-bot`.
 The builder runs as `_hgl-build`, with its own home, configuration and hub
 credential. Both jobs run at boot from `/Library/LaunchDaemons`.
 
+The bridge wraps seat turns in the built-in Seatbelt seat profile. The native
+builder wraps each recipe step in the loopback-only builder-step profile.
+Both services keep their process watchdog outside the profile. Each child
+gets a temporary home and scratch directory. Seat logins use their runtime's
+file store. Builder steps receive recipe variables and tool paths. Prime the
+builder account's `~/.cache/hgl-ai/seatbelt-builder/cargo` and `npm` caches
+for offline builds. SSH-only macOS builders require a native builder installation.
+
+Reinstall existing daemon plists to enable the startup confinement check.
+Doctor repeats it as each running role on every invocation, including after
+macOS updates. It checks a private canary, LaunchServices, the keychain,
+launchd and process visibility. A failing recipe step keeps its own stderr
+in the step log. The separate live console check requires the owner to watch
+while each role invokes `open`.
+
 Provision a seat-role and a builder-role credential on the hub. Copy them
 privately to the owner on the Mac. Install hgl-ai and the agent CLIs where the
 role users can execute them (Homebrew or the role user's own `~/.local/bin`).
