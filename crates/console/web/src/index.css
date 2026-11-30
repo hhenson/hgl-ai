@@ -1,5 +1,4 @@
-/* The telemetry page: Tailwind, with the console's palette in light and dark (the
-   server-rendered pages use the same colours, crates/console/assets/style.css). */
+/* The console SPA. */
 /* Class names come from src/ only: never from the build output in dist/. */
 @import "tailwindcss" source(none);
 @source ".";
@@ -171,3 +170,19 @@
 @media (max-width: 40rem) {
   .ag-theme-quartz-auto-dark.tgrid { --ag-font-size: 13px; }
 }
+
+nav a[aria-current="page"] { font-weight: 600; text-decoration: none; }
+.owner-page { max-width: 64rem; overflow-wrap: anywhere; }
+.owner-page h1 { font-size: 1.5rem; font-weight: 600; }
+.owner-page h2 { font-size: 1.15rem; font-weight: 600; margin: 1.25rem 0 .5rem; }
+.thread-list li { padding: .45rem 0; border-bottom: 1px solid var(--line); }
+.owner-form { margin: .75rem 0; max-width: 40rem; }
+.owner-form fieldset, .owner-form label { display: grid; gap: .35rem; min-width: 0; }
+.owner-form fieldset { gap: .75rem; }
+.owner-form :is(input, select, textarea) {
+  font: inherit; color: inherit; background: var(--bg); min-height: 2.75rem;
+  border: 1px solid var(--line); border-radius: .375rem; padding: .45rem .6rem;
+}
+.owner-form .btn { justify-self: start; }
+.owner-form :disabled { opacity: .65; }
+.filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr)); gap: .75rem; }

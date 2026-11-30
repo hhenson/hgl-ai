@@ -33,7 +33,7 @@ Async runtime `tokio`; NATS client `async-nats`; errors `anyhow` at the edge,
 notifications), `ring` (`id_token` signatures), `lettre` (SMTP).
 TLS is `rustls` with `ring` only. Rust 1.89 or later.
 
-The console's telemetry page (`crates/console/web`) is a React 18 single-page app in
+The signed-in console (`crates/console/web`) is a React 18 single-page app in
 TypeScript (strict), built by Vite: AG Grid React (Community) for the tables, Tailwind
 and Radix for tabs and the light and dark theme, TanStack Query for the console's
 JSON API, and `@nats-io/nats-core` with `@nats-io/kv` to watch the hub's buckets over

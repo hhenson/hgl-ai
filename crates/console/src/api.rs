@@ -1,39 +1,57 @@
-//! Authenticated session, viewer credential and status reports for the telemetry page.
+//! Authenticated session, viewer credential and status reports for the console SPA.
 
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
 use hgl_ai_owner::{self as owner, Priority, ThreadKind};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::App;
 
 type AppState = State<Arc<App>>;
 
-fn error(status: StatusCode, text: &str) -> Response {
-    (status, Json(json!({ "error": text }))).into_response()
+pub type ApiError = (StatusCode, Json<Value>);
+
+pub(super) fn error(status: StatusCode, text: &str) -> ApiError {
+    (status, Json(json!({ "error": text })))
 }
 
-#[allow(clippy::result_large_err)]
-fn session(app: &App, h: &HeaderMap) -> Result<crate::Session, Response> {
+pub(super) fn session(app: &App, h: &HeaderMap) -> Result<crate::Session, ApiError> {
     let cookies = h.get(header::COOKIE).and_then(|v| v.to_str().ok());
     app.auth
         .session(cookies)
         .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "not signed in"))
 }
 
+#[derive(serde::Deserialize)]
+pub struct CsrfForm {
+    #[serde(default)]
+    pub(super) csrf: String,
+}
+
+pub(super) fn poster(app: &App, h: &HeaderMap, token: &str) -> Result<crate::Session, ApiError> {
+    let s = session(app, h)?;
+    if !crate::pages::same_origin(app, h) || token.is_empty() || token != s.csrf {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "Invalid origin or session token. Reload the page.",
+        ));
+    }
+    Ok(s)
+}
+
 #[derive(Serialize)]
 pub struct SessionOut {
     /// The user's handle, never the email.
     pub user: String,
-    /// For the page's POSTs (sign-out, and later answers).
+    /// For owner actions and sign-out.
     pub csrf: String,
     /// Open questions by priority (`p1`, `p2`, `p3`); absent while the hub is away.
     pub open_questions: Option<std::collections::BTreeMap<String, usize>>,
+    pub notification_warning: Option<String>,
     /// `[limits] stale_after`: a worktree older than this is stale.
     pub stale_after_secs: u64,
     /// How long a host or builder record lives without a heartbeat. Its expiry sends a
@@ -48,11 +66,11 @@ pub struct SessionOut {
 }
 
 /// `GET /api/session`
-pub async fn session_info(State(app): AppState, h: HeaderMap) -> Response {
-    let s = match session(&app, &h) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
+pub async fn session_info(
+    State(app): AppState,
+    h: HeaderMap,
+) -> Result<Json<SessionOut>, ApiError> {
+    let s = session(&app, &h)?;
     let open_questions = match app.hub() {
         Some(b) => owner::list(b).await.ok().map(|v| {
             Priority::ALL
@@ -70,17 +88,18 @@ pub async fn session_info(State(app): AppState, h: HeaderMap) -> Response {
         }),
         None => None,
     };
-    Json(SessionOut {
+    Ok(Json(SessionOut {
         user: app.auth.handle_only(&s.user),
         csrf: s.csrf,
         open_questions,
+        notification_warning: crate::service::undelivered(&app)
+            .map(|s| hgl_ai_proto::redact::single_line(&s, 2048)),
         stale_after_secs: app.cfg.stale_after().as_secs(),
         hosts_ttl_secs: hgl_ai_bus::HOSTS_TTL.as_secs(),
         github_owner: app.cfg.github.owner.clone(),
         github_repos: app.cfg.github.repos.clone(),
         timezone: app.cfg.owner.timezone.name(),
-    })
-    .into_response()
+    }))
 }
 
 #[derive(Serialize)]
@@ -98,43 +117,38 @@ pub struct ViewerOut {
 pub const NATS_PATH: &str = "/nats";
 
 /// `GET /api/viewer`: the `viewer` credential, for a signed-in page only.
-pub async fn viewer(State(app): AppState, h: HeaderMap) -> Response {
-    if let Err(r) = session(&app, &h) {
-        return r;
-    }
+pub async fn viewer(State(app): AppState, h: HeaderMap) -> Result<Json<ViewerOut>, ApiError> {
+    session(&app, &h)?;
     let Some(path) = app.console.viewer_credential.as_deref() else {
-        return error(
+        return Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "no [console] viewer_credential: rerun `hgl-ai server install` (docs/install.md)",
-        );
+        ));
     };
     let file = hgl_ai_config::expand(path).unwrap_or_else(|_| path.into());
     match hgl_ai_bus::read_credential(&file) {
-        Ok(Some(hgl_ai_bus::Credential::Nkey { seed, user, .. })) => Json(ViewerOut {
+        Ok(Some(hgl_ai_bus::Credential::Nkey { seed, user, .. })) => Ok(Json(ViewerOut {
             user: user.unwrap_or_else(|| "viewer".into()),
             seed,
             path: NATS_PATH,
-        })
-        .into_response(),
-        Ok(_) => error(
+        })),
+        Ok(_) => Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "the viewer credential is not a hub user's",
-        ),
+        )),
         Err(e) => {
             tracing::warn!("reading the viewer credential: {e}");
-            error(
+            Err(error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "the viewer credential cannot be read",
-            )
+            ))
         }
     }
 }
 
 /// `GET /api/reports` serves redacted Markdown and the public fields the tab displays.
-pub async fn reports(State(app): AppState, h: HeaderMap) -> Response {
-    if let Err(r) = session(&app, &h) {
-        return r;
-    }
+pub async fn reports(State(app): AppState, h: HeaderMap) -> Result<Json<Vec<Value>>, ApiError> {
+    session(&app, &h)?;
     let unavailable = || {
         error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -142,10 +156,10 @@ pub async fn reports(State(app): AppState, h: HeaderMap) -> Response {
         )
     };
     let Some(bus) = app.hub() else {
-        return unavailable();
+        return Err(unavailable());
     };
     match crate::recent_reports(bus).await {
-        Ok(rows) => Json(
+        Ok(rows) => Ok(Json(
             rows.into_iter()
                 .map(|(seq, status)| {
                     let at = hgl_ai_proto::parse_stamp(&status.at).map(|_| status.at);
@@ -157,8 +171,7 @@ pub async fn reports(State(app): AppState, h: HeaderMap) -> Response {
                     })
                 })
                 .collect::<Vec<_>>(),
-        )
-        .into_response(),
-        Err(_) => unavailable(),
+        )),
+        Err(_) => Err(unavailable()),
     }
 }
