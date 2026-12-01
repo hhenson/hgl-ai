@@ -82,9 +82,7 @@ impl<B: BusApi> Bridge<B> {
     pub(crate) fn disk_watch(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
         let min = self.cfg.limits.min_free_gb;
         // No reading, no alert: an unknown is neither low nor clear.
-        let Some(free) = self.free_gb().filter(|_| min > 0) else {
-            return None;
-        };
+        let free = self.free_gb().filter(|_| min > 0)?;
         if self
             .disk_sending
             .swap(true, std::sync::atomic::Ordering::SeqCst)
