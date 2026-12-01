@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Transaction } from "./diff";
+import { columnDefs } from "./Grid";
 import { Store } from "./store";
-import { TABLES } from "./tables";
+import { SCHEDULED, TABLES } from "./tables";
 
 const NOW = Date.UTC(2026, 10, 28, 10, 0, 0);
 
@@ -25,6 +26,44 @@ describe("Store", () => {
       ["alpha#7", 1, "ready"], ["alpha#9", 2, "author working"],
     ]);
   });
+  it("shows what is scheduled to land, and a build job as its run record has it", () => {
+    const { s } = store();
+    const car = (pr: number, position: number, more: object) =>
+      `# car\t${JSON.stringify({ repo: "alpha", pr, position, head: "1111", state: "waiting for build", since: "20261128T090000Z", ...more })}\n`;
+    s.put("HGL_STATE", "prs",
+      "# read 20261128T095500Z\n# pipeline 20261128T095600Z\n" +
+      car(9, 1, { car: true, tier: 2, why: "macos queued", bot: "clean", builds: [
+        { platform: "linux", state: "pass", builder: "lin1", job: "b-1" },
+        { platform: "macos", state: "queued", builder: "mac1", job: "b-2" },
+      ] }) +
+      car(7, 2, { state: "held", receipt: "r1 (gpt): clean" }) +
+      car(3, 1, { repo: "beta", car: true, state: "would merge" }) +
+      "# car\tnot json\n# car\t{\"repo\":\"bad/repo\",\"pr\":1}\n");
+    s.setContext({ githubOwner: "o" });
+    s.flush();
+    // Each repository's own order, and the cars told from those waiting to enter.
+    expect(s.rows("scheduled").map((r) => [r.repo, r.position, r.place, r.pr, r.state, r.builds, r.receipt])).toEqual([
+      ["alpha", 1, "in train", "alpha #9", "waiting for build", "linux: pass; macos: queued on mac1", "none at this head"],
+      ["alpha", 2, "waiting", "alpha #7", "held", null, "r1 (gpt): clean"],
+      ["beta", 1, "in train", "beta #3", "would merge", null, "none at this head"],
+    ]);
+    const sorted = columnDefs(SCHEDULED, [], "UTC").filter((c) => c.sort).map((c) => [c.field, c.sort, c.sortIndex]);
+    expect(sorted).toEqual([["repo", "asc", 0], ["position", "asc", 1]]);
+    expect(s.rows("scheduled")[0].pr_url).toBe("https://github.com/o/alpha/pull/9");
+    expect(s.rows("prs")).toEqual([]);
+    expect(s.getMeta().notes.landings.readAt).toBe(Date.UTC(2026, 10, 28, 9, 56));
+
+    // The job starts: the run record says so before the coordinator reads again.
+    const built = () => s.rows("scheduled")[0].builds;
+    s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", head: "1111", status: "running" }));
+    s.flush();
+    expect(built()).toBe("linux: pass; macos: building on mac1");
+    // A run of another head says nothing of this one.
+    s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", head: "2222", status: "fail" }));
+    s.flush();
+    expect(built()).toBe("linux: pass; macos: queued on mac1");
+  });
+
   it("turns a put or delete into one transaction of the rows that changed", () => {
     const { s, seen } = store();
     s.put("HGL_STATE", "tasks", "alpha\t7\tassign\tcontroller\tw1\t20261128T081500Z\n" + tree("w1", 7, false, "assign\tcontroller\tw1\t20261128T081500Z"));
