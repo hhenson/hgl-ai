@@ -52,8 +52,10 @@
   (literal "/dev"))
 
 ; Homebrew: its program trees (cargo, node, npm and their libraries), and its
-; CA bundle files (node and curl verify TLS against them). Not /opt/homebrew/etc
-; otherwise (no OpenSSL configuration), not /opt/homebrew/var.
+; CA bundle (every fetch child's SSL_CERT_FILE where present). Not
+; /opt/homebrew/etc otherwise: no OpenSSL configuration (children get
+; OPENSSL_CONF=/dev/null), no rustup fallback settings (the supervisor passes
+; RUSTUP_TOOLCHAIN), no versioned path (hgl-ai#611). Not /opt/homebrew/var.
 (allow file-read*
   (literal "/opt/homebrew")
   (subpath "/opt/homebrew/bin")
@@ -63,10 +65,7 @@
   (subpath "/opt/homebrew/lib")
   (subpath "/opt/homebrew/libexec")
   (subpath "/opt/homebrew/share")
-  ; The CA bundles only: not openssl.cnf or anything else beside them.
-  (literal "/opt/homebrew/etc/ca-certificates/cert.pem")
-  (literal "/opt/homebrew/etc/openssl@3/cert.pem")
-  (subpath "/opt/homebrew/etc/openssl@3/certs"))
+  (literal "/opt/homebrew/etc/ca-certificates/cert.pem"))
 
 ; /private/etc, an explicit list: name resolution (resolver, hosts, services,
 ; protocols), the account database libinfo falls back to, the time zone link,

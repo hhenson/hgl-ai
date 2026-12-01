@@ -38,7 +38,7 @@ else
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**"]
+paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**"]
 memcap_gb = 64
 time = "40m"
 parser = "cargo"
@@ -61,6 +61,16 @@ run = "cargo test -p hgl-ai-cap --locked --features integration-tests --lib proc
 platforms = ["linux", "macos"]
 paths = ["crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "cap-stopper-integration"
+run = "cargo test -p hgl-ai-cap --locked --features integration-tests --test cap stopper_ends_the_tree -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+memcap_gb = 64
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo"]
@@ -97,6 +107,44 @@ parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
+name = "build-handoff-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli handoff::"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/build/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "gh-gate-integration"
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib live_tests::gate::gate_builds_write_verdicts_and_a_moved_main_is_built_again -- --exact"
+platforms = ["linux", "macos"]
+# The test harness and its workspace dependencies.
+paths = [
+    "crates/bridge/**",
+    "crates/build/**",
+    "crates/bus/**",
+    "crates/cap/**",
+    "crates/config/**",
+    "crates/gh/**",
+    "crates/install/**",
+    "crates/owner/**",
+    "crates/proto/**",
+    "crates/tree/**",
+    "crates/usage/**",
+    "Cargo.toml",
+    "Cargo.lock",
+    "ci/test-workspace.py",
+    "recipes/hgl-ai.toml",
+    ".github/workflows/ci.yml",
+]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
 name = "web"
 # The console's telemetry page: npm ci, types, vitest, the build; and the checked-in
 # web/dist must be what the sources build to (the binary embeds it).
@@ -107,8 +155,7 @@ else
   cd crates/console/web && npm ci --no-audit --no-fund && npm run typecheck && npm test && npm run build && git diff --exit-code --stat -- dist && test -z "$(git status --porcelain -- dist)"
 fi
 '''
-# macOS off until #583 (node aborts under the builder-step Seatbelt profile); #584 restores it.
-platforms = ["linux"]
+platforms = ["linux", "macos"]
 paths = ["crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**"]
 memcap_gb = 32
 # Node and WASM reserve far more address space than they use.
@@ -173,6 +220,36 @@ run = "cargo test -p hgl-ai --locked --features integration-tests --test bus_cli
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/gh/**", "crates/usage/**", "crates/config/**", "crates/bus/**", "crates/proto/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "train-recovery-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test bus_cli killed_train_is_recovered_on_its_own_installation -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "precheck-worker-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli precheck::precheck_worker_reuses_a_durable_result_after_restart -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "crates/install/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "release-import-integration"
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib live_tests::bump_import"
+platforms = ["linux", "macos"]
+paths = ["release.toml", "crates/gh/src/bump*", "crates/gh/src/bump/**", "crates/gh/src/release/**", "crates/gh/src/tests/live/bump_import.rs", "crates/bus/**", "Cargo.*", "recipes/hgl-ai.toml"]
+memcap_gb = 32
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]

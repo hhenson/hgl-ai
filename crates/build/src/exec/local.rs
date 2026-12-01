@@ -52,7 +52,7 @@ impl Local {
         cancel: &Cancel,
         cap: CapSpec,
     ) -> std::io::Result<StepRun> {
-        use hgl_ai_seatbelt::{Launch, Mode, Network, Role, service_home};
+        use hgl_ai_seatbelt::{Launch, service_home};
         let home = service_home()?;
         // Only the supervisor knows the grant roots. A recipe's cwd and env may
         // select paths inside them but must never widen the profile.
@@ -62,32 +62,11 @@ impl Local {
         } else {
             Path::new(&ws.tmp)
         };
-        let cache = hgl_ai_seatbelt::builder_cache(&home);
-        std::fs::create_dir_all(&cache)?;
-        let mut run = Launch::new(
-            Role::BuilderStep,
-            Network::Local,
-            Mode::MultiUser,
-            work,
-            &cache,
-            scratch,
-            None,
-        )?;
+        // run_capped gives the step `log` as stdout and stderr.
+        let mut run = Launch::builder_step(work, scratch, &home, log)?;
         self.grant_step_paths(ws, step.cargo.as_ref(), |path, write| {
             run.grant(path, write).map(drop)
         })?;
-        run.toolchain(&home)?;
-        // The fetch's downloads, read-only (hgl-ai#559 A6): `cargo/` and `npm/` only, not
-        // the fetch cache's root (its `runs/` hold other builds' staged checkouts). The
-        // steps' Cargo home links to them, and npm reads them as its cache.
-        let fetched = hgl_ai_seatbelt::fetch_layout(&home)?;
-        hgl_ai_seatbelt::grant_fetch_downloads(&mut run, &fetched)?;
-        run.set_env("CARGO_HOME", cache.join("cargo"));
-        run.set_env("npm_config_cache", &fetched.npm);
-        let npm_logs = cache.join("npm-logs");
-        std::fs::create_dir_all(&npm_logs)?;
-        run.set_env("npm_config_logs_dir", npm_logs);
-        run.set_env("npm_config_update_notifier", "false");
         // Recipe variables reach only env inside the sandbox, never the launcher
         // or dynamic loader. Drop the daemon's credentials before starting sh.
         let mut cmd = run.command("/usr/bin/env")?;
@@ -182,21 +161,36 @@ impl Local {
         let layout =
             hgl_ai_seatbelt::fetch_layout(&home).map_err(|e| format!("the fetch cache: {e}"))?;
         let src = PathBuf::from(&ws.src);
-        let paths = super::fetch::Paths {
-            src: src.clone(),
-            layout: layout.clone(),
-            rustup_home: super::fetch::rustup_home(&home),
-        };
         let tools = super::fetch::Tools {
             cargo: find_on_path("cargo"),
             npm: find_on_path("npm"),
+        };
+        // Resolved once, outside the profile, from a directory with no toolchain file
+        // (hgl-ai#611), where a Cargo fetch is planned; a rustup proxy without a default
+        // stops here, named.
+        let cargo_fetch = std::fs::symlink_metadata(src.join("Cargo.lock")).is_ok();
+        let rust = match tools.cargo.as_ref().filter(|_| cargo_fetch) {
+            Some(cargo) => hgl_ai_seatbelt::fetch_env::resolve_rust(
+                &home,
+                hgl_ai_seatbelt::fetch_env::rustup_home(&home),
+                cargo,
+                &std::env::var_os("PATH").unwrap_or_default(),
+                &layout.root,
+            )
+            .map_err(|e| format!("cargo: {e}"))?,
+            None => Default::default(),
+        };
+        let paths = super::fetch::Paths {
+            src: src.clone(),
+            layout: layout.clone(),
+            rust,
         };
         let fetches = super::fetch::plan(&paths, &tools)?;
         // A fresh fetch profile for every child, scoped to its run directory; its
         // scratch is kept and goes with the run directory (A3).
         let mut runner = |cmd: &Command, log: &Path, run: &Path| {
             let launched = hgl_ai_seatbelt::fetch_launch(&home, &src, &layout, run)
-                .and_then(|launch| wrap(&launch, cmd).map(|w| (launch, w)));
+                .and_then(|launch| launch.wrap(cmd).map(|w| (launch, w)));
             match launched {
                 Ok((launch, wrapped)) => {
                     let r = run_capped_piped(&wrapped, fetch_cap(), log, cancel);
@@ -229,16 +223,6 @@ fn step_cargo_home(cache: &Path, cargo: Option<&CargoPaths>) -> PathBuf {
         Some(CargoPaths::Task { home, .. }) => home.clone(),
         _ => cache.join("cargo"),
     }
-}
-
-/// `cmd` (program, arguments, working directory) under `launch`'s profile.
-fn wrap(launch: &hgl_ai_seatbelt::Launch, cmd: &Command) -> std::io::Result<Command> {
-    let mut wrapped = launch.command(cmd.get_program())?;
-    wrapped.args(cmd.get_args());
-    if let Some(dir) = cmd.get_current_dir() {
-        wrapped.current_dir(dir);
-    }
-    Ok(wrapped)
 }
 
 /// A fetch's memory and time.

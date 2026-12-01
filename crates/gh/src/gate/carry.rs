@@ -14,7 +14,7 @@ pub(super) async fn from_remote(
     head: &str,
     main: &str,
     verdicts: &BTreeMap<&str, Verdict>,
-) -> Proof<Option<String>> {
+) -> Proof<Option<Vec<String>>> {
     for sha in [head, main] {
         hgl_ai_proto::check_head(sha).map_err(|e| e.to_string())?;
     }
@@ -54,6 +54,7 @@ pub(super) async fn from_remote(
     let main_history = success(git, &["rev-list", main]).await?;
     let main_history: BTreeSet<_> = main_history.lines().collect();
     let mut commit = head.to_string();
+    let mut ancestors = Vec::new();
     loop {
         let info = success(
             git,
@@ -134,8 +135,9 @@ pub(super) async fn from_remote(
         {
             return Ok(None);
         }
+        ancestors.push((*parent).to_string());
         match verdicts.get(parent) {
-            Some(Verdict::Clean) => return Ok(Some((*parent).to_string())),
+            Some(Verdict::Clean) => return Ok(Some(ancestors)),
             Some(Verdict::Findings) => return Ok(None),
             None => commit = (*parent).to_string(),
         }
@@ -262,6 +264,7 @@ mod tests {
             )
             .await
             .unwrap()
+            .and_then(|mut ancestors| ancestors.pop())
         }
     }
 

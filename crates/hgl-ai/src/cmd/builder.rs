@@ -119,11 +119,25 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             require_seatbelt: true
         }
     ) {
-        hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::BuilderStep)?;
-        // The dependency fetch runs before every build's steps (hgl-ai#555).
-        hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::Fetch)?;
+        use hgl_ai_seatbelt::probe::NodeCanary;
+        if hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::BuilderStep)?.node
+            == Some(NodeCanary::NotFound)
+        {
+            tracing::warn!(
+                "Seatbelt: {}; steps that need node will not run",
+                NodeCanary::NotFound.line()
+            );
+        }
+        // The dependency fetch runs before every build's steps (hgl-ai#555), with the real
+        // fetchers (hgl-ai#611): a failing tool stops the builder, named.
+        for line in hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::Fetch)?.skipped {
+            tracing::warn!("Seatbelt: {line}");
+        }
     }
     let cfg = ctx.load_config()?;
+    if matches!(args.cmd, Cmd::Run { .. }) {
+        super::client::require_legacy_mode(&cfg)?;
+    }
     // The builder's own hub user, where it has one: it alone writes the verdicts.
     let builder_cred =
         match (&args.cmd, &cfg.builder.credential) {
@@ -136,7 +150,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             _ => None,
         };
     let bus = match &builder_cred {
-        Some(c) => Bus::connect_with(&cfg.hub.url, Some(c.clone())).await?,
+        Some(c) => Bus::connect_configured(&cfg, Some(c.clone())).await?,
         None => Bus::connect(&cfg).await?,
     };
     match args.cmd {
@@ -208,6 +222,11 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     .as_deref()
                     .map(|p| format!(" via {p}"))
                     .unwrap_or_default();
+                let power = b
+                    .power
+                    .paused()
+                    .map(|p| format!(" {p}"))
+                    .unwrap_or_default();
                 let health = if b.reachable {
                     "reachable".to_string()
                 } else {
@@ -220,7 +239,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     .map(|(k, v)| format!("{k}: {v}"))
                     .collect();
                 println!(
-                    "{} {} {}{via} {} {health} busy {}/{}{free}{}",
+                    "{} {} {}{via} {}{power} {health} busy {}/{}{free}{}",
                     b.label,
                     b.platform,
                     b.executor,

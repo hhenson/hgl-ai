@@ -936,6 +936,9 @@ fn independent(
     seat: &Seat,
     authors: &[Family],
 ) -> bool {
+    if HostRecord::sleeping_seat(hosts, seat) {
+        return false;
+    }
     let mut records = hosts
         .iter()
         .flat_map(|host| &host.seats)
@@ -1229,9 +1232,7 @@ async fn run<G: Gh>(
                     if matches!(pending.action, Action::Review { .. }) {
                         let facts = Facts::load(bus, settings, infos).await?;
                         let action = facts.plan(gh, &item.note).await?;
-                        if let Some(pr) =
-                            prepare_review(bus, settings, lease, &item.note, &action).await?
-                        {
+                        if let Some(pr) = screen_review(bus, &action).await? {
                             c.waiting.insert(seq, pr);
                             c.finish(seq, None);
                             c.save(bus, lease, &mut revision).await?;
@@ -1298,7 +1299,7 @@ async fn run<G: Gh>(
         } else {
             Action::forward(&settings.controller)
         };
-        if let Some(pr) = prepare_review(bus, settings, lease, &item.note, &action).await? {
+        if let Some(pr) = screen_review(bus, &action).await? {
             c.waiting.insert(item.seq, pr);
             c.finish(item.seq, None);
             c.save(bus, lease, &mut revision).await?;
@@ -1345,22 +1346,11 @@ async fn run<G: Gh>(
     .await
 }
 
-/// Start the owner bot round even when pre-checks park the Ready to await it.
-async fn prepare_review(
-    bus: &Bus,
-    settings: &Settings,
-    lease: &LandLock,
-    note: &Note,
-    action: &Action,
-) -> Result<Option<u64>> {
+/// Park a routed Ready when a pre-check rule list is installed.
+async fn screen_review(bus: &Bus, action: &Action) -> Result<Option<u64>> {
     let Action::Review { pr, .. } = action else {
         return Ok(None);
     };
-    let (Some(repo), Some(head)) = (note.repo.as_deref(), note.head.as_deref()) else {
-        return Err(invalid("routed review needs a repository and head"));
-    };
-    lease.confirm("queueing bot review request").await?;
-    crate::bot_request::enqueue(bus, settings, repo, *pr, head).await?;
     Ok(bus.precheck_rules_get().await?.map(|_| *pr))
 }
 
@@ -1392,6 +1382,51 @@ fn review_note(action: &Action, n: &Note, url: &str) -> Note {
         n.sender,
     );
     routed_note(to, n, Kind::Review, *pr, body)
+}
+
+pub(crate) async fn add_bot_threads(
+    gh: &impl Gh,
+    settings: &Settings,
+    note: &mut Note,
+) -> Result<()> {
+    let (Some(repo), Some(head)) = (note.repo.as_deref(), note.head.as_deref()) else {
+        return Ok(());
+    };
+    let links = match crate::gate::advisory_bot_threads(gh, settings, repo, note.issue, head).await
+    {
+        Ok(links) if links.is_empty() => return Ok(()),
+        Ok(links) => links,
+        Err(e) if stop_round(&e) => return Err(e),
+        Err(_) => {
+            let original = note.body.len();
+            note.body.push_str("\nOpen bot threads could not be listed. Check the PR review threads and reply to the ones at this head.\n");
+            if check_note(note).is_err() {
+                note.body.truncate(original);
+            }
+            return Ok(());
+        }
+    };
+    let original = note.body.len();
+    note.body.push_str("\nOpen bot threads at this head. Reply to each thread. Send back findings that need fixes, defer to a linked issue, or dismiss with a reason. Resolve threads once addressed.\n");
+    let fallback = format!(
+        "See all open threads at https://github.com/{}/pull/{}/files.\n",
+        settings.full(repo),
+        note.issue
+    );
+    for link in links {
+        let len = note.body.len();
+        note.body.push_str(&format!("- {link}\n{fallback}"));
+        if check_note(note).is_err() {
+            note.body.truncate(len);
+            note.body.push_str(&fallback);
+            break;
+        }
+        note.body.truncate(note.body.len() - fallback.len());
+    }
+    if check_note(note).is_err() {
+        note.body.truncate(original);
+    }
+    Ok(())
 }
 
 fn marked_merge_only(note: &Note) -> bool {
@@ -1583,7 +1618,7 @@ async fn execute_merge_review(
                 let forwarded = forward_ready(&settings.controller, item, Some(&handoff));
                 record_handoff(bus, lease, settings, item, &handoff, &forwarded).await?;
                 let line = ready_forward_line(&forwarded, Some(&handoff));
-                return deliver(bus, lease, item.seq, line, forwarded).await;
+                return deliver(bus, lease, item, line, forwarded).await;
             }
             MergeReady::Superseded => {
                 events::record(bus, lease, settings, item, repo, *pr, "ready-merge-only-stale",
@@ -1594,25 +1629,19 @@ async fn execute_merge_review(
         if let Some(lock) = &landing {
             lock.confirm("routing a train merge-only review").await?;
         }
-        let (rule, action, target) = if already_requested || *existing_review {
-            ("ready-merge-only-bot", "bot_request", None)
-        } else {
-            ("ready-merge-only-review", "review", Some(to.as_str()))
-        };
-        events::record(
-            bus, lease, settings, item, repo, *pr, rule,
-            action, target, "one merge of the requested base after the prior clean review",
-        ).await?;
-        lease.confirm("queueing bot review request").await?;
-        crate::bot_request::enqueue(bus, settings, repo, *pr, head).await?;
         if already_requested || *existing_review {
             return Ok((None, None));
         }
+        events::record(
+            bus, lease, settings, item, repo, *pr, "ready-merge-only-review",
+            "review", Some(to.as_str()), "one merge of the requested base after the prior clean review",
+        ).await?;
         let body = format!(
             "[coord] Review: {repo}#{pr} at {head}\n\nReview only the merge of {merge_base} and its resolution since {prior}.\nCurrent main {main}.\n"
         );
-        let review = routed_note(to, note, Kind::Review, *pr, body);
-        deliver(bus, lease, item.seq, pending.line.clone(), review).await
+        let mut review = routed_note(to, note, Kind::Review, *pr, body);
+        add_bot_threads(gh, settings, &mut review).await?;
+        deliver(bus, lease, item, pending.line.clone(), review).await
     }.await;
     if let Some(landing) = landing {
         landing.release().await;
@@ -1649,7 +1678,11 @@ async fn execute<G: Gh>(
                 item.seq
             ),
         ),
-        action @ Action::Review { url, .. } => review_note(action, n, url),
+        action @ Action::Review { url, .. } => {
+            let mut note = review_note(action, n, url);
+            add_bot_threads(gh, s, &mut note).await?;
+            note
+        }
         Action::MergeReview { .. } => {
             return execute_merge_review(gh, s, bus, lease, item, pending, infos).await;
         }
@@ -1677,19 +1710,19 @@ async fn execute<G: Gh>(
             {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
-                return deliver(bus, lease, item.seq, None, note).await;
+                return deliver(bus, lease, item, None, note).await;
             }
             let trees = bus.trees().await?;
             let issue = state::pr_task(&trees, repo, branch, *pr);
             let Some(owner) = state::current_implementor(&trees, repo, issue) else {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
-                return deliver(bus, lease, item.seq, None, note).await;
+                return deliver(bus, lease, item, None, note).await;
             };
             let Some(receipt) = state::routed_receipt(&s.owner, n) else {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
-                return deliver(bus, lease, item.seq, None, note).await;
+                return deliver(bus, lease, item, None, note).await;
             };
             let findings = format!(
                 "Review findings from {} ({} {}).\n\n{}\n\nLimitations: {}",
@@ -1778,7 +1811,7 @@ async fn execute<G: Gh>(
             }
             let note = forward_ready(&s.controller, item, None);
             record_note(bus, lease, s, item, *pr, &note, "superseded-forward").await?;
-            return deliver(bus, lease, item.seq, pending.delivered_line(&note), note).await;
+            return deliver(bus, lease, item, pending.delivered_line(&note), note).await;
         }
         Action::Candidate { pr } => {
             events::record(
@@ -1818,7 +1851,7 @@ async fn execute<G: Gh>(
     } else {
         record_note(bus, lease, s, item, pr, &note, rule).await?;
     }
-    deliver(bus, lease, item.seq, line, note).await
+    deliver(bus, lease, item, line, note).await
 }
 
 async fn record_handoff(
@@ -1961,12 +1994,13 @@ fn forward_ready(to: &Seat, item: &StreamNote, handoff: Option<&ReadyHandoff>) -
 async fn deliver(
     bus: &Bus,
     lease: &LandLock,
-    seq: u64,
+    item: &StreamNote,
     line: Option<String>,
     note: Note,
 ) -> Result<(Option<String>, Option<StreamNote>)> {
     lease.confirm("routing").await?;
-    let sent = bus.send_with_id(&note, &routed_id(seq)).await?;
+    let seq = item.seq;
+    let sent = bus.send_routed(item, &note, &routed_id(seq)).await?;
     if !sent.duplicate
         && let Some((repo, head)) = ready_identity(&note)
     {
@@ -2277,12 +2311,7 @@ mod tests {
                 Some("secret-owner/alpha"),
                 "owner does not match",
             ),
-            (
-                "alpha",
-                "secret-family\n",
-                None,
-                "family must be claude, gpt or gemini",
-            ),
+            ("alpha", "secret-family\n", None, "invalid receipt family"),
         ] {
             let mut note = make(repo, family, envelope);
             let original = note.clone();
@@ -2342,6 +2371,8 @@ mod tests {
             })
             .collect();
         let hosts = vec![HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
             host: "test".into(),
             seats: [("r1", Family::Claude), ("r2", Family::Gemini)]
                 .into_iter()
@@ -2469,6 +2500,33 @@ mod tests {
         assert!(forwarded.body.contains("HGL_NOTES sequence 42"));
         assert_eq!(forwarded.sender, item.note.sender);
         assert_eq!(forwarded.head, item.note.head);
+    }
+
+    #[test]
+    fn sleeping_reviewers_are_excluded() {
+        let head = "b".repeat(40);
+        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+        let mut f = facts(
+            &mut s,
+            &mut infos,
+            &[(7, &head, "codex/q980-fix")],
+            &[(980, "codex/q980-fix")],
+        );
+        let r = Seat::new("r1").unwrap();
+        assert!(f.eligible(&f.pulls[0], &r, &[Family::Gpt]));
+        for p in [
+            hgl_ai_proto::Power::Sleeping {
+                since: 1,
+                grace_until: 3,
+            },
+            hgl_ai_proto::Power::PresumedAsleep {
+                since: 1,
+                grace_until: 3,
+            },
+        ] {
+            f.hosts[0].power = p;
+            assert!(!f.eligible(&f.pulls[0], &r, &[Family::Gpt]));
+        }
     }
 
     #[tokio::test]

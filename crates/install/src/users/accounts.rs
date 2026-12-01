@@ -28,6 +28,7 @@ impl Role {
             Role::Screen => "SCREEN",
             Role::ScreenRules => "SCREEN_RULES",
             Role::PrecheckRules => "PRECHECK_RULES",
+            Role::Precheck => "PRECHECK",
             // Not rendered yet: the viewer's account and imports are hgl-ai#148.
             Role::Viewer => "VIEWER",
             Role::Admin => HUB_ACCOUNT,

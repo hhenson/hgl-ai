@@ -119,10 +119,9 @@ In practice:
   or an associated issue.
 - **ROLE-10 — Current main.** A change lands only after its gates ran on the
   `main` it merges onto. When `main` moves, the next candidate is revalidated. A
-  branch the gate brings up to date keeps its parent's bot review only where `main`
-  moved in files it does not touch and in no global path; otherwise the review
-  bot reviews the new head. Receipt carry requires a clean bot review and the
-  ROLE-20 gate at the merge head.
+  branch the gate brings up to date can keep its parent's receipt if the merge
+  only brings in changes from `main` in unrelated files and outside global paths.
+  The actual head must pass ROLE-20.
   Before each hgl-ai landing, the controller runs the full workspace tests (`ci/test-workspace.py`)
   on a trial merge of the exact head onto current `main` and requires the macOS gate verdict
   for that pair (BUILD-15). That local run lets GitHub use Linux-only PR CI and skip rebuilding
@@ -130,19 +129,20 @@ In practice:
   supports the remote exception of not needing a full test run. This should be documented as a
   balancing act to reduce wasted builds a local build is faster than remote, if the balance were
   the other way we would wait for the remote build instead.", hgl-ai#342).
-- **ROLE-11 — Independence.** On hgl-ai, tier 1 requires a clean bot review at
-  the landing head and the ROLE-20 gate. A clean receipt is optional.
-  Unresolved receipt findings at the landing head or the requested head block
-  the merge. A merge
-  at tier 2 or 3, or in another repository, needs a clean review receipt
-  (PROTO-19) at its exact head from a model family that did not work on the
-  task. The bridges record the authors' families in `HGL_TREES`.
-  `gh land` and `gh merge-if-clean` enforce it unless `[github.gate.<repo>]
-  review_receipt = false`. For hgl-ai a receipt carries from a first-parent
+- **ROLE-11 — Independence.** A merge needs a clean review receipt (PROTO-19)
+  at its exact head from a model family that did not work on the task, or a
+  receipt that carries from a reviewed parent. The bridges record the authors'
+  families in `HGL_TREES`. Set `[github.gate.<repo>] review_receipt = false` to
+  exempt a repository. When the optional review bot is configured, its open P0 and P1
+  threads at the landing head or along the verified receipt-carry chain also
+  block. Set `[github] review_bot = ""` to
+  disable it. The coordinator sends the open threads at the current head to the
+  reviewer, who replies to each thread and sends back fixes, defers to an issue,
+  or dismisses the finding. For hgl-ai a receipt carries from a first-parent
   ancestor when every intervening commit merges a commit reachable from `main`
   with no conflict outside documentation files (`docs/**`, `*.md`): a commit of
   `main`, or the head of the train car ahead once that car has landed (HPH
-  2026-11-29, hgl-ai#231; CI and the review bot still run at the new head); an empty
+  2026-11-29, hgl-ai#231; CI still runs at the new head); an empty
   remerge-diff, or one that touches only the conflicting documentation files (HPH
   2026-11-28, hgl-ai#215). Any other merge edit needs review. A conflict resolved in any other file (code, tests,
   `Cargo.lock`, configuration) needs a receipt for that merge covering the resolution
@@ -169,7 +169,7 @@ In practice:
   Repositories without local verdicts enforce hosted checks in either mode.
 - **Batch review for hgl-ai (#195).** The controller opens a draft from current
   `main` with `gh batch open REPO PR@HEAD ...`. Use three to five tier 2 PRs
-  with clean bot reviews and green CI at their exact heads, at most 1,500
+  with green CI and no blocking review threads at their exact heads, at most 1,500
   changed lines in total, and an independent reviewer family. Merge in PR
   order, omitting conflicts. Open the draft only when at least three remain.
   Route a `review` note at the draft PR and tip to an independent family.

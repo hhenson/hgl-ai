@@ -86,7 +86,7 @@ async fn first_parent<G: Gh>(gh: &G, full: &str, merge: &str) -> Result<String> 
         .ok_or_else(|| invalid("GitHub merge commit has no valid first parent"))
 }
 
-async fn main_head<G: Gh>(gh: &G, full: &str) -> Result<String> {
+pub(crate) async fn main_head<G: Gh>(gh: &G, full: &str) -> Result<String> {
     let path = format!("repos/{full}/git/ref/heads/main");
     let response = gh.read_bounded(&path, false, 16 << 10).await?;
     let reference: Value = serde_json::from_str(&response)

@@ -94,6 +94,7 @@ by hand, never in tracked files. Hub credentials are NKeys unless stated otherwi
 | Hub screen | Client user running the screen bridge | Screen intake; agents under that user can read this credential. |
 | Hub lander | Dedicated `lander` role | Seat permissions plus writes to active build recipes and release configuration. |
 | Hub screen-rules and precheck-rules | Owner's OS account | Separate seeds to write screen and pre-check rules; register only public keys with the hub. |
+| Hub precheck | Bridge user's OS account | Separate NKey for the judgement mailbox. The worker uses the bridge user's saved CLI logins. |
 | Console sign-in secrets | Server user | Optional GitHub OAuth client secret, Apple signing key or Google OAuth secret; at least one provider for console sign-in, followed by passkeys. These are not repository tokens. |
 | Console passkeys | Each owner's authenticator | Authenticate subsequent console sign-ins. |
 | Slack app and bot tokens | Server user | Socket Mode connection and scoped Slack app access. |
@@ -108,6 +109,19 @@ owner token. An older shared hub token grants clients the owner's hub voice; mig
 it as described in [From a single token](install-profiles.md#from-a-single-token).
 
 ## Cut a release
+
+The lander imports changes to the repository's checked-in release.toml. An
+admin can also import it explicitly. Preview from the checkout or pass `REPO[:NAME]`.
+
+```sh
+hgl-ai gh release import hgl-ai release.toml
+hgl-ai gh bump hgl-ai --dry-run
+```
+
+The preview reports the imported configuration revision, the exact `main`
+commit, the next version and tag, and the release steps in order. Use
+`hgl-ai --json gh bump hgl-ai --dry-run` for machine output. Continue with
+the release procedure below after the preview.
 
 Set the `TAP_TOKEN` Actions secret on `hgl-ai` to a fine-grained personal access
 token scoped to `hhenson/homebrew-hgraph` only, with **Contents** and

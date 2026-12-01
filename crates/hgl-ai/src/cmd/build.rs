@@ -330,7 +330,7 @@ fn source_dir(arg: Option<PathBuf>) -> anyhow::Result<PathBuf> {
 }
 
 /// The repository: given, the task's, or the origin URL's last part.
-fn repo_name(arg: Option<String>, src: &Path) -> anyhow::Result<String> {
+pub(super) fn repo_name(arg: Option<String>, src: &Path) -> anyhow::Result<String> {
     if let Some(r) = arg {
         return Ok(r);
     }
@@ -607,7 +607,14 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         ))
         .into());
     }
-    let cfg = ctx.load_config().ok();
+    let cfg = if ctx.config_path()?.try_exists()? {
+        Some(ctx.load_config()?)
+    } else {
+        None
+    };
+    if let Some(cfg) = &cfg {
+        super::client::require_legacy_mode(cfg)?;
+    }
     let src = source_dir(a.dir.clone())?;
     let repo = repo_name(a.repo.clone(), &src)?;
     let id = match &a.id {
@@ -904,6 +911,7 @@ async fn wait_remote(
     let reply = reply_seat(id)?;
     let deadline = timeout.map(|t| Instant::now() + t);
     let mut gone = 0;
+    let mut last_generation = 0;
     let mut seen = 0;
     loop {
         let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
@@ -913,10 +921,20 @@ async fn wait_remote(
         let step = left.unwrap_or(Duration::MAX).min(Duration::from_secs(30));
         // Only the builder's receipt of this build counts; another note on the address
         // (a stray or a forged one) is passed over once, the hub's copy standing in.
-        if let Some((seq, n)) = bus.reply_wait_after(&reply, seen, step).await? {
-            seen = seq;
-            match store::parse_receipt(&n, id) {
-                Ok(s) => return Ok(Some(s)),
+        let received = bus.next_build_reply(&reply, seen, step).await?;
+        let quiet_poll = received.is_none();
+        let moved = hgl_ai_build::request::movement(bus, id).await?;
+        if let Some((reply, msg_id)) = received {
+            seen = reply.seq;
+            match store::parse_receipt(&reply.note, id) {
+                Ok(s)
+                    if moved.as_ref().is_none_or(|m| {
+                        store::current_receipt(m, &reply, msg_id.as_deref(), &s)
+                    }) =>
+                {
+                    return Ok(Some(s));
+                }
+                Ok(_) => {}
                 Err(e) => tracing::warn!("build {id}: {e}; reading the hub's copy"),
             }
         }
@@ -930,12 +948,27 @@ async fn wait_remote(
         {
             return Ok(Some(s));
         }
-        if let Some(l) = builder {
-            let live = bus.builders().await?.iter().any(|b| b.label == l);
+        if quiet_poll && let Some(original) = builder {
+            let (generation, label) = match &moved {
+                None => (0, original),
+                Some(m) => {
+                    // Terminal expiry has no builder to monitor. Its retained receipt
+                    // may still be the only result after the run summary is trimmed.
+                    let Some(label) = m.to.as_deref() else {
+                        continue;
+                    };
+                    (m.through, label)
+                }
+            };
+            if generation != last_generation {
+                gone = 0;
+                last_generation = generation;
+            }
+            let live = bus.builders().await?.iter().any(|b| b.label == label);
             gone = if live { 0 } else { gone + 1 };
             if gone >= 3 {
                 bail!(
-                    "builder {l} went away; the job waits in its inbox (`hgl-ai build status {id}`)"
+                    "builder {label} went away; the job waits in its inbox (`hgl-ai build status {id}`)"
                 );
             }
         }
@@ -1112,7 +1145,10 @@ fn local_status(dir: &Path) -> Option<Summary> {
 async fn status(ctx: &Ctx, id: &str, log_dir: Option<PathBuf>) -> anyhow::Result<i32> {
     check_build_id(id)?;
     let cfg = ctx.load_config().ok();
-    if let Some(d) = find_local(id, log_dir, cfg.as_ref()) {
+    // A builder writes its local final before confirming wake and committing the run.
+    if let Some(d) = find_local(id, log_dir, cfg.as_ref())
+        .filter(|d| local_run(d) || cfg.as_ref().is_some_and(|c| !c.power.can_sleep))
+    {
         match local_status(&d) {
             Some(s) => print_summary(ctx, &s),
             None if local_process_gone(&d) => {
@@ -1128,7 +1164,16 @@ async fn status(ctx: &Ctx, id: &str, log_dir: Option<PathBuf>) -> anyhow::Result
     }
     let (_, bus) = connect(ctx).await?;
     match store::run_get(&bus, id).await? {
-        Some(s) => {
+        Some(mut s) => {
+            if !s.status.is_final()
+                && bus
+                    .builders()
+                    .await?
+                    .iter()
+                    .any(|b| b.label == s.host && !b.power.awake())
+            {
+                s.status = BuildStatus::Paused;
+            }
             print_summary(ctx, &s);
             Ok(EXIT_OK)
         }
@@ -1303,6 +1348,7 @@ fn executor_for(cfg: &Config, platform: Platform) -> anyhow::Result<(Arc<dyn Exe
 
 async fn shell(ctx: &Ctx, a: ShellArgs) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
+    super::client::require_legacy_mode(&cfg)?;
     let src = source_dir(a.dir.clone())?;
     let repo = repo_name(a.repo.clone(), &src)?;
     let head = match &a.head {
@@ -1634,6 +1680,7 @@ mod tests {
 
     fn rec(label: &str, platform: Platform, reachable: bool, busy: u32) -> BuilderRecord {
         BuilderRecord {
+            power: Default::default(),
             label: label.into(),
             inbox: Seat::new(format!("builder-{label}")).unwrap(),
             platform,
@@ -1649,6 +1696,27 @@ mod tests {
             free_gb: None,
             toolchains: Default::default(),
             updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn sleeping_builders_are_excluded_even_by_label() {
+        let mut b = rec("b", Platform::Linux, true, 0);
+        for p in [
+            hgl_ai_proto::Power::Sleeping {
+                since: 1,
+                grace_until: 3,
+            },
+            hgl_ai_proto::Power::PresumedAsleep {
+                since: 1,
+                grace_until: 3,
+            },
+        ] {
+            b.power = p;
+            assert!(!b.ready());
+            for label in [Some("b"), None] {
+                assert!(choose(std::slice::from_ref(&b), Platform::Linux, label).is_none());
+            }
         }
     }
 
