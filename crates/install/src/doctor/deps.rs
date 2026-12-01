@@ -258,6 +258,39 @@ mod tests {
         let _ = cargo;
     }
 
+    /// hgl-ai#559 r5 round 2 (6): an empty directory named for the locked commit is not
+    /// a checkout.
+    #[test]
+    fn an_empty_git_checkout_is_stale() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), crate::Os::MacOs);
+        let mut cfg = Config::new("mac");
+        cfg.paths.work_root = f.env.home.join("work").display().to_string();
+        std::fs::create_dir_all(hgl_ai_seatbelt::builder_cache(&f.env.home)).unwrap();
+        std::fs::create_dir_all(f.env.home.join("work/builder/clones/gitdeps")).unwrap();
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        f.on(move |c| match c.args.get(2).map(String::as_str) {
+            Some("ls-tree") => Output::success("100644 blob abc\tCargo.lock\n"),
+            _ => Output::success(format!(
+                "version = 4\n\n[[package]]\nname = \"g\"\nversion = \"0.1.0\"\nsource = \"git+https://example.invalid/g#{rev}\"\n"
+            )),
+        });
+        let checkout = hgl_ai_seatbelt::fetch_cache(&f.env.home)
+            .join("cargo/git/checkouts/g-abc")
+            .join(&rev[..7]);
+        std::fs::create_dir_all(&checkout).unwrap();
+        let c = dependency_cache(&f, &cfg).unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert_eq!(
+            c.detail,
+            "main's Cargo.lock not fetched yet: gitdeps (1 missing)"
+        );
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        std::fs::write(checkout.join(".cargo-ok"), "").unwrap();
+        std::fs::write(checkout.join(".git/HEAD"), format!("{rev}\n")).unwrap();
+        assert_eq!(dependency_cache(&f, &cfg).unwrap().level, Level::Ok);
+    }
+
     #[test]
     fn only_a_macos_builder_account_reports_it() {
         let d = tempfile::tempdir().unwrap();

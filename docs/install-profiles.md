@@ -449,19 +449,24 @@ data for a later fetch. The steps' own Cargo home,
 the fetch cache, and the builder restores any link a step replaced. npm reads
 the fetch cache as its cache.
 
-The fetch is `cargo fetch --locked`, tried `--offline` first, for the
-checkout's `Cargo.lock`. For each `package-lock.json` it runs
-`npm ci --ignore-scripts` on a staged copy of the lockfile and its local
-inputs. The fetch runs no project code. It starts in the fetch cache with a
-clean environment and an empty `HOME`, so neither the checkout's `.cargo/`,
-`rust-toolchain.toml` or `.npmrc` nor a step's configuration is read. A
-checkout with a symlink out of its tree is refused. Freshness comes from the
-downloads: each is checked against its lockfile's checksum or integrity
-hash, and a corrupt one is fetched again. A failed fetch reports the build
-`not-run`, never `fail`; its log is `fetch-*.log` beside the step logs.
-`doctor`, run as the builder account, checks main's `Cargo.lock` against
-the downloads. It warns about anything missing and about a clone it cannot
-inspect.
+Each fetch runs offline first: `cargo fetch --locked --offline` for the
+checkout's `Cargo.lock`, and `npm ci --ignore-scripts --offline` for each
+`package-lock.json`. Only if that fails does it fetch online, and then the
+offline check must pass. So the fetcher itself decides what this host needs,
+including npm's platform-specific packages and git dependencies. Cargo's
+downloads are also checked against the lockfile's checksums. A corrupt
+archive is removed only when it is a regular file in a real registry
+directory of the fetch cache. Lockfile names and versions are validated
+before they become paths. npm runs on a staged copy of the checkout without
+its `.npmrc` files, with empty user and global configuration. The fetch runs
+no project code. It starts in the fetch cache with a clean environment and an
+empty `HOME`, so neither the checkout's `.cargo/` or `rust-toolchain.toml`
+nor a step's configuration is read. A checkout with a symlink out of its
+tree is refused. A failed fetch reports the build `not-run`, never `fail`;
+its logs are `fetch-*.log` beside the step logs. `doctor`, run as the
+builder account, checks main's `Cargo.lock` against the downloads, git
+checkouts at their locked commit included. It warns about anything missing
+and about a clone it cannot inspect.
 
 SSH-only macOS builders require a native builder installation. The builder
 skips such a `[[builder.remote]]` entry with a warning, alerts the controller,

@@ -1,6 +1,11 @@
 //! What a `Cargo.lock` needs that a Cargo home does not hold, from the home's contents
 //! (hgl-ai#555): the builder's fetch phase repairs and fetches by it, and `doctor`
 //! reports it for main's lockfile. Nothing here trusts a record of an earlier fetch.
+//!
+//! Confinement: a lockfile is untrusted text. Its names, versions and revisions are
+//! validated before any becomes part of a path, and every file read or offered for
+//! removal is a regular file reached through real directories of the Cargo home, never
+//! a link (see [`removable`]).
 
 use std::path::{Path, PathBuf};
 
@@ -9,7 +14,8 @@ use std::path::{Path, PathBuf};
 pub struct CargoGaps {
     /// `name version` of each locked package the home lacks (or holds only corrupt).
     pub missing: Vec<String>,
-    /// Downloaded `.crate` files whose SHA-256 is not the lockfile's checksum.
+    /// Downloaded `.crate` files whose SHA-256 is not the lockfile's checksum; each is
+    /// [`removable`].
     pub corrupt: Vec<PathBuf>,
 }
 
@@ -19,6 +25,7 @@ impl CargoGaps {
     }
 }
 
+/// The real (not linked) subdirectories of `dir`.
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|rd| {
@@ -32,6 +39,14 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn is_real_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+}
+
+fn is_real_file(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+}
+
 fn sha256(path: &Path) -> std::io::Result<String> {
     use sha2::Digest as _;
     let mut hasher = sha2::Sha256::new();
@@ -39,9 +54,109 @@ fn sha256(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// A package name as a registry can publish one.
+fn valid_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// A semver version: no separator, no leading dot.
+fn valid_version(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.starts_with('.')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
+/// Whether `path` is one downloaded archive of `cargo_home`, safe to remove as the
+/// builder: `<cargo_home>/registry/cache/<registry>/<name>-<version>.crate`, its every
+/// directory a real one (no link anywhere below `cargo_home`), the file itself regular.
+pub fn removable(cargo_home: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(cargo_home.join("registry/cache")) else {
+        return false;
+    };
+    let parts: Vec<_> = rel.components().collect();
+    let [
+        std::path::Component::Normal(registry),
+        std::path::Component::Normal(file),
+    ] = parts.as_slice()
+    else {
+        return false;
+    };
+    let (Some(registry), Some(file)) = (registry.to_str(), file.to_str()) else {
+        return false;
+    };
+    let Some(stem) = file.strip_suffix(".crate") else {
+        return false;
+    };
+    // `<name>-<version>`: some split must give a valid name and version.
+    let named = stem
+        .match_indices('-')
+        .any(|(i, _)| valid_name(&stem[..i]) && valid_version(&stem[i + 1..]));
+    named
+        && valid_name(registry.replace('.', "-").as_str())
+        && [
+            cargo_home.join("registry"),
+            cargo_home.join("registry/cache"),
+            cargo_home.join("registry/cache").join(registry),
+        ]
+        .iter()
+        .all(|d| is_real_dir(d))
+        && is_real_file(path)
+}
+
+/// The commit a Cargo git checkout is at, from `.git/HEAD` (a commit, or a branch ref
+/// in `refs/heads/` or `packed-refs`), read without following a link.
+fn checkout_head(dir: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let read = |p: &Path| -> Option<String> {
+        if !is_real_file(p) {
+            return None;
+        }
+        let mut s = String::new();
+        std::fs::File::open(p)
+            .ok()?
+            .take(1 << 20)
+            .read_to_string(&mut s)
+            .ok()?;
+        Some(s)
+    };
+    let git = dir.join(".git");
+    if !is_real_dir(&git) {
+        return None;
+    }
+    let head = read(&git.join("HEAD"))?;
+    let head = head.trim();
+    let Some(r) = head.strip_prefix("ref: ") else {
+        return Some(head.to_string());
+    };
+    let branch = r.strip_prefix("refs/heads/")?;
+    if branch.is_empty()
+        || branch
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+        || !branch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'/'))
+    {
+        return None;
+    }
+    if let Some(s) = read(&git.join("refs/heads").join(branch)) {
+        return Some(s.trim().to_string());
+    }
+    read(&git.join("packed-refs"))?.lines().find_map(|l| {
+        let (sha, name) = l.split_once(' ')?;
+        (name == r).then(|| sha.to_string())
+    })
+}
+
 /// Check every registry and git package of `lock` (a `Cargo.lock`'s text) against
-/// `cargo_home`: a registry package needs its `.crate` with the locked checksum, a git
-/// package a checkout of its locked commit. Path packages need nothing.
+/// `cargo_home`: a registry package needs its `.crate` with the locked checksum; a git
+/// package a finished checkout (`.cargo-ok`) at its locked commit. Path packages need
+/// nothing. A name, version or revision that could not be a registry's is an error.
 pub fn cargo_gaps(cargo_home: &Path, lock: &str) -> Result<CargoGaps, String> {
     let doc: toml::Table = lock
         .parse()
@@ -65,13 +180,16 @@ pub fn cargo_gaps(cargo_home: &Path, lock: &str) -> Result<CargoGaps, String> {
         let Some(source) = field("source") else {
             continue;
         };
+        if !valid_name(name) || !valid_version(version) {
+            return Err("Cargo.lock: a package name or version no registry allows".into());
+        }
         let label = format!("{name} {version}");
         if source.starts_with("registry+") || source.starts_with("sparse+") {
             let file = format!("{name}-{version}.crate");
             let found: Vec<PathBuf> = registries
                 .iter()
                 .map(|r| r.join(&file))
-                .filter(|f| f.is_file())
+                .filter(|f| removable(cargo_home, f))
                 .collect();
             let good = match field("checksum") {
                 // An old lockfile without checksums: presence is all there is to check.
@@ -91,12 +209,17 @@ pub fn cargo_gaps(cargo_home: &Path, lock: &str) -> Result<CargoGaps, String> {
             if !good {
                 gaps.missing.push(label);
             }
-        } else if let Some(rev) = source.strip_prefix("git+").and_then(|s| s.rsplit_once('#')) {
-            let rev = rev.1;
+        } else if let Some((_, rev)) = source.strip_prefix("git+").and_then(|s| s.rsplit_once('#'))
+        {
+            if rev.len() != 40 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("Cargo.lock: a git revision that is not a commit id".into());
+            }
             let checked_out = checkouts.iter().any(|d| {
                 d.file_name()
-                    .map(|n| n.to_string_lossy())
-                    .is_some_and(|n| n.len() >= 7 && rev.starts_with(n.as_ref()))
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.len() >= 7 && rev.starts_with(n))
+                    && is_real_file(&d.join(".cargo-ok"))
+                    && checkout_head(d).is_some_and(|h| h.eq_ignore_ascii_case(rev))
             });
             if !checked_out {
                 gaps.missing.push(label);
@@ -112,6 +235,8 @@ mod tests {
     use std::fs;
 
     const ITOA: &[u8] = b"pretend crate bytes";
+    const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+    const REG: &str = "registry/cache/index.crates.io-1949cf8c6b5b557f";
 
     fn lock(checksum: &str) -> String {
         format!(
@@ -120,7 +245,7 @@ mod tests {
              source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
              checksum = \"{checksum}\"\n\n\
              [[package]]\nname = \"gitdep\"\nversion = \"0.2.0\"\n\
-             source = \"git+https://example.invalid/g?branch=main#0123456789abcdef0123456789abcdef01234567\"\n"
+             source = \"git+https://example.invalid/g?branch=main#{REV}\"\n"
         )
     }
 
@@ -129,15 +254,23 @@ mod tests {
         hex::encode(sha2::Sha256::digest(ITOA))
     }
 
+    /// A finished Cargo checkout of `rev` on branch `main`, as `cargo fetch` leaves it.
+    fn checkout(home: &Path, rev: &str) -> PathBuf {
+        let d = home.join("git/checkouts/g-abc").join(&rev[..7]);
+        fs::create_dir_all(d.join(".git/refs/heads")).unwrap();
+        fs::write(d.join(".cargo-ok"), "").unwrap();
+        fs::write(d.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(d.join(".git/refs/heads/main"), format!("{rev}\n")).unwrap();
+        d
+    }
+
     #[test]
     fn present_verified_dependencies_leave_no_gap() {
         let home = tempfile::tempdir().unwrap();
-        let reg = home
-            .path()
-            .join("registry/cache/index.crates.io-1949cf8c6b5b557f");
+        let reg = home.path().join(REG);
         fs::create_dir_all(&reg).unwrap();
         fs::write(reg.join("itoa-1.0.19.crate"), ITOA).unwrap();
-        fs::create_dir_all(home.path().join("git/checkouts/g-abc/0123456")).unwrap();
+        checkout(home.path(), REV);
         assert!(
             cargo_gaps(home.path(), &lock(&checksum()))
                 .unwrap()
@@ -151,15 +284,136 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let gaps = cargo_gaps(home.path(), &lock(&checksum())).unwrap();
         assert_eq!(gaps.missing, ["itoa 1.0.19", "gitdep 0.2.0"]);
-        let reg = home
-            .path()
-            .join("registry/cache/index.crates.io-1949cf8c6b5b557f");
+        let reg = home.path().join(REG);
         fs::create_dir_all(&reg).unwrap();
         fs::write(reg.join("itoa-1.0.19.crate"), b"tampered").unwrap();
-        fs::create_dir_all(home.path().join("git/checkouts/g-abc/0123456")).unwrap();
+        checkout(home.path(), REV);
         let gaps = cargo_gaps(home.path(), &lock(&checksum())).unwrap();
         assert_eq!(gaps.missing, ["itoa 1.0.19"]);
         assert_eq!(gaps.corrupt, [reg.join("itoa-1.0.19.crate")]);
+    }
+
+    /// hgl-ai#559 r5 round 2 (6): a directory named for the commit is not a checkout.
+    #[test]
+    fn an_empty_or_other_git_checkout_is_a_gap() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = home.path().join(REG);
+        fs::create_dir_all(&reg).unwrap();
+        fs::write(reg.join("itoa-1.0.19.crate"), ITOA).unwrap();
+        let empty = home.path().join("git/checkouts/g-abc").join(&REV[..7]);
+        fs::create_dir_all(&empty).unwrap();
+        let gaps = cargo_gaps(home.path(), &lock(&checksum())).unwrap();
+        assert_eq!(gaps.missing, ["gitdep 0.2.0"]);
+        // Unfinished (no .cargo-ok), or at another commit with the same short id.
+        let d = checkout(home.path(), REV);
+        fs::remove_file(d.join(".cargo-ok")).unwrap();
+        assert_eq!(
+            cargo_gaps(home.path(), &lock(&checksum())).unwrap().missing,
+            ["gitdep 0.2.0"]
+        );
+        fs::write(d.join(".cargo-ok"), "").unwrap();
+        fs::write(
+            d.join(".git/refs/heads/main"),
+            "0123456ffffffffffffffffffffffffffffffff\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cargo_gaps(home.path(), &lock(&checksum())).unwrap().missing,
+            ["gitdep 0.2.0"]
+        );
+        // A detached HEAD at the commit, and a packed branch, both count.
+        fs::write(d.join(".git/HEAD"), format!("{REV}\n")).unwrap();
+        assert!(
+            cargo_gaps(home.path(), &lock(&checksum()))
+                .unwrap()
+                .is_empty()
+        );
+        fs::write(d.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::remove_file(d.join(".git/refs/heads/main")).unwrap();
+        fs::write(
+            d.join(".git/packed-refs"),
+            format!("# pack-refs\n{REV} refs/heads/main\n"),
+        )
+        .unwrap();
+        assert!(
+            cargo_gaps(home.path(), &lock(&checksum()))
+                .unwrap()
+                .is_empty()
+        );
+        // A ref that climbs out of .git is never read.
+        fs::write(d.join(".git/HEAD"), "ref: refs/heads/../../../../outside\n").unwrap();
+        assert_eq!(
+            cargo_gaps(home.path(), &lock(&checksum())).unwrap().missing,
+            ["gitdep 0.2.0"]
+        );
+    }
+
+    /// hgl-ai#559 r5 round 2 (1): lockfile strings never become a path out of the
+    /// registry directory.
+    #[test]
+    fn a_name_or_version_that_climbs_out_is_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        let outside = home.path().join("victim.crate");
+        fs::write(&outside, b"keep").unwrap();
+        for (name, version) in [
+            ("../../../../victim", "1.0.0"),
+            ("itoa", "1.0.0/../../../../../victim"),
+            ("a/b", "1.0.0"),
+            ("", "1.0.0"),
+            ("itoa", ".."),
+        ] {
+            let l = format!(
+                "[[package]]\nname = {name:?}\nversion = {version:?}\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"00\"\n"
+            );
+            assert!(cargo_gaps(home.path(), &l).is_err(), "{name} {version}");
+        }
+        let bad_rev = lock(&checksum()).replace(REV, "../../x");
+        assert!(cargo_gaps(home.path(), &bad_rev).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+    }
+
+    /// Only a regular archive reached through the home's real directories is read or
+    /// offered for removal: a linked registry directory or archive is neither.
+    #[test]
+    fn links_in_the_registry_are_neither_read_nor_removable() {
+        let home = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::write(elsewhere.path().join("itoa-1.0.19.crate"), b"victim").unwrap();
+        fs::create_dir_all(home.path().join("registry/cache")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), home.path().join(REG)).unwrap();
+        let gaps = cargo_gaps(home.path(), &lock(&checksum())).unwrap();
+        assert!(gaps.corrupt.is_empty(), "{gaps:?}");
+        assert!(!removable(
+            home.path(),
+            &home.path().join(REG).join("itoa-1.0.19.crate")
+        ));
+        fs::remove_file(home.path().join(REG)).unwrap();
+        fs::create_dir_all(home.path().join(REG)).unwrap();
+        std::os::unix::fs::symlink(
+            elsewhere.path().join("itoa-1.0.19.crate"),
+            home.path().join(REG).join("itoa-1.0.19.crate"),
+        )
+        .unwrap();
+        let gaps = cargo_gaps(home.path(), &lock(&checksum())).unwrap();
+        assert!(gaps.corrupt.is_empty(), "{gaps:?}");
+        let file = home.path().join(REG).join("itoa-1.0.19.crate");
+        assert!(!removable(home.path(), &file));
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, b"x").unwrap();
+        assert!(removable(home.path(), &file));
+        for bad in [
+            home.path().join(REG).join("../itoa-1.0.19.crate"),
+            home.path().join("registry/cache/itoa-1.0.19.crate"),
+            home.path().join(REG).join("x/itoa-1.0.19.crate"),
+            home.path().join(REG).join("notes.txt"),
+            elsewhere.path().join("itoa-1.0.19.crate"),
+        ] {
+            assert!(!removable(home.path(), &bad), "{}", bad.display());
+        }
+        assert_eq!(
+            fs::read(elsewhere.path().join("itoa-1.0.19.crate")).unwrap(),
+            b"victim"
+        );
     }
 
     #[test]
