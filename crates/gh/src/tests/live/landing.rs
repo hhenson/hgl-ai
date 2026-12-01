@@ -512,6 +512,51 @@ async fn gate_keeps_tree_families_alongside_the_pr_ready_author() {
 }
 
 #[tokio::test]
+async fn gate_keeps_all_pr_ready_families_when_the_tree_moves() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let mut tree = b.trees().await.unwrap().pop().unwrap();
+    tree.branch = Some("codex/980-another-pr".into());
+    b.tree_put(&tree).await.unwrap();
+    let now = hgl_ai_proto::utc_now_stamp();
+    let record = format!(
+        "# read {now}\nalpha\t7\t{HEAD}\topen\tclean\t0\tpass\t{now}\n# author\talpha\t7\tw4\tcodex\tgpt\tgpt-6.2-astra\n# author\talpha\t7\tw10\tclaude\tclaude\tclaude-opus-5-5\n# author\talpha\t7\tw4\tcodex\tgpt\tgpt-6.2-astra\n"
+    );
+    b.state_put(crate::state::KEY_PRS, &record).await.unwrap();
+
+    let s = settings();
+    let gh = entry_reads_gh(1, |g| g);
+    let pr = crate::gate::fetch_pr(&gh, &s, "alpha", 7).await.unwrap();
+    let outcome = crate::gate::evaluate(
+        &gh,
+        &s,
+        Some(&b),
+        "alpha",
+        7,
+        HEAD,
+        pr,
+        &Default::default(),
+        false,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.kind(),
+        crate::gate::Kind::Blocked,
+        "{}",
+        outcome.line
+    );
+    assert!(
+        outcome.line.contains("another family must review"),
+        "{}",
+        outcome.line
+    );
+}
+
+#[tokio::test]
 async fn both_landing_commands_merge_tier_one_with_a_receipt_and_no_bot() {
     let repo = "hgl-ai";
     let main = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";

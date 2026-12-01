@@ -126,7 +126,9 @@ async fn publish(
         None => (Vec::new(), 0),
     };
     let queue = alerts::stage(b, s, pending, &table::alerts(&prev, infos), revision).await?;
-    let mut rendered = t.render();
+    let mut current = t.clone();
+    current.carry_author_history(&prev);
+    let mut rendered = current.render();
     for repo in s.repos.iter().filter(|repo| s.train_allowed(repo)) {
         let order = match crate::train::preferred_order(b, repo).await {
             Ok(order) => order,

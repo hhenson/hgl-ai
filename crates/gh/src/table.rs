@@ -12,8 +12,9 @@
 //! UPDATED is the UTC time of the reading, in the compact form of a note's `created_at`.
 //! The `# pr` line after a row gives its checks passed and in all, for the console's page;
 //! a row without a rollup has none. A reader of the rows alone skips it, and a reader of it
-//! skips fields after TOTAL. The `# author` line records the standing Ready note's author;
-//! the gate uses its family for ROLE-11 only while the row still names that Ready's head.
+//! skips fields after TOTAL. Each `# author` line records one family from the PR's Ready
+//! history at that head, with the latest identity for the family. The coordinator carries
+//! this history across comment windows; the gate unions it with the task's tree families.
 //! Also here: `hold` from the GraphQL allowance, and the alerts a round raises.
 
 use std::collections::{BTreeMap, HashSet};
@@ -25,7 +26,8 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::bot::{
-    BotState, BotView, Comment, NoteState, Review, by_note_authors, note_state, ready_mark_across,
+    BotState, BotView, Comment, NoteState, Review, by_note_authors, note_state, ready_bodies_at,
+    ready_mark_across,
 };
 use crate::{Error, Result, short};
 
@@ -87,11 +89,26 @@ pub struct Row {
 pub struct PrDetail {
     /// Check runs and status contexts passed (success, neutral, skipped) and in all.
     pub counts: Option<(u64, u64)>,
-    /// Author identity stated by the standing Ready note at this row's head.
-    pub author: Option<PrAuthor>,
+    /// Every family stated by a Ready at this head, with the latest identity for each.
+    pub authors: Vec<PrAuthor>,
 }
 
-/// The author identity a Ready note states for one pull request.
+impl PrDetail {
+    fn record_author(&mut self, author: PrAuthor) {
+        if let Some(previous) = self
+            .authors
+            .iter_mut()
+            .find(|previous| previous.family == author.family)
+        {
+            *previous = author;
+        } else {
+            self.authors.push(author);
+        }
+        self.authors.sort_by_key(|author| author.family);
+    }
+}
+
+/// The latest author identity a pull request records for one Ready family.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrAuthor {
     pub seat: Seat,
@@ -213,7 +230,7 @@ impl Table {
             if let Some((p, n)) = r.detail.counts {
                 s.push_str(&format!("# pr\t{}\t{}\t{p}\t{n}\n", r.repo, r.number));
             }
-            if let Some(a) = &r.detail.author {
+            for a in &r.detail.authors {
                 s.push_str(&format!(
                     "# author\t{}\t{}\t{}\t{}\t{}\t{}\n",
                     r.repo, r.number, a.seat, a.runtime, a.family, a.model
@@ -221,6 +238,25 @@ impl Table {
             }
         }
         s
+    }
+
+    /// Keep prior Ready families when the current comment windows omit them. A new head starts
+    /// a new history; a newly read Ready replaces only its own family's identity.
+    pub(crate) fn carry_author_history(&mut self, previous: &[Row]) {
+        for row in &mut self.rows {
+            let Some(before) = previous.iter().find(|before| {
+                before.repo == row.repo
+                    && before.number == row.number
+                    && before.head.eq_ignore_ascii_case(&row.head)
+            }) else {
+                continue;
+            };
+            let current = std::mem::take(&mut row.detail.authors);
+            row.detail.authors.clone_from(&before.detail.authors);
+            for author in current {
+                row.detail.record_author(author);
+            }
+        }
     }
 
     /// Parse a table written earlier; lines that do not parse are skipped.
@@ -245,7 +281,7 @@ impl Table {
                         .rev()
                         .find(|r| r.repo == fields[0] && fields[1].parse() == Ok(r.number))
                 {
-                    r.detail.author = Some(author);
+                    r.detail.record_author(author);
                 }
             } else if let Some(rest) = line.strip_prefix("# pr\t") {
                 if let [repo, num, p, n, ..] = rest.split('\t').collect::<Vec<_>>()[..]
@@ -496,13 +532,21 @@ fn pr_info(
     // Only the fleet's own comments change a note state (anyone can comment).
     let notes = by_note_authors(read_notes, note_authors);
     let mark = ready_mark_across(&notes, &head, gap.as_deref());
-    let author = mark.body.as_deref().and_then(PrAuthor::from_ready);
     let rollup = nodes(p, &["commits"])
         .first()
         .and_then(|c| c.get("commit"))
         .filter(|c| c.get("oid").and_then(Value::as_str) == Some(head.as_str()))
         .and_then(|c| c.get("statusCheckRollup"));
     let state = rollup.and_then(|r| r.get("state")).and_then(Value::as_str);
+    let mut detail = PrDetail {
+        counts: rollup.and_then(check_counts),
+        authors: Vec::new(),
+    };
+    for body in ready_bodies_at(&notes, &head) {
+        if let Some(author) = PrAuthor::from_ready(body) {
+            detail.record_author(author);
+        }
+    }
     Some(PrInfo {
         risk_high: p
             .pointer("/labels/pageInfo/hasNextPage")
@@ -530,10 +574,7 @@ fn pr_info(
             checks: Checks::from_rollup(state),
             updated: read.to_string(),
             head: head.clone(),
-            detail: PrDetail {
-                counts: rollup.and_then(check_counts),
-                author,
-            },
+            detail,
         },
         branch: p
             .get("headRefName")
@@ -982,7 +1023,7 @@ mod tests {
     }
 
     #[test]
-    fn standing_ready_records_its_author() {
+    fn ready_history_records_every_family() {
         let ready = "[kimi] Ready: alpha#11 at 11111111\nAuthor w14, family kimi, model kimi-code/k3.1-pro.\nunit tests passed";
         let info = alpha11_with(&[("octo", ready, "2026-01-05T10:00:00Z")]);
         let author = PrAuthor {
@@ -991,7 +1032,7 @@ mod tests {
             family: Family::Kimi,
             model: "kimi-code/k3.1-pro".into(),
         };
-        assert_eq!(info.row.detail.author, Some(author.clone()));
+        assert_eq!(info.row.detail.authors, std::slice::from_ref(&author));
         let table = Table {
             rows: vec![info.row],
             ..Table::default()
@@ -1002,12 +1043,43 @@ mod tests {
             ("octo", ready, "2026-01-05T10:00:00Z"),
             ("octo", "[claude] Approved.", "2026-01-05T11:00:00Z"),
         ]);
-        assert_eq!(approved.row.detail.author, Some(author));
+        assert_eq!(approved.row.detail.authors, std::slice::from_ref(&author));
         let sent_back = alpha11_with(&[
             ("octo", ready, "2026-01-05T10:00:00Z"),
             ("octo", "[claude] Sent back: fix it", "2026-01-05T11:00:00Z"),
         ]);
-        assert_eq!(sent_back.row.detail.author, None);
+        assert_eq!(sent_back.row.detail.authors, [author]);
+
+        let gpt =
+            "[codex] Ready: alpha#11 at 11111111\nAuthor w4, family gpt, model gpt-6.1-terra.";
+        let claude = "[claude] Ready: alpha#11 at 11111111\nAuthor w10, family claude, model claude-opus-5-5.";
+        let latest_gpt =
+            "[codex] Ready: alpha#11 at 11111111\nAuthor w5, family gpt, model gpt-6.2-astra.";
+        let history = alpha11_with(&[
+            ("octo", gpt, "2026-01-05T11:00:00Z"),
+            ("octo", claude, "2026-01-05T12:00:00Z"),
+            ("octo", latest_gpt, "2026-01-05T13:00:00Z"),
+        ]);
+        assert_eq!(history.row.detail.authors.len(), 2);
+        assert_eq!(history.row.detail.authors[0].family, Family::Claude);
+        assert_eq!(history.row.detail.authors[1].seat.as_str(), "w5");
+        assert_eq!(history.row.detail.authors[1].model, "gpt-6.2-astra");
+        let table = Table {
+            rows: vec![history.row.clone()],
+            ..Table::default()
+        };
+        assert_eq!(Table::parse(&table.render()), table);
+
+        let mut current = Table {
+            rows: vec![alpha11_with(&[("octo", latest_gpt, "2026-01-05T13:00:00Z")]).row],
+            ..Table::default()
+        };
+        current.carry_author_history(&table.rows);
+        assert_eq!(current.rows[0].detail.authors, history.row.detail.authors);
+        current.rows[0].head = "3".repeat(40);
+        current.rows[0].detail.authors.clear();
+        current.carry_author_history(&table.rows);
+        assert!(current.rows[0].detail.authors.is_empty());
     }
 
     #[test]

@@ -6,8 +6,8 @@
 //! - it targets `main`, is open, is not a draft, and has no conflict or blocking review thread;
 //! - for hgl-ai, the tier label meets the minimum at the head being landed;
 //! - unless exempt, it has a clean review receipt (PROTO-19) from a model family none of the
-//!   task's authors used (ROLE-11), read from the hub. Author families combine the per-PR
-//!   Ready record (`HGL_STATE/prs`) with the implementor trees (`HGL_TREES`); the PR record
+//!   task's authors used (ROLE-11), read from the hub. Author families combine every per-PR
+//!   Ready family (`HGL_STATE/prs`) with the implementor trees (`HGL_TREES`); the PR history
 //!   remains when its tree moves to another PR. It can keep its parent's receipt if updating
 //!   from main only brings in unrelated paths. For hgl-ai, Git verifies receipt carry through
 //!   merges from main, including documentation-only conflict resolutions;
@@ -1341,20 +1341,23 @@ fn carry_verdicts(f: &Facts) -> BTreeMap<&str, Verdict> {
     verdicts
 }
 
-/// The family recorded by the standing Ready at this exact pull request head.
-fn recorded_author(text: &str, repo: &str, number: u64, head: &str) -> Option<Family> {
+/// Every family recorded by a Ready at this exact pull request head.
+fn recorded_authors(text: &str, repo: &str, number: u64, head: &str) -> Vec<Family> {
     crate::table::Table::parse(text)
         .rows
         .into_iter()
-        .find(|row| {
-            row.repo == repo && row.number == number && row.head.eq_ignore_ascii_case(head)
-        })?
-        .detail
-        .author
-        .map(|author| author.family)
+        .find(|row| row.repo == repo && row.number == number && row.head.eq_ignore_ascii_case(head))
+        .map(|row| {
+            row.detail
+                .authors
+                .into_iter()
+                .map(|author| author.family)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
-/// Combine the per-PR Ready family with every known task family. The Ready record remains
+/// Combine every per-PR Ready family with every known task family. The Ready history remains
 /// authoritative for this PR when another PR of the issue owns the tree's branch now.
 async fn pr_author_families(
     bus: &Bus,
@@ -1363,18 +1366,15 @@ async fn pr_author_families(
     closes: Option<u64>,
 ) -> Result<Vec<Family>> {
     let recorded = match bus.state_get(state::KEY_PRS).await? {
-        Some(entry) => recorded_author(&entry.value, repo, pr.number, &pr.head),
-        None => None,
+        Some(entry) => recorded_authors(&entry.value, repo, pr.number, &pr.head),
+        None => Vec::new(),
     };
     let trees = bus.trees().await?;
     let issue = closes.unwrap_or_else(|| state::pr_task(&trees, repo, &pr.branch, pr.number));
     let mut authors = state::author_families(&trees, repo, issue);
-    if let Some(family) = recorded
-        && !authors.contains(&family)
-    {
-        authors.push(family);
-        authors.sort();
-    }
+    authors.extend(recorded);
+    authors.sort();
+    authors.dedup();
     Ok(authors)
 }
 
@@ -2811,16 +2811,19 @@ mod tests {
     }
 
     #[test]
-    fn ready_author_is_scoped_to_repo_pr_and_head() {
+    fn ready_authors_are_scoped_to_repo_pr_and_head() {
         let other = "2".repeat(40);
         let text = format!(
-            "alpha\t7\t{HEAD}\topen\tclean\t0\tpass\tnow\n# author\talpha\t7\tw4\tcodex\tgpt\tgpt-6.2-astra\nalpha\t8\t{other}\topen\tclean\t0\tpass\tnow\n# author\talpha\t8\tw8\tkimi\tkimi\tkimi-code/k3.1-pro\n"
+            "alpha\t7\t{HEAD}\topen\tclean\t0\tpass\tnow\n# author\talpha\t7\tw4\tcodex\tgpt\tgpt-6.2-astra\n# author\talpha\t7\tw10\tclaude\tclaude\tclaude-opus-5-5\nalpha\t8\t{other}\topen\tclean\t0\tpass\tnow\n# author\talpha\t8\tw8\tkimi\tkimi\tkimi-code/k3.1-pro\n"
         );
-        assert_eq!(recorded_author(&text, REPO, 7, HEAD), Some(Family::Gpt));
-        assert_eq!(recorded_author(&text, REPO, 8, &other), Some(Family::Kimi));
-        assert_eq!(recorded_author(&text, REPO, 7, &other), None);
-        assert_eq!(recorded_author(&text, "beta", 7, HEAD), None);
-        assert_eq!(recorded_author(&text, REPO, 9, HEAD), None);
+        assert_eq!(
+            recorded_authors(&text, REPO, 7, HEAD),
+            [Family::Claude, Family::Gpt]
+        );
+        assert_eq!(recorded_authors(&text, REPO, 8, &other), [Family::Kimi]);
+        assert!(recorded_authors(&text, REPO, 7, &other).is_empty());
+        assert!(recorded_authors(&text, "beta", 7, HEAD).is_empty());
+        assert!(recorded_authors(&text, REPO, 9, HEAD).is_empty());
     }
 
     #[test]
