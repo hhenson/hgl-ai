@@ -122,6 +122,225 @@ async fn train_step_admits_listed_ready_before_unlisted_and_skips_nonready() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn coordinator_admits_unlisted_ready_on_next_page_after_clean_receipt() {
+    use serde_json::json;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let mut s = settings();
+    s.repos = vec!["demo".into()];
+    let rules = s.gates.entry("demo".into()).or_default();
+    rules.review_receipt = true;
+    rules.train = true;
+    rules.verdicts = vec![r.name.into()];
+    let branch = "codex/980-format-patterns";
+    let node = json!({"number":7,"headRefOid":r.head,"headRefName":branch,"baseRefName":"main",
+        "late":{"nodes":[{"author":{"login":"octo"},"body":format!("[codex] Ready: demo#7 at {}",r.head),"createdAt":"2026-11-29T00:00:00Z"}]}});
+    let page = |nodes, more| {
+        json!({"data":{"rateLimit":{"remaining":4900},
+        "r0":{"pullRequests":{"nodes":nodes,"pageInfo":{"hasNextPage":more,"endCursor":"page2"}}}}})
+        .to_string()
+    };
+    let pr = json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,
+        "mergeable_state":"clean","head":{"sha":r.head,"ref":branch},"base":{"ref":"main"},"draft":false});
+    let gh = FakeGh::default()
+        .on("endCursor=page2", &page(json!([node]), false))
+        .on(
+            "pullRequest(number:",
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+        )
+        .on("api graphql", &page(json!([]), true))
+        .on("pulls/7", &pr.to_string())
+        .on(
+            "git/ref/heads/main",
+            &json!({"object":{"sha":r.m1}}).to_string(),
+        )
+        .on("compare/", r#"{"ahead_by":0}"#)
+        .on("/check-runs?", r#"{"check_runs":[]}"#)
+        .on("/status?", r#"{"statuses":[]}"#);
+    let gh = auto_land_fixture(gh, &s.full("demo"), &r.m1);
+    let origin = r.seed.parent().unwrap().join("origin.git");
+    let pass = async || {
+        train::step_coordinator(
+            &gh,
+            &s,
+            &r.b,
+            "demo",
+            origin.to_str().unwrap(),
+            Some(&controller_builds()),
+        )
+        .await
+        .unwrap()
+    };
+    register_pr_author(&r.b, "demo").await;
+    assert!(pass().await.lines.is_empty());
+    super::landing::clean_gate_receipt(&r.b, &s, "demo", &r.head, &r.m1).await;
+    assert!(
+        train::preferred_order(&r.b, "demo")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(pass().await.lines, ["#7: entered train"]);
+    assert_eq!(
+        train::read(&r.b, "demo").await.unwrap().train.cars[0].head,
+        r.head
+    );
+    // A PR-side departure requires a newer Ready even with the same clean receipt.
+    let key = r.key(&r.head, &r.m1).await;
+    let verdict = |word: &str, rev| {
+        format!(
+            "{} {} {word} 20261129-120000-aaaaab parked r{rev}",
+            r.head, r.m1
+        )
+    };
+    let rev = r.rev().await;
+    r.b.verdict_put(&key, &verdict("fail", rev)).await.unwrap();
+    let train_rev = r.b.state_get("train.demo").await.unwrap().unwrap().revision;
+    let posted = json!([{"user":{"login":"octo"}, "body":format!("[{}] Train: demo#7 at {} gate blocked (train revision {train_rev})",s.controller_runtime, r.head)}]);
+    let gh = gh
+        .once("issues/7/comments?", "[]")
+        .on("issues/7/comments?", &posted.to_string())
+        .on("-X POST", "{}");
+    let pass = async || {
+        train::step_coordinator(&gh, &s, &r.b, "demo", origin.to_str().unwrap(), None)
+            .await
+            .unwrap()
+    };
+    assert_eq!(pass().await.lines, ["#7: left after gate failure"]);
+    assert_eq!(
+        r.b.read_page(&[Seat::new("w1").unwrap()], 1, 100)
+            .await
+            .unwrap()
+            .0
+            .len(),
+        1,
+        "author alerted in the departure pass"
+    );
+    r.b.verdict_put(&key, &verdict("pass", rev)).await.unwrap();
+    assert!(pass().await.lines.is_empty());
+    assert!(pass().await.lines.is_empty());
+    assert_eq!(
+        train::status(&gh, &s, &r.b, "demo").await.unwrap(),
+        ["#7: waiting for a newer Ready (local build failed)"]
+    );
+    let (alerts, _) =
+        r.b.read_page(&[Seat::new("w1").unwrap()], 1, 100)
+            .await
+            .unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].note.issue, 980);
+    assert!(alerts[0].note.body.contains("local build failed"));
+    assert!(alerts[0].note.body.contains("new Ready"));
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn departed_follower_alerts_once_and_reuses_ready_when_predecessor_lands() {
+    use serde_json::json;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let mut s = without_receipts(settings(), &["demo"]);
+    s.repos = vec!["demo".into()];
+    s.clone_url = r
+        .seed
+        .parent()
+        .unwrap()
+        .join("origin.git")
+        .display()
+        .to_string();
+    let rules = s.gates.get_mut("demo").unwrap();
+    rules.train = true;
+    rules.verdicts = vec![r.name.into()];
+    register_pr_author(&r.b, "demo").await;
+    let branch = "codex/980-format-patterns";
+    let own = commit_on(&r.seed, branch, &r.m1, "follower.txt", "own");
+    git(&r.seed, &["merge", "--no-edit", &r.head]);
+    git(&r.seed, &["push", "origin", branch]);
+    let merged = git(&r.seed, &["rev-parse", "HEAD"]);
+    let t1 = "2026-11-29T00:00:00Z";
+    let departure = json!({"cars":[],"left":[{"pr":7,"at":"20261129T010000Z",
+        "why":"local build did not run","infrastructure":{"head":merged,"ready_at":t1},
+        "contaminated_head":merged,"contaminated_ahead":[r.head]}]});
+    r.b.state_put("train.demo", &departure.to_string())
+        .await
+        .unwrap();
+    let pr = json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,
+        "mergeable_state":"clean","head":{"sha":merged,"ref":branch},"base":{"ref":"main"},"draft":false});
+    let batch = |main: &str| {
+        json!({"data":{"rateLimit":{"remaining":4900},"r0":{
+        "main":{"target":{"oid":main}}, "pullRequests":{"nodes":[{"number":7,"headRefOid":merged,"headRefName":branch,"baseRefName":"main",
+        "late":{"nodes":[{"createdAt":t1,"author":{"login":"octo"},"body":format!("[codex] Ready: demo#7 at {own}")},
+            {"createdAt":"2026-11-29T00:01:00Z","author":{"login":"octo"},"body":format!("[codex] Approved at {own}")}]}}]}}}})
+    };
+    let github = |main: &str| {
+        auto_land_fixture(
+            FakeGh::default()
+                .on(
+                    "pullRequest(number:",
+                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+                )
+                .on("api graphql", &batch(main).to_string())
+                .on("pulls/7", &pr.to_string())
+                .on(
+                    "git/ref/heads/main",
+                    &json!({"object":{"sha":main}}).to_string(),
+                )
+                .on(
+                    "issues/7/comments?",
+                    &fixture("comments-clean.json").replace(HEAD, &merged),
+                )
+                .on("compare/", r#"{"ahead_by":0}"#)
+                .on("/check-runs?", r#"{"check_runs":[]}"#)
+                .on("/status?", r#"{"statuses":[]}"#),
+            &s.full("demo"),
+            main,
+        )
+    };
+    let pass = async |gh: &FakeGh| {
+        train::step_coordinator(gh, &s, &r.b, "demo", &s.clone_url, None)
+            .await
+            .unwrap_or_else(|e| panic!("{e}: {:?}", gh.calls().last()))
+    };
+    let before = github(&r.m1);
+    for _ in 0..2 {
+        assert!(pass(&before).await.lines.is_empty());
+    }
+    let status = train::status(&before, &s, &r.b, "demo").await.unwrap();
+    assert!(
+        status[0].contains(&format!("waiting for predecessor {}", r.head)),
+        "{status:?}"
+    );
+    let notes =
+        r.b.read_page(&[Seat::new("w1").unwrap()], 1, 100)
+            .await
+            .unwrap()
+            .0;
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].note.body.contains(&r.head));
+    assert!(notes[0].note.body.contains("new Ready"));
+    let (infos, _, _) = crate::coord::round(&before, &s).await.unwrap();
+    let lines = crate::pipeline::lines(&r.b, &s, &infos, &batch(&r.m1), "")
+        .await
+        .unwrap();
+    assert!(
+        lines.contains("checking readmission history") && lines.contains(&r.head),
+        "{lines}"
+    );
+    let landed = github(&r.head);
+    assert!(
+        train::status(&landed, &s, &r.b, "demo").await.unwrap()[0]
+            .contains("waiting for admission")
+    );
+    assert_eq!(pass(&landed).await.lines, ["#7: entered train"]);
+    let train = train::read(&r.b, "demo").await.unwrap().train;
+    assert!(train.left.is_empty());
+    assert_eq!(train.cars[0].head, merged);
+}
+
 pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
     let builder = BuilderRecord {
         power: Default::default(),
@@ -535,17 +754,18 @@ async fn train_removes_car_with_stored_not_run_after_restart() {
     let mut posted: Vec<Value> = serde_json::from_str(&reviewed).unwrap();
     posted.push(json!({
         "user":{"login":"octo"},
-        "body":format!("[{}] Train: demo#7 at {} gate blocked\n", s.controller_runtime, r.head)
+        "body":format!("[{}] Train: demo#7 at {} gate blocked (train revision {})\n", s.controller_runtime, r.head, r.b.state_get("train.demo").await.unwrap().unwrap().revision)
     }));
+    let node = json!({"number":7, "headRefOid":r.head, "headRefName":"feature", "baseRefName":"main",
+        "late":{"nodes":[{"author":{"login":"octo"}, "body":format!("[codex] Ready: demo#7 at {}", r.head), "createdAt":"2026-11-29T00:00:00Z"}]}});
+    let batch =
+        json!({"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"nodes":[node]}}}});
     let mut gh = FakeGh::default()
         .on(
             "pullRequest(number:",
             r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
         )
-        .on(
-            "api graphql",
-            r#"{"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"nodes":[]}}}}"#,
-        )
+        .on("api graphql", &batch.to_string())
         .on("pulls/7", &pr(7))
         .on("pulls/8", &pr(8))
         .on(
@@ -593,6 +813,41 @@ async fn train_removes_car_with_stored_not_run_after_restart() {
     let calls = gh.calls();
     assert_eq!(calls.iter().filter(|c| c.contains("-X POST")).count(), 1);
     assert!(!calls.iter().any(|c| c.contains("untrusted build error")));
+    assert_eq!(resumed.left[0].why, "local build did not run");
+    assert!(resumed.left[0].infrastructure.is_some());
+    let url = origin.to_str().unwrap();
+    train::drop_car(&gh, &s, &other, "demo", 8, url, false)
+        .await
+        .unwrap();
+    let pass = train::step(&gh, &s, &other, "demo", url, false, None)
+        .await
+        .unwrap();
+    assert!(pass.lines.is_empty(), "the infra block still holds");
+    r.b.verdict_put(
+        &r.key(&r.head, &r.m1).await,
+        &format!(
+            "{} {} pass 20261129-120000-aaaaab parked r{}",
+            r.head,
+            r.m1,
+            r.rev().await
+        ),
+    )
+    .await
+    .unwrap();
+    let restarted = bus(&r.h).await;
+    let pass = train::step(&gh, &s, &restarted, "demo", url, false, None)
+        .await
+        .unwrap();
+    assert_eq!(pass.lines, ["#7: entered train"]);
+    assert!(
+        !train::read(&restarted, "demo")
+            .await
+            .unwrap()
+            .train
+            .left
+            .iter()
+            .any(|l| l.pr == 7)
+    );
 }
 
 /// Build each Ready head onto its own proposed main, then rebuild admitted cars
@@ -2513,6 +2768,7 @@ async fn excluded_built_car_requires_fresh_ready_and_safe_history() {
     let url = remote.path().to_str().unwrap();
     git(&["clone", "-q", "--bare", ".", url]);
     let legacy = vec![train::Left {
+        infrastructure: None,
         pr: 7,
         why: "legacy".into(),
         at: "20261129T000000Z".into(),
@@ -2620,6 +2876,7 @@ async fn excluded_built_car_requires_fresh_ready_and_safe_history() {
             .unwrap()
     );
     let legacy_pruned = vec![train::Left {
+        infrastructure: None,
         restore_head: Some(ahead.clone()),
         contaminated_head: None,
         contaminated_ahead: vec![],
@@ -3391,7 +3648,9 @@ async fn asked_car_with_failed_gate_would_leave() {
     struct Failed;
     impl train::Inspect for Failed {
         async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
-            Ok(train::CarGate::Failed("failed".into()))
+            Ok(train::CarGate::Failed(
+                crate::gate::GateFailure::ChecksFailed,
+            ))
         }
     }
     let Some(h) = hub() else { return };
@@ -3442,7 +3701,7 @@ async fn failed_middle_car_comments_once_and_marks_followers_for_rebuild() {
     impl train::Inspect for Failed {
         async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
             Ok(train::CarGate::Failed(
-                "untrusted secret in a check log".into(),
+                crate::gate::GateFailure::ChecksFailed,
             ))
         }
     }
@@ -3453,20 +3712,6 @@ async fn failed_middle_car_comments_once_and_marks_followers_for_rebuild() {
     let main = "b".repeat(40);
     let pr=serde_json::json!({"number":2,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
-    let first = format!(
-        "[{}] Train: alpha#2 at {} gate blocked",
-        s.controller_runtime, head
-    );
-    let comment =
-        serde_json::json!([{"user":{"login":s.note_authors[0]},"body":format!("{first}\n")}])
-            .to_string();
-    let gh = FakeGh::default()
-        .on("-X POST", "{}")
-        .once("issues/2/comments?", "[]")
-        .on("issues/2/comments?", &comment)
-        .on("pulls/1", &pr.replace(r#""number":2"#, r#""number":1"#))
-        .on("pulls/2", &pr)
-        .on("git/ref/heads/main", &main_json);
     let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
         .await
         .unwrap();
@@ -3488,6 +3733,22 @@ async fn failed_middle_car_comments_once_and_marks_followers_for_rebuild() {
         });
     }
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    let first = format!(
+        "[{}] Train: alpha#2 at {} gate blocked (train revision {})",
+        s.controller_runtime,
+        head,
+        b.state_get("train.alpha").await.unwrap().unwrap().revision
+    );
+    let comment =
+        serde_json::json!([{"user":{"login":s.note_authors[0]},"body":format!("{first}\n")}])
+            .to_string();
+    let gh = FakeGh::default()
+        .on("-X POST", "{}")
+        .once("issues/2/comments?", "[]")
+        .on("issues/2/comments?", &comment)
+        .on("pulls/1", &pr.replace(r#""number":2"#, r#""number":1"#))
+        .on("pulls/2", &pr)
+        .on("git/ref/heads/main", &main_json);
     train::leave_failed(&gh, &s, &b, "alpha", &lock, &mut snap, 1, &Failed)
         .await
         .unwrap();
@@ -3540,7 +3801,9 @@ async fn failed_car_removal_resumes_after_comment() {
     struct Failed;
     impl train::Inspect for Failed {
         async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
-            Ok(train::CarGate::Failed(String::new()))
+            Ok(train::CarGate::Failed(
+                crate::gate::GateFailure::ChecksFailed,
+            ))
         }
     }
     let pr=serde_json::json!({"number":2,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
@@ -3743,7 +4006,9 @@ async fn failed_car_finishes_removal_if_gate_changes_after_comment() {
     impl train::Inspect for Changes {
         async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
             if self.0.fetch_add(1, Ordering::SeqCst) < 2 {
-                Ok(train::CarGate::Failed("blocked".into()))
+                Ok(train::CarGate::Failed(
+                    crate::gate::GateFailure::ChecksFailed,
+                ))
             } else {
                 Ok(train::CarGate::Ready)
             }
@@ -3756,20 +4021,6 @@ async fn failed_car_finishes_removal_if_gate_changes_after_comment() {
     let main = "b".repeat(40);
     let pr=serde_json::json!({"number":2,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":"car"},"base":{"ref":"main"},"draft":false}).to_string();
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
-    let first = format!(
-        "[{}] Train: alpha#2 at {} gate blocked",
-        s.controller_runtime, head
-    );
-    let comment =
-        serde_json::json!([{"user":{"login":s.note_authors[0]},"body":format!("{first}\n")}])
-            .to_string();
-    let gh = FakeGh::default()
-        .on("-X POST", "{}")
-        .once("issues/2/comments?", "[]")
-        .on("issues/2/comments?", &comment)
-        .on("pulls/1", &pr.replace(r#""number":2"#, r#""number":1"#))
-        .on("pulls/2", &pr)
-        .on("git/ref/heads/main", &main_json);
     let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
         .await
         .unwrap();
@@ -3791,6 +4042,22 @@ async fn failed_car_finishes_removal_if_gate_changes_after_comment() {
         });
     }
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    let first = format!(
+        "[{}] Train: alpha#2 at {} gate blocked (train revision {})",
+        s.controller_runtime,
+        head,
+        b.state_get("train.alpha").await.unwrap().unwrap().revision
+    );
+    let comment =
+        serde_json::json!([{"user":{"login":s.note_authors[0]},"body":format!("{first}\n")}])
+            .to_string();
+    let gh = FakeGh::default()
+        .on("-X POST", "{}")
+        .once("issues/2/comments?", "[]")
+        .on("issues/2/comments?", &comment)
+        .on("pulls/1", &pr.replace(r#""number":2"#, r#""number":1"#))
+        .on("pulls/2", &pr)
+        .on("git/ref/heads/main", &main_json);
     assert!(
         train::leave_failed(
             &gh,
@@ -4319,7 +4586,9 @@ async fn changed_gate_refuses_merge_before_post() {
             if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
                 Ok(train::CarGate::Ready)
             } else {
-                Ok(train::CarGate::Failed("changed".into()))
+                Ok(train::CarGate::Failed(
+                    crate::gate::GateFailure::ChecksFailed,
+                ))
             }
         }
     }
@@ -4530,6 +4799,8 @@ async fn author_merge_keeps_position_only_after_new_ready() {
         ready_families: Vec::new(),
         ready_at: None,
         ready_cleared: None,
+        carried_ready_at: None,
+        comment_gap: false,
         url: String::new(),
         review_url: None,
     };

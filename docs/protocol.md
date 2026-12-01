@@ -499,8 +499,8 @@ empty author set or malformed ledger blocks; neither merge nor close deletes led
 Builders write verdicts to both buckets until cutover. Gate readers prefer a final `HGL_VERDICTS` verdict, then a final legacy verdict; otherwise they use the newest matching non-final copy by the hub's write time. Only builder users may write either copy.
 
 `# car <JSON>` is one pull request scheduled to land, for the console's page: per
-repository with a train, the cars in order, then the open pull requests of
-`train.order.<repo>` not entered. Fields: `repo`, `pr`, `position`, `car`,
+repository with a train, the cars in order, then open PRs in preferred and Ready order,
+then open departures waiting for a Ready. Fields: `repo`, `pr`, `position`, `car`,
 `head`, `base`, `tier`, `author`, `state`, `why`, `receipt`, `bot`, `builds`
 (`platform`, `state`, `builder`, `job`), `since` (this state at this head),
 `ready`, `gate`; absent ones are unknown. The coordinator writes the lines in

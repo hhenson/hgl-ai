@@ -56,7 +56,48 @@ async fn read_batch(gh: &impl Gh, s: &Settings) -> Result<Value> {
     }
     let vars: Vec<(&str, String)> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     let mut pages = exec::graphql(gh, &q, &vars, false).await?;
-    Ok(pages.remove(0))
+    let mut batch = pages.remove(0);
+    for (i, repo) in s.repos.iter().enumerate() {
+        if !s.train_allowed(repo) {
+            continue;
+        }
+        let path = format!("/data/r{i}/pullRequests");
+        let Some(prs) = batch.pointer(&path) else {
+            continue;
+        };
+        if prs
+            .pointer("/pageInfo/hasNextPage")
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            continue;
+        }
+        let cursor = prs
+            .pointer("/pageInfo/endCursor")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::Invalid("missing open PR page cursor".into()))?;
+        let vars = [
+            ("owner", s.owner.clone()),
+            ("r0", repo.clone()),
+            ("endCursor", cursor.into()),
+        ];
+        let pages = exec::graphql(gh, &table::batch_query(1), &vars, true).await?;
+        for page in pages {
+            let next = page
+                .pointer("/data/r0/pullRequests/nodes")
+                .and_then(Value::as_array)
+                .ok_or_else(|| Error::Invalid("missing open PR page".into()))?;
+            let nodes = batch
+                .pointer_mut(&path)
+                .and_then(|prs| prs["nodes"].as_array_mut())
+                .ok_or_else(|| Error::Invalid("missing open PR list".into()))?;
+            nodes.extend_from_slice(next);
+            batch["data"][format!("r{i}")]["pullRequests"]["pageInfo"] =
+                page["data"]["r0"]["pullRequests"]["pageInfo"].clone();
+            batch["data"]["rateLimit"] = page["data"]["rateLimit"].clone();
+        }
+    }
+    Ok(batch)
 }
 
 fn parse_batch(s: &Settings, batch: &Value) -> Result<(Vec<PrInfo>, RateLimit, Vec<String>)> {
@@ -632,6 +673,29 @@ mod tests {
             .on("query Backlog", &fixture("backlog-batch.json"))
             .on("query Intake", &empty_intake(3).to_string())
             .on("graphql", prs)
+    }
+
+    #[tokio::test]
+    async fn batched_train_pages_keep_the_final_cursor_and_all_nodes() {
+        use serde_json::json;
+        let mut s = three();
+        s.gates.entry("alpha".into()).or_default().train = true;
+        let page = |number, more, cursor| {
+            json!({"data":{"rateLimit":{"remaining":1000},"r0":{
+                "pullRequests":{"nodes":[{"number":number}], "pageInfo":{"hasNextPage":more,"endCursor":cursor}}
+            }}})
+        };
+        let gh = FakeGh::default()
+            .on("endCursor=second", &page(2, false, "end").to_string())
+            .on("api graphql", &page(1, true, "second").to_string());
+        let batch = read_batch(&gh, &s).await.unwrap();
+        let prs = &batch["data"]["r0"]["pullRequests"];
+        assert_eq!(prs["nodes"], json!([{"number":1},{"number":2}]));
+        assert_eq!(
+            prs["pageInfo"],
+            json!({"hasNextPage":false,"endCursor":"end"})
+        );
+        assert_eq!(gh.calls().len(), 2);
     }
 
     #[tokio::test]

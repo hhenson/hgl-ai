@@ -403,7 +403,13 @@ async fn split_pr_landing_tier_uses_registered_task_and_closes() {
     assert!(gh.calls().iter().all(|call| !call.contains("issues/980")));
 }
 
-async fn clean_gate_receipt(bus: &Bus, s: &crate::Settings, repo: &str, head: &str, main: &str) {
+pub(super) async fn clean_gate_receipt(
+    bus: &Bus,
+    s: &crate::Settings,
+    repo: &str,
+    head: &str,
+    main: &str,
+) {
     register_pr_author(bus, repo).await;
     crate::authors::record(bus, repo, 980, [980], [hgl_ai_proto::Family::Gpt])
         .await

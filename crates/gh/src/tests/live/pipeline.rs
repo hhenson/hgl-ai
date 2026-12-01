@@ -42,6 +42,8 @@ fn info(number: u64, head: &str, ready: bool) -> PrInfo {
         ready_families: Vec::new(),
         ready_at: ready.then(|| "2026-12-01T00:00:00Z".into()),
         ready_cleared: None,
+        carried_ready_at: None,
+        comment_gap: false,
         url: String::new(),
         review_url: None,
     }
@@ -217,6 +219,47 @@ async fn the_pipeline_lists_cars_then_waiting_pull_requests_and_survives_a_resta
 }
 
 #[tokio::test]
+async fn unlisted_departures_await_ready_with_the_reason_after_the_ready_queue() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = pipeline_settings();
+    scene(&b, &s).await;
+    let mut train = crate::train::read(&b, "alpha").await.unwrap().train;
+    train.left.push(
+        serde_json::from_value(
+            json!({"pr":10, "why":"local build failed", "at":"20261201T010000Z"}),
+        )
+        .unwrap(),
+    );
+    b.state_put("train.alpha", &serde_json::to_string(&train).unwrap())
+        .await
+        .unwrap();
+    let mut infos = infos(HEAD);
+    infos.extend([
+        info(10, HEAD, true),
+        info(11, HEAD, true),
+        info(12, HEAD, true),
+    ]);
+    infos.last_mut().unwrap().ready_at = Some("20261130T220000Z".into());
+    publish(&b, &s, &infos, &batch(8)).await;
+    let shown = cars(&table(&b).await);
+    assert_eq!(
+        shown
+            .iter()
+            .map(|row| row["pr"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [7, 8, 9, 12, 11, 10]
+    );
+    assert_eq!(shown[5]["state"], "waiting for Ready");
+    assert!(
+        shown[5]["why"]
+            .as_str()
+            .unwrap()
+            .contains("local build failed")
+    );
+}
+
+#[tokio::test]
 async fn a_push_or_a_moved_main_voids_the_gate_result_receipt_and_verdict() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
@@ -371,7 +414,7 @@ async fn the_coordinator_writes_the_pipeline_with_its_table_before_the_train_pas
         .unwrap();
     let pr = infos
         .iter()
-        .find(|i| i.row.repo == "alpha")
+        .find(|i| i.row.repo == "alpha" && i.ready_at.is_none() && !i.row.draft)
         .unwrap()
         .row
         .number;
@@ -395,20 +438,26 @@ async fn the_coordinator_writes_the_pipeline_with_its_table_before_the_train_pas
     coord::run_with_hook(&gh, &s, Some(&b), &opts, &mut Vec::new(), &(), || async {
         let shown = table(&b).await;
         during.lock().unwrap().push(shown);
-        // The pass lands the pull request: nothing rewrites the table from the old read.
+        // Removing the override in the pass leaves the already published table intact.
         b.state_put("train.order.alpha", " ").await.unwrap();
     })
     .await
     .unwrap();
     let during = during.into_inner().unwrap().remove(0);
-    assert_eq!(cars(&during).len(), 1, "{during}");
+    assert_eq!(cars(&during).len(), 2, "{during}");
     assert_eq!(cars(&during)[0]["pr"], pr);
     assert_eq!(table(&b).await, during);
     // The next round's table has what the pass left.
     coord::run(&gh, &s, Some(&b), &opts, &mut Vec::new())
         .await
         .unwrap();
-    assert!(cars(&table(&b).await).is_empty());
+    assert_eq!(
+        cars(&table(&b).await)
+            .iter()
+            .map(|c| c["pr"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [11]
+    );
 }
 
 /// The state `observe` gives one verdict, after the hub is given an intent, a value and a
