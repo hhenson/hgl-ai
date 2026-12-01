@@ -98,6 +98,37 @@ mod tests {
     }
 
     #[test]
+    fn every_runtime_gets_both_proto19_templates() {
+        use hgl_ai_proto::{BatchReviewReceipt, ReviewReceipt, check_head};
+
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::Linux);
+        for &runtime in Runtime::ALL {
+            install(&f, runtime).unwrap();
+            let skill = std::fs::read_to_string(skill_path(&f.env, runtime)).unwrap();
+            let reviewer = skill.split_once("**Reviewer.**").unwrap().1;
+            let mut templates = reviewer
+                .split("```json\n")
+                .skip(1)
+                .map(|block| block.split_once("\n```").unwrap().0);
+            let review: ReviewReceipt = serde_json::from_str(templates.next().unwrap()).unwrap();
+            check_head(&review.head).unwrap();
+            check_head(&review.main).unwrap();
+            let batch: BatchReviewReceipt =
+                serde_json::from_str(templates.next().unwrap()).unwrap();
+            check_head(&batch.tip).unwrap();
+            check_head(&batch.main).unwrap();
+            check_head(&batch.members[0].head).unwrap();
+            let family = hgl_ai_config::native_family(runtime);
+            assert!(reviewer.lines().any(|line| {
+                line.to_ascii_lowercase()
+                    .starts_with(&format!("| {runtime} | `{family}` | "))
+            }));
+            assert!(reviewer.contains("--body-file \"$HGL_AI_TASK_DIR/receipt.json\""));
+        }
+    }
+
+    #[test]
     fn paths_per_cli() {
         let d = tempfile::tempdir().unwrap();
         let f = Fake::new(d.path(), Os::Linux);

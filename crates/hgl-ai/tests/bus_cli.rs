@@ -302,6 +302,65 @@ fn init_retires_the_viewers_tree_consumers() {
 }
 
 #[test]
+#[cfg(feature = "integration-tests")]
+fn note_send_requires_proto19_review_receipts() {
+    let Some(hub) = Hub::start("review-receipts") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let body = include_str!("../../gh/tests/fixtures/receipt.json");
+    let mut review: serde_json::Value = serde_json::from_str(body).unwrap();
+    let head = review["head"].as_str().unwrap().to_owned();
+    let send = |to: &str, issue: &str, head: &str, body: &str| {
+        hub.run(&[
+            "note", "send", "--from", "r1", "--to", to, "--kind", "receipt", "--repo", "alpha",
+            "--issue", issue, "--head", head, "--body", body,
+        ])
+    };
+    for bad in [
+        "[kimi] Receipt: alpha#7 clean".to_owned(),
+        r#"{"repo":"alpha","pr":7"#.to_owned(),
+        r#"{"repo":"alpha","pr":7}"#.to_owned(),
+        body.replace("clean", "maybe"),
+    ] {
+        for to in ["controller", "coord", "w1"] {
+            let result = send(to, "7", &head, &bad);
+            assert_eq!(result.status.code(), Some(1));
+            assert!(err(&result).contains("PROTO-19 JSON"), "{}", err(&result));
+        }
+    }
+
+    review["main"] = "short".into();
+    let result = send("controller", "7", &head, &review.to_string());
+    assert_eq!(result.status.code(), Some(1));
+    assert!(err(&result).contains("mismatched task, reviewer, head, main or model"));
+    assert_eq!(ok(&send("controller", "7", &head, body)), "seq 1\n");
+    assert_eq!(
+        ok(&send(
+            "controller",
+            "7",
+            &head,
+            &format!("```json\n{body}```")
+        )),
+        "seq 2\n"
+    );
+
+    let tip = "b".repeat(40);
+    let batch = serde_json::json!({
+        "repo": "alpha", "batch": 12, "main": "a".repeat(40), "tip": tip,
+        "reviewer": "r1", "family": "kimi", "model": "kimi-test",
+        "members": [{"pr": 7, "head": head, "verdict": "clean", "evidence": "Tests passed"}]
+    });
+    assert_eq!(
+        ok(&send("controller", "8", &tip, &batch.to_string())),
+        "seq 3\n"
+    );
+    let result = send("controller", "7", &tip, &batch.to_string());
+    assert_eq!(result.status.code(), Some(1));
+    assert!(err(&result).contains("batch review receipt has invalid or mismatched"));
+}
+
+#[test]
 fn notes_send_wait_peek() {
     let Some(hub) = Hub::start("notes") else {
         return;

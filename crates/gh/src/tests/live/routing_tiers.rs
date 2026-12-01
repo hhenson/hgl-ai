@@ -109,6 +109,97 @@ fn ready(s: &crate::Settings, author: &Seat, head: &str) -> Note {
 }
 
 #[tokio::test]
+async fn malformed_receipts_alert_controller_and_reviewer_once() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let reviewer = Seat::new("r1").unwrap();
+    let receipt = |sender: Seat, recipient: Seat, body: &str| {
+        let mut n = Note::new(sender, recipient, Kind::Receipt, body);
+        n.repo = Some("alpha".into());
+        n.issue = 7;
+        n.head = Some(HEAD.into());
+        n
+    };
+    let first = b
+        .send(&receipt(
+            reviewer.clone(),
+            s.coord_seat.clone(),
+            "[kimi] Receipt: alpha#7 clean (raw body)",
+        ))
+        .await
+        .unwrap()
+        .seq;
+    let second = b
+        .send(&receipt(
+            reviewer.clone(),
+            s.controller.clone(),
+            r#"{"repo":"alpha","pr":7}"#,
+        ))
+        .await
+        .unwrap()
+        .seq;
+    for (sender, body) in [
+        ("r1", fixture("receipt.json")),
+        (
+            "desk",
+            "[desk] Sets: alpha#7 at 1f461fa7 on main 0a0a0a0a, exit 0: report".into(),
+        ),
+        ("builder-linux", r#"{"id":"build-1"}"#.into()),
+    ] {
+        b.send(&receipt(
+            Seat::new(sender).unwrap(),
+            s.controller.clone(),
+            &body,
+        ))
+        .await
+        .unwrap();
+    }
+    let gh = FakeGh::default();
+    crate::routing::round(&gh, &s, &b, &[]).await.unwrap();
+
+    // Replay a persisted rejection after its messages were published.
+    b.state_put(
+        "coord.routing",
+        &json!({
+            "after": second - 1,
+            "digest": [],
+            "outbox": {
+                "seq": second,
+                "action": {"RejectReceipt": {"to": reviewer, "diagnostic": "PROTO-19 JSON"}},
+                "line": null
+            }
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    crate::routing::round(&gh, &s, &b, &[]).await.unwrap();
+
+    let notes = b
+        .read_notes(&[reviewer.clone(), s.controller], first, 20, Duration::ZERO)
+        .await
+        .unwrap();
+    let alerts: Vec<_> = notes.iter().filter(|n| n.note.kind == Kind::Note).collect();
+    assert_eq!(alerts.len(), 4);
+    for seq in [first, second] {
+        let matching: Vec<_> = alerts
+            .iter()
+            .filter(|n| n.note.body.contains(&format!("sequence {seq}.")))
+            .collect();
+        assert_eq!(matching.len(), 2);
+        assert_ne!(matching[0].note.recipient, matching[1].note.recipient);
+        for n in matching {
+            assert_eq!(n.note.sender, s.coord_seat);
+            assert!(n.note.body.contains("Review receipt from r1 rejected"));
+            assert!(n.note.body.contains("PROTO-19 JSON"));
+            assert!(!n.note.body.contains("raw body"));
+        }
+    }
+    assert!(gh.calls().is_empty());
+}
+
+#[tokio::test]
 async fn tier_change_retargets_and_unsent_outbox_replans() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;

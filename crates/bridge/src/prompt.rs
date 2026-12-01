@@ -193,7 +193,10 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
         }
         Role::Reviewer => s.push_str(
             "Post each receipt's findings as a PR review comment at the exact head \
-             and send the receipt note. For a focused re-review (hgl-ai#118), check \
+             and send the receipt note. Put only the PROTO-19 JSON object from the \
+             skill's Reviewer section in the body file. Use the seat, family and model above. \
+             If note send rejects the receipt, correct the body and resend it. \
+             For a focused re-review (hgl-ai#118), check \
              the findings and the diff since the last reviewed head.\n",
         ),
         _ => {}
@@ -565,6 +568,12 @@ mod tests {
         assert!(p.contains("Skip `@codex review` from the fleet account"));
         assert!(!p.contains("Run local builds in the foreground"));
         assert!(!p.contains("PC-10 Restart:"));
+        for &runtime in Runtime::ALL {
+            c.runtime = runtime;
+            let prompt = build(&c, &[(1, 1, &n)]);
+            assert!(prompt.contains("Put only the PROTO-19 JSON object"));
+            assert!(prompt.contains("correct the body and resend it"));
+        }
     }
 
     #[test]
