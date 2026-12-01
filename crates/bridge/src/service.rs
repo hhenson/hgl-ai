@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use hgl_ai_proto::{BridgeInstance, HostRecord, Kind, Note, Seat, SeatRecord, TaskKey};
+use hgl_ai_tree::clean::Clean;
 use hgl_ai_tree::stale::{self, human_age, human_bytes};
 use hgl_ai_tree::{IsClosed, Removed};
 use tokio::sync::watch;
@@ -13,6 +14,7 @@ use tokio::sync::watch;
 use crate::bus::{BusApi, LeaseApi};
 use crate::disk::GB;
 use crate::disk_alert::{AlertState, DiskLevel};
+use crate::lock::FileLock;
 use crate::{Bridge, FETCH_STOP_TIMEOUT, Gate, RunState, down, lock};
 use hgl_ai_bus::power::{PowerEvent, Presence, ServiceRecord};
 
@@ -400,7 +402,8 @@ impl<B: BusApi> Bridge<B> {
 
     /// Measure the trees, refresh their records, and post the stale ones and disk use.
     pub(crate) async fn report(&self, stopped: Option<watch::Receiver<bool>>) {
-        let hold = self.bus.state_get("hold").await.ok().flatten();
+        let hold_read = self.bus.state_get("hold").await;
+        let hold = hold_read.as_ref().ok().cloned().flatten();
         let trees = self.trees.clone();
         let closed: Arc<dyn IsClosed + Send + Sync> = if hold.is_some() {
             Arc::new(stale::Unknown)
@@ -486,7 +489,117 @@ impl<B: BusApi> Bridge<B> {
                 );
             }
         }
+        if hold.is_some() {
+            body.push_str("Clean removal: not run during the hold.\n");
+        } else if hold_read.is_err() {
+            // Removal needs a known answer: no hold.
+            body.push_str("Clean removal: not run; the hold could not be read.\n");
+        } else {
+            self.remove_clean(&list, &mut body).await;
+        }
         self.tell(&self.host_seat(), Kind::Note, None, body).await;
+    }
+
+    /// The clean-only removal (hgl-ai#538, PROTO-25): each listed tree of a seat this bridge
+    /// serves, judged and removed under its turn lock, taken as it is
+    /// ([`FileLock::existing_turn`]) and held by the blocking jobs themselves until the
+    /// directory is gone; [`hgl_ai_tree::Trees::remove_if_clean`] decides. A directory whose
+    /// clean removal stopped (its record in place of `task.json`) is resumed through the same
+    /// gates ([`hgl_ai_tree::Trees::resume_clean`]). Only once the checkout is gone is the
+    /// tree deregistered, and only while the registry holds its record; then the directory
+    /// goes ([`hgl_ai_tree::Trees::finish_removal`]). Any lock or read failure keeps it.
+    pub(crate) async fn remove_clean(&self, list: &[hgl_ai_tree::LocalTree], body: &mut String) {
+        let served: Vec<Seat> = lock(&self.served).keys().cloned().collect();
+        let (mut removed, mut kept) = (Vec::new(), Vec::new());
+        for t in list.iter().filter(|t| served.contains(&t.record.seat)) {
+            let key = t.record.key();
+            let stopped = t.file.is_none();
+            if stopped
+                && std::fs::symlink_metadata(t.dir.join(hgl_ai_tree::clean::CLEANING_FILE)).is_err()
+            {
+                continue;
+            }
+            let guard = match FileLock::existing_turn(&t.dir.join(crate::lock::TURN_LOCK)) {
+                Ok(Some(g)) => g,
+                Ok(None) => continue,
+                Err(e) => {
+                    kept.push(format!("- {key}: turn lock: {e}"));
+                    continue;
+                }
+            };
+            let (trees, pr, dir, listed) = (
+                self.trees.clone(),
+                self.deps.pr.clone(),
+                t.dir.clone(),
+                t.file.clone(),
+            );
+            // The guard moves into the job: a cancelled report cannot release it while the
+            // removal runs.
+            let res = tokio::task::spawn_blocking(move || {
+                let r = match &listed {
+                    Some(l) => trees.remove_if_clean(&dir, l, pr.as_ref()),
+                    None => trees.resume_clean(&dir, pr.as_ref()),
+                };
+                (guard, r)
+            })
+            .await;
+            let (guard, rm, record) = match res {
+                Ok((g, Ok(Clean::Removed(rm, record)))) => (g, rm, record),
+                Ok((_, Ok(Clean::Kept(why)))) => {
+                    kept.push(format!("- {key}: {why}"));
+                    continue;
+                }
+                Ok((_, Err(e))) => {
+                    kept.push(format!("- {key}: {e}"));
+                    continue;
+                }
+                Err(e) => {
+                    kept.push(format!("- {key}: {e}"));
+                    continue;
+                }
+            };
+            // The record removed is this directory's own (its key the listed one).
+            let rec = self.trees.record(&t.dir, &record, 0);
+            if rec.key() != key {
+                kept.push(format!("- {key}: removed; its record names {}", rec.key()));
+                continue;
+            }
+            // Deregistered only while the registry holds this tree's record: a tree made
+            // anew at the key keeps its own. A failure leaves the record and the directory
+            // for the next pass.
+            let _reg = self.registry_lock(&key).await;
+            let _file_lock =
+                match crate::lock::FileLock::registry(self.trees.layout().root(), &key).await {
+                    Ok(held) => held,
+                    Err(e) => {
+                        kept.push(format!("- {key}: removed; locking its registry entry: {e}"));
+                        continue;
+                    }
+                };
+            if let Err(e) = self.bus.tree_del_of(&rec).await {
+                kept.push(format!("- {key}: removed; still registered: {e}"));
+                continue;
+            }
+            let (trees, dir) = (self.trees.clone(), t.dir.clone());
+            let res = tokio::task::spawn_blocking(move || {
+                let r = trees.finish_removal(&dir, &record);
+                drop(guard);
+                r
+            })
+            .await;
+            match res {
+                Ok(Ok(None)) => removed.push(format!("- {key} ({})", human_bytes(rm.freed_bytes))),
+                Ok(Ok(Some(why))) => kept.push(format!("- {key}: removed; {why}")),
+                Ok(Err(e)) => kept.push(format!("- {key}: finishing the removal: {e}")),
+                Err(e) => kept.push(format!("- {key}: finishing the removal: {e}")),
+            }
+        }
+        if !removed.is_empty() {
+            let _ = writeln!(body, "Removed, merged and clean:\n{}", removed.join("\n"));
+        }
+        if !kept.is_empty() {
+            let _ = writeln!(body, "Kept:\n{}", kept.join("\n"));
+        }
     }
 }
 
