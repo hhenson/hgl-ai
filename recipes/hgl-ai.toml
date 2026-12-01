@@ -246,10 +246,10 @@ needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
 name = "release-import-integration"
-run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib live_tests::bump_import"
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- live_tests::bump_import bump::git::real_git_push_creates_only_a_missing_tag"
 platforms = ["linux", "macos"]
-paths = ["release.toml", "crates/gh/src/bump*", "crates/gh/src/bump/**", "crates/gh/src/release/**", "crates/gh/src/tests/live/bump_import.rs", "crates/bus/**", "Cargo.*", "recipes/hgl-ai.toml"]
+paths = ["release.toml", "crates/gh/src/bump*", "crates/gh/src/bump/**", "crates/gh/src/release/**", "crates/gh/src/tests/live/bump*.rs", "crates/gh/src/tier.rs", "crates/gh/src/exec.rs", "crates/gh/src/guard.rs", "crates/bus/**", "Cargo.*", "recipes/hgl-ai.toml"]
 memcap_gb = 32
 time = "10m"
 parser = "lines"
-needs = ["tool:cargo", "tool:nats-server"]
+needs = ["tool:cargo", "tool:nats-server", "tool:git"]

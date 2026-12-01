@@ -421,6 +421,40 @@ pub fn ready_mark_across(comments: &[Comment], head: &str, gap: Option<&str>) ->
     mark
 }
 
+/// The latest Ready that could carry across a train merge. Its timestamp must
+/// still match the Ready saved at admission for the exact departed head.
+pub(crate) fn carried_ready_at<'a>(comments: &'a [Comment], head: &str) -> Option<&'a str> {
+    let mut notes: Vec<_> = comments
+        .iter()
+        .filter_map(|c| {
+            let (state, token) = note_header(c.body.lines().next()?.trim())?;
+            Some((c.created_at.as_str(), state, token))
+        })
+        .collect();
+    notes.sort_by_key(|n| n.0);
+    let mut ready = None;
+    let mut last_time = None;
+    for (at, state, token) in notes {
+        match state {
+            NoteState::Ready => {
+                ready = token
+                    .filter(|t| t.len() >= READY_HEAD_MIN && last_time != Some(at))
+                    .map(|source| (at, source));
+            }
+            NoteState::Approved
+                if token.is_none_or(|t| {
+                    names_head(t, head)
+                        || ready.is_some_and(|(_, source)| {
+                            names_head(t, source) || names_head(source, t)
+                        })
+                }) => {}
+            _ => ready = None,
+        }
+        last_time = Some(at);
+    }
+    ready.map(|(at, _)| at)
+}
+
 static SIGNED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\[[a-z0-9_.-]+\]\s*\((?:worker\s+([0-9]+)|([a-z0-9][a-z0-9_-]{0,31}))\)")
         .unwrap()

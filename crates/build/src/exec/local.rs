@@ -167,18 +167,24 @@ impl Local {
         };
         // Resolved once, outside the profile, from a directory with no toolchain file
         // (hgl-ai#611), where a Cargo fetch is planned; a rustup proxy without a default
-        // stops here, named.
+        // stops here, named. Every fetch launch grants this one rustup home and its
+        // children name it (hgl-ai#617).
         let cargo_fetch = std::fs::symlink_metadata(src.join("Cargo.lock")).is_ok();
+        let rustup_home = hgl_ai_seatbelt::fetch_env::rustup_home(&home);
         let rust = match tools.cargo.as_ref().filter(|_| cargo_fetch) {
             Some(cargo) => hgl_ai_seatbelt::fetch_env::resolve_rust(
                 &home,
-                hgl_ai_seatbelt::fetch_env::rustup_home(&home),
+                rustup_home,
                 cargo,
                 &std::env::var_os("PATH").unwrap_or_default(),
                 &layout.root,
+                hgl_ai_seatbelt::fetch_env::RESOLVE_LIMIT,
             )
             .map_err(|e| format!("cargo: {e}"))?,
-            None => Default::default(),
+            None => hgl_ai_seatbelt::fetch_env::Rust {
+                rustup_home,
+                toolchain: None,
+            },
         };
         let paths = super::fetch::Paths {
             src: src.clone(),
@@ -189,7 +195,8 @@ impl Local {
         // A fresh fetch profile for every child, scoped to its run directory; its
         // scratch is kept and goes with the run directory (A3).
         let mut runner = |cmd: &Command, log: &Path, run: &Path| {
-            let launched = hgl_ai_seatbelt::fetch_launch(&home, &src, &layout, run)
+            let rustup_home = paths.rust.rustup_home.as_deref();
+            let launched = hgl_ai_seatbelt::fetch_launch(&home, &src, &layout, run, rustup_home)
                 .and_then(|launch| launch.wrap(cmd).map(|w| (launch, w)));
             match launched {
                 Ok((launch, wrapped)) => {
