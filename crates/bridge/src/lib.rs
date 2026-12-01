@@ -11,6 +11,7 @@ pub mod adapter;
 pub mod bus;
 mod cleanup;
 pub mod disk;
+mod disk_alert;
 mod ended;
 mod failures;
 pub mod holder;
@@ -18,6 +19,7 @@ pub mod lock;
 pub mod precheck;
 pub mod proc;
 pub mod prompt;
+pub mod reclaim;
 mod screen;
 mod seatbelt;
 mod service;
@@ -99,6 +101,8 @@ pub struct Options {
     /// Also the refresh of the seat leases.
     pub heartbeat_every: Duration,
     pub report_every: Duration,
+    /// How often a critical low-disk alert is repeated while it lasts (hgl-ai#538).
+    pub disk_alert_every: Duration,
     /// Idle time between a runtime's collections.
     pub usage_every: Duration,
     /// Minimum wait after a runtime's collection before another can start.
@@ -139,6 +143,7 @@ impl Options {
             in_progress_every: Duration::from_secs(60),
             heartbeat_every: Duration::from_secs(30),
             report_every: Duration::from_secs(86400),
+            disk_alert_every: cfg.disk_alert_every(),
             usage_every: Duration::from_secs(15 * 60),
             usage_min_every: Duration::from_secs(60),
             usage_sources: hgl_ai_usage::Sources::from_env(),
@@ -201,6 +206,8 @@ impl<F: Fn(&str, u64) -> std::result::Result<String, String>> IssueTitle for F {
 /// What the bridge needs from outside: GitHub's closed-ness and issue titles, and free space.
 pub struct Deps {
     pub closed: Arc<dyn IsClosed + Send + Sync>,
+    /// GitHub's word on a pull request, for the clean-only removal (hgl-ai#538).
+    pub pr: Arc<dyn hgl_ai_tree::clean::GitHubPulls + Send + Sync>,
     pub title: Arc<dyn IssueTitle + Send + Sync>,
     pub disk: Arc<dyn DiskProbe>,
 }
@@ -220,6 +227,10 @@ pub struct Bridge<B: BusApi> {
     deps: Deps,
     opts: Options,
     gate: Mutex<Gate>,
+    /// The controller's low-disk alert state, loaded at its first use (hgl-ai#538).
+    disk_alert: Mutex<Option<disk_alert::AlertState>>,
+    /// A disk alert is being measured or sent.
+    disk_sending: std::sync::atomic::AtomicBool,
     /// Seats this bridge serves now (it holds their seat lock and lease).
     served: Mutex<BTreeMap<Seat, Arc<SeatRt>>>,
     /// The seat leases held (PROTO-6), refreshed with the heartbeat.
@@ -480,6 +491,8 @@ impl<B: BusApi> Bridge<B> {
             deps,
             opts,
             gate: Mutex::new(Gate::Open),
+            disk_alert: Mutex::default(),
+            disk_sending: std::sync::atomic::AtomicBool::new(false),
             served: Mutex::default(),
             leases: tokio::sync::Mutex::default(),
             registry: Mutex::default(),

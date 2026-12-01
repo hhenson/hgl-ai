@@ -341,6 +341,104 @@ standing Ready while it is retained.
   trees whose issue is closed or that are older than `stale_after` (default
   3 days). The bridge posts that list and the disk use of `work_root` to the
   controller daily.
+- **PROTO-25 — A merged, clean tree is removed by its own bridge (hgl-ai#538).** Pull-based
+  and local: no end note, no recorded pull request, no salvage, because nothing that needs
+  salvage is removed. A report whose hold read fails removes nothing. In its daily report
+  each bridge judges its served seats' trees, each under its turn lock taken as it is (never
+  created, never followed, never written, opened nonblocking) and held by the removal
+  itself until it ends. It removes a tree only when all of these hold, in this order:
+  1. The locked directory is the tree's own path and its `task.json` the listed one (seat,
+     task, `seq`, `created_at`). Beside `src`, only the bridge's own entries, each of its
+     type: files `task.json`, `turn.lock`; directories `tmp/`, `build/`, `log/`,
+     `prompts/`, `build-logs/`.
+  2. No merge, rebase, cherry-pick, revert or bisect in progress; `start` a full commit id.
+     An implementor tree's `HEAD` differs from `task.json`'s `start` (the task made
+     commits); a review tree's is `start` (the commit it was made at).
+  3. GitHub: an implementor tree's `HEAD` is in a merged pull request of its repository
+     (`commits/{sha}/pulls`) whose final head is `HEAD`, or has `HEAD` as an ancestor (after
+     fetching `refs/pull/N/head`); no branch name and no recorded pull request is
+     consulted. A review tree's own pull request is merged or closed. No answer is no
+     removal.
+  4. The checkout, read with pinned flags and no git warning: no `skip-worktree` or
+     `assume-unchanged` bit; `git status --porcelain=v2 --untracked-files=all
+     --ignored=matching --ignore-submodules=none` shows nothing staged, unstaged or
+     untracked, and ignored paths only build output at its real root, as git names it:
+     `target/` beside `Cargo.toml`; `node_modules/` beside `package.json`; `dist/`, `build/`, `.venv/` beside
+     their tool's manifest; a `*.pyc` file of its own module's source, the module name
+     matched whole (beside it, or beside its `__pycache__/`); a `__pycache__/` holding only
+     such files. Not a path under one, not one elsewhere, not one of
+     another type. `HEAD` unchanged since step 2.
+  5. The record leaves `task.json` for `task.cleaning.json` (the record and the verified
+     `HEAD`; only the clean removal reads it): no tree to reuse from here. `git worktree
+     remove` without `--force` is the last gate (refused: `task.json` goes back). Then the
+     local branch, by one compare-and-delete at that `HEAD`, unless another live tree names
+     it; the bridge's entries; the registry record, only while it is this tree's (`seq`,
+     `created_at`); last, under the turn lock and only while it holds nothing but the record
+     and the lock, the directory leaves the task's path by one rename to a hidden
+     `.retired.` sibling, whose two files then go. Every file it writes goes through a
+     fresh temporary file of its own.
+
+  A removal stopped at any point is resumed by the next report or create under the turn
+  lock, through the same gates and never forced. With `task.json` still there, the tree is
+  live and the record stale, but only with a readable record of this tree there; anything
+  else keeps it. With the checkout still there, the tree is live again
+  (`task.json` back), reused by a create or judged anew by the report. With it gone, the
+  rest finishes; an entry not the bridge's keeps the directory. With the turn lock already
+  gone, nothing is finished. The record, and every `task.json` a listing reads, is read
+  only as a regular file, nonblocking.
+
+  Any replacement or removal of a tree (a new review's fresh tree, `landed`, `tree
+  remove`) resumes a stopped clean removal first, and refuses a `task.json` that is not a
+  readable record of that tree. A create removes a partial directory only while it holds
+  nothing but what a create makes.
+
+  Anything else (a tree with no commits, a pull request open or closed unmerged, no pull
+  request, an unreadable checkout, no answer) keeps the tree, listed with its reason in the
+  report. `landed` and `closed` remove trees as PROTO-14 has it; that removal keeps a
+  checkout whose files salvage cannot read.
+
+- **PROTO-26 — Low disk is told (hgl-ai#538).** Per host and level (ok; low, below twice
+  `min_free_gb`; critical, below it):
+  1. An alert on every change of level (worse, better, or `ok` on recovery), and again at
+     most once per `[limits] disk_alert_every` (default 1 h) while a low or critical level
+     holds. No reading of free space is no alert; the heartbeat says whether
+     `work_root_free_gb` is one (`free_measured`) and carries `min_free_gb`.
+  2. The bridge tells the controller, naming the largest directories under `work_root`.
+     The alert is recorded in `<data_dir>/bridge/disk-alert.json` before it is sent and
+     marked delivered once the hub took it; a failed send is sent again, a failed write
+     of the record is written again at every beat, and a restart sends a recorded alert as
+     the same message. The alert goes out even when the record cannot be written.
+  3. The coordinator checks the heartbeats every minute and posts the same levels as
+     owner status reports marked `disk_alert` (`low`, `critical`, `clear`), naming the
+     host's largest trees, each published once (`coord.disk`, anchored to the status
+     subject's last sequence).
+  4. The console sends `low` and `critical` reports to its notification channels
+     (`#hgl-alerts`): it records the report as handled and unsent in `HGL_CONSOLE`
+     (`disk.notices`), awaited, before it acknowledges the status (a failed write hands
+     the status back), sends it with one attempt per status sequence at a time, and
+     retries one no channel took with the `p1` notifications. The telemetry page's Hosts
+     tab shows each host's free disk.
+- **PROTO-27 — Reclaiming build output (hgl-ai#538).** The daily report runs a pass over
+  the task directories (`[limits] reclaim`: `dry-run`, the default, or `off`; `on` is not
+  accepted yet):
+  1. Candidate: a task directory whose `task.json` reads and names that directory, idle
+     by its turn lock (not held) and by its turns' traces (`log/`, `prompts/`,
+     `build-logs/` and their entries, `task.json`: none for a day), never by its build
+     output's times; judged under the turn lock, taken first. A directory without one is
+     never selected: it is listed as `unowned`. The seat and task directories are real
+     directories (no symlink) two levels below `work_root`, by canonical path too. The
+     turn lock is taken as it is: never created, never followed through a symlink, never
+     written; a missing or replaced one is a refusal. Under the lock, `task.json` (a
+     regular file) and every path check are read again; any change or doubt is no action.
+  2. Deletable: only its `build` directory (the turn's `CARGO_TARGET_DIR` and
+     `hgl-ai build run`'s outputs, `build/target` and `build/intermediates`), over
+     `[limits] target_budget_gb` (default 50): a real directory, no symlink followed, its
+     canonical path inside the task directory and outside its checkout. Never `src`, a
+     path git tracks, or what salvage would save.
+  3. Standalone targets outside task trees are not covered (hgl-ai#567).
+  4. The dry run uses the same selection and lock and removes nothing. The report lists
+     one `would remove <task> <path> <bytes> <reason>` per path, one `skip <path>
+     <reason>` per refusal, then the totals; paths are relative to `work_root`.
 
 ## 6. Seats and failover
 
@@ -483,6 +581,7 @@ standing Ready while it is retained.
 | `botreq.<digest>` | owner bot worker | An explicit exact-head bot request intent. The owner worker uses it for recovery and removes it after recording the request. |
 | `gate.build.<digest>` | gate requester, builder for expiry | Shared dispatch intent for repo, head, main, active recipe revision and platform. Revision-checked creation selects the build ID and originating PR verdict key. A stable message ID makes dispatch recoverable. |
 | `train.build.<repo>.<pr>.<name>` | older train clients, builder for cleanup | Legacy request slot. Gate clients can resume a matching dispatch. |
+| `coord.disk` | coordinator service | JSON `{"hosts": {host: {level, last_alert}}, "pending": [...]}`: each low host's level and the disk reports (PROTO-26) not yet published, each anchored to the status subject's last sequence. |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
 | `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev>[@<delivery>] [until=<UTC>\|tree=<40 hex>] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree. The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |

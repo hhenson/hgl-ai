@@ -38,6 +38,17 @@ pub enum Error {
     Io(String),
 }
 
+/// The coordinator's disk reports the console notifies of (hgl-ai#538): each is handled
+/// once by its status sequence (a redelivery is not sent again), and kept until a channel
+/// takes it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DiskNotices {
+    /// The last status sequence handled.
+    pub through: u64,
+    /// Not delivered yet: sequence, title, urgent.
+    pub unsent: Vec<(u64, String, bool)>,
+}
+
 /// The console's state, shared by every request and background task.
 pub struct App {
     pub cfg: Config,
@@ -50,6 +61,13 @@ pub struct App {
     pub(crate) pending_p2: Mutex<Vec<(String, String)>>,
     /// `p1` notifications no channel took yet, retried with backoff: id and title.
     pub(crate) unsent_p1: Mutex<Vec<(String, String)>>,
+    /// The coordinator's disk reports: handled through which status sequence, and those no
+    /// channel took yet, retried with the `p1` ones (hgl-ai#538).
+    pub(crate) disk: Mutex<DiskNotices>,
+    /// The status sequences a disk notification is being sent for: one sender each.
+    pub(crate) disk_sending: Mutex<std::collections::HashSet<u64>>,
+    /// Held across each snapshot, hub write and memory update of `disk`: one writer at a time.
+    pub(crate) disk_write: tokio::sync::Mutex<()>,
     /// The state kept on the hub has been taken back.
     pub(crate) restored: std::sync::atomic::AtomicBool,
     /// This app's fold, watched and steered by its own test only.
@@ -86,6 +104,9 @@ impl App {
             notifier,
             pending_p2: Mutex::default(),
             unsent_p1: Mutex::default(),
+            disk: Mutex::default(),
+            disk_sending: Mutex::default(),
+            disk_write: tokio::sync::Mutex::new(()),
             restored: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fold_probe: Default::default(),
