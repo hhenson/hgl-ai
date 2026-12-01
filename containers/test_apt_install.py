@@ -58,7 +58,7 @@ esac
                 self.assertIn("LIMITS:15\n180\n1800\n", probes)
                 self.assertEqual(sources, original)
 
-    def test_mirrors_match_the_architecture_with_bounded_apt(self):
+    def test_mirrors_follow_the_image_sources_with_bounded_apt(self):
         snapshot = f"https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}"
         cases = {
             "http://archive.ubuntu.com/ubuntu": (

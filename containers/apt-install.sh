@@ -18,8 +18,8 @@ suite=$(sed -n 's/^Suites: *\([^ ]*\).*/\1/p' "$sources" | head -n 1)
 log="$dir/apt.log"
 pin_failure=no
 
-# The image's own URIs name its mirror family: ports has no amd64, and the
-# archive mirrors have no arm64.
+# Stay in the mirror family the image's own URIs name. ports has no amd64, so
+# an archive image must never fall back to it.
 if grep -Eq '^URIs:.*ports\.ubuntu\.com/ubuntu-ports' "$sources"; then
     order='snapshot ports'
 else
