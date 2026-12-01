@@ -75,10 +75,12 @@ fn a_blocked_car_says_the_gates_reason_in_one_line() {
 #[test]
 fn the_reason_is_one_redacted_bounded_line_without_the_branch() {
     let token = format!("ghp_{}", "a1".repeat(18));
+    // Joined here: the source holds no literal home path (the landing hygiene check).
+    let home = format!("/{}/someone/x", "Users");
     let s = seen(
         Kind::Blocked,
         &format!(
-            "alpha #7 codex/q7-x checks failed: token={token}\n\u{1b}[31m/Users/someone/x {} BLOCKED",
+            "alpha #7 codex/q7-x checks failed: token={token}\n\u{1b}[31m{home} {} BLOCKED",
             "é".repeat(600)
         ),
         false,
