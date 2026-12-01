@@ -180,6 +180,7 @@ impl FakeBus {
         g(&self.0.sent).clone()
     }
 
+    #[cfg(feature = "integration-tests")]
     pub fn provider_turns(&self) -> Vec<ProviderTurnUsage> {
         g(&self.0.provider_turns).clone()
     }

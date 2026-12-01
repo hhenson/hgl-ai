@@ -176,16 +176,14 @@ impl<B: BusApi> Bridge<B> {
         shutdown: watch::Receiver<bool>,
     ) {
         for name in names {
-            let Some(path) = self
+            if self
                 .cfg
                 .profile
                 .get(&name)
-                .and_then(|p| p.config_dir.as_deref())
-                .and_then(|p| hgl_ai_config::expand(p).ok())
-            else {
+                .is_none_or(|p| p.config_dir.is_none())
+            {
                 continue;
-            };
-            let source = self.opts.usage_sources.claude_login(&path);
+            }
             let bridge = self.clone();
             let mut shutdown = shutdown.clone();
             collectors.spawn(async move {
@@ -195,7 +193,8 @@ impl<B: BusApi> Bridge<B> {
                     tokio::select! {
                         _ = down(&mut shutdown) => break,
                         _ = interval.tick() => {
-                            if hgl_ai_config::provider::login_dir(&path, &[]).is_err() { continue; }
+                            let Ok(path) = crate::seatbelt::checked_login_dir(&bridge.cfg, &name) else { continue; };
+                            let source = bridge.opts.usage_sources.claude_login(&path);
                             if let Ok(mut record) = collect_runtime(&source, Runtime::Claude, &bridge.cfg.host).await {
                                 record.profile = Some(name.clone());
                                 if let Err(e) = bridge.bus.usage_put(record).await { tracing::warn!("publishing login usage: {e}"); }
@@ -252,13 +251,16 @@ impl<B: BusApi> Bridge<B> {
             };
             let Some(turn) = turn else { return };
             let source = &self.opts.usage_sources;
-            let login_source = turn
-                .profile
-                .as_ref()
-                .and_then(|name| self.cfg.profile.get(name))
-                .and_then(|p| p.config_dir.as_deref())
-                .and_then(|p| hgl_ai_config::expand(p).ok())
-                .map(|dir| source.claude_login(&dir));
+            let login_source = match &turn.profile {
+                Some(name) => match crate::seatbelt::checked_login_dir(&self.cfg, name) {
+                    Ok(dir) => Some(source.claude_login(&dir)),
+                    Err(e) => {
+                        tracing::warn!(%runtime, seat = %turn.seat, "refusal login unavailable: {e}");
+                        continue;
+                    }
+                },
+                None => None,
+            };
             let source = login_source.as_ref().unwrap_or(source);
             let account = if runtime == Runtime::Claude {
                 let login = claude_account(source).await;

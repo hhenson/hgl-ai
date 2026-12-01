@@ -154,7 +154,7 @@ export const BURNDOWN: TableDef = {
 };
 export const SCHEDULED: TableDef = {
   id: "scheduled",
-  caption: "Scheduled to land: the train's cars, then the others of the preferred order; select a row for the gate's line",
+  caption: "Landing train, Ready queue and departed pull requests",
   empty: "Nothing scheduled to land.",
   sort: ["repo", "asc"],
   sortNext: ["position", "asc"],

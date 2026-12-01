@@ -3659,6 +3659,7 @@ mod provider_probe_tests {
         let f = super::tests::healthy(dir.path());
         let state = dir.path().join("state");
         std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
         let file = dir.path().join("fake.env");
         std::fs::write(&file, format!("ANTHROPIC_BASE_URL=http://{address}\nANTHROPIC_AUTH_TOKEN=fake-token-123456789\nCLAUDE_CONFIG_DIR={}\n", state.display())).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -3722,6 +3723,7 @@ mod provider_probe_tests {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.path().join("fake.env");
         std::fs::write(&path, format!("ANTHROPIC_BASE_URL=http://{address}\nANTHROPIC_AUTH_TOKEN=fake-token-123456789\nCLAUDE_CONFIG_DIR={}\n", state.display())).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
