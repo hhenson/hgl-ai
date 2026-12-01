@@ -195,7 +195,7 @@ pub(crate) async fn evaluate_rules<G: Gh>(
             }
         }
     }
-    if enabled("PC-6") {
+    if enabled("PC-6") && !s.review_bot.is_empty() {
         let query = format!(
             "query($owner: String!, $name: String!, $endCursor: String) {{ repository(owner: $owner, name: $name) {{ pullRequest(number: {pr}) {{ reviewThreads(first: 100, after: $endCursor) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ isResolved comments(first: 100) {{ totalCount nodes {{ author {{ login }} originalCommit {{ oid }} commit {{ oid }} }} }} }} }} }} }} }}"
         );

@@ -55,7 +55,7 @@ hgl-ai gh merge-if-clean REPO PR HEAD   one gate attempt; merges if every gate h
 hgl-ai build gate REPO PR [--wait]      the local build verdicts the gate needs; asks the missing
 hgl-ai gh land REPO PR HEAD             the gate until it decides; then landed.log, main,
                                         the landed notes, the comment and the pins
-hgl-ai gh batch open REPO PR@HEAD ...   draft of 3–5 bot-clean, green tier 2 PRs
+hgl-ai gh batch open REPO PR@HEAD ...   draft of 3–5 green tier 2 PRs
 hgl-ai gh batch drop REPO N PR@HEAD     send back a finding and rebuild batch N
 hgl-ai gh pins sync                     raise the wrapper's pins
 hgl-ai gh release watch SHA             every workflow run on SHA, under the landing lock

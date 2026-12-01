@@ -74,7 +74,7 @@ fn tier_reads(
 }
 
 #[tokio::test]
-async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_restart() {
+async fn merge_only_ready_routes_to_prior_reviewer_without_queueing_the_bot() {
     let Some(hub) = hub() else { return };
     let bus = self::bus(&hub).await;
     let mut settings = settings();
@@ -361,17 +361,7 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
     assert!(reviews[0].note.body.contains(&format!(
         "Review only the merge of {main} and its resolution since {previous}"
     )));
-    let requests = restarted.state_keys("botreq.").await.unwrap();
-    assert_eq!(requests.len(), 1);
-    assert!(
-        restarted
-            .state_get(&requests[0])
-            .await
-            .unwrap()
-            .unwrap()
-            .value
-            .contains(&head)
-    );
+    assert!(restarted.state_keys("botreq.").await.unwrap().is_empty());
 
     // An exact predecessor that landed may still be present in the train snapshot.
     let predecessor = "3".repeat(40);

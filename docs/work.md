@@ -46,12 +46,8 @@ Roles and gates are in `docs/roles.md`; notes and worktrees in `docs/protocol.md
 6. Open the pull request: what changed, the rule ids, the checks with counts, and
    `Closes #N` (in another repository `Part of hhenson/hgl-compiler#N`). Where Core and
    the compiler both change, Core's pull request comes first and the compiler pins it.
-7. Review bot, two rounds at most once hosted CI is green (`@codex review`): fix a
-   finding that is a defect of the change; file anything else as a new issue, link it,
-   resolve the thread. After the second round go on, listing what is open. For hgl-ai,
-   one round is enough (HPH, 2026-11-28: "4. Yes to both", hgl-ai#118). The bot reviews
-   every push; fix or file its findings and resolve their threads. Do not wait for a
-   further round after fixing findings; read any bot review that arrives before landing.
+7. Address any P1 threads the optional review bot opens at the current head.
+   Fix defects in the change or link a follow-up issue and resolve the thread.
 8. Take it out of draft, comment `[…] Ready:` with the links, the exact head and the
    check counts, add `codex-ready`, and send a `ready` note with the head. Do not merge.
    A `sendback` makes the task yours again; answer it with new commits.
@@ -76,10 +72,10 @@ findings, and a `done` note.
   coordinator takes them as landing candidates in this order; it is never on for `hgl_spec`,
   `hgl_core` or a repository in `github.spec_repos`.
   On hgl-ai a clean reviewer receipt carries through merges of `main` with no
-  conflict outside documentation files, once the checks and review bot pass at the
-  new head (ROLE-10, ROLE-11). Nobody re-reviews such a merge. A conflict resolved in
-  any file outside `docs/**` and `*.md` gets a review of the resolution only, when a
-  clean receipt covers the work before the merge; otherwise the whole change is reviewed.
+  conflict outside documentation files once the checks pass at the new head
+  (ROLE-10, ROLE-11). A conflict resolved outside `docs/**` and `*.md` gets a
+  review of the resolution if a clean receipt covers the work before the merge.
+  Otherwise the whole change needs review.
   On hgl-ai approved pull requests land as a train (HPH 2026-11-29). The first one is
   gated on `main` as usual (ROLE-10). In Ready order, each later car merges the exact
   Ready head of the car ahead. Keep the PR base on `main`, since `gh land` merges
@@ -133,10 +129,10 @@ Keep comments short.
 
 ## 6. Reviews of hgl-ai itself
 
-- **WORK-8 — Three families.** A change to hgl-ai needs the GPT review bot's line review and a
-  Carbon (`gemini-4-carbon`) review of its design, code and logic (HPH, 2026-11-27: "get this
-  design, code and logic reviewed by at least Carbon"). Blockers and majors are fixed or filed
-  before it lands.
+- **WORK-8 — Independent review.** A change to hgl-ai needs a clean reviewer
+  receipt from another model family (ROLE-11). Carbon reviews its design, code
+  and logic (HPH, 2026-11-27). Blockers and majors are fixed or filed before it
+  lands.
 
 ## 7. The factory working on itself
 

@@ -112,7 +112,8 @@ pub(super) async fn alert(
                 && let Some(matches) = waiting.get_mut(repo).and_then(|prs| prs.get_mut(head))
             {
                 matches.retain(|w| {
-                    let awaiting_bot = n.kind == Kind::Ready
+                    let awaiting_bot = !s.review_bot.is_empty()
+                        && n.kind == Kind::Ready
                         && n.recipient == s.coord_seat
                         && parked.get(&item.seq) == Some(&w.pr.row.number)
                         && !checks::bot_expired(n, s.precheck_bot_wait, now);

@@ -703,7 +703,9 @@ impl<G: Gh> Job<'_, G> {
         }) {
             return Ok(true);
         }
-        let may_wait = !bot_expired(&item.note, s.precheck_bot_wait, chrono::Utc::now());
+        let bot_enabled = !s.review_bot.is_empty();
+        let may_wait =
+            bot_enabled && !bot_expired(&item.note, s.precheck_bot_wait, chrono::Utc::now());
         if may_wait
             && book.waiting_bot.as_ref() == Some(&request)
             && matches!(
@@ -778,7 +780,7 @@ impl<G: Gh> Job<'_, G> {
                     })
             });
         let mut bot_note = None;
-        if !immediate {
+        if bot_enabled && !immediate {
             let bot = self.bot_state(&latest).await?;
             match bot {
                 BotState::Clean => (),

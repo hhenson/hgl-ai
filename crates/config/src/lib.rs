@@ -231,7 +231,7 @@ pub struct Github {
     pub branch_prefix: String,
     pub wrapper: String,
     // GitHub services and gates (crates/gh); see `github.rs` for each key.
-    /// Login of the review bot, without a `[bot]` suffix.
+    /// Login of the review bot, without a `[bot]` suffix. An empty string disables it.
     #[serde(
         default = "github::review_bot",
         skip_serializing_if = "github::is_review_bot"

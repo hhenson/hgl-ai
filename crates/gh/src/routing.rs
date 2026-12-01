@@ -1356,11 +1356,13 @@ async fn prepare_review(
     let Action::Review { pr, .. } = action else {
         return Ok(None);
     };
-    let (Some(repo), Some(head)) = (note.repo.as_deref(), note.head.as_deref()) else {
-        return Err(invalid("routed review needs a repository and head"));
-    };
-    lease.confirm("queueing bot review request").await?;
-    crate::bot_request::enqueue(bus, settings, repo, *pr, head).await?;
+    if !settings.review_bot.is_empty() {
+        let (Some(repo), Some(head)) = (note.repo.as_deref(), note.head.as_deref()) else {
+            return Err(invalid("routed review needs a repository and head"));
+        };
+        lease.confirm("queueing bot review request").await?;
+        crate::bot_request::enqueue(bus, settings, repo, *pr, head).await?;
+    }
     Ok(bus.precheck_rules_get().await?.map(|_| *pr))
 }
 
@@ -1594,20 +1596,13 @@ async fn execute_merge_review(
         if let Some(lock) = &landing {
             lock.confirm("routing a train merge-only review").await?;
         }
-        let (rule, action, target) = if already_requested || *existing_review {
-            ("ready-merge-only-bot", "bot_request", None)
-        } else {
-            ("ready-merge-only-review", "review", Some(to.as_str()))
-        };
-        events::record(
-            bus, lease, settings, item, repo, *pr, rule,
-            action, target, "one merge of the requested base after the prior clean review",
-        ).await?;
-        lease.confirm("queueing bot review request").await?;
-        crate::bot_request::enqueue(bus, settings, repo, *pr, head).await?;
         if already_requested || *existing_review {
             return Ok((None, None));
         }
+        events::record(
+            bus, lease, settings, item, repo, *pr, "ready-merge-only-review",
+            "review", Some(to.as_str()), "one merge of the requested base after the prior clean review",
+        ).await?;
         let body = format!(
             "[coord] Review: {repo}#{pr} at {head}\n\nReview only the merge of {merge_base} and its resolution since {prior}.\nCurrent main {main}.\n"
         );
