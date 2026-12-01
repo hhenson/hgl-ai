@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use hgl_ai_bus::{BusError, Result};
 use hgl_ai_proto::{
-    HostRecord, Kind, Note, QuotaRefusal, Seat, TaskKey, TreeRecord, UsageRecord, ended_key,
+    HostRecord, Kind, Note, ProviderTurnUsage, QuotaRefusal, Seat, TaskKey, TreeRecord,
+    UsageRecord, ended_key,
 };
 use hgl_ai_tree::Registry;
 use tokio::sync::Notify;
@@ -37,6 +38,7 @@ struct Inner {
     notify: Notify,
     sent: Mutex<Vec<Note>>,
     quota_refusals: Mutex<Vec<QuotaRefusal>>,
+    provider_turns: Mutex<Vec<ProviderTurnUsage>>,
     usage: Mutex<Vec<UsageRecord>>,
     state: Mutex<HashMap<String, String>>,
     precheck_rules: Mutex<Option<(String, u64)>>,
@@ -63,6 +65,7 @@ struct Inner {
     /// Make the `HGL_ENDED` reads, or writes, fail.
     ended_reads_down: AtomicBool,
     ended_writes_down: AtomicBool,
+    ended_put_attempts: AtomicU64,
     ended_read_delay: Mutex<Duration>,
     /// The next inbox fetch panics.
     inbox_broken: AtomicBool,
@@ -179,6 +182,11 @@ impl FakeBus {
         g(&self.0.sent).clone()
     }
 
+    #[cfg(feature = "integration-tests")]
+    pub fn provider_turns(&self) -> Vec<ProviderTurnUsage> {
+        g(&self.0.provider_turns).clone()
+    }
+
     pub fn quota_refusals(&self) -> Vec<QuotaRefusal> {
         g(&self.0.quota_refusals).clone()
     }
@@ -269,6 +277,10 @@ impl FakeBus {
     pub fn ended_down(&self, reads: bool, writes: bool) {
         self.0.ended_reads_down.store(reads, Ordering::SeqCst);
         self.0.ended_writes_down.store(writes, Ordering::SeqCst);
+    }
+
+    pub fn ended_put_attempts(&self) -> u64 {
+        self.0.ended_put_attempts.load(Ordering::SeqCst)
     }
 
     pub fn delay_ended_reads(&self, delay: Duration) {
@@ -478,6 +490,10 @@ impl BusApi for FakeBus {
         g(&self.0.usage).push(rec);
         Ok(())
     }
+    async fn provider_turn(&self, event: &ProviderTurnUsage, _turn_id: &str) -> Result<()> {
+        g(&self.0.provider_turns).push(event.clone());
+        Ok(())
+    }
     async fn quota_refusal(&self, event: &QuotaRefusal, _: &str) -> Result<()> {
         g(&self.0.quota_refusals).push(event.clone());
         Ok(())
@@ -497,6 +513,7 @@ impl BusApi for FakeBus {
         Ok(g(&self.0.ended).get(&ended_key(seat, task)).copied())
     }
     async fn ended_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
+        self.0.ended_put_attempts.fetch_add(1, Ordering::SeqCst);
         self.ended_up(&self.0.ended_writes_down)?;
         let mut e = g(&self.0.ended);
         let v = e.entry(ended_key(seat, task)).or_insert(seq);

@@ -64,6 +64,9 @@ struct SendArgs {
     /// Full 40-character commit the note is about.
     #[arg(long, value_name = "SHA")]
     head: Option<String>,
+    /// PR head branch for a verdict or landed note.
+    #[arg(long, value_name = "BRANCH")]
+    branch: Option<String>,
     /// Base for `assign`; merge commit for `landed`.
     #[arg(long, value_name = "B")]
     base: Option<String>,
@@ -179,6 +182,7 @@ async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
     note.repo = a.repo;
     note.issue = a.issue.unwrap_or(0);
     note.head = a.head;
+    note.branch = a.branch;
     note.base = a.base;
     note.class = a.class;
     note.validate()?;

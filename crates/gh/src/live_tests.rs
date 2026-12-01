@@ -159,6 +159,26 @@ fn auto_land_fixture(gh: FakeGh, full: &str, main: &str) -> FakeGh {
             }
         }
         rules.insert(0, ("closingIssuesReferences".into(), Output { ok: true, stdout: r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#.into(), stderr: String::new() }, false));
+        for suffix in ["labels", "events"] {
+            let endpoint = format!("issues/980/{suffix}");
+            if !rules
+                .iter()
+                .any(|(pattern, _, _)| pattern.contains(&endpoint))
+            {
+                rules.insert(
+                    0,
+                    (
+                        format!("{endpoint}?per_page=100"),
+                        Output {
+                            ok: true,
+                            stdout: "[]".into(),
+                            stderr: String::new(),
+                        },
+                        false,
+                    ),
+                );
+            }
+        }
     }
     let mut gh = gh;
     for pr in [1, 2, 3, 7, 8, 9, 10, 980] {
@@ -166,7 +186,7 @@ fn auto_land_fixture(gh: FakeGh, full: &str, main: &str) -> FakeGh {
             .on(&format!("issues/{pr}/labels?per_page=100"), "[]")
             .on(&format!("issues/{pr}/events?per_page=100"), "[]");
     }
-    gh.on("issues/980", &json!({"number":980,"labels":[],"repository_url":format!("https://api.github.com/repos/{full}")}).to_string())
+    gh.on("issues/980", &json!({"number":980,"state":"open","labels":[],"repository_url":format!("https://api.github.com/repos/{full}")}).to_string())
 }
 
 fn locked(r: Result<LandLock, Error>) -> String {
@@ -183,6 +203,7 @@ const MERGED_ASYNC: &str = "{\"status\":\"merged\",\"details\":{\"message\":\"me
 /// A scripted GitHub under which the gate merges `alpha#7` at `HEAD`.
 fn mergeable() -> FakeGh {
     FakeGh::default()
+        .on("issues/980", r#"{"number":980,"state":"open","labels":[],"repository_url":"https://api.github.com/repos/hhenson/alpha"}"#)
         .approved_landing(
             "hhenson/alpha",
             HEAD,
@@ -282,6 +303,7 @@ impl crate::exec::Gh for Before {
 }
 
 const MERGE: &str = "01e99ea5e46457bac035ca8a2699b6b6575b32ed";
+const TEST_MERGE: &str = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
 
 async fn register_pr_author(b: &Bus, repo: &str) {
     let tree = hgl_ai_proto::TreeRecord {
@@ -364,6 +386,7 @@ async fn reviewed(b: &Bus, bind_pr: bool) {
 fn entry_reads_gh(open: usize, after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
     let main = "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}";
     let mut gh = FakeGh::default()
+        .on("issues/980", r#"{"number":980,"state":"open","labels":[],"repository_url":"https://api.github.com/repos/hhenson/alpha"}"#)
         .approved_landing(
             "hhenson/alpha",
             HEAD,

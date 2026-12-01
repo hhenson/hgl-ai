@@ -189,7 +189,7 @@ impl Operation {
 pub struct Left {
     pub pr: u64,
     pub why: String,
-    /// An infrastructure departure carries this car's existing Ready at its exact head.
+    /// A transient gate departure carries this car's existing Ready at its exact head.
     /// Older, unclassified departures keep the newer-Ready requirement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub infrastructure: Option<StandingReady>,
@@ -855,7 +855,7 @@ pub(crate) async fn requested_merge_base(
     ))
 }
 
-/// Only infrastructure departures may reuse a standing Ready.
+/// Transient gate departures may reuse a standing Ready.
 pub(crate) fn ready_after_departure(
     left: &[Left],
     candidate: &crate::candidates::Candidate,
@@ -1717,7 +1717,7 @@ pub async fn request_review<G: crate::exec::Gh>(
         let issue = state::pr_task(&trees, repo, &pr.branch, car.pr);
         let authors = state::author_families(&trees, repo, issue);
         let hosts = bus.hosts().await?;
-        let receipts = crate::gate::receipts(bus, settings, repo, car.pr).await?;
+        let receipts = crate::gate::receipts_on_main(gh, settings, bus, repo, car.pr).await?;
         // Coordinator routing and the train share review requests. Do not
         // start another review tree for a request or authenticated receipt
         // already recorded at this head.
@@ -2007,7 +2007,7 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
     let link = pr_link(settings, repo, car.pr)?;
     let (failure, body) = match op {
         Operation::GateLeave { failure, revision } => {
-            let action = if failure == GateFailure::BuildNotRun {
+            let action = if failure.carries_ready() {
                 "The train will retry admission when the gate clears."
             } else {
                 "Send a new Ready after resolving the block."
@@ -2029,7 +2029,15 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
         _ => return Err(Error::Invalid("another train operation is pending".into())),
     };
     if let Some(p) = &snapshot.train.pending {
-        if p.notes[0].body != body {
+        // Older pending thread departures recorded the new-Ready wording. Their
+        // GitHub comment and note must still be completed with the saved body.
+        let legacy_thread_body = failure == GateFailure::Unresolved
+            && p.notes[0].body
+                == body.replace(
+                    "The train will retry admission when the gate clears.",
+                    "Send a new Ready after resolving the block.",
+                );
+        if p.notes[0].body != body && !legacy_thread_body {
             return Err(Error::Invalid("unexpected train departure note".into()));
         }
     } else {
@@ -2119,7 +2127,7 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
         following.rebuild = true;
     }
     let mut left = Left::from_car(&car, failure.reason(), hgl_ai_proto::utc_now_stamp());
-    if failure == GateFailure::BuildNotRun {
+    if failure.carries_ready() {
         left.infrastructure = Some(StandingReady {
             head: car.head,
             ready_at: car.ready_at,
@@ -3356,7 +3364,7 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
 }
 
 /// Ready evidence comes from the authenticated batch comments, or the exact head of
-/// a car that already entered and then suffered an infrastructure departure.
+/// a car that already entered and then left because of a transient gate block.
 fn standing_ready<'a>(info: &crate::table::PrInfo, left: &'a [Left]) -> Option<&'a StandingReady> {
     left.iter()
         .rev()
@@ -3430,7 +3438,7 @@ pub(crate) fn missing_carried_ready(info: &crate::table::PrInfo, left: &[Left]) 
         && ready_candidate(info, left).is_none()
 }
 
-/// Only an exact infrastructure departure with an unread comment window can
+/// Only a departure with an exact standing Ready and an unread comment window can
 /// need an extra GitHub read. The console renders the pending check from its batch.
 async fn complete_departed_ready(
     gh: &impl crate::exec::Gh,
@@ -4064,7 +4072,7 @@ async fn step_pass<G: crate::exec::Gh>(
             false,
         )
         .await?;
-        let settled = snapshot.revision != revision || pass.front.is_some();
+        let settled = snapshot.revision != revision;
         if settled && (!coordinator || snapshot.train.left.is_empty()) {
             return Ok(pass);
         }
@@ -4100,6 +4108,11 @@ async fn step_pass<G: crate::exec::Gh>(
             false,
         )
         .await?;
+        // A front waiting on the landing helper must not starve admission.
+        // The handoff still fences the exact train revision after appending cars.
+        if let Some(front) = &mut pass.front {
+            front.refresh_revision(snapshot.revision);
+        }
         pass.lines
             .extend(added.into_iter().map(|n| format!("#{n}: entered train")));
         Ok(pass)
@@ -4258,7 +4271,14 @@ pub async fn status<G: crate::exec::Gh>(
             (true, Some(w)) => format!("waiting for a newer Ready; {}", w.message()),
             (false, Some(w)) => w.message(),
             (true, None) => "waiting for a newer Ready".into(),
-            (false, None) => "waiting for admission".into(),
+            (false, None) => {
+                lines.push(format!(
+                    "#{}: waiting for admission (last departure: {})",
+                    left.pr,
+                    left.display_reason()
+                ));
+                continue;
+            }
         };
         lines.push(format!(
             "#{}: {action} ({})",

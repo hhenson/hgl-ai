@@ -1,0 +1,384 @@
+//! Provider credentials are read at launch and never formatted in diagnostics.
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone)]
+pub struct ProviderEnv {
+    values: BTreeMap<String, String>,
+}
+
+impl ProviderEnv {
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.values.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+    pub fn config_dir(&self) -> &str {
+        &self.values["CLAUDE_CONFIG_DIR"]
+    }
+    pub fn secrets(&self) -> impl Iterator<Item = &str> {
+        self.entries()
+            .filter(|(k, v)| {
+                !v.is_empty()
+                    && (k.ends_with("_TOKEN")
+                        || k.ends_with("_KEY")
+                        || k.ends_with("_SECRET")
+                        || k.contains("_HEADER"))
+            })
+            .map(|(_, v)| v)
+    }
+}
+
+#[cfg(unix)]
+pub fn canonical_or_missing(path: &Path) -> Result<PathBuf, &'static str> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("invalid native Claude directory");
+    }
+    let mut parent = path;
+    let mut tail = Vec::new();
+    while !parent.exists() {
+        tail.push(
+            parent
+                .file_name()
+                .ok_or("invalid native Claude directory")?
+                .to_os_string(),
+        );
+        parent = parent.parent().ok_or("invalid native Claude directory")?;
+    }
+    let mut result = parent
+        .canonicalize()
+        .map_err(|_| "invalid native Claude directory")?;
+    for part in tail.iter().rev() {
+        result.push(part);
+    }
+    Ok(result)
+}
+
+#[cfg(unix)]
+fn native_dir() -> Result<PathBuf, &'static str> {
+    let path = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|p| !p.is_empty())
+                .map(|h| PathBuf::from(h).join(".claude"))
+        })
+        .ok_or("native Claude directory is unknown")?;
+    canonical_or_missing(&path)
+}
+
+/// Read only the configured state path of another endpoint, if available.
+/// An unprovisioned or malformed file has no hint and does not block other seats.
+#[cfg(unix)]
+pub fn state_path_hint(path: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    // SAFETY: geteuid has no preconditions.
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o7777 != 0o600
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(65537).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 65536 {
+        return None;
+    }
+    let mut found = None;
+    for line in std::str::from_utf8(&bytes).ok()?.lines() {
+        let line = line.trim().strip_prefix("export ").unwrap_or(line.trim());
+        let Some(("CLAUDE_CONFIG_DIR", value)) = line.split_once('=') else {
+            continue;
+        };
+        if found.is_some() {
+            return None;
+        }
+        let value = value.trim();
+        let value = if value.len() >= 2
+            && ((value.starts_with('\'') && value.ends_with('\''))
+                || (value.starts_with('"') && value.ends_with('"')))
+        {
+            &value[1..value.len() - 1]
+        } else {
+            value
+        };
+        if value.is_empty() {
+            return None;
+        }
+        found = canonical_or_missing(Path::new(value)).ok();
+    }
+    found
+}
+
+/// Open a private regular file without following symlinks; errors do not contain values.
+#[cfg(unix)]
+pub fn load(path: &Path, writable: &[PathBuf]) -> Result<ProviderEnv, &'static str> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| "cannot open provider env file")?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "cannot inspect provider env file")?;
+    // SAFETY: geteuid has no preconditions.
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o7777 != 0o600
+    {
+        return Err(
+            "provider env file must be a regular file owned by the bridge user with mode 0600",
+        );
+    }
+    let actual = std::fs::canonicalize(path).map_err(|_| "cannot inspect provider env path")?;
+    let actual_meta = std::fs::metadata(&actual).map_err(|_| "cannot inspect provider env path")?;
+    if actual_meta.dev() != meta.dev() || actual_meta.ino() != meta.ino() {
+        return Err("provider env path changed while opening");
+    }
+    for root in writable {
+        if std::fs::canonicalize(root).is_ok_and(|r| actual.starts_with(r)) {
+            return Err("provider env file is inside a writable grant");
+        }
+    }
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(65537)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read provider env file")?;
+    if bytes.len() > 65536 {
+        return Err("provider env file is too large");
+    }
+    let content = std::str::from_utf8(&bytes).map_err(|_| "provider env file is not UTF-8")?;
+    let mut values = BTreeMap::new();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let (key, value) = line.split_once('=').ok_or("invalid provider env entry")?;
+        if key == "CLAUDE_CODE_OAUTH_TOKEN"
+            || !(key.starts_with("ANTHROPIC_")
+                || key.starts_with("CLAUDE_")
+                || key == "API_TIMEOUT_MS")
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err("provider env key is not allowed");
+        }
+        let value = value.trim();
+        let quoted = value.len() >= 2
+            && ((value.starts_with('\'') && value.ends_with('\''))
+                || (value.starts_with('"') && value.ends_with('"')));
+        let value = if quoted {
+            &value[1..value.len() - 1]
+        } else {
+            value
+        };
+        if value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+            || values.insert(key.to_owned(), value.to_owned()).is_some()
+        {
+            return Err("invalid or duplicate provider env entry");
+        }
+    }
+    if values
+        .get("ANTHROPIC_BASE_URL")
+        .is_none_or(String::is_empty)
+    {
+        return Err("provider base URL is missing");
+    }
+    let token = values
+        .get("ANTHROPIC_AUTH_TOKEN")
+        .or_else(|| values.get("ANTHROPIC_API_KEY"))
+        .ok_or("provider token is missing")?;
+    if token.len() < 16
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._~+=-".contains(&b))
+    {
+        return Err("provider token has invalid format");
+    }
+    let dir = values
+        .get("CLAUDE_CONFIG_DIR")
+        .ok_or("provider Claude config directory is missing")?;
+    if dir.is_empty() {
+        return Err("provider Claude config directory is invalid");
+    }
+    let dir = login_dir(Path::new(dir), &[])?;
+    if actual.starts_with(&dir) {
+        return Err("provider env file is inside the provider config directory");
+    }
+    for root in writable {
+        if let Ok(root) = canonical_or_missing(root)
+            && (dir.starts_with(&root) || root.starts_with(&dir))
+        {
+            return Err("provider config directory overlaps a writable grant");
+        }
+    }
+    let canonical = dir
+        .to_str()
+        .ok_or("provider config directory is not UTF-8")?;
+    values.insert("CLAUDE_CONFIG_DIR".into(), canonical.into());
+    Ok(ProviderEnv { values })
+}
+
+#[cfg(unix)]
+fn private_directory(meta: &std::fs::Metadata, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_dir() && meta.uid() == uid && meta.mode() & 0o7777 == 0o700
+}
+
+/// Check a private Claude login directory without following its final symlink.
+#[cfg(unix)]
+pub fn login_dir(path: &Path, others: &[PathBuf]) -> Result<PathBuf, &'static str> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "cannot inspect login directory")?;
+    // SAFETY: geteuid has no preconditions.
+    if !private_directory(&meta, unsafe { libc::geteuid() }) {
+        return Err("login directory must be a private directory owned by the bridge user");
+    }
+    let dir = path
+        .canonicalize()
+        .map_err(|_| "cannot inspect login directory")?;
+    let native = native_dir()?;
+    for other in std::iter::once(&native).chain(others) {
+        let other = canonical_or_missing(other)?;
+        if other.starts_with(&dir) || dir.starts_with(&other) {
+            return Err("login directories must be separate");
+        }
+    }
+    Ok(dir)
+}
+
+#[cfg(not(unix))]
+pub fn login_dir(_path: &Path, _others: &[PathBuf]) -> Result<PathBuf, &'static str> {
+    Err("login directory checks are unsupported on this platform")
+}
+
+#[cfg(not(unix))]
+pub fn load(_path: &Path, _writable: &[PathBuf]) -> Result<ProviderEnv, &'static str> {
+    Err("provider env file checks are unsupported on this platform")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn provider_rejects_fifo_empty_and_non_directory_state() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        let fifo = root.path().join("fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c is a valid NUL-terminated path and mode is valid.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(load(&fifo, &[]).is_err());
+        let env = root.path().join("endpoint.env");
+        for state in [String::new(), env.display().to_string()] {
+            std::fs::write(&env, format!("ANTHROPIC_BASE_URL=https://example.invalid\nANTHROPIC_AUTH_TOKEN=fake-token-123456789\nCLAUDE_CONFIG_DIR={state}\n")).unwrap();
+            std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(load(&env, &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn login_rejects_symlinks_modes_and_overlaps() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path().join("login");
+        std::fs::create_dir(&login).unwrap();
+        std::fs::set_permissions(&login, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(login_dir(&login, &[]).is_ok());
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(&login).unwrap();
+        assert!(!private_directory(&meta, meta.uid().wrapping_add(1)));
+        assert!(login_dir(&login, &[root.path().to_owned()]).is_err());
+        let link = root.path().join("link");
+        symlink(&login, &link).unwrap();
+        assert!(login_dir(&link, &[]).is_err());
+        std::fs::set_permissions(&login, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(login_dir(&login, &[]).is_err());
+    }
+
+    #[test]
+    fn other_endpoint_state_hint_does_not_require_a_usable_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let env = root.path().join("endpoint.env");
+        let missing = root.path().join("not-yet-created");
+        std::fs::write(
+            &env,
+            format!("export CLAUDE_CONFIG_DIR='{}'\n", missing.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load(&env, &[]).is_err());
+        assert_eq!(
+            state_path_hint(&env),
+            Some(root.path().canonicalize().unwrap().join("not-yet-created"))
+        );
+        assert!(state_path_hint(&root.path().join("missing.env")).is_none());
+    }
+
+    #[test]
+    fn endpoint_requires_private_unlinked_state_outside_writable_grants() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let env = root.path().join("endpoint.env");
+        let write = |dir: &Path, extra: &str| {
+            std::fs::write(&env, format!("ANTHROPIC_BASE_URL=https://example.invalid\nANTHROPIC_AUTH_TOKEN=fake-token-123456789\nCLAUDE_CONFIG_DIR={}\n{extra}", dir.display())).unwrap();
+            std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        write(&state, "");
+        assert!(load(&env, &[]).is_ok());
+        assert!(load(&env, std::slice::from_ref(&state)).is_err());
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(load(&env, &[]).is_err());
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = root.path().join("alias");
+        symlink(&state, &link).unwrap();
+        write(&link, "");
+        assert!(load(&env, &[]).is_err());
+        write(&state, "CLAUDE_CODE_OAUTH_TOKEN=fixture-oauth-token\n");
+        assert!(load(&env, &[]).is_err());
+    }
+
+    #[test]
+    fn provider_file_checks_and_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("provider.env");
+        let contents = format!(
+            "ANTHROPIC_BASE_URL=https://example.invalid\nANTHROPIC_AUTH_TOKEN=fake-token-123456789\nANTHROPIC_CUSTOM_HEADERS=private-header\nANTHROPIC_MODEL=model\nCLAUDE_CONFIG_DIR={}\n",
+            state.display()
+        );
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = load(&path, &[]).ok().unwrap();
+        assert!(
+            loaded
+                .entries()
+                .any(|(k, v)| k == "ANTHROPIC_AUTH_TOKEN" && v == "fake-token-123456789")
+        );
+        assert_eq!(
+            loaded.secrets().collect::<Vec<_>>(),
+            ["fake-token-123456789", "private-header"]
+        );
+        assert!(load(&path, &[dir.path().to_owned()]).is_err());
+        let link = dir.path().join("link");
+        symlink(&path, &link).unwrap();
+        assert!(load(&link, &[]).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load(&path, &[]).is_err());
+    }
+}

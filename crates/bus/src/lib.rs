@@ -1072,6 +1072,21 @@ async fn list_json<T: DeserializeOwned>(bus: &Bus, store: &kv::Store) -> Result<
     list_json_where(bus, store, |_| true).await
 }
 
+/// Every live value, failing the read if any record is unreadable.
+async fn list_json_strict<T: DeserializeOwned>(bus: &Bus, store: &kv::Store) -> Result<Vec<T>> {
+    let names = keys(bus, store, |_| true).await?;
+    let mut records = Vec::with_capacity(names.len());
+    for key in names {
+        check_kv_key(&key)?;
+        if let Some(entry) = live_entry(store, &key).await? {
+            let record = serde_json::from_slice(&entry.value)
+                .map_err(|error| BusError::Nats(format!("{key} is unreadable: {error}")))?;
+            records.push(record);
+        }
+    }
+    Ok(records)
+}
+
 /// [`list_json`] of the keys `keep` accepts.
 async fn list_json_where<T: DeserializeOwned>(
     bus: &Bus,

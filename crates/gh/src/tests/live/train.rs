@@ -700,6 +700,15 @@ async fn train_build_request_recovers_each_interrupted_dispatch() {
 
 #[tokio::test]
 async fn train_removes_car_with_stored_not_run_after_restart() {
+    train_rechecks_transient_departure(false).await;
+}
+
+#[tokio::test]
+async fn train_readmits_after_threads_resolve_at_the_same_ready_head() {
+    train_rechecks_transient_departure(true).await;
+}
+
+async fn train_rechecks_transient_departure(unresolved: bool) {
     use serde_json::{Value, json};
 
     let Some(r) = GateRig::start(false).await else {
@@ -732,17 +741,19 @@ async fn train_removes_car_with_stored_not_run_after_restart() {
         });
     }
     train::write(&r.b, "demo", &lock, &mut snap).await.unwrap();
-    r.b.verdict_put(
-        &r.key(&r.head, &r.m1).await,
-        &format!(
-            "{} {} not-run 20261129-120000-aaaaaa parked r{} untrusted build error",
-            r.head,
-            r.m1,
-            r.rev().await
-        ),
-    )
-    .await
-    .unwrap();
+    if !unresolved {
+        r.b.verdict_put(
+            &r.key(&r.head, &r.m1).await,
+            &format!(
+                "{} {} not-run 20261129-120000-aaaaaa parked r{} untrusted build error",
+                r.head,
+                r.m1,
+                r.rev().await
+            ),
+        )
+        .await
+        .unwrap();
+    }
     lock.release().await;
 
     let pr = |number| {
@@ -764,12 +775,21 @@ async fn train_removes_car_with_stored_not_run_after_restart() {
         "late":{"nodes":[{"author":{"login":"octo"}, "body":format!("[codex] Ready: demo#7 at {}", r.head), "createdAt":"2026-11-29T00:00:00Z"}]}});
     let batch =
         json!({"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"nodes":[node]}}}});
-    let mut gh = FakeGh::default()
+    let github = |resolved| {
+        FakeGh::default()
         .on(
-            "pullRequest(number:",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+            "pullRequest(number: 7)",
+            &json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[
+                {"isResolved":resolved,"comments":{"nodes":[{"author":{"login":"reviewer","__typename":"User"}}]}}
+            ]}}}}}).to_string(),
         )
-        .on("api graphql", &batch.to_string())
+                .on(
+                    "pullRequest(number: 8)",
+                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+                )
+                .on("api graphql", &batch.to_string())
+                .on("pulls/8/files", "[]")
+                .on("application/vnd.github.v3.diff", &fixture("pr.diff"))
         .on("pulls/7", &pr(7))
         .on("pulls/8", &pr(8))
         .on(
@@ -778,15 +798,13 @@ async fn train_removes_car_with_stored_not_run_after_restart() {
         )
         .on("compare/", r#"{"ahead_by":0}"#)
         .on("/check-runs?", r#"{"check_runs":[]}"#)
-        .on("/status?", r#"{"statuses":[]}"#);
-    for _ in 0..1 {
-        gh = gh.once("issues/7/comments?", &reviewed);
-    }
-    let gh = gh
+        .on("/status?", r#"{"statuses":[]}"#)
+        .once("issues/7/comments?", &reviewed)
         .on("issues/7/comments?", &json!(posted).to_string())
         .on("issues/8/comments?", &reviewed)
-        .on("-X POST", "{}");
-    let gh = auto_land_fixture(gh, &s.full("demo"), &r.m1);
+        .on("-X POST", "{}")
+    };
+    let gh = auto_land_fixture(github(!unresolved), &s.full("demo"), &r.m1);
     let origin = r.seed.parent().unwrap().join("origin.git");
     let other = bus(&r.h).await;
     let lines = train::step(
@@ -817,16 +835,54 @@ async fn train_removes_car_with_stored_not_run_after_restart() {
     let calls = gh.calls();
     assert_eq!(calls.iter().filter(|c| c.contains("-X POST")).count(), 1);
     assert!(!calls.iter().any(|c| c.contains("untrusted build error")));
-    assert_eq!(resumed.left[0].why, "local build did not run");
+    assert_eq!(
+        resumed.left[0].why,
+        if unresolved {
+            "unresolved review threads"
+        } else {
+            "local build did not run"
+        }
+    );
     assert!(resumed.left[0].infrastructure.is_some());
     let url = origin.to_str().unwrap();
-    train::drop_car(&gh, &s, &other, "demo", 8, url, false)
-        .await
-        .unwrap();
+    if unresolved {
+        let lock = LandLock::acquire(&other, "demo", "rebuild complete", Duration::ZERO)
+            .await
+            .unwrap();
+        let mut snap = train::read(&other, "demo").await.unwrap();
+        snap.train.cars[0].rebuild = false;
+        train::write(&other, "demo", &lock, &mut snap)
+            .await
+            .unwrap();
+        lock.release().await;
+        let key =
+            hgl_ai_proto::build::verdict_key("demo", 8, r.name, &r.head, &r.m1, r.rev().await);
+        other
+            .verdict_put(
+                &key,
+                &format!(
+                    "{} {} pass 20261129-120000-aaaaab parked r{}",
+                    r.head,
+                    r.m1,
+                    r.rev().await
+                ),
+            )
+            .await
+            .unwrap();
+    } else {
+        train::drop_car(&gh, &s, &other, "demo", 8, url, false)
+            .await
+            .unwrap();
+    }
     let pass = train::step(&gh, &s, &other, "demo", url, false, None)
         .await
         .unwrap();
-    assert!(pass.lines.is_empty(), "the infra block still holds");
+    if unresolved {
+        assert_eq!(pass.lines, ["#8: land front"]);
+        assert_eq!(pass.front.unwrap().pr, 8);
+    } else {
+        assert!(pass.lines.is_empty(), "the transient block still holds");
+    }
     r.b.verdict_put(
         &r.key(&r.head, &r.m1).await,
         &format!(
@@ -839,10 +895,23 @@ async fn train_removes_car_with_stored_not_run_after_restart() {
     .await
     .unwrap();
     let restarted = bus(&r.h).await;
-    let pass = train::step(&gh, &s, &restarted, "demo", url, false, None)
+    let resolved = auto_land_fixture(github(true), &s.full("demo"), &r.m1);
+    let pass = train::step(&resolved, &s, &restarted, "demo", url, false, None)
         .await
         .unwrap();
-    assert_eq!(pass.lines, ["#7: entered train"]);
+    if unresolved {
+        assert_eq!(pass.lines, ["#8: land front", "#7: entered train"]);
+        let revision = restarted
+            .state_get("train.demo")
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        let front = serde_json::to_value(pass.front.unwrap()).unwrap();
+        assert_eq!(front["revision"], revision);
+    } else {
+        assert_eq!(pass.lines, ["#7: entered train"]);
+    }
     assert!(
         !train::read(&restarted, "demo")
             .await
@@ -5336,4 +5405,164 @@ async fn one_pass_builds_successive_clean_cars_after_read_back() {
         2
     );
     lock.release().await;
+}
+
+/// A delta receipt arrives before its predecessor lands. The preferred child cannot
+/// enter first, even if both PRs target main and the predecessor later closes unmerged.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn stacked_pr_waits_for_predecessor_and_then_uses_its_delta_receipt() {
+    use crate::{bot::NoteState, candidates::Candidate, gate};
+    use serde_json::json;
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let s = settings();
+    let repo = "alpha";
+    let full = s.full(repo);
+    let main = "a".repeat(40);
+    let parent = "b".repeat(40);
+    let after = "c".repeat(40);
+    register_pr_author(&bus, repo).await;
+    let mut parent_tree = bus.trees().await.unwrap().pop().unwrap();
+    parent_tree.task.issue = 8;
+    parent_tree.branch = Some("parent".into());
+    bus.tree_put(&parent_tree).await.unwrap();
+    // The coordinator binds each Ready PR to its author's task before admission.
+    for (pr, task) in [(7, 980), (8, 8)] {
+        crate::authors::record(&bus, repo, pr, [task], [hgl_ai_proto::Family::Gpt])
+            .await
+            .unwrap();
+    }
+    for (pr, head, review_base) in [(7, HEAD, Some(parent.clone())), (8, parent.as_str(), None)] {
+        let mut receipt = state::parse_receipt(&fixture("receipt.json")).unwrap();
+        receipt.pr = pr;
+        receipt.head = head.into();
+        receipt.main.clone_from(&main);
+        receipt.review_base = review_base;
+        let mut note = Note::new(
+            receipt.reviewer.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&receipt).unwrap(),
+        );
+        note.repo = Some(repo.into());
+        note.issue = pr;
+        note.head = Some(head.into());
+        bus.send(&note).await.unwrap();
+    }
+    let child_pr = crate::testutil::json("pr-open.json");
+    let mut parent_pr = child_pr.clone();
+    parent_pr["number"] = json!(8);
+    parent_pr["head"]["ref"] = json!("parent");
+    parent_pr["head"]["sha"] = json!(parent);
+    let github = |base: &str, open: bool| {
+        let opens = if open {
+            json!([child_pr, parent_pr])
+        } else {
+            json!([child_pr])
+        };
+        let gh = FakeGh::default()
+            .on("pulls?state=open", &opens.to_string())
+            .on(
+                &format!("{main}...{HEAD}?per_page=100"),
+                &json!({"ahead_by":2,"commits":[{"sha":parent},{"sha":HEAD}]}).to_string(),
+            )
+            .on(
+                &format!("{main}...{parent}?per_page=100"),
+                &json!({"ahead_by":1,"commits":[{"sha":parent}]}).to_string(),
+            )
+            .on(
+                &format!("{parent}...{base}?per_page=1"),
+                &json!({"status": if base == after {"ahead"} else {"behind"}}).to_string(),
+            )
+            .on("compare/", r#"{"ahead_by":0}"#)
+            .on(
+                "git/ref/heads/main",
+                &json!({"object":{"sha":base}}).to_string(),
+            )
+            .on(
+                "reviewThreads",
+                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+            )
+            .on("check-runs", r#"{"check_runs":[]}"#)
+            .on("/status?", r#"{"statuses":[]}"#)
+            .on("/files?", &fixture("pr-files.json"))
+            .on(
+                "Accept: application/vnd.github.v3.diff",
+                &fixture("pr.diff"),
+            )
+            .on("pulls/7", &child_pr.to_string())
+            .on("pulls/8", &parent_pr.to_string());
+        auto_land_fixture(gh, &full, base).on("alpha/issues/8", &json!({"number":8,"labels":[],"pull_request":{},"repository_url":format!("https://api.github.com/repos/{full}")}).to_string())
+    };
+    let evaluate = async |gh: &FakeGh| {
+        Box::pin(gate::evaluate(
+            gh,
+            &s,
+            Some(&bus),
+            repo,
+            7,
+            HEAD,
+            gate::Pr::from_rest(&child_pr).unwrap(),
+            &gate::Opts::default(),
+            false,
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+    };
+    let gh = github(&main, true);
+    assert!(
+        evaluate(&gh)
+            .await
+            .line
+            .contains("stacked on #8 (not landed)")
+    );
+    let candidate = |number, head: &str| Candidate {
+        repo: repo.into(),
+        number,
+        head: head.into(),
+        note: NoteState::Ready,
+        ready_at: chrono::DateTime::UNIX_EPOCH,
+        url: String::new(),
+    };
+    let gate = train::GateAdapter {
+        gh: &gh,
+        settings: &s,
+        bus: &bus,
+        repo,
+        url: "unused",
+        builds: None,
+    };
+    let lock = LandLock::acquire(&bus, repo, "train", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&bus, repo).await.unwrap();
+    let added = Box::pin(train::admit(
+        &gh,
+        &s,
+        &bus,
+        repo,
+        &lock,
+        &mut snapshot,
+        &[candidate(7, HEAD), candidate(8, &parent)],
+        &gate,
+        false,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(added, [8], "{:?}", gh.calls());
+    let closed = evaluate(&github(&main, false)).await;
+    assert_eq!(closed.kind(), gate::Kind::Blocked, "{}", closed.line);
+    assert!(
+        closed
+            .line
+            .contains("ROLE-11: no clean review receipt at the head"),
+        "{}",
+        closed.line
+    );
+    let landed = evaluate(&github(&after, false)).await;
+    assert_eq!(landed.kind(), gate::Kind::WouldMerge, "{}", landed.line);
+    assert!(landed.line.contains("reviewed head receipt r1/claude"));
 }

@@ -48,6 +48,7 @@ async fn roles_hold_and_seats_cannot_speak_as_the_owner() {
     seat_bus.trees().await.unwrap();
     // Usage records, their history and labels (PROTO-23).
     let usage = hgl_ai_proto::UsageRecord {
+        profile: None,
         runtime: hgl_ai_proto::Runtime::Codex,
         account: hgl_ai_proto::account_fingerprint("acct"),
         label: None,
@@ -75,6 +76,7 @@ async fn roles_hold_and_seats_cannot_speak_as_the_owner() {
     seat_bus
         .usage_quota_refusal(
             &hgl_ai_proto::QuotaRefusal {
+                profile: None,
                 runtime: usage.runtime,
                 account: usage.account.clone(),
                 host: usage.host.clone(),
