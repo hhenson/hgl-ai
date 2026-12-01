@@ -158,7 +158,7 @@ pub const THREADS_HISTORY: i64 = 5;
 /// `HGL_OWNER` drops a resent event within this window.
 pub const OWNER_DUPLICATE_WINDOW: Duration = Duration::from_secs(86_400);
 /// A lease in `HGL_LOCKS` expires this long after its last write (§3).
-pub const LOCKS_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+pub const LOCKS_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 /// An `HGL_ENDED` record outlives every note sent before it: the stream's `max_age` and a day.
 pub const ENDED_MAX_AGE: Duration = Duration::from_secs(NOTES_MAX_AGE.as_secs() + 86_400);
 /// Inbox `ack_wait` (§3); the bridge extends it with `in_progress` (PROTO-8).
