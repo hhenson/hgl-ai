@@ -834,6 +834,24 @@ impl Trees {
         })
     }
 
+    /// Whether the checkout is still on this task record's local branch.
+    pub fn checkout_matches(&self, dir: &Path, file: &TaskFile) -> Result<bool> {
+        let Some(local) = file.local() else {
+            return Ok(false);
+        };
+        let out = self.git.output(
+            &dir.join("src"),
+            ["symbolic-ref", "--quiet", "--short", "HEAD"],
+        )?;
+        if out.ok {
+            return Ok(out.stdout.trim() == local);
+        }
+        if out.code == Some(1) {
+            return Ok(false);
+        }
+        Err(TreeError::Invalid("could not read checkout branch".into()))
+    }
+
     /// The checked-out task branch when it differs from the recorded local branch.
     pub fn adoption_candidate(&self, dir: &Path, file: &TaskFile) -> Result<Option<String>> {
         if file.review {
@@ -851,11 +869,7 @@ impl Trees {
             };
         }
         let branch = out.stdout.trim();
-        let starts = slug::branch_starts(&self.github.branch_prefix, file.issue);
-        if file.local() == Some(branch)
-            || !starts.iter().any(|p| branch.starts_with(p))
-            || hgl_ai_proto::check_branch(branch).is_err()
-        {
+        if file.local() == Some(branch) || hgl_ai_proto::check_branch(branch).is_err() {
             return Ok(None);
         }
         Ok(Some(branch.to_string()))
@@ -882,6 +896,17 @@ impl Trees {
             ));
         }
         let src = dir.join("src");
+        if !self
+            .git
+            .run_bytes_env(
+                &src,
+                ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                &[],
+            )?
+            .is_empty()
+        {
+            return Ok(false);
+        }
         match self.refresh_to(&src, branch, branch, &pushed)? {
             Refresh::Blocked { .. } => return Ok(false),
             Refresh::Current | Refresh::Forwarded(_) => {}
@@ -890,6 +915,7 @@ impl Trees {
             .run(&src, ["branch", &format!("--set-upstream-to={tracking}")])?;
         file.branch = Some(branch.to_string());
         file.local_branch = None;
+        file.start = pushed;
         write_task(dir, file)?;
         Ok(true)
     }
@@ -1847,6 +1873,20 @@ fn held_open_or_age(probe: std::io::Result<bool>, age: Option<std::time::Duratio
 
 pub fn read_task(dir: &Path) -> Result<TaskFile> {
     read_task_file(&dir.join(TASK_FILE))
+}
+
+/// Read a tree record, including one set aside by an interrupted removal.
+pub fn read_task_or_removing(dir: &Path) -> Result<TaskFile> {
+    match std::fs::symlink_metadata(dir.join(TASK_FILE)) {
+        Ok(_) => read_task(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            read_task_file(&dir.join(REMOVING_FILE))
+        }
+        Err(source) => Err(TreeError::Io {
+            path: dir.join(TASK_FILE),
+            source,
+        }),
+    }
 }
 
 /// Read `p` as a regular file: never through a symlink, never waiting on a FIFO, at most

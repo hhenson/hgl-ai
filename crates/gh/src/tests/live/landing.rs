@@ -1661,7 +1661,7 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
             .iter()
             .rfind(|call| call.contains("POST") && call.contains("issues/7/comments"))
             .unwrap()
-            .contains("Closes #980.")
+            .contains("Heads are in state/main.")
     );
     assert_eq!(landed_notes(&b).await.len(), 3, "no note sent again");
     assert!(
