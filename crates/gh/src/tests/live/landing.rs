@@ -517,11 +517,12 @@ async fn gate_keeps_all_pr_ready_families_when_the_tree_moves() {
     let b = bus(&h).await;
     authored_and_reviewed(&b).await;
     let mut tree = b.trees().await.unwrap().pop().unwrap();
+    tree.families = vec![hgl_ai_proto::Family::Gpt, hgl_ai_proto::Family::Claude];
     tree.branch = Some("codex/980-another-pr".into());
     b.tree_put(&tree).await.unwrap();
     let now = hgl_ai_proto::utc_now_stamp();
     let record = format!(
-        "# read {now}\nalpha\t7\t{HEAD}\topen\tclean\t0\tpass\t{now}\n# author\talpha\t7\tw4\tcodex\tgpt\tgpt-6.2-astra\n# author\talpha\t7\tw10\tclaude\tclaude\tclaude-opus-5-5\n# author\talpha\t7\tw4\tcodex\tgpt\tgpt-6.2-astra\n"
+        "# read {now}\nalpha\t7\t{HEAD}\topen\tclean\t0\tpass\t{now}\n# author\talpha\t7\tw4\tcodex\tgpt\tgpt-6.2-astra\n# task\talpha\t7\t980\n"
     );
     b.state_put(crate::state::KEY_PRS, &record).await.unwrap();
 

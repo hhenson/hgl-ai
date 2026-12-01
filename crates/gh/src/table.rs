@@ -7,21 +7,23 @@
 //! REPO<TAB>NUMBER<TAB>HEAD<TAB>draft|open<TAB>BOT<TAB>UNRESOLVED<TAB>CHECKS<TAB>UPDATED
 //! # pr<TAB>REPO<TAB>NUMBER<TAB>PASSED<TAB>TOTAL
 //! # author<TAB>REPO<TAB>NUMBER<TAB>SEAT<TAB>RUNTIME<TAB>FAMILY<TAB>MODEL
+//! # task<TAB>REPO<TAB>NUMBER<TAB>ISSUE
 //! ```
 //!
 //! UPDATED is the UTC time of the reading, in the compact form of a note's `created_at`.
 //! The `# pr` line after a row gives its checks passed and in all, for the console's page;
 //! a row without a rollup has none. A reader of the rows alone skips it, and a reader of it
 //! skips fields after TOTAL. Each `# author` line records one family from the PR's Ready
-//! history at that head, with the latest identity for the family. The coordinator carries
-//! this history across comment windows; the gate unions it with the task's tree families.
+//! history at that head, with the latest identity for the family. `# task` records the
+//! registered task at Ready. The coordinator carries both across comment windows; the gate
+//! unions the families with those of the recorded task's trees.
 //! Also here: `hold` from the GraphQL allowance, and the alerts a round raises.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use hgl_ai_proto::{Family, Runtime, Seat};
+use hgl_ai_proto::{Family, Runtime, Seat, TreeRecord};
 use regex::Regex;
 use serde_json::Value;
 
@@ -91,6 +93,8 @@ pub struct PrDetail {
     pub counts: Option<(u64, u64)>,
     /// Every family stated by a Ready at this head, with the latest identity for each.
     pub authors: Vec<PrAuthor>,
+    /// The registered task at Ready, retained if its tree later moves to another PR.
+    pub task: Option<u64>,
 }
 
 impl PrDetail {
@@ -236,13 +240,40 @@ impl Table {
                     r.repo, r.number, a.seat, a.runtime, a.family, a.model
                 ));
             }
+            if let Some(task) = r.detail.task {
+                s.push_str(&format!("# task\t{}\t{}\t{task}\n", r.repo, r.number));
+            }
         }
         s
     }
 
-    /// Keep prior Ready families when the current comment windows omit them. A new head starts
-    /// a new history; a newly read Ready replaces only its own family's identity.
-    pub(crate) fn carry_author_history(&mut self, previous: &[Row]) {
+    /// Record the registered task for each standing Ready at the snapshot head.
+    pub(crate) fn record_ready_tasks(&mut self, infos: &[PrInfo], trees: &[TreeRecord]) {
+        for info in infos {
+            if info.ready_at.is_none() {
+                continue;
+            }
+            let Some(task) = crate::state::registered_pr_task(
+                trees,
+                &info.row.repo,
+                &info.branch,
+                info.row.number,
+            ) else {
+                continue;
+            };
+            if let Some(row) = self.rows.iter_mut().find(|row| {
+                row.repo == info.row.repo
+                    && row.number == info.row.number
+                    && row.head == info.row.head
+            }) {
+                row.detail.task = Some(task);
+            }
+        }
+    }
+
+    /// Keep prior Ready history when the current comment windows omit it. A new head starts
+    /// a new history; newly read records replace only their own family or task identity.
+    pub(crate) fn carry_ready_history(&mut self, previous: &[Row]) {
         for row in &mut self.rows {
             let Some(before) = previous.iter().find(|before| {
                 before.repo == row.repo
@@ -253,6 +284,7 @@ impl Table {
             };
             let current = std::mem::take(&mut row.detail.authors);
             row.detail.authors.clone_from(&before.detail.authors);
+            row.detail.task = row.detail.task.or(before.detail.task);
             for author in current {
                 row.detail.record_author(author);
             }
@@ -271,7 +303,18 @@ impl Table {
                     });
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("# author\t") {
+            if let Some(rest) = line.strip_prefix("# task\t") {
+                if let [repo, num, task, ..] = rest.split('\t').collect::<Vec<_>>()[..]
+                    && let Ok(task) = task.parse()
+                    && let Some(r) = t
+                        .rows
+                        .iter_mut()
+                        .rev()
+                        .find(|r| r.repo == repo && num.parse() == Ok(r.number))
+                {
+                    r.detail.task = Some(task);
+                }
+            } else if let Some(rest) = line.strip_prefix("# author\t") {
                 let fields = rest.split('\t').collect::<Vec<_>>();
                 if fields.len() == 6
                     && let Some(author) = PrAuthor::parse(&fields[2..])
@@ -541,6 +584,7 @@ fn pr_info(
     let mut detail = PrDetail {
         counts: rollup.and_then(check_counts),
         authors: Vec::new(),
+        task: None,
     };
     for body in ready_bodies_at(&notes, &head) {
         if let Some(author) = PrAuthor::from_ready(body) {
@@ -1064,22 +1108,45 @@ mod tests {
         assert_eq!(history.row.detail.authors[0].family, Family::Claude);
         assert_eq!(history.row.detail.authors[1].seat.as_str(), "w5");
         assert_eq!(history.row.detail.authors[1].model, "gpt-6.2-astra");
-        let table = Table {
+        let mut table = Table {
             rows: vec![history.row.clone()],
             ..Table::default()
         };
+        let tree = TreeRecord {
+            host: "h".into(),
+            seat: Seat::new("w4").unwrap(),
+            task: hgl_ai_proto::TaskKey {
+                repo: "alpha".into(),
+                issue: 980,
+            },
+            review: false,
+            path: "p".into(),
+            branch: Some(history.branch.clone()),
+            created_at: "x".into(),
+            size_bytes: 0,
+            families: vec![Family::Gpt, Family::Claude],
+            class: None,
+            class_seq: None,
+            seq: None,
+            handoff_seq: None,
+        };
+        table.record_ready_tasks(std::slice::from_ref(&history), &[tree]);
+        assert_eq!(table.rows[0].detail.task, Some(980));
         assert_eq!(Table::parse(&table.render()), table);
 
         let mut current = Table {
             rows: vec![alpha11_with(&[("octo", latest_gpt, "2026-01-05T13:00:00Z")]).row],
             ..Table::default()
         };
-        current.carry_author_history(&table.rows);
+        current.carry_ready_history(&table.rows);
         assert_eq!(current.rows[0].detail.authors, history.row.detail.authors);
+        assert_eq!(current.rows[0].detail.task, Some(980));
         current.rows[0].head = "3".repeat(40);
         current.rows[0].detail.authors.clear();
-        current.carry_author_history(&table.rows);
+        current.rows[0].detail.task = None;
+        current.carry_ready_history(&table.rows);
         assert!(current.rows[0].detail.authors.is_empty());
+        assert_eq!(current.rows[0].detail.task, None);
     }
 
     #[test]

@@ -127,7 +127,10 @@ async fn publish(
     };
     let queue = alerts::stage(b, s, pending, &table::alerts(&prev, infos), revision).await?;
     let mut current = t.clone();
-    current.carry_author_history(&prev);
+    current.carry_ready_history(&prev);
+    if infos.iter().any(|info| info.ready_at.is_some()) {
+        current.record_ready_tasks(infos, &b.trees().await?);
+    }
     let mut rendered = current.render();
     for repo in s.repos.iter().filter(|repo| s.train_allowed(repo)) {
         let order = match crate::train::preferred_order(b, repo).await {
