@@ -91,20 +91,28 @@ impl Drop for Sleeper {
     }
 }
 
-pub fn require(role: Role) -> io::Result<()> {
+/// For the builder role, the node canary under this process's PATH, which
+/// builder steps inherit.
+pub fn require(role: Role) -> io::Result<Option<NodeCanary>> {
     use std::os::unix::fs::MetadataExt;
     if !cfg!(target_os = "macos") {
         return Err(io::Error::other("Seatbelt requires macOS"));
     }
-    run(role, fs::metadata("/dev/console")?.uid(), false)
+    run(role, fs::metadata("/dev/console")?.uid(), false, None)
 }
 
 /// Invoked in the role account, outside the profile. A new canary, peer process
 /// and scratch directory for every invocation, including after an OS update.
 /// `network`: the fetch probe also requires a permitted connection on 443.
-pub fn run(role: Role, console_uid: u32, network: bool) -> io::Result<()> {
+/// `step_path`: the PATH builder steps get (default: this process's own).
+pub fn run(
+    role: Role,
+    console_uid: u32,
+    network: bool,
+    step_path: Option<&OsStr>,
+) -> io::Result<Option<NodeCanary>> {
     if role == Role::Fetch {
-        return run_fetch(console_uid, network);
+        return run_fetch(console_uid, network).map(|()| None);
     }
     let home = service_home()?;
     let work = tempfile::tempdir_in(&home)?;
@@ -167,7 +175,94 @@ pub fn run(role: Role, console_uid: u32, network: bool) -> io::Result<()> {
     if !output.status.success() {
         return Err(io::Error::other("Seatbelt observer did not finish"));
     }
-    Ok(())
+    if role != Role::BuilderStep {
+        return Ok(None);
+    }
+    let path = step_path
+        .map(OsStr::to_owned)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    node_canary(&home, work.path(), &path).map(Some)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeCanary {
+    Passed,
+    NotFound,
+}
+
+impl NodeCanary {
+    /// The probe's output line, which doctor matches.
+    pub fn line(self) -> &'static str {
+        match self {
+            Self::Passed => "node canary passed",
+            Self::NotFound => "node not found on the builder step PATH",
+        }
+    }
+}
+
+/// A builder step's stdout and stderr are a log file outside its grants. Run
+/// `node --version` as a step would: the builder-step profile with no grant of
+/// its own, `env -i` with the step PATH, output into a file outside the grants.
+/// node aborts at startup when the profile hides that file's metadata
+/// (hgl-ai#583).
+pub(crate) fn node_canary(home: &Path, work: &Path, step_path: &OsStr) -> io::Result<NodeCanary> {
+    if !on_path(step_path, "node") {
+        return Ok(NodeCanary::NotFound);
+    }
+    let log = tempfile::NamedTempFile::new_in(home)?;
+    let launch = Launch::builder_step(work, work, home, log.path())?;
+    let status = canary_command(&launch, step_path)?
+        .current_dir(work)
+        .stdin(Stdio::null())
+        .stdout(log.reopen()?)
+        .stderr(log.reopen()?)
+        .status()?;
+    let mut head = [0u8; 2];
+    let read = io::Read::read(&mut log.reopen()?, &mut head)?;
+    canary_verdict(status.success(), &head[..read]).map(|()| NodeCanary::Passed)
+}
+
+/// Takes the launch by reference, so it cannot add a grant.
+pub(crate) fn canary_command(launch: &Launch, step_path: &OsStr) -> io::Result<Command> {
+    canary_command_via(launch, Path::new(EXEC), step_path)
+}
+
+/// `launcher` is sandbox-exec except in tests, which run where it is absent.
+pub(crate) fn canary_command_via(
+    launch: &Launch,
+    launcher: &Path,
+    step_path: &OsStr,
+) -> io::Result<Command> {
+    let mut cmd = launch.with_launcher(launcher, OsStr::new("/usr/bin/env"))?;
+    cmd.arg("-i");
+    let mut path = OsString::from("PATH=");
+    path.push(step_path);
+    cmd.arg(path);
+    for (key, val) in &launch.env {
+        let mut pair = key.clone();
+        pair.push("=");
+        pair.push(val);
+        cmd.arg(pair);
+    }
+    cmd.args(["node", "--version"]);
+    Ok(cmd)
+}
+
+pub(crate) fn on_path(step_path: &OsStr, program: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(step_path)
+        .filter(|dir| dir.is_absolute())
+        .filter_map(|dir| fs::metadata(dir.join(program)).ok())
+        .any(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+pub(crate) fn canary_verdict(success: bool, head: &[u8]) -> io::Result<()> {
+    if success && head.first() == Some(&b'v') {
+        Ok(())
+    } else {
+        Err(io::Error::other("Seatbelt probe failed: node"))
+    }
 }
 
 /// The fetch probe: the production composition ([`crate::fetch_launch`]) on the real
