@@ -298,7 +298,9 @@ pub(crate) async fn predict_with_token(
 }
 
 /// The tree of `head` merged onto `base` (hgl-ai#600): `head`'s own tree when it already
-/// contains `base`, else the clean merge's; `None` when they conflict.
+/// contains `base`, else the clean merge's; `None` when they conflict. Merged as the
+/// builder does (base checked out, head merged in): order-sensitive attributes such as
+/// `merge=union` give another tree the other way round.
 pub(crate) async fn merged_tree(
     url: &str,
     head: &str,
@@ -306,7 +308,7 @@ pub(crate) async fn merged_tree(
     token: Option<&str>,
 ) -> Result<Option<String>> {
     let dir = fetch_commits(url, &[head, base], token).await?;
-    match merge_tree(dir.path(), head, base).await? {
+    match merge_tree(dir.path(), base, head).await? {
         Prediction::Clean(tree) => Ok(Some(tree)),
         _ => Ok(None),
     }
@@ -1030,6 +1032,28 @@ mod tests {
         assert!(moved.is_some() && moved != built);
         let conflict = repo.commit("b", "main\n");
         assert_eq!(merged_tree(url, &car, &conflict, None).await.unwrap(), None);
+    }
+
+    /// Codex on #632: with `merge=union` the merge order shows in the tree. The landing
+    /// tree is the builder's: the base checked out and the head merged into it.
+    #[tokio::test]
+    async fn merged_tree_merges_in_the_builders_direction() {
+        let repo = Repo(tempfile::tempdir().unwrap());
+        repo.git(&["init", "-q", "--template=", "-b", "main"]);
+        repo.commit(".gitattributes", "u merge=union\n");
+        repo.commit("u", "x\n");
+        repo.git(&["switch", "-qc", "car"]);
+        let car = repo.commit("u", "x\nhead\n");
+        repo.git(&["switch", "-q", "main"]);
+        let base = repo.commit("u", "x\nbase\n");
+        let url = repo.0.path().to_str().unwrap();
+        let tree = merged_tree(url, &car, &base, None).await.unwrap();
+        repo.git(&["merge", "-q", "--no-edit", &car]);
+        assert_eq!(
+            std::fs::read_to_string(repo.0.path().join("u")).unwrap(),
+            "x\nbase\nhead\n"
+        );
+        assert_eq!(tree, Some(repo.git(&["rev-parse", "HEAD^{tree}"])));
     }
 
     #[test]
