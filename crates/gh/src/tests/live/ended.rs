@@ -182,7 +182,9 @@ async fn a_landing_in_flight_is_left_to_gh_land() {
     ended::round(&gh, &s, &b).await.unwrap();
     assert!(ends(&b).await.is_empty());
     // The landing done: its record gone, its line logged. Still `gh land`'s.
-    crate::progress::delete_for_test(&b, "alpha", 12).await.unwrap();
+    crate::progress::delete_for_test(&b, "alpha", 12)
+        .await
+        .unwrap();
     store::put_latest(
         &b,
         state::KEY_LANDED,

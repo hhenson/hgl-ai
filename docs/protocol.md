@@ -315,25 +315,36 @@ alert is sent once per standing Ready while it is retained.
   3 days). The bridge posts that list and the disk use of `work_root` to the
   controller daily.
 - **PROTO-25 — Ends by any route (hgl-ai#538).** Each coordinator round reads, in one
-  GraphQL query, every task with a tree in `HGL_TREES`. A pull request merged outside
-  `gh land` (the GitHub UI, any other route), an issue closed, or an open issue whose
-  branch's pull request merged after its trees were made, gets the `landed` or `closed`
-  note `gh land` would send, to `all`. Its `created_at` is GitHub's merge or close
-  time, so a resend is the same message and the hub drops it. A merge in `landed.log` is
-  left to `gh land`. Once a day (`[limits] reclaim`), an open implementor task with no
-  open pull request on its branch and no note for `reclaim_idle` is listed to the
-  controller (`dry-run`, the default) or gets `closed` (`on`). The bridge's daily report
-  lists cargo target directories (they hold `CACHEDIR.TAG`, at most three levels under
-  `work_root`) over `target_budget_gb` that no turn holds and cargo did not use for a
-  day, and removes them when `reclaim = "on"`.
+  GraphQL query, every task with a tree in `HGL_TREES`. A task ends only on evidence that
+  names it: its own issue or pull request closed, or the latest pull request from one of
+  its branches, in its own repository (a fork's branch of the same name never counts),
+  merged or closed unmerged after its newest tree and last note, with none open on any of
+  its branches. It gets the `landed` or `closed` note `gh land` would send, to `all`,
+  with GitHub's merge or close time as `created_at`, so a resend is the same message and
+  the hub drops it. A read that does not cover every branch (more than eight) or every
+  closed pull request of one ends nothing. A pull request with a landing record
+  (`landing.<repo>.<pr>`, read after the GitHub read) or in `landed.log` is `gh land`'s.
+  Once a day (`[limits] reclaim`), an open implementor task with no open pull request and
+  no note for `reclaim_idle` is listed to the controller (`dry-run`, the default) or gets
+  `closed` (`on`); the pass's notes are recorded with it before any is sent and sent as
+  recorded after a restart. The bridge's daily report lists each task tree's `build`
+  directory (`CARGO_TARGET_DIR`, with the recipe's `build/target` and
+  `build/intermediates`) over `target_budget_gb` that no turn holds and that saw no
+  build and no turn (its logs, prompts and `build-logs`) for a day, judged and removed
+  under the tree's turn lock when `reclaim = "on"`. No other directory (a checkout, a
+  clone, salvage) is ever removed by the pass.
 - **PROTO-26 — Low disk is told (hgl-ai#538).** A bridge tells the controller, naming the
   largest directories under `work_root`, once when free space falls below twice
-  `min_free_gb`, once below it and hourly while that lasts, and once when it clears. Its
-  heartbeat carries `min_free_gb`. The coordinator checks the heartbeats every minute and
-  posts the same thresholds as owner status reports marked `disk_alert` (`low`,
-  `critical`, `clear`), naming the host's largest trees; the console sends `low` and
-  `critical` to its notification channels (`#hgl-alerts`). The telemetry page's Hosts
-  tab shows each host's free disk.
+  `min_free_gb`, once below it and hourly while that lasts, and once when it clears. The
+  alert is kept in `<data_dir>/bridge/disk-alert.json` from before its send until the hub
+  takes it: a failed send is tried again, a restart neither loses nor repeats it. A
+  failed reading is no alert. The heartbeat carries `min_free_gb` and `free_measured`.
+  The coordinator checks the heartbeats every minute and posts the same thresholds as owner
+  status reports marked `disk_alert` (`low`, `critical`, `clear`), naming the host's
+  largest trees; a heartbeat without a reading is skipped. The console sends `low` and
+  `critical` to its notification channels (`#hgl-alerts`) once per status sequence,
+  keeping one no channel took and retrying it with the `p1` notifications. The telemetry
+  page's Hosts tab shows each host's free disk.
 
 ## 6. Seats and failover
 
@@ -474,7 +485,7 @@ alert is sent once per standing Ready while it is retained.
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
 | `botreq.<digest>` | coordinator, owner bot worker | An exact-head bot request queued by review routing. The owner worker uses the same intent for recovery, removes it after recording the request, and retries independently of the PR table. |
 | `train.build.<repo>.<pr>.<name>` | train under the landing lock, builder for cleanup | Latest gate build request for the verdict. Records the head, base, recipe, job ID and builder before publishing the job. A later train pass resumes dispatch or waits for the recorded job. The builder purges the slot once GitHub confirms the PR merged or closed, even before train admission. |
-| `coord.ended` | coordinator service | JSON `{"sent": {"repo#number": stamp}, "reclaimed_at"}`: the ends PROTO-25 sent, kept while the task's trees remain, and the last reclaim pass. |
+| `coord.ended` | coordinator service | JSON `{"sent": {"repo#number": stamp}, "reclaimed_at", "pending": [note]}`: the ends PROTO-25 sent, kept while the task's trees remain, the last reclaim pass, and its notes until they are sent. |
 | `coord.disk` | coordinator service | JSON `{"hosts": {host: {level, last_alert}}, "pending": [...]}`: each low host's level and the disk reports (PROTO-26) not yet published, each anchored to the status subject's last sequence. |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |

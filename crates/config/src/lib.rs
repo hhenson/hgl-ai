@@ -205,8 +205,8 @@ pub struct Limits {
     /// reclaimed (the coordinator sends its `closed` note).
     #[serde(default = "default_reclaim_idle")]
     pub reclaim_idle: String,
-    /// Decimal GB a quiet cargo target directory under `work_root` may use before the
-    /// reclaim pass removes it.
+    /// Decimal GB a quiet task tree's `build` directory (`CARGO_TARGET_DIR` and recipe
+    /// outputs) may use before the reclaim pass removes it.
     #[serde(default = "default_target_budget_gb")]
     pub target_budget_gb: u64,
 }
