@@ -211,6 +211,60 @@ fn a_merge_only_review_is_pending_only_where_one_was_asked_and_the_gate_waits_fo
 }
 
 #[test]
+fn only_a_gate_waiting_for_a_reviewer_is_waiting_for_review() {
+    let car = car();
+    let state = |s: &Seen| state_of(&facts(Some((0, &car)), Some(s))).0;
+    let running = seen(
+        Kind::Wait,
+        "alpha #7 CLEAN head 11111111 unresolved 0 behind 0 reviewed no review-running WAIT",
+        true,
+        false,
+    );
+    assert_eq!(state(&running), "waiting for review");
+    for line in [
+        "alpha #7 changed before build request WAIT",
+        "alpha #7 pull request or main moved while checking the tier WAIT",
+    ] {
+        let moved = seen(Kind::Wait, line, true, false);
+        assert_eq!(state(&moved), "waiting", "{line}");
+    }
+}
+
+#[test]
+fn a_tier_one_change_of_the_tiered_repository_needs_no_receipt() {
+    let mut s = crate::testutil::settings();
+    assert!(needs_receipt(&s, "alpha", Some(1)));
+    assert!(needs_receipt(&s, "hgl-ai", Some(2)));
+    assert!(!needs_receipt(&s, "hgl-ai", Some(1)));
+    s.gates.entry("alpha".into()).or_default().review_receipt = false;
+    assert!(!needs_receipt(&s, "alpha", None));
+}
+
+#[test]
+fn a_branch_the_gate_cut_short_is_still_taken_out_of_the_line() {
+    let branch = format!("codex/q7-{}", "long-".repeat(60));
+    let line = format!(
+        "alpha #7 {} review findings BLOCKED",
+        single_line(&branch, 160)
+    );
+    let outcome = Outcome::new(Kind::Blocked, line, false, HEAD);
+    let s = Seen::of(7, BASE, &outcome, &branch);
+    assert_eq!(s.line, "alpha #7 review findings BLOCKED");
+    assert_eq!(s.reason, "review findings");
+    // A line without the branch in its prefix loses no word of its reason.
+    let outcome = Outcome::new(
+        Kind::Blocked,
+        "alpha #7 local build failed BLOCKED".into(),
+        false,
+        HEAD,
+    );
+    assert_eq!(
+        Seen::of(7, BASE, &outcome, "build").reason,
+        "local build failed"
+    );
+}
+
+#[test]
 fn why_a_listed_pull_request_has_not_entered() {
     let mut f = facts(None, None);
     f.ready = false;
@@ -283,6 +337,5 @@ fn a_rewrite_of_the_table_keeps_the_pipeline_of_train_repositories() {
         carried(&table, &s),
         format!("{READ_LINE}20261201T000000Z\n{}", line("alpha"))
     );
-    assert_eq!(without_pipeline(&table), "# read x\n");
     assert_eq!(previous(&table).len(), 2);
 }

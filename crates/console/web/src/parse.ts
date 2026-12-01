@@ -119,6 +119,8 @@ export interface Scheduled {
   repo: string;
   pr: number;
   position: number;
+  /** In the train, not waiting to enter it. */
+  car: boolean;
   head: string;
   base: string | null;
   tier: number | null;
@@ -157,7 +159,7 @@ export function parsePipeline(table: string): { read: string; rows: Scheduled[] 
       return platform && at ? [{ platform, state: at, builder: text(b.builder), job: text(b.job) }] : [];
     });
     rows.push({
-      repo, pr: v.pr, position: v.position, head, state, since, builds,
+      repo, pr: v.pr, position: v.position, car: v.car === true, head, state, since, builds,
       base: text(v.base), tier: count(v.tier) ? v.tier : null, author: text(v.author), why: text(v.why),
       receipt: text(v.receipt), bot: text(v.bot), ready: text(v.ready), gate: text(v.gate),
     });

@@ -473,11 +473,12 @@ repository with a train, the cars in order, then the open pull requests of
 `train.order.<repo>` not entered. Fields: `repo`, `pr`, `position`, `car`,
 `head`, `base`, `tier`, `author`, `state`, `why`, `receipt`, `bot`, `builds`
 (`platform`, `state`, `builder`, `job`), `since` (this state at this head),
-`ready`, `gate`; absent ones are unknown. The coordinator writes the lines after
-the train pass from hub state and its round's read, with no GitHub call. A gate
-result and a verdict count only at the current head and base, a receipt only at
-the current head. A table written meanwhile is not overwritten; the next round's
-table keeps the lines until they are made again. A reader of the rows skips them.
+`ready`, `gate`; absent ones are unknown. The coordinator writes the lines in
+the same write as the table, before the round's train pass, from that round's read
+and the hub state the previous pass left, with no further GitHub call. What a pass
+does shows from the next round. A gate result and a verdict count only at the
+current head and base, a receipt only at the current head. Lines that cannot be
+made stay as they were. A reader of the rows skips them.
 
 `# conflicts N checked M` records the Git merge-tree counts for the poll and
 appears in the routing digest. The train requests a merge only for its next

@@ -68,6 +68,16 @@ async fn table(b: &Bus) -> String {
     b.state_get(state::KEY_PRS).await.unwrap().unwrap().value
 }
 
+/// Make the pipeline lines as a round does, in place of the table's.
+async fn publish(b: &Bus, s: &Settings, infos: &[PrInfo], batch: &Value) {
+    let lines = pipeline::lines(b, s, infos, batch, &table(b).await)
+        .await
+        .unwrap();
+    b.state_put(state::KEY_PRS, &format!("# read 20261201T000000Z\n{lines}"))
+        .await
+        .unwrap();
+}
+
 async fn receipt(b: &Bus, sender: &str, reviewer: &str, verdict: &str) {
     let body = json!({
         "repo":"alpha","pr":7,"head":HEAD,"main":MAIN,"reviewer":reviewer,"family":"gpt",
@@ -161,11 +171,10 @@ async fn the_pipeline_lists_cars_then_waiting_pull_requests_and_survives_a_resta
     let b = bus(&h).await;
     let s = pipeline_settings();
     scene(&b, &s).await;
-    assert!(
-        pipeline::publish(&b, &s, &infos(HEAD), &batch(8))
-            .await
-            .unwrap()
-    );
+    // #7 was merged into by the train: no Ready comment stands at its head.
+    let mut seen_by_github = infos(HEAD);
+    seen_by_github[0].ready_at = None;
+    publish(&b, &s, &seen_by_github, &batch(8)).await;
     let first = table(&b).await;
     assert!(first.starts_with("# read 20261201T000000Z\n# pipeline "));
     let got = cars(&first);
@@ -185,6 +194,7 @@ async fn the_pipeline_lists_cars_then_waiting_pull_requests_and_survives_a_resta
         ]
     );
     assert_eq!(got[0]["receipt"], "r1 (gpt): clean");
+    assert_eq!(got[0]["ready"], "20261201T000000Z");
     assert_eq!(got[0]["tier"], 2);
     assert_eq!(got[0]["builds"][0]["state"], "pass");
     assert_eq!(got[0]["builds"][0]["builder"], "linux-1");
@@ -199,11 +209,7 @@ async fn the_pipeline_lists_cars_then_waiting_pull_requests_and_survives_a_resta
     }
     b.state_put(state::KEY_PRS, &value).await.unwrap();
     let again = Bus::connect_url(&h.url, None).await.unwrap();
-    assert!(
-        pipeline::publish(&again, &s, &infos(HEAD), &batch(8))
-            .await
-            .unwrap()
-    );
+    publish(&again, &s, &infos(HEAD), &batch(8)).await;
     let second = cars(&table(&again).await);
     assert_eq!(second.len(), 3);
     assert!(second.iter().all(|c| c["since"] == "20260101T000000Z"));
@@ -215,9 +221,7 @@ async fn a_push_or_a_moved_main_voids_the_gate_result_receipt_and_verdict() {
     let b = bus(&h).await;
     let s = pipeline_settings();
     scene(&b, &s).await;
-    pipeline::publish(&b, &s, &infos(PUSHED), &batch(8))
-        .await
-        .unwrap();
+    publish(&b, &s, &infos(PUSHED), &batch(8)).await;
     let car = cars(&table(&b).await).remove(0);
     assert_eq!(car["state"], "entered");
     assert_eq!(car["receipt"], Value::Null);
@@ -226,9 +230,7 @@ async fn a_push_or_a_moved_main_voids_the_gate_result_receipt_and_verdict() {
 
     let mut moved = batch(8);
     moved["data"]["r0"]["main"]["target"]["oid"] = PUSHED.into();
-    pipeline::publish(&b, &s, &infos(HEAD), &moved)
-        .await
-        .unwrap();
+    publish(&b, &s, &infos(HEAD), &moved).await;
     let car = cars(&table(&b).await).remove(0);
     assert_eq!(car["state"], "entered");
     assert_eq!(car["gate"], Value::Null);
@@ -267,26 +269,37 @@ async fn a_repository_without_receipts_shows_no_pending_review() {
         .unwrap();
     for (receipts, want) in [(true, "waiting for review"), (false, "entered")] {
         s.gates.get_mut("alpha").unwrap().review_receipt = receipts;
-        pipeline::publish(&b, &s, &infos(HEAD), &batch(8))
-            .await
-            .unwrap();
+        publish(&b, &s, &infos(HEAD), &batch(8)).await;
         assert_eq!(cars(&table(&b).await)[0]["state"], want, "{receipts}");
     }
 }
 
 #[tokio::test]
-async fn a_table_written_meanwhile_is_not_overwritten() {
+async fn gate_results_written_at_once_are_never_lost_silently() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    b.state_put(state::KEY_PRS, "# read one\n").await.unwrap();
-    let read = b.state_get(state::KEY_PRS).await.unwrap().unwrap();
-    b.state_put(state::KEY_PRS, "# read two\n").await.unwrap();
-    assert!(
-        !pipeline::store(&b, "# read one\n# pipeline x\n", read.revision)
+    let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let outcome = Outcome::new(Kind::Wait, "alpha #7 x WAIT".into(), true, HEAD);
+    for round in 0..20u64 {
+        let (a, c) = (round * 2 + 1, round * 2 + 2);
+        let (first, second) = tokio::join!(
+            pipeline::record(&b, "alpha", &lock, a, MAIN, &outcome, ""),
+            pipeline::record(&b, "alpha", &lock, c, MAIN, &outcome, ""),
+        );
+        assert!(first.is_ok() || second.is_ok(), "{first:?} {second:?}");
+        let kept = b
+            .state_get("coord.gate.alpha")
             .await
             .unwrap()
-    );
-    assert_eq!(table(&b).await, "# read two\n");
+            .unwrap()
+            .value;
+        for (pr, wrote) in [(a, first.is_ok()), (c, second.is_ok())] {
+            assert_eq!(kept.contains(&format!("\"pr\":{pr},")), wrote, "{kept}");
+        }
+    }
+    lock.release().await;
 }
 
 #[tokio::test]
@@ -344,7 +357,7 @@ async fn an_acting_train_pass_keeps_what_its_gate_said() {
 }
 
 #[tokio::test]
-async fn the_coordinator_publishes_after_the_train_pass_and_keeps_it_through_the_next_round() {
+async fn the_coordinator_writes_the_pipeline_with_its_table_before_the_train_pass() {
     use crate::coord::{self, CoordOpts};
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
@@ -378,17 +391,128 @@ async fn the_coordinator_publishes_after_the_train_pass_and_keeps_it_through_the
         interval: coord::MIN_INTERVAL,
     };
     let during = std::sync::Mutex::new(Vec::new());
-    for _ in 0..2 {
-        coord::run_with_hook(&gh, &s, Some(&b), &opts, &mut Vec::new(), &(), || async {
-            let n = cars(&table(&b).await).len();
-            during.lock().unwrap().push(n);
-        })
+    coord::run_with_hook(&gh, &s, Some(&b), &opts, &mut Vec::new(), &(), || async {
+        let shown = table(&b).await;
+        during.lock().unwrap().push(shown);
+        // The pass lands the pull request: nothing rewrites the table from the old read.
+        b.state_put("train.order.alpha", " ").await.unwrap();
+    })
+    .await
+    .unwrap();
+    let during = during.into_inner().unwrap().remove(0);
+    assert_eq!(cars(&during).len(), 1, "{during}");
+    assert_eq!(cars(&during)[0]["pr"], pr);
+    assert_eq!(table(&b).await, during);
+    // The next round's table has what the pass left.
+    coord::run(&gh, &s, Some(&b), &opts, &mut Vec::new())
         .await
         .unwrap();
+    assert!(cars(&table(&b).await).is_empty());
+}
+
+/// The state `observe` gives one verdict, after the hub is given an intent, a value and a
+/// run as the gate and a builder write them.
+#[tokio::test]
+async fn a_build_reads_as_the_gate_would_take_it() {
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{BuildJob, BuildStatus, BuilderRecord, Platform, builder_inbox};
+    use sha2::{Digest, Sha256};
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let rev = 1;
+    let builder = BuilderRecord {
+        label: "linux-1".into(),
+        inbox: builder_inbox("linux-1").unwrap(),
+        platform: Platform::Linux,
+        arch: String::new(),
+        image_digest: None,
+        executor: "local".into(),
+        proxy: None,
+        reachable: true,
+        reason: None,
+        state: "active".into(),
+        slots: 1,
+        busy: 0,
+        free_gb: None,
+        toolchains: Default::default(),
+        updated_at: hgl_ai_proto::utc_now_stamp(),
+    };
+    b.builder_put(&builder).await.unwrap();
+
+    // One verdict per pull request number, each of its own head.
+    let case = async |n: u64,
+                      value: Option<&str>,
+                      run: Option<BuildStatus>,
+                      exhausted: bool,
+                      label: &str| {
+        let head = format!("{n:040x}");
+        let id = hgl_ai_proto::build::new_build_id();
+        let intent = json!({
+            "asked": {"head": head, "main": MAIN, "recipe": rev, "id": id,
+                      "builder": label, "asks": 2},
+            "sent": true, "exhausted": exhausted, "pr": n, "name": "linux"
+        });
+        let pair = Sha256::digest(format!("alpha {head} {MAIN} r{rev} linux"));
+        b.state_put(
+            &format!("gate.build.{}", hex::encode(&pair[..16])),
+            &intent.to_string(),
+        )
+        .await
+        .unwrap();
+        if let Some(value) = value {
+            let key = hgl_ai_proto::build::verdict_key("alpha", n, "linux", &head, MAIN, rev);
+            let value = value.replace("ID", &id);
+            b.state_put(&key, &format!("{head} {MAIN} {value}"))
+                .await
+                .unwrap();
+        }
+        if let Some(status) = run {
+            let job = BuildJob {
+                v: hgl_ai_proto::build::BUILD_VERSION,
+                id: id.clone(),
+                repo: "alpha".into(),
+                head: head.clone(),
+                base: Some(MAIN.into()),
+                issue: n,
+                steps: None,
+                recipe_rev: None,
+                keep_going: false,
+                verdict: Some("linux".into()),
+                reply_to: hgl_ai_proto::build::reply_seat(&id).unwrap(),
+                notify: None,
+                requester: "test".into(),
+            };
+            let mut summary = request::queued(&job, &builder);
+            summary.status = status;
+            store::run_update(&b, &summary, 0).await.unwrap();
+        }
+        crate::builds::observe(&b, "alpha", n, "linux", &head, MAIN, rev)
+            .await
+            .unwrap()
+            .state
+    };
+    let running = "running ID linux-1 r1 until=20991231T000000Z";
+    // A retry runs while the value left is an earlier attempt's.
+    for old in [
+        "not-run 20260101-000000-aaaaaa linux-1 r1 no tool",
+        "running 20260101-000000-aaaaaa linux-1 r1 until=20260101T000000Z",
+    ] {
+        let n = if old.starts_with("not") { 1 } else { 2 };
+        let state = case(n, Some(old), Some(BuildStatus::Running), false, "linux-1").await;
+        assert_eq!(state, "building", "{old}");
     }
-    // Nothing before the first publish; the second round shows it while the train runs.
-    assert_eq!(*during.lock().unwrap(), [0, 1]);
-    let got = cars(&table(&b).await);
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(got[0]["pr"], pr);
+    let queued = case(3, None, Some(BuildStatus::Queued), false, "linux-1").await;
+    assert_eq!(queued, "queued");
+    let building = case(4, Some(running), None, false, "linux-1").await;
+    assert_eq!(building, "building");
+    // Ended without its verdict, given up on, or its builder gone.
+    for (n, status) in [(5, BuildStatus::Pass), (6, BuildStatus::Fail)] {
+        let state = case(n, None, Some(status), false, "linux-1").await;
+        assert_eq!(state, "missing", "{status:?}");
+    }
+    assert_eq!(case(7, None, None, true, "linux-1").await, "not run");
+    assert_eq!(case(8, None, None, false, "gone-1").await, "missing");
+    let passed = case(9, Some("pass ID linux-1 r1"), None, false, "linux-1").await;
+    assert_eq!(passed, "pass");
 }

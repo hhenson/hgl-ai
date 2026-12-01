@@ -47,6 +47,8 @@ export interface TableDef {
   caption: string;
   empty: string;
   sort?: [string, "asc" | "desc"];
+  /** Sorts the rows `sort` leaves equal. */
+  sortNext?: [string, "asc" | "desc"];
   columns: Column[];
   /** Fields shown only in the detail of a selected row. */
   detail?: Column[];
@@ -154,10 +156,13 @@ export const SCHEDULED: TableDef = {
   id: "scheduled",
   caption: "Scheduled to land: the train's cars, then the others of the preferred order; select a row for the gate's line",
   empty: "Nothing scheduled to land.",
-  sort: ["order", "asc"],
+  sort: ["repo", "asc"],
+  sortNext: ["position", "asc"],
   columns: [
-    c("order", "Order", "rank"),
+    c("repo", "Repository"),
+    c("position", "Order", "rank"),
     c("pr", "Pull request", "text", { href: "pr_url" }),
+    c("place", "Train"),
     c("tier", "Tier", "num"),
     c("author", "Author"),
     c("state", "State"),
@@ -540,13 +545,14 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     }
   }
 
-  out.scheduled = parsePipeline(state("prs")).rows.map((p, i) => {
+  out.scheduled = parsePipeline(state("prs")).rows.map((p) => {
     const builds = p.builds.map((b) => liveBuild(b, p.head, raw.HGL_BUILD));
     const shown = builds.map((b) => `${b.platform}: ${b.state}${b.builder && b.state !== "pass" ? ` on ${b.builder}` : ""}`);
     return {
       id: `${p.repo}#${p.pr}`,
-      // The lines come repository by repository, each in landing order.
-      order: i + 1,
+      repo: p.repo,
+      position: p.position,
+      place: p.car ? "in train" : "waiting",
       pr: `${p.repo} #${p.pr}`,
       pr_url: gh.pull(p.repo, p.pr),
       tier: p.tier,

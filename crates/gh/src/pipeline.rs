@@ -2,17 +2,19 @@
 //! order, then the open pull requests of `train.order.<repo>` that have not entered.
 //!
 //! The train keeps what its gate last said of each pull request in `coord.gate.<repo>`
-//! ([`record`], under the landing lock). After a pass the coordinator publishes the view
-//! as `# pipeline <UTC>` and `# car <JSON>` lines of `HGL_STATE/prs` ([`publish`]), from
-//! hub state and the round's own read: no GitHub call. A gate result, a receipt or a build
-//! verdict counts only for the pull request's current head, and the first and last for the
-//! current base too (the car ahead's head, else `main`); only why a head left the train is
-//! read from an earlier base.
+//! ([`record`], under the landing lock). The coordinator writes the view as `# pipeline
+//! <UTC>` and `# car <JSON>` lines of `HGL_STATE/prs` ([`lines`]) in the same write as the
+//! round's table, before the train pass: its read of GitHub and the train state the last
+//! pass left belong together. No further GitHub call is made. A gate result, a receipt or a
+//! build verdict counts only for the pull request's current head, and the first and last for
+//! the current base too (the car ahead's head, else `main`); only why a head left the train
+//! is read from an earlier base.
 
 use std::collections::BTreeMap;
 
-use hgl_ai_bus::{Bus, BusError};
+use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::verdict_platform;
+use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{TreeRecord, Verdict, check_head, utc_now_stamp, utc_stamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,7 +25,7 @@ use crate::gate::{Kind, Outcome, SeenReceipt};
 use crate::lock::LandLock;
 use crate::table::PrInfo;
 use crate::train::{Car, MergeKind, Operation, Train};
-use crate::{Error, Result, Settings, state, table};
+use crate::{Error, Result, Settings, state, table, tier};
 
 const READ_LINE: &str = "# pipeline ";
 const CAR_LINE: &str = "# car\t";
@@ -107,11 +109,11 @@ pub(crate) struct Seen {
 impl Seen {
     fn of(pr: u64, base: &str, outcome: &Outcome, branch: &str) -> Seen {
         // The branch's name is the author's text: not part of what the page shows.
-        let line = if branch.is_empty() {
-            outcome.line.clone()
-        } else {
-            outcome.line.replacen(&format!(" {branch} "), " ", 1)
-        };
+        // As the gate's prefix shows it: escaped, and cut where long.
+        let shown = single_line(branch, 160);
+        let line = outcome
+            .line
+            .replacen(&format!("#{pr} {shown} "), &format!("#{pr} "), 1);
         Seen {
             pr,
             head: outcome.head().to_string(),
@@ -124,6 +126,17 @@ impl Seen {
             reason: reason(&line),
             line: clean(&line, GATE_BYTES),
         }
+    }
+}
+
+impl Seen {
+    /// Whether the gate waits for a review of the head: not past it, and either blocked
+    /// until one comes or one is running. Other retries (a head or `main` that moved
+    /// under the gate) wait for no reviewer.
+    fn awaits_review(&self) -> bool {
+        !self.approved
+            && self.retry
+            && (self.word == Kind::Blocked.word() || self.reason.contains("review-running"))
     }
 }
 
@@ -220,37 +233,22 @@ fn previous(table: &str) -> BTreeMap<(String, u64), Entry> {
         .collect()
 }
 
-fn without_pipeline(table: &str) -> String {
+/// The published lines of `table`, of the repositories that still have a train: kept
+/// when they cannot be made anew.
+pub(crate) fn carried(table: &str, s: &Settings) -> String {
+    if !s.repos.iter().any(|r| s.train_allowed(r)) {
+        return String::new();
+    }
     table
         .lines()
-        .filter(|l| !l.starts_with(READ_LINE) && !l.starts_with(CAR_LINE))
-        .map(|l| format!("{l}\n"))
-        .collect()
-}
-
-/// The published lines a rewrite of the table keeps until the next [`publish`], of the
-/// repositories that still have a train.
-pub(crate) fn carried(table: &str, s: &Settings) -> String {
-    let cars: String = table
-        .lines()
         .filter(|l| {
-            l.strip_prefix(CAR_LINE)
-                .and_then(|json| serde_json::from_str::<Entry>(json).ok())
-                .is_some_and(|e| s.train_allowed(&e.repo))
+            l.starts_with(READ_LINE)
+                || l.strip_prefix(CAR_LINE)
+                    .and_then(|json| serde_json::from_str::<Entry>(json).ok())
+                    .is_some_and(|e| s.train_allowed(&e.repo))
         })
         .map(|l| format!("{l}\n"))
-        .collect();
-    let read: String = table
-        .lines()
-        .filter(|l| l.starts_with(READ_LINE))
-        .take(1)
-        .map(|l| format!("{l}\n"))
-        .collect();
-    if s.repos.iter().any(|r| s.train_allowed(r)) {
-        format!("{read}{cars}")
-    } else {
-        String::new()
-    }
+        .collect()
 }
 
 /// What a round's read says of a repository beyond the table's rows.
@@ -297,6 +295,13 @@ fn held_by(s: &Settings, repo: &str, labels: &[String]) -> Option<String> {
         .chain(["risk-high"])
         .find(|name| has(name))
         .map(String::from)
+}
+
+/// Whether a pull request needs a review receipt: the repository's `review_receipt`,
+/// but not a tier-1 change of the repository that has tiers.
+fn needs_receipt(s: &Settings, repo: &str, tier: Option<u8>) -> bool {
+    s.gate_rules(repo).receipt
+        && !(repo.eq_ignore_ascii_case(tier::LANDING_REPO) && tier == Some(1))
 }
 
 /// The implementor seats of a pull request's task, with their families.
@@ -358,7 +363,7 @@ struct Facts<'a> {
     left_gate: Option<&'a str>,
     /// The gate's result for exactly this head and base.
     seen: Option<&'a Seen>,
-    /// The repository asks for review receipts (`review_receipt`).
+    /// The pull request needs a review receipt.
     receipts: bool,
     reviewed: bool,
     author: &'a str,
@@ -431,12 +436,12 @@ fn judge(f: &Facts) -> (&'static str, Option<String>) {
             return ("entered", some("the head moved since the train read it"));
         }
         // The train marks `review_asked` without asking where no receipt is needed, and
-        // a gate past the review, or blocked for good, says what holds the car.
+        // a gate that waits for no review says itself what holds the car.
         if car.merge == Some(MergeKind::Author)
             && car.review_asked.as_deref() == Some(f.head)
             && f.receipts
             && !f.reviewed
-            && f.seen.is_none_or(|s| !s.approved && s.retry)
+            && f.seen.is_none_or(Seen::awaits_review)
         {
             return ("waiting for review", some("a merge-only review is asked"));
         }
@@ -478,7 +483,7 @@ fn judge(f: &Facts) -> (&'static str, Option<String>) {
     if seen.word == Kind::Hold.word() {
         return ("held", gate_reason(seen));
     }
-    if !seen.approved && seen.retry {
+    if seen.awaits_review() {
         return ("waiting for review", gate_reason(seen));
     }
     if seen.word == Kind::WouldMerge.word() {
@@ -613,6 +618,9 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
             .collect::<Vec<_>>()
             .join(", ");
         let ready_at = info.and_then(|i| i.ready_at.as_deref().and_then(table::parse_time));
+        // A car the train merged into has no Ready comment at its head: the train's time.
+        let since_ready =
+            ready_at.or_else(|| car.and_then(|(_, c)| table::parse_time(&c.ready_at)));
         let ready = ready_at.is_some()
             && info.is_some_and(|i| matches!(i.note, Some(NoteState::Ready | NoteState::Approved)));
         let left = train
@@ -634,6 +642,7 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
             _ => Vec::new(),
         };
         let receipt = receipt_of(&round.receipts, repo, pr, &head);
+        let tier = tier_of(labels);
         let (state, why) = judge(&Facts {
             car,
             head: &head,
@@ -648,7 +657,7 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
                 .find(|g| g.pr == pr && g.head == head && g.word == Kind::Blocked.word())
                 .map(|g| g.reason.as_str()),
             seen,
-            receipts: s.gate_rules(repo).receipt,
+            receipts: needs_receipt(s, repo, tier),
             reviewed: receipt.is_some(),
             author: if seats.is_empty() {
                 "the author"
@@ -677,7 +686,7 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
             car: car.is_some(),
             head,
             base,
-            tier: tier_of(labels),
+            tier,
             author,
             state: state.into(),
             why,
@@ -685,32 +694,34 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
             bot: info.map(|i| i.row.bot.as_str().to_string()),
             builds,
             since,
-            ready: ready_at.map(utc_stamp),
+            ready: since_ready.map(utc_stamp),
             gate: seen.map(|s| s.line.clone()),
         });
     }
     Ok(out)
 }
 
-/// The table `value` with its pipeline lines made anew.
-async fn render(
+/// The `# pipeline` and `# car` lines of the table this round writes in place of
+/// `table`, from the round's read; none without a repository with a train.
+pub(crate) async fn lines(
     bus: &Bus,
     s: &Settings,
     infos: &[PrInfo],
     batch: &Value,
-    value: &str,
-    now: String,
+    table: &str,
 ) -> Result<String> {
+    if !s.repos.iter().any(|r| s.train_allowed(r)) {
+        return Ok(String::new());
+    }
     let round = Round {
         s,
         infos,
         trees: bus.trees().await?,
         receipts: crate::gate::all_receipts(bus, s).await?,
-        before: previous(value),
-        now,
+        before: previous(table),
+        now: utc_now_stamp(),
     };
-    let mut out = without_pipeline(value);
-    out.push_str(&format!("{READ_LINE}{}\n", round.now));
+    let mut out = format!("{READ_LINE}{}\n", round.now);
     for (index, repo) in s.repos.iter().enumerate() {
         if !s.train_allowed(repo) {
             continue;
@@ -730,33 +741,6 @@ async fn render(
         }
     }
     Ok(out)
-}
-
-/// Write `value` over the table at `revision`: a table written since is left as it is.
-pub(crate) async fn store(bus: &Bus, value: &str, revision: u64) -> Result<bool> {
-    match bus.state_update(state::KEY_PRS, value, revision).await {
-        Ok(_) => Ok(true),
-        Err(BusError::Conflict { .. }) => Ok(false),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// Publish the pipeline of every repository with a train into the table this round wrote.
-/// `false`: there is no train or no table, or the table changed meanwhile.
-pub(crate) async fn publish(
-    bus: &Bus,
-    s: &Settings,
-    infos: &[PrInfo],
-    batch: &Value,
-) -> Result<bool> {
-    if !s.repos.iter().any(|r| s.train_allowed(r)) {
-        return Ok(false);
-    }
-    let Some(entry) = bus.state_get(state::KEY_PRS).await? else {
-        return Ok(false);
-    };
-    let value = render(bus, s, infos, batch, &entry.value, utc_now_stamp()).await?;
-    store(bus, &value, entry.revision).await
 }
 
 #[cfg(test)]
