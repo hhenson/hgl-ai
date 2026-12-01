@@ -282,6 +282,7 @@ impl crate::exec::Gh for Before {
 }
 
 const MERGE: &str = "01e99ea5e46457bac035ca8a2699b6b6575b32ed";
+const TEST_MERGE: &str = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
 
 async fn register_pr_author(b: &Bus, repo: &str) {
     let tree = hgl_ai_proto::TreeRecord {

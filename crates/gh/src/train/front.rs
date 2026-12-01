@@ -47,6 +47,10 @@ impl Front {
         }
     }
 
+    pub(super) fn refresh_revision(&mut self, revision: u64) {
+        self.revision = revision;
+    }
+
     fn car<'a>(&self, snapshot: &'a Snapshot) -> Option<&'a Car> {
         snapshot.train.cars.first().filter(|car| {
             snapshot.revision == self.revision
