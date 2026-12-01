@@ -16,22 +16,22 @@ export function UsageMeters({ store }: { store: Store }) {
   useSyncExternalStore(store.onMeta, store.getMeta, store.getMeta);
   const all = store.rows("usage").filter((r) => r.used_pct != null);
   // IDs are internal record keys plus scope/window. A shared account has one record.
+  const pool = (r: (typeof all)[number]) => `${String(r.id).split("/")[0]}/${String(r.scope)}`;
   const longest = new Map<string, number>();
   for (const r of all) {
-    const account = String(r.id).split("/")[0];
     const minutes = windowMinutes(String(r.window));
-    if (minutes !== null) longest.set(account, Math.max(longest.get(account) ?? 0, minutes));
+    if (minutes !== null) longest.set(pool(r), Math.max(longest.get(pool(r)) ?? 0, minutes));
   }
   const rows = all.filter((r) => {
     const minutes = windowMinutes(String(r.window));
-    const max = longest.get(String(r.id).split("/")[0]);
+    const max = longest.get(pool(r));
     return max === undefined || minutes === max;
   });
   if (!rows.length) return <p className="meta mt-3">No usage record.</p>;
   return (
     <>
       <p className="caption">
-        Overall utilisation: percent used of the longest known window for each subscription; unknown windows are shown when no duration is known. The tick marks where the window's burn rate so far puts it at the reset.
+        Overall utilisation: percent used of the longest known window for each subscription pool; unknown windows are shown when no duration is known. The tick marks where the window's burn rate so far puts it at the reset.
       </p>
       <ul className="meters">
         {rows.map((r) => {
