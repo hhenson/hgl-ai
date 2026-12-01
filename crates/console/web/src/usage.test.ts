@@ -57,7 +57,25 @@ it("labels each agy pool and keeps its longest window separate", () => {
   expect(html).toContain("10% used");
   expect(html).toContain("Limit reached (5h window)");
   expect(html).toContain("2026-12-04");
+  expect(html).not.toContain("5h window; resets");
   expect(html).not.toContain("0123456789ab");
+});
+
+it("shows independent active-limit and weekly resets", () => {
+  const s = new Store({ staleAfterMs: 1000, hostsTtlMs: 1000 }, () => Date.UTC(2026, 11, 1), 1);
+  s.put("HGL_USAGE", "agy.0123456789ab", JSON.stringify({
+    runtime: "agy", account: "0123456789ab", observed_at: "20261201T000000Z",
+    buckets: [
+      { scope: "claude+gpt", window: "week", used_pct: 10, resets_at: "20261204T101428Z" },
+      { scope: "claude+gpt", window: "5h", used_pct: 100, resets_at: "20261201T060000Z" },
+    ],
+  }));
+  s.flush();
+  const html = renderToStaticMarkup(createElement(UsageMeters, { store: s }));
+  expect(html).toContain("10% used");
+  expect(html).toContain("Limit reached (5h window; resets ");
+  expect(html).toContain("2026-12-01 06:00 UTC");
+  expect(html).toContain("2026-12-04 10:14 UTC");
 });
 
 it("shows Kimi's monthly limits with separate overall and code scopes", () => {

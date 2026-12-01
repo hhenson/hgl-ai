@@ -37,6 +37,7 @@ export function UsageMeters({ store }: { store: Store }) {
         {rows.map((r) => {
           const used = Number(r.used_pct);
           const activeLimit = all.find((l) => l.id !== r.id && pool(l) === pool(r) && l.limit_status === "Limit reached");
+          const activeResets = activeLimit ? stampMs(String(activeLimit.resets ?? "")) : null;
           const sev = activeLimit ? "crit" : (r.severity ?? "none") as Severity;
           const projected = r.projected == null ? null : Math.min(100, Number(r.projected));
           const resets = stampMs(String(r.resets ?? ""));
@@ -64,7 +65,14 @@ export function UsageMeters({ store }: { store: Store }) {
                 {resets !== null ? <> · {reset ? "reset" : "resets"} <Stamp at={resets} /></> : null}
                 {" · "}
                 <span className={`status sev-${sev}`}>
-                  <span aria-hidden="true">{ICON[sev]}</span> {activeLimit ? `Limit reached (${String(activeLimit.window)} window)` : String(r.limit_status ?? WORD[sev])}
+                  <span aria-hidden="true">{ICON[sev]}</span>{" "}
+                  {activeLimit ? (
+                    <>
+                      {`Limit reached (${String(activeLimit.window)} window`}
+                      {activeResets !== null && activeResets !== resets ? <>; resets <Stamp at={activeResets} /></> : null}
+                      )
+                    </>
+                  ) : String(r.limit_status ?? WORD[sev])}
                 </span>
                 {r.limit_status === "Limit reached" && r.risk === "limit reached" ? null : <>{": "}{String(r.risk ?? "")}</>}
               </p>
