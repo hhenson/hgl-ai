@@ -195,25 +195,10 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
         }
+        // A cached end means a previous attempt began ending this task but might not
+        // have recorded it on the hub. A later tree does not cancel that obligation.
+        let retry = lock(&seat.ended).get(&task) == Some(d.seq());
         if !matching.iter().any(|m| *m) {
-            // A previous attempt may have removed the tree before the hub accepted
-            // its end. Finish that durable write before acknowledging a retry.
-            let retry = lock(&seat.ended).get(&task) == Some(d.seq());
-            let other_tree = [false, true].into_iter().any(|review| {
-                self.trees
-                    .layout()
-                    .task_dir(seat.name(), &task, review)
-                    .is_ok_and(|dir| dir.exists())
-            });
-            if retry && other_tree {
-                if lock(&seat.ended).forget(&task, d.seq()).is_err() {
-                    st.deferred.push((d, Instant::now() + self.opts.hub_retry));
-                    return;
-                }
-                let _ = d.ack().await;
-                lock(&seat.failures).clear(d.seq());
-                return;
-            }
             if retry
                 && self
                     .bus
@@ -287,6 +272,16 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         if !matching.iter().any(|m| *m) {
+            if retry
+                && self
+                    .bus
+                    .ended_put(seat.name(), &task, d.seq())
+                    .await
+                    .is_err()
+            {
+                st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                return;
+            }
             let _ = d.ack().await;
             lock(&seat.failures).clear(d.seq());
             return;
@@ -396,7 +391,7 @@ impl<B: BusApi> Bridge<B> {
         lock(&seat.busy_told).retain(|t| !cleared.contains(t));
         lock(&seat.prep_told).retain(|t| !cleared.contains(t));
         lock(&seat.blocked_told).retain(|t| !cleared.contains(t));
-        let recorded = if protected {
+        let recorded = if protected && !retry {
             Ok(())
         } else {
             self.bus.ended_put(seat.name(), &task, d.seq()).await

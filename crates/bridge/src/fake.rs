@@ -63,6 +63,7 @@ struct Inner {
     /// Make the `HGL_ENDED` reads, or writes, fail.
     ended_reads_down: AtomicBool,
     ended_writes_down: AtomicBool,
+    ended_put_attempts: AtomicU64,
     ended_read_delay: Mutex<Duration>,
     /// The next inbox fetch panics.
     inbox_broken: AtomicBool,
@@ -269,6 +270,10 @@ impl FakeBus {
     pub fn ended_down(&self, reads: bool, writes: bool) {
         self.0.ended_reads_down.store(reads, Ordering::SeqCst);
         self.0.ended_writes_down.store(writes, Ordering::SeqCst);
+    }
+
+    pub fn ended_put_attempts(&self) -> u64 {
+        self.0.ended_put_attempts.load(Ordering::SeqCst)
     }
 
     pub fn delay_ended_reads(&self, delay: Duration) {
@@ -497,6 +502,7 @@ impl BusApi for FakeBus {
         Ok(g(&self.0.ended).get(&ended_key(seat, task)).copied())
     }
     async fn ended_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
+        self.0.ended_put_attempts.fetch_add(1, Ordering::SeqCst);
         self.ended_up(&self.0.ended_writes_down)?;
         let mut e = g(&self.0.ended);
         let v = e.entry(ended_key(seat, task)).or_insert(seq);

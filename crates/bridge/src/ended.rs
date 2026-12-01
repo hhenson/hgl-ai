@@ -94,20 +94,6 @@ impl EndedTasks {
         self.save()
     }
 
-    /// Forget an unrecorded end when its tree was replaced by another task branch.
-    pub fn forget(&mut self, task: &TaskKey, seq: u64) -> std::io::Result<()> {
-        if self.get(task) == Some(seq) {
-            let old = self.map.remove(task);
-            if let Err(e) = self.save() {
-                if let Some(entry) = old {
-                    self.map.insert(task.clone(), entry);
-                }
-                return Err(e);
-            }
-        }
-        Ok(())
-    }
-
     fn save(&self) -> std::io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -181,10 +167,6 @@ mod tests {
         assert!(!t.moot(&task(2), 1));
         let back = EndedTasks::load(p.clone());
         assert!(back.moot(&task(1), 9) && !back.moot(&task(1), 11));
-        t.forget(&task(1), 9).unwrap();
-        assert_eq!(t.get(&task(1)), Some(10));
-        t.forget(&task(1), 10).unwrap();
-        assert_eq!(EndedTasks::load(p.clone()).get(&task(1)), None);
         let old = now() - KEEP.as_secs() as i64 - 1;
         let text = format!(
             "[{{\"repo\":\"demo\",\"issue\":3,\"seq\":4,\"ended_at\":{old}}},{{\"repo\":\"demo\",\"issue\":1,\"seq\":10,\"ended_at\":{}}}]",

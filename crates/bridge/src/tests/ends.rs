@@ -391,3 +391,53 @@ async fn only_the_controller_or_coordinator_can_end_a_task() {
     assert_eq!(h.bus.ended("w1", "demo", 631), Some(n));
     stop(tx, j).await;
 }
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retried_landing_records_its_end_before_ack_with_a_different_restart() {
+    let mut h = harness();
+    h.opts.hub_retry = Duration::from_millis(100);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let assign = note(Kind::Assign, "w1", 632, "[claude] Assign: demo#632");
+    let a = h.bus.push("w1", assign.clone());
+    eventually("initial assignment", || h.bus.events(a) == [Ev::Ack]).await;
+    h.bus.ended_down(false, true);
+    let l = h.bus.push("w1", landed_for(&h, "w1", 632, false));
+    let dir = h.work().join("w1/demo-632");
+    eventually("removal and failed end write", || {
+        !dir.exists() && h.bus.ended_put_attempts() > 0
+    })
+    .await;
+    assert!(h.bus.events(l).is_empty());
+    let again = h.bus.push("w1", assign);
+    eventually("restart assigned", || h.bus.events(again) == [Ev::Ack]).await;
+    let src = dir.join("src");
+    h.git
+        .run(&src, ["checkout", "-b", "claude/other-pr"])
+        .unwrap();
+    let mut file = hgl_ai_tree::read_task(&dir).unwrap();
+    file.branch = Some("claude/other-pr".into());
+    file.local_branch = None;
+    hgl_ai_tree::write_task(&dir, &file).unwrap();
+    let before = h.bus.ended_put_attempts();
+    eventually("retry attempts the hub write or acks", || {
+        h.bus.ended_put_attempts() > before || h.bus.events(l).contains(&Ev::Ack)
+    })
+    .await;
+    assert!(
+        h.bus.events(l).is_empty(),
+        "no ack before the hub records the end"
+    );
+    assert!(h.bus.ended_put_attempts() > before);
+    assert!(dir.exists());
+    h.bus.ended_down(false, false);
+    eventually("end recorded and acked", || h.bus.events(l) == [Ev::Ack]).await;
+    assert_eq!(h.bus.ended("w1", "demo", 632), Some(l));
+    assert_eq!(
+        hgl_ai_tree::read_task(&dir).unwrap().branch.as_deref(),
+        Some("claude/other-pr")
+    );
+    assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().seq, Some(again));
+    stop(tx, j).await;
+}
