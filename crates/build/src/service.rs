@@ -1373,9 +1373,6 @@ pub fn configured_lanes<F>(
 where
     F: Fn(&str, &str, PathBuf, &Path, ssh::Dialect) -> std::io::Result<Arc<ssh::Conn>>,
 {
-    for remote in &cfg.builder.remote {
-        ssh::supported(remote.platform).map_err(|e| ServiceError::Other(e.to_string()))?;
-    }
     use hgl_ai_proto::build::builder_inbox;
     let err = |e: &dyn std::fmt::Display| ServiceError::Other(e.to_string());
     let work_root =
@@ -1415,8 +1412,15 @@ where
             .with_cargo_cache(&cache_index, cfg.builder.cargo_cache_gib),
         ));
     }
+    let mut refused = false;
     for r in &cfg.builder.remote {
         let label = r.label(&cfg.host);
+        // Never connected nor advertised; the other lanes serve (hgl-ai#555).
+        if let Err(why) = ssh::supported(r.platform) {
+            tracing::warn!("builder {label}: skipped: {why}");
+            refused = true;
+            continue;
+        }
         let dialect = ssh::Dialect::parse(&r.shell)
             .ok_or_else(|| ServiceError::Other(format!("shell {:?}", r.shell)))?;
         let conn = connect(
@@ -1449,12 +1453,52 @@ where
         ));
     }
     if out.is_empty() {
-        return Err(ServiceError::Other(
+        return Err(ServiceError::Other(if !refused {
             "no builder configured: builder.local is false and there is no [[builder.remote]]"
-                .into(),
-        ));
+                .into()
+        } else {
+            "no builder configured: builder.local is false and every [[builder.remote]] is refused"
+                .into()
+        }));
     }
     Ok(out)
+}
+
+/// The `[[builder.remote]]` entries this builder cannot drive, by label, with why (an
+/// SSH-only macOS builder: its steps need a native builder's Seatbelt profile). The
+/// lanes skip them; `builder run` alerts the controller ([`refusal_note`]).
+pub fn refused_remotes(cfg: &hgl_ai_config::Config) -> Vec<(String, String)> {
+    cfg.builder
+        .remote
+        .iter()
+        .filter_map(|r| {
+            ssh::supported(r.platform)
+                .err()
+                .map(|e| (r.label(&cfg.host), e.to_string()))
+        })
+        .collect()
+}
+
+/// The alert for a refused builder entry, from this host's builder to `to`.
+pub fn refusal_note(
+    host: &str,
+    to: &hgl_ai_proto::Seat,
+    label: &str,
+    why: &str,
+) -> Result<hgl_ai_proto::Note, hgl_ai_proto::ProtoError> {
+    use hgl_ai_proto::redact::single_line;
+    let body = format!(
+        "[builder] Alert: builder entry {} refused and skipped: {}. The other builders of {} keep serving; remove the [[builder.remote]] entry or install a native builder there.",
+        single_line(label, 80),
+        single_line(why, 200),
+        single_line(host, 80),
+    );
+    Ok(hgl_ai_proto::Note::new(
+        hgl_ai_proto::build::builder_inbox(host)?,
+        to.clone(),
+        hgl_ai_proto::Kind::Note,
+        body,
+    ))
 }
 
 /// The ssh program: `HGL_AI_SSH`, else `ssh`.

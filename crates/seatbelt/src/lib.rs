@@ -1,5 +1,7 @@
 //! Assemble the #404 Seatbelt fragments in memory. Profile text never comes
 //! from the checkout. All variable paths are sandbox-exec parameters.
+pub mod at;
+pub mod deps;
 pub mod probe;
 
 use std::ffi::{OsStr, OsString};
@@ -22,6 +24,9 @@ pub const EXEC: &str = "/usr/bin/sandbox-exec";
 pub enum Role {
     Seat,
     BuilderStep,
+    /// The builder's dependency fetch (hgl-ai#555): network, the checkout read only,
+    /// and writes to the fetch cache and its own scratch only.
+    Fetch,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,6 +40,8 @@ pub enum Network {
     Seat(u16),
     Local,
     Proxy(u16),
+    /// The dependency fetch: HTTPS and HTTP to any host, and DNS.
+    Fetch,
 }
 
 impl Role {
@@ -42,6 +49,7 @@ impl Role {
         match self {
             Self::Seat => "seat",
             Self::BuilderStep => "builder-step",
+            Self::Fetch => "fetch",
         }
     }
 }
@@ -51,6 +59,172 @@ pub fn service_home() -> io::Result<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .ok_or_else(|| io::Error::other("service HOME is missing"))
+}
+
+/// The builder account's step cache, writable by every confined step (the profile's
+/// `CACHE`): the steps' `CARGO_HOME` (`cargo`), whose downloaded dependency data are
+/// links into [`fetch_cache`].
+pub fn builder_cache(home: &Path) -> PathBuf {
+    home.join(".cache/hgl-ai/seatbelt-builder")
+}
+
+/// The builder account's dependency fetch cache (hgl-ai#555, #559 invariants A1): the
+/// root is the supervisor's; see [`FetchLayout`]. Never inside [`builder_cache`].
+pub fn fetch_cache(home: &Path) -> PathBuf {
+    home.join(".cache/hgl-ai/seatbelt-fetch")
+}
+
+/// The fetch cache's layout (hgl-ai#559 invariants A1, A5). Fetch-writable: `cargo/`,
+/// `npm/`, and one run's `runs/<random>/`. The supervisor's: the root, `runs/` itself,
+/// and `control/` (the npm global configuration, empty and read only to the fetch).
+#[derive(Debug, Clone)]
+pub struct FetchLayout {
+    pub root: PathBuf,
+    pub cargo: PathBuf,
+    pub npm: PathBuf,
+    pub runs: PathBuf,
+    pub npm_globalconfig: PathBuf,
+}
+
+/// Create (or open) the fetch cache under `home` through handles: each directory made
+/// with `mkdirat` and opened `O_NOFOLLOW|O_DIRECTORY` from the root's handle, so no
+/// planted link redirects the supervisor (A3's one exception). An entry that is not a
+/// real directory is an error: only the supervisor can write the root.
+pub fn fetch_layout(home: &Path) -> io::Result<FetchLayout> {
+    use rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
+    use rustix::io::Errno;
+    let root = fetch_cache(home);
+    let parent = root.parent().expect("the fetch cache has a parent");
+    fs::create_dir_all(parent)?;
+    let dir = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let made = |at: &dyn std::os::fd::AsFd, name: &str| -> io::Result<std::os::fd::OwnedFd> {
+        match mkdirat(at, name, Mode::RWXU) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(openat(at, name, dir, Mode::empty())?)
+    };
+    let parent_fd = openat(CWD, parent, dir, Mode::empty())?;
+    let root_fd = made(&parent_fd, "seatbelt-fetch")?;
+    for name in ["cargo", "npm", "runs"] {
+        made(&root_fd, name)?;
+    }
+    let control = made(&root_fd, "control")?;
+    // Empty, and stays so: npm reads it as its global configuration.
+    let file = openat(
+        &control,
+        "npm-globalconfig",
+        OFlags::CREATE | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    rustix::fs::ftruncate(&file, 0)?;
+    Ok(FetchLayout {
+        cargo: root.join("cargo"),
+        npm: root.join("npm"),
+        runs: root.join("runs"),
+        npm_globalconfig: root.join("control/npm-globalconfig"),
+        root,
+    })
+}
+
+/// A fresh run directory `runs/<random>/` (mode 0700). `runs/` is the supervisor's
+/// alone, so the path is safe to use until the first fetch of that run starts.
+pub fn new_run_dir(layout: &FetchLayout) -> io::Result<PathBuf> {
+    Ok(tempfile::Builder::new()
+        .prefix("run-")
+        .tempdir_in(&layout.runs)?
+        .keep())
+}
+
+/// Remove a run directory as a whole, through `runs/`'s handle: no path inside it is
+/// resolved and no link followed (hgl-ai#559 A3).
+pub fn remove_run_dir(layout: &FetchLayout, run_dir: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    let name = run_dir
+        .strip_prefix(&layout.runs)
+        .ok()
+        .and_then(|r| r.to_str())
+        .filter(|n| !n.is_empty() && !n.contains('/'))
+        .ok_or_else(|| io::Error::other("not a run directory"))?;
+    let runs = openat(
+        CWD,
+        &layout.runs,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let name = std::ffi::CString::new(name).map_err(io::Error::other)?;
+    Ok(remove_at(&runs, &name, 0)?)
+}
+
+/// Remove `name` in `dir` and everything below it, through directory handles only:
+/// no path is resolved, no link followed, so nothing outside `dir` is reached.
+pub fn remove_at(
+    dir: &impl std::os::fd::AsFd,
+    name: &std::ffi::CStr,
+    depth: usize,
+) -> rustix::io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat, unlinkat};
+    let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        return unlinkat(dir, name, AtFlags::empty());
+    }
+    if depth > 64 {
+        return Err(rustix::io::Errno::LOOP);
+    }
+    let sub = openat(
+        dir,
+        name,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(&sub)? {
+        let entry = entry?;
+        let n = entry.file_name();
+        if n != c"." && n != c".." {
+            names.push(n.to_owned());
+        }
+    }
+    for n in names {
+        remove_at(&sub, &n, depth + 1)?;
+    }
+    unlinkat(dir, name, AtFlags::REMOVEDIR)
+}
+
+/// A build step's view of the fetch cache (hgl-ai#559 A6): `cargo/` and `npm/` read
+/// only, nothing else of it (not `runs/`, which hold other builds' staged checkouts).
+/// The builder-step probe composes the same grants.
+pub fn grant_fetch_downloads(launch: &mut Launch, layout: &FetchLayout) -> io::Result<()> {
+    launch.grant(&layout.cargo, false)?;
+    launch.grant(&layout.npm, false)?;
+    Ok(())
+}
+
+/// The production fetch profile (hgl-ai#559 invariants B) for one run: the checkout
+/// read only (not its `.git`), `run_dir` (a fresh `runs/<random>/`, which holds this
+/// launch's scratch) and the fetch cache's `cargo/` and `npm/` read and write, the npm
+/// global configuration and the toolchain roots read only. The fetch probe uses this
+/// same composition. Call [`Launch::keep_scratch`] when done.
+pub fn fetch_launch(
+    home: &Path,
+    checkout: &Path,
+    layout: &FetchLayout,
+    run_dir: &Path,
+) -> io::Result<Launch> {
+    let mut launch = Launch::new(
+        Role::Fetch,
+        Network::Fetch,
+        Mode::MultiUser,
+        checkout,
+        run_dir,
+        run_dir,
+        None,
+    )?;
+    launch.toolchain(home)?;
+    launch.grant(&layout.cargo, true)?;
+    launch.grant(&layout.npm, true)?;
+    launch.grant(&layout.npm_globalconfig, false)?;
+    Ok(launch)
 }
 
 /// Root at the login window is never an interactive console login.
@@ -248,10 +422,16 @@ impl Launch {
             home_dir,
             profile: format!(
                 "{}\n{}\n",
-                part!("common"),
+                // The fetch composes its own base, not common.sb (invariants B).
+                if role == Role::Fetch {
+                    part!("fetch-base")
+                } else {
+                    part!("common")
+                },
                 match role {
                     Role::Seat => part!("role-seat"),
                     Role::BuilderStep => part!("role-builder-step"),
+                    Role::Fetch => part!("role-fetch"),
                 }
             ),
             final_rules: format!(
@@ -260,6 +440,7 @@ impl Launch {
                     Network::Seat(_) => part!("net-seat"),
                     Network::Local => part!("net-local"),
                     Network::Proxy(_) => part!("net-proxy"),
+                    Network::Fetch => part!("net-fetch"),
                 },
                 part!("deny-last")
             ),
@@ -277,9 +458,11 @@ impl Launch {
             .transpose()?
             .unwrap_or_else(|| home.clone());
         let real_tmp = darwin_tmp.canonicalize()?;
-        let os_dirs = mode == Mode::MultiUser;
+        // The fetch writes nothing outside the fetch cache and this run's scratch: not
+        // the account's shared Darwin temporary and cache directories either.
+        let os_dirs = mode == Mode::MultiUser && role != Role::Fetch;
         for (key, path) in [
-            ("WORK", work),
+            ("WORK", work.clone()),
             ("CACHE", cache),
             ("TMP", tmp.clone()),
             (
@@ -315,6 +498,16 @@ impl Launch {
                 .params
                 .push(("USER_DARWIN_TMP_RE".into(), escape_ere(utf8).into()));
         }
+        if role == Role::Fetch {
+            // The checkout's .git entries, at any depth: never read by a fetch.
+            let utf8 = work
+                .to_str()
+                .ok_or_else(|| io::Error::other("non-UTF8 checkout path"))?;
+            launch.params.push((
+                "WORK_GIT_RE".into(),
+                format!("{}/(.*/)?\\.git", escape_ere(utf8)).into(),
+            ));
+        }
         let hub = if let Network::Seat(port) = network {
             port
         } else {
@@ -335,6 +528,13 @@ impl Launch {
         launch.set_env("TMPDIR", &tmp);
         launch.set_env("CLAUDE_CODE_TMPDIR", &tmp);
         Ok(launch)
+    }
+
+    /// Keep this launch's scratch when it is dropped: its run directory is removed as a
+    /// whole, through a directory handle, by the fetch supervisor (hgl-ai#559 A3), never
+    /// by path after the child has had it.
+    pub fn keep_scratch(self) {
+        let _ = self._scratch.keep();
     }
 
     fn link_home(&self, relative: &Path, target: &Path) -> io::Result<()> {
@@ -508,10 +708,10 @@ mod tests {
     fn fixture(root: &Path, role: Role, mode: Mode) -> Launch {
         Launch::prepare(
             role,
-            if role == Role::Seat {
-                Network::Seat(5123)
-            } else {
-                Network::Local
+            match role {
+                Role::Seat => Network::Seat(5123),
+                Role::BuilderStep => Network::Local,
+                Role::Fetch => Network::Fetch,
             },
             mode,
             root,
@@ -706,24 +906,136 @@ mod tests {
 
     #[test]
     fn doctor_rejects_every_missing_or_permitted_observation() {
-        let good: Vec<_> = probe::OBSERVATIONS
-            .iter()
-            .map(|check| format!("{check} ok"))
-            .collect();
-        assert!(probe::verify(good.join("\n").as_bytes()).is_ok());
-        for (i, name) in probe::OBSERVATIONS.iter().enumerate() {
-            let mut bad = good.clone();
-            bad[i] = format!("{name} failed: private fixture");
-            assert_eq!(
-                probe::verify(bad.join("\n").as_bytes())
-                    .unwrap_err()
-                    .to_string(),
-                format!("Seatbelt probe failed: {name}")
-            );
-            bad.remove(i);
-            assert!(probe::verify(bad.join("\n").as_bytes()).is_err());
+        for role in [Role::Seat, Role::BuilderStep, Role::Fetch] {
+            let names = probe::observations(role, true);
+            let good: Vec<_> = names.iter().map(|check| format!("{check} ok")).collect();
+            assert!(probe::verify(good.join("\n").as_bytes(), role, true).is_ok());
+            for (i, name) in names.iter().enumerate() {
+                let mut bad = good.clone();
+                bad[i] = format!("{name} failed: private fixture");
+                assert_eq!(
+                    probe::verify(bad.join("\n").as_bytes(), role, true)
+                        .unwrap_err()
+                        .to_string(),
+                    format!("Seatbelt probe failed: {name}")
+                );
+                bad.remove(i);
+                assert!(probe::verify(bad.join("\n").as_bytes(), role, true).is_err());
+            }
+            assert!(probe::verify(b"", role, true).is_err());
         }
-        assert!(probe::verify(b"").is_err());
+        // A fetch probe must also show the checkout read-only and the cache writable.
+        let base: Vec<_> = probe::OBSERVATIONS
+            .iter()
+            .map(|c| format!("{c} ok"))
+            .collect();
+        assert!(probe::verify(base.join("\n").as_bytes(), Role::Fetch, false).is_err());
+        // A builder-step probe must also show a step cannot read the fetch runs (A6).
+        assert!(probe::verify(base.join("\n").as_bytes(), Role::BuilderStep, false).is_err());
+        assert!(probe::verify(base.join("\n").as_bytes(), Role::Seat, false).is_ok());
+    }
+
+    /// hgl-ai#559 invariants B: the composed fetch profile is fetch-base (not common.sb),
+    /// role-fetch, net-fetch and deny-last. It reads the checkout but not its `.git`,
+    /// writes only the run directory, reaches only 443 with loopback denied after the
+    /// allow, never reads account preferences, and keeps every denial of deny-last.sb.
+    #[test]
+    fn the_fetch_profile_writes_only_its_cache_and_scratch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let checkout = tmp.path().join("checkout");
+        let cache = tmp.path().join("cache");
+        fs::create_dir_all(&checkout).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        for d in ["darwin-tmp", "darwin-cache"] {
+            fs::create_dir_all(tmp.path().join(d)).unwrap();
+        }
+        let run = Launch::prepare(
+            Role::Fetch,
+            Network::Fetch,
+            Mode::MultiUser,
+            &checkout,
+            &cache,
+            &cache,
+            None,
+            &tmp.path().join("darwin-tmp"),
+            &tmp.path().join("darwin-cache"),
+        )
+        .unwrap();
+        let param = |k: &str| -> PathBuf {
+            run.params
+                .iter()
+                .find(|(n, _)| n == k)
+                .unwrap()
+                .1
+                .clone()
+                .into()
+        };
+        let scratch = param("TMP");
+        assert!(scratch.starts_with(cache.canonicalize().unwrap()));
+        assert_eq!(param("DARWIN_TMP"), scratch);
+        assert_eq!(param("DARWIN_CACHE"), scratch);
+        assert_eq!(param("WORK"), checkout.canonicalize().unwrap());
+        let text = format!("{}\n{}", run.profile, run.final_rules);
+        assert!(text.starts_with(part!("fetch-base")));
+        assert!(text.contains(part!("role-fetch")));
+        assert!(text.contains(part!("net-fetch")));
+        for other in [
+            part!("common"),
+            part!("role-builder-step"),
+            part!("net-local"),
+            part!("net-seat"),
+        ] {
+            assert!(!text.contains(other));
+        }
+        // The checkout's .git at any depth, as a parameter, never profile text.
+        let git = param("WORK_GIT_RE").display().to_string();
+        assert_eq!(
+            git,
+            format!(
+                "{}/(.*/)?\\.git",
+                escape_ere(checkout.canonicalize().unwrap().to_str().unwrap())
+            )
+        );
+        // WORK is read, never written; CACHE is both.
+        let rules: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with(';'))
+            .collect();
+        let rules = rules.join("\n");
+        assert!(rules.contains("(allow file-read* (subpath (param \"WORK\")))"));
+        assert!(!rules.contains("file-write* (subpath (param \"WORK\"))"));
+        assert!(rules.contains("(allow file-read* file-write* (subpath (param \"CACHE\")))"));
+        let git_deny = rules
+            .find("(regex (string-append \"^\" (param \"WORK_GIT_RE\")")
+            .unwrap();
+        assert!(
+            git_deny
+                > rules
+                    .find("(allow file-read* (subpath (param \"WORK\")))")
+                    .unwrap()
+        );
+        // No account preferences, no /opt/homebrew/var, no blanket /private/etc.
+        for absent in [
+            "cfprefsd",
+            "user-preference-read",
+            "\"/opt/homebrew/var",
+            "(subpath \"/private/etc\")",
+            "(subpath \"/opt/homebrew\")",
+            "(subpath \"/opt/homebrew/etc/openssl@3\")",
+            "(subpath \"/opt/homebrew/etc/ca-certificates\")",
+            "*:80",
+            "network-bind",
+            "network-inbound",
+        ] {
+            assert!(!rules.contains(absent), "{absent}");
+        }
+        // 443 is allowed, and loopback denied after it.
+        let allow = rules.find("(remote tcp \"*:443\")").unwrap();
+        let deny = rules
+            .find("(deny network-outbound (remote ip \"localhost:*\"))")
+            .unwrap();
+        assert!(deny > allow);
+        assert!(text.trim_end().ends_with(part!("deny-last").trim_end()));
     }
 
     #[cfg(feature = "integration-tests")]

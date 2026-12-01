@@ -200,7 +200,30 @@ pub fn drive(
             unreachable: false,
         };
     }
-    if meta.builder_job
+    let mut collect = Collect::default();
+    let mut stop_rest: Option<String> = None;
+    let mut build_env = opts.env.clone();
+    if let Some(cargo) = &opts.cargo {
+        build_env.extend(cargo.environment());
+    }
+    let planned = selection::plan(exec, ws, plan, &opts.trigger);
+    // Dependencies before the first step, outside every step's profile (hgl-ai#555). A
+    // fetch that fails is the builder's, not the change's: the build is not run.
+    let runs_a_step = planned
+        .iter()
+        .any(|(_, sel)| *sel != Some(StepSelection::Unrelated));
+    if runs_a_step
+        && !cancel.is_cancelled()
+        && let Err(why) = exec.fetch_dependencies(ws, opts.cargo.as_ref(), log_dir, cancel)
+    {
+        return Driven {
+            summary: not_run(s, format!("dependency fetch: {why}")),
+            unreachable: false,
+        };
+    }
+    if runs_a_step
+        && !cancel.is_cancelled()
+        && meta.builder_job
         && matches!(opts.trigger, Trigger::PullRequest { .. })
         && let Some(why) = exec.gate_preflight(ws, &log_dir.join("cargo-preflight.log"), cancel)
     {
@@ -209,13 +232,7 @@ pub fn drive(
             unreachable: false,
         };
     }
-    let mut collect = Collect::default();
-    let mut stop_rest: Option<String> = None;
-    let mut build_env = opts.env.clone();
-    if let Some(cargo) = &opts.cargo {
-        build_env.extend(cargo.environment());
-    }
-    for (step, selection) in selection::plan(exec, ws, plan, &opts.trigger) {
+    for (step, selection) in planned {
         let mut st = StepSummary::new(&step.name, StepStatus::Running);
         if cancel.is_cancelled() {
             st.status = StepStatus::Stopped;
