@@ -348,8 +348,113 @@ pub enum OrderEdit {
     Remove(u64),
 }
 
+/// Ask the same read-only gate that recovers queued jobs, handoffs and running
+/// verdicts. A historical build of another head, proposed base or recipe is irrelevant.
+async fn building(
+    gh: &impl crate::exec::Gh,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    cars: &[Car],
+    index: usize,
+) -> Result<bool> {
+    let verdicts = settings.gate_rules(repo).verdicts;
+    if verdicts.is_empty() {
+        return Ok(false);
+    }
+    let main;
+    let base = match index.checked_sub(1) {
+        Some(prior) => &cars[prior].head,
+        None => {
+            // GitHub reads are deferred on hold. Preserve the front until its
+            // current main can be checked; the waiting suffix can still move.
+            if hold_now(bus).await?.is_some() {
+                return Ok(true);
+            }
+            main = crate::gate::main_head(gh, settings, repo).await?;
+            &main
+        }
+    };
+    let car = &cars[index];
+    for name in verdicts {
+        let state = crate::builds::verdict_state_with(
+            Some(bus),
+            crate::builds::Requests::Train(None),
+            None,
+            repo,
+            car.pr,
+            &name,
+            &car.head,
+            base,
+        )
+        .await?;
+        if matches!(state, crate::builds::VerdictState::Building(_)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A running build or merge depends on every car ahead of it. Only the suffix
+/// after the last such car can change its proposed main.
+async fn reorder_waiting(
+    gh: &impl crate::exec::Gh,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    train: &mut Train,
+    order: &[u64],
+) -> Result<bool> {
+    let rank = |car: &Car| {
+        order
+            .iter()
+            .position(|pr| *pr == car.pr)
+            .unwrap_or(usize::MAX)
+    };
+    if train.cars.is_sorted_by_key(rank) {
+        return Ok(false);
+    }
+    let mut start = 0;
+    for (i, car) in train.cars.iter().enumerate().rev() {
+        if car.asked.is_some()
+            || train.pending.as_ref().is_some_and(|p| p.pr == car.pr)
+            || crate::intent::record_exists(bus, repo, car.pr).await?
+            || building(gh, settings, bus, repo, &train.cars, i).await?
+        {
+            start = i + 1;
+            break;
+        }
+    }
+    let suffix = &mut train.cars[start..];
+    let before: Vec<_> = suffix.iter().map(|c| c.pr).collect();
+    suffix.sort_by_key(rank);
+    let Some(first) = suffix
+        .iter()
+        .zip(before)
+        .position(|(car, was)| car.pr != was)
+    else {
+        return Ok(false);
+    };
+    // Every following base may change, including a tail car still at the same
+    // index. Pristine branches can go straight to the gate at their new base.
+    for car in &mut suffix[first..] {
+        car.rebuild |= car.head != car.own
+            || car.ahead.is_some()
+            || car.merge.is_some()
+            || car.unproven
+            || !car.tool_merges.is_empty();
+    }
+    Ok(true)
+}
+
 /// Edits share the train's lease and use CAS so stale writers cannot overwrite an edit.
-pub async fn edit_order(bus: &Bus, repo: &str, edit: OrderEdit) -> Result<Vec<u64>> {
+pub async fn edit_order(
+    gh: &impl crate::exec::Gh,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    edit: OrderEdit,
+) -> Result<Vec<u64>> {
     hgl_ai_proto::build::check_repo(repo)?;
     let lock = LandLock::acquire(bus, repo, "train order", std::time::Duration::ZERO).await?;
     let result = async {
@@ -362,13 +467,22 @@ pub async fn edit_order(bus: &Bus, repo: &str, edit: OrderEdit) -> Result<Vec<u6
                 None => Vec::new(),
             },
         };
+        let mut snapshot = read(bus, repo).await?;
+        let reorder = !matches!(edit, OrderEdit::Remove(_));
         match edit {
             OrderEdit::Set(numbers) => order = numbers,
             OrderEdit::Remove(pr) => order.retain(|n| *n != pr),
             OrderEdit::Move { pr, before } => {
+                if !order.contains(&pr) || !order.contains(&before) {
+                    for car in &snapshot.train.cars {
+                        if !order.contains(&car.pr) {
+                            order.push(car.pr);
+                        }
+                    }
+                }
                 if pr == before || !order.contains(&pr) || !order.contains(&before) {
                     return Err(Error::Invalid(
-                        "both PRs must be distinct and in the order".into(),
+                        "both PRs must be distinct and in the order or train".into(),
                     ));
                 }
                 order.retain(|n| *n != pr);
@@ -385,6 +499,8 @@ pub async fn edit_order(bus: &Bus, repo: &str, edit: OrderEdit) -> Result<Vec<u6
             .collect::<Vec<_>>()
             .join(" ");
         parse_order(&value)?;
+        let changed = reorder
+            && reorder_waiting(gh, settings, bus, repo, &mut snapshot.train, &order).await?;
         lock.confirm("train order write").await?;
         // A nonempty whitespace value represents an empty order without deleting the key.
         bus.state_update(
@@ -393,6 +509,9 @@ pub async fn edit_order(bus: &Bus, repo: &str, edit: OrderEdit) -> Result<Vec<u6
             entry.map_or(0, |e| e.revision),
         )
         .await?;
+        if changed {
+            write(bus, repo, &lock, &mut snapshot).await?;
+        }
         Ok(order)
     }
     .await;
@@ -3540,7 +3659,7 @@ async fn step_pass<G: crate::exec::Gh>(
             url,
             builds: None,
         };
-        let snapshot = read(bus, repo).await?;
+        let mut snapshot = read(bus, repo).await?;
         let mut lines = Vec::new();
         if let Some(p) = snapshot.train.pending {
             if p.op == Operation::Merge {
@@ -3557,7 +3676,9 @@ async fn step_pass<G: crate::exec::Gh>(
         }
         let main = gate::main_head(gh, settings, repo).await?;
         let (infos, mut ready) = ready_candidates(gh, settings, repo, &snapshot.train.left).await?;
-        prioritize(&mut ready, &preferred_order(bus, repo).await?);
+        let preferred = preferred_order(bus, repo).await?;
+        reorder_waiting(gh, settings, bus, repo, &mut snapshot.train, &preferred).await?;
+        prioritize(&mut ready, &preferred);
         let departures = snapshot.train.left.clone();
         let existing = snapshot
             .train
@@ -3931,6 +4052,10 @@ async fn step_pass<G: crate::exec::Gh>(
         }
         let mut infos = open_prs(gh, settings, repo).await?;
         let order = prune_order(gh, settings, bus, repo, &lock).await?;
+        // Reconcile the durable preference after an interrupted edit or a build finishing.
+        if reorder_waiting(gh, settings, bus, repo, &mut snapshot.train, &order).await? {
+            write(bus, repo, &lock, &mut snapshot).await?;
+        }
         let revision = snapshot.revision;
         let mut pass = step_existing(
             gh,
@@ -4137,30 +4262,55 @@ pub async fn status<G: crate::exec::Gh>(
         },
         ..Default::default()
     };
-    for car in snapshot.train.cars {
-        let result =
-            crate::land::plan(gh, settings, Some(bus), repo, car.pr, &car.head, &opts).await?;
+    let checked = crate::guard::Checked::new(gh, crate::guard::Guard::new(Some(bus), None));
+    let gate = GateAdapter {
+        gh: &checked,
+        settings,
+        bus,
+        repo,
+        url: &url,
+        builds: None,
+    };
+    let mut rides = String::from("main");
+    for (index, car) in snapshot.train.cars.iter().enumerate() {
+        let step = if car.rebuild {
+            "rebuild required"
+        } else if car.asked.is_some() {
+            "waiting for author"
+        } else if let Some(prior) = index.checked_sub(1).map(|i| &snapshot.train.cars[i]) {
+            if hold_now(bus).await?.is_some() {
+                "HOLD"
+            } else if prior.rebuild
+                || predecessor_head(&checked, settings, repo, prior)
+                    .await?
+                    .is_none()
+            {
+                "waiting for car ahead"
+            } else {
+                gate.evaluate(car.pr, &car.head, &prior.head)
+                    .await?
+                    .kind()
+                    .word()
+            }
+        } else {
+            crate::land::plan(gh, settings, Some(bus), repo, car.pr, &car.head, &opts)
+                .await?
+                .outcome
+                .kind()
+                .word()
+        };
         lines.push(format!(
-            "#{}{}{}{}: {} {}",
+            "#{} (position {}, on {rides}){}: {step} {}",
             car.pr,
+            index + 1,
             if car.unproven {
                 " (unproven merge; cannot reset)"
             } else {
                 ""
             },
-            if car.rebuild {
-                " (rebuild required)"
-            } else {
-                ""
-            },
-            if car.asked.is_some() {
-                " (waiting for author)"
-            } else {
-                ""
-            },
-            result.outcome.kind().word(),
             pr_link(settings, repo, car.pr)?
         ));
+        rides.push_str(&format!(" + #{}", car.pr));
     }
     Ok(lines)
 }

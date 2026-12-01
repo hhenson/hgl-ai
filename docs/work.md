@@ -96,7 +96,10 @@ findings, and a `done` note.
   required commits and recipe revision (BUILD-15). A car removed because its build
   did not run can re-enter with its standing Ready when the gate clears. A failed
   build or review block requires a newer Ready. The train considers open Ready
-  PRs in Ready order, with `train.order.<repo>` overriding priority. If it left with a built or
+  PRs in Ready order, with `train.order.<repo>` overriding priority. `gh train order set/move`
+  also sorts admitted cars behind the last active build, merge request or landing.
+  Unlisted cars keep their relative order. A changed base goes through the gate again,
+  with existing train merges subject to the usual reset checks. If a car left with a built or
   uncertain merge, its head must not contain an unlanded predecessor;
   `gh train status` shows the recorded barriers and who to contact if blocked.
   A pull request that fails leaves the train, and the ones behind it are rebuilt: only the

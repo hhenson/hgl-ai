@@ -2406,14 +2406,16 @@ async fn admission_appends_and_refuses_intervening_push() {
 async fn preferred_order_set_repairs_malformed_state() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
+    let gh = FakeGh::default();
+    let s = settings();
     b.state_put("train.order.alpha", "bad data").await.unwrap();
     assert!(
-        train::edit_order(&b, "alpha", train::OrderEdit::Remove(7))
+        train::edit_order(&gh, &s, &b, "alpha", train::OrderEdit::Remove(7))
             .await
             .is_err()
     );
     assert!(
-        train::edit_order(&b, "alpha", train::OrderEdit::Set(vec![1, 1]))
+        train::edit_order(&gh, &s, &b, "alpha", train::OrderEdit::Set(vec![1, 1]))
             .await
             .is_err()
     );
@@ -2426,7 +2428,7 @@ async fn preferred_order_set_repairs_malformed_state() {
         "bad data"
     );
     assert_eq!(
-        train::edit_order(&b, "alpha", train::OrderEdit::Set(vec![7, 3]))
+        train::edit_order(&gh, &s, &b, "alpha", train::OrderEdit::Set(vec![7, 3]))
             .await
             .unwrap(),
         [7, 3]
@@ -3157,6 +3159,8 @@ async fn excluded_car_leaves_and_followers_rebuild() {
 async fn preferred_order_survives_restart_and_concurrent_edits() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
+    let gh = FakeGh::default();
+    let s = settings();
     b.state_put("train.order.alpha", "4 2 7").await.unwrap();
     assert_eq!(
         train::preferred_order(&b, "alpha").await.unwrap(),
@@ -3166,7 +3170,7 @@ async fn preferred_order_survives_restart_and_concurrent_edits() {
         .await
         .unwrap();
     assert!(
-        train::edit_order(&b, "alpha", train::OrderEdit::Remove(2))
+        train::edit_order(&gh, &s, &b, "alpha", train::OrderEdit::Remove(2))
             .await
             .is_err()
     );
@@ -3175,21 +3179,27 @@ async fn preferred_order_survives_restart_and_concurrent_edits() {
         [4, 2, 7]
     );
     held.release().await;
-    train::edit_order(&b, "alpha", train::OrderEdit::Move { pr: 7, before: 4 })
-        .await
-        .unwrap();
+    train::edit_order(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        train::OrderEdit::Move { pr: 7, before: 4 },
+    )
+    .await
+    .unwrap();
     let restarted = bus(&h).await;
     assert_eq!(
         train::preferred_order(&restarted, "alpha").await.unwrap(),
         [7, 4, 2]
     );
-    train::edit_order(&restarted, "alpha", train::OrderEdit::Remove(4))
+    train::edit_order(&gh, &s, &restarted, "alpha", train::OrderEdit::Remove(4))
         .await
         .unwrap();
     assert_eq!(train::preferred_order(&b, "alpha").await.unwrap(), [7, 2]);
     let (first, second) = tokio::join!(
-        train::edit_order(&b, "alpha", train::OrderEdit::Set(vec![1])),
-        train::edit_order(&restarted, "alpha", train::OrderEdit::Set(vec![2])),
+        train::edit_order(&gh, &s, &b, "alpha", train::OrderEdit::Set(vec![1])),
+        train::edit_order(&gh, &s, &restarted, "alpha", train::OrderEdit::Set(vec![2])),
     );
     assert!(first.is_ok() || second.is_ok());
     let after = train::preferred_order(&b, "alpha").await.unwrap();

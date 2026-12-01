@@ -604,6 +604,7 @@ Builders write verdicts to both buckets until cutover. Gate readers prefer a fin
 `# car <JSON>` is one pull request scheduled to land, for the console's page: per
 repository with a train, the cars in order, then open PRs in preferred and Ready order,
 then open departures waiting for a Ready. Fields: `repo`, `pr`, `position`, `car`,
+`preference` (optional rank in the admission preference list),
 `head`, `base`, `tier`, `author`, `state`, `why`, `receipt`, `bot`, `builds`
 (`platform`, `state`, `builder`, `job`), `since` (this state at this head),
 `ready`, `gate`; absent ones are unknown. The coordinator writes the lines in
