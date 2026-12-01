@@ -2,6 +2,7 @@
 //! from the checkout. All variable paths are sandbox-exec parameters.
 pub mod at;
 pub mod deps;
+pub mod fetch_env;
 pub mod probe;
 
 use std::ffi::{OsStr, OsString};
@@ -714,10 +715,8 @@ impl Launch {
     /// Read-only installed tools; do not grant the account's Cargo home (tokens).
     pub fn toolchain(&mut self, home: &Path) -> io::Result<()> {
         self.grant(&std::env::current_exe()?, false)?;
-        let rustup = std::env::var_os("RUSTUP_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".rustup"));
-        if rustup.is_dir() {
+        // One resolution, canonical: the fetch passes the same path (hgl-ai#611).
+        if let Some(rustup) = fetch_env::rustup_home(home) {
             let path = self.grant(&rustup, false)?;
             self.set_env("RUSTUP_HOME", path);
         }
@@ -738,6 +737,17 @@ impl Launch {
 
     pub fn command(&self, program: impl AsRef<OsStr>) -> io::Result<Command> {
         self.with_launcher(Path::new(EXEC), program.as_ref())
+    }
+
+    /// `cmd` (program, arguments, working directory) under this profile. Its
+    /// environment is not carried: a fetch command is `env -i` with its own.
+    pub fn wrap(&self, cmd: &Command) -> io::Result<Command> {
+        let mut wrapped = self.command(cmd.get_program())?;
+        wrapped.args(cmd.get_args());
+        if let Some(dir) = cmd.get_current_dir() {
+            wrapped.current_dir(dir);
+        }
+        Ok(wrapped)
     }
 
     fn with_launcher(&self, launcher: &Path, program: &OsStr) -> io::Result<Command> {

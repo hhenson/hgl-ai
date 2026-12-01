@@ -278,3 +278,71 @@ async fn screen_cannot_read_or_reconfigure_other_notes_on_accounts_layout() {
     assert_eq!(stream.consumer_info(&intake).await.unwrap().num_pending, 2);
     assert_eq!(stream.consumer_info("other").await.unwrap().num_pending, 2);
 }
+
+#[tokio::test]
+async fn restricted_controller_reads_digests_and_answers_signed_by_the_screen() {
+    let Some(hub) = Hub::accounts() else { return };
+    let admin = hub.bus("hub-admin").await;
+    admin.provision().await.unwrap();
+    let controller = seat("controller");
+    let screen = hub.bus("screen").await;
+    let host = hub.bus("build-1").await;
+    let mut cfg = hgl_ai_config::Config::new("client");
+    cfg.github.note_authors.push("fleet".into());
+    cfg.hub.url = hub.url.clone();
+    cfg.single_user = Some(hgl_ai_config::SingleUser {
+        fleet_bot: "fleet".into(),
+        seat_keys: [(
+            Seat::screen(),
+            nkeys::KeyPair::from_seed(&hub.seed("screen"))
+                .unwrap()
+                .public_key(),
+        )]
+        .into(),
+        ..Default::default()
+    });
+    cfg.validate().unwrap();
+    let reader = Bus::connect_configured(&cfg, Some(hub.creds["lab2"].clone()))
+        .await
+        .unwrap();
+    let mut inbox = reader.inbox(&controller).await.unwrap();
+    let digest = Note::new(
+        Seat::screen(),
+        controller.clone(),
+        Kind::Note,
+        "screen digest",
+    );
+    let answer = Note::new(
+        Seat::screen(),
+        controller.clone(),
+        Kind::Answer,
+        "screen answer",
+    );
+    // The admin can publish on the protected subject. Its own signature must
+    // still fail the receiver's check, even for a well-formed screen envelope.
+    let wrong = Note::new(
+        Seat::screen(),
+        controller.clone(),
+        Kind::Note,
+        "wrong signer",
+    );
+    admin.send(&wrong).await.unwrap();
+    screen
+        .screen_send_digest(&host, &digest, "signed-digest")
+        .await
+        .unwrap();
+    screen.send(&answer).await.unwrap();
+    let peek = reader.peek(&controller, 4, Duration::ZERO).await.unwrap();
+    assert_eq!(
+        peek.iter().map(|d| &d.note).collect::<Vec<_>>(),
+        [&digest, &answer]
+    );
+    let deliveries = inbox.fetch(4, Duration::from_secs(2)).await.unwrap();
+    assert_eq!(
+        deliveries.iter().map(|d| &d.note).collect::<Vec<_>>(),
+        [&digest, &answer]
+    );
+    for d in deliveries {
+        d.ack().await.unwrap();
+    }
+}

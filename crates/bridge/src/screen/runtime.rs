@@ -67,6 +67,7 @@ impl Screen<'_> {
                 model.runtime,
                 &self.bridge.opts.usage_sources.credentials.screen(),
                 &spec,
+                &proc::Masker::default(),
                 proc::AgentLaunch::Screen(sandbox.as_ref()),
                 limits,
                 stopped,

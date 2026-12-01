@@ -93,8 +93,10 @@ findings, and a `done` note.
   After fixing the builder, run `hgl-ai build gate REPO PR --wait`. It targets current
   `main`. If the proposed base is still the head of a car ahead, let the cars ahead land
   and retry against current `main`. Verify exit 0 and each platform's `pass` for the
-  required commits and recipe revision (BUILD-15). A removed car needs a newer Ready
-  before `hgl-ai gh train REPO` can admit it again. If it left with a built or
+  required commits and recipe revision (BUILD-15). A car removed because its build
+  did not run can re-enter with its standing Ready when the gate clears. A failed
+  build or review block requires a newer Ready. The train considers open Ready
+  PRs in Ready order, with `train.order.<repo>` overriding priority. If it left with a built or
   uncertain merge, its head must not contain an unlanded predecessor;
   `gh train status` shows the recorded barriers and who to contact if blocked.
   A pull request that fails leaves the train, and the ones behind it are rebuilt: only the

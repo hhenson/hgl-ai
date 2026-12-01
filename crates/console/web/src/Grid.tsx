@@ -112,7 +112,9 @@ export function columnDefs(def: TableDef, rows: Row[], timezone: string): ColDef
     if (c.kind === "code") col.cellClass = "font-mono text-[0.9em]";
     if (c.kind === "long") Object.assign(col, { wrapText: true, autoHeight: true, flex: 3 });
     if (c.kind === "rank") Object.assign(col, { flex: 0, width: col.minWidth });
-    if (def.sort?.[0] === c.field) col.sort = def.sort[1];
+    [def.sort, def.sortNext].forEach((by, index) => {
+      if (by?.[0] === c.field) Object.assign(col, { sort: by[1], sortIndex: index });
+    });
     return col;
   });
 }
@@ -211,8 +213,8 @@ function Key({ def }: { def: TableDef }) {
 }
 
 function Detail({ def, row, timezone, onClose }: { def: TableDef; row: Row; timezone: string; onClose: () => void }) {
-  // Named by its first column that is not a time, and its title.
-  const first = def.columns.find((c) => c.kind !== "stamp") ?? def.columns[0];
+  // Named by what it links to, else its first column that is not a time, and its title.
+  const first = def.columns.find((c) => c.href) ?? def.columns.find((c) => c.kind !== "stamp") ?? def.columns[0];
   const name = `${String(row[first.field] ?? row.id)}${row.title ? ` ${String(row.title)}` : ""}`;
   return (
     <section className="detail" aria-label={`Detail of ${name}`}>

@@ -13,13 +13,33 @@ impl<B: BusApi> Bridge<B> {
         let key = seat_lock_key(seat.name());
         let holder = holder::holder(&self.cfg.host, &self.host_id, "bridge");
         let mut told: Option<String> = None;
+        let mut lost = self.power_lost.subscribe();
         loop {
-            if *control.borrow() != RunState::Serving || control.has_changed().is_err() {
+            if *self.power_lost.borrow()
+                || *control.borrow() != RunState::Serving
+                || control.has_changed().is_err()
+            {
                 return None;
             }
             let mut retry = self.opts.seat_retry;
             let why = match FileLock::try_exclusive(path) {
-                Ok(Some(l)) => match self.acquire_seat_lease(&key, &holder).await {
+                Ok(Some(l)) => match async {
+                    // A returning machine salvages even if another host now holds
+                    // the seat. Check again after acquisition in case recovery just won.
+                    if self.cfg.power.can_sleep {
+                        self.salvage_power(seat.name()).await?;
+                    }
+                    let lease = self.acquire_seat_lease(&key, &holder).await?;
+                    if self.cfg.power.can_sleep
+                        && let Err(e) = self.salvage_power(seat.name()).await
+                    {
+                        lease.release().await?;
+                        return Err(e);
+                    }
+                    Ok(lease)
+                }
+                .await
+                {
                     Ok(lease) => match self.bus.bridge_host(seat.name()).await {
                         Ok(Some(h)) if h != self.cfg.host => {
                             if let Err(e) = lease.release().await {
@@ -67,9 +87,57 @@ impl<B: BusApi> Bridge<B> {
             }
             tokio::select! {
                 _ = tokio::time::sleep(retry) => {}
+                _ = lost.wait_for(|v| *v) => return None,
                 _ = control.wait_for(|state| *state != RunState::Serving) => return None,
             }
         }
+    }
+
+    /// Called with the local seat lock held, after any old runtime has stopped.
+    pub(crate) async fn salvage_power(&self, seat: &Seat) -> hgl_ai_bus::Result<()> {
+        for (key, tree) in self
+            .bus
+            .power_salvage(&self.cfg.host, &self.host_id, seat)
+            .await?
+        {
+            let name = hgl_ai_proto::tree_key(&self.cfg.host, seat, &tree.task, tree.review);
+            let _registry = self.registry_lock(&name).await;
+            let _file = FileLock::registry(self.trees.layout().root(), &name)
+                .await
+                .map_err(|_| BusError::Nats("cannot lock sleep salvage registry".into()))?;
+            let trees = self.trees.clone();
+            let generation = tree.clone();
+            if let Some(dir) = trees.existing(seat, &tree.task, tree.review)
+                && let Ok(file) = hgl_ai_tree::read_task(&dir)
+                && (file.seq, &file.created_at, file.handoff_seq)
+                    == (tree.seq, &tree.created_at, tree.handoff_seq)
+            {
+                let path = dir.join(lock::TURN_LOCK);
+                if path.exists()
+                    && FileLock::turn_patiently(&path)
+                        .await
+                        .map_err(|_| BusError::Nats("checking displaced turn".into()))?
+                        .is_none()
+                    && !turn::reap_lock_holders(&path, self.opts.kill_grace).await
+                {
+                    return Err(BusError::Nats("displaced turn still holds its tree".into()));
+                }
+            }
+            tokio::task::spawn_blocking(move || {
+                let tree = generation;
+                trees.remove_generation(
+                    &tree.seat,
+                    &tree.task,
+                    tree.review,
+                    Some((&tree.created_at, tree.seq, tree.handoff_seq)),
+                )
+            })
+            .await
+            .map_err(|_| BusError::Nats("sleep salvage interrupted".into()))?
+            .map_err(|_| BusError::Nats("sleep salvage failed".into()))?;
+            self.bus.power_salvaged(&key, &tree).await?;
+        }
+        Ok(())
     }
 
     /// Take the seat lease, under the seat lock. A lease that names a holder of this host
@@ -98,9 +166,22 @@ impl<B: BusApi> Bridge<B> {
     /// it is lost, and it expires on its own while the seat would still run.
     pub(crate) async fn refresh_leases(&self) {
         let t = *lock(&self.lease_timing);
+        let confirmed = if self.cfg.power.can_sleep {
+            match self
+                .power_event(hgl_ai_bus::power::PowerEvent::Heartbeat)
+                .await
+            {
+                Ok(power) if !power.awake() => return,
+                Ok(_) => true,
+                Err(_) => false,
+            }
+        } else {
+            true
+        };
         let mut leases = self.leases.lock().await;
         let rounds = leases.iter_mut().map(|(seat, held)| async move {
-            let r = tokio::time::timeout(t.every, held.lease.refresh()).await;
+            let r = if confirmed { tokio::time::timeout(t.every, held.lease.refresh()).await }
+                else { Ok(Err(BusError::Nats("power claim unconfirmed".into()))) };
             let failed = match r {
                 Ok(Ok(())) => {
                     held.ok_at = Instant::now();
