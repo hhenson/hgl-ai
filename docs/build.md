@@ -74,9 +74,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   see `HGL_SDK_NAME`); `tool:NAME` by a command on `PATH`; `step:NAME` by that earlier step
   passing. A missing SDK or tool is *not run*, not a failure.
 - Steps see `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR` (CMake trees go there),
-  `CARGO_TARGET_DIR` and `TMPDIR` inside the build workspace. Local task runs set
-  `CARGO_BUILD_BUILD_DIR` inside the task, and cached builder jobs set it to their cache
-  slot. Values in `env` expand `$VAR` from these variables.
+  `CARGO_TARGET_DIR` and `TMPDIR`. The runner sets both `CARGO_TARGET_DIR` and
+  `CARGO_BUILD_BUILD_DIR` per checkout path and Git tree. Dirty and unidentified
+  local checkouts start cold. Local Cargo outputs live under `--build-dir`
+  (by default the task build directory). Values in `env` expand `$VAR` from these variables.
+- The hgl-ai workspace test step logs libtest case names. When Cargo reuses a test
+  executable it compares one reused harness's test list with a cold build, and fails
+  on a difference.
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the
   `.xml` ones (else the log). `lines` takes `patterns = { error = [...], warning = [...] }`
   with named groups `file`, `line`, `col`, `code`, `message`.
@@ -162,7 +166,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   - Cargo 1.91+ reuses intermediates in `cargo-cache/<platform>/` under the executor's
     work directory. A cache slot belongs to one repository and one job at a time.
     It uses a stable checkout path under `jobs/`, with a fresh checkout and fresh final
-    outputs for every job. Only passing jobs that finish cleanup leave reusable slots.
+    outputs for every job. Its intermediates are partitioned by checkout path and prepared
+    Git tree, including the base merge. Only passing jobs that finish cleanup leave reusable slots.
     Set `cargo_cache_gib` in `[builder]` or `[[builder.remote]]` (default 32, zero to
     disable). The builder evicts the least recently used idle slots to that limit.
     Active jobs can temporarily exceed it.

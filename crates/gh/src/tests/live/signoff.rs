@@ -1,0 +1,428 @@
+use hgl_ai_proto::{Family, HostRecord, ReceiptKind, Role, Runtime, SeatRecord, utc_now_stamp};
+use serde_json::json;
+
+use super::*;
+use crate::gate::{self, Opts};
+use crate::verdict::{self, SignoffRequest, VerdictOutcome};
+
+const MAIN: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
+const STALE: &str = "9999999999999999999999999999999999999999";
+
+fn owner_bar() -> crate::Settings {
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    s.gates.entry("alpha".into()).or_default().owner_bar = true;
+    s
+}
+
+async fn register_seats(b: &Bus, s: &crate::Settings) {
+    let record = |seat: &str, role: Role| SeatRecord {
+        seat: Seat::new(seat).unwrap(),
+        role,
+        runtime: Runtime::Claude,
+        family: Family::Claude,
+        model: "test-model".into(),
+        effort: None,
+        turn: None,
+    };
+    b.host_put(&HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
+        host: s.host.clone(),
+        seats: vec![
+            record("architect", Role::Architect),
+            record("r2", Role::Reviewer),
+        ],
+        memcap_gb: 64,
+        work_root_free_gb: 200,
+        min_free_gb: None,
+        free_measured: false,
+        updated_at: utc_now_stamp(),
+        bridge: None,
+        accounts_capable: false,
+    })
+    .await
+    .unwrap();
+}
+
+async fn bind_pr_task(b: &Bus, repo: &str) {
+    crate::authors::record(b, repo, 7, [980], []).await.unwrap();
+}
+
+fn github() -> FakeGh {
+    github_at("alpha", HEAD, MAIN, &[STALE], None, false)
+}
+
+fn github_at(
+    repo: &str,
+    head: &str,
+    main: &str,
+    parents: &[&str],
+    tree: Option<&str>,
+    owner_approved: bool,
+) -> FakeGh {
+    let mut pr = crate::testutil::json("pr-open.json");
+    pr["head"]["sha"] = json!(head);
+    pr["head"]["repo"]["full_name"] = json!(format!("hhenson/{repo}"));
+    pr["base"]["sha"] = json!(main);
+    let reviews = if owner_approved {
+        json!([{"user":{"login":"hhenson"}, "state":"APPROVED", "commit_id":head}])
+    } else {
+        json!([])
+    };
+    let parents: Vec<_> = parents.iter().map(|sha| json!({"sha":sha})).collect();
+    FakeGh::default()
+        .on("pulls/7/reviews?", &reviews.to_string())
+        .on("issues/7/comments", "{}")
+        .on("pulls/7/files", &fixture("pr-files.json"))
+        .on(
+            "Accept: application/vnd.github.v3.diff",
+            &fixture("pr.diff"),
+        )
+        .on(
+            &format!("api repos/hhenson/{repo}/pulls/7"),
+            &pr.to_string(),
+        )
+        .on(
+            "git/ref/heads/main",
+            &json!({"object":{"sha":main}}).to_string(),
+        )
+        .on(
+            "reviewThreads",
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+        )
+        .on("compare/", r#"{"ahead_by":0,"files":[]}"#)
+        .on("check-runs", r#"{"check_runs":[]}"#)
+        .on("/status?per_page", r#"{"statuses":[]}"#)
+        .on(
+            "git/commits/",
+            &json!({"sha":head, "parents":parents, "tree":{"sha":tree}}).to_string(),
+        )
+}
+
+async fn evaluate(gh: &FakeGh, s: &crate::Settings, b: &Bus, head: &str) -> gate::Outcome {
+    let pr = gate::fetch_pr(gh, s, "alpha", 7).await.unwrap();
+    gate::evaluate(
+        gh,
+        s,
+        Some(b),
+        "alpha",
+        7,
+        head,
+        pr,
+        &Opts {
+            train: true,
+            ..Opts::default()
+        },
+        false,
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+async fn send_receipt(
+    s: &crate::Settings,
+    b: &Bus,
+    from: &str,
+    reviewer: &str,
+    head: &str,
+    kind: ReceiptKind,
+    family: Family,
+) {
+    let mut r = state::parse_receipt(&fixture("receipt.json")).unwrap();
+    r.repo.clone_from(&s.repos[0]);
+    r.kind = kind;
+    r.reviewer = Seat::new(reviewer).unwrap();
+    r.head = head.into();
+    r.family = family;
+    let mut note = Note::new(
+        Seat::new(from).unwrap(),
+        s.controller.clone(),
+        Kind::Receipt,
+        serde_json::to_string(&r).unwrap(),
+    );
+    note.repo = Some(r.repo.clone());
+    note.issue = 7;
+    note.head = Some(head.into());
+    b.send(&note).await.unwrap();
+}
+
+#[tokio::test]
+async fn command_refuses_foreign_stale_and_handed_off_author_seats_before_commenting() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = owner_bar();
+    register_seats(&b, &s).await;
+    let gh = github();
+    let sign = async |seat: &Seat, head: &str| {
+        verdict::signoff(
+            &gh,
+            &s,
+            &b,
+            SignoffRequest {
+                repo: "alpha",
+                pr: 7,
+                head,
+                seat,
+                evidence: "Matches the approved design.",
+                dry_run: false,
+            },
+        )
+        .await
+    };
+    let architect = Seat::new("architect").unwrap();
+    assert!(sign(&Seat::new("r2").unwrap(), HEAD).await.is_err());
+    assert!(matches!(
+        sign(&architect, STALE).await.unwrap(),
+        VerdictOutcome::Refused(_)
+    ));
+    register_pr_author(&b, "alpha").await;
+    let mut author = b.trees().await.unwrap().pop().unwrap();
+    author.seat = architect.clone();
+    author.branch = Some("codex/old-branch".into());
+    b.tree_put(&author).await.unwrap();
+    assert!(matches!(
+        sign(&architect, HEAD).await.unwrap(),
+        VerdictOutcome::Refused(_)
+    ));
+    assert!(
+        gh.calls()
+            .iter()
+            .all(|call| !call.contains("issues/7/comments"))
+    );
+
+    b.tree_del(&author.key()).await.unwrap();
+    assert!(matches!(
+        sign(&architect, HEAD).await.unwrap(),
+        VerdictOutcome::Sent(_)
+    ));
+    assert_eq!(
+        gh.calls()
+            .iter()
+            .filter(|call| call.contains("issues/7/comments"))
+            .count(),
+        1
+    );
+    let notes = b
+        .read_notes(&[s.controller], 1, 10, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 1);
+    let n = &notes[0].note;
+    assert_eq!(n.sender, architect);
+    let r = state::parse_receipt(&n.body).unwrap();
+    assert_eq!(r.kind, ReceiptKind::Signoff);
+    assert_eq!(r.head, HEAD);
+    assert!(state::routed_receipt(&s.owner, n).is_none());
+}
+
+#[tokio::test]
+async fn owner_bar_excludes_spoofs_and_prior_heads_and_uses_the_architect_family() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = owner_bar();
+    let gh = github();
+    register_seats(&b, &s).await;
+    let send = |seat, reviewer, head, kind| {
+        send_receipt(&s, &b, seat, reviewer, head, kind, Family::Claude)
+    };
+    let run = || evaluate(&gh, &s, &b, HEAD);
+    send("r2", "architect", HEAD, ReceiptKind::Signoff).await;
+    send("r2", "r2", HEAD, ReceiptKind::Signoff).await;
+    send("architect", "architect", STALE, ReceiptKind::Signoff).await;
+    send("r2", "r2", HEAD, ReceiptKind::Review).await;
+    assert!(run().await.line.contains("needs architect sign-off"));
+
+    register_pr_author(&b, "alpha").await;
+    let successor = b.trees().await.unwrap().pop().unwrap();
+    let mut author = successor.clone();
+    author.seat = Seat::new("architect").unwrap();
+    author.branch = None;
+    b.tree_put(&author).await.unwrap();
+    send("architect", "architect", HEAD, ReceiptKind::Signoff).await;
+    assert!(run().await.line.contains("needs architect sign-off"));
+    b.tree_del(&author.key()).await.unwrap();
+    b.tree_del(&successor.key()).await.unwrap();
+    bind_pr_task(&b, "alpha").await;
+    let line = run().await.line;
+    assert!(line.contains("authors' family (claude)"), "{line}");
+}
+
+#[tokio::test]
+async fn disjoint_train_merge_carries_signoff_and_preserves_reviewer_independence() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = owner_bar();
+    register_seats(&b, &s).await;
+    register_pr_author(&b, "alpha").await;
+    bind_pr_task(&b, "alpha").await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    git(path, &["init", "--quiet", "--template=", "-b", "main"]);
+    git(path, &["commit", "--allow-empty", "-qm", "base"]);
+    let commit = |file, contents| {
+        std::fs::write(path.join(file), contents).unwrap();
+        git(path, &["add", file]);
+        git(path, &["commit", "-qm", contents]);
+        git(path, &["rev-parse", "HEAD"])
+    };
+    git(path, &["switch", "-c", "pr"]);
+    let signed = commit("spec.md", "signed specification");
+    git(path, &["switch", "main"]);
+    let main = commit("separate.md", "upstream change");
+    git(path, &["switch", "pr"]);
+    git(path, &["merge", "--no-ff", "--no-edit", "main"]);
+    let head = git(path, &["rev-parse", "HEAD"]);
+    let tree = git(path, &["rev-parse", "HEAD^{tree}"]);
+    s.clone_url = path.to_str().unwrap().into();
+    let gh = github_at("alpha", &head, &main, &[&signed, &main], Some(&tree), false);
+
+    let send = async |s: &crate::Settings, seat: &str, head: &str, kind, family| {
+        send_receipt(s, &b, seat, seat, head, kind, family).await;
+    };
+    send(
+        &s,
+        "architect",
+        &signed,
+        ReceiptKind::Signoff,
+        Family::Claude,
+    )
+    .await;
+    send(&s, "r2", &head, ReceiptKind::Review, Family::Claude).await;
+    let result = evaluate(&gh, &s, &b, &head).await;
+    assert_eq!(result.kind(), gate::Kind::Blocked, "{}", result.line);
+    assert!(result.line.contains("architect sign-off"));
+    assert!(
+        result.line.contains("authors' family (claude,gpt)"),
+        "{}",
+        result.line
+    );
+
+    send(&s, "r3", &signed, ReceiptKind::Review, Family::Gemini).await;
+    let result = evaluate(&gh, &s, &b, &head).await;
+    assert_eq!(result.kind(), gate::Kind::WouldMerge, "{}", result.line);
+    assert!(result.line.contains("architect sign-off"));
+    assert!(result.line.contains("reviewed parent"));
+
+    let repo = "hgl-ai";
+    s.repos = vec![repo.into()];
+    let rules = s.gates.entry(repo.into()).or_default();
+    rules.owner_bar = true;
+    rules.review_receipt = true;
+    s.receipt_carry_url.clone_from(&s.clone_url);
+    register_pr_author(&b, repo).await;
+    bind_pr_task(&b, repo).await;
+    send(
+        &s,
+        "architect",
+        &signed,
+        ReceiptKind::Signoff,
+        Family::Claude,
+    )
+    .await;
+    let gh = github_at(repo, &head, &main, &[&signed, &main], Some(&tree), false);
+    send(&s, "r2", &signed, ReceiptKind::Review, Family::Claude).await;
+    assert!(
+        !gate::has_carried_receipt(&gh, &s, &b, repo, 7, &head, &main)
+            .await
+            .unwrap()
+    );
+    send(&s, "r3", &signed, ReceiptKind::Review, Family::Gemini).await;
+    assert!(
+        gate::has_carried_receipt(&gh, &s, &b, repo, 7, &head, &main)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_markdown_conflict_resolution_requires_a_new_signoff() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = without_receipts(owner_bar(), &["alpha"]);
+    register_seats(&b, &s).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| git(dir.path(), args);
+    let write_spec = |text| std::fs::write(dir.path().join("spec.md"), text).unwrap();
+    git(&["init", "--quiet", "-b", "main"]);
+    write_spec("base");
+    git(&["add", "spec.md"]);
+    git(&["commit", "-m", "base"]);
+    git(&["switch", "-c", "pr"]);
+    write_spec("architect-reviewed rule");
+    git(&["commit", "-am", "reviewed rule"]);
+    let signed = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "main"]);
+    write_spec("main's rule");
+    git(&["commit", "-am", "main rule"]);
+    let conflicting_main = git(&["rev-parse", "HEAD"]);
+    git(&["revert", "--no-edit", &conflicting_main]);
+    let main = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "pr"]);
+    git(&["merge", "--no-edit", "-Xours", &conflicting_main]);
+    write_spec("different resolution");
+    git(&["commit", "-a", "--amend", "--no-edit"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    s.clone_url = dir.path().to_str().unwrap().to_owned();
+
+    send_receipt(
+        &s,
+        &b,
+        "architect",
+        "architect",
+        &signed,
+        ReceiptKind::Signoff,
+        Family::Claude,
+    )
+    .await;
+    let gh = github_at(
+        "alpha",
+        &head,
+        &main,
+        &[&signed, &conflicting_main],
+        None,
+        false,
+    );
+    let result = evaluate(&gh, &s, &b, &head).await;
+    assert_eq!(result.kind(), gate::Kind::Blocked, "{}", result.line);
+    assert!(result.line.contains("needs architect sign-off"));
+}
+
+#[tokio::test]
+async fn exact_owner_approval_works_with_a_stale_signoff_and_unavailable_git() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = without_receipts(owner_bar(), &["alpha"]);
+    let dir = tempfile::tempdir().unwrap();
+    s.clone_url = dir.path().join("unavailable").to_str().unwrap().to_owned();
+    register_seats(&b, &s).await;
+    send_receipt(
+        &s,
+        &b,
+        "architect",
+        "architect",
+        STALE,
+        ReceiptKind::Signoff,
+        Family::Claude,
+    )
+    .await;
+
+    let gh = github_at("alpha", HEAD, MAIN, &[STALE, MAIN], None, true);
+    let result = evaluate(&gh, &s, &b, HEAD).await;
+    assert_eq!(result.kind(), gate::Kind::WouldMerge, "{}", result.line);
+    assert!(result.line.contains("owner sign-off"));
+    assert!(!gh.calls().iter().any(|call| call.contains("/git/commits/")));
+
+    let gh = github_at("alpha", HEAD, MAIN, &[STALE, MAIN], None, false);
+    let result = evaluate(&gh, &s, &b, HEAD).await;
+    assert_eq!(result.kind(), gate::Kind::Blocked, "{}", result.line);
+    assert!(
+        result
+            .line
+            .contains("architect sign-off carry could not be checked")
+    );
+}

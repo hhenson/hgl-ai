@@ -757,8 +757,13 @@ run = 'test -f main.c'
     );
     assert!(!orphan.exists(), "the previous proxy's cache is gone");
     let slot = std::fs::read_dir(&cache).unwrap().next().unwrap().unwrap();
+    let outputs = std::fs::read_dir(slot.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        std::fs::read_to_string(slot.path().join("marker")).unwrap(),
+        std::fs::read_to_string(outputs.path().join("marker")).unwrap(),
         "warm\n"
     );
 
@@ -769,9 +774,10 @@ repo = "demo"
 name = "build"
 run = '''
 test -f main.c || exit 1
-if [ -n "${CARGO_BUILD_BUILD_DIR:-}" ]; then
-    test -f "$CARGO_BUILD_BUILD_DIR/marker" || exit 1
-fi
+case "$CARGO_BUILD_BUILD_DIR" in
+*/cargo-cache/*)
+    test -f "$CARGO_BUILD_BUILD_DIR/marker" || exit 1 ;;
+esac
 sleep 3
 '''
 time = "2m"

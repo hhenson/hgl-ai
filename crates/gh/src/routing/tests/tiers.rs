@@ -56,6 +56,7 @@ fn script(gh: FakeGh, s: &Settings, head: &str, path: &str, labels: &[&str]) -> 
     .on("closingIssuesReferences", &links.to_string())
     .on("/events?per_page=100", "[]")
     .on("issues/980", &issue.to_string())
+    .on("git/commits/", "{}")
 }
 
 #[tokio::test]

@@ -218,12 +218,14 @@ the coordinator, `note send --to controller` routes `ready` and structured revie
 receipts through the coordinator. The coordinator validates against the current PR
 round and forwards exceptions with the original sender, kind and head. It sends the
 controller a digest of routine routes and clean landing candidates after each round.
-A Ready with `(merge only)` on its first line can return to the prior reviewer
-after a clean receipt and a matching Ready comment from a configured GitHub
-author. Its new head must have exactly two parents, the reviewed head first and
-current main or the train's requested predecessor second. The coordinator
-requests review of the merge and its resolution, including any open bot threads at
-that head.
+A Ready can return to the prior reviewer after a clean receipt and a matching
+Ready comment from a configured GitHub author when its first-parent chain reaches
+the reviewed head through merge commits only. The tip merges current main or the
+train's requested predecessor; every intermediate merged base is contained in
+current main. No `(merge only)` marker is required. The coordinator requests
+review of the merge chain and its resolutions, including any open bot threads at
+that head. Coordinator- and controller-issued merge-review receipts do not count
+as rework toward the repeat-review escalation.
 A forwarded Ready opens with the reason the controller must arrange review, the
 round number and prior reviewer when known. The original body follows, or its
 stream sequence if the body will not fit. The digest records the same handoff.
@@ -1007,6 +1009,9 @@ the current implementor, PR head, main and standing Ready. The hub record
 `coord.precheck.<digest>` tracks the bot wait and at most two sendbacks per PR.
 A sendback reserves its slot before posting a marked PR comment. A retry
 recognizes the allowed author's marker and the retained note's message ID.
+If replanning a current parked Ready produces neither a review nor a more
+specific handoff, the coordinator escalates it with `no automatic review route`
+instead of leaving it waiting without a disposition.
 
 A pre-check sendback carries `sendback_class: "precheck"`. It goes to the current
 author and carries no task difficulty. Review sendbacks omit this field and
