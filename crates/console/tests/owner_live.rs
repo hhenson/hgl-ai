@@ -452,3 +452,50 @@ async fn sessions_and_the_p2_batch_survive_a_restart() {
         "pruned"
     );
 }
+
+/// hgl-ai#586: a malformed `disk.notices` keeps its restore retrying without preventing
+/// the console's HTTP listener from serving unrelated pages.
+#[tokio::test]
+async fn unreadable_disk_notices_do_not_block_http_startup() {
+    let Some(hub) = start_hub() else { return };
+    let admin = Bus::connect_with(&hub.url, Some(hub.creds["hub-admin"].clone()))
+        .await
+        .unwrap();
+    admin.provision().await.unwrap();
+    let console_bus = Bus::connect_with(&hub.url, Some(hub.creds["console"].clone()))
+        .await
+        .unwrap();
+    console_bus
+        .console_put("disk.notices", &"not a disk-notice record")
+        .await
+        .unwrap();
+    let (pem, public) = apple_key();
+    let providers = Providers::start(public).await;
+    let mut h = Harness::new(&providers, &pem);
+    h.cfg.hub.url = hub.url.clone();
+    h.cfg.hub.token_file = hub.cred_files["console"].display().to_string();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    h.cfg.console.as_mut().unwrap().listen = format!("127.0.0.1:{port}");
+    let server = tokio::spawn(hgl_ai_console::service::run(h.cfg.clone()));
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{port}/signin");
+    let response = until("HTTP while disk restoration keeps failing", || async {
+        client.get(&url).send().await.ok()
+    })
+    .await;
+    assert_eq!(response.status(), 200);
+    assert!(
+        console_bus
+            .console_get::<hgl_ai_console::DiskNotices>("disk.notices")
+            .await
+            .is_err(),
+        "the key is still unreadable while HTTP works"
+    );
+    server.abort();
+}

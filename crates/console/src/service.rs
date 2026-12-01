@@ -13,8 +13,6 @@ use hgl_ai_proto::{CONSOLE_PREFIX, Kind, Note, OWNER_PREFIX, Seat};
 
 use crate::{App, Error};
 
-/// How long `run` waits for the hub before serving, to take back kept sign-ins.
-const RESTORE_WAIT: Duration = Duration::from_secs(10);
 /// A failed fold is tried again after this long.
 pub const FOLD_RETRY: Duration = Duration::from_secs(2);
 /// Between attempts to reach the hub.
@@ -606,6 +604,7 @@ fn persist_key(p: &crate::auth::Persist) -> &str {
 async fn restore_disk<S: DiskStore>(app: &App, store: &S) {
     let mut wait = DISK_RESTORE_MIN;
     let mut failures = 0;
+    let mut alert_sent = false;
     loop {
         match store.get().await {
             Ok(v) => {
@@ -629,14 +628,17 @@ async fn restore_disk<S: DiskStore>(app: &App, store: &S) {
                     failures,
                     "reading the disk notifications failed: {e}; retrying in {wait:?}"
                 );
-                if failures == DISK_RESTORE_ALERT {
-                    tracing::error!("disk notification restoration is still failing");
-                    notify(
+                if failures >= DISK_RESTORE_ALERT && !alert_sent {
+                    if failures == DISK_RESTORE_ALERT {
+                        tracing::error!("disk notification restoration is still failing");
+                    }
+                    alert_sent = notify(
                         app,
                         Notification {
-                            title: "Console cannot restore pending disk notifications; \
-                                   new disk statuses are held while retrying"
-                                .into(),
+                            title: format!(
+                                "Console disk restoration failed {failures} reads; \
+                                 new disk statuses are held while retrying"
+                            ),
                             priority: NPriority::Urgent,
                             link: format!("{}/", app.auth.origin()),
                         },
@@ -683,7 +685,6 @@ pub async fn restore(app: &Arc<App>, bus: &Arc<Bus>) {
         Ok(None) => {}
         Err(e) => tracing::warn!("reading the undelivered p1 notifications: {e}"),
     }
-    restore_disk(app, bus.as_ref()).await;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tracing::info!("{} sessions kept on the hub", stored.len());
     app.auth.attach(stored, tx);
@@ -739,7 +740,12 @@ pub async fn start_background(app: Arc<App>) {
     if !app.restored.swap(true, std::sync::atomic::Ordering::SeqCst) {
         restore(&app, &bus).await;
     }
-    tokio::spawn(fold_loop(app.clone(), bus.clone()));
+    let fold_app = app.clone();
+    let fold_bus = bus.clone();
+    tokio::spawn(async move {
+        restore_disk(&fold_app, fold_bus.as_ref()).await;
+        fold_loop(fold_app, fold_bus).await;
+    });
     tokio::spawn(tick_loop(app.clone(), bus.clone()));
     tokio::spawn(batch_loop(app.clone(), bus.clone()));
     tokio::spawn(p1_loop(app, bus));
@@ -766,15 +772,7 @@ pub async fn run(cfg: hgl_ai_config::Config) -> Result<(), Error> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let app = Arc::new(App::new(cfg)?);
     let addr = app.console.listen_addr().map_err(Error::Config)?;
-    // Sign-ins kept on the hub come back before the first request, when the hub answers
-    // soon; else the background takes them back once it does.
-    if let Ok(Ok(b)) = tokio::time::timeout(RESTORE_WAIT, Bus::connect(&app.cfg)).await {
-        let b = Arc::new(b);
-        app.set_hub(b.clone());
-        restore(&app, &b).await;
-        app.restored
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
+    // Restoration and the owner-feed gate run in the background, never blocking the listener.
     tokio::spawn(start_background(app.clone()));
     let router = crate::router(app.clone());
     match (&app.console.tls_cert, &app.console.tls_key) {
@@ -1631,6 +1629,53 @@ pub(crate) mod tests {
         assert_eq!(after.through, 8);
         assert_eq!(after.unsent, kept.unsent);
         assert_eq!(disk_retry(&up, &store).await, 0);
+    }
+
+    /// A refused restoration alert stays pending while the read outage lasts, then stops
+    /// after the first delivery instead of being repeated on every read failure.
+    #[tokio::test(start_paused = true)]
+    async fn disk_restoration_alert_retries_until_delivered_once() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let down = Arc::new(AtomicBool::new(true));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (d2, h2) = (down.clone(), hits.clone());
+        let topic = axum::Router::new().route(
+            "/t",
+            axum::routing::post(move || {
+                let (d, h) = (d2.clone(), h2.clone());
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    if d.swap(false, Ordering::SeqCst) {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        axum::http::StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, topic).await });
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = hgl_ai_config::Config::new("hub");
+        cfg.paths.data_dir = dir.path().display().to_string();
+        cfg.console = Some(hgl_ai_config::Console {
+            url: "https://console.example.com".into(),
+            notify: vec![hgl_ai_config::Notify::Ntfy {
+                url: format!("http://{addr}/t"),
+                token_file: None,
+            }],
+            ..hgl_ai_config::Console::default()
+        });
+        let a = App::new(cfg).unwrap();
+        let store = MemStore::default();
+        store.read_failures.store(5, Ordering::SeqCst);
+
+        restore_disk(&a, &store).await;
+
+        assert_eq!(store.reads.load(Ordering::SeqCst), 6);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "503, then one delivery");
+        assert!(!down.load(Ordering::SeqCst));
     }
 
     /// Review 6123144403 (rule 12): while one attempt holds a sequence, the retry leaves it
