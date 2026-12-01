@@ -161,12 +161,23 @@ struct Comments {
 
 impl Comments {
     async fn read(gh: &impl Gh, path: &str) -> Result<Self> {
+        Self::read_filtered(gh, path, |_| true).await
+    }
+
+    async fn read_filtered(
+        gh: &impl Gh,
+        path: &str,
+        keep: impl Fn(&Comment) -> bool + Send,
+    ) -> Result<Self> {
         let mut entries = Vec::new();
         for v in pages(gh, &format!("{path}?per_page=100")).await? {
+            let comment = Comment::from_rest(&v);
+            if !keep(&comment) {
+                continue;
+            }
             let id = v["id"]
                 .as_u64()
                 .ok_or_else(|| invalid("missing comment id"))?;
-            let comment = Comment::from_rest(&v);
             if comment.author.is_empty() || comment.created_at.is_empty() || !v["body"].is_string()
             {
                 return Err(invalid("incomplete pre-check comment"));
@@ -240,6 +251,31 @@ impl Comments {
                     .is_some_and(|(cleared, created)| cleared >= created)
             })
     }
+}
+
+/// Only a standing Ready by a configured GitHub author can trigger a focused
+/// merge review. Reuse the same ordering and withdrawal checks as pre-checks.
+pub(super) async fn merge_ready_mirrored(
+    gh: &impl Gh,
+    settings: &Settings,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<bool> {
+    let path = format!("repos/{}/issues/{pr}/comments", settings.full(repo));
+    let comments = Comments::read_filtered(gh, &path, |comment| {
+        bot::is_note_author(&comment.author, &settings.note_authors)
+    })
+    .await?;
+    Ok(comments
+        .ready(&settings.note_authors, head, 0)
+        .is_some_and(|(_, comment)| {
+            comment
+                .body
+                .lines()
+                .next()
+                .is_some_and(|line| super::marks_merge_only(line, head))
+        }))
 }
 
 pub fn ready_digest(id: u64, body: &str) -> String {

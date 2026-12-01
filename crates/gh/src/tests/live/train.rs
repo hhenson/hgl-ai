@@ -231,7 +231,7 @@ async fn conflicting_train_pair() {
     let origin = r.seed.parent().unwrap().join("origin.git");
     let url = origin.to_str().unwrap();
     let pass = async |gh: &FakeGh, bus: &Bus| {
-        train::step(gh, &s, bus, "demo", url, false, Some(&controller_builds())).await
+        train::step_coordinator(gh, &s, bus, "demo", url, Some(&controller_builds())).await
     };
     let runs = || hgl_ai_build::store::runs(&r.b, Some("demo"), false, 10);
     assert_eq!(
@@ -256,6 +256,30 @@ async fn conflicting_train_pair() {
         .unwrap();
     assert_eq!(pending.op, train::Operation::Sendback);
     assert_eq!(pending.pr, 8);
+    assert!(
+        pending.notes[0]
+            .body
+            .contains(&format!("Merge {} into", r.head))
+    );
+    assert!(pending.notes[0].body.contains("    \"g.txt\"\n"));
+    assert_eq!(pending.result.as_deref(), Some(r.m1.as_str()));
+    let route_subject = "hgl.routing.event.demo.8";
+    let routes = async |bus: &Bus| {
+        bus.history(
+            hgl_ai_proto::STREAM_ROUTING,
+            route_subject,
+            chrono::DateTime::UNIX_EPOCH,
+            10,
+        )
+        .await
+        .unwrap()
+    };
+    let decisions = routes(&r.b).await;
+    assert_eq!(decisions.len(), 1, "event is durable before GitHub");
+    let event: hgl_ai_proto::routing::RoutingEvent =
+        serde_json::from_slice(&decisions[0].payload).unwrap();
+    assert_eq!(event.rule, "train-merge-conflict");
+    assert_eq!(event.to.as_deref(), Some("w1"));
     assert_eq!(runs().await.unwrap().len(), 1);
     let rev = r.rev().await;
     let key = hgl_ai_proto::build::verdict_key("demo", 8, r.name, &follower, &r.head, rev);
@@ -291,7 +315,33 @@ async fn conflicting_train_pair() {
         .unwrap();
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].note, pending.notes[0]);
+    assert_eq!(routes(&other).await.len(), 1);
     assert_eq!(runs().await.unwrap().len(), 1);
+
+    let lock = LandLock::acquire(&other, "demo", "test stale request", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&other, "demo").await.unwrap();
+    snapshot.train.cars[1].asked_at = Some("20200101T000000Z".into());
+    train::write(&other, "demo", &lock, &mut snapshot)
+        .await
+        .unwrap();
+    lock.release().await;
+    for _ in 0..2 {
+        pass(&restarted, &other).await.unwrap();
+    }
+    let (notes, _) = other
+        .read_page(std::slice::from_ref(&s.controller), 1, 20)
+        .await
+        .unwrap();
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|item| item.note.body.contains("Merge-only request still waiting"))
+            .count(),
+        1
+    );
+    assert_eq!(routes(&other).await.len(), 2, "only one stalled decision");
 }
 
 #[tokio::test]
@@ -714,6 +764,112 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
 }
 
 struct AllowMerge;
+
+#[tokio::test]
+async fn sendback_refuses_a_retargeted_predecessor_before_recording_or_posting() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let main = "a".repeat(40);
+    let ahead = "b".repeat(40);
+    let branch = "codex/980-format-patterns";
+    let pr = fixture("pr-open.json");
+    let preceding = pr
+        .replace(HEAD, &ahead)
+        .replace("\"number\": 7", "\"number\": 8");
+    let moved = preceding.replace("\"ref\": \"main\"", "\"ref\": \"other\"");
+    assert_ne!(moved, preceding);
+    let gh = FakeGh::default()
+        .once("pulls/8", &preceding)
+        .on("pulls/8", &moved)
+        .on("pulls/7", &pr)
+        .on(
+            "git/ref/heads/main",
+            &serde_json::json!({"object":{"sha":main}}).to_string(),
+        )
+        .on("issues/7/comments?", "[]");
+    let lock = LandLock::acquire(&b, "alpha", "test sendback", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&b, "alpha").await.unwrap();
+    for (pr, head) in [(8, ahead.as_str()), (7, HEAD)] {
+        snapshot.train.cars.push(train::Car {
+            pr,
+            own: head.into(),
+            head: head.into(),
+            ready_at: "20261129T000000Z".into(),
+            ahead: None,
+            merge: None,
+            asked: None,
+            asked_at: None,
+            review_asked: None,
+            rebuild: false,
+            unproven: false,
+            tool_merges: vec![],
+        });
+    }
+    let author = Seat::new("w1").unwrap();
+    let mut note = Note::new(
+        s.coord_seat.clone(),
+        author.clone(),
+        Kind::Sendback,
+        format!(
+            "[{}] Sent back: alpha#7 at {HEAD} merge {ahead}",
+            s.coord_seat
+        ),
+    );
+    note.repo = Some("alpha".into());
+    note.issue = 980;
+    note.head = Some(HEAD.into());
+    note.branch = Some(branch.into());
+    snapshot.train.pending = Some(train::Pending {
+        op: train::Operation::Sendback,
+        pr: 7,
+        from: HEAD.into(),
+        to: ahead.clone(),
+        notes: vec![note],
+        result: Some(main),
+        tree: None,
+        at: None,
+        refused: false,
+    });
+    train::write(&b, "alpha", &lock, &mut snapshot)
+        .await
+        .unwrap();
+    let error = train::sendback(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snapshot,
+        1,
+        &ahead,
+        &AllowMerge,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "train heads changed after gate");
+    assert!(snapshot.train.pending.is_some());
+    assert!(gh.calls().iter().all(|call| !call.contains("-X POST")));
+    assert!(
+        b.history(
+            hgl_ai_proto::STREAM_ROUTING,
+            "hgl.routing.event.alpha.7",
+            chrono::DateTime::UNIX_EPOCH,
+            10
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    train::resume(&gh, &s, &b, "alpha", &lock, &mut snapshot, "unused")
+        .await
+        .unwrap();
+    assert!(snapshot.train.pending.is_none());
+    assert!(b.read_page(&[author], 1, 20).await.unwrap().0.is_empty());
+    lock.release().await;
+}
 impl train::Inspect for AllowMerge {
     async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
         Ok(train::CarGate::Ready)
@@ -4090,6 +4246,49 @@ async fn three_car_step_builds_then_detects_conflict_after_restart() {
         ["#1: gate waiting", "#2: would send merge-only sendback"]
     );
     assert!(!second.calls().iter().any(|c| c.contains("-X POST")));
+    register_pr_author(&b, "alpha").await;
+    let mut author = b.trees().await.unwrap().pop().unwrap();
+    author.task.issue = 2;
+    author.branch = Some("two".into());
+    b.tree_put(&author).await.unwrap();
+    let heading = format!(
+        "[{}] Sent back: alpha#2 at {two} merge {merged}",
+        s.controller_runtime
+    );
+    let posted =
+        serde_json::json!([{"user":{"login":s.note_authors[0]},"body":heading}]).to_string();
+    let live = FakeGh::default()
+        .on("pulls/1", &pr(1, &merged))
+        .on("pulls/2", &pr(2, &two))
+        .on("git/ref/heads/main", &main_json)
+        .once("issues/2/comments?", "[]")
+        .once("issues/2/comments?", "[]")
+        .on("issues/2/comments?", &posted)
+        .on("-X POST", "{}");
+    let pass = train::step_existing(
+        &live,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snap,
+        &WaitFront,
+        &[],
+        url,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pass.lines,
+        ["#1: gate waiting", "#2: sent merge-only sendback"]
+    );
+    assert_eq!(snap.train.cars[1].asked.as_deref(), Some(merged.as_str()));
+    assert!(
+        live.calls()
+            .iter()
+            .all(|call| !call.contains("pulls/3") && !call.contains("issues/3"))
+    );
     lock.release().await;
 }
 
