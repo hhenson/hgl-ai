@@ -415,7 +415,7 @@ impl Trees {
         // live again, or finished, or the create is refused with nothing removed.
         if std::fs::symlink_metadata(&dir).is_ok() {
             let at = self.layout.confine_existing(&dir)?;
-            self.resume_for_create(&at)?;
+            self.check_before_replace(&at, seat, task, review)?;
         }
         if dir.join(TASK_FILE).is_file() {
             if review {
@@ -448,7 +448,14 @@ impl Trees {
                 .map_err(|e| TreeError::Invalid(format!("finishing an earlier removal: {e}")))?;
         }
         if std::fs::symlink_metadata(&dir).is_ok() {
-            // A partial tree from an interrupted create.
+            // A partial tree from an interrupted create: removed only while it holds nothing
+            // but what a create makes (hgl-ai#538); anything else keeps it, and no tree is made.
+            if let Err(why) = clean::only_bridge_entries(&dir, &clean::BRIDGE_ENTRIES) {
+                return Err(TreeError::Invalid(format!(
+                    "{}: a partial tree holds {why}; the directory is kept",
+                    dir.display()
+                )));
+            }
             self.remove_dir(&dir)?;
         }
         self.git.run(&clone, ["worktree", "prune"])?;
@@ -900,6 +907,12 @@ impl Trees {
             return Ok(None);
         }
         let dir = self.layout.confine_existing(&dir)?;
+        // A stopped clean removal resumes first, and only a readable record of this tree is
+        // removed (hgl-ai#538): anything else at `task.json` keeps the directory.
+        self.check_before_replace(&dir, seat, task, review)?;
+        if std::fs::symlink_metadata(&dir).is_err() {
+            return Ok(None);
+        }
         self.remove_locked(seat, task, review, &dir)
     }
 
@@ -1818,9 +1831,31 @@ pub fn read_task(dir: &Path) -> Result<TaskFile> {
     read_task_file(&dir.join(TASK_FILE))
 }
 
+/// Read `p` as a regular file: never through a symlink, never waiting on a FIFO, at most
+/// 1 MiB.
+pub(crate) fn read_regular(p: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = opts.open(p)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut text = String::new();
+    f.take(1 << 20).read_to_string(&mut text)?;
+    Ok(text)
+}
+
 fn read_task_file(p: &Path) -> Result<TaskFile> {
     let p = p.to_path_buf();
-    let text = std::fs::read_to_string(&p).map_err(|e| TreeError::io(&p, e))?;
+    // Nonblocking and regular only (hgl-ai#538): a FIFO or symlink at a record never stalls
+    // a listing, nor reads as one.
+    let text = read_regular(&p).map_err(|e| TreeError::io(&p, e))?;
     serde_json::from_str(&text).map_err(|source| TreeError::Json { path: p, source })
 }
 

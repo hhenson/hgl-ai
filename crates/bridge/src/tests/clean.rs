@@ -179,7 +179,7 @@ async fn a_stopped_removal_keeps_its_registration_until_the_checkout_goes() {
     let h = harness();
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
     let (tx, j) = h.start(&["w1"]);
-    for n in [66, 67] {
+    for n in [66, 67, 68] {
         let a = h.bus.push(
             "w1",
             note(Kind::Assign, "w1", n, &format!("[claude] Assign: demo#{n}")),
@@ -188,7 +188,8 @@ async fn a_stopped_removal_keeps_its_registration_until_the_checkout_goes() {
     }
     stop(tx, j).await;
     let (late, odd) = (h.work().join("w1/demo-66"), h.work().join("w1/demo-67"));
-    for (dir, pr) in [(&late, 17), (&odd, 18)] {
+    let lockless = h.work().join("w1/demo-68");
+    for (dir, pr) in [(&late, 17), (&odd, 18), (&lockless, 19)] {
         let head = pushed_and_merged(&h, dir, pr);
         let f = hgl_ai_tree::read_task(dir).unwrap();
         let c = serde_json::json!({ "task": f, "head": head });
@@ -202,6 +203,17 @@ async fn a_stopped_removal_keeps_its_registration_until_the_checkout_goes() {
     std::fs::write(late.join("src/late.txt"), "late").unwrap();
     std::fs::remove_file(odd.join(crate::lock::TURN_LOCK)).unwrap();
     std::fs::create_dir(odd.join(crate::lock::TURN_LOCK)).unwrap();
+    // Round 5: the record alone, no turn lock at all: finishing never runs without one.
+    for e in std::fs::read_dir(&lockless).unwrap().flatten() {
+        if e.file_name() != hgl_ai_tree::clean::CLEANING_FILE {
+            let p = e.path();
+            if p.is_dir() {
+                std::fs::remove_dir_all(&p).unwrap();
+            } else {
+                std::fs::remove_file(&p).unwrap();
+            }
+        }
+    }
     let (tx, j) = h.start(&["w1"]);
     eventually("the report", || !h.bus.sent_containing("Kept:").is_empty()).await;
     stop(tx, j).await;
@@ -211,6 +223,8 @@ async fn a_stopped_removal_keeps_its_registration_until_the_checkout_goes() {
         "{r}"
     );
     assert!(r.contains("- build-1.w1.demo-67: turn lock"), "{r}");
+    assert!(r.contains("- build-1.w1.demo-68: turn lock"), "{r}");
+    assert!(lockless.join(hgl_ai_tree::clean::CLEANING_FILE).is_file());
     assert!(late.join("task.json").is_file() && late.join("src/late.txt").exists());
     assert!(
         h.bus.trees().contains_key("build-1.w1.demo-66"),
@@ -221,4 +235,36 @@ async fn a_stopped_removal_keeps_its_registration_until_the_checkout_goes() {
         h.bus.trees().contains_key("build-1.w1.demo-67"),
         "still registered"
     );
+}
+
+/// r6 on 38410847 (round 5, P1): a new review replaces its old tree only when that tree's
+/// `task.json` is a readable record of it; a directory there keeps it all, handoff included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_review_keeps_a_tree_whose_record_cannot_be_read() {
+    let h = harness();
+    h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+    let head = h
+        .git
+        .run(&h.seed, ["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let (tx, j) = h.start(&["r1"]);
+    let mut rv = note(Kind::Review, "r1", 70, "[claude] Review: demo#70");
+    rv.head = Some(head.clone());
+    let a = h.bus.push("r1", rv);
+    eventually("reviewed", || h.bus.events(a) == [Ev::Ack]).await;
+    stop(tx, j).await;
+    let dir = h.work().join("r1/demo-70-review");
+    std::fs::remove_file(dir.join("task.json")).unwrap();
+    std::fs::create_dir(dir.join("task.json")).unwrap();
+    std::fs::write(dir.join("handoff.md"), "notes").unwrap();
+    let (tx, j) = h.start(&["r1"]);
+    let mut rv = note(Kind::Review, "r1", 70, "[claude] Review: demo#70");
+    rv.head = Some(head);
+    let b = h.bus.push("r1", rv);
+    eventually("the review handled", || h.bus.progressed(b)).await;
+    stop(tx, j).await;
+    assert!(dir.join("handoff.md").exists(), "kept");
+    assert!(dir.join("task.json").is_dir() && dir.join("src").is_dir());
 }

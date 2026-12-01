@@ -346,8 +346,10 @@ alert is sent once per standing Ready while it is retained.
      remove` without `--force` is the last gate (refused: `task.json` goes back). Then the
      local branch, by one compare-and-delete at that `HEAD`, unless another live tree names
      it; the bridge's entries; the registry record, only while it is this tree's (`seq`,
-     `created_at`); last the turn lock, the record and the directory, only while it holds
-     nothing else. Every file it writes goes through a fresh temporary file of its own.
+     `created_at`); last, under the turn lock and only while it holds nothing but the record
+     and the lock, the directory leaves the task's path by one rename to a hidden
+     `.retired.` sibling, whose two files then go. Every file it writes goes through a
+     fresh temporary file of its own.
 
   A removal stopped at any point is resumed by the next report or create under the turn
   lock, through the same gates and never forced. With `task.json` still there, the tree is
@@ -355,8 +357,13 @@ alert is sent once per standing Ready while it is retained.
   else keeps it. With the checkout still there, the tree is live again
   (`task.json` back), reused by a create or judged anew by the report. With it gone, the
   rest finishes; an entry not the bridge's keeps the directory. With the turn lock already
-  gone, only the record alone is finished. The record is read only as a regular file naming
-  its own directory.
+  gone, nothing is finished. The record, and every `task.json` a listing reads, is read
+  only as a regular file, nonblocking.
+
+  Any replacement or removal of a tree (a new review's fresh tree, `landed`, `tree
+  remove`) resumes a stopped clean removal first, and refuses a `task.json` that is not a
+  readable record of that tree. A create removes a partial directory only while it holds
+  nothing but what a create makes.
 
   Anything else (a tree with no commits, a pull request open or closed unmerged, no pull
   request, an unreadable checkout, no answer) keeps the tree, listed with its reason in the

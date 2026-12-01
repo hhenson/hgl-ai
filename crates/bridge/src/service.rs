@@ -315,12 +315,8 @@ impl<B: BusApi> Bridge<B> {
                 continue;
             }
             let guard = match FileLock::existing_turn(&t.dir.join(crate::lock::TURN_LOCK)) {
-                Ok(Some(g)) => Some(g),
+                Ok(Some(g)) => g,
                 Ok(None) => continue,
-                // The last step removes the turn lock before the record: a stopped removal
-                // with no lock left is finished only in that state (checked under the
-                // clone's lock, which a create holds too).
-                Err(e) if stopped && e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => {
                     kept.push(format!("- {key}: turn lock: {e}"));
                     continue;
@@ -334,11 +330,10 @@ impl<B: BusApi> Bridge<B> {
             );
             // The guard moves into the job: a cancelled report cannot release it while the
             // removal runs.
-            let held = guard.is_some();
             let res = tokio::task::spawn_blocking(move || {
                 let r = match &listed {
                     Some(l) => trees.remove_if_clean(&dir, l, pr.as_ref()),
-                    None => trees.resume_clean(&dir, pr.as_ref(), held),
+                    None => trees.resume_clean(&dir, pr.as_ref()),
                 };
                 (guard, r)
             })

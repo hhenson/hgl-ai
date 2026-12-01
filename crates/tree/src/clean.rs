@@ -38,7 +38,7 @@ use std::path::Path;
 
 use hgl_ai_proto::check_head;
 
-use crate::{Removed, Result, TASK_FILE, TaskFile, TreeError, Trees, read_task};
+use crate::{Removed, Result, TASK_FILE, TaskFile, TreeError, Trees, read_regular, read_task};
 
 /// What GitHub says of a pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,10 +102,12 @@ pub const BRIDGE_ENTRIES: [(&str, bool); 9] = [
     (CLEANING_FILE, false),
 ];
 
-/// What a removed tree's directory holds until its last step, in the order it goes: the
-/// record last, so a stop at any point leaves it recognizable (the record alone, or an
-/// empty directory).
+/// What a removed tree's directory holds until its last step.
 const LAST_ENTRIES: [(&str, bool); 2] = [("turn.lock", false), (CLEANING_FILE, false)];
+
+/// The name prefix of a task directory retired by its last step: hidden, and no task
+/// directory's name, so neither a listing nor a create ever takes it for a tree.
+pub const RETIRED: &str = ".retired.";
 
 /// Build-output directories, each with the manifests that make one its tool's output root:
 /// the directory counts only beside one of them (a regular file). Any other ignored path
@@ -410,17 +412,10 @@ impl Trees {
     /// tree again (`task.json` back from the record) and judged from the start by
     /// [`Trees::remove_if_clean`]; with the checkout gone the rest goes as a removal's would,
     /// any entry not the bridge's keeping it.
-    ///
-    /// `held` is whether the caller holds the turn lock. Without it (the lock already gone
-    /// in the last step) only that last state is finished: no `task.json`, no checkout,
-    /// nothing but the record.
-    pub fn resume_clean(&self, locked: &Path, gh: &dyn GitHubPulls, held: bool) -> Result<Clean> {
+    pub fn resume_clean(&self, locked: &Path, gh: &dyn GitHubPulls) -> Result<Clean> {
         let Some((dir, c)) = self.cleaning_at(locked) else {
             return kept("a stopped removal's record cannot be read, or names another tree");
         };
-        if !held && only_bridge_entries(&dir, &[(CLEANING_FILE, false)]).is_err() {
-            return kept("a stopped removal without its turn lock holds more than its record");
-        }
         {
             let _guard = self.lock_clone(&c.task.repo)?;
             if let Some(gone) = self.resume_locked(&dir, &c)? {
@@ -473,6 +468,36 @@ impl Trees {
                 Some(why) => refuse(&why),
             },
         }
+    }
+
+    /// Before anything replaces or removes the task directory `dir` (hgl-ai#538, review
+    /// 6124934184), under the clone's lock: a stopped clean removal there is resumed first
+    /// ([`Trees::resume_for_create`]), and a `task.json` there must be a regular, readable
+    /// record of this tree. Anything else is an error, and nothing is touched.
+    pub(crate) fn check_before_replace(
+        &self,
+        dir: &Path,
+        seat: &hgl_ai_proto::Seat,
+        task: &hgl_ai_proto::TaskKey,
+        review: bool,
+    ) -> Result<()> {
+        if absent(dir) {
+            return Ok(());
+        }
+        self.resume_for_create(dir)?;
+        let task_file = dir.join(TASK_FILE);
+        if absent(&task_file) {
+            return Ok(());
+        }
+        let ours = read_task(dir)
+            .is_ok_and(|f| (f.seat.as_str(), &f.task(), f.review) == (seat.as_str(), task, review));
+        if !ours {
+            return Err(TreeError::Invalid(format!(
+                "{}: task.json is not a readable record of this tree; the directory is kept",
+                dir.display()
+            )));
+        }
+        Ok(())
     }
 
     /// The clean-removal record in the directory `locked`, read as a regular file, when it
@@ -584,8 +609,12 @@ impl Trees {
         ))
     }
 
-    /// The last step, under the clone's lock: the turn lock, the record last, and the
-    /// directory, only while nothing else is in it. `Some` is why it is kept.
+    /// The last step, under the clone's lock and the turn lock (the caller's): only while
+    /// the directory holds nothing but the record and the turn lock, it leaves the task's
+    /// path by one rename to a hidden sibling, so a stop leaves either the whole directory,
+    /// recognized, or nothing at the path; nothing at the task's path is ever deleted. Then
+    /// the retired directory's own two files and the directory go; anything else found there
+    /// stays, with it. `Some` is why it is kept.
     fn finish_locked(&self, dir: &Path, removed: &TaskFile) -> Result<Option<String>> {
         if !absent(&dir.join(TASK_FILE)) || !absent(&dir.join("src")) {
             return Ok(Some("the directory is a tree again".into()));
@@ -600,13 +629,29 @@ impl Trees {
         if let Err(why) = only_bridge_entries(dir, &LAST_ENTRIES) {
             return Ok(Some(why));
         }
-        for (name, _) in LAST_ENTRIES {
-            let p = dir.join(name);
-            if std::fs::symlink_metadata(&p).is_ok() {
-                remove_regular(&p)?;
+        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+            return Ok(Some("the directory has no parent".into()));
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let retired = parent.join(format!(
+            "{RETIRED}{}.{}.{nanos}",
+            name.to_string_lossy(),
+            std::process::id()
+        ));
+        std::fs::rename(dir, &retired).map_err(|e| TreeError::io(dir, e))?;
+        if only_bridge_entries(&retired, &LAST_ENTRIES).is_ok() {
+            for (name, _) in LAST_ENTRIES {
+                let p = retired.join(name);
+                if !absent(&p) {
+                    remove_regular(&p)?;
+                }
             }
+            std::fs::remove_dir(&retired).map_err(|e| TreeError::io(&retired, e))?;
+        } else {
+            tracing::warn!(dir = %retired.display(), "a retired task directory holds more than its record; kept");
         }
-        std::fs::remove_dir(dir).map_err(|e| TreeError::io(dir, e))?;
         if let Some(clone) = self.existing_clone(&removed.repo) {
             let _ = self.git.output(&clone, ["worktree", "prune"]);
         }
@@ -751,7 +796,10 @@ fn write_fresh<T: serde::Serialize>(dir: &Path, name: &str, value: &T) -> Result
 }
 
 /// Whether every entry of `dir` is one of `allowed`, of its type. `Err` is why not.
-fn only_bridge_entries(dir: &Path, allowed: &[(&str, bool)]) -> std::result::Result<(), String> {
+pub(crate) fn only_bridge_entries(
+    dir: &Path,
+    allowed: &[(&str, bool)],
+) -> std::result::Result<(), String> {
     let entries =
         std::fs::read_dir(dir).map_err(|_| "the task directory cannot be read".to_string())?;
     for e in entries {
@@ -779,26 +827,6 @@ fn remove_regular(p: &Path) -> Result<()> {
         )));
     }
     std::fs::remove_file(p).map_err(|e| TreeError::io(p, e))
-}
-
-/// Read `p` as a regular file: never through a symlink, never waiting on a FIFO, at most
-/// 1 MiB.
-fn read_regular(p: &Path) -> std::io::Result<String> {
-    use std::io::Read;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let f = opts.open(p)?;
-    if !f.metadata()?.is_file() {
-        return Err(std::io::Error::other("not a regular file"));
-    }
-    let mut text = String::new();
-    f.take(1 << 20).read_to_string(&mut text)?;
-    Ok(text)
 }
 
 fn first_line(s: &str) -> String {
