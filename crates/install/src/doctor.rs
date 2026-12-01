@@ -131,6 +131,13 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 ),
             ));
             out.push(Check::ok("owner timezone", c.owner.timezone.name()));
+            if c.node_policy().main_node && c.power.portable {
+                out.push(Check::warn(
+                    "main node power",
+                    c.node_policy().label(),
+                    "keep the main node awake",
+                ));
+            }
             if let Ok(text) = sys.read_to_string(&env.config_path) {
                 out.push(github_defaults_check(&text, &c));
             }
@@ -439,6 +446,22 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         }
         if reached {
             live_hosts = hub.hosts(&health_cfg).await;
+            if let Ok(hosts) = &live_hosts {
+                for host in hosts
+                    .iter()
+                    .filter(|h| h.policy.main_node && h.policy.can_sleep)
+                {
+                    out.push(Check::fail(
+                        "main node power",
+                        format!(
+                            "{}: {}",
+                            hgl_ai_proto::redact::single_line(&host.host, 32),
+                            host.policy.label()
+                        ),
+                        "disable power.can_sleep in this host's client configuration",
+                    ));
+                }
+            }
         }
         if hub_host {
             let rerender = "render nats.conf from the registry again (`hgl-ai server \
@@ -2863,6 +2886,8 @@ mod tests {
 
     fn host(name: &str, accounts_capable: bool) -> hgl_ai_proto::HostRecord {
         hgl_ai_proto::HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
             host: name.into(),
             seats: Vec::new(),
             memcap_gb: 0,
@@ -2898,6 +2923,7 @@ mod tests {
             model: String::new(),
             effort: None,
             turn: Some(hgl_ai_proto::SeatTurn {
+                through: None,
                 task: None,
                 review: false,
                 started_at: String::new(),

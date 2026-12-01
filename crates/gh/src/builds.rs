@@ -237,14 +237,14 @@ fn store_err(e: hgl_ai_build::store::StoreError) -> Error {
 fn alive(builders: &[BuilderRecord], label: &str) -> bool {
     builders
         .iter()
-        .any(|b| b.label == label && b.state != "retired")
+        .any(|b| b.label == label && b.power.awake() && b.state != "retired")
 }
 
 /// Takes queued jobs: active and reachable.
 fn taking(builders: &[BuilderRecord], label: &str) -> bool {
     builders
         .iter()
-        .any(|b| b.label == label && b.state == "active" && b.reachable)
+        .any(|b| b.label == label && b.power.awake() && b.state == "active" && b.reachable)
 }
 
 /// The value in `key`: its text and what it says.
@@ -254,26 +254,78 @@ async fn read(bus: &Bus, key: &str, w: &Want<'_>) -> Result<(String, Option<Verd
         .as_ref()
         .map(|e| e.value.trim().to_string())
         .unwrap_or_default();
-    let v = VerdictValue::parse(&raw);
+    let v = Box::pin(hgl_ai_build::store::effective_verdict(bus, &raw))
+        .await
+        .map_err(store_err)?;
     if judged(&raw, &v, w).is_some() {
         return Ok((raw, v));
     }
     if let Some(legacy) = bus.state_get(key).await? {
         let text = legacy.value.trim().to_string();
-        let parsed = VerdictValue::parse(&text);
-        let legacy_matches = parsed.as_ref().is_some_and(|v| v.is_for(w.head, w.main));
-        let current_matches = v.as_ref().is_some_and(|v| v.is_for(w.head, w.main));
+        let parsed = Box::pin(hgl_ai_build::store::effective_verdict(bus, &text))
+            .await
+            .map_err(store_err)?;
+        // A displaced verdict retains only the pending build ID. It cannot
+        // shadow the active builder's running bound or not-run reason in the other bucket.
+        let rank = |v: Option<&VerdictValue>| {
+            v.filter(|v| v.is_for(w.head, w.main))
+                .map(|v| v.builder.is_some())
+        };
+        let legacy_rank = rank(parsed.as_ref());
+        let current_rank = rank(v.as_ref());
         if judged(&text, &parsed, w).is_some()
-            || (legacy_matches
-                && (!current_matches
-                    || current
-                        .as_ref()
-                        .is_none_or(|e| legacy.created_nanos > e.created_nanos)))
+            || legacy_rank > current_rank
+            || (legacy_rank.is_some()
+                && legacy_rank == current_rank
+                && current
+                    .as_ref()
+                    .is_none_or(|e| legacy.created_nanos > e.created_nanos))
         {
             return Ok((text, parsed));
         }
     }
     Ok((raw, v))
+}
+
+/// Follow the original request across builder handoffs, including a displaced
+/// verdict whose builder was cleared by effective_verdict.
+async fn observed_build<'a>(
+    bus: &Bus,
+    origin: &Want<'_>,
+    dispatch: Option<&'a Dispatch>,
+    value: Option<&'a VerdictValue>,
+) -> Result<Option<(&'a str, String, bool)>> {
+    let Some(id) = dispatch
+        .map(|d| d.asked.id.as_str())
+        .or_else(|| value?.id.as_deref())
+    else {
+        return Ok(None);
+    };
+    if hgl_ai_proto::build::check_build_id(id).is_ok()
+        && let Some(m) = Box::pin(request::movement(bus, id))
+            .await
+            .map_err(store_err)?
+        && m.job.repo == origin.repo
+        && m.job.head == origin.head
+        && m.job.base.as_deref() == Some(origin.main)
+        && m.job.verdict.as_deref() == Some(origin.name)
+        && m.job.issue == origin.pr
+        && m.job.recipe_rev.is_none_or(|rev| rev == origin.recipe)
+    {
+        let label = match m.to.or(m.from) {
+            Some(label) => Some(label),
+            None => store::run_get(bus, id)
+                .await
+                .map_err(store_err)?
+                .filter(|s| s.status == BuildStatus::NotRun)
+                .map(|s| s.host),
+        };
+        return Ok(label.map(|label| (id, label, true)));
+    }
+    Ok(dispatch
+        .map(|d| &d.asked.builder)
+        .or_else(|| value?.builder.as_ref())
+        .map(|label| (id, label.clone(), false)))
 }
 
 /// A verdict as the console shows it: `pass`, `fail`, `queued`, `building`, `not run` or
@@ -363,13 +415,14 @@ pub(crate) async fn observe(
             .as_ref()
             .is_none_or(|d| v.id.as_deref() == Some(&d.asked.id))
     });
-    let asked = dispatch
-        .as_ref()
-        .map(|d| (d.asked.id.clone(), d.asked.builder.clone()))
-        .or_else(|| {
-            let v = ours.as_ref()?;
-            Some((v.id.clone()?, v.builder.clone()?))
-        });
+    let asked = Box::pin(observed_build(
+        bus,
+        &origin,
+        dispatch.as_ref(),
+        ours.as_ref(),
+    ))
+    .await?
+    .map(|(id, label, _)| (id.to_owned(), label));
     let of = |state: &'static str, asked: Option<(String, String)>| {
         let (job, builder) = asked.unzip();
         Observed {
@@ -408,6 +461,14 @@ pub(crate) async fn observe(
             _ => of("not run", asked),
         });
     }
+    let builders = live_builders(bus).await?;
+    if status.is_none_or(|s| !s.is_final())
+        && builders
+            .iter()
+            .any(|b| b.label == label && !b.power.awake())
+    {
+        return Ok(of("building", asked));
+    }
     if ours.as_ref().is_some_and(|v| v.expired(&utc_now_stamp())) {
         return Ok(Observed::missing());
     }
@@ -418,7 +479,6 @@ pub(crate) async fn observe(
             .filter(|v| v.is_for(head, main) && v.judged())
             .map_or_else(Observed::missing, |v| judged_of(&v)));
     }
-    let builders = live_builders(bus).await?;
     let queued = status == Some(BuildStatus::Queued);
     if !alive(&builders, &label) || (queued && !taking(&builders, &label)) {
         return Ok(Observed::missing());
@@ -610,7 +670,7 @@ async fn live_builders(bus: &Bus) -> Result<Vec<BuilderRecord>> {
         .builders()
         .await?
         .into_iter()
-        .filter(|b| b.updated_at >= cutoff)
+        .filter(|b| !b.power.awake() || b.updated_at >= cutoff)
         .collect())
 }
 
@@ -673,10 +733,11 @@ async fn resolve(
     let value = value.as_ref();
     let memory = builds.and_then(|b| b.asked(w));
     let a = dispatch.as_ref().map(|d| &d.asked);
-    let observed = a.map(|a| (a.id.as_str(), a.builder.as_str())).or_else(|| {
-        let v = value?;
-        Some((v.id.as_deref()?, v.builder.as_deref()?))
-    });
+    let observed = Box::pin(observed_build(bus, &origin, dispatch.as_ref(), value)).await?;
+    let moved = observed.as_ref().is_some_and(|(_, _, moved)| *moved);
+    let observed = observed
+        .as_ref()
+        .map(|(id, label, _)| (*id, label.as_str()));
     let run = match observed {
         Some((id, label)) => store::run_get(bus, id)
             .await
@@ -712,7 +773,7 @@ async fn resolve(
             match reason.as_str() {
                 store::CARGO_CACHE_MISS => avoid = Some(label),
                 store::ABANDONED | store::CANCELLED => {}
-                _ if train || memory.as_ref().is_some_and(|a| a.id == id) => {
+                _ if moved || train || memory.as_ref().is_some_and(|a| a.id == id) => {
                     return Ok(VerdictState::NotRun(reason));
                 }
                 _ if builds.is_none() => {
@@ -721,6 +782,12 @@ async fn resolve(
                 _ => attempts = 0,
             }
             lost = Some(format!("{id} on {label}: {reason}"));
+        } else if run.as_ref().is_none_or(|s| !s.status.is_final())
+            && builders
+                .iter()
+                .any(|b| b.label == label && !b.power.awake())
+        {
+            return Ok(VerdictState::Building(format!("paused {id} on {label}")));
         } else if ours.is_some_and(|v| v.expired(&now)) {
             lost = Some(format!("{id} on {label} ran past its bound"));
         } else if run.as_ref().is_some_and(|s| s.status.is_final()) {
@@ -744,6 +811,7 @@ async fn resolve(
             ));
         } else if let Some(d) = dispatch.as_ref() {
             if !d.sent
+                && !moved
                 && let Some(builds) = builds
             {
                 let builder = builders

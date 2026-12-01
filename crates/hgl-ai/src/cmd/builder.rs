@@ -219,6 +219,11 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     .as_deref()
                     .map(|p| format!(" via {p}"))
                     .unwrap_or_default();
+                let power = b
+                    .power
+                    .paused()
+                    .map(|p| format!(" {p}"))
+                    .unwrap_or_default();
                 let health = if b.reachable {
                     "reachable".to_string()
                 } else {
@@ -231,7 +236,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     .map(|(k, v)| format!("{k}: {v}"))
                     .collect();
                 println!(
-                    "{} {} {}{via} {} {health} busy {}/{}{free}{}",
+                    "{} {} {}{via} {}{power} {health} busy {}/{}{free}{}",
                     b.label,
                     b.platform,
                     b.executor,

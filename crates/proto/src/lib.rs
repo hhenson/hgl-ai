@@ -60,7 +60,9 @@ macro_rules! string_enum {
 mod kinds;
 mod names;
 mod note;
+mod power;
 mod records;
+pub use power::{NodePolicy, Power};
 mod seat;
 
 pub use kinds::*;

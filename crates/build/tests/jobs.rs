@@ -83,6 +83,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 /// A hub, an origin with two commits, and a running local builder `lab1`.
 struct Rig {
+    lane: Arc<service::Lane>,
     _nats: Nats,
     _tmp: tempfile::TempDir,
     _socket_tmp: tempfile::TempDir,
@@ -108,6 +109,7 @@ type Before = Box<
 
 #[derive(Default)]
 struct Opts {
+    can_sleep: bool,
     locks_max_age: Option<Duration>,
     proxy: bool,
     remote: bool,
@@ -214,6 +216,7 @@ impl Rig {
         store::recipe_put(&bus, recipe, None).await.unwrap();
         let (socket_tmp, socket_path) = short::tempdir();
         let mut cfg = hgl_ai_config::Config::new("lab1");
+        cfg.power.can_sleep = o.can_sleep;
         cfg.paths.work_root = root.join("work").display().to_string();
         cfg.paths.data_dir = root.join("data").display().to_string();
         cfg.builder.toolchains = vec!["git".into()];
@@ -261,8 +264,10 @@ impl Rig {
             }),
         };
         let (stop, rx) = tokio::sync::watch::channel(false);
+        let lane = lanes[0].clone();
         let svc = tokio::spawn(service::serve(svc_bus, lanes, settings.clone(), rx));
         Some(Rig {
+            lane,
             cut,
             cfg,
             settings,
@@ -679,11 +684,12 @@ async fn a_gate_build_writes_its_own_platforms_verdict() {
     assert_eq!(
         v.clone().unwrap(),
         format!(
-            "{} {} pass {} lab1 r{} tree={tree}",
+            "{} {} pass {} lab1 r{}@{} tree={tree}",
             r.heads[1],
             r.heads[0],
             ok.id,
-            s.recipe_rev.unwrap()
+            s.recipe_rev.unwrap(),
+            r.last_seq("builder-lab1").await.unwrap()
         )
     );
     let keys = r.bus.state_keys("verdict.demo.7.").await.unwrap();
@@ -1597,5 +1603,87 @@ async fn restart_abandons_owned_runs_and_skips_cancelled_deliveries() {
             Some(expected)
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn short_sleep_finishes_each_build_step_once_under_the_original_lease() {
+    use hgl_ai_bus::power::PowerEvent;
+    let Some(r) = Rig::start_with(Opts {
+        can_sleep: true,
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let trace = r.root.join("trace");
+    let release = r.root.join("release");
+    let recipe = format!(
+        r#"repo = "demo"
+[[step]]
+name = "first"
+run = "echo first >> '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; echo finished >> '{}'"
+memcap_gb = 1
+time = "2m"
+[[step]]
+name = "second"
+run = "echo second >> '{}'"
+memcap_gb = 1
+time = "2m"
+"#,
+        trace.display(),
+        release.display(),
+        trace.display(),
+        trace.display()
+    );
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    let j = r.job("20261127-140000-aaaabc", &r.heads[0]);
+    r.send(&j).await;
+    let wait = async |word: &str| {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !std::fs::read_to_string(&trace)
+                .unwrap_or_default()
+                .contains(word)
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait("first").await;
+    let lease = r.bus.lock_get("builder.lab1").await.unwrap().unwrap();
+    assert!(
+        !r.lane
+            .power_event(&r.bus, PowerEvent::Sleep)
+            .await
+            .unwrap()
+            .awake()
+    );
+    std::fs::write(&release, "").unwrap();
+    wait("finished").await;
+    assert!(
+        r.bus
+            .lock_take_over("builder.lab1", "other", &lease.holder)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&trace).unwrap(),
+        "first\nfinished\n"
+    );
+    assert!(
+        r.lane
+            .power_event(&r.bus, PowerEvent::Wake)
+            .await
+            .unwrap()
+            .awake()
+    );
+    assert_eq!(r.receipt(&j.id).await.status, BuildStatus::Pass);
+    assert_eq!(
+        std::fs::read_to_string(&trace).unwrap(),
+        "first\nfinished\nsecond\n"
+    );
+    assert_eq!(r.bus.lock_get("builder.lab1").await.unwrap(), Some(lease));
     r.stop().await;
 }

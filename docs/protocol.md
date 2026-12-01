@@ -463,7 +463,7 @@ standing Ready while it is retained.
 | `train.build.<repo>.<pr>.<name>` | older train clients, builder for cleanup | Legacy request slot. Gate clients can resume a matching dispatch. |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
-| `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev> [until=<UTC>\|tree=<40 hex>] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree. The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |
+| `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev>[@<delivery>] [until=<UTC>\|tree=<40 hex>] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree. The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |
 
 Builders write verdicts to both buckets until cutover. Gate readers prefer a final `HGL_VERDICTS` verdict, then a final legacy verdict; otherwise they use the newest matching non-final copy by the hub's write time. Only builder users may write either copy.
 
@@ -712,6 +712,61 @@ A builder writes `HGL_HOSTS/builder.<label>` with the same heartbeat and TTL
 
 `proxy` names the host that drives a remote over ssh; `state` is `active`, `draining` or
 `retired`.
+
+### Sleep and wake
+
+A host running the hub or a controller is a main node. Set `[power] main_node =
+true` in a separate client configuration on the hub machine and `portable =
+true` for laptop hardware. Main nodes reject `can_sleep = true`. Their screen
+and status entries identify the main node and warn about portable hardware.
+Their durable `mainnode.<host>` monitor reports an unexpected sleep or a
+heartbeat gap once per incident on the owner status feed, including a gap
+observed only when the machine returns. Explicit sleep is tracked per reporter
+until wake, exit or heartbeat expiry. Main nodes use ordinary leases.
+
+Set `[power] can_sleep = true` on a host to reserve its current seat and builder
+claims across sleep. `sleep_grace` is a duration and defaults to `45m`. Each
+bridge and each builder lane writes its own incarnation in file-backed
+`HGL_STATE/power.<id>`. The record includes the advertisement and the exact
+acquisitions it owns. A renewal records its preceding worklist so even a late
+write, timed by JetStream, leaves the original work available for recovery. The console reads the coordinator’s public `power`
+projection. Legacy advertisements with no power field read as `awake`.
+
+A sleep notification records `sleeping`. A heartbeat gap of two minutes on
+a capable service yields `presumed-asleep` from the last hub write. Both carry
+`since` and `grace_until` in Unix seconds. Assignment, review and build selection
+require an awake service. A queued note stays in its inbox. A paused build
+remains pending for `build wait`.
+
+The coordinator maintains reserved leases through grace. A full wake confirms
+the original lock bucket and acquisition tokens before clearing the mark.
+Heartbeats during an announced sleep preserve its deadline. The platform hook
+must quiesce child processes before reporting sleep and may resume them only
+after an awake confirmation. An expired wake stops the old runtime. A missed
+OS hook leaves scheduling of already-running processes on wake to the OS (#414).
+
+At expiry the coordinator freezes the worklist by revision, releases only matching
+acquisitions and notifies the controller for each displaced tree. The controller
+reassigns through the existing task path, which starts at the pushed branch.
+The seat’s end sequence fences the displaced turn’s admitted deliveries and
+leaves later inbox notes queued. The
+returning bridge salvages the displaced tree generation under its seat lock.
+Each interrupted build is reissued with its original id, head and base to another
+builder of its platform, or receives a final `not-run` summary. Durable build
+handoffs fence old deliveries. The coordinator changes the run revision and
+records its destination together before publishing the replacement request.
+The builder commits the final run before sending receipts to the requester and
+notification seat. A failed commit leaves the saved result available for retry.
+After handoff, waiters check the builder and the build-note sequence in the
+receipt’s JetStream message ID. Expiry without a replacement publishes a distinct
+terminal receipt for the retired sequence. Only empty polls count toward the
+missing-builder limit, and each handoff starts a fresh count. On a sleep-capable builder, status
+reads the hub’s committed summary while local logs remain available.
+A gate verdict carries the stream sequence of its build request. After handoff,
+the gate and builder accept a verdict only from the destination with a sequence
+above the last displaced delivery. An untagged verdict remains valid for a build
+that has never moved. Gate observers follow the same build id through each handoff. Clean shutdown
+clears the incarnation by revision.
 
 ## 10. Subscription usage
 

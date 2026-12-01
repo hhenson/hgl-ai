@@ -1751,9 +1751,11 @@ async fn fill<G: Gh>(
             }
             let mut out = Vec::new();
             for name in &rules.verdicts {
-                let st =
-                    crate::builds::verdict_state_with(bus, requests, repo, n, name, &head, base)
-                        .await?;
+                // Keep the two-bucket verdict read off the merge train's call stack.
+                let st = Box::pin(crate::builds::verdict_state_with(
+                    bus, requests, repo, n, name, &head, base,
+                ))
+                .await?;
                 out.push((name.clone(), st));
             }
             f.verdicts = Some(out);

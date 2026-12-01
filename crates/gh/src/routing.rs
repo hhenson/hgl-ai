@@ -936,6 +936,9 @@ fn independent(
     seat: &Seat,
     authors: &[Family],
 ) -> bool {
+    if HostRecord::sleeping_seat(hosts, seat) {
+        return false;
+    }
     let mut records = hosts
         .iter()
         .flat_map(|host| &host.seats)
@@ -2367,6 +2370,8 @@ mod tests {
             })
             .collect();
         let hosts = vec![HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
             host: "test".into(),
             seats: [("r1", Family::Claude), ("r2", Family::Gemini)]
                 .into_iter()
@@ -2492,6 +2497,33 @@ mod tests {
         assert!(forwarded.body.contains("HGL_NOTES sequence 42"));
         assert_eq!(forwarded.sender, item.note.sender);
         assert_eq!(forwarded.head, item.note.head);
+    }
+
+    #[test]
+    fn sleeping_reviewers_are_excluded() {
+        let head = "b".repeat(40);
+        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+        let mut f = facts(
+            &mut s,
+            &mut infos,
+            &[(7, &head, "codex/q980-fix")],
+            &[(980, "codex/q980-fix")],
+        );
+        let r = Seat::new("r1").unwrap();
+        assert!(f.eligible(&f.pulls[0], &r, &[Family::Gpt]));
+        for p in [
+            hgl_ai_proto::Power::Sleeping {
+                since: 1,
+                grace_until: 3,
+            },
+            hgl_ai_proto::Power::PresumedAsleep {
+                since: 1,
+                grace_until: 3,
+            },
+        ] {
+            f.hosts[0].power = p;
+            assert!(!f.eligible(&f.pulls[0], &r, &[Family::Gpt]));
+        }
     }
 
     #[tokio::test]

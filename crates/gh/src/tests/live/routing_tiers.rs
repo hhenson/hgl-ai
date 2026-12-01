@@ -56,6 +56,8 @@ async fn setup(b: &Bus) -> (crate::Settings, Seat, Seat, Seat) {
         },
     );
     b.host_put(&HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "test".into(),
         seats: [r1.clone(), r2.clone()]
             .into_iter()
