@@ -78,6 +78,16 @@ pub(crate) fn check_credentials(sys: &dyn System, cfg: &Config, root: &Path) -> 
                     ));
                 }
             }
+            Runtime::Kimi => {
+                let dir = child_dir(&cli_home, hgl_ai_config::KIMI_HOME, false)?;
+                let config = read_at(&dir, "config.toml", 256 * 1024)?;
+                let credentials = child_dir(&dir, "credentials", false)?;
+                if !hgl_ai_usage::auth::kimi_file_login(&config, |name| {
+                    read_at(&credentials, name, 256 * 1024).ok()
+                }) {
+                    return Err(other("missing Kimi file login"));
+                }
+            }
             Runtime::Claude => {
                 secret_line(&root.join("claude.oauth"))?;
             }

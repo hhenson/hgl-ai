@@ -265,6 +265,32 @@ async fn single_user_checks_all_file_logins_including_fallbacks() {
     assert!(f.install(false).await.is_err());
     fs::remove_file(config).unwrap();
     f.install(false).await.unwrap();
+    cfg.seats[0].fallback.push(binding(Runtime::Kimi));
+    crate::save_config(&f.sys, f.sys.env(), &cfg).unwrap();
+    assert!(f.install(false).await.is_err());
+    let kimi = root.join("cli-home/.kimi-code");
+    f.sys
+        .write(
+            &kimi.join("config.toml"),
+            br#"[providers."managed:kimi-code".oauth]
+storage = "file"
+key = "oauth/kimi-code"
+"#,
+            0o600,
+        )
+        .unwrap();
+    let credentials = kimi.join("credentials");
+    f.sys.mkdir(&credentials).unwrap();
+    f.sys.chmod(&credentials, 0o700).unwrap();
+    let login = credentials.join("kimi-code.json");
+    std::os::unix::fs::symlink(&personal, &login).unwrap();
+    assert!(f.install(false).await.is_err());
+    fs::remove_file(&login).unwrap();
+    f.sys
+        .write(&login, br#"{"refresh_token":"stack"}"#, 0o600)
+        .unwrap();
+    f.install(false).await.unwrap();
+    cfg.seats[0].fallback.pop();
     cfg.seats[0].fallback[1].family = Some(Family::Claude);
     assert!(cfg.validate().is_err());
     cfg.seats[0].fallback.pop();

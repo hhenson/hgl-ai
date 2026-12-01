@@ -678,6 +678,7 @@ the following files beneath it with mode 0600, then rerun the command.
 | --- | --- |
 | `github.token` | A fleet bot token. Install checks the identity with `gh api user` in a clean environment. |
 | `cli-home/.codex/auth.json` | A Codex file login. The installer initializes `cli-home/.codex/config.toml` with file storage. |
+| `cli-home/.kimi-code/config.toml` and `cli-home/.kimi-code/credentials/<key>.json` | A managed Kimi file login. |
 | `claude.oauth` | A Claude setup token for the CLI process. |
 | `gemini.key` | A Gemini API key for agy. All agy bindings, including fallbacks, must use Gemini. |
 
