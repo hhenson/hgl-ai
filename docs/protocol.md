@@ -555,11 +555,13 @@ standing Ready while it is retained.
   An explicit GitHub approval from the owner at the current head also satisfies the gate.
   Independent review still applies when `review_receipt` is enabled.
 
-  The owner-question gate reads the PR and its GitHub closing issue references.
-  A configured label or an open `HGL_THREADS` question for any of those items
-  blocks landing. A question raised with `hgl-ai ask` in a task tree uses that
-  task's `repo#number` when `--issue` is omitted. A failed label, closing issue
-  or thread read blocks landing.
+  The owner-question gate covers the PR, GitHub closing references, explicit
+  `--closes`, and, for same-repository PRs, registered and recorded task
+  bindings and issue numbers from the branch. A configured label or an open
+  `HGL_THREADS` question blocks landing. Failed reads block landing. If only
+  the branch names an issue and its initial label read returns 404, the gate
+  still checks hub questions for that issue. `hgl-ai ask` in a task tree uses
+  that task's `repo#number` when `--issue` is omitted.
 
   A batch receipt has the same `repo`, `main`, `reviewer`, `family`, `model`
   and `limitations` fields. It has `batch` (the batch number), `tip` (the full

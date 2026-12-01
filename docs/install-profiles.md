@@ -152,18 +152,11 @@ Set `train = true` for each train repository.
 verdicts = ["macos", "linux"]
 hosted = "advisory"
 train = true
-
-[github.gate.hgl_spec]
-owner_bar = true
-train = true
 ```
 
-Require the repository's builder verdicts at the PR head on current `main`.
-Keep hosted checks running on PRs and `main` as advisory checks. Triage a
-failure on `main` and fix forward. Revert only if the change is fundamentally
-wrong. For spec repositories (`hgl_spec`, `hgl_core`, `hgl_std`), set
-`owner_bar = true`. Route review to Astra high, falling back to Carbon high.
-Merge only with architect sign-off and no open owner question.
+Where configured, require the repository's builder verdicts at the PR head on
+current `main`. Keep hosted checks running on PRs and `main`. Triage a failure
+on `main` and fix forward. Revert only if the change is fundamentally wrong.
 
 Give the lander access to the train state.
 Run `hgl-ai doctor` from the train login to verify each repository's opt-in
@@ -202,8 +195,9 @@ For each repository, merge an agent-authored PR adding `.github/CODEOWNERS`
 on `main` with a catch-all `* @<owner>` entry. Add the repository to the
 lander PAT and `[github] repos` in `landing.toml`. For the specification and
 Core, deploy the owner-bar gate to the controller, coordinator and lander.
-Merge these settings into their existing GitHub configurations before turning
-on either repository's train.
+Add the repositories to `[github] repos` on the controller and coordinator as
+well. Merge these settings into all three configurations before starting the
+train timers.
 
 ```toml
 [github]
@@ -212,24 +206,37 @@ spec_repos = ["hgl_spec", "hgl_core"]
 [github.gate.hgl_spec]
 owner_bar = true
 review_receipt = true
+train = true
+checks = []
+verdicts = []
 
 [github.gate.hgl_core]
 owner_bar = true
 review_receipt = true
+train = true
+checks = []
+verdicts = []
 
 [github.gate.hgl_std]
+owner_bar = false
 review_receipt = true
+train = true
+checks = []
+verdicts = []
 ```
 
 Keep any additional entries in `spec_repos`. The default owner-question label
 is `needs-owner`. Create it in each owner-bar repository, or set
-`owner_question_labels` to the labels used there. Set the repository's gate and
-enable its train as above.
+`owner_question_labels` to the labels used there. The controller routes the
+independent review for the specification and Core to Astra high, falling back
+to Carbon high under ROLE-11. Both repositories need architect sign-off or
+owner approval, and every associated owner question must be cleared.
 
 Before the first helper landing, install `gated_main` with code-owner and
 last-push approval and no required hosted checks, disable `merge_by_admin`,
 and enable `hgl-ai-train@<repo>.timer`. The owner can install `gated_main`
-with the following script.
+with the following script. Apply the same payload to each repository and
+enable merge commits in its GitHub settings.
 
 ```sh
 set -eu

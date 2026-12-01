@@ -72,8 +72,8 @@ findings, and a `done` note.
   coordinator takes them as landing candidates in this order. Repositories in
   `github.spec_repos` require `owner_bar = true` to opt into coordinator landing or the train.
   An owner-bar PR needs architect sign-off or the owner's approval at its head.
-  The PR and its closing issues must have no open owner questions. The gate checks
-  configured labels and open questions in `HGL_THREADS` under the landing lock.
+  The PR and its associated issues must have no open owner questions (PROTO-19).
+  The gate checks configured labels and open questions in `HGL_THREADS` under the landing lock.
   The owner bar applies to the specification and Core. The standard library uses
   the independent review receipt.
   On hgl-ai a clean reviewer receipt carries through merges of `main` with no

@@ -318,9 +318,10 @@ repository per day.
    and enable `hgl-ai-train@<repo>.timer`.
 4. After manually landing a train car with `hgl-ai gh land`, run
    `hgl-ai gh train drop <repo> <pr>` so the train advances.
-5. For spec repositories, set `owner_bar = true`. Route review to Astra high,
-   falling back to Carbon high. Merge only with architect sign-off and no open
-   owner question.
+5. For `hgl_spec` and `hgl_core`, set `owner_bar = true` and keep independent
+   review. Route review to Astra high, falling back to Carbon high. Require
+   architect sign-off or exact-head owner approval and clear every associated
+   owner question. `hgl_std` keeps the independent review gate.
 
 ## 6. Commands
 
