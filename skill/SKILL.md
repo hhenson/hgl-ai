@@ -123,8 +123,8 @@ The first body line names runtime and action: `[codex] Ready: hgl-compiler#980 a
 - When `mode` is `drain`, finish in-flight work and take nothing new.
 - `ready`, `blocked`, `sendback`, `approved`, `landed` also get one GitHub
   comment, posted once by the sender. No other GitHub comments for them.
-- Skip `@codex review` from the fleet account. If the bot round is pending,
-  send `ready` when your checks are complete and say the round is pending.
+- Never request `@codex review`; the bot is advisory. If it posts a P0/P1 thread,
+  fix or answer it like a reviewer finding. P2/P3 bot threads go to the reviewer.
 - Report failures that match known open issues as validation limits and continue.
 - Never state an owner decision that is not on GitHub; quote the record. A
   note from `owner` is the owner's words (only the console can send one); its

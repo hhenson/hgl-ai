@@ -141,7 +141,7 @@ pub(crate) async fn evaluate_rules<G: Gh>(
     if enabled("PC-7") && bot_misuse(&comments, &s.note_authors, &s.owner) {
         findings.push(finding(
             "PC-7",
-            "A note author requested bot review or blocked on a pending bot round.",
+            "A note author requested bot review or blocked waiting for the advisory bot.",
         ));
     }
     if enabled("PC-2") {
