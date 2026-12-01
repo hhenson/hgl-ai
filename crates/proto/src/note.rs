@@ -49,9 +49,12 @@ pub struct Note {
     pub priority: NotePriority,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
-    /// The PR's head branch on origin, for an implementor verdict.
+    /// The PR's head branch on origin, for a verdict or landing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// Pull request number for a landed note, when its task is an issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
     /// Base branch or commit for `assign`; merge commit for `landed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
@@ -112,6 +115,7 @@ impl Note {
             priority: NotePriority::Normal,
             head: None,
             branch: None,
+            pr: None,
             base: None,
             by: None,
             ready_authors: None,
@@ -156,6 +160,11 @@ impl Note {
                 self.kind
             )));
         }
+        if let Some(pr) = self.pr
+            && (pr == 0 || self.kind != Kind::Landed || self.repo.is_none() || self.issue == 0)
+        {
+            return Err(ProtoError::Note("a PR number needs a landed task".into()));
+        }
         if let Some(authors) = &self.ready_authors
             && (self.kind != Kind::Ready
                 || self.issue == 0
@@ -167,12 +176,12 @@ impl Note {
             ));
         }
         if let Some(branch) = &self.branch {
-            if !matches!(self.kind, Kind::Sendback | Kind::Approved)
+            if !matches!(self.kind, Kind::Sendback | Kind::Approved | Kind::Landed)
                 || self.repo.is_none()
                 || self.issue == 0
             {
                 return Err(ProtoError::Note(
-                    "a PR branch needs a verdict on a task".into(),
+                    "a PR branch needs a verdict or landing on a task".into(),
                 ));
             }
             check_branch(branch)?;
@@ -238,6 +247,7 @@ impl Note {
         let priority =
             (self.priority != NotePriority::Normal).then(|| format!("priority={}", self.priority));
         let branch = self.branch.as_ref().map(|b| format!("branch={b}"));
+        let pr = self.pr.map(|n| format!("pr={n}"));
         let ready_authors = self.ready_authors.as_ref().map(|authors| {
             format!(
                 "ready-authors={}:{}",
@@ -265,6 +275,7 @@ impl Note {
         .chain(class.as_deref().map(Some))
         .chain(priority.as_deref().map(Some))
         .chain(branch.as_deref().map(Some))
+        .chain(pr.as_deref().map(Some))
         .chain(self.sendback_class.map(|c| Some(c.as_str())))
         .chain(ready_authors.as_deref().map(Some))
         {
