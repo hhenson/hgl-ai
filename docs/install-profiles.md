@@ -502,9 +502,15 @@ and serves its other lanes.
 Reinstall existing daemon plists to enable the startup confinement check.
 Doctor repeats it as each running role on every invocation, including after
 macOS updates. It checks a private canary, LaunchServices, the keychain,
-launchd and process visibility. A failing recipe step keeps its own stderr
-in the step log. The separate live console check requires the owner to watch
-while each role invokes `open`.
+launchd and process visibility. For the builder role it also runs
+`node --version` as a step would: the builder-step profile, the loaded
+builder job's PATH, and stdout and stderr in a file outside the step grants
+(hgl-ai#583). Doctor reads that PATH from `launchctl print` of the loaded job,
+never the plist. Without node on it the probe reports "node not found"; if
+the job shows no PATH, node is unverifiable (both doctor warnings). A failing
+recipe step keeps
+its own stderr in the step log. The separate live console check requires the
+owner to watch while each role invokes `open`.
 
 Provision a seat-role and a builder-role credential on the hub. Copy them
 privately to the owner on the Mac. Install hgl-ai and the agent CLIs where the

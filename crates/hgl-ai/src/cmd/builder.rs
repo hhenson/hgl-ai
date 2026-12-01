@@ -119,7 +119,15 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             require_seatbelt: true
         }
     ) {
-        hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::BuilderStep)?;
+        use hgl_ai_seatbelt::probe::NodeCanary;
+        if hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::BuilderStep)?
+            == Some(NodeCanary::NotFound)
+        {
+            tracing::warn!(
+                "Seatbelt: {}; steps that need node will not run",
+                NodeCanary::NotFound.line()
+            );
+        }
         // The dependency fetch runs before every build's steps (hgl-ai#555).
         hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::Fetch)?;
     }
