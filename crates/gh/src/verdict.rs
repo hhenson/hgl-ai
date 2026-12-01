@@ -106,7 +106,6 @@ pub async fn signoff<G: Gh>(
     note.repo = Some(repo.clone());
     note.issue = number;
     note.head = Some(head.into());
-    note.branch = Some(pr.branch.clone());
     hgl_ai_bus::check_note(&note)?;
     if dry_run {
         return Ok(VerdictOutcome::Would(format!(
