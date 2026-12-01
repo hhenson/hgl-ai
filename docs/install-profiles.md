@@ -178,8 +178,31 @@ on the hub after upgrading to apply the five-minute lease expiry.
 
 For each repository, merge an agent-authored PR adding `.github/CODEOWNERS`
 on `main` with a catch-all `* @<owner>` entry. Add the repository to the
-lander PAT and `[github] repos` in the landing config. Set its gate and turn
-on its train as above. The owner can run the script below to install
+lander PAT and `[github] repos` in the landing config. For the specification
+and Core, deploy the owner-bar gate to the controller, coordinator and lander.
+Merge these settings into their existing GitHub configurations before turning
+on either repository's train.
+
+```toml
+[github]
+spec_repos = ["hgl_spec", "hgl_core"]
+
+[github.gate.hgl_spec]
+owner_bar = true
+review_receipt = true
+
+[github.gate.hgl_core]
+owner_bar = true
+review_receipt = true
+
+[github.gate.hgl_std]
+review_receipt = true
+```
+
+Keep any additional entries in `spec_repos`. The default owner-question label
+is `needs-owner`. Create it in each owner-bar repository, or set
+`owner_question_labels` to the labels used there. Set the repository's gate and
+enable its train as above. The owner can run the script below to install
 `gated_main`. Pass the owner, repository and a JSON array of required status
 checks. Omit the array for a repository with no required status checks.
 
@@ -214,8 +237,8 @@ jq -n --argjson checks "$checks" '
 ```
 
 For `hgl-ai`, pass the `lint`, `test (ubuntu-latest)` and `web` contexts with
-`"integration_id": 15368` on each. The specification repositories
-(`hgl_spec`, `hgl_core`, `hgl_std`) require a review receipt, with no named
+`"integration_id": 15368` on each. The specification, Core and standard library
+repositories require an independent review receipt, with no named
 checks or local build verdicts. The gate still judges hosted checks that run.
 `hgraph` gates on hosted checks while its builders are being
 provisioned (#636). See the [gate tables](design.md#3-configuration) for the

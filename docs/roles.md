@@ -73,6 +73,8 @@ In practice:
   is agreed splits it into bounded tasks for triage, in an order that keeps `main` working
   (quiet windows on hot files). Does not approve or merge; implements only a spike that
   proves a design, never on `main` directly (HPH, 2026-11-27).
+  Records that an owner-bar PR matches the agreed design with
+  `hgl-ai gh signoff REPO PR HEAD --body-file FILE`.
 - **ROLE-5 — Implementor** (`w1`..`wN`). One bounded issue at a time in the
   worktree its bridge made. Runs formatting, lints and tests under the memory
   cap before `ready` with the exact head. Answers a `sendback` with new
@@ -133,7 +135,8 @@ In practice:
   at its exact head from a model family that did not work on the task, or a
   receipt that carries from a reviewed parent. The bridges record the authors'
   families in `HGL_TREES`. Set `[github.gate.<repo>] review_receipt = false` to
-  exempt a repository. When the optional review bot is configured, its open P0 and P1
+  exempt a repository. For an owner-bar repository the architect's sign-off family
+  counts among the author families. When the optional review bot is configured, its open P0 and P1
   threads at the landing head or along the verified receipt-carry chain also
   block. Set `[github] review_bot = ""` to
   disable it. The coordinator sends the open threads at the current head to the

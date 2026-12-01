@@ -534,6 +534,20 @@ standing Ready while it is retained.
   the note. The authors' families are those the bridges record in the task's
   implementor trees (`families` in `task.json` and `HGL_TREES`).
 
+  Architect sign-off uses the same JSON with `"kind":"signoff"` and
+  `"verdict":"clean"`. `gh signoff` posts one comment at the full head before
+  sending the receipt to the controller. The gate checks the sender against the
+  registered architect role and family and excludes seats with an author tree
+  for the PR. Sign-off carries through verified ROLE-11 merges. An explicit
+  GitHub approval from the owner at the current head also satisfies the sign-off
+  gate. Independent review still applies when `review_receipt` is enabled.
+
+  The owner-question gate reads the PR and its GitHub closing issue references.
+  A configured label or an open `HGL_THREADS` question for any of those items
+  blocks landing. A question raised with `hgl-ai ask` in a task tree uses that
+  task's `repo#number` when `--issue` is omitted. A failed label, closing issue
+  or thread read blocks landing.
+
   A batch receipt has the same `repo`, `main`, `reviewer`, `family`, `model`
   and `limitations` fields. It has `batch` (the batch number), `tip` (the full
   draft head) and `members` (one `{"pr","head","verdict","evidence"}` object
