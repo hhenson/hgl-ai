@@ -810,6 +810,18 @@ impl Bus {
         list_json(self, store).await
     }
 
+    /// Every live thread record. An unreadable record makes the whole read fail.
+    pub async fn threads_strict<T: DeserializeOwned>(&self) -> Result<Vec<T>> {
+        let store = self.store(&self.threads, KV_THREADS).await?;
+        let mut records = Vec::new();
+        for id in keys(self, store, |_| true).await? {
+            if let Some((record, _)) = get_record(store, &id).await? {
+                records.push(record);
+            }
+        }
+        Ok(records)
+    }
+
     /// Write `HGL_METRICS/<repo>.<date>` (the coordinator's daily sample).
     pub async fn metrics_put(&self, s: &MetricsSample) -> Result<()> {
         let store = self.store(&self.metrics, KV_METRICS).await?;

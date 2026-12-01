@@ -72,6 +72,8 @@ fn github_at(
     };
     let parents: Vec<_> = parents.iter().map(|sha| json!({"sha":sha})).collect();
     FakeGh::default()
+        .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}"#)
+        .on("issues/7/labels?", "[]")
         .on("pulls/7/reviews?", &reviews.to_string())
         .on("issues/7/comments", "{}")
         .on("pulls/7/files", &fixture("pr-files.json"))
