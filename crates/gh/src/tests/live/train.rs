@@ -681,6 +681,17 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
         .await
         .unwrap()
         .lines;
+    assert!(planned.iter().any(|line| line.contains(&format!(
+        "would request a build of {} on {}",
+        r.head, r.name
+    ))));
+    assert!(
+        r.b.state_get(&crate::lock::epoch_key("demo"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(r.b.state_keys("gate.build.").await.unwrap().is_empty());
     assert!(planned.iter().any(|line| line == "#7: would enter train"));
     assert!(
         train::read(&r.b, "demo")

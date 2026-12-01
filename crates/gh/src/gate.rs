@@ -2122,7 +2122,33 @@ async fn evaluate_with<G: Gh>(
                 )
                 .await?;
             }
-            Step::Done(o) => return Ok(o),
+            Step::Done(mut o) => {
+                if !act && builds.is_none() && o.waiting_for_verdict {
+                    let missing = f
+                        .verdicts
+                        .iter()
+                        .flatten()
+                        .filter_map(|(name, state)| {
+                            if !matches!(state, VerdictState::Missing(_)) {
+                                return None;
+                            }
+                            let platform = hgl_ai_proto::build::verdict_platform(name)?;
+                            Some(format!(
+                                "would request a build of {} on {platform}",
+                                f.pr.head
+                            ))
+                        })
+                        .collect::<Vec<_>>();
+                    if !missing.is_empty() {
+                        o.line = format!(
+                            "{} [{}] WAIT",
+                            o.line.trim_end_matches(" WAIT"),
+                            missing.join("; ")
+                        );
+                    }
+                }
+                return Ok(o);
+            }
             Step::Update(line) if !act => {
                 return Ok(Outcome::new(
                     Kind::WouldUpdate,

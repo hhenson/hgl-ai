@@ -226,6 +226,10 @@ pub trait Executor: Send + Sync {
     ) -> Result<(), String> {
         Ok(())
     }
+    /// Check a gate checkout for executor-specific prerequisites before its recipe starts.
+    fn gate_preflight(&self, _ws: &Workspace, _log: &Path, _cancel: &Cancel) -> Option<String> {
+        None
+    }
     /// Run one step, its stdout and stderr together in `log` (a local file).
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun;
     /// Copy the files matching `patterns` (relative to the step's `cwd`; `$VAR` from
