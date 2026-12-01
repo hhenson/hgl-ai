@@ -79,7 +79,7 @@ pub async fn run(
         let masker = proc::Masker::default();
         let process = proc::run_agent(
             model.runtime,
-            &credentials,
+            proc::Auth::Native(&credentials),
             &spec,
             &masker,
             proc::AgentLaunch::Host,

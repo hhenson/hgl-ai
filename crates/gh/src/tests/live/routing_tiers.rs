@@ -63,6 +63,7 @@ async fn setup(b: &Bus) -> (crate::Settings, Seat, Seat, Seat) {
         seats: [r1.clone(), r2.clone()]
             .into_iter()
             .map(|seat| SeatRecord {
+                profile: None,
                 seat,
                 role: Role::Reviewer,
                 runtime: Runtime::Agy,

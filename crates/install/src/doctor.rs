@@ -3027,6 +3027,7 @@ mod tests {
             upgrading: true,
         });
         old.seats.push(hgl_ai_proto::SeatRecord {
+            profile: None,
             seat: hgl_ai_proto::Seat::new("w1").unwrap(),
             role: hgl_ai_proto::Role::Implementor,
             runtime: hgl_ai_proto::Runtime::Codex,

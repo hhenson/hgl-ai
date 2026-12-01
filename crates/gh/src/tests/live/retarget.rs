@@ -31,6 +31,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
         seats: [(&r1, Family::Claude), (&r2, Family::Gemini)]
             .into_iter()
             .map(|(reviewer, family)| SeatRecord {
+                profile: None,
                 seat: reviewer.clone(),
                 role: Role::Reviewer,
                 runtime: Runtime::Agy,
@@ -109,6 +110,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
             pr: 7,
             head: head.into(),
             main: "a".repeat(40),
+            review_base: None,
             reviewer: r1.clone(),
             family: Family::Claude,
             model: "claude-test".into(),
@@ -378,6 +380,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
             pr: 7,
             head: latest.clone(),
             main: "a".repeat(40),
+            review_base: None,
             reviewer: by.clone(),
             family,
             model: family.to_string(),

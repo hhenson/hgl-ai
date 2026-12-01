@@ -901,6 +901,60 @@ impl<B: BusApi> Bridge<B> {
             Ok(r) => r,
             Err(e) => return Outcome::PrepFailed(format!("seat binding: {e}")),
         };
+        let (cwd, writable) = match &job.target {
+            Target::Inbox => (dir.clone(), vec![dir.clone()]),
+            Target::Tree { task, .. } => {
+                let mut w = vec![dir.clone()];
+                if let Ok(c) = self.trees.layout().clone_dir(&task.repo) {
+                    w.push(c);
+                }
+                (dir.join("src"), w)
+            }
+        };
+        let mut provider_file = None;
+        let mut login_dir = None;
+        let provider_env = if let Some(profile) = r.profile.as_ref().map(|p| &self.cfg.profile[p]) {
+            if let Some(env_file) = &profile.env_file {
+                let path = match hgl_ai_config::expand(env_file) {
+                    Ok(path) => path,
+                    Err(_) => return Outcome::PrepFailed("invalid provider env path".into()),
+                };
+                provider_file = Some(path.clone());
+                match hgl_ai_config::provider::load(&path, &writable) {
+                    Ok(env) => Some(env),
+                    Err(e) => return Outcome::PrepFailed(format!("provider: {e}")),
+                }
+            } else {
+                let name = r.profile.as_deref().expect("profile selected");
+                match crate::seatbelt::checked_login_dir(&self.cfg, name) {
+                    Ok(dir) => login_dir = Some(dir),
+                    Err(e) => return Outcome::PrepFailed(format!("profile: {e}")),
+                }
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(selected) = provider_env
+            .as_ref()
+            .map(|p| PathBuf::from(p.config_dir()))
+            .or_else(|| login_dir.clone())
+        {
+            let selected = match selected.canonicalize() {
+                Ok(path) => path,
+                Err(_) => return Outcome::PrepFailed("invalid profile directory".into()),
+            };
+            let dirs = crate::seatbelt::profile_dirs(&self.cfg);
+            if dirs.iter().any(|(name, dir)| {
+                Some(name) != r.profile.as_ref()
+                    && (dir.starts_with(&selected) || selected.starts_with(dir))
+            }) {
+                return Outcome::PrepFailed("profile directories must be separate".into());
+            }
+        }
+        let login_credentials = login_dir
+            .as_deref()
+            .map(|d| self.opts.usage_sources.credentials.claude_login(d));
         let mut added_author = false;
         if let Some(f) = file.as_mut() {
             let implementor = !matches!(job.target, Target::Tree { review: true, .. });
@@ -955,19 +1009,13 @@ impl<B: BusApi> Bridge<B> {
                 ));
             }
         }
-        let (cwd, writable) = match &job.target {
-            Target::Inbox => (dir.clone(), vec![dir.clone()]),
-            Target::Tree { task, .. } => {
-                let mut w = vec![dir.clone()];
-                if let Ok(c) = self.trees.layout().clone_dir(&task.repo) {
-                    w.push(c);
-                }
-                (dir.join("src"), w)
-            }
-        };
+        let session_key = r
+            .profile
+            .as_ref()
+            .map_or_else(|| r.runtime.to_string(), |p| format!("{}@{p}", r.runtime));
         let resume = file
             .as_ref()
-            .and_then(|f| f.sessions.get(r.runtime.as_str()))
+            .and_then(|f| f.sessions.get(&session_key))
             .cloned();
         let items: Vec<prompt::Item> = job.notes.iter().map(|(s, d, n)| (*s, *d, n)).collect();
         let controller = self.cfg.controller().ok();
@@ -1014,6 +1062,14 @@ impl<B: BusApi> Bridge<B> {
             writable: &writable,
         };
         let mut spec = adapter::command_with_policy(&program, &input, cfg!(target_os = "macos"));
+        if let Some(dir) = &login_dir {
+            spec.env.push(("CLAUDE_CONFIG_DIR".into(), dir.into()));
+        }
+        if let Some(env) = &provider_env {
+            spec.env
+                .extend(env.entries().map(|(k, v)| (k.into(), v.into())));
+        }
+
         let env: [(&str, OsString); 5] = [
             ("TMPDIR", dir.join("tmp").into()),
             ("CARGO_TARGET_DIR", dir.join("build").into()),
@@ -1023,7 +1079,7 @@ impl<B: BusApi> Bridge<B> {
         ];
         spec.env.extend(env.into_iter().map(|(k, v)| (k.into(), v)));
         let mem_gb = seat.cfg.memcap_gb.unwrap_or(self.cfg.limits.memcap_gb);
-        let stem = format!("{}-{}", hgl_ai_proto::utc_now_stamp(), r.runtime);
+        let stem = format!("{}-{}", hgl_ai_proto::utc_now_stamp(), session_key);
         let (out_log, err_log) = open_logs(&dir.join("log"), &stem, self.opts.keep_logs);
         if let Err(e) = record_prompt(&dir.join("prompts"), &stem, &text, self.opts.keep_logs) {
             tracing::warn!(dir = %dir.display(), "recording the prompt: {e}");
@@ -1061,6 +1117,11 @@ impl<B: BusApi> Bridge<B> {
             &dir,
             writable.get(1),
             false,
+            provider_env
+                .as_ref()
+                .map(|p| Path::new(p.config_dir()))
+                .or(login_dir.as_deref()),
+            provider_file.as_deref(),
         ) {
             Ok(sandbox) => sandbox,
             Err(e) => {
@@ -1074,7 +1135,13 @@ impl<B: BusApi> Bridge<B> {
         };
         let run = proc::run_agent(
             r.runtime,
-            &self.opts.usage_sources.credentials,
+            match &provider_env {
+                Some(env) => proc::Auth::Provider(env),
+                None => match &login_credentials {
+                    Some(credentials) => proc::Auth::Login(credentials),
+                    None => proc::Auth::Native(&self.opts.usage_sources.credentials),
+                },
+            },
             &spec,
             &proc::Masker::default(),
             proc::AgentLaunch::Seat(sandbox.as_ref()),
@@ -1174,7 +1241,7 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         if let (Some(id), Target::Tree { .. }) = (&parsed.session_id, &job.target)
-            && let Err(e) = save_session(&dir, r.runtime.as_str(), id)
+            && let Err(e) = save_session(&dir, &session_key, id)
         {
             tracing::warn!(dir = %dir.display(), "saving the session id: {e}");
         }
@@ -1189,13 +1256,42 @@ impl<B: BusApi> Bridge<B> {
             Ended::CannotStart(_) | Ended::SpawnFailed(_) | Ended::ShutdownKilled
         ) {
             let refusal = quota.then(|| crate::usage::RefusedTurn {
-                seat: name,
+                profile: r.profile.clone(),
+                seat: name.clone(),
                 family: r.family,
-                model: r.model,
+                model: r.model.clone(),
                 at: hgl_ai_proto::utc_now_stamp(),
-                id: marker,
+                id: marker.clone(),
             });
-            seat.usage[&r.runtime].after_turn(r.runtime, refusal);
+            if provider_env.is_none() && (login_dir.is_none() || refusal.is_some()) {
+                seat.usage[&r.runtime].after_turn(r.runtime, refusal);
+            }
+        }
+        if let Some(provider) = &r.profile
+            && provider_env.is_some()
+            && !matches!(
+                run.ended,
+                Ended::CannotStart(_) | Ended::SpawnFailed(_) | Ended::ShutdownKilled
+            )
+        {
+            let event = hgl_ai_proto::ProviderTurnUsage {
+                runtime: r.runtime,
+                account: hgl_ai_proto::account_fingerprint(&format!(
+                    "provider:{}:{}",
+                    self.cfg.host, provider
+                )),
+                host: self.cfg.host.clone(),
+                seat: name.clone(),
+                provider: provider.clone(),
+                family: r.family,
+                model: r.model.clone(),
+                at: hgl_ai_proto::utc_now_stamp(),
+                input_tokens: parsed.input_tokens,
+                output_tokens: parsed.output_tokens,
+            };
+            if let Err(e) = self.bus.provider_turn(&event, &marker).await {
+                tracing::warn!(seat = %name, "publishing provider usage: {e}");
+            }
         }
         let err = parsed.error.clone().unwrap_or_default();
         match run.ended {

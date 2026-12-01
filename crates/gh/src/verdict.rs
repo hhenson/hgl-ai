@@ -89,6 +89,7 @@ pub async fn signoff<G: Gh>(
         pr: number,
         head: head.into(),
         main: gate::main_head(gh, s, &repo).await?,
+        review_base: None,
         reviewer: seat.clone(),
         family: architect.family,
         model: architect.model.clone(),

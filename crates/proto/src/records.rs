@@ -29,6 +29,9 @@ pub struct ReviewReceipt {
     pub pr: u64,
     pub head: String,
     pub main: String,
+    /// Exact predecessor commit omitted by a stack delta review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_base: Option<String>,
     pub reviewer: Seat,
     #[serde(deserialize_with = "receipt_family")]
     pub family: Family,
@@ -116,6 +119,8 @@ pub mod desk_exit {
 /// One seat as a host advertises it (§9).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub seat: Seat,
     pub role: Role,
     pub runtime: Runtime,

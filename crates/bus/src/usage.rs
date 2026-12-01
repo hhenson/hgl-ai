@@ -9,8 +9,8 @@ use async_nats::jetstream::kv;
 use async_nats::jetstream::message::StreamMessage;
 use async_nats::jetstream::stream::{LastRawMessageErrorKind, Stream};
 use hgl_ai_proto::{
-    KV_USAGE, QuotaRefusal, STREAM_USAGE, UsageLabel, UsageRecord, check_account, check_label,
-    parse_stamp, usage_label_key, utc_now_stamp,
+    KV_USAGE, ProviderTurnUsage, QuotaRefusal, STREAM_USAGE, UsageLabel, UsageRecord,
+    check_account, check_label, parse_stamp, usage_label_key, utc_now_stamp,
 };
 
 /// Quota events link back to the last observation on the same subject, or 0 if none.
@@ -125,6 +125,34 @@ impl Bus {
             let observation = latest.as_ref().map_or(0, observation_sequence);
             // Check the subject head at publish so a racing observation is never hidden
             // behind an event pointing to an older observation.
+            let publish = Publish::build()
+                .payload(payload.clone().into())
+                .message_id(&msg_id)
+                .header(OBSERVATION_SEQUENCE, observation.to_string())
+                .expected_last_subject_sequence(expected);
+            match self.publish_usage(&subject, publish, Some(expected)).await {
+                Err(BusError::Conflict { .. }) => tokio::time::sleep(backoff(attempt)).await,
+                r => return r,
+            }
+        }
+        Err(conflict(&subject, 0))
+    }
+
+    /// Publish one provider turn without replacing a subscription observation.
+    pub async fn usage_provider_turn(
+        &self,
+        event: &ProviderTurnUsage,
+        turn_id: &str,
+    ) -> Result<u64> {
+        event.validate()?;
+        let subject = event.subject();
+        let msg_id = format!("provider_turn.{turn_id}.{}", event.at);
+        let payload = serde_json::to_vec(event).map_err(|e| nats("encoding provider turn", e))?;
+        let stream = self.usage_stream().await?;
+        for attempt in 0..APPEND_ATTEMPTS {
+            let latest = usage_latest(&stream, &subject).await?;
+            let expected = latest.as_ref().map_or(0, |m| m.sequence);
+            let observation = latest.as_ref().map_or(0, observation_sequence);
             let publish = Publish::build()
                 .payload(payload.clone().into())
                 .message_id(&msg_id)
