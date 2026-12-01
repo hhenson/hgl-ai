@@ -1877,7 +1877,16 @@ pub fn read_task(dir: &Path) -> Result<TaskFile> {
 
 /// Read a tree record, including one set aside by an interrupted removal.
 pub fn read_task_or_removing(dir: &Path) -> Result<TaskFile> {
-    read_task(dir).or_else(|_| read_task_file(&dir.join(REMOVING_FILE)))
+    match std::fs::symlink_metadata(dir.join(TASK_FILE)) {
+        Ok(_) => read_task(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            read_task_file(&dir.join(REMOVING_FILE))
+        }
+        Err(source) => Err(TreeError::Io {
+            path: dir.join(TASK_FILE),
+            source,
+        }),
+    }
 }
 
 /// Read `p` as a regular file: never through a symlink, never waiting on a FIFO, at most

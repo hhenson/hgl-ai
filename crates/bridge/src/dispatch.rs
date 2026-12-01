@@ -265,15 +265,20 @@ impl<B: BusApi> Bridge<B> {
                     .ok()
                     .map(|file| (dir, file))
             }) {
-                match self.cleanup_checkout_matches(&dir, &file).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        matching[0] = false;
-                        protected = true;
-                    }
-                    Err(()) => {
-                        st.deferred.push((d, Instant::now() + self.opts.hub_retry));
-                        return;
+                if file.branch.as_deref() != note.branch.as_deref() {
+                    matching[0] = false;
+                    protected = true;
+                } else {
+                    match self.cleanup_checkout_matches(&dir, &file).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            matching[0] = false;
+                            protected = true;
+                        }
+                        Err(()) => {
+                            st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                            return;
+                        }
                     }
                 }
             } else {

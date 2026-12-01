@@ -342,6 +342,9 @@ async fn landing_resumes_a_removal_with_its_record_set_aside() {
         dir.join(hgl_ai_tree::REMOVING_FILE),
     )
     .unwrap();
+    std::fs::write(dir.join(hgl_ai_tree::TASK_FILE), "invalid").unwrap();
+    assert!(hgl_ai_tree::read_task_or_removing(&dir).is_err());
+    std::fs::remove_file(dir.join(hgl_ai_tree::TASK_FILE)).unwrap();
     let l = h.bus.push("w1", landed);
     eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
     assert!(!dir.exists());
