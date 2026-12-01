@@ -49,18 +49,58 @@ pub type Result<T> = std::result::Result<T, ConfigError>;
 /// Overrides `hub.token_file` for one process: a service that has a hub user of its own.
 pub const CREDENTIAL_ENV: &str = "HGL_AI_HUB_CREDENTIAL";
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Power {
+    pub can_sleep: bool,
+    /// Hardware can sleep (a laptop), even when fleet policy forbids it.
+    pub portable: bool,
+    /// Also set on clients sharing a hub host with a separate server user.
+    pub main_node: bool,
+    pub sleep_grace: String,
+}
+
+impl Default for Power {
+    fn default() -> Self {
+        Self {
+            can_sleep: false,
+            portable: false,
+            main_node: false,
+            sleep_grace: "45m".into(),
+        }
+    }
+}
+
+impl Power {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+    pub fn grace(&self) -> Result<Duration> {
+        parse_duration(&self.sleep_grace)
+            .filter(|d| !d.is_zero() && i64::try_from(d.as_secs()).is_ok())
+            .ok_or_else(|| {
+                ConfigError::Invalid("power.sleep_grace must be a positive duration".into())
+            })
+    }
+}
+
 /// The whole file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// A label for this host; never a network name or address.
     pub host: String,
+    /// Opt in to the attended macOS client and its restricted note intake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_user: Option<SingleUser>,
     #[serde(default)]
     pub hub: Hub,
     #[serde(default)]
     pub paths: Paths,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default, skip_serializing_if = "Power::is_default")]
+    pub power: Power,
     #[serde(default)]
     pub github: Github,
     #[serde(default, skip_serializing_if = "Precheck::is_default")]
@@ -90,6 +130,40 @@ pub struct Config {
     pub server_user: Option<ServerUser>,
     #[serde(default, skip_serializing_if = "Builder::is_default")]
     pub builder: Builder,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SingleUser {
+    /// Expected GitHub identity for the isolated bot token.
+    pub fleet_bot: String,
+    /// Fleet sender name to its public user NKey. `screen` uses the screen-role key.
+    pub seat_keys: BTreeMap<Seat, String>,
+    pub sleep_capable: bool,
+}
+
+impl SingleUser {
+    /// Keys for signed intake, including the screen's dedicated publisher.
+    pub fn signing_keys(&self) -> Result<BTreeMap<Seat, nkeys::KeyPair>> {
+        let invalid = || {
+            ConfigError::Invalid(
+                "expected a permitted sender and its public user NKey in single_user.seat_keys"
+                    .into(),
+            )
+        };
+        let mut keys = BTreeMap::new();
+        for (sender, public) in &self.seat_keys {
+            if sender.is_owner() || sender.is_broadcast() {
+                return Err(invalid());
+            }
+            let key = nkeys::KeyPair::from_public_key(public).map_err(|_| invalid())?;
+            if key.key_pair_type() != nkeys::KeyPairType::User {
+                return Err(invalid());
+            }
+            keys.insert(sender.clone(), key);
+        }
+        Ok(keys)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -773,9 +847,11 @@ impl Config {
     pub fn new(host: impl Into<String>) -> Self {
         Config {
             host: host.into(),
+            single_user: None,
             hub: Hub::default(),
             paths: Paths::default(),
             limits: Limits::default(),
+            power: Power::default(),
             github: Github::default(),
             precheck: Precheck::default(),
             models: default_models(),
@@ -833,7 +909,30 @@ impl Config {
         std::fs::rename(&tmp, path).map_err(w)
     }
 
+    /// A host that hosts the hub, a server user or the controller, or is configured
+    /// as a main node (`power.main_node`).
+    pub fn main_node(&self) -> bool {
+        self.power.main_node
+            || self.server.is_some()
+            || self.server_user.is_some()
+            || self.seats.iter().any(|s| s.role == Role::Controller)
+    }
+
+    pub fn node_policy(&self) -> hgl_ai_proto::NodePolicy {
+        hgl_ai_proto::NodePolicy {
+            main_node: self.main_node(),
+            can_sleep: self.power.can_sleep,
+            portable: self.power.portable,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
+        self.power.grace()?;
+        if self.node_policy().main_node && self.power.can_sleep {
+            return Err(ConfigError::Invalid(
+                "main node cannot declare power.can_sleep".into(),
+            ));
+        }
         let label_ok = !self.host.is_empty()
             && self.host.len() <= 32
             && self
@@ -898,6 +997,58 @@ impl Config {
             for b in std::iter::once(&s.binding).chain(&s.fallback) {
                 self.resolve(b)
                     .map_err(|e| ConfigError::Invalid(format!("seat {}: {e}", s.name)))?;
+            }
+        }
+        if let Some(policy) = &self.single_user {
+            if policy.sleep_capable && self.main_node() {
+                return Err(ConfigError::Invalid(
+                    "a hub or controller Mac must stay awake".into(),
+                ));
+            }
+            let bot = &policy.fleet_bot;
+            if bot.is_empty()
+                || bot.len() > 39
+                || !bot.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || bot.eq_ignore_ascii_case(&self.github.owner)
+                || !self
+                    .github
+                    .note_authors
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(bot))
+            {
+                return Err(ConfigError::Invalid(
+                    "configure a separate fleet bot in github.note_authors".into(),
+                ));
+            }
+            if self.github.repos.is_empty()
+                || self.github.repos.iter().any(|r| {
+                    r == "."
+                        || r == ".."
+                        || r.is_empty()
+                        || r.len() > 100
+                        || !r
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
+            {
+                return Err(ConfigError::Invalid(
+                    "configure a list of bare fleet repository names".into(),
+                ));
+            }
+            policy.signing_keys()?;
+            for b in self
+                .seats
+                .iter()
+                .flat_map(|s| std::iter::once(&s.binding).chain(&s.fallback))
+                .chain(self.screen.iter().flat_map(|s| &s.bindings))
+            {
+                if b.runtime == Runtime::Agy
+                    && self.resolve(b).map_err(ConfigError::Invalid)?.family != Family::Gemini
+                {
+                    return Err(ConfigError::Invalid(
+                        "single-user agy requires Gemini".into(),
+                    ));
+                }
             }
         }
         let mut precheck = std::collections::BTreeSet::new();
@@ -1327,6 +1478,19 @@ model = "deepseek-flash[1m]"
         let mut bad = Config::new("h");
         bad.limits.failover_cooldown = "soon".into();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn power_grace_and_main_node_configuration() {
+        let mut c = Config::new("worker");
+        assert_eq!(c.power.grace().unwrap(), Duration::from_secs(45 * 60));
+        c.power.can_sleep = true;
+        c.validate().unwrap();
+        c.server = Some(Server::default());
+        assert!(c.validate().unwrap_err().to_string().contains("main node"));
+        c.server = None;
+        c.power.sleep_grace = "0s".into();
+        assert!(c.validate().is_err());
     }
 
     #[test]

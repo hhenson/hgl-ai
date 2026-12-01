@@ -403,6 +403,28 @@ impl BusApi for FakeBus {
         g(&self.0.hosts).push(rec.clone());
         Ok(())
     }
+    async fn power_event(
+        &self,
+        _: &str,
+        _: hgl_ai_bus::power::Presence,
+        _: hgl_ai_bus::power::PowerEvent,
+    ) -> Result<hgl_ai_proto::Power> {
+        unreachable!("legacy host")
+    }
+    async fn power_salvage(
+        &self,
+        _: &str,
+        _: &str,
+        _: &Seat,
+    ) -> Result<Vec<(String, hgl_ai_bus::power::DisplacedTree)>> {
+        Ok(vec![])
+    }
+    async fn power_salvaged(&self, _: &str, _: &hgl_ai_bus::power::DisplacedTree) -> Result<()> {
+        Ok(())
+    }
+    async fn power_exit(&self, _: &str) -> Result<()> {
+        unreachable!("legacy host")
+    }
     async fn host_del(&self, host: &str) -> Result<()> {
         g(&self.0.deleted_hosts).push(host.to_string());
         Ok(())
@@ -510,6 +532,9 @@ impl FakeLease {
 }
 
 impl LeaseApi for FakeLease {
+    fn claim(&self) -> hgl_ai_bus::power::Claim {
+        unreachable!("legacy host")
+    }
     async fn refresh(&mut self) -> Result<()> {
         loop {
             // Wait without the leases' guard (it is not held across an await), then check

@@ -203,7 +203,7 @@ is the URL fragment (`/telemetry#prs`):
 | Pull requests | number, draft, review bot, unresolved threads, checks passed of all; when read | `HGL_STATE/prs` |
 | Queue | claimable issues in the order work is handed out (`codex-priority`, then `queue_priority`, then oldest), with the titles `backlog` stores (every repository's, private ones too, until hgl-ai#173) | `HGL_STATE/backlog` |
 | Backlog | open issues per repository and label as bars; open, opened, closed and net per day (burndown, 14 days) | `HGL_STATE/backlog`, `HGL_METRICS` |
-| Landings | the newest 50 well-formed lines of `[github] repos`; the merge commit on a row's detail | `HGL_STATE/landed.log` |
+| Landings | Scheduled to land: per repository with a train, its cars in order, then the pull requests of the preferred order not entered: tier, author seat and family, state and why in one line (waiting for review or build, merge-only requested, would merge, merging, blocked, held, not entered), receipt at the head, local builds per platform, advisory review bot, time in state and since Ready; no titles (hgl-ai#173). Below, Landed: the newest 50 well-formed lines of `[github] repos`; the merge commit on a row's detail | `HGL_STATE/prs`, `HGL_BUILD/run.*`, `HGL_STATE/landed.log` |
 | Conversations | Recent conversation threads, including Slack design threads, with links to reply | Authenticated `GET /api/conversations?kind=conversation` |
 | Status reports | Recent reports with formatted Markdown | Authenticated `GET /api/reports` |
 | Fleet | `mode`, `hold`, stale trees, open questions by priority | `HGL_STATE`, `GET /api/session` |

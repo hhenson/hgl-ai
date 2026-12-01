@@ -861,7 +861,7 @@ impl<G: Gh> Job<'_, G> {
         let note = forward_ready(&self.s.controller, self.item, Some(&handoff));
         let line = ready_forward_line(&note, Some(&handoff));
         super::record_handoff(self.bus, self.lease, self.s, self.item, &handoff, &note).await?;
-        deliver(self.bus, self.lease, self.item.seq, None, note).await?;
+        deliver(self.bus, self.lease, self.item, None, note).await?;
         *digest = line;
         Ok(true)
     }
@@ -1065,7 +1065,7 @@ impl<G: Gh> Job<'_, G> {
             .await?;
         }
         self.lease.confirm("routing").await?;
-        let ack = self.bus.send_with_id(&note, &id).await?;
+        let ack = self.bus.send_routed(self.item, &note, &id).await?;
         let sent = if ack.duplicate {
             // The publish acknowledgement alone does not identify which note won.
             self.bus

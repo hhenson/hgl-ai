@@ -119,12 +119,14 @@ async fn publish(
     s: &Settings,
     t: &Table,
     infos: &[PrInfo],
+    batch: &Value,
     pending: &mut Vec<alerts::Entry>,
 ) -> Result<()> {
-    let (prev, revision) = match b.state_get(state::KEY_PRS).await? {
-        Some(e) => (Table::parse(&e.value).rows, e.revision),
-        None => (Vec::new(), 0),
-    };
+    let (previous_table, revision) = b
+        .state_get(state::KEY_PRS)
+        .await?
+        .map_or_else(Default::default, |e| (e.value, e.revision));
+    let prev = Table::parse(&previous_table).rows;
     let queue = alerts::stage(b, s, pending, &table::alerts(&prev, infos), revision).await?;
     let mut rendered = t.render();
     for repo in s.repos.iter().filter(|repo| s.train_allowed(repo)) {
@@ -176,6 +178,14 @@ async fn publish(
                 "# train\t{repo}\t{number}\t{}\t{status}\n",
                 position + 1
             ));
+        }
+    }
+    // Written with the table, before this round's train pass moves anything.
+    match Box::pin(crate::pipeline::lines(b, s, infos, batch, &previous_table)).await {
+        Ok(lines) => rendered.push_str(&lines),
+        Err(e) => {
+            tracing::warn!("the landing pipeline stays as it was: {e}");
+            rendered.push_str(&crate::pipeline::carried(&previous_table, s));
         }
     }
     b.state_update(state::KEY_PRS, &rendered, revision).await?;
@@ -464,7 +474,7 @@ where
                         prev = t.rows;
                     }
                     Some(b) => {
-                        let published = publish(b, s, &t, &infos, &mut pending).await;
+                        let published = publish(b, s, &t, &infos, &batch, &mut pending).await;
                         let held = write_hold(b, &change, &rate, hold.as_deref()).await;
                         let res = published.and(held);
                         if let Err(e) = res {

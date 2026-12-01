@@ -867,7 +867,8 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let head = pr.head.as_str();
     let done =
         |kind: Kind, line: String, retry: bool| Step::Done(Outcome::new(kind, line, retry, head));
-    let tiered = repo.eq_ignore_ascii_case(tier::LANDING_REPO);
+    let tiered =
+        repo.eq_ignore_ascii_case(tier::LANDING_REPO) || pr.branch.starts_with("release-bump/");
     let prefix = if tiered {
         format!("{repo} #{}", pr.number)
     } else {
@@ -892,7 +893,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     }
     let main = need!(f.main, Need::Main).as_str();
     if head != asked {
-        if f.verdict_base.is_some() {
+        if f.verdict_base.is_some() || pr.branch.starts_with("release-bump/") {
             return done(Kind::Blocked, format!("{prefix} head moved BLOCKED"), false);
         }
         let parents = need!(f.parents, Need::Parents);
@@ -908,7 +909,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     }
     if tiered && pr.base == "main" && !pr.draft {
         let reason = match *need!(f.tier, Need::Tier) {
-            LandingTier::Labeled(_) => Ok(()),
+            LandingTier::Labeled(_) | LandingTier::RecordedBump => Ok(()),
             LandingTier::Missing(minimum) => {
                 Err(format!("missing tier label (minimum tier-{minimum})"))
             }
@@ -927,7 +928,8 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             return done(Kind::Blocked, format!("{prefix} {why} BLOCKED"), false);
         }
     }
-    let needs_receipt = rules.receipt && !opts.tool_made;
+    let needs_receipt =
+        rules.receipt && !opts.tool_made && f.tier != Some(LandingTier::RecordedBump);
     let hosted_advisory = rules.hosted_advisory_after_builds();
     let threads = need!(f.threads, Need::Unresolved);
     let unresolved = threads.other + threads.bot_at(head);
@@ -1642,6 +1644,13 @@ const RECEIPT_WINDOW: usize = 1000;
 /// The review receipts for `repo` #`pr` among the controller's notes on the hub (HGL_NOTES
 /// keeps 14 days): `receipt` notes whose body holds PROTO-19 JSON for this pull request.
 pub async fn receipts(bus: &Bus, s: &Settings, repo: &str, pr: u64) -> Result<Vec<SeenReceipt>> {
+    let mut out = all_receipts(bus, s).await?;
+    out.retain(|r| r.receipt.repo == repo && r.receipt.pr == pr);
+    Ok(out)
+}
+
+/// The review receipts of every pull request, as [`receipts`] reads them.
+pub(crate) async fn all_receipts(bus: &Bus, s: &Settings) -> Result<Vec<SeenReceipt>> {
     let hosts = bus.hosts().await?;
     let mut out = Vec::new();
     let mut from = 1;
@@ -1660,8 +1669,6 @@ pub async fn receipts(bus: &Bus, s: &Settings, repo: &str, pr: u64) -> Result<Ve
             let receipt =
                 state::bound_receipt(&s.owner, &sn.note, sn.note.recipient == s.controller);
             if let Some(r) = receipt
-                && r.repo == repo
-                && r.pr == pr
                 && state::reviewer_family_matches(&hosts, &r) != Some(false)
             {
                 let seen = SeenReceipt {
@@ -1746,9 +1753,11 @@ async fn fill<G: Gh>(
             }
             let mut out = Vec::new();
             for name in &rules.verdicts {
-                let st =
-                    crate::builds::verdict_state_with(bus, requests, repo, n, name, &head, base)
-                        .await?;
+                // Keep the two-bucket verdict read off the merge train's call stack.
+                let st = Box::pin(crate::builds::verdict_state_with(
+                    bus, requests, repo, n, name, &head, base,
+                ))
+                .await?;
                 out.push((name.clone(), st));
             }
             f.verdicts = Some(out);

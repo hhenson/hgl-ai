@@ -1,7 +1,7 @@
 use super::*;
 
 /// The observed generation of a lease. Recovery can only delete that revision.
-pub struct LockSnapshot(Lease);
+pub struct LockSnapshot(pub(crate) Lease);
 
 impl LockSnapshot {
     pub fn holder(&self) -> &str {
@@ -21,6 +21,7 @@ impl Bus {
     pub async fn lock_acquire(&self, name: &str, holder: &str) -> Result<Lease> {
         check_kv_key(name)?;
         let store = self.store(&self.locks, KV_LOCKS).await?;
+        Box::pin(self.check_reservation(name)).await?;
         let record = LockRecord {
             holder: holder.to_string(),
             acquired_at: utc_now_stamp(),
@@ -31,15 +32,18 @@ impl Bus {
             .into();
         let identity = stream_identity(store, &self.url).await?;
         match store.create(name, value.clone()).await {
-            Ok(revision) => Ok(Lease {
-                store: store.clone(),
-                url: self.url.clone(),
-                name: name.to_string(),
-                record,
-                value,
-                revision,
-                identity: same_identity(store, &self.url, name, identity).await?,
-            }),
+            Ok(revision) => {
+                Box::pin(self.admit_lease(Lease {
+                    store: store.clone(),
+                    url: self.url.clone(),
+                    name: name.to_string(),
+                    record,
+                    value,
+                    revision,
+                    identity: same_identity(store, &self.url, name, identity).await?,
+                }))
+                .await
+            }
             Err(e) if e.kind() == kv::CreateErrorKind::AlreadyExists => {
                 let held = live_entry(store, name)
                     .await?
@@ -79,6 +83,7 @@ impl Bus {
         if held.as_ref().map(|r| r.holder.as_str()) != Some(stale) {
             return Err(held_by(&held));
         }
+        Box::pin(self.check_reservation(name)).await?;
         let record = LockRecord {
             holder: holder.to_string(),
             acquired_at: utc_now_stamp(),
@@ -89,15 +94,18 @@ impl Bus {
             .into();
         let identity = stream_identity(store, &self.url).await?;
         match store.update(name, value.clone(), entry.revision).await {
-            Ok(revision) => Ok(Lease {
-                store: store.clone(),
-                url: self.url.clone(),
-                name: name.to_string(),
-                record,
-                value,
-                revision,
-                identity: same_identity(store, &self.url, name, identity).await?,
-            }),
+            Ok(revision) => {
+                Box::pin(self.admit_lease(Lease {
+                    store: store.clone(),
+                    url: self.url.clone(),
+                    name: name.to_string(),
+                    record,
+                    value,
+                    revision,
+                    identity: same_identity(store, &self.url, name, identity).await?,
+                }))
+                .await
+            }
             Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {
                 let now = live_entry(store, name)
                     .await?
@@ -106,6 +114,14 @@ impl Bus {
             }
             Err(e) => Err(nats(&format!("taking over lease {name}"), e)),
         }
+    }
+
+    async fn admit_lease(&self, lease: Lease) -> Result<Lease> {
+        if let Err(e) = self.check_reservation(lease.name()).await {
+            lease.release().await?;
+            return Err(e);
+        }
+        Ok(lease)
     }
 
     /// The identity of `HGL_LOCKS` now: the creation time of its stream (nanoseconds),

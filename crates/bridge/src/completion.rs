@@ -145,6 +145,14 @@ impl<B: BusApi> Bridge<B> {
         let mode = self.bus.state_get("mode").await.ok().flatten();
         // The signal writer and this dispatch commit share the watch lock. A
         // handover during the lookups above leaves the entire group queued.
+        if self.cfg.power.can_sleep
+            && !self
+                .power_event(hgl_ai_bus::power::PowerEvent::Heartbeat)
+                .await
+                .is_ok_and(|p| p.awake())
+        {
+            return None;
+        }
         let state = control.borrow();
         let lost = seat.lost.borrow();
         if *state != RunState::Serving || *lost {

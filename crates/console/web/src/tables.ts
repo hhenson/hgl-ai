@@ -3,14 +3,14 @@
 // and a stable id from the value otherwise (`alpha#12` in `prs`).
 
 import type { Row } from "./diff";
-import { age, parseBacklog, parseLanded, parsePrs, parseTrees, span, stage, stampMs } from "./parse";
+import { age, parseBacklog, parseLanded, parsePipeline, parsePrs, parseTrees, type PipelineBuild, span, stage, stampMs } from "./parse";
 
 /** Not `HGL_TREES`: its records hold paths; the trees come in `HGL_STATE/tasks`. */
 export const BUCKETS = ["HGL_HOSTS", "HGL_STATE", "HGL_METRICS", "HGL_BUILD", "HGL_USAGE"] as const;
 export type Bucket = (typeof BUCKETS)[number];
 /** The `HGL_STATE` keys the page reads, each watched on its own: the hub's `viewer` user
  *  may read no other (`VIEWER_STATE_KEYS` in crates/proto). */
-export const STATE_KEYS = ["prs", "backlog", "landed.log", "tasks", "mode", "hold"] as const;
+export const STATE_KEYS = ["prs", "backlog", "landed.log", "tasks", "mode", "hold", "power"] as const;
 /** What one watch covers: a whole bucket, or one key of it. */
 export interface Source {
   bucket: Bucket;
@@ -47,6 +47,8 @@ export interface TableDef {
   caption: string;
   empty: string;
   sort?: [string, "asc" | "desc"];
+  /** Sorts the rows `sort` leaves equal. */
+  sortNext?: [string, "asc" | "desc"];
   columns: Column[];
   /** Fields shown only in the detail of a selected row. */
   detail?: Column[];
@@ -73,10 +75,10 @@ const c = (field: string, header: string, kind: Kind = "text", more: Partial<Col
 
 export const HOSTS: TableDef = {
   id: "hosts",
-  caption: "Live bridges and their seats (heartbeats lapse after two minutes)",
+  caption: "Bridges and their seats",
   empty: "No live host.",
   columns: [
-    c("seat", "Seat"),
+    c("seat", "Seat"), c("power", "Power"),
     c("doing", "Doing now", "long", { href: "doing_url", tip: "Idle, or the task of the turn the seat runs now" }),
     c("since", "Turn started", "stamp"),
     c("role", "Role"), c("host", "Host"), c("bridge", "Bridge PID", "num"), c("handover", "Handover"),
@@ -150,9 +152,32 @@ export const BURNDOWN: TableDef = {
     c("closed", "Closed", "num"), c("net", "Net", "num"),
   ],
 };
+export const SCHEDULED: TableDef = {
+  id: "scheduled",
+  caption: "Scheduled to land: the train's cars, then the others of the preferred order; select a row for the gate's line",
+  empty: "Nothing scheduled to land.",
+  sort: ["repo", "asc"],
+  sortNext: ["position", "asc"],
+  columns: [
+    c("repo", "Repository"),
+    c("position", "Order", "rank"),
+    c("pr", "Pull request", "text", { href: "pr_url" }),
+    c("place", "Train"),
+    c("tier", "Tier", "num"),
+    c("author", "Author"),
+    c("state", "State"),
+    c("why", "Why", "long"),
+    c("receipt", "Receipt"),
+    c("builds", "Local builds", "long"),
+    c("bot", "Review bot", "text", { tip: "Advisory: only its open P0 and P1 threads block, until resolved" }),
+    c("since", "In state since", "stamp"),
+    c("ready", "Ready since", "stamp"),
+  ],
+  detail: [c("head", "Head", "code"), c("base", "Built on", "code"), c("jobs", "Build jobs", "code"), c("gate", "Gate line", "code")],
+};
 export const LANDINGS: TableDef = {
   id: "landings",
-  caption: "The newest landings first; select a row for its merge commit",
+  caption: "Landed: the newest first; select a row for its merge commit",
   empty: "Nothing landed yet.",
   sort: ["when", "desc"],
   columns: [c("when", "Landed", "stamp"), c("pr", "Pull request", "text", { href: "pr_url" })],
@@ -182,7 +207,7 @@ export const BUILDERS: TableDef = {
   empty: "No live builder.",
   columns: [
     c("builder", "Builder"), c("platform", "Platform"), c("arch", "Arch"), c("executor", "Executor"),
-    c("state", "State"), c("reachable", "Reachable"), c("busy", "Busy", "num"), c("slots", "Slots", "num"),
+    c("power", "Power"), c("state", "State"), c("reachable", "Reachable"), c("busy", "Busy", "num"), c("slots", "Slots", "num"),
     c("free_gb", "Free disk (GB)", "num"), c("toolchains", "Toolchains", "long"), c("updated", "Updated", "stamp"),
   ],
 };
@@ -207,7 +232,7 @@ export const TABS: Tab[] = [
   { id: "backlog", label: "Backlog", tables: [LABELS, BURNDOWN], chart: "backlog" },
   { id: "conversations", label: "Conversations", tables: [] },
   { id: "reports", label: "Status reports", tables: [] },
-  { id: "landings", label: "Landings", tables: [LANDINGS] },
+  { id: "landings", label: "Landings", tables: [SCHEDULED, LANDINGS] },
   { id: "fleet", label: "Fleet", tables: [FLEET] },
   { id: "builds", label: "Builds", tables: [RUNS, BUILDERS] },
   { id: "usage", label: "Usage", tables: [USAGE], chart: "usage" },
@@ -344,6 +369,15 @@ function sortedKeys(m: Map<string, string>): string[] {
   return [...m.keys()].sort();
 }
 
+/** A build's run record says where its job is now, before the coordinator reads again. */
+function liveBuild(b: PipelineBuild, head: string, runs: Map<string, string>): PipelineBuild {
+  if (!b.job || (b.state !== "queued" && b.state !== "building")) return b;
+  const run = json(runs.get(`run.${b.job}`) ?? "");
+  if (run?.head !== head) return b;
+  const state = ({ queued: "queued", running: "building", pass: "pass", fail: "fail", "not-run": "not run", stopped: "not run" } as Record<string, string>)[run.status];
+  return state ? { ...b, state } : b;
+}
+
 /** Every table's rows, in display order. */
 export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const out: Record<string, Row[]> = {};
@@ -355,12 +389,34 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const seatRows = new Map<string, { revision?: number; written: number; row: Row; turn: Json }>();
   out.hosts = [];
   out.builders = [];
+  const records = new Map<string, Json>();
+  const sleepingBuilders = new Set<string>();
   for (const key of sortedKeys(raw.HGL_HOSTS)) {
     const at = ctx.hostsAt?.get(key);
     if (at !== undefined && ctx.now - at > ctx.hostsTtlMs) continue;
     const v = json(raw.HGL_HOSTS.get(key)!);
-    if (!v) continue;
+    if (v) records.set(key, v);
+  }
+  const durable = json(state("power"));
+  if (Array.isArray(durable)) {
+    for (const member of durable) {
+      const h = member?.bridge;
+      if (h) {
+        const peers = h.main_node && !h.bridge ? [...records].filter(([, other]) => other.host === h.host) : [];
+        if (peers.length) {
+          for (const [key, other] of peers) records.set(key, { ...other, main_node: true, portable: other.portable || h.portable });
+        } else {
+          records.set(h.bridge ? `bridge.${h.host}.${h.bridge.id}` : h.host, h);
+        }
+      }
+      if (member?.builder) records.set(`builder.${member.builder.label}`, member.builder);
+    }
+  }
+  for (const [key, v] of records) {
+    const at = ctx.hostsAt?.get(key);
+    const power = v.power?.state ?? "awake";
     if (key.startsWith("builder.")) {
+      if (power !== "awake") sleepingBuilders.add(v.label);
       const tools = Object.entries((v.toolchains ?? {}) as Record<string, string>).map(([k, t]) => `${k} ${t}`);
       out.builders.push({
         id: key,
@@ -368,7 +424,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
         platform: v.platform,
         arch: v.arch,
         executor: v.proxy ? `${v.executor} via ${v.proxy}` : v.executor,
-        state: v.state,
+        state: v.state, power,
         reachable: v.reachable ? "yes" : v.reason ? `no: ${v.reason}` : "no",
         busy: v.busy,
         slots: v.slots,
@@ -381,7 +437,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     const seats = (v.seats ?? []) as Json[];
     const bridge = v.bridge as Json | undefined;
     const host = {
-      host: v.host, bridge: bridge?.pid ?? null, memcap_gb: v.memcap_gb, free_gb: v.work_root_free_gb,
+      power: v.main_node ? (v.can_sleep ? "invalid: main node claims sleep capability" : v.portable ? "main node (laptop: must stay awake)" : "main node") : power, host: v.host, bridge: bridge?.pid ?? null, memcap_gb: v.memcap_gb, free_gb: v.work_root_free_gb,
       handover: bridge?.upgrading ? `Upgrading: ${seats.filter((s) => s.turn).length} turns left` : null,
     };
     const none = { seat: null, doing: null, doing_url: null, since: null, role: null, runtime: null, model: null, effort: null };
@@ -407,7 +463,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
         id,
         ...host,
         seat: s.seat,
-        doing,
+        doing: t && power !== "awake" ? `paused: ${doing}` : doing,
         doing_url: url,
         since: t ? opt(t.started_at) : null,
         role: s.role,
@@ -419,7 +475,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   }
   for (const [id, seat] of seatRows) {
     out.hosts.push(seat.row);
-    if (seat.turn) turns.set(id, seat.turn);
+    if (seat.turn) turns.set(id, { ...seat.turn, power: seat.row.power === "sleeping" || seat.row.power === "presumed-asleep" ? seat.row.power : "awake" });
   }
 
   out.tasks = [];
@@ -439,7 +495,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       seat: t.seat,
       work: t.review ? "review" : "implement",
       stage: stage(l, !!t.review),
-      turn: here ? "running" : "idle",
+      turn: here ? (turn.power === "awake" ? "running" : "paused") : "idle",
       turn_since: here ? opt(turn.started_at) : null,
       last: l ? `${l.kind}, ${l.sender} to ${l.recipient}` : null,
       last_at: l ? l.at : null,
@@ -511,6 +567,32 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     }
   }
 
+  out.scheduled = parsePipeline(state("prs")).rows.map((p) => {
+    const builds = p.builds.map((b) => liveBuild(b, p.head, raw.HGL_BUILD));
+    const shown = builds.map((b) => `${b.platform}: ${b.state}${b.builder && b.state !== "pass" ? ` on ${b.builder}` : ""}`);
+    return {
+      id: `${p.repo}#${p.pr}`,
+      repo: p.repo,
+      position: p.position,
+      place: p.car ? "in train" : "waiting",
+      pr: `${p.repo} #${p.pr}`,
+      pr_url: gh.pull(p.repo, p.pr),
+      tier: p.tier,
+      author: p.author,
+      state: p.state,
+      why: p.why,
+      receipt: p.receipt ?? "none at this head",
+      builds: shown.join("; ") || null,
+      bot: p.bot === null ? null : BOT[p.bot] ?? p.bot,
+      since: p.since,
+      ready: p.ready,
+      head: p.head,
+      base: p.base,
+      jobs: builds.flatMap((b) => (b.job ? [`${b.platform} ${b.job}`] : [])).join(", ") || null,
+      gate: p.gate,
+    };
+  });
+
   const seen = new Map<string, number>();
   const landed = parseLanded(state("landed.log"), ctx.githubRepos ?? []);
   out.landings = landed
@@ -554,7 +636,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       head: (s.head ?? "").slice(0, 8),
       host: s.host,
       platform: s.platform,
-      status: s.status,
+      status: ["running", "queued"].includes(s.status) && sleepingBuilders.has(s.host) ? "paused" : s.status,
       started: opt(s.started_at),
       wall_s: Math.floor((s.wall_ms ?? 0) / 1000),
       errors: s.errors_total ?? 0,
@@ -624,7 +706,13 @@ export function notes(raw: Raw, now: number): Record<string, TabNote> {
     "The order the coordinator hands work out (docs/work.md WORK-1, WORK-3): issues labelled codex-priority, " +
     `then those labelled codex; within each${first || ", every repository alike"}; then oldest first. `;
   const backlogRead = stampMs(backlog.read);
+  const pipeline = stampMs(parsePipeline(raw.HGL_STATE.get("prs") ?? "").read);
   return {
+    landings: {
+      prefix: "Scheduled to land, as the coordinator last saw it. ",
+      readAt: pipeline,
+      suffix: pipeline !== null && now - pipeline > PRS_STALE_MS ? " Stale: the coordinator reads every 5 minutes." : "",
+    },
     prs: { prefix: "", readAt: at, suffix: stale },
     queue: { prefix: order, readAt: backlogRead, suffix: "" },
     backlog: { prefix: "", readAt: backlogRead, suffix: "" },

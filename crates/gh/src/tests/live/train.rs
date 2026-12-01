@@ -124,6 +124,7 @@ async fn train_step_admits_listed_ready_before_unlisted_and_skips_nonready() {
 
 pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
     let builder = BuilderRecord {
+        power: Default::default(),
         label: "parked".into(),
         inbox: builder_inbox("parked").unwrap(),
         platform: Platform::current().unwrap(),

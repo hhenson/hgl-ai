@@ -66,6 +66,16 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "cap-stopper-integration"
+run = "cargo test -p hgl-ai-cap --locked --features integration-tests --test cap stopper_ends_the_tree -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
 name = "build-signal-integration"
 run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli -- --exact turn_sigint_then_term_stops_a_local_build hgl_recipe_selects_crate_changes_and_skips_docs"
 platforms = ["linux", "macos"]
@@ -91,6 +101,44 @@ name = "hub-health-integration"
 run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib hub::live::health_with_rendered_conf -- --exact"
 platforms = ["linux", "macos"]
 paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "build-handoff-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli handoff::"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/build/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "gh-gate-integration"
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib live_tests::gate::gate_builds_write_verdicts_and_a_moved_main_is_built_again -- --exact"
+platforms = ["linux", "macos"]
+# The test harness and its workspace dependencies.
+paths = [
+    "crates/bridge/**",
+    "crates/build/**",
+    "crates/bus/**",
+    "crates/cap/**",
+    "crates/config/**",
+    "crates/gh/**",
+    "crates/install/**",
+    "crates/owner/**",
+    "crates/proto/**",
+    "crates/tree/**",
+    "crates/usage/**",
+    "Cargo.toml",
+    "Cargo.lock",
+    "ci/test-workspace.py",
+    "recipes/hgl-ai.toml",
+    ".github/workflows/ci.yml",
+]
 memcap_gb = 64
 time = "10m"
 parser = "lines"
