@@ -13,6 +13,165 @@ pub enum Prediction {
     Conflict,
 }
 
+/// A departed car's unlanded predecessors must not be in a new candidate's history.
+pub(crate) async fn readmission_safe(
+    url: &str,
+    head: &str,
+    main: &str,
+    left: &[super::Left],
+    pr: u64,
+    token: Option<&str>,
+) -> Result<bool> {
+    Ok(readmission_block(url, head, main, left, pr, token)
+        .await?
+        .is_none())
+}
+
+pub(crate) async fn readmission_block(
+    url: &str,
+    head: &str,
+    main: &str,
+    left: &[super::Left],
+    pr: u64,
+    token: Option<&str>,
+) -> Result<Option<String>> {
+    let mut barriers = Vec::new();
+    let mut legacy = Vec::new();
+    for departure in left.iter().filter(|entry| entry.pr == pr) {
+        if let Some(original) = &departure.restore_head {
+            legacy.push(original.clone());
+        }
+        let Some(contaminated) = departure.contaminated_head.as_deref() else {
+            if !departure.contaminated_ahead.is_empty() {
+                return Err(Error::Invalid("missing stored train head".into()));
+            }
+            continue;
+        };
+        hgl_ai_proto::check_head(contaminated)
+            .map_err(|_| Error::Invalid("invalid stored train head".into()))?;
+        if departure.contaminated_ahead.is_empty() {
+            barriers.push(contaminated.to_string());
+        } else {
+            barriers.extend(departure.contaminated_ahead.iter().cloned());
+        }
+    }
+    if barriers.is_empty() && legacy.is_empty() {
+        return Ok(None);
+    }
+    barriers.sort();
+    barriers.dedup();
+    legacy.sort();
+    legacy.dedup();
+    for sha in barriers
+        .iter()
+        .chain(&legacy)
+        .map(String::as_str)
+        .chain([head, main])
+    {
+        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    }
+    let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
+    let path = dir.path();
+    success(
+        path,
+        &[
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            "--object-format=sha1",
+        ],
+        None,
+    )
+    .await?;
+    let args = [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-auto-gc",
+        "--",
+        url,
+        head,
+        main,
+    ];
+    success_authenticated(path, &args, None, token).await?;
+    for barrier in &barriers {
+        if !has_commit(path, barrier).await? {
+            continue;
+        }
+        let in_main = run(path, &["merge-base", "--is-ancestor", barrier, main], None).await?;
+        match in_main.status.code() {
+            Some(0) => continue,
+            Some(1) => {}
+            _ => return Err(Error::Invalid("git merge-base failed".into())),
+        }
+        let in_head = run(path, &["merge-base", "--is-ancestor", barrier, head], None).await?;
+        match in_head.status.code() {
+            Some(0) => return Ok(Some(barrier.clone())),
+            Some(1) => {}
+            _ => return Err(Error::Invalid("git merge-base failed".into())),
+        }
+    }
+    // Older snapshots saved only the original head. Permit forward work or a
+    // rebase onto main, but reject merges from anything outside that baseline.
+    for original in &legacy {
+        let original_exists = has_commit(path, original).await?;
+        if !(original_exists && is_ancestor(path, original, head).await?)
+            && !is_ancestor(path, main, head).await?
+        {
+            return Ok(Some(original.clone()));
+        }
+        let mut args = vec!["rev-list", "--parents", head, "--not", main];
+        if original_exists {
+            args.push(original);
+        }
+        let history = run(path, &args, None).await?;
+        if !history.status.success() {
+            return Err(Error::Invalid("git history check failed".into()));
+        }
+        let history = String::from_utf8(history.stdout)
+            .map_err(|_| Error::Invalid("invalid Git history".into()))?;
+        for line in history.lines() {
+            for parent in line.split_whitespace().skip(2) {
+                hgl_ai_proto::check_head(parent)
+                    .map_err(|_| Error::Invalid("invalid Git history".into()))?;
+                if !is_ancestor(path, parent, main).await?
+                    && !(original_exists && is_ancestor(path, parent, original).await?)
+                {
+                    return Ok(Some(parent.to_string()));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn has_commit(path: &Path, sha: &str) -> Result<bool> {
+    let commit = format!("{sha}^{{commit}}");
+    match run(path, &["cat-file", "-e", &commit], None)
+        .await?
+        .status
+        .code()
+    {
+        Some(0) => Ok(true),
+        Some(1 | 128) => Ok(false),
+        _ => Err(Error::Invalid("git cat-file failed".into())),
+    }
+}
+
+async fn is_ancestor(path: &Path, ancestor: &str, head: &str) -> Result<bool> {
+    match run(path, &["merge-base", "--is-ancestor", ancestor, head], None)
+        .await?
+        .status
+        .code()
+    {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(Error::Invalid("git merge-base failed".into())),
+    }
+}
+
 /// Fetch the two exact commits into a disposable bare repository and predict their merge.
 /// Git's stderr and the remote URL are deliberately omitted from errors.
 pub async fn predict(url: &str, head: &str, ahead: &str) -> Result<Prediction> {

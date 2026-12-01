@@ -2310,21 +2310,59 @@ async fn merge_step<G: Gh>(
     }
     // The intent first, fenced: no request when it cannot be written.
     change(&begun.change).await?;
+    if opts.by == Lander::Coordinator {
+        let checked = crate::guard::Checked::new(gh, g);
+        let safe = async {
+            if main_head(&checked, s, repo).await? != main {
+                return Ok(false);
+            }
+            let eligible =
+                crate::tier::auto_land_block(&checked, s, repo, number, head, bus, opts.closes)
+                    .await?
+                    .is_none();
+            Ok::<_, Error>(eligible && main_head(&checked, s, repo).await? == main)
+        }
+        .await;
+        if !matches!(safe, Ok(true)) {
+            if begun.fresh {
+                change(&Change::Delete).await?;
+            }
+            if let Err(e) = safe
+                && crate::guard::not_github(&e)
+            {
+                return Err(e);
+            }
+            return Ok(Outcome::new(
+                Kind::Wait,
+                "automatic landing labels or target changed WAIT".into(),
+                true,
+                head,
+            ));
+        }
+    }
     let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
     let target = exec::MergeRequest::new(&s.full(repo), number, head)?;
-    let (submission, approval_id) =
-        match merge::approved_request(gh, &target, main, bus, lock).await {
-            Ok(a) => a,
-            // Stopped before it was sent: a fresh intent has no request in, and goes; one found
-            // there is kept as it was.
-            Err(Error::Held { until, .. }) => {
-                if begun.fresh {
-                    change(&Change::Delete).await?;
-                }
-                return held(&until);
+    let (submission, approval_id) = match merge::approved_request(
+        gh,
+        &target,
+        main,
+        bus,
+        lock,
+        (opts.by == Lander::Coordinator).then_some((s, repo, opts.closes)),
+    )
+    .await
+    {
+        Ok(a) => a,
+        // Stopped before it was sent: a fresh intent has no request in, and goes; one found
+        // there is kept as it was.
+        Err(Error::Held { until, .. }) => {
+            if begun.fresh {
+                change(&Change::Delete).await?;
             }
-            Err(e) => return Err(e),
-        };
+            return held(&until);
+        }
+        Err(e) => return Err(e),
+    };
     let merge::Submission { asked, mut failure } = submission;
     let first = match &asked {
         merge::Asked::Done(m) => m.clone(),
