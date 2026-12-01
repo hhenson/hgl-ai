@@ -223,6 +223,35 @@ async fn the_same_tree_after_a_landing_ahead_reuses_the_verdict() {
         .await
         .unwrap()
     };
+    // r13 on #632: a pass whose build was handed to another builder is displaced; it
+    // authorises no same-tree landing, as it decides no exact key.
+    let id = VerdictValue::parse(&built).unwrap().id.unwrap();
+    let moved = hgl_ai_build::request::BuildMove {
+        through: u64::MAX - 1,
+        job: BuildJob {
+            v: hgl_ai_proto::build::BUILD_VERSION,
+            id: id.clone(),
+            repo: "demo".into(),
+            head: car.clone(),
+            base: Some(ahead.clone()),
+            issue: 7,
+            steps: None,
+            recipe_rev: None,
+            keep_going: false,
+            verdict: Some(name.into()),
+            reply_to: hgl_ai_proto::build::reply_seat(&id).unwrap(),
+            notify: None,
+            requester: "controller".into(),
+        },
+        to: Some("elsewhere".into()),
+        from: Some("lab1".into()),
+    };
+    let move_key = hgl_ai_build::request::move_key(&id);
+    b.state_put(&move_key, &serde_json::to_string(&moved).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(state(None, &m2).await, VerdictState::Missing(None));
+    b.state_del(&move_key).await.unwrap();
     let fresh = controller_builds();
     let asked = b.state_keys("gate.build.").await.unwrap();
     assert_eq!(

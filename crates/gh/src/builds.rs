@@ -291,7 +291,8 @@ impl LandingTrees {
 /// hgl-ai#600: a `pass` this pull request's builder wrote under the current recipe for a
 /// build whose merged tree is the tree `w.head` on `w.main` would land: the same content
 /// built the same way, whatever head and `main` it was asked for. Each candidate must sit
-/// in its own (head, `main`, recipe) key. A `fail` of that tree under the recipe refuses
+/// in its own (head, `main`, recipe) key and be its build's current writer's, as the
+/// exact key reads it ([`hgl_ai_build::store::effective_verdict`]). A `fail` of that tree under the recipe refuses
 /// reuse, so the gate builds again as it would without this. Git is read only when a
 /// candidate exists.
 async fn same_tree(bus: &Bus, trees: &LandingTrees, w: &Want<'_>) -> Result<Option<VerdictState>> {
@@ -306,7 +307,11 @@ async fn same_tree(bus: &Bus, trees: &LandingTrees, w: &Want<'_>) -> Result<Opti
             continue;
         };
         let raw = e.value.trim().to_string();
-        let Some(v) = VerdictValue::parse(&raw) else {
+        // A displaced builder's value judges nothing (it reads as `running`, no tree).
+        let Some(v) = Box::pin(hgl_ai_build::store::effective_verdict(bus, &raw))
+            .await
+            .map_err(store_err)?
+        else {
             continue;
         };
         if v.judged()
