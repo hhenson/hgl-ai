@@ -482,11 +482,13 @@ author. One model with `shadow = false` can send active judgement findings.
 Multiple models or `shadow = true` record results asynchronously. The standalone
 judgement command only records results. A dry run lists bindings and applicable rules.
 
-`[precheck] bot_wait` defaults to `30m` from the Ready note's timestamp. At the
-deadline or a quota limit, routing proceeds and the review note identifies the
-missing round. An unavailable active judgement run is named in the review note. The two-sendback cap still allows time for both checks. If a
+The coordinator routes open bot threads at the Ready head to the reviewer.
+Advisory bot findings do not consume pre-check sendback slots. The legacy
+`[precheck] bot_wait` setting and mechanical rule PC-6 no longer affect
+routing. An unavailable active judgement run is named in the review note. If a
 posted sendback names an obsolete main when delivery resumes, the coordinator
-forwards the current Ready to the controller. A pre-check is independent of review tier and landing receipts.
+forwards the current Ready to the controller. A pre-check is independent of
+review tier and landing receipts.
 
 Judgement runs use the current `main` base and full PR head, a Ready from a
 configured note author, and the active and trial judgement rules at one hub

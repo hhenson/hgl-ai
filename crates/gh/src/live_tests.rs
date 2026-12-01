@@ -623,8 +623,7 @@ impl Racing {
     }
 }
 
-/// A fresh `prs` table whose row for the wrapper's pull request `n` says the review bot is
-/// at its usage limit: the gate's table check would stop a landing there (BOTLIMIT).
+/// A fresh `prs` table whose row for the wrapper's pull request `n` reports a bot limit.
 async fn bot_limit_row(b: &Bus, n: u64) {
     let text = format!(
         "# read {}\nhgl-project\t{n}\t{}\topen\tlimit\t0\tpass\t{}\n",

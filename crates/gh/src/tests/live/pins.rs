@@ -198,7 +198,7 @@ async fn a_pin_landing_cut_off_after_its_merge_is_finished_by_the_retry() {
 
 /// hgl-ai#133: two syncs pick the same unfinished pin landing, and the other finishes it
 /// first. This one finds it landed: done, not `NotLanded`, and the plan is still read. It
-/// finds that before the gate, whose table says BOTLIMIT for the pull request (r6).
+/// finds that before the gate, whose table reports a bot limit for the pull request (r6).
 /// A dry run reads the hub too: it names an unfinished pin landing, rather than say the
 /// pins are current.
 #[tokio::test]
@@ -254,7 +254,7 @@ async fn a_pin_landing_finished_by_another_sync_is_done() {
 
 /// r6 on #133: a sync finds an open pin pull request, and another sync lands it while this
 /// one waits for the lock. This one finds it landed in `landed.log` before the gate (whose
-/// table says BOTLIMIT): done, not `NotLanded` with "already MERGED".
+/// table reports a bot limit): done, not `NotLanded` with "already MERGED".
 #[tokio::test]
 async fn an_open_pin_pull_request_landed_by_another_sync_is_done() {
     let Some(h) = hub() else { return };
