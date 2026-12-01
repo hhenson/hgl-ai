@@ -1372,7 +1372,42 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
         return Ok(false);
     }
     Ok(
-        carry::from_remote(&s.receipt_carry_url, head, ahead, &verdicts)
+        carry::from_remote(&s.receipt_carry_url, head, &[ahead], &verdicts)
+            .await
+            .map_err(Error::Invalid)?
+            .is_some(),
+    )
+}
+
+/// Whether a review of `from` still reaches `head`: each first-parent step back to `from`
+/// is a merge that carries (ROLE-11) of a commit reachable from one of `bases`, and no
+/// commit after `from` has findings. It does not judge the receipt at `from`, and the
+/// landing gate stays authoritative.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn review_carries_to(
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    authors: Vec<Family>,
+    from: &str,
+    head: &str,
+    bases: &[&str],
+) -> Result<bool> {
+    let facts = Facts {
+        authors: Some(Ok(authors)),
+        receipts: Some(Ok(receipts(bus, s, repo, number).await?)),
+        ..Facts::default()
+    };
+    let mut verdicts = carry_verdicts(&facts);
+    if verdicts.get(head) == Some(&Verdict::Findings) {
+        return Ok(false);
+    }
+    // Walk past clean commits between the two; stop at findings, and succeed at `from`.
+    verdicts.retain(|_, verdict| *verdict == Verdict::Findings);
+    verdicts.insert(from, Verdict::Clean);
+    Ok(
+        carry::from_remote(&s.receipt_carry_url, head, bases, &verdicts)
             .await
             .map_err(Error::Invalid)?
             .is_some(),
@@ -1846,7 +1881,7 @@ async fn fill<G: Gh>(
                 .as_deref()
                 .ok_or_else(|| resp("receipt carry", "no main"))?;
             let from = if repo == RECEIPT_CARRY_REPO {
-                carry::from_remote(&s.receipt_carry_url, &head, main, &carry_verdicts(f)).await
+                carry::from_remote(&s.receipt_carry_url, &head, &[main], &carry_verdicts(f)).await
             } else {
                 let parent = f
                     .parents

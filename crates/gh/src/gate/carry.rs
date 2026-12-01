@@ -9,13 +9,15 @@ use hgl_ai_proto::Verdict;
 
 type Proof<T> = Result<T, String>;
 
+/// A merged commit counts when it is reachable from one of `bases`: `main`, and for a
+/// receipt waiting on a train, the car ahead.
 pub(super) async fn from_remote(
     url: &str,
     head: &str,
-    main: &str,
+    bases: &[&str],
     verdicts: &BTreeMap<&str, Verdict>,
 ) -> Proof<Option<Vec<String>>> {
-    for sha in [head, main] {
+    for sha in std::iter::once(&head).chain(bases) {
         hgl_ai_proto::check_head(sha).map_err(|e| e.to_string())?;
     }
     // Use a disposable bare repository so neither a seat's checkout nor its refs are needed.
@@ -32,27 +34,26 @@ pub(super) async fn from_remote(
         ],
     )
     .await?;
-    success(
-        git,
-        &[
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--no-auto-gc",
-            "--",
-            url,
-            head,
-            main,
-        ],
-    )
-    .await?;
+    let mut fetch = vec![
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-auto-gc",
+        "--",
+        url,
+        head,
+    ];
+    fetch.extend_from_slice(bases);
+    success(git, &fetch).await?;
 
     // ROLE-11 (HPH 2026-11-29, hgl-ai#231): a merge carries when what it merged is
     // reachable from `main`: a commit of `main`, or the head of a train car ahead once that
     // car has landed (the second parent of `main`'s merge of it).
-    let main_history = success(git, &["rev-list", main]).await?;
-    let main_history: BTreeSet<_> = main_history.lines().collect();
+    let mut rev_list = vec!["rev-list"];
+    rev_list.extend_from_slice(bases);
+    let base_history = success(git, &rev_list).await?;
+    let base_history: BTreeSet<_> = base_history.lines().collect();
     let mut commit = head.to_string();
     let mut ancestors = Vec::new();
     loop {
@@ -65,7 +66,7 @@ pub(super) async fn from_remote(
         let [tree, parent, merged] = fields.as_slice() else {
             return Ok(None);
         };
-        if !main_history.contains(merged) {
+        if !base_history.contains(merged) {
             return Ok(None);
         }
         // Inspect both the conflict paths and the difference from Git's automatic tree.
@@ -256,7 +257,7 @@ mod tests {
             from_remote(
                 self.0.path().to_str().unwrap(),
                 &self.git(&["rev-parse", "HEAD"]),
-                &self.git(&["rev-parse", "main"]),
+                &[&self.git(&["rev-parse", "main"])],
                 &candidates
                     .iter()
                     .map(|&head| (head, Verdict::Clean))
