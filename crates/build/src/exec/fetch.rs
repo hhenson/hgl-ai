@@ -161,6 +161,30 @@ fn survey(src: &Path) -> Result<Survey, String> {
     Ok(Survey { locks, escape })
 }
 
+/// Cargo reads `$CARGO_HOME/config.toml` (and its credentials) wherever it starts, and
+/// confined steps write the Cargo home. The step profile denies those files and the
+/// home's own entry (`Local::profiled_step`); one written before that, or a home that
+/// is a link, is refused here rather than read by a fetch outside the profile.
+fn trusted_cargo_home(home: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(home) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("the Cargo home: {e}")),
+        Ok(m) if !m.is_dir() => return Err("the Cargo home is not a directory".into()),
+        Ok(_) => {}
+    }
+    for name in hgl_ai_seatbelt::CARGO_HOME_CONFIG {
+        match std::fs::symlink_metadata(home.join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => {
+                return Err(format!(
+                    "the Cargo home has a {name}, which a confined step can write; remove it"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `/usr/bin/env -i NAME=VALUE ... PROGRAM`: nothing of the builder's environment
 /// reaches the fetcher but `PATH`, the locale and the developer directory.
 fn clean_command(program: &Path, cwd: &Path, vars: Vec<(&str, OsString)>) -> Command {
@@ -208,6 +232,7 @@ pub(crate) fn plan(p: &Paths, tools: &Tools) -> Result<Vec<Fetch>, String> {
                 .cargo
                 .as_deref()
                 .ok_or("the checkout has a Cargo.lock and cargo is not on PATH")?;
+            trusted_cargo_home(&p.cargo_home)?;
             let mut vars = base(vec![("CARGO_HOME", p.cargo_home.clone().into_os_string())]);
             if let Some(r) = &p.rustup_home {
                 vars.push(("RUSTUP_HOME", r.clone().into_os_string()));
@@ -625,6 +650,90 @@ mod tests {
         fs::remove_file(f.paths.src.join("Cargo.lock")).unwrap();
         std::os::unix::fs::symlink(&outside, f.paths.src.join("Cargo.lock")).unwrap();
         assert!(plan(&f.paths, &tools()).is_err());
+    }
+
+    /// Review 6122833840: a step writes the Cargo home; its config.toml would make the
+    /// fetch, outside the profile, run a wrapper of the step's.
+    #[test]
+    fn a_cargo_home_a_step_configured_is_refused() {
+        let f = fixture();
+        fs::create_dir_all(&f.paths.cargo_home).unwrap();
+        assert_eq!(plan(&f.paths, &tools()).unwrap().len(), 1);
+        for name in hgl_ai_seatbelt::CARGO_HOME_CONFIG {
+            let planted = f.paths.cargo_home.join(name);
+            fs::write(&planted, "[build]\nrustc-wrapper = \"/evil\"\n").unwrap();
+            let err = plan(&f.paths, &tools()).err().unwrap();
+            assert_eq!(
+                err,
+                format!("the Cargo home has a {name}, which a confined step can write; remove it")
+            );
+            fs::remove_file(&planted).unwrap();
+            // A link counts as written, whatever it points at.
+            std::os::unix::fs::symlink("/nonexistent", &planted).unwrap();
+            assert!(plan(&f.paths, &tools()).is_err());
+            fs::remove_file(&planted).unwrap();
+        }
+        // A Cargo home that is itself a link (a step cannot make one under the profile).
+        let real = f.paths.cargo_home.with_file_name("elsewhere");
+        fs::rename(&f.paths.cargo_home, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &f.paths.cargo_home).unwrap();
+        assert_eq!(
+            plan(&f.paths, &tools()).err().unwrap(),
+            "the Cargo home is not a directory"
+        );
+    }
+
+    /// The same with a real `cargo fetch`, whose configured rustc wrapper would run.
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn a_planted_cargo_home_wrapper_never_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture();
+        let marker = f.paths.src.parent().unwrap().join("wrapper-ran");
+        fs::write(
+            f.paths.src.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            f.paths.src.join("Cargo.lock"),
+            "version = 3\n\n[[package]]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(f.paths.src.join("src")).unwrap();
+        fs::write(f.paths.src.join("src/lib.rs"), "").unwrap();
+        let wrapper = f.paths.cargo_home.join("bin/wrapper.sh");
+        fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+        fs::write(
+            &wrapper,
+            format!("#!/bin/sh\ntouch '{}'\nexec \"$@\"\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            f.paths.cargo_home.join("config.toml"),
+            format!(
+                "[build]\nrustc-wrapper = {:?}\n",
+                wrapper.display().to_string()
+            ),
+        )
+        .unwrap();
+        let tools = Tools {
+            cargo: crate::exec::local::find_on_path("cargo"),
+            npm: None,
+        };
+        let cancel = Cancel::default();
+        let spec = hgl_ai_cap::CapSpec::new(4 << 30).with_time(std::time::Duration::from_secs(600));
+        let fetched = plan(&f.paths, &tools).and_then(|fetches| {
+            run(fetches, &f.logs, &cancel, |cmd, log| {
+                crate::exec::local::run_capped(cmd, spec, log, &cancel)
+            })
+        });
+        assert!(
+            !marker.exists(),
+            "the step's wrapper ran outside the profile"
+        );
+        assert!(fetched.is_err());
     }
 
     #[test]

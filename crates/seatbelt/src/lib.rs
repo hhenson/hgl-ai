@@ -59,13 +59,21 @@ pub fn builder_cache(home: &Path) -> PathBuf {
     home.join(".cache/hgl-ai/seatbelt-builder")
 }
 
+/// The directory of [`fetch_stamp`]s in a cache.
+pub const FETCH_STAMPS: &str = ".hgl-ai-fetched";
+
+/// What Cargo reads from its home as configuration: the fetch, which runs outside the
+/// profile, must never find these written by a step.
+pub const CARGO_HOME_CONFIG: [&str; 4] =
+    ["config.toml", "config", "credentials.toml", "credentials"];
+
 /// Proof that the dependencies of lockfile `lock` were fetched into `cache_dir` (a
 /// Cargo home or an npm cache): `<cache_dir>/.hgl-ai-fetched/<sha256 of lock>`. The
 /// builder's fetch phase writes it after a successful fetch; `doctor` looks up main's.
 pub fn fetch_stamp(cache_dir: &Path, lock: &[u8]) -> PathBuf {
     use sha2::Digest as _;
     cache_dir
-        .join(".hgl-ai-fetched")
+        .join(FETCH_STAMPS)
         .join(hex::encode(sha2::Sha256::digest(lock)))
 }
 
@@ -470,6 +478,26 @@ impl Launch {
         Ok(path)
     }
 
+    /// Deny every write to `path` (the entry itself: no create, replace, rename or
+    /// unlink), or with `subtree` to everything below it too, inside an earlier writable
+    /// grant. Stated after every allow. `path` need not exist; its parent must.
+    pub fn deny_write(&mut self, path: &Path, subtree: bool) -> io::Result<PathBuf> {
+        let invalid = || io::Error::other("expected a Seatbelt deny path with a parent");
+        let path = path
+            .parent()
+            .ok_or_else(invalid)?
+            .canonicalize()?
+            .join(path.file_name().ok_or_else(invalid)?);
+        let name = format!("DENY{}", self.params.len());
+        self.params
+            .push((name.clone(), path.clone().into_os_string()));
+        let filter = if subtree { "subpath" } else { "literal" };
+        self.final_rules.push_str(&format!(
+            "\n(deny file-write* ({filter} (param \"{name}\")))"
+        ));
+        Ok(path)
+    }
+
     /// Read-only installed tools; do not grant the account's Cargo home (tokens).
     pub fn toolchain(&mut self, home: &Path) -> io::Result<()> {
         self.grant(&std::env::current_exe()?, false)?;
@@ -538,6 +566,45 @@ mod tests {
             root,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn write_denials_follow_every_allow_and_take_their_path_as_a_parameter() {
+        let dir = tempfile::tempdir().unwrap();
+        let cargo = dir.path().join("cargo");
+        fs::create_dir(&cargo).unwrap();
+        let mut run = fixture(dir.path(), Role::BuilderStep, Mode::MultiUser);
+        let home = run.deny_write(&cargo, false).unwrap();
+        let config = run.deny_write(&cargo.join("config.toml"), false).unwrap();
+        let stamps = run
+            .deny_write(&cargo.join(".hgl-ai-fetched"), true)
+            .unwrap();
+        assert_eq!(home, cargo.canonicalize().unwrap());
+        assert_eq!(config, home.join("config.toml"));
+        let text = format!("{}\n{}", run.profile, run.final_rules);
+        let allow = text.rfind("(allow file-read* file-write*").unwrap();
+        for (i, rule) in [
+            "(deny file-write* (literal (param \"DENY",
+            "(deny file-write* (subpath (param \"DENY",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let at = text
+                .find(rule)
+                .unwrap_or_else(|| panic!("rule {i}: {text}"));
+            assert!(at > allow);
+        }
+        let values: Vec<_> = run
+            .params
+            .iter()
+            .filter(|(k, _)| k.starts_with("DENY"))
+            .map(|(_, v)| PathBuf::from(v))
+            .collect();
+        assert_eq!(values, [home, config, stamps]);
+        // A path from the checkout is a parameter, never profile text.
+        assert!(!text.contains("config.toml"));
+        assert!(run.deny_write(Path::new("/"), false).is_err());
     }
 
     #[test]

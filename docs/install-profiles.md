@@ -447,6 +447,10 @@ network: `cargo fetch --locked` for the checkout's `Cargo.lock`, and
 checkout with a clean environment and an empty `HOME`, so neither the
 checkout's `.cargo/`, `rust-toolchain.toml` or `.npmrc` nor the account's own
 configuration is read. A checkout with a symlink out of its tree is refused.
+Cargo still reads its home's `config.toml` and credentials, and steps write
+that home. The step profile therefore denies writes to them, to the home's
+own entry, and to the fetch stamps. A fetch refuses a Cargo home that already
+holds such a file.
 Each fetched lockfile leaves a stamp in its cache, so an unchanged lockfile is
 not fetched again. A failed fetch reports the build `not-run`, never `fail`;
 its log is `fetch-*.log` beside the step logs. `doctor`, run as the builder

@@ -79,6 +79,21 @@ impl Local {
         run.toolchain(&home)?;
         run.set_env("CARGO_HOME", cache.join("cargo"));
         run.set_env("npm_config_cache", cache.join("npm"));
+        // The fetch phase runs outside this profile on the same caches: a step must not
+        // leave it configuration to run (a rustc wrapper in the Cargo home's config) nor
+        // stamps that skip a fetch (hgl-ai#555).
+        let cargo_home = step_cargo_home(&cache, step.cargo.as_ref());
+        let npm_cache = cache.join("npm");
+        for dir in [&cargo_home, &npm_cache] {
+            std::fs::create_dir_all(dir)?;
+        }
+        run.deny_write(&cargo_home, false)?;
+        for name in hgl_ai_seatbelt::CARGO_HOME_CONFIG {
+            run.deny_write(&cargo_home.join(name), false)?;
+        }
+        for dir in [&cargo_home, &npm_cache] {
+            run.deny_write(&dir.join(hgl_ai_seatbelt::FETCH_STAMPS), true)?;
+        }
         // Recipe variables reach only env inside the sandbox, never the launcher
         // or dynamic loader. Drop the daemon's credentials before starting sh.
         let mut cmd = run.command("/usr/bin/env")?;
@@ -164,10 +179,7 @@ impl Local {
     ) -> Result<(), String> {
         let home = hgl_ai_seatbelt::service_home().map_err(|e| e.to_string())?;
         let cache = hgl_ai_seatbelt::builder_cache(&home);
-        let cargo_home = match cargo {
-            Some(CargoPaths::Task { home, .. }) => home.clone(),
-            _ => cache.join("cargo"),
-        };
+        let cargo_home = step_cargo_home(&cache, cargo);
         let parent = Path::new(&ws.tmp);
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", ws.tmp))?;
         let scratch = tempfile::Builder::new()
@@ -199,6 +211,14 @@ impl Local {
         super::fetch::run(fetches, log_dir, cancel, |cmd, log| {
             run_capped(cmd, fetch_cap(), log, cancel)
         })
+    }
+}
+
+/// The Cargo home a profiled step uses: the task's, else the builder cache's.
+fn step_cargo_home(cache: &Path, cargo: Option<&CargoPaths>) -> PathBuf {
+    match cargo {
+        Some(CargoPaths::Task { home, .. }) => home.clone(),
+        _ => cache.join("cargo"),
     }
 }
 
