@@ -1436,8 +1436,7 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
         ..Facts::default()
     };
     if rules.owner_bar {
-        facts.main = Some(main_head(gh, s, repo).await?);
-        let signoff = signoff::check(gh, s, Some(bus), repo, &facts, &rules, None).await?;
+        let signoff = signoff::check(gh, s, Some(bus), repo, &facts.pr, Some(issue)).await?;
         if signoff == signoff::Signoff::Missing {
             return Ok(false);
         }
@@ -1714,16 +1713,6 @@ pub async fn main_head<G: Gh>(gh: &G, s: &Settings, repo: &str) -> Result<String
         .ok_or_else(|| resp("git/ref/heads/main", "no object.sha of 40 hex"))
 }
 
-async fn parents<G: Gh>(gh: &G, full: &str, head: &str) -> Result<Vec<String>> {
-    let v = exec::get(gh, &format!("repos/{full}/git/commits/{head}")).await?;
-    Ok(v.get("parents")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p.get("sha").and_then(Value::as_str).map(String::from))
-        .collect())
-}
-
 /// Notes read per pass over the controller's notes for receipts.
 const RECEIPT_WINDOW: usize = 1000;
 
@@ -1814,7 +1803,15 @@ async fn fill<G: Gh>(
             );
         }
         Need::Parents => {
-            f.parents = Some(parents(gh, &r, &head).await?);
+            let commit = exec::get(gh, &format!("repos/{r}/git/commits/{head}")).await?;
+            f.parents = Some(
+                commit["parents"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|parent| parent["sha"].as_str().map(String::from))
+                    .collect(),
+            );
         }
         Need::Verdicts => {
             // A stacked head includes the changes of the car ahead. Compare only
@@ -1930,7 +1927,7 @@ async fn fill<G: Gh>(
             });
         }
         Need::Signoff => {
-            f.signoff = Some(signoff::check(gh, s, bus, repo, f, rules, closes).await?);
+            f.signoff = Some(signoff::check(gh, s, bus, repo, &f.pr, closes).await?);
         }
         Need::Authors => {
             f.authors = Some(match bus {

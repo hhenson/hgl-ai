@@ -201,6 +201,7 @@ pub(crate) fn is_tree_author(
     branch: &str,
     task: Option<u64>,
 ) -> bool {
+    let task = task.or_else(|| registered_pr_task(trees, repo, branch, pr));
     trees.iter().any(|tree| {
         !tree.review
             && &tree.seat == seat
