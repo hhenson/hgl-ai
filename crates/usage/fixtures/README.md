@@ -1,7 +1,7 @@
 # Usage collector fixtures
 
-Real outputs captured from a client host's agent user (2026-11-27), every email,
-account and organisation id replaced. `*.synthetic.*` files are made up in the
+Real outputs captured from a client host's agent user (2026-11-27 and 2026-12-01),
+every email, account and organisation id replaced. `*.synthetic.*` files are made up in the
 real shape.
 
 | File | Source |

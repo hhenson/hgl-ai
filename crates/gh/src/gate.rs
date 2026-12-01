@@ -1805,10 +1805,19 @@ async fn fill<G: Gh>(
                 }
             }
             let mut out = Vec::new();
+            let trees =
+                crate::builds::LandingTrees::new(s.clone_url_for(repo), gh.git_read_token());
             for name in &rules.verdicts {
                 // Keep the two-bucket verdict read off the merge train's call stack.
                 let st = Box::pin(crate::builds::verdict_state_with(
-                    bus, requests, repo, n, name, &head, base,
+                    bus,
+                    requests,
+                    Some(&trees),
+                    repo,
+                    n,
+                    name,
+                    &head,
+                    base,
                 ))
                 .await?;
                 out.push((name.clone(), st));
@@ -2696,6 +2705,15 @@ mod tests {
         assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
         assert!(o.line.contains(word), "{}", o.line);
         assert!(o.line.ends_with("BLOCKED"));
+    }
+
+    #[test]
+    fn release_gate_refuses_a_push_even_when_it_only_merges_current_main() {
+        let mut f = allowed();
+        f.pr.branch = format!("release-bump/alpha/1.2.3/{MAIN}");
+        f.pr.head = "b".repeat(40);
+        f.parents = Some(vec![HEAD.into(), MAIN.into()]);
+        blocked(&f, "head moved");
     }
 
     #[test]
