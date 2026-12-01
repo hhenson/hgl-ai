@@ -491,7 +491,11 @@ standing Ready while it is retained.
 The coordinator records every stamped Ready directly into its addressed number and stamped
 task ledger before routing filters or cursor advancement, without a head or PR lookup. Each
 round fills every live tree's task ledger, binds PRs only from PR-addressed stamps or trees
-on their branches, and adds trusted Ready-comment families without binding tasks. The gate
+on their branches, and adds trusted Ready-comment families without binding tasks. Manual
+routing (the coordinator is the controller's seat or a reserved address) records the same
+and routes nothing. A comment declares a family only in a whole field: `family gpt`, `GPT
+family`, or a family beside its `<family>-` model; a model alone declares none, and an
+invalid declared value records nothing from the comment. The gate
 requires the PR ledger's own task line, then reads PR and task ledger families plus live
 implementor trees of those tasks, `closes`, and the current PR branch. A missing task line,
 empty author set or malformed ledger blocks; neither merge nor close deletes ledgers.

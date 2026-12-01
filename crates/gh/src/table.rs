@@ -87,25 +87,106 @@ pub struct PrDetail {
     pub counts: Option<(u64, u64)>,
 }
 
-static READY_MODEL_FAMILY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bmodel:\s*([a-z][a-z0-9-]{0,22})\s+family\b").unwrap());
-static READY_IDENTITY_FAMILY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:author|seat)\s+[a-z0-9][a-z0-9_-]{0,31}\s*[;,]\s*family\s+([a-z][a-z0-9-]{0,22})").unwrap()
+/// The note signature a Ready's first line starts with: `[runtime]` and an optional `(seat)`.
+static READY_SIGNATURE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^\s*\[[a-z0-9_.-]+\](?:\s*\([^)]*\))?").unwrap());
+/// Field separators: punctuation, a spaced slash or dash, and a sentence end.
+static READY_FIELD_SPLIT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[,;()·]|\s+/\s+|\s+[—–]\s+|[.!?](?:\s|$)").unwrap());
+/// `family gpt`, `Family: gpt`, `Model family GPT`, `Family/model: gpt`.
+static READY_FAMILY_FIRST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:(?:model|author)\s*:\s*)?(?:model\s+)?family(?:/model)?(?:\s*[:=]\s*|\s+)(\S+)$",
+    )
+    .unwrap()
 });
-static READY_FIELD_FAMILY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?im)(?:^|[.!?]\s+)family\s*:?[ \t]*`?([a-z][a-z0-9-]{0,22})(?:[ \t]*[`,.]|$)")
+/// `claude family`, `Model: claude family`, `Author: GPT family`.
+static READY_FAMILY_LAST: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:(?:model|author)\s*:\s*)?(\S+)\s+family$").unwrap());
+/// A lone family beside its model: `(w4, claude, claude-opus-5-5)`, `Model: kimi / kimi-code/..`.
+static READY_FAMILY_ALONE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:(?:model|author)\s*:\s*|model\s+)?([a-z][a-z0-9-]*)$").unwrap()
+});
+/// A family and its model in one field: `claude claude-sonnet-5-5`, `gpt/gpt-6.1-terra`.
+static READY_FAMILY_PAIR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:(?:model|author)\s*:\s*|model\s+)?([a-z][a-z0-9-]*)(?:\s+|/)(\S+)$")
         .unwrap()
 });
-static READY_POSTFIX_FAMILY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?im)^\s*`?([a-z][a-z0-9-]{0,22})`?\s+family\b").unwrap());
+static READY_MODEL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:(?:model|author)\s*:\s*|model\s+)?(\S+)$").unwrap());
 
-fn ready_family(body: &str) -> Option<Family> {
-    let fields = READY_MODEL_FAMILY
-        .captures(body)
-        .or_else(|| READY_IDENTITY_FAMILY.captures(body))
-        .or_else(|| READY_FIELD_FAMILY.captures(body))
-        .or_else(|| READY_POSTFIX_FAMILY.captures(body))?;
-    fields[1].to_ascii_lowercase().parse().ok()
+/// What a trusted Ready comment declares about its author's model family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadyFamily {
+    None,
+    Declared(Family),
+    /// A `family` field whose whole value is not a family name: nothing is recorded from the
+    /// comment, and no other field of it stands in.
+    Invalid,
+}
+
+/// Whether `field` (an optional `Model:` label, then one word) names a model of `family`.
+fn names_model_of(field: &str, family: &str) -> bool {
+    READY_MODEL.captures(field).is_some_and(|m| {
+        m[1].get(..family.len() + 1)
+            .is_some_and(|p| p.eq_ignore_ascii_case(&format!("{family}-")))
+    })
+}
+
+/// The family a Ready comment declares. A comment is split into fields at punctuation, and
+/// only a whole field counts, so prose around a declaration never supplies the value:
+/// first a field with the word `family` beside one value, whose whole value must be a valid
+/// family name; else a lone family name whose model (`<family>-...`) is a field of the same
+/// line or the same field. A model alone declares nothing.
+pub(crate) fn ready_family(body: &str) -> ReadyFamily {
+    let text = body.replace(['`', '*'], "");
+    let lines: Vec<Vec<&str>> = text
+        .lines()
+        .enumerate()
+        .map(|(i, line)| {
+            let line = if i == 0 {
+                READY_SIGNATURE
+                    .find(line)
+                    .map_or(line, |m| &line[m.end()..])
+            } else {
+                line
+            };
+            READY_FIELD_SPLIT.split(line).map(str::trim).collect()
+        })
+        .collect();
+    let fields = || lines.iter().flatten();
+    if let Some(m) = fields().find_map(|f| {
+        READY_FAMILY_FIRST
+            .captures(f)
+            .or_else(|| READY_FAMILY_LAST.captures(f))
+    }) {
+        return match m[1].to_ascii_lowercase().parse() {
+            Ok(family) => ReadyFamily::Declared(family),
+            Err(_) => ReadyFamily::Invalid,
+        };
+    }
+    for line in &lines {
+        for (i, field) in line.iter().enumerate() {
+            let name = if let Some(m) = READY_FAMILY_ALONE.captures(field)
+                && line
+                    .iter()
+                    .enumerate()
+                    .any(|(j, other)| j != i && names_model_of(other, &m[1]))
+            {
+                m.get(1)
+            } else if let Some(m) = READY_FAMILY_PAIR.captures(field)
+                && names_model_of(&m[2], &m[1])
+            {
+                m.get(1)
+            } else {
+                None
+            };
+            if let Some(Ok(family)) = name.map(|n| n.as_str().to_ascii_lowercase().parse()) {
+                return ReadyFamily::Declared(family);
+            }
+        }
+    }
+    ReadyFamily::None
 }
 
 /// GraphQL's own `rateLimit` (the REST figure for GraphQL is not reliable).
@@ -435,7 +516,17 @@ fn pr_info(
         .filter_map(|comment| {
             let first = comment.body.lines().next()?.trim();
             let (state, head) = crate::bot::note_header(first)?;
-            (state == NoteState::Ready && head.is_some()).then(|| ready_family(&comment.body))?
+            if state != NoteState::Ready || head.is_none() {
+                return None;
+            }
+            match ready_family(&comment.body) {
+                ReadyFamily::Declared(family) => Some(family),
+                ReadyFamily::None => None,
+                ReadyFamily::Invalid => {
+                    tracing::warn!("{repo}#{number}: a Ready comment declares an invalid family; nothing recorded from it");
+                    None
+                }
+            }
         })
         .collect();
     ready_families.sort();
@@ -939,11 +1030,15 @@ mod tests {
         assert_eq!(info.ready_at.as_deref(), Some("2026-01-05T13:00:00Z"));
     }
 
+    fn declared(family: Family) -> ReadyFamily {
+        ReadyFamily::Declared(family)
+    }
+
     #[test]
     fn ready_566_model_wording_records_its_family() {
         assert_eq!(
             ready_family(&crate::testutil::fixture("ready-566.txt")),
-            Some(Family::Claude)
+            declared(Family::Claude)
         );
     }
 
@@ -951,12 +1046,13 @@ mod tests {
     fn ready_609_semicolon_wording_records_its_family() {
         assert_eq!(
             ready_family(&crate::testutil::fixture("ready-609.txt")),
-            Some(Family::Kimi)
+            declared(Family::Kimi)
         );
-        let hyphenated = ready_family(
+        let ReadyFamily::Declared(hyphenated) = ready_family(
             "[codex] Ready: alpha#7 at 11111111\nAuthor w1, family custom-family, model test.",
-        )
-        .unwrap();
+        ) else {
+            panic!("no family");
+        };
         assert_eq!(hyphenated.as_str(), "custom-family");
     }
 
@@ -967,7 +1063,7 @@ mod tests {
             ("ready-630.txt", Family::Gpt),
         ] {
             let body = crate::testutil::fixture(fixture);
-            assert_eq!(ready_family(&body), Some(family));
+            assert_eq!(ready_family(&body), declared(family));
             let info = alpha11_with(&[("octo", &body, "2026-01-05T10:00:00Z")]);
             assert_eq!(info.ready_families, [family]);
         }
@@ -981,15 +1077,124 @@ mod tests {
             ("ready-530.txt", Family::Gpt),
         ] {
             let body = crate::testutil::fixture(fixture);
-            assert_eq!(ready_family(&body), Some(family), "{fixture}");
+            assert_eq!(ready_family(&body), declared(family), "{fixture}");
         }
-        assert_eq!(ready_family("GPT family"), Some(Family::Gpt));
-        assert_eq!(ready_family("Claude family"), Some(Family::Claude));
+        assert_eq!(ready_family("GPT family"), declared(Family::Gpt));
+        assert_eq!(ready_family("Claude family"), declared(Family::Claude));
+        for prose in [
+            "The early family recording is filed as #34.",
+            "Familywise, gpt is fine.",
+            "Checks the reviewer family check.",
+            "Model gpt-6.2-sol. Closes #1.",
+            "(OpenAI gpt-6.1-terra)",
+        ] {
+            assert_eq!(ready_family(prose), ReadyFamily::None, "{prose}");
+        }
+    }
+
+    /// The headers r5 named at 4c0d7a51: parenthesized GPT (#424, #508, #549) and the
+    /// seat-prefixed Claude (#421), as posted.
+    #[test]
+    fn ready_family_reads_historical_headers() {
+        for (header, family) in [
+            (
+                "[codex] Ready: hgl-ai#424 at c6a0a15c1e1238ba01ddbf65d9c3e677015ff3f0 (w1, family gpt, model gpt-6.2-astra)",
+                Family::Gpt,
+            ),
+            (
+                "[codex] Ready: hgl-ai#508 for #445 at 85c6f4e36dfcb742411027b5a85bb8f72850e4c0 (w2, family gpt, model gpt-6.2-sol)",
+                Family::Gpt,
+            ),
+            (
+                "[codex] Ready: hgl-ai#549 at 8ca1d2a7b532d95d0a4bd8e4adf4928a7d79f70a (family gpt, model gpt-6.1-terra).",
+                Family::Gpt,
+            ),
+            (
+                "[claude] Ready: hgl-ai#421 (issue #407) at f69bf83e13005488963a7caab7b1968998a0ed43, answering the r5 sendback at 48209a40 (review 6111800469). w8, claude family, claude-opus-5-5.",
+                Family::Claude,
+            ),
+            (
+                "[claude] Ready: hgl-ai#162 at 11111111 (w4, claude, claude-opus-5-5)",
+                Family::Claude,
+            ),
+            (
+                "[codex] Ready: hgl-ai#303 at 11111111 (gpt / gpt-6.2-sol).",
+                Family::Gpt,
+            ),
+            (
+                "[codex] Ready: hgl-ai#154 at 11111111 (gpt/gpt-6.1-terra).",
+                Family::Gpt,
+            ),
+            (
+                "[claude] Ready: hgl-ai#192 at 11111111. Model: claude-opus-5-5 (claude).",
+                Family::Claude,
+            ),
+            (
+                "[kimi] Ready: hgl-ai#1 at 11111111\nModel: kimi / kimi-code/k3.1-pro.",
+                Family::Kimi,
+            ),
+            (
+                "[codex] Ready: hgl-ai#1 at 11111111\nFamily/model: gpt / gpt-6.1-terra.",
+                Family::Gpt,
+            ),
+        ] {
+            assert_eq!(ready_family(header), declared(family), "{header}");
+        }
+    }
+
+    /// The whole declared value must be a family name: no prefix of it is recorded, and no
+    /// other field of the comment stands in for it.
+    #[test]
+    fn ready_family_validates_the_whole_declared_value() {
+        for body in [
+            "Family bad_name, model x",
+            "[codex] Ready: alpha#7 at 11111111\nAuthor w1, family bad_name, model test.",
+            "[codex] Ready: alpha#7 at 11111111\nSeat w1; family abcdefghijklmnopqrstuvwxyz; model test.",
+            "[codex] Ready: alpha#7 at 11111111 (family gpt$, model gpt-6.2-sol)",
+            "[claude] Ready: alpha#7 at 11111111. Model: bad_name family, claude-opus-5-5.",
+            "[claude] Ready: alpha#7 at 11111111. Family: x_y.\nModel: claude family, claude-opus-5-5.",
+        ] {
+            assert_eq!(ready_family(body), ReadyFamily::Invalid, "{body}");
+        }
+        let longest = "a".repeat(23);
         assert_eq!(
-            ready_family("The early family recording is filed as #34."),
-            None
+            ready_family(&format!("Family {longest}, model x")),
+            declared(longest.parse().unwrap())
         );
-        assert_eq!(ready_family("Family bad_name, model x"), None);
+        let info = alpha11_with(&[(
+            "octo",
+            "[codex] Ready: alpha#11 at 11111111\nAuthor w1, family bad_name, model gpt-6.2-sol.",
+            "2026-01-05T10:00:00Z",
+        )]);
+        assert!(info.ready_families.is_empty());
+    }
+
+    /// Real Ready comments from hgl-ai's last 200 pull requests (#153 to #648), host details
+    /// redacted, each with the family it declares. A model name alone declares none.
+    #[test]
+    fn ready_family_reads_the_historical_corpus() {
+        let corpus = crate::testutil::fixture("ready-corpus.jsonl");
+        let mut declared_count = 0;
+        let mut seen = std::collections::BTreeSet::new();
+        for line in corpus.lines() {
+            let entry: Value = serde_json::from_str(line).unwrap();
+            let comment = entry["comment"].as_u64().unwrap();
+            let body = entry["body"].as_str().unwrap();
+            let want = match entry["family"].as_str() {
+                Some(family) => {
+                    declared_count += 1;
+                    declared(family.parse().unwrap())
+                }
+                None => ReadyFamily::None,
+            };
+            assert_eq!(ready_family(body), want, "comment {comment}");
+            seen.insert(comment);
+        }
+        assert_eq!(seen.len(), 516);
+        assert_eq!(declared_count, 457);
+        for comment in [7281889216, 7281692578, 7288852091, 7278677236] {
+            assert!(seen.contains(&comment), "{comment}");
+        }
     }
 
     #[test]

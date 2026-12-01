@@ -1139,10 +1139,9 @@ pub(crate) async fn round_with<G: Gh>(
     infos: &[PrInfo],
     judgement: &impl Judgement,
 ) -> Result<()> {
-    let shared = settings.coord_seat == settings.controller;
-    if settings.coord_seat.is_reserved() {
-        return Ok(());
-    }
+    // Without a separate coordinator seat (manual routing: the controller's own seat or a
+    // reserved address) the round only records authorship; it routes nothing.
+    let manual = settings.coord_seat == settings.controller || settings.coord_seat.is_reserved();
     let lease = match LandLock::acquire_named(
         bus,
         LOCK,
@@ -1160,14 +1159,14 @@ pub(crate) async fn round_with<G: Gh>(
         let trees = bus.trees().await?;
         crate::authors::record_round(bus, infos, &trees).await?;
         record_controller_readys(bus, settings).await?;
-        if shared {
+        if manual {
             Ok(())
         } else {
             run(gh, settings, bus, infos, &lease, judgement).await
         }
     }
     .await;
-    if shared {
+    if manual {
         lease.release().await;
         return result;
     }

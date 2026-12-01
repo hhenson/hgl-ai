@@ -470,6 +470,18 @@ async fn task_ready_preserves_families_but_only_pr_ready_binds_the_pull_request(
 
 #[tokio::test]
 async fn shared_controller_coordinator_seat_still_records_ready_stamps() {
+    manual_routing_still_records_ready_stamps(None).await;
+}
+
+/// r5 at 4c0d7a51: with no automatic pool, a reserved coordinator address is accepted too.
+#[tokio::test]
+async fn reserved_coordinator_address_still_records_ready_stamps() {
+    manual_routing_still_records_ready_stamps(Some(Seat::new("all").unwrap())).await;
+}
+
+/// Manual routing (the controller's seat, or a reserved address, as the coordinator) routes
+/// nothing but still records a controller-addressed stamp and each round's facts.
+async fn manual_routing_still_records_ready_stamps(coord: Option<Seat>) {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     reviewed(&b, false).await;
@@ -495,7 +507,7 @@ async fn shared_controller_coordinator_seat_still_records_ready_stamps() {
     );
 
     let mut shared = settings();
-    shared.coord_seat = shared.controller.clone();
+    shared.coord_seat = coord.unwrap_or_else(|| shared.controller.clone());
     let mut ready = stamped_ready(HEAD);
     ready.recipient = shared.controller.clone();
     ready.ready_authors.as_mut().unwrap().families = vec![Family::Gpt, Family::Claude];
