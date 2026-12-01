@@ -136,8 +136,8 @@ const BUILD_OUTPUT: [(&str, &[&str]); 5] = [
 /// `src` (a directory with a trailing `/`), is build output at its real root, checked on
 /// disk, nothing followed through a symlink:
 /// - a [`BUILD_OUTPUT`] directory beside one of its manifests;
-/// - a `__pycache__` directory beside a `.py` file;
-/// - a `.pyc` regular file beside its `.py`, or in such a `__pycache__`.
+/// - a `__pycache__` directory holding only regular `.pyc` files, each of a `.py` beside it;
+/// - a `.pyc` regular file beside its own `.py`, or in a `__pycache__` beside its module's.
 ///
 /// Nothing else: not a path under one of these (git names the root itself), not one named
 /// so elsewhere, not a file named like a directory or the reverse.
@@ -160,7 +160,7 @@ pub fn is_build_output(src: &Path, path: &str) -> bool {
             return false;
         }
         if leaf == "__pycache__" {
-            return has_python(parent);
+            return cache_of_sources(&at);
         }
         BUILD_OUTPUT
             .iter()
@@ -170,11 +170,15 @@ pub fn is_build_output(src: &Path, path: &str) -> bool {
         let Some(stem) = leaf.strip_suffix(".pyc") else {
             return false;
         };
-        is_file(&at)
-            && (is_file(&parent.join(format!("{stem}.py")))
-                || (parent.file_name().is_some_and(|n| n == "__pycache__")
-                    && is_dir(parent)
-                    && parent.parent().is_some_and(has_python)))
+        if !is_file(&at) {
+            return false;
+        }
+        if parent.file_name().is_some_and(|n| n == "__pycache__") {
+            // In a cache: the bytecode of its own module's source, beside the cache.
+            is_dir(parent) && parent.parent().is_some_and(|d| has_source(d, leaf))
+        } else {
+            is_file(&parent.join(format!("{stem}.py")))
+        }
     }
 }
 
@@ -186,12 +190,32 @@ fn is_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
 }
 
-/// Whether directory `d` holds a `.py` regular file.
-fn has_python(d: &Path) -> bool {
-    std::fs::read_dir(d).is_ok_and(|rd| {
-        rd.flatten().any(|e| {
-            e.file_name().to_str().is_some_and(|n| n.ends_with(".py"))
-                && e.file_type().is_ok_and(|t| t.is_file())
+/// Whether `name`, a file in a `__pycache__` beside `dir` (`<module>.<tag>[.opt-N].pyc`),
+/// is the bytecode of a regular source `dir/<module>.py`.
+fn has_source(dir: &Path, name: &str) -> bool {
+    let Some(module) = name
+        .strip_suffix(".pyc")
+        .and_then(|s| s.split_once('.'))
+        .map(|(m, _)| m)
+        .filter(|m| !m.is_empty())
+    else {
+        return false;
+    };
+    is_file(&dir.join(format!("{module}.py")))
+}
+
+/// Whether the `__pycache__` directory `cache` holds only bytecode of sources beside it:
+/// regular `.pyc` files, each with its own `.py`. Anything else keeps the tree.
+fn cache_of_sources(cache: &Path) -> bool {
+    let Some(dir) = cache.parent() else {
+        return false;
+    };
+    std::fs::read_dir(cache).is_ok_and(|mut rd| {
+        rd.all(|e| {
+            e.is_ok_and(|e| {
+                e.file_type().is_ok_and(|t| t.is_file())
+                    && e.file_name().to_str().is_some_and(|n| has_source(dir, n))
+            })
         })
     })
 }
@@ -607,6 +631,9 @@ impl Trees {
             .ok()
             // A warning (a directory it could not read, say) is an incomplete answer.
             .filter(|o| o.ok && o.stderr.trim().is_empty())
+            // Bytes that were not UTF-8 were decoded lossily: its paths are not the ones on
+            // disk.
+            .filter(|o| !o.stdout.contains(char::REPLACEMENT_CHARACTER))
             .map(|o| o.stdout)
             .ok_or_else(|| format!("git {} cannot be read", args.join(" ")))
     }
@@ -749,6 +776,10 @@ mod tests {
             "py/pkg/n.pyc",
             "py/pkg/__pycache__/m.cpython-312.pyc",
             "py/pkg/orphan.pyc",
+            "py/other/a.py",
+            "py/other/__pycache__/a.cpython-312.pyc",
+            "py/other/__pycache__/absent.cpython-312.pyc",
+            "notes/__pycache__/x.cpython-312.pyc",
         ] {
             file(f);
         }
@@ -776,6 +807,7 @@ mod tests {
             "py/pkg/__pycache__/",
             "py/pkg/n.pyc",
             "py/pkg/__pycache__/m.cpython-312.pyc",
+            "py/other/__pycache__/a.cpython-312.pyc",
         ] {
             assert!(is_build_output(src, p), "{p}");
         }
@@ -788,6 +820,9 @@ mod tests {
             "notes/__pycache__/",
             "node_modules/",
             "py/pkg/orphan.pyc",
+            // Bytecode without its own source, alone or in a cache (r6 on 8cd2481b).
+            "py/other/__pycache__/absent.cpython-312.pyc",
+            "py/other/__pycache__/",
             // Under a build directory is not the root itself.
             "target/notes.md",
             // Of the wrong type, or not as named.

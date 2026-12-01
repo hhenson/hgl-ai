@@ -3517,3 +3517,40 @@ fn a_checkout_salvage_cannot_read_is_kept() {
     assert!(e.trees.remove(&seat("w1"), &task(87), false).is_err());
     assert!(src.join("edited.txt").exists());
 }
+
+/// r6 on 8cd2481b: git output that is not UTF-8 decodes lossily, and two names can then
+/// map to one path: an ignored `target/` in a directory with no crate, judged by the crate
+/// of another directory. Such output keeps the tree.
+#[cfg(target_os = "linux")]
+#[test]
+fn git_output_that_is_not_utf8_keeps_the_tree() {
+    use std::os::unix::ffi::OsStrExt;
+    let e = env();
+    let (dir, _) = pushed_tree(&e, 140);
+    let src = dir.join("src");
+    let lossy = src.join("a\u{FFFD}");
+    std::fs::create_dir_all(&lossy).unwrap();
+    let h = commit(
+        &e.git,
+        &src,
+        "a\u{FFFD}/Cargo.toml",
+        "[package]\n",
+        "a crate",
+    );
+    push(
+        &e,
+        &src,
+        read_task(&dir).unwrap().branch.as_deref().unwrap(),
+    );
+    exclude(&e, "target/");
+    std::fs::create_dir_all(lossy.join("target")).unwrap();
+    let raw = src.join(std::ffi::OsStr::from_bytes(b"a\xff"));
+    std::fs::create_dir_all(raw.join("target")).unwrap();
+    std::fs::write(raw.join("target/draft.md"), "no crate here").unwrap();
+    let r = clean(&e, &dir, &merged_with(&h, &h));
+    assert!(
+        matches!(&r, Clean::Kept(w) if w.contains("cannot be read")),
+        "{r:?}"
+    );
+    assert!(raw.join("target/draft.md").exists());
+}
