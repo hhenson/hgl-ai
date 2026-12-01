@@ -708,6 +708,8 @@ mod authors;
 mod bot;
 #[path = "tests/live/buildwatch.rs"]
 mod buildwatch;
+#[path = "tests/live/disk.rs"]
+mod disk;
 #[path = "tests/live/gate.rs"]
 mod gate;
 #[path = "tests/live/intake.rs"]

@@ -668,6 +668,7 @@ async fn run_coordinator(
     once: bool,
     interval: Option<Duration>,
 ) -> anyhow::Result<i32> {
+    use hgl_ai_gh::disk_watch;
     use hgl_ai_gh::tasks::inbox_watch;
 
     let cfg = ctx.load_config()?;
@@ -675,8 +676,15 @@ async fn run_coordinator(
     let controller = cfg.controller()?;
     let sender = Seat::new(cfg.github.coord_seat.clone())?;
     let threshold = cfg.controller_inbox_overdue();
+    let disk_limits = disk_watch::Limits {
+        default_min: cfg.limits.min_free_gb,
+        every: cfg.disk_alert_every(),
+    };
     let power = Settings::from_config(&cfg)?;
     if once {
+        if let Err(e) = disk_watch::check(&bus, &sender, &disk_limits).await {
+            tracing::warn!("disk watch: {e}");
+        }
         hgl_ai_gh::power::reconcile(&bus, &power, chrono::Utc::now().timestamp())
             .await
             .map_err(lift)?;
@@ -710,6 +718,7 @@ async fn run_coordinator(
         r = github => r,
         () = hgl_ai_gh::power::run(&bus, &power, hub) => Ok(EXIT_OK),
         () = inbox_watch::run(&bus, &controller, &sender, threshold) => Ok(EXIT_OK),
+        () = disk_watch::run(&bus, &sender, &disk_limits) => Ok(EXIT_OK),
     }
 }
 

@@ -146,6 +146,9 @@ min_free_gb = 200                      # decimal GB free under work_root; no new
 stale_after = "3d"
 turn_timeout = "2h"
 failover_cooldown = "1h"               # back to the primary binding after a failover
+disk_alert_every = "1h"                # a low or critical disk alert repeats this often (PROTO-26)
+reclaim = "dry-run"                    # the daily reclaim pass of build output (PROTO-27): dry-run or off
+target_budget_gb = 50                  # decimal GB an idle task tree's build dir may use
 
 [github]
 owner = "hhenson"
