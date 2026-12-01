@@ -135,9 +135,10 @@ fn names_model_of(field: &str, family: &str) -> bool {
 
 /// The family a Ready comment declares. A comment is split into fields at punctuation, and
 /// only a whole field counts, so prose around a declaration never supplies the value:
-/// first a field with the word `family` beside one value, whose whole value must be a valid
-/// family name; else a lone family name whose model (`<family>-...`) is a field of the same
-/// line or the same field. A model alone declares nothing.
+/// first the fields with the word `family` beside one value, where each whole value must be
+/// a valid family name or the comment is `Invalid`; else a lone family name whose model
+/// (`<family>-...`) is a field of the same line or the same field. A model alone declares
+/// nothing.
 pub(crate) fn ready_family(body: &str) -> ReadyFamily {
     let text = body.replace(['`', '*'], "");
     let lines: Vec<Vec<&str>> = text
@@ -154,15 +155,21 @@ pub(crate) fn ready_family(body: &str) -> ReadyFamily {
             READY_FIELD_SPLIT.split(line).map(str::trim).collect()
         })
         .collect();
-    let fields = || lines.iter().flatten();
-    if let Some(m) = fields().find_map(|f| {
-        READY_FAMILY_FIRST
-            .captures(f)
-            .or_else(|| READY_FAMILY_LAST.captures(f))
-    }) {
-        return match m[1].to_ascii_lowercase().parse() {
-            Ok(family) => ReadyFamily::Declared(family),
-            Err(_) => ReadyFamily::Invalid,
+    // Every explicit field is checked: one invalid value rejects the comment in either order.
+    let explicit: Vec<Option<Family>> = lines
+        .iter()
+        .flatten()
+        .filter_map(|f| {
+            READY_FAMILY_FIRST
+                .captures(f)
+                .or_else(|| READY_FAMILY_LAST.captures(f))
+        })
+        .map(|m| m[1].to_ascii_lowercase().parse().ok())
+        .collect();
+    if let Some(first) = explicit.first() {
+        return match first {
+            Some(family) if explicit.iter().all(Option::is_some) => ReadyFamily::Declared(*family),
+            _ => ReadyFamily::Invalid,
         };
     }
     for line in &lines {
@@ -1153,6 +1160,8 @@ mod tests {
             "[codex] Ready: alpha#7 at 11111111 (family gpt$, model gpt-6.2-sol)",
             "[claude] Ready: alpha#7 at 11111111. Model: bad_name family, claude-opus-5-5.",
             "[claude] Ready: alpha#7 at 11111111. Family: x_y.\nModel: claude family, claude-opus-5-5.",
+            "[claude] Ready: alpha#7 at 11111111\nModel: claude family, claude-opus-5-5.\nFamily: bad_name.",
+            "[claude] Ready: alpha#7 at 11111111 (w8, claude family, claude-opus-5-5). Author w8, family x_y.",
         ] {
             assert_eq!(ready_family(body), ReadyFamily::Invalid, "{body}");
         }
