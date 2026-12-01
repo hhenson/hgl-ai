@@ -17,6 +17,7 @@ fn owner_bar() -> crate::Settings {
 
 async fn register_seats(b: &Bus, s: &crate::Settings) {
     let record = |seat: &str, role: Role| SeatRecord {
+        profile: None,
         seat: Seat::new(seat).unwrap(),
         role,
         runtime: Runtime::Claude,

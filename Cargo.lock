@@ -1422,6 +1422,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "hgl-ai-proto",
+ "libc",
  "nkeys",
  "serde",
  "tempfile",

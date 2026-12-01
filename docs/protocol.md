@@ -528,6 +528,10 @@ standing Ready while it is retained.
 }
 ```
 
+  For a stack delta review, include `review_base` with the full predecessor SHA
+  used for the diff. The gate counts a clean delta receipt once that SHA is
+  reachable from the current `main`. Full reviews omit `review_base`.
+
   `findings` and `disputes` are optional. In each finding, `rule` is an
   existing pre-check ID that should have caught it. Omit `rule` for an
   uncovered finding. Mark every disputed ID `upheld` or `false-positive`.

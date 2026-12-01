@@ -200,6 +200,8 @@ pub struct Parsed {
     /// Any output beyond the known refusal protocol may represent work.
     pub activity: bool,
     pub error: Option<String>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
 }
 
 /// Incremental parser of one runtime's stream.
@@ -260,6 +262,8 @@ impl Parser {
                 }
             }
             Some("result") => {
+                self.p.input_tokens = v["usage"]["input_tokens"].as_u64();
+                self.p.output_tokens = v["usage"]["output_tokens"].as_u64();
                 let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                 self.p.result_ok = Some(!is_error);
                 if is_error {
@@ -529,6 +533,7 @@ mod tests {
 
     fn resolved(runtime: Runtime, family: Family, model: &str, effort: Option<&str>) -> Resolved {
         Resolved {
+            profile: None,
             runtime,
             family,
             model: model.into(),

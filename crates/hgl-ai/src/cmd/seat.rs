@@ -60,6 +60,7 @@ fn fallback(s: &str) -> Result<Binding, String> {
         return Err("expected RUNTIME:FAMILY:TIER or RUNTIME:FAMILY:TIER:EFFORT".into());
     }
     Ok(Binding {
+        profile: None,
         runtime: p[0].parse().map_err(|e| format!("{e}"))?,
         family: Some(p[1].parse().map_err(|e| format!("{e}"))?),
         tier: Some(p[2].parse().map_err(|e| format!("{e}"))?),
@@ -80,6 +81,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 name: a.name.clone(),
                 role: a.role,
                 binding: Binding {
+                    profile: None,
                     runtime: a.runtime,
                     family: a.family,
                     tier: a.tier,

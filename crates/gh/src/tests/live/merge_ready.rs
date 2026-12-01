@@ -9,6 +9,7 @@ async fn history(bus: &Bus, settings: &crate::Settings, reviewer: &Seat, previou
         power: Default::default(),
         host: "test".into(),
         seats: vec![SeatRecord {
+            profile: None,
             seat: reviewer.clone(),
             role: Role::Reviewer,
             runtime: Runtime::Agy,

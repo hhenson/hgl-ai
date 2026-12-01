@@ -200,6 +200,7 @@ async fn a_note_at_the_bus_limit_reaches_each_cli_whole_on_stdin() {
         name: seat("g1"),
         role: Role::Implementor,
         binding: Binding {
+            profile: None,
             runtime: Runtime::Agy,
             family: Some(Family::Gemini),
             tier: Some(Tier::Frontier),

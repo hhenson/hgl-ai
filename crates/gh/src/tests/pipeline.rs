@@ -265,6 +265,7 @@ fn the_gates_own_lines_read_as_states_and_reasons() {
             main: Some(BASE.into()),
             threads: Some(Default::default()),
             behind: Some(0),
+            predecessor: Some(None),
             parents: Some(vec![BASE.into()]),
             checks: Some(Vec::new()),
             authors: Some(Ok(vec![Family::Claude])),

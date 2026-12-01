@@ -218,6 +218,7 @@ async fn single_user_checks_all_file_logins_including_fallbacks() {
     let root = state(&f.sys);
     let mut cfg = crate::load_config(&f.sys, f.sys.env()).unwrap().unwrap();
     let binding = |runtime| Binding {
+        profile: None,
         runtime,
         family: None,
         tier: Some(Tier::Fast),
@@ -381,6 +382,7 @@ async fn install_stages_screen_key_bindings_and_login_checks() {
     cfg.screen = Some(hgl_ai_config::Screen {
         credential_file: "~/source-screen".into(),
         bindings: vec![Binding {
+            profile: None,
             runtime: Runtime::Claude,
             family: None,
             tier: Some(Tier::Fast),
