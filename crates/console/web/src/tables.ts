@@ -394,8 +394,12 @@ function liveBuild(b: PipelineBuild, p: Scheduled, runs: Map<string, string>, sl
   return state ? { ...b, state } : b;
 }
 
+function waitingForBuild(state: string): boolean {
+  return state === "waiting for build" || state === "building ahead";
+}
+
 function currentStep(p: Scheduled, builds: PipelineBuild[]): string {
-  if (p.state !== "waiting for build") return p.state;
+  if (!waitingForBuild(p.state)) return p.state;
   for (const [state, label] of [["fail", "build failed"], ["not run", "build did not run"], ["building", "building"], ["paused", "build paused"]]) {
     const platforms = builds.filter((b) => b.state === state).map((b) => b.platform);
     if (platforms.length) return `${label} on ${platforms.join(", ")}`;
@@ -430,7 +434,7 @@ function typicalDurations(runs: Map<string, string>): Map<string, number> {
 function buildRemaining(p: Scheduled, builds: PipelineBuild[], typical: Map<string, number>,
                         runs: Map<string, string>, now: number): number | null {
   if (p.state === "would merge" || p.state === "merging") return 0;
-  if (!["waiting for build", "entered"].includes(p.state) || builds.length === 0) return null;
+  if ((!waitingForBuild(p.state) && p.state !== "entered") || builds.length === 0) return null;
   let remaining = 0;
   for (const b of builds) {
     if (b.state === "pass") continue;
@@ -653,7 +657,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       tier: p.tier,
       author: p.author,
       state: currentStep(p, builds),
-      why: p.state === "waiting for build" && builds.some((b, i) => b.state !== p.builds[i].state) ? null : p.why,
+      why: waitingForBuild(p.state) && builds.some((b, i) => b.state !== p.builds[i].state) ? null : p.why,
       receipt: p.receipt ?? "none at this head",
       builds: shown.join("; ") || null,
       bot: p.bot === null ? null : BOT[p.bot] ?? p.bot,

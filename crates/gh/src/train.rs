@@ -349,74 +349,10 @@ pub enum OrderEdit {
     Remove(u64),
 }
 
-/// Keep the car at the base where the gate is building it or can act on a result.
-async fn has_build_at_position(
-    gh: &impl crate::exec::Gh,
-    settings: &crate::Settings,
-    bus: &Bus,
-    repo: &str,
-    cars: &[Car],
-    index: usize,
-) -> Result<bool> {
-    let verdicts = settings.gate_rules(repo).verdicts;
-    if verdicts.is_empty() {
-        return Ok(false);
-    }
-    let held = hold_now(bus).await?.is_some();
-    let trees = (!held).then(|| {
-        crate::builds::LandingTrees::new(settings.clone_url_for(repo), gh.git_read_token())
-    });
-    let main;
-    let base = match index.checked_sub(1) {
-        Some(prior) => &cars[prior].head,
-        None => {
-            // GitHub reads are deferred on hold. Preserve the front until its
-            // current main can be checked; the waiting suffix can still move.
-            if held {
-                return Ok(true);
-            }
-            main = crate::gate::main_head(gh, settings, repo).await?;
-            &main
-        }
-    };
-    let car = &cars[index];
-    for name in verdicts {
-        let state = crate::builds::verdict_state_with(
-            Some(bus),
-            crate::builds::Requests::Train(None),
-            trees.as_ref(),
-            repo,
-            car.pr,
-            &name,
-            &car.head,
-            base,
-        )
-        .await?;
-        if !matches!(state, crate::builds::VerdictState::Missing(_)) {
-            return Ok(true);
-        }
-        // A hold prevents checking whether an earlier verdict covers this tree.
-        // Keep its stack until that Git read is possible.
-        if held {
-            let prefix = format!(
-                "{}{name}.",
-                hgl_ai_proto::build::verdict_prefix(repo, car.pr)
-            );
-            if !bus.verdict_keys(&prefix).await?.is_empty() {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
 /// Build results and in-flight operations depend on every car ahead of them.
 /// Only the remaining suffix can change its proposed main.
 async fn reorder_waiting(
-    gh: &impl crate::exec::Gh,
-    settings: &crate::Settings,
-    bus: &Bus,
-    repo: &str,
+    gate: &GateAdapter<'_, impl crate::exec::Gh>,
     train: &mut Train,
     order: &[u64],
 ) -> Result<bool> {
@@ -431,24 +367,18 @@ async fn reorder_waiting(
     }
     let mut start = 0;
     for (i, car) in train.cars.iter().enumerate().rev() {
-        // Keep the tree/verdict lookup off the train worker's 2 MiB stack.
         if car.asked.is_some()
             || train.pending.as_ref().is_some_and(|p| p.pr == car.pr)
-            || crate::intent::record_exists(bus, repo, car.pr).await?
-            || Box::pin(has_build_at_position(
-                gh,
-                settings,
-                bus,
-                repo,
-                &train.cars,
-                i,
-            ))
-            .await?
+            || crate::intent::record_exists(gate.bus, gate.repo, car.pr).await?
         {
             start = i + 1;
             break;
         }
     }
+    if train.cars[start..].is_sorted_by_key(rank) {
+        return Ok(false);
+    }
+    start = Box::pin(ahead::fixed_build_prefix(gate, &train.cars, start)).await?;
     let suffix = &mut train.cars[start..];
     let before: Vec<_> = suffix.iter().map(|c| c.pr).collect();
     suffix.sort_by_key(rank);
@@ -522,7 +452,15 @@ pub async fn edit_order(
             .collect::<Vec<_>>()
             .join(" ");
         parse_order(&value)?;
-        let changed = reorder_waiting(gh, settings, bus, repo, &mut snapshot.train, &order).await?;
+        let gate = GateAdapter {
+            gh,
+            settings,
+            bus,
+            repo,
+            url: &settings.clone_url_for(repo),
+            builds: None,
+        };
+        let changed = reorder_waiting(&gate, &mut snapshot.train, &order).await?;
         lock.confirm("train order write").await?;
         // A nonempty whitespace value represents an empty order without deleting the key.
         bus.state_update(
@@ -3828,7 +3766,7 @@ async fn step_pass<G: crate::exec::Gh>(
         let main = gate::main_head(gh, settings, repo).await?;
         let (infos, mut ready) = ready_candidates(gh, settings, repo, &snapshot.train.left).await?;
         let preferred = preferred_order(bus, repo).await?;
-        reorder_waiting(gh, settings, bus, repo, &mut snapshot.train, &preferred).await?;
+        reorder_waiting(&gate, &mut snapshot.train, &preferred).await?;
         prioritize(&mut ready, &preferred);
         let departures = snapshot.train.left.clone();
         let existing = snapshot
@@ -4203,7 +4141,7 @@ async fn step_pass<G: crate::exec::Gh>(
         let mut infos = open_prs(gh, settings, repo).await?;
         let order = prune_order(gh, settings, bus, repo, &lock).await?;
         // Reconcile the durable preference after an interrupted edit or a change to the train.
-        if reorder_waiting(gh, settings, bus, repo, &mut snapshot.train, &order).await? {
+        if reorder_waiting(&gate, &mut snapshot.train, &order).await? {
             write(bus, repo, &lock, &mut snapshot).await?;
         }
         let revision = snapshot.revision;

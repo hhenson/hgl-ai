@@ -226,14 +226,23 @@ async fn order_edits_move_waiting_cars_in_status_and_the_published_pipeline() {
     use crate::train::{self, OrderEdit};
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    let s = pipeline_settings();
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    git(path, &["init", "-q", "-b", "main"]);
+    git(path, &["commit", "-qm", "main", "--allow-empty"]);
+    let main = git(path, &["rev-parse", "HEAD"]);
+    let mut s = pipeline_settings();
+    s.clone_url = path.to_str().unwrap().into();
     scene(&b, &s).await;
     let mut train = train::read(&b, "alpha").await.unwrap().train;
     let template = train.cars[0].clone();
     train.cars = [614, 670, 645, 674]
         .into_iter()
         .map(|pr| {
-            let head = format!("{pr:040x}");
+            let branch = format!("car-{pr}");
+            git(path, &["switch", "-qc", &branch, &main]);
+            git(path, &["commit", "-qm", &branch, "--allow-empty"]);
+            let head = git(path, &["rev-parse", "HEAD"]);
             Car {
                 pr,
                 own: head.clone(),
@@ -251,7 +260,7 @@ async fn order_edits_move_waiting_cars_in_status_and_the_published_pipeline() {
         .unwrap();
     let gh = FakeGh::default().on(
         "git/ref/heads/main",
-        &json!({"object":{"sha":MAIN}}).to_string(),
+        &json!({"object":{"sha":main}}).to_string(),
     );
     let rev = hgl_ai_build::store::recipe_get(&b, "alpha", None)
         .await
@@ -259,13 +268,13 @@ async fn order_edits_move_waiting_cars_in_status_and_the_published_pipeline() {
         .unwrap()
         .revision;
     let key =
-        hgl_ai_proto::build::verdict_key("alpha", 614, "linux", &train.cars[0].head, MAIN, rev);
+        hgl_ai_proto::build::verdict_key("alpha", 614, "linux", &train.cars[0].head, &main, rev);
     let builder = serde_json::from_value(json!({"label":"linux-1","inbox":"builder-linux-1",
         "platform":"linux","executor":"local","reachable":true,"state":"active","slots":1,
         "busy":1,"updated_at":hgl_ai_proto::utc_now_stamp()}))
     .unwrap();
     b.builder_put(&builder).await.unwrap();
-    let pair = format!("{} {MAIN}", train.cars[0].head);
+    let pair = format!("{} {}", train.cars[0].head, main);
     b.verdict_put(
         &key,
         &format!("{pair} running 20261201-081500-aaaaaa linux-1 r{rev} until=20991231T000000Z"),
@@ -279,7 +288,9 @@ async fn order_edits_move_waiting_cars_in_status_and_the_published_pipeline() {
         let lines = train::status(&FakeGh::default(), &s, &b, "alpha")
             .await
             .unwrap();
-        publish(&b, &s, &[], &batch(0)).await;
+        let mut read = batch(0);
+        read["data"]["r0"]["main"]["target"]["oid"] = json!(main);
+        publish(&b, &s, &[], &read).await;
         let rows = cars(&table(&b).await);
         b.state_del("hold").await.unwrap();
         let lines: Vec<_> = lines

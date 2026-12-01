@@ -942,6 +942,7 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
     rules.verdicts = vec!["macos".into()];
     let url = r.seed.parent().unwrap().join("origin.git");
     let url = url.to_str().unwrap();
+    s.clone_url = url.into();
     let mut nodes = Vec::new();
     let mut cars = Vec::new();
     let mut gh = FakeGh::default()
@@ -1112,6 +1113,68 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
                 .exists()
         );
     }
+    // #10 is building on the synthetic merge of #7, #8 and #9. Check the
+    // edit under a hold as well, before the builder has written any verdict.
+    let original = train::read(&r.b, "demo").await.unwrap().train.cars;
+    let base = job.base.as_deref().unwrap();
+    assert_ne!(base, original[2].head);
+    for held in [false, true] {
+        if held {
+            r.b.state_put("hold", "20990101T000000Z held")
+                .await
+                .unwrap();
+        }
+        train::edit_order(&gh, &s, &r.b, "demo", train::OrderEdit::Set(vec![3]))
+            .await
+            .unwrap();
+        assert_eq!(
+            train::read(&r.b, "demo").await.unwrap().train.cars,
+            original
+        );
+    }
+    r.b.state_del("hold").await.unwrap();
+
+    // The coordinator replays the preference after the job finishes. Exercise
+    // both the exact pass and a pass on the same cumulative tree at another base.
+    let mut run = hgl_ai_build::store::run_get(&r.b, &job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    run.status = hgl_ai_proto::build::BuildStatus::Pass;
+    hgl_ai_build::store::run_put(&r.b, &run).await.unwrap();
+    two.busy = two.slots;
+    r.b.builder_put(&two).await.unwrap();
+    one.busy = one.slots;
+    r.b.builder_put(&one).await.unwrap();
+    let rev = r.rev().await;
+    let path = std::path::Path::new(&ws.src);
+    let merged = git(path, &["rev-parse", "HEAD"]);
+    let tree = git(path, &["rev-parse", "HEAD^{tree}"]);
+    for (head, built_base) in [(&job.head, base), (&merged, r.m1.as_str())] {
+        let key = hgl_ai_proto::build::verdict_key("demo", 10, "macos", head, built_base, rev);
+        r.b.verdict_put(
+            &key,
+            &format!(
+                "{head} {built_base} pass {} {} r{rev} tree={tree}",
+                job.id, run.host
+            ),
+        )
+        .await
+        .unwrap();
+        pass(&restarted).await;
+        assert_eq!(
+            train::read(&restarted, "demo").await.unwrap().train.cars,
+            original
+        );
+        r.b.verdict_del(&key).await.unwrap();
+    }
+    // With no remaining verdict for #10, #3 can move up to the last active build (#9).
+    pass(&restarted).await;
+    let reordered = train::read(&restarted, "demo").await.unwrap().train.cars;
+    assert_eq!(
+        reordered.iter().map(|car| car.pr).collect::<Vec<_>>(),
+        [7, 8, 9, 3, 10]
+    );
     checkout.train_base.swap(0, 1);
     assert!(exec.prepare(&checkout).is_err());
     assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));

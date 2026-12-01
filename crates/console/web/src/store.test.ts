@@ -89,6 +89,35 @@ describe("Store", () => {
     ]);
   });
 
+  it("tracks a projected follower's build between pipeline snapshots", () => {
+    const { s } = store();
+    const car = (pr: number, position: number, state: string, more = {}) =>
+      `# car\t${JSON.stringify({ repo: "alpha", car: true, head: "2222", base: "bbbb", since: "20261128T090000Z", pr, position, state, ...more })}\n`;
+    s.put("HGL_STATE", "prs", car(7, 1, "would merge") +
+      car(8, 2, "building ahead", { why: "macos queued", builds: [{ platform: "macos", state: "queued", builder: "mac1", job: "b-8" }] }) +
+      car(9, 3, "would merge"));
+    s.put("HGL_BUILD", "run.last", JSON.stringify({ repo: "alpha", platform: "macos", status: "pass", wall_ms: 10 * 60000 }));
+    const run = (status: string) => s.put("HGL_BUILD", "run.b-8", JSON.stringify({
+      id: "b-8", repo: "alpha", platform: "macos", host: "mac1", head: "2222", base: "bbbb", started_at: "20261128T095800Z", status,
+    }));
+    const check = (state: string, eta: string, why: string | null = null) => {
+      s.flush();
+      expect(s.rows("scheduled")[1]).toMatchObject({ state, eta, why });
+      expect(s.rows("scheduled")[2].eta).toBe(eta);
+    };
+    check("building ahead", "~10m", "macos queued");
+    run("running");
+    check("building on macos", "~8m");
+    s.put("HGL_STATE", "power", JSON.stringify([{ builder: { label: "mac1", power: { state: "asleep" } } }]));
+    check("build paused on macos", "Unknown");
+    run("fail");
+    check("build failed on macos", "Unknown");
+    run("not-run");
+    check("build did not run on macos", "Unknown");
+    run("pass");
+    check("waiting for gate", "Builds complete");
+  });
+
   it("turns a put or delete into one transaction of the rows that changed", () => {
     const { s, seen } = store();
     s.put("HGL_STATE", "tasks", "alpha\t7\tassign\tcontroller\tw1\t20261128T081500Z\n" + tree("w1", 7, false, "assign\tcontroller\tw1\t20261128T081500Z"));
