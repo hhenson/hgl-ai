@@ -445,7 +445,7 @@ standing Ready while it is retained.
 | Key | Writer | Content |
 | --- | --- | --- |
 | `main` | controller | `updated <UTC>`, then `<repo> main <sha>` lines and the wrapper's pins. Rewritten after each merge. |
-| `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). At most every 5 min; stale after 15 min. |
+| `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). `# taskpr REPO ISSUE PR` associates a task with the open PR on its implementor tree's current branch. With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). At most every 5 min; stale after 15 min. |
 | `coord.gate.<repo>` | acting train passes | JSON array, at most 64: the gate's last result per pull request (head, base, word, retry, approved, building, one-line reason and line, redacted and bounded). Written under the landing lock; the `# car` lines are made from it. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
 | `landed.log` | controller | `<UTC> <repo> #<pr> <merge sha>` per merge, followed by a tab and the review record JSON. Readers also accept older four-field rows. |
@@ -489,7 +489,7 @@ and proposed main.
 
 `BOT` is `clean`, `findings`, `running`, `requested`, `none` or `limit`. `requested` means an owner-authored bot request marker for this head was seen; `none` is pending a request. The coordinator samples early and late comments, so the request command also checks all comments before posting. `CHECKS` is
 `pass`, `fail`, `pending` or `none`. A `#` line a reader does not know is skipped,
-so the `# pr` and `# tree` lines are invisible to older readers.
+so the `# pr`, `# taskpr` and `# tree` lines are invisible to older readers.
 
 Intake scans open issues and PRs across `[github].repos` every 15 minutes under
 `hold`. The first scan looks back 15 minutes. Later scans resume from the saved

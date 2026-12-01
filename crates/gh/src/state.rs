@@ -60,6 +60,15 @@ pub(crate) fn pr_task(trees: &[TreeRecord], repo: &str, branch: &str, pr: u64) -
     registered_pr_task(trees, repo, branch, pr).unwrap_or(pr)
 }
 
+/// The task whose implementor tree is on `branch`.
+pub(crate) fn branch_task(trees: &[TreeRecord], repo: &str, branch: &str) -> Option<u64> {
+    trees
+        .iter()
+        .filter(|t| t.task.repo == repo && !t.review && t.branch.as_deref() == Some(branch))
+        .max_by_key(|t| (handoff(t), t.task.issue))
+        .map(|t| t.task.issue)
+}
+
 /// A matching registered task, without the synthetic PR-number fallback.
 pub(crate) fn registered_pr_task(
     trees: &[TreeRecord],

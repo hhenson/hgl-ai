@@ -63,22 +63,32 @@ export function byStamp(a: unknown, b: unknown, ra?: Row, rb?: Row): number {
 function width(c: Column, rows: Row[]): number {
   const text = rows.slice(0, 200).reduce((n, r) => {
     const v = r[c.field];
-    return Math.max(n, v == null ? 0 : shown(c, v).length);
+    const secondary = c.secondary ? r[c.secondary.field] : null;
+    return Math.max(n, (v == null ? 0 : shown(c, v).length) + (secondary == null ? 0 : String(secondary).length + 5));
   }, 0);
   return Math.min(c.kind === "long" ? 280 : 260, Math.max(80, c.header.length * 8 + 76, text * 8 + 36));
 }
 
-/** A cell that links where its row's `href` field says, in a new tab. */
-function Link(p: ICellRendererParams<Row> & { href: string }) {
-  const url = p.data?.[p.href];
-  const text = p.valueFormatted ?? (p.value == null ? "" : String(p.value));
-  return typeof url === "string" && url ? (
-    <a href={url} target="_blank" rel="noreferrer">
-      {text}
-    </a>
+export function LinkedText({ text, url, secondary, secondaryUrl }: { text: string; url?: unknown; secondary?: unknown; secondaryUrl?: unknown }) {
+  const linked = (label: string, href: unknown) => typeof href === "string" && href ? (
+    <a href={href} target="_blank" rel="noreferrer">{label}</a>
   ) : (
-    <>{text}</>
+    <>{label}</>
   );
+  return <>
+    {linked(text, url)}
+    {secondary == null || secondary === "" ? null : <> → {linked(String(secondary), secondaryUrl)}</>}
+  </>;
+}
+
+/** A cell that links where its row's `href` fields say, in new tabs. */
+function Link(p: ICellRendererParams<Row> & { href: string; secondary?: { field: string; href: string } }) {
+  return <LinkedText
+    text={p.valueFormatted ?? (p.value == null ? "" : String(p.value))}
+    url={p.data?.[p.href]}
+    secondary={p.secondary ? p.data?.[p.secondary.field] : null}
+    secondaryUrl={p.secondary ? p.data?.[p.secondary.href] : null}
+  />;
 }
 
 export function columnDefs(def: TableDef, rows: Row[], timezone: string): ColDef<Row>[] {
@@ -108,7 +118,7 @@ export function columnDefs(def: TableDef, rows: Row[], timezone: string): ColDef
       col.comparator = (a, b, na, nb) => byStamp(a, b, na?.data, nb?.data);
     }
     if (c.kind === "long") col.tooltipField = c.field;
-    if (c.href) Object.assign(col, { cellRenderer: Link, cellRendererParams: { href: c.href } });
+    if (c.href) Object.assign(col, { cellRenderer: Link, cellRendererParams: { href: c.href, secondary: c.secondary } });
     if (c.kind === "code") col.cellClass = "font-mono text-[0.9em]";
     if (c.kind === "long") Object.assign(col, { wrapText: true, autoHeight: true, flex: 3 });
     if (c.kind === "rank") Object.assign(col, { flex: 0, width: col.minWidth });
@@ -134,7 +144,7 @@ export function Grid({ def, store, timezone }: { def: TableDef; store: Store; ti
       g.applyTransaction(t);
       // A link cell's text may stay while its link comes or goes (the owner arrives after
       // the rows): the grid redraws only a cell whose own value changed.
-      const links = def.columns.filter((c) => c.href).map((c) => c.field);
+      const links = def.columns.filter((c) => c.href || c.secondary).map((c) => c.field);
       if (links.length && t.update.length) g.refreshCells({ columns: links, force: true, suppressFlash: true });
       // Columns are sized from the first rows there are, before anyone changes them.
       if (!sized.current && t.add.length) {

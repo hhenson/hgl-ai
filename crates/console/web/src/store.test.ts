@@ -1,6 +1,8 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { Transaction } from "./diff";
-import { columnDefs } from "./Grid";
+import { columnDefs, LinkedText } from "./Grid";
 import { Store } from "./store";
 import { SCHEDULED, TABLES } from "./tables";
 
@@ -18,6 +20,18 @@ const tree = (seat: string, issue: number, review = false, last = "-\t-\t-\t-") 
   `# tree\tlab1\t${seat}\talpha\t${issue}\t${review ? "review" : "implement"}\t20261128T080000Z\t${last}\n`;
 
 describe("Store", () => {
+  it("links a task's issue and pull request separately", () => {
+    const html = renderToStaticMarkup(createElement(LinkedText, {
+      text: "alpha #552", url: "https://github.com/o/alpha/issues/552",
+      secondary: "PR #554", secondaryUrl: "https://github.com/o/alpha/pull/554",
+    }));
+    expect(html).toContain('href="https://github.com/o/alpha/issues/552"');
+    expect(html).toContain('href="https://github.com/o/alpha/pull/554"');
+    expect(html).toContain("alpha #552");
+    expect(html).toContain("PR #554");
+    expect(html).toContain("→");
+  });
+
   it("shows the preferred train order and rejects malformed rows", () => {
     const { s } = store();
     s.put("HGL_STATE", "prs", "# train\talpha\t7\t1\tready\n# train\talpha\t9\t2\tauthor-working\n# train\tbad/repo\t1\t3\tready\n");
@@ -38,18 +52,20 @@ describe("Store", () => {
       ] }) +
       car(7, 2, { state: "held", receipt: "r1 (gpt): clean" }) +
       car(3, 1, { repo: "beta", car: true, state: "would merge" }) +
-      "# car\tnot json\n# car\t{\"repo\":\"bad/repo\",\"pr\":1}\n");
+      "# taskpr\talpha\t552\t9\n# car\tnot json\n# car\t{\"repo\":\"bad/repo\",\"pr\":1}\n");
     s.setContext({ githubOwner: "o" });
     s.flush();
     // Each repository's own order, and the cars told from those waiting to enter.
     expect(s.rows("scheduled").map((r) => [r.repo, r.position, r.place, r.pr, r.state, r.builds, r.receipt])).toEqual([
-      ["alpha", 1, "in train", "alpha #9", "waiting for build", "linux: pass; macos: queued on mac1", "none at this head"],
+      ["alpha", 1, "in train", "alpha #552", "waiting for build", "linux: pass; macos: queued on mac1", "none at this head"],
       ["alpha", 2, "waiting", "alpha #7", "held", null, "r1 (gpt): clean"],
       ["beta", 1, "in train", "beta #3", "would merge", null, "none at this head"],
     ]);
     const sorted = columnDefs(SCHEDULED, [], "UTC").filter((c) => c.sort).map((c) => [c.field, c.sort, c.sortIndex]);
     expect(sorted).toEqual([["repo", "asc", 0], ["position", "asc", 1]]);
-    expect(s.rows("scheduled")[0].pr_url).toBe("https://github.com/o/alpha/pull/9");
+    expect(s.rows("scheduled")[0]).toMatchObject({
+      pr_url: "https://github.com/o/alpha/issues/552", task_pr: "PR #9", task_pr_url: "https://github.com/o/alpha/pull/9",
+    });
     expect(s.rows("prs")).toEqual([]);
     expect(s.getMeta().notes.landings.readAt).toBe(Date.UTC(2026, 10, 28, 9, 56));
 
@@ -74,6 +90,8 @@ describe("Store", () => {
         id: "lab1.w1.alpha-7",
         task: "alpha #7",
         task_url: null,
+        task_pr: null,
+        task_pr_url: null,
         seat: "w1",
         work: "implement",
         stage: "assigned",
@@ -162,7 +180,7 @@ describe("Store", () => {
       // A retained review tree of a landed task, and a task whose notes aged out.
       tree("r1", 8, true, "landed\tcontroller\tall\t20261128T090000Z") +
       tree("w2", 9));
-    s.put("HGL_STATE", "prs", "# read 20261128T095500Z\nalpha\t12\t2222\topen\tfindings\t1\tfail\tx\n# pr\talpha\t12\t2\t3\n");
+    s.put("HGL_STATE", "prs", "# read 20261128T095500Z\nalpha\t12\t2222\topen\tfindings\t1\tfail\tx\n# pr\talpha\t12\t2\t3\n# taskpr\talpha\t7\t12\n");
     s.put("HGL_STATE", "landed.log", "20261127T040000Z alpha #5 0123abcd\n");
     s.put("HGL_STATE", "backlog", "# read 20261128T094500Z\n# priority beta\nalpha\t9\tcodex\t20261101T000000Z\tNine\nalpha\t7\tcodex\t20261101T000000Z\tNine\n");
     s.setContext({ githubOwner: "o", githubRepos: ["alpha", "beta"] });
@@ -171,6 +189,9 @@ describe("Store", () => {
       ["w1", "alpha #7", "https://github.com/o/alpha/issues/7", "20261128T094000Z"],
       ["w2", "idle", null, null],
       ["r1", "inbox: notes outside a task", null, "20261128T095900Z"],
+    ]);
+    expect(s.rows("hosts").map((r) => [r.doing_pr, r.doing_pr_url])).toEqual([
+      ["PR #12", "https://github.com/o/alpha/pull/12"], [null, null], [null, null],
     ]);
     expect(s.rows("hosts").map((r) => r.effort)).toEqual(["high", null, null]);
     const tasks = Object.fromEntries(s.rows("tasks").map((r) => [r.id, [r.task, r.stage, r.turn]]));
@@ -183,6 +204,11 @@ describe("Store", () => {
       "lab1.r1.alpha-8-review": ["alpha #8", "done", "idle"],
       "lab1.w2.alpha-9": ["alpha #9", "in progress", "idle"],
     });
+    expect(s.rows("tasks").find((r) => r.id === "lab1.w1.alpha-7")).toMatchObject({
+      task: "alpha #7", task_url: "https://github.com/o/alpha/issues/7",
+      task_pr: "PR #12", task_pr_url: "https://github.com/o/alpha/pull/12",
+    });
+    expect(s.rows("tasks").find((r) => r.id === "lab1.w2.alpha-9")).toMatchObject({ task_pr: null, task_pr_url: null });
     // The queue's title (as on main) reaches no other table.
     for (const t of ["hosts", "tasks", "prs", "landings"]) expect(JSON.stringify(s.rows(t))).not.toContain("Nine");
     expect(s.rows("prs")[0]).toMatchObject({
