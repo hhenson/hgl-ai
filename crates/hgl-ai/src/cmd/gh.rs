@@ -309,8 +309,7 @@ struct GateArgs {
     pr: u64,
     /// The full 40-character head the merge is for.
     head: String,
-    /// The bot reviewed HEAD with findings and every one is triaged (threads answered and resolved).
-    #[arg(long)]
+    #[arg(long, hide = true)]
     triaged: bool,
     /// The flagged added lines of HEAD were read and hold no real local path.
     #[arg(long)]
@@ -344,7 +343,6 @@ impl GateArgs {
             gate: Opts {
                 pinned_main: None,
                 train: false,
-                triaged: self.triaged,
                 hygiene_read: self.hygiene_read,
                 no_update: self.no_update,
                 closes: self.closes,
@@ -827,6 +825,9 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             if interval.is_zero() {
                 anyhow::bail!("interval must be positive");
             }
+            if s.review_bot.is_empty() {
+                return Ok(EXIT_OK);
+            }
             let bus = Bus::connect(&cfg).await?;
             loop {
                 let results = match hgl_ai_gh::bot_request::pass(&gh, &s, &bus, dry_run).await {
@@ -880,6 +881,9 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 },
         } => {
             use hgl_ai_gh::bot_request::{self, Request};
+            if s.review_bot.is_empty() {
+                return Err(NotReady("review bot is disabled".into()).into());
+            }
             let outcome = if dry_run {
                 bot_request::verify_owner(&gh, &s)
                     .await

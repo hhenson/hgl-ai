@@ -403,8 +403,26 @@ async fn split_pr_landing_tier_uses_registered_task_and_closes() {
     assert!(gh.calls().iter().all(|call| !call.contains("issues/980")));
 }
 
+async fn clean_gate_receipt(bus: &Bus, s: &crate::Settings, repo: &str, head: &str, main: &str) {
+    register_pr_author(bus, repo).await;
+    let mut receipt = crate::state::parse_receipt(&fixture("receipt.json")).unwrap();
+    receipt.repo = repo.into();
+    receipt.head = head.into();
+    receipt.main = main.into();
+    let mut note = Note::new(
+        receipt.reviewer.clone(),
+        s.controller.clone(),
+        Kind::Receipt,
+        serde_json::to_string(&receipt).unwrap(),
+    );
+    note.repo = Some(repo.into());
+    note.issue = receipt.pr;
+    note.head = Some(head.into());
+    bus.send(&note).await.unwrap();
+}
+
 #[tokio::test]
-async fn both_landing_commands_merge_tier_one_without_a_receipt() {
+async fn both_landing_commands_merge_tier_one_with_a_receipt_and_no_bot() {
     let repo = "hgl-ai";
     let main = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
     let mut s = settings();
@@ -424,12 +442,20 @@ async fn both_landing_commands_merge_tier_one_without_a_receipt() {
     for full_landing in [false, true] {
         let Some(h) = hub() else { return };
         let b = bus(&h).await;
+        clean_gate_receipt(&b, &s, repo, HEAD, main).await;
+        let now = hgl_ai_proto::utc_now_stamp();
+        b.state_put(
+            state::KEY_PRS,
+            &format!("# read {now}\n{repo}\t7\t{HEAD}\topen\tlimit\t1\tpass\t{now}"),
+        )
+        .await
+        .unwrap();
         let gh = FakeGh::default()
             .approved_landing(&s.full(repo), HEAD, main, &pr)
             .on("pulls/7/merge-async", MERGED_ASYNC)
             .on("pulls/7/files", &fixture("pr-files.json"))
             .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
-            .on("issues/7/comments", &fixture("comments-clean.json"))
+            .on("issues/7/comments", "[]")
             .on("/events?per_page=100", "[]")
             .on("issues/7", &format!(r#"{{"number":7,"labels":[],"pull_request":{{}},"repository_url":"https://api.github.com/repos/{}"}}"#, s.full(repo)))
             .on("issues/980", &format!(r#"{{"number":980,"labels":[],"repository_url":"https://api.github.com/repos/{}"}}"#, s.full(repo)))
@@ -1557,7 +1583,9 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     let gate = s.gates.entry(repo.into()).or_default();
     gate.checks = vec!["lint".into()];
     gate.verdicts.clear();
-    let gh = FakeGh::default()
+    let scripted_gate = |nodes: &[serde_json::Value]| {
+        FakeGh::default()
+        .on("reviewThreads", &json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":nodes}}}}}).to_string())
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
         .on("pulls/7", &tiered_pr(&s, &head, &main, &["tier-2"]).to_string())
@@ -1567,10 +1595,6 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
         .on("/events?per_page=100", "[]")
         .on("issues/980", &json!({"number": 980, "labels": [], "repository_url": format!("https://api.github.com/repos/{}", s.full(repo))}).to_string())
-        .on(
-            "graphql",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
-        )
         .on(
             "issues/7/comments",
             &fixture("comments-clean.json").replace(HEAD, &head).replace(&HEAD[..10], &head[..10]),
@@ -1583,7 +1607,9 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
             &format!("commits/{head}/check-runs"),
             r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#,
         )
-        .on(&format!("commits/{head}/status?"), r#"{"statuses":[]}"#);
+        .on(&format!("commits/{head}/status?"), r#"{"statuses":[]}"#)
+    };
+    let gh = scripted_gate(&[]);
     let receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
     let send = async |sha: &str, family: Family, verdict: Verdict| {
         let mut receipt = receipt.clone();
@@ -1603,10 +1629,10 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         note.head = Some(sha.into());
         b.send(&note).await.unwrap();
     };
-    let run = async || {
-        let pr = crate::gate::fetch_pr(&gh, &s, repo, 7).await.unwrap();
+    let run = async |gh: &FakeGh| {
+        let pr = crate::gate::fetch_pr(gh, &s, repo, 7).await.unwrap();
         evaluate(
-            &gh,
+            gh,
             &s,
             Some(&b),
             repo,
@@ -1699,7 +1725,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
             result.outcome.line
         );
     }
-    let o = run().await;
+    let o = run(&gh).await;
     assert_eq!(o.kind(), GateKind::WouldMerge, "{}", o.line);
     assert!(
         o.line.contains(&format!("receipt carried from {reviewed}")),
@@ -1707,13 +1733,47 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         o.line
     );
 
+    let thread = |commit: &str, priority, resolved| {
+        json!({
+            "isResolved":resolved,"comments":{"nodes":[{
+                "author":{"login":s.review_bot,"__typename":"Bot"},
+                "originalCommit":{"oid":commit},
+                "commit":{"oid":head},
+                "body":format!("![{priority} Badge](badge) A finding")
+            }]}
+        })
+    };
+    for (commit, priority, resolved, blocks) in [
+        (reviewed.as_str(), "P1", false, true),
+        (middle.as_str(), "P0", false, true),
+        (reviewed.as_str(), "P1", true, false),
+        (middle.as_str(), "P2", false, false),
+        (main.as_str(), "P1", false, false),
+    ] {
+        let o = run(&scripted_gate(&[thread(commit, priority, resolved)])).await;
+        if blocks {
+            assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
+            assert!(!o.approved());
+            assert!(
+                o.line.contains(&format!(
+                    "unresolved bot P0/P1 threads at carried commit {}",
+                    &commit[..8]
+                )),
+                "{}",
+                o.line
+            );
+        } else {
+            assert_eq!(o.kind(), GateKind::WouldMerge, "{}", o.line);
+        }
+    }
+
     send(&middle, Family::Claude, Verdict::Findings).await;
     send(&middle, Family::Gpt, Verdict::Clean).await;
-    let o = run().await;
+    let o = run(&gh).await;
     assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
 
     send(&middle, Family::Claude, Verdict::Clean).await;
-    let o = run().await;
+    let o = run(&gh).await;
     assert_eq!(o.kind(), GateKind::WouldMerge, "{}", o.line);
     assert!(
         o.line.contains(&format!("receipt carried from {middle}")),
@@ -1721,9 +1781,13 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         o.line
     );
 
+    let past_receipt = scripted_gate(&[thread(&reviewed, "P1", false)]);
+    let o = run(&past_receipt).await;
+    assert_eq!(o.kind(), GateKind::WouldMerge, "{}", o.line);
+
     send(&head, Family::Claude, Verdict::Findings).await;
     send(&head, Family::Gpt, Verdict::Clean).await;
-    let o = run().await;
+    let o = run(&gh).await;
     assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
     assert!(
         o.line.contains("receipts at the head have findings"),
@@ -1732,7 +1796,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     );
 
     send(&head, Family::Claude, Verdict::Clean).await;
-    let o = run().await;
+    let o = run(&gh).await;
     assert_eq!(o.kind(), GateKind::WouldMerge, "{}", o.line);
     assert!(o.line.contains("receipt r1/claude"), "{}", o.line);
 }
@@ -3680,6 +3744,7 @@ async fn delegated_landing_finishes_its_own_branch_update() {
 
     let mut s = settings();
     s.clone_url = path.to_str().unwrap().into();
+    s.receipt_carry_url.clone_from(&s.clone_url);
     s.repos = vec![repo.into()];
     s.pins.clear();
     let gate = s.gates.get_mut(repo).unwrap();
@@ -3699,6 +3764,7 @@ async fn delegated_landing_finishes_its_own_branch_update() {
     for (candidate, restart) in [(&updated, false), (&unrelated, false), (&updated, true)] {
         let Some(h) = hub() else { return };
         let b = bus(&h).await;
+        clean_gate_receipt(&b, &s, repo, &head, &main).await;
         let pr = |sha: &str| tiered_pr(&s, sha, &main, &["tier-1"]).to_string();
         let files = r#"{"ahead_by":1,"files":[{"filename":"docs/help.md","status":"modified","additions":1,"deletions":0}]}"#;
         let approval = serde_json::json!({"user":{"login":"hhenson"},"state":"APPROVED","commit_id":candidate,"id":12});
@@ -3845,6 +3911,7 @@ async fn delegated_landing_returns_each_wait_and_merges_on_a_fresh_attempt() {
     rules.checks = vec!["lint".into()];
     rules.hosted = hgl_ai_config::github::HostedChecks::Required;
     let (head, main) = (&r.head, &r.m1);
+    clean_gate_receipt(&r.b, &s, repo, head, main).await;
     let rev = hgl_ai_build::store::recipe_put(&r.b, &GATE_RECIPE.replace("demo", repo), None)
         .await
         .unwrap()
@@ -3854,7 +3921,7 @@ async fn delegated_landing_returns_each_wait_and_merges_on_a_fresh_attempt() {
     let now = hgl_ai_proto::utc_now_stamp();
     r.b.state_put(
         state::KEY_PRS,
-        &format!("# read {now}\n{repo}\t7\t{head}\topen\tclean\t1\tpass\t{now}"),
+        &format!("# read {now}\n{repo}\t7\t{head}\topen\tnone\t0\tfail\t{now}"),
     )
     .await
     .unwrap();
@@ -3915,7 +3982,7 @@ async fn delegated_landing_returns_each_wait_and_merges_on_a_fresh_attempt() {
     let table = land().await;
     assert_eq!(table.outcome.kind(), crate::gate::Kind::Wait);
     assert!(
-        table.outcome.line.contains("1 unresolved"),
+        table.outcome.line.contains("a check failed"),
         "{}",
         table.outcome.line
     );
