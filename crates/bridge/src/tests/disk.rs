@@ -301,11 +301,16 @@ async fn a_disk_alert_survives_a_failed_send_and_a_restart() {
         serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
     st["pending"] = serde_json::json!({"level": "critical", "note": first});
     std::fs::write(&state, st.to_string()).unwrap();
+    // Other data now (review on #566, seq 8671): a note made again from it, even in the same
+    // second, differs from the one recorded; only a replay of the record matches.
+    h.disk.0.store(149 * crate::disk::GB, Ordering::SeqCst);
     let restarted = h.bridge(&h.cfg, h.bus.clone());
     beat_until(&restarted, "resent", || alerts().len() == 2).await;
     beats(&restarted, 3).await;
     let sent = alerts();
     assert_eq!(sent.len(), 2, "only the pending one");
+    assert_eq!(sent[1].body, first.body, "the recorded note, replayed");
+    assert!(sent[1].body.contains("150 GB free"), "{}", sent[1].body);
     assert_eq!(sent[1].msg_id(), sent[0].msg_id(), "the hub drops the copy");
 }
 
