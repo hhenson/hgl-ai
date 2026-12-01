@@ -102,7 +102,7 @@ pub struct Precheck {
     pub credential_file: Option<String>,
     /// Record judgement evidence without enforcing it. Multiple models always run in shadow.
     pub shadow: bool,
-    /// Longest wait for a bot round, measured from the Ready note.
+    /// Legacy bot wait setting, accepted for compatibility.
     pub bot_wait: String,
 }
 

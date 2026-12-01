@@ -1229,9 +1229,7 @@ async fn run<G: Gh>(
                     if matches!(pending.action, Action::Review { .. }) {
                         let facts = Facts::load(bus, settings, infos).await?;
                         let action = facts.plan(gh, &item.note).await?;
-                        if let Some(pr) =
-                            prepare_review(bus, settings, lease, &item.note, &action).await?
-                        {
+                        if let Some(pr) = screen_review(bus, &action).await? {
                             c.waiting.insert(seq, pr);
                             c.finish(seq, None);
                             c.save(bus, lease, &mut revision).await?;
@@ -1298,7 +1296,7 @@ async fn run<G: Gh>(
         } else {
             Action::forward(&settings.controller)
         };
-        if let Some(pr) = prepare_review(bus, settings, lease, &item.note, &action).await? {
+        if let Some(pr) = screen_review(bus, &action).await? {
             c.waiting.insert(item.seq, pr);
             c.finish(item.seq, None);
             c.save(bus, lease, &mut revision).await?;
@@ -1345,24 +1343,11 @@ async fn run<G: Gh>(
     .await
 }
 
-/// Start the owner bot round even when pre-checks park the Ready to await it.
-async fn prepare_review(
-    bus: &Bus,
-    settings: &Settings,
-    lease: &LandLock,
-    note: &Note,
-    action: &Action,
-) -> Result<Option<u64>> {
+/// Park a routed Ready when a pre-check rule list is installed.
+async fn screen_review(bus: &Bus, action: &Action) -> Result<Option<u64>> {
     let Action::Review { pr, .. } = action else {
         return Ok(None);
     };
-    if !settings.review_bot.is_empty() {
-        let (Some(repo), Some(head)) = (note.repo.as_deref(), note.head.as_deref()) else {
-            return Err(invalid("routed review needs a repository and head"));
-        };
-        lease.confirm("queueing bot review request").await?;
-        crate::bot_request::enqueue(bus, settings, repo, *pr, head).await?;
-    }
     Ok(bus.precheck_rules_get().await?.map(|_| *pr))
 }
 
@@ -1394,6 +1379,51 @@ fn review_note(action: &Action, n: &Note, url: &str) -> Note {
         n.sender,
     );
     routed_note(to, n, Kind::Review, *pr, body)
+}
+
+pub(crate) async fn add_bot_threads(
+    gh: &impl Gh,
+    settings: &Settings,
+    note: &mut Note,
+) -> Result<()> {
+    let (Some(repo), Some(head)) = (note.repo.as_deref(), note.head.as_deref()) else {
+        return Ok(());
+    };
+    let links = match crate::gate::advisory_bot_threads(gh, settings, repo, note.issue, head).await
+    {
+        Ok(links) if links.is_empty() => return Ok(()),
+        Ok(links) => links,
+        Err(e) if stop_round(&e) => return Err(e),
+        Err(_) => {
+            let original = note.body.len();
+            note.body.push_str("\nOpen bot threads could not be listed. Check the PR review threads and reply to the ones at this head.\n");
+            if check_note(note).is_err() {
+                note.body.truncate(original);
+            }
+            return Ok(());
+        }
+    };
+    let original = note.body.len();
+    note.body.push_str("\nOpen bot threads at this head. Reply to each thread. Send back findings that need fixes, defer to a linked issue, or dismiss with a reason. Resolve threads once addressed.\n");
+    let fallback = format!(
+        "See all open threads at https://github.com/{}/pull/{}/files.\n",
+        settings.full(repo),
+        note.issue
+    );
+    for link in links {
+        let len = note.body.len();
+        note.body.push_str(&format!("- {link}\n{fallback}"));
+        if check_note(note).is_err() {
+            note.body.truncate(len);
+            note.body.push_str(&fallback);
+            break;
+        }
+        note.body.truncate(note.body.len() - fallback.len());
+    }
+    if check_note(note).is_err() {
+        note.body.truncate(original);
+    }
+    Ok(())
 }
 
 fn marked_merge_only(note: &Note) -> bool {
@@ -1606,7 +1636,8 @@ async fn execute_merge_review(
         let body = format!(
             "[coord] Review: {repo}#{pr} at {head}\n\nReview only the merge of {merge_base} and its resolution since {prior}.\nCurrent main {main}.\n"
         );
-        let review = routed_note(to, note, Kind::Review, *pr, body);
+        let mut review = routed_note(to, note, Kind::Review, *pr, body);
+        add_bot_threads(gh, settings, &mut review).await?;
         deliver(bus, lease, item.seq, pending.line.clone(), review).await
     }.await;
     if let Some(landing) = landing {
@@ -1644,7 +1675,11 @@ async fn execute<G: Gh>(
                 item.seq
             ),
         ),
-        action @ Action::Review { url, .. } => review_note(action, n, url),
+        action @ Action::Review { url, .. } => {
+            let mut note = review_note(action, n, url);
+            add_bot_threads(gh, s, &mut note).await?;
+            note
+        }
         Action::MergeReview { .. } => {
             return execute_merge_review(gh, s, bus, lease, item, pending, infos).await;
         }

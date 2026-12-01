@@ -327,10 +327,19 @@ async fn merge_only_ready_routes_to_prior_reviewer_without_queueing_the_bot() {
     );
 
     let restarted = self::bus(&hub).await;
-    let github = gh(&head, &previous).on("pulls/7", &live_pr).on(
-        "issues/7/comments",
-        &mirror(&head, &settings.note_authors[0]),
-    );
+    let threads = json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{
+        "isResolved":false,"comments":{"nodes":[{
+            "author":{"login":settings.review_bot},"originalCommit":{"oid":head},
+            "url":"https://github.com/owner/alpha/pull/7#discussion_r739"
+        }]}
+    }]}}}}});
+    let github = gh(&head, &previous)
+        .on("pulls/7", &live_pr)
+        .on(
+            "issues/7/comments",
+            &mirror(&head, &settings.note_authors[0]),
+        )
+        .on("reviewThreads", &threads.to_string());
     let github = tier_reads(github, &settings, &head, &main, "src/changed.rs", &[]);
     let (first, second) = tokio::join!(
         crate::routing::round(&github, &settings, &bus, &current_infos),
@@ -361,6 +370,7 @@ async fn merge_only_ready_routes_to_prior_reviewer_without_queueing_the_bot() {
     assert!(reviews[0].note.body.contains(&format!(
         "Review only the merge of {main} and its resolution since {previous}"
     )));
+    assert!(reviews[0].note.body.contains("#discussion_r739"));
     assert!(restarted.state_keys("botreq.").await.unwrap().is_empty());
 
     // An exact predecessor that landed may still be present in the train snapshot.

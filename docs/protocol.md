@@ -200,8 +200,8 @@ A Ready with `(merge only)` on its first line can return to the prior reviewer
 after a clean receipt and a matching Ready comment from a configured GitHub
 author. Its new head must have exactly two parents, the reviewed head first and
 current main or the train's requested predecessor second. The coordinator
-queues the bot round at the new head and requests review of the merge and its
-resolution.
+requests review of the merge and its resolution, including any open bot threads at
+that head.
 A forwarded Ready opens with the reason the controller must arrange review, the
 round number and prior reviewer when known. The original body follows, or its
 stream sequence if the body will not fit. The digest records the same handoff.
@@ -228,11 +228,10 @@ also gets Readys after two distinct heads received reviews and Readys for PRs la
 `risk-high`.
 
 For an automatic pool, a standing Ready from an allowed GitHub author is checked
-against retained review requests at the exact PR head. After 30 minutes (or the
-configured pre-check bot wait if longer), the coordinator alerts the controller
-when a Ready still stands without a review request. A parked Ready gets the full
-bot wait from the source note. An escalation leaves the watchdog active. The
-alert is sent once per standing Ready while it is retained.
+against retained review requests at the exact PR head. After 30 minutes the
+coordinator alerts the controller when a Ready still stands without a review
+request. An escalation leaves the watchdog active. The alert is sent once per
+standing Ready while it is retained.
 
 - **PROTO-20 — Owner and screen notes.** A note with sender `owner` travels on
   `hgl.notes.owner.<recipient>`, which only the console's hub user may publish. The
@@ -458,7 +457,7 @@ alert is sent once per standing Ready while it is retained.
 | `landing.<repo>.batch-<n>` | `gh batch` | Review batch main, tip, member heads and tasks, draft PR, drop history and pending operation. The largest allocated number is the repository's counter. The landing lock fences writes. |
 | `landing.<repo>.e` | the landing lock | The epoch: JSON `{"holder","at","generation","locks"}`, written when the lock is taken; its sequence is the holder's fence token. Never a record; scans skip it. |
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
-| `botreq.<digest>` | coordinator, owner bot worker | An exact-head bot request queued by review routing. The owner worker uses the same intent for recovery, removes it after recording the request, and retries independently of the PR table. |
+| `botreq.<digest>` | owner bot worker | An explicit exact-head bot request intent. The owner worker uses it for recovery and removes it after recording the request. |
 | `gate.build.<digest>` | gate requester, builder for expiry | Shared dispatch intent for repo, head, main, active recipe revision and platform. Revision-checked creation selects the build ID and originating PR verdict key. A stable message ID makes dispatch recoverable. |
 | `train.build.<repo>.<pr>.<name>` | older train clients, builder for cleanup | Legacy request slot. Gate clients can resume a matching dispatch. |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |

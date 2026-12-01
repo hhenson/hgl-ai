@@ -1424,41 +1424,52 @@ const THREADS_QUERY: &str = "query($owner: String!, $name: String!, $endCursor: 
   repository(owner: $owner, name: $name) { pullRequest(number: NUMBER) {
     reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes {
       isResolved
-      comments(first: 1) { nodes { author { login __typename } body originalCommit { oid } commit { oid } } }
+      comments(first: 1) { nodes { author { login __typename } url body originalCommit { oid } commit { oid } } }
     } }
   } }
 }";
 
-/// Human threads need resolution. Of the configured bot's threads, only an open
-/// P1 from the head under review blocks.
-fn unresolved_threads(pages: &[Value], bot_login: &str, head: &str) -> u64 {
+fn review_threads(pages: &[Value]) -> impl Iterator<Item = &Value> {
     pages
         .iter()
         .filter_map(|p| p.pointer("/data/repository/pullRequest/reviewThreads/nodes"))
         .filter_map(Value::as_array)
         .flatten()
+        .filter(|t| t["isResolved"].as_bool() == Some(false))
+}
+
+fn bot_author(comment: &Value, bot_login: &str) -> bool {
+    comment
+        .pointer("/author/login")
+        .and_then(Value::as_str)
+        .is_some_and(|login| crate::bot::is_bot(login, bot_login))
+}
+
+fn original_head(comment: &Value) -> Option<&str> {
+    comment
+        .pointer("/originalCommit/oid")
+        .or_else(|| comment.pointer("/commit/oid"))
+        .and_then(Value::as_str)
+}
+
+/// Human threads need resolution. Of the configured bot's threads, only an open
+/// P1 from the head under review blocks.
+fn unresolved_threads(pages: &[Value], bot_login: &str, head: &str) -> u64 {
+    review_threads(pages)
         .filter(|t| {
-            if t.get("isResolved").and_then(Value::as_bool) != Some(false) {
-                return false;
-            }
             let Some(comment) = t.pointer("/comments/nodes/0") else {
                 return true;
             };
-            let login = comment.pointer("/author/login").and_then(Value::as_str);
             if bot_login.is_empty() {
                 return comment
                     .pointer("/author/__typename")
                     .and_then(Value::as_str)
                     != Some("Bot");
             }
-            if !login.is_some_and(|login| crate::bot::is_bot(login, bot_login)) {
+            if !bot_author(comment, bot_login) {
                 return true;
             }
-            let commit = comment
-                .pointer("/originalCommit/oid")
-                .or_else(|| comment.pointer("/commit/oid"))
-                .and_then(Value::as_str);
-            commit.is_none_or(|sha| sha.eq_ignore_ascii_case(head))
+            original_head(comment).is_some_and(|sha| sha.eq_ignore_ascii_case(head))
                 && comment["body"].as_str().is_some_and(|body| {
                     body.lines()
                         .next()
@@ -1468,16 +1479,60 @@ fn unresolved_threads(pages: &[Value], bot_login: &str, head: &str) -> u64 {
         .count() as u64
 }
 
+async fn review_thread_pages<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    repo: &str,
+    pr: u64,
+) -> Result<Vec<Value>> {
+    let vars = [("owner", s.owner.clone()), ("name", repo.into())];
+    let query = THREADS_QUERY.replace("NUMBER", &pr.to_string());
+    exec::graphql(gh, &query, &vars, true).await
+}
+
 pub(crate) async fn blocking_threads<G: Gh>(
     gh: &G,
     s: &Settings,
     repo: &str,
     pr: &Pr,
 ) -> Result<u64> {
-    let vars = [("owner", s.owner.clone()), ("name", repo.into())];
-    let query = THREADS_QUERY.replace("NUMBER", &pr.number.to_string());
-    let pages = exec::graphql(gh, &query, &vars, true).await?;
+    let pages = review_thread_pages(gh, s, repo, pr.number).await?;
     Ok(unresolved_threads(&pages, &s.review_bot, &pr.head))
+}
+
+/// Open exact-head bot threads for a reviewer. Rebuild the links from numeric
+/// comment IDs so untrusted review text and URLs never enter a routing note.
+pub(crate) async fn advisory_bot_threads<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<Vec<String>> {
+    if s.review_bot.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pages = review_thread_pages(gh, s, repo, pr).await?;
+    let pr_url = format!("https://github.com/{}/pull/{pr}", s.full(repo));
+    let mut links = Vec::new();
+    for comment in review_threads(&pages).filter_map(|t| t.pointer("/comments/nodes/0")) {
+        if bot_author(comment, &s.review_bot)
+            && original_head(comment).is_some_and(|sha| sha.eq_ignore_ascii_case(head))
+        {
+            let link = comment["url"]
+                .as_str()
+                .and_then(|url| url.rsplit_once("#discussion_r"))
+                .and_then(|(_, id)| id.parse::<u64>().ok())
+                .map_or_else(
+                    || format!("{pr_url}/files"),
+                    |id| format!("{pr_url}#discussion_r{id}"),
+                );
+            if !links.contains(&link) {
+                links.push(link);
+            }
+        }
+    }
+    Ok(links)
 }
 
 /// The pull request as `pulls/N` gives it.

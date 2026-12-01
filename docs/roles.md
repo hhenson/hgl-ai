@@ -135,7 +135,9 @@ In practice:
   families in `HGL_TREES`. Set `[github.gate.<repo>] review_receipt = false` to
   exempt a repository. When the optional review bot is configured, its open P1
   threads from the landing head also block. Set `[github] review_bot = ""` to
-  disable it. For hgl-ai a receipt carries from a first-parent
+  disable it. The coordinator sends the open threads at the current head to the
+  reviewer, who replies to each thread and sends back fixes, defers to an issue,
+  or dismisses the finding. For hgl-ai a receipt carries from a first-parent
   ancestor when every intervening commit merges a commit reachable from `main`
   with no conflict outside documentation files (`docs/**`, `*.md`): a commit of
   `main`, or the head of the train car ahead once that car has landed (HPH
