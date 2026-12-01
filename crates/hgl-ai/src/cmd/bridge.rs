@@ -114,6 +114,7 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
         None
     };
     let cfg = ctx.load_config()?;
+    super::client::require_legacy_mode(&cfg)?;
     let timeout = a.handover_timeout.unwrap_or_else(|| cfg.turn_timeout());
     let control = if a.seats.iter().any(Seat::is_screen) {
         None
@@ -138,7 +139,7 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
                 if role.as_deref() == Some("screen")),
             "the screen needs its own screen-role hub credential"
         );
-        Some((Bus::connect_with(&cfg.hub.url, cred).await?, controller))
+        Some((Bus::connect_configured(&cfg, cred).await?, controller))
     } else {
         None
     };

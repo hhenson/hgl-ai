@@ -91,8 +91,13 @@ fn highest_tier(labels: &[Label]) -> Option<u8> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LandingTier {
     Labeled(u8),
+    /// A tier-1 release bump authenticated by the hub's exact PR record.
+    RecordedBump,
     Missing(u8),
-    TooLow { label: u8, minimum: u8 },
+    TooLow {
+        label: u8,
+        minimum: u8,
+    },
     Moved,
 }
 
@@ -734,7 +739,21 @@ pub(crate) async fn for_landing<G: exec::Gh>(
         return Ok(LandingTier::Moved);
     }
     let minimum = assessment.tier;
-    Ok(match highest_tier(&current.labels) {
+    let label = highest_tier(&current.labels);
+    if label == Some(1)
+        && minimum == 1
+        && latest.branch.starts_with("release-bump/")
+        && let Some(bus) = bus
+    {
+        let full = s.full(repo);
+        if latest.head_is_on(&full)
+            && current.base.repo.full_name.eq_ignore_ascii_case(&full)
+            && crate::bump::recorded_landing(bus, repo, &latest, main).await?
+        {
+            return Ok(LandingTier::RecordedBump);
+        }
+    }
+    Ok(match label {
         Some(label) if label >= minimum => LandingTier::Labeled(label),
         Some(label) => LandingTier::TooLow { label, minimum },
         None => LandingTier::Missing(minimum),

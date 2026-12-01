@@ -4,7 +4,10 @@
 use std::future::Future;
 use std::time::Duration;
 
-use hgl_ai_bus::Result;
+use hgl_ai_bus::{
+    Result,
+    power::{Claim, PowerEvent, Presence},
+};
 use hgl_ai_proto::{HostRecord, Note, ProviderTurnUsage, QuotaRefusal, Seat, TaskKey, UsageRecord};
 use hgl_ai_tree::Registry;
 
@@ -21,6 +24,34 @@ pub trait BusApi: Registry + Send + Sync + 'static {
     fn state_get(&self, key: &str) -> impl Future<Output = Result<Option<String>>> + Send;
     fn precheck_rules_get(&self) -> impl Future<Output = Result<Option<(String, u64)>>> + Send;
     fn host_put(&self, rec: &HostRecord) -> impl Future<Output = Result<()>> + Send;
+    fn main_event(
+        &self,
+        _rec: &HostRecord,
+        _event: PowerEvent,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+    fn main_exit(&self, _host: &str, _id: &str) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+    fn power_event(
+        &self,
+        id: &str,
+        next: Presence,
+        event: PowerEvent,
+    ) -> impl Future<Output = Result<hgl_ai_proto::Power>> + Send;
+    fn power_salvage(
+        &self,
+        host: &str,
+        machine: &str,
+        seat: &Seat,
+    ) -> impl Future<Output = Result<Vec<(String, hgl_ai_bus::power::DisplacedTree)>>> + Send;
+    fn power_salvaged(
+        &self,
+        key: &str,
+        tree: &hgl_ai_bus::power::DisplacedTree,
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn power_exit(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
     fn host_del(&self, host: &str) -> impl Future<Output = Result<()>> + Send;
     fn host_del_if_unchanged(&self, rec: &HostRecord) -> impl Future<Output = Result<()>> + Send;
     /// The live host whose bridge serves `seat` (PROTO-6).
@@ -71,6 +102,7 @@ pub trait BusApi: Registry + Send + Sync + 'static {
 /// A held lease: refreshed at its revision (`BusError::LeaseLost` once it is not ours),
 /// released when done.
 pub trait LeaseApi: Send + Sync + 'static {
+    fn claim(&self) -> Claim;
     fn refresh(&mut self) -> impl Future<Output = Result<()>> + Send;
     /// `false`: it was no longer ours, so nothing was deleted.
     fn release(self) -> impl Future<Output = Result<bool>> + Send;
@@ -125,6 +157,46 @@ impl BusApi for hgl_ai_bus::Bus {
     async fn host_put(&self, rec: &HostRecord) -> Result<()> {
         hgl_ai_bus::Bus::host_put(self, rec).await
     }
+    async fn main_event(&self, rec: &HostRecord, event: PowerEvent) -> Result<()> {
+        let id = rec.bridge.as_ref().expect("bridge record").id.as_str();
+        self.main_event(
+            &rec.host,
+            rec.policy.portable,
+            id,
+            event,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+    }
+    async fn main_exit(&self, host: &str, id: &str) -> Result<()> {
+        self.main_exit(host, id).await
+    }
+    async fn power_event(
+        &self,
+        id: &str,
+        next: Presence,
+        event: PowerEvent,
+    ) -> Result<hgl_ai_proto::Power> {
+        self.power_event(id, next, event).await
+    }
+    async fn power_salvage(
+        &self,
+        host: &str,
+        machine: &str,
+        seat: &Seat,
+    ) -> Result<Vec<(String, hgl_ai_bus::power::DisplacedTree)>> {
+        self.power_salvage(host, machine, seat).await
+    }
+    async fn power_salvaged(
+        &self,
+        key: &str,
+        tree: &hgl_ai_bus::power::DisplacedTree,
+    ) -> Result<()> {
+        self.power_salvaged(key, tree).await
+    }
+    async fn power_exit(&self, id: &str) -> Result<()> {
+        self.power_exit(id).await
+    }
     async fn host_del(&self, host: &str) -> Result<()> {
         hgl_ai_bus::Bus::host_del(self, host).await
     }
@@ -172,6 +244,9 @@ impl BusApi for hgl_ai_bus::Bus {
 }
 
 impl LeaseApi for hgl_ai_bus::Lease {
+    fn claim(&self) -> Claim {
+        self.claim()
+    }
     async fn refresh(&mut self) -> Result<()> {
         hgl_ai_bus::Lease::refresh(self).await
     }

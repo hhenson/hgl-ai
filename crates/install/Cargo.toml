@@ -13,6 +13,7 @@ workspace = true
 integration-tests = []
 
 [dependencies]
+rustix = { version = "1", features = ["fs"] }
 hgl-ai-usage.workspace = true
 hgl-ai-proto.workspace = true
 hgl-ai-config.workspace = true

@@ -242,6 +242,8 @@ async fn a_seat_another_hosts_bridge_serves_is_not_served() {
     let h = harness();
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
     h.bus.put_host(hgl_ai_proto::HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "build-2".into(),
         seats: vec![hgl_ai_proto::SeatRecord {
             profile: None,

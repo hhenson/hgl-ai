@@ -9,7 +9,50 @@ impl Bus {
 
     /// Send a note keyed by its source event when the note contents alone are not unique.
     pub async fn send_with_id(&self, note: &Note, msg_id: &str) -> Result<SendReceipt> {
-        self.publish_note(note, msg_id, None).await
+        self.publish_note(note, msg_id, None, None).await
+    }
+
+    /// Forward a routing result. For an attributed Ready or Receipt, attest to
+    /// the original publisher only after verifying its stored signed envelope.
+    pub async fn send_routed(
+        &self,
+        source: &StreamNote,
+        note: &Note,
+        msg_id: &str,
+    ) -> Result<SendReceipt> {
+        use hgl_ai_proto::Kind;
+        if self.note_signer.is_none()
+            || !matches!(note.kind, Kind::Ready | Kind::Receipt)
+            || note.kind != source.note.kind
+            || note.sender != source.note.sender
+        {
+            return self.send_with_id(note, msg_id).await;
+        }
+        let stream = self
+            .js
+            .get_stream_no_info(STREAM_NOTES)
+            .await
+            .map_err(|e| nats("opening the notes stream", e))?;
+        let stored = self
+            .stream_raw(STREAM_NOTES, &stream, source.seq, None)
+            .await?;
+        let signer = stored.and_then(|m| {
+            if parse_note(m.subject.as_str(), &m.payload).ok().as_ref() != Some(&source.note) {
+                return None;
+            }
+            note_auth::original_signer(&m.headers, &m.payload, m.time.unix_timestamp())
+        });
+        // Legacy publishers still route to unrestricted clients.
+        self.publish_note(
+            note,
+            msg_id,
+            None,
+            Some((
+                &source.note.recipient,
+                signer.as_deref().unwrap_or("unverified"),
+            )),
+        )
+        .await
     }
 
     /// The durable inbox of `seat`, created on first use (at provisioning for the screen).
@@ -60,6 +103,7 @@ impl Bus {
             info.config.ack_wait,
         );
         Ok(Inbox {
+            intake: self.intake.clone(),
             seat: seat.clone(),
             consumer,
             client: self.client.clone(),
