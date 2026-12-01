@@ -178,6 +178,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
             pr: 7,
             head: head.into(),
             main: "a".repeat(40),
+            review_base: None,
             reviewer: r2.clone(),
             family: Family::Gemini,
             model: "gemini-test".into(),

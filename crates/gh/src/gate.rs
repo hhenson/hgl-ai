@@ -27,6 +27,7 @@
 
 mod carry;
 mod signoff;
+pub(crate) mod stack;
 
 use std::collections::BTreeMap;
 
@@ -445,6 +446,8 @@ pub struct Facts {
     pub threads: Option<BlockingThreads>,
     /// How many commits `main` has that the head does not.
     pub behind: Option<u64>,
+    /// An open PR contributing unlanded commits at this position, once checked.
+    pub predecessor: Option<Option<u64>>,
     /// Parents of the pull request's head.
     pub parents: Option<Vec<String>>,
     pub verdicts: Option<Vec<VerdictResult>>,
@@ -458,7 +461,7 @@ pub struct Facts {
     /// Where the head merges `main` into a reviewed parent: the pull request's files since
     /// the merge base of that parent, and what `main` gained since then.
     pub update_files: Option<(FileList, FileList)>,
-    /// The review receipts for this pull request, or why they could not be read.
+    /// Receipts for this PR, with clean delta receipts restricted to bases on actual main.
     pub receipts: Option<std::result::Result<Vec<SeenReceipt>, String>>,
     pub(crate) signoff: Option<signoff::Signoff>,
     /// The model families of the task's authors, or why they could not be read.
@@ -474,6 +477,7 @@ pub enum Need {
     Tier,
     Unresolved,
     Behind,
+    Predecessor,
     Parents,
     Verdicts,
     Checks,
@@ -636,15 +640,17 @@ pub enum GateFailure {
     ChecksFailed,
     BuildFailed,
     BuildNotRun,
+    Stacked,
 }
 
 impl GateFailure {
     pub(crate) fn carries_ready(self) -> bool {
-        matches!(self, Self::Unresolved | Self::BuildNotRun)
+        matches!(self, Self::Unresolved | Self::BuildNotRun | Self::Stacked)
     }
 
     pub(crate) fn reason(self) -> &'static str {
         match self {
+            Self::Stacked => "stack predecessor has not landed",
             Self::Blocked => "gate blocked",
             Self::Review => "review receipt rejected",
             Self::Findings => "review findings",
@@ -1000,6 +1006,13 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     }
     if pr.draft {
         return done(Kind::Blocked, format!("{line} draft BLOCKED"), false);
+    }
+    if let Some(n) = need!(f.predecessor, Need::Predecessor) {
+        return blocked(
+            GateFailure::Stacked,
+            format!("{line} stacked on #{n} (not landed) BLOCKED"),
+            false,
+        );
     }
     if rules.owner_bar {
         match need!(f.signoff, Need::Signoff) {
@@ -1458,7 +1471,7 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
         signoff.add_families(&mut authors);
     }
     facts.authors = Some(Ok(authors));
-    facts.receipts = Some(Ok(receipts(bus, s, repo, number).await?));
+    facts.receipts = Some(Ok(receipts_on_main(gh, s, bus, repo, number).await?));
     let verdicts = carry_verdicts(&facts);
     if verdicts.get(head) == Some(&Verdict::Findings) {
         return Ok(false);
@@ -1758,6 +1771,21 @@ pub async fn receipts(bus: &Bus, s: &Settings, repo: &str, pr: u64) -> Result<Ve
     Ok(out)
 }
 
+pub(crate) async fn receipts_on_main(
+    gh: &impl Gh,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+) -> Result<Vec<SeenReceipt>> {
+    let receipts = receipts(bus, s, repo, number).await?;
+    if !receipts.iter().any(|r| r.receipt.review_base.is_some()) {
+        return Ok(receipts);
+    }
+    let main = main_head(gh, s, repo).await?;
+    stack::eligible_receipts(gh, &s.full(repo), &main, receipts).await
+}
+
 /// The review receipts of every pull request, as [`receipts`] reads them.
 pub(crate) async fn all_receipts(bus: &Bus, s: &Settings) -> Result<Vec<SeenReceipt>> {
     let hosts = bus.hosts().await?;
@@ -1835,6 +1863,10 @@ async fn fill<G: Gh>(
                     .and_then(Value::as_u64)
                     .ok_or_else(|| resp("compare", "no ahead_by"))?,
             );
+        }
+        Need::Predecessor => {
+            f.predecessor =
+                Some(stack::predecessor(gh, &r, n, &head, main, f.verdict_base.as_deref()).await?);
         }
         Need::Parents => {
             f.parents = Some(parents(gh, &r, &head).await?);
@@ -1948,7 +1980,12 @@ async fn fill<G: Gh>(
         }
         Need::Receipts => {
             f.receipts = Some(match bus {
-                Some(b) => Ok(receipts(b, s, repo, n).await?),
+                Some(b) => {
+                    Ok(
+                        stack::eligible_receipts(gh, &r, main, receipts(b, s, repo, n).await?)
+                            .await?,
+                    )
+                }
                 None => Err(NO_HUB.into()),
             });
         }
@@ -2778,6 +2815,7 @@ mod tests {
             train_conflict: false,
             threads: Some(BlockingThreads::default()),
             behind: Some(0),
+            predecessor: Some(None),
             parents: Some(vec!["p".repeat(40)]),
             verdicts: None,
             checks: Some(vec![]),

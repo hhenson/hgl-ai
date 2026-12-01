@@ -29,6 +29,9 @@ pub struct ReviewReceipt {
     pub pr: u64,
     pub head: String,
     pub main: String,
+    /// Exact predecessor commit omitted by a stack delta review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_base: Option<String>,
     pub reviewer: Seat,
     #[serde(deserialize_with = "receipt_family")]
     pub family: Family,

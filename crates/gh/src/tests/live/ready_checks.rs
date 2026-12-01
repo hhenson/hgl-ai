@@ -841,6 +841,7 @@ async fn mechanical_lost_post_race_replay_and_two_round_limit() {
         pr: 7,
         head: HEAD.into(),
         main: "a".repeat(40),
+        review_base: None,
         reviewer: Seat::new("r1").unwrap(),
         family: hgl_ai_proto::Family::Claude,
         model: "test".into(),

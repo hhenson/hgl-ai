@@ -1630,7 +1630,7 @@ pub async fn request_review<G: crate::exec::Gh>(
         let issue = state::pr_task(&trees, repo, &pr.branch, car.pr);
         let authors = state::author_families(&trees, repo, issue);
         let hosts = bus.hosts().await?;
-        let receipts = crate::gate::receipts(bus, settings, repo, car.pr).await?;
+        let receipts = crate::gate::receipts_on_main(gh, settings, bus, repo, car.pr).await?;
         // Coordinator routing and the train share review requests. Do not
         // start another review tree for a request or authenticated receipt
         // already recorded at this head.
@@ -3333,7 +3333,7 @@ pub(crate) fn missing_carried_ready(info: &crate::table::PrInfo, left: &[Left]) 
         && ready_candidate(info, left).is_none()
 }
 
-/// Only an exact infrastructure departure with an unread comment window can
+/// Only a departure with an exact standing Ready and an unread comment window can
 /// need an extra GitHub read. The console renders the pending check from its batch.
 async fn complete_departed_ready(
     gh: &impl crate::exec::Gh,

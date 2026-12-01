@@ -3,7 +3,7 @@
 //! merge subject to repository rules, then
 //! `GET merge-async/{uuid}` until it reports `merged` or `failed`. It is the API GitHub
 //! requires for a stacked pull request; for one, it also merges the open pull requests
-//! below it, which the gate rules out by requiring the base `main`. Whether the pull
+//! below it. The gate requires a base of `main` and checks open PRs for unlanded commits. Whether the pull
 //! request merged is read back from it by the caller.
 
 use std::time::Duration;
@@ -536,6 +536,29 @@ pub(crate) async fn approved_request<G: Gh>(
             )
         }
     };
+    // A predecessor can open or move after the original gate, including during approval.
+    let checked = crate::guard::Checked::new(gh, crate::guard::Guard::new(bus, lock));
+    if let Some(pr) = Box::pin(crate::gate::stack::predecessor(
+        &checked,
+        &request.full,
+        request.number,
+        &request.head,
+        main,
+        None,
+    ))
+    .await?
+    {
+        if let Some(id) = approval_id {
+            dismiss(&checked, request, lock, id).await?;
+        }
+        return Ok((
+            Submission::new(Asked::Done(Merge::Refused {
+                why: format!("stacked on #{pr} (not landed)"),
+                stop: None,
+            })),
+            None,
+        ));
+    }
     confirm_target(gh, request, main, bus, lock, approval_id).await?;
     if let Some((settings, repo, closes)) = automatic {
         let checked = crate::guard::Checked::new(gh, crate::guard::Guard::new(bus, lock));
@@ -1144,6 +1167,32 @@ mod tests {
             }
         );
         assert_eq!(calls(&gh, "-X"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_predecessor_opened_since_the_gate_prevents_merge_dispatch() {
+        let target = MergeRequest::new("o/r", 7, HEAD).unwrap();
+        let peer = "c".repeat(40);
+        let gh = FakeGh::default()
+            .on(
+                "/reviews?",
+                &json!([{"user":{"login":"o"}, "state":"APPROVED", "commit_id":HEAD}]).to_string(),
+            )
+            .on(
+                "pulls?state=open",
+                &json!([{"number":8, "head":{"sha":peer}}]).to_string(),
+            )
+            .on(
+                &format!("compare/{OTHER}...{HEAD}"),
+                &json!({"ahead_by":2,"commits":[{"sha":peer},{"sha":HEAD}]}).to_string(),
+            );
+        let (submission, _) = approved_request(&gh, &target, OTHER, None, None, None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(submission.asked, Asked::Done(Merge::Refused { why, .. }) if why == "stacked on #8 (not landed)")
+        );
+        assert_eq!(calls(&gh, "-X PUT"), 0);
     }
 
     #[tokio::test]
