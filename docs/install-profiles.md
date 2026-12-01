@@ -438,23 +438,30 @@ the logged-in console owner uses the owner's normal shell environment and the
 recipe's resource limits. Other unconfined callers require the multi-user
 profile. Set `HGL_AI_LOG=info` to log the selected macOS step mode.
 
-Confined steps read the builder account's
-`~/.cache/hgl-ai/seatbelt-builder/cargo` and `npm` caches offline. Before the
-first step of a build, the builder fills them outside the profile, with
-network: `cargo fetch --locked` for the checkout's `Cargo.lock`, and
-`npm ci --ignore-scripts` on a copy of each `package.json` and
-`package-lock.json`. The fetch runs no project code. It starts outside the
-checkout with a clean environment and an empty `HOME`, so neither the
-checkout's `.cargo/`, `rust-toolchain.toml` or `.npmrc` nor the account's own
-configuration is read. A checkout with a symlink out of its tree is refused.
-Cargo still reads its home's `config.toml` and credentials, and steps write
-that home. The step profile therefore denies writes to them, to the home's
-own entry, and to the fetch stamps. A fetch refuses a Cargo home that already
-holds such a file.
-Each fetched lockfile leaves a stamp in its cache, so an unchanged lockfile is
-not fetched again. A failed fetch reports the build `not-run`, never `fail`;
-its log is `fetch-*.log` beside the step logs. `doctor`, run as the builder
-account, warns when main's `Cargo.lock` has not been fetched yet.
+Confined steps build offline. Before the first step of a build, the builder
+fetches dependencies outside the profile, with network, into the builder
+account's fetch cache `~/.cache/hgl-ai/seatbelt-fetch`. That cache holds a
+Cargo home, an npm cache and the fetch scratch. Only the fetch writes it;
+steps read it. Steps cannot write it, so no step can leave configuration or
+data for a later fetch. The steps' own Cargo home,
+`~/.cache/hgl-ai/seatbelt-builder/cargo`, keeps their extracted sources. Its
+`registry/cache`, `registry/index`, `git/db` and `git/checkouts` are links into
+the fetch cache, and the builder restores any link a step replaced. npm reads
+the fetch cache as its cache.
+
+The fetch is `cargo fetch --locked`, tried `--offline` first, for the
+checkout's `Cargo.lock`. For each `package-lock.json` it runs
+`npm ci --ignore-scripts` on a staged copy of the lockfile and its local
+inputs. The fetch runs no project code. It starts in the fetch cache with a
+clean environment and an empty `HOME`, so neither the checkout's `.cargo/`,
+`rust-toolchain.toml` or `.npmrc` nor a step's configuration is read. A
+checkout with a symlink out of its tree is refused. Freshness comes from the
+downloads: each is checked against its lockfile's checksum or integrity
+hash, and a corrupt one is fetched again. A failed fetch reports the build
+`not-run`, never `fail`; its log is `fetch-*.log` beside the step logs.
+`doctor`, run as the builder account, checks main's `Cargo.lock` against
+the downloads. It warns about anything missing and about a clone it cannot
+inspect.
 
 SSH-only macOS builders require a native builder installation. The builder
 skips such a `[[builder.remote]]` entry with a warning, alerts the controller,

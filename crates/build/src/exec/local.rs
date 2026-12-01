@@ -77,23 +77,19 @@ impl Local {
             run.grant(path, write).map(drop)
         })?;
         run.toolchain(&home)?;
+        // The fetch phase's downloads, read-only (hgl-ai#555): the steps' Cargo home
+        // links to them, and npm reads them as its cache. Steps write neither.
+        let fetched = hgl_ai_seatbelt::fetch_cache(&home);
+        for dir in ["cargo", "npm"] {
+            std::fs::create_dir_all(fetched.join(dir))?;
+        }
+        run.grant(&fetched, false)?;
         run.set_env("CARGO_HOME", cache.join("cargo"));
-        run.set_env("npm_config_cache", cache.join("npm"));
-        // The fetch phase runs outside this profile on the same caches: a step must not
-        // leave it configuration to run (a rustc wrapper in the Cargo home's config) nor
-        // stamps that skip a fetch (hgl-ai#555).
-        let cargo_home = step_cargo_home(&cache, step.cargo.as_ref());
-        let npm_cache = cache.join("npm");
-        for dir in [&cargo_home, &npm_cache] {
-            std::fs::create_dir_all(dir)?;
-        }
-        run.deny_write(&cargo_home, false)?;
-        for name in hgl_ai_seatbelt::CARGO_HOME_CONFIG {
-            run.deny_write(&cargo_home.join(name), false)?;
-        }
-        for dir in [&cargo_home, &npm_cache] {
-            run.deny_write(&dir.join(hgl_ai_seatbelt::FETCH_STAMPS), true)?;
-        }
+        run.set_env("npm_config_cache", fetched.join("npm"));
+        let npm_logs = cache.join("npm-logs");
+        std::fs::create_dir_all(&npm_logs)?;
+        run.set_env("npm_config_logs_dir", npm_logs);
+        run.set_env("npm_config_update_notifier", "false");
         // Recipe variables reach only env inside the sandbox, never the launcher
         // or dynamic loader. Drop the daemon's credentials before starting sh.
         let mut cmd = run.command("/usr/bin/env")?;
@@ -168,8 +164,9 @@ impl Local {
         )
     }
 
-    /// The fetch phase of profiled steps (hgl-ai#555): the caches [`Self::profiled_step`]
-    /// grants, filled outside its profile. Other modes have the network they need.
+    /// The fetch phase of profiled steps (hgl-ai#555): the fetch cache, written here
+    /// outside the profile and only read by [`Self::profiled_step`]s, then the steps'
+    /// Cargo home linked to it. Other modes have the network they need.
     fn profiled_fetch(
         &self,
         ws: &Workspace,
@@ -178,39 +175,31 @@ impl Local {
         cancel: &Cancel,
     ) -> Result<(), String> {
         let home = hgl_ai_seatbelt::service_home().map_err(|e| e.to_string())?;
-        let cache = hgl_ai_seatbelt::builder_cache(&home);
-        let cargo_home = step_cargo_home(&cache, cargo);
-        let parent = Path::new(&ws.tmp);
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", ws.tmp))?;
+        let fetched = hgl_ai_seatbelt::fetch_cache(&home);
+        let parent = fetched.join("tmp");
+        std::fs::create_dir_all(&parent).map_err(|e| format!("the fetch cache: {e}"))?;
         let scratch = tempfile::Builder::new()
             .prefix("fetch-")
-            .tempdir_in(parent)
-            .map_err(|e| format!("{}: {e}", ws.tmp))?;
-        let rustup_home = std::env::var_os("RUSTUP_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".rustup"));
-        let paths = super::fetch::Paths {
-            src: PathBuf::from(&ws.src),
-            cargo_home,
-            npm_cache: cache.join("npm"),
-            scratch: scratch.path().to_path_buf(),
-            rustup_home: rustup_home.is_dir().then_some(rustup_home),
-        };
+            .tempdir_in(&parent)
+            .map_err(|e| format!("the fetch cache: {e}"))?;
+        let paths =
+            super::fetch::paths(&home, PathBuf::from(&ws.src), scratch.path().to_path_buf());
         let tools = super::fetch::Tools {
             cargo: find_on_path("cargo"),
             npm: find_on_path("npm"),
         };
         let fetches = super::fetch::plan(&paths, &tools)?;
-        if fetches.is_empty() {
-            return Ok(());
+        if !fetches.is_empty() {
+            tracing::info!(
+                what = ?fetches.iter().map(|f| f.what.as_str()).collect::<Vec<_>>(),
+                "fetching dependencies outside the builder-step profile"
+            );
+            super::fetch::run(fetches, log_dir, cancel, |cmd, log| {
+                run_capped(cmd, fetch_cap(), log, cancel)
+            })?;
         }
-        tracing::info!(
-            what = ?fetches.iter().map(|f| f.what.as_str()).collect::<Vec<_>>(),
-            "fetching dependencies outside the builder-step profile"
-        );
-        super::fetch::run(fetches, log_dir, cancel, |cmd, log| {
-            run_capped(cmd, fetch_cap(), log, cancel)
-        })
+        let step_home = step_cargo_home(&hgl_ai_seatbelt::builder_cache(&home), cargo);
+        super::fetch::link_step_cargo_home(&step_home, &paths.cargo_home)
     }
 }
 
