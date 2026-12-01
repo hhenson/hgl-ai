@@ -25,7 +25,7 @@ use crate::gate::{Kind, Outcome, SeenReceipt};
 use crate::lock::LandLock;
 use crate::table::PrInfo;
 use crate::train::{Car, MergeKind, Operation, Train};
-use crate::{Error, Result, Settings, state, table, tier};
+use crate::{Error, Result, Settings, state, table};
 
 const READ_LINE: &str = "# pipeline ";
 const CAR_LINE: &str = "# car\t";
@@ -61,15 +61,27 @@ fn clean(text: &str, max: usize) -> String {
     out
 }
 
+/// What follows the gate's `reviewed <no|head|parent> [receipt <seat>/<family>]`.
+fn after_review(read: &str) -> &str {
+    let Some(rest) = read.strip_prefix("reviewed ") else {
+        return read;
+    };
+    let rest = rest.split_once(' ').map_or("", |(_, rest)| rest);
+    rest.strip_prefix("receipt ").map_or(rest, |receipt| {
+        receipt.split_once(' ').map_or("", |(_, rest)| rest)
+    })
+}
+
 /// The gate's line without what the row already says: the repository, number and branch,
-/// and the read-out up to the review state.
+/// and the read-out up to the review.
 fn reason(line: &str) -> String {
-    let rest = match line.split_once(" reviewed ") {
-        // `reviewed <head|parent|triaged|no> <why>`
-        Some((_, after)) if line.contains(" unresolved ") => {
-            after.split_once(' ').map_or(after, |(_, why)| why)
-        }
-        _ => line
+    // `... unresolved <n> behind <n> <review> <why>`; an early refusal has no read-out.
+    let rest = match line
+        .split_once(" unresolved ")
+        .and_then(|(_, counts)| counts.split_once(" behind "))
+    {
+        Some((_, behind)) => after_review(behind.split_once(' ').map_or("", |(_, rest)| rest)),
+        None => line
             .split_once('#')
             .and_then(|(_, after)| after.split_once(' '))
             .map_or(line, |(_, why)| why),
@@ -81,7 +93,6 @@ fn reason(line: &str) -> String {
         "CONFLICT",
         "BEHIND",
         "HOLD",
-        "BOTLIMIT",
         "WOULD-MERGE",
         "WOULD-UPDATE",
     ]
@@ -130,13 +141,11 @@ impl Seen {
 }
 
 impl Seen {
-    /// Whether the gate waits for a review of the head: not past it, and either blocked
-    /// until one comes or one is running. Other retries (a head or `main` that moved
-    /// under the gate) wait for no reviewer.
+    /// Whether the gate waits for a review of the head: not past the receipt, and blocked
+    /// until one comes. Other retries (a head or `main` that moved under the gate) wait
+    /// for no reviewer.
     fn awaits_review(&self) -> bool {
-        !self.approved
-            && self.retry
-            && (self.word == Kind::Blocked.word() || self.reason.contains("review-running"))
+        !self.approved && self.retry && self.word == Kind::Blocked.word()
     }
 }
 
@@ -297,13 +306,6 @@ fn held_by(s: &Settings, repo: &str, labels: &[String]) -> Option<String> {
         .map(String::from)
 }
 
-/// Whether a pull request needs a review receipt: the repository's `review_receipt`,
-/// but not a tier-1 change of the repository that has tiers.
-fn needs_receipt(s: &Settings, repo: &str, tier: Option<u8>) -> bool {
-    s.gate_rules(repo).receipt
-        && !(repo.eq_ignore_ascii_case(tier::LANDING_REPO) && tier == Some(1))
-}
-
 /// The implementor seats of a pull request's task, with their families.
 fn author_of(trees: &[TreeRecord], repo: &str, branch: &str, pr: u64) -> Vec<(String, String)> {
     let issue = state::pr_task(trees, repo, branch, pr);
@@ -363,7 +365,7 @@ struct Facts<'a> {
     left_gate: Option<&'a str>,
     /// The gate's result for exactly this head and base.
     seen: Option<&'a Seen>,
-    /// The pull request needs a review receipt.
+    /// The repository asks for review receipts (`review_receipt`).
     receipts: bool,
     reviewed: bool,
     author: &'a str,
@@ -504,7 +506,7 @@ fn judge(f: &Facts) -> (&'static str, Option<String>) {
     if seen.word == Kind::Behind.word() || seen.word == Kind::WouldUpdate.word() {
         return ("entered", some("to be brought up to its base"));
     }
-    if seen.word == Kind::BotLimit.word() || (seen.word == Kind::Blocked.word() && !seen.retry) {
+    if seen.word == Kind::Blocked.word() && !seen.retry {
         return ("blocked", gate_reason(seen));
     }
     ("waiting", gate_reason(seen))
@@ -642,7 +644,6 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
             _ => Vec::new(),
         };
         let receipt = receipt_of(&round.receipts, repo, pr, &head);
-        let tier = tier_of(labels);
         let (state, why) = judge(&Facts {
             car,
             head: &head,
@@ -657,7 +658,7 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
                 .find(|g| g.pr == pr && g.head == head && g.word == Kind::Blocked.word())
                 .map(|g| g.reason.as_str()),
             seen,
-            receipts: needs_receipt(s, repo, tier),
+            receipts: s.gate_rules(repo).receipt,
             reviewed: receipt.is_some(),
             author: if seats.is_empty() {
                 "the author"
@@ -686,12 +687,14 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
             car: car.is_some(),
             head,
             base,
-            tier,
+            tier: tier_of(labels),
             author,
             state: state.into(),
             why,
             receipt,
-            bot: info.map(|i| i.row.bot.as_str().to_string()),
+            bot: info
+                .filter(|_| !s.review_bot.is_empty())
+                .map(|i| i.row.bot.as_str().to_string()),
             builds,
             since,
             ready: since_ready.map(utc_stamp),

@@ -60,8 +60,8 @@ fn a_blocked_car_says_the_gates_reason_in_one_line() {
     let blocked = seen(
         Kind::Blocked,
         &format!(
-            "alpha #7 codex/q7-x CLEAN head 11111111 unresolved 0 behind 0 reviewed head local \
-             build failed: {HEAD} {BASE} fail b-1 linux-1 r2 BLOCKED"
+            "alpha #7 codex/q7-x CLEAN head 11111111 unresolved 0 behind 0 reviewed head receipt \
+             r1/gpt local build failed: {HEAD} {BASE} fail b-1 linux-1 r2 BLOCKED"
         ),
         false,
         true,
@@ -215,44 +215,103 @@ fn a_merge_only_review_is_pending_only_where_one_was_asked_and_the_gate_waits_fo
 #[test]
 fn only_a_gate_waiting_for_a_reviewer_is_waiting_for_review() {
     let car = car();
-    let state = |s: &Seen| state_of(&facts(Some((0, &car)), Some(s))).0;
-    let running = seen(
-        Kind::Wait,
-        "alpha #7 CLEAN head 11111111 unresolved 0 behind 0 reviewed no review-running WAIT",
-        true,
-        false,
-    );
-    assert_eq!(state(&running), "waiting for review");
     for line in [
         "alpha #7 changed before build request WAIT",
         "alpha #7 pull request or main moved while checking the tier WAIT",
     ] {
         let moved = seen(Kind::Wait, line, true, false);
-        assert_eq!(state(&moved), "waiting", "{line}");
+        let state = state_of(&facts(Some((0, &car)), Some(&moved))).0;
+        assert_eq!(state, "waiting", "{line}");
     }
 }
 
+/// The lines come from the gate itself, so a change of their shape fails here.
 #[test]
-fn a_tier_one_change_of_the_tiered_repository_needs_no_receipt() {
-    let mut s = crate::testutil::settings();
-    assert!(needs_receipt(&s, "alpha", Some(1)));
-    assert!(needs_receipt(&s, "hgl-ai", Some(2)));
-    assert!(!needs_receipt(&s, "hgl-ai", Some(1)));
-    s.gates.entry("alpha".into()).or_default().review_receipt = false;
-    assert!(!needs_receipt(&s, "alpha", None));
+fn the_gates_own_lines_read_as_states_and_reasons() {
+    use crate::gate::{Facts as GateFacts, Opts, Pr, Step, decide};
+    use hgl_ai_proto::Family;
+
+    let s = crate::testutil::settings();
+    let rules = s.gate_rules("alpha");
+    let receipt = |verdict: &str| SeenReceipt {
+        sender: "r1".into(),
+        receipt: serde_json::from_value(serde_json::json!({
+            "repo": "alpha", "pr": 7, "head": HEAD, "main": BASE, "reviewer": "r1",
+            "family": "gpt", "model": "g", "verdict": verdict,
+            "evidence": "e", "limitations": "none"
+        }))
+        .unwrap(),
+    };
+    let read = |change: &dyn Fn(&mut GateFacts)| {
+        let mut f = GateFacts {
+            pr: Pr {
+                number: 7,
+                state: "open".into(),
+                mergeable_state: "CLEAN".into(),
+                head: HEAD.into(),
+                branch: "codex/q7-x".into(),
+                base: "main".into(),
+                ..Pr::default()
+            },
+            main: Some(BASE.into()),
+            threads: Some(Default::default()),
+            behind: Some(0),
+            parents: Some(vec![BASE.into()]),
+            checks: Some(Vec::new()),
+            authors: Some(Ok(vec![Family::Claude])),
+            receipts: Some(Ok(vec![receipt("clean")])),
+            ..GateFacts::default()
+        };
+        change(&mut f);
+        let opts = Opts {
+            train: true,
+            ..Opts::default()
+        };
+        let Step::Done(outcome) = decide(&f, "alpha", HEAD, &rules, &opts) else {
+            panic!("the gate asks for more");
+        };
+        let seen = Seen::of(7, BASE, &outcome, "codex/q7-x");
+        let car = car();
+        let (state, why) = state_of(&facts(Some((0, &car)), Some(&seen)));
+        (state, why)
+    };
+
+    let (state, why) = read(&|f| f.receipts = Some(Ok(Vec::new())));
+    assert_eq!(state, "waiting for review");
+    assert!(why.starts_with("ROLE-11: no clean review receipt"), "{why}");
+    assert_eq!(
+        read(&|f| f.receipts = Some(Ok(vec![receipt("findings")]))),
+        (
+            "blocked",
+            "ROLE-11: the receipts at the head have findings".into()
+        )
+    );
+    assert_eq!(
+        read(&|f| f.pr.base = "release".into()),
+        ("blocked", "base release".into())
+    );
+    // Past the receipt: the review read-out is no part of the reason.
+    assert_eq!(
+        read(&|f| f.pr.mergeable = None),
+        ("waiting", "mergeable not computed yet".into())
+    );
+    assert_eq!(
+        read(&|f| f.pr.mergeable_state = "DIRTY".into()),
+        ("entered", "conflicts with its base".into())
+    );
 }
 
 #[test]
 fn a_branch_the_gate_cut_short_is_still_taken_out_of_the_line() {
     let branch = format!("codex/q7-{}", "long-".repeat(60));
     let line = format!(
-        "alpha #7 {} review findings BLOCKED",
+        "alpha #7 {} checks failed BLOCKED",
         single_line(&branch, 160)
     );
     let outcome = Outcome::new(Kind::Blocked, line, false, HEAD);
     let s = Seen::of(7, BASE, &outcome, &branch);
-    assert_eq!(s.line, "alpha #7 review findings BLOCKED");
-    assert_eq!(s.reason, "review findings");
+    assert_eq!(s.line, "alpha #7 checks failed BLOCKED");
+    assert_eq!(s.reason, "checks failed");
     // A line without the branch in its prefix loses no word of its reason.
     let outcome = Outcome::new(
         Kind::Blocked,

@@ -169,7 +169,7 @@ export const SCHEDULED: TableDef = {
     c("why", "Why", "long"),
     c("receipt", "Receipt"),
     c("builds", "Local builds", "long"),
-    c("bot", "Review bot"),
+    c("bot", "Review bot", "text", { tip: "Advisory: only its open P0 and P1 threads block, until resolved" }),
     c("since", "In state since", "stamp"),
     c("ready", "Ready since", "stamp"),
   ],
