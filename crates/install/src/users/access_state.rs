@@ -13,6 +13,10 @@ pub(super) fn rows() -> Vec<Row> {
         row(all(KV_THREADS), [R, R, R, RW, No, No, No, No, No]),
         row(all(KV_STATE), [RW, RW, RW, R, No, R, No, No, No]),
         row(
+            keys(KV_STATE, "authors.>"),
+            [R, RW, R, R, No, R, No, No, No],
+        ),
+        row(
             keys(KV_STATE, KEY_DECISIONS),
             [No, No, No, W, No, No, RW, No, No],
         ),

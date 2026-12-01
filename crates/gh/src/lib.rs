@@ -21,6 +21,7 @@
 //! | [`tap`] | `gh tap release`, `gh tap formula`: the Homebrew tap |
 //! | [`verdict`] | `gh approve`, `gh sendback`: the controller's verdict on an exact head |
 
+pub(crate) mod authors;
 pub mod backlog;
 pub mod batch;
 pub mod bot;

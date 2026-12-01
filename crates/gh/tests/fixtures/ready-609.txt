@@ -1,0 +1,2 @@
+[kimi] Ready: hgl-ai#586 at ed93a5ea815556d4465fed341a3b1ccd08ac2c23
+PR hhenson/hgl-ai#609, head ed93a5ea815556d4465fed341a3b1ccd08ac2c23. Seat w12; family kimi; model kimi-code/k3.1-pro.
