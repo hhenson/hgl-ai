@@ -165,6 +165,22 @@ fn profile_check(
     } else {
         "builder-step"
     };
+    role_check(sys, role, job, me, user, console)
+}
+
+/// The builder daemon's dependency-fetch profile (hgl-ai#555), probed as its account.
+fn fetch_check(sys: &dyn System, job: &str, me: Option<&str>, user: &str, console: u32) -> Check {
+    role_check(sys, "fetch", job, me, user, console)
+}
+
+fn role_check(
+    sys: &dyn System,
+    role: &str,
+    job: &str,
+    me: Option<&str>,
+    user: &str,
+    console: u32,
+) -> Check {
     let name = format!("Seatbelt {role}");
     let fix =
         "reinstall the macOS client daemons and rerun doctor with access to both role accounts";
@@ -196,11 +212,11 @@ fn profile_check(
         Cmd::new("sudo").args(["-n", "-H", "-u", user, "--", exe])
     }
     .args(["seatbelt-probe", role, &console.to_string()]);
-    if service == Service::Builder {
+    if role == "builder-step" {
         // Steps get the loaded daemon's PATH; sudo and doctor's own PATH differ.
-        let Some(path) = job_environment(job, "PATH")
-            .or_else(|| service::daemon_property(sys, service, "EnvironmentVariables.PATH"))
-        else {
+        let Some(path) = job_environment(job, "PATH").or_else(|| {
+            service::daemon_property(sys, Service::Builder, "EnvironmentVariables.PATH")
+        }) else {
             return Check::fail(name, "cannot read the builder's step PATH", fix);
         };
         cmd = cmd.args(["--step-path", &path]);
@@ -212,12 +228,12 @@ fn profile_check(
     };
     let lines: Vec<_> = out.lines().map(str::trim).collect();
     let node = |c: NodeCanary| c.line();
-    match (service, lines.as_slice()) {
-        (Service::Bridge, [v]) if *v == expected => Check::ok(name, expected),
-        (Service::Builder, [v, n]) if *v == expected && *n == node(NodeCanary::Passed) => {
+    match (role, lines.as_slice()) {
+        ("seat" | "fetch", [v]) if *v == expected => Check::ok(name, expected),
+        ("builder-step", [v, n]) if *v == expected && *n == node(NodeCanary::Passed) => {
             Check::ok(name, format!("{expected}; {n}"))
         }
-        (Service::Builder, [v, n]) if *v == expected && *n == node(NodeCanary::NotFound) => {
+        ("builder-step", [v, n]) if *v == expected && *n == node(NodeCanary::NotFound) => {
             Check::warn(
                 name,
                 format!("{expected}; {n}"),
@@ -318,14 +334,11 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
         match identity(sys, s, &job, expected, owner_uid, console_uid) {
             Err(reason) => out.push(Check::fail(name, reason, fix)),
             Ok((user, pid)) => {
-                out.push(profile_check(
-                    sys,
-                    s,
-                    &job,
-                    me,
-                    &user,
-                    console_uid.expect("identity verified console UID"),
-                ));
+                let console = console_uid.expect("identity verified console UID");
+                out.push(profile_check(sys, s, &job, me, &user, console));
+                if s == Service::Builder {
+                    out.push(fetch_check(sys, &job, me, &user, console));
+                }
                 if s == Service::Bridge
                     && me == Some(user.as_str())
                     && let Some(cfg) = cfg
@@ -442,7 +455,21 @@ mod tests {
                     == Level::Ok,
                 text == "Seatbelt seat verified"
             );
+            assert_eq!(
+                fetch_check(&f, job, Some("agents"), "agents", 501).level == Level::Ok,
+                text == "Seatbelt fetch verified"
+            );
         }
+        f.on(|_| Output::success("Seatbelt fetch verified"));
+        assert_eq!(
+            fetch_check(&f, job, Some("agents"), "agents", 501).level,
+            Level::Ok
+        );
+        let probed: Vec<_> = f.queries();
+        assert!(
+            probed.last().unwrap().ends_with("seatbelt-probe fetch 501"),
+            "{probed:?}"
+        );
         assert_eq!(
             profile_check(
                 &f,
@@ -789,7 +816,7 @@ fallback = [{ runtime = "codex", tier = "fast" }]
                                 rest @ ..,
                             ],
                         ) => Output::success(match (*role, rest) {
-                            ("seat", []) => "Seatbelt seat verified".to_owned(),
+                            ("seat" | "fetch", []) => format!("Seatbelt {role} verified"),
                             ("builder-step", ["--step-path", "/usr/bin"]) => {
                                 format!("Seatbelt {role} verified\nnode canary passed")
                             }

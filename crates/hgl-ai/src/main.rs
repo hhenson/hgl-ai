@@ -52,6 +52,24 @@ enum Command {
         keychain: std::path::PathBuf,
         peer: i32,
         console_uid: u32,
+        /// The builder-step probe's file in a fetch run directory (hgl-ai#559 A6).
+        staged: Option<std::path::PathBuf>,
+    },
+    /// The fetch profile's canaries (`seatbelt-probe fetch`, hgl-ai#559).
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    SeatbeltObserveFetch {
+        canary: std::path::PathBuf,
+        keychain: std::path::PathBuf,
+        peer: i32,
+        console_uid: u32,
+        work: std::path::PathBuf,
+        root: std::path::PathBuf,
+        run_dir: std::path::PathBuf,
+        other_run: std::path::PathBuf,
+        control: std::path::PathBuf,
+        link_source: std::path::PathBuf,
+        net_host: String,
     },
     /// Manage this host's seats.
     Seat(cmd::seat::Args),
@@ -167,9 +185,11 @@ fn dispatch(
             let role = match role.as_str() {
                 "seat" => Role::Seat,
                 "builder-step" => Role::BuilderStep,
+                "fetch" => Role::Fetch,
                 _ => anyhow::bail!("unknown Seatbelt role"),
             };
-            let node = hgl_ai_seatbelt::probe::run(role, console_uid, step_path.as_deref())?;
+            // The doctor's probe also requires a permitted connection (fetch only).
+            let node = hgl_ai_seatbelt::probe::run(role, console_uid, true, step_path.as_deref())?;
             println!("Seatbelt {} verified", role.name());
             if let Some(node) = node {
                 println!("{}", node.line());
@@ -182,8 +202,44 @@ fn dispatch(
             keychain,
             peer,
             console_uid,
+            staged,
         } => Box::pin(async move {
-            hgl_ai_seatbelt::probe::observe(&canary, &keychain, peer, console_uid)?;
+            hgl_ai_seatbelt::probe::observe(
+                &canary,
+                &keychain,
+                peer,
+                console_uid,
+                staged.as_deref(),
+            )?;
+            Ok(0)
+        }),
+        #[cfg(target_os = "macos")]
+        Command::SeatbeltObserveFetch {
+            canary,
+            keychain,
+            peer,
+            console_uid,
+            work,
+            root,
+            run_dir,
+            other_run,
+            control,
+            link_source,
+            net_host,
+        } => Box::pin(async move {
+            hgl_ai_seatbelt::probe::observe_fetch(&hgl_ai_seatbelt::probe::FetchCanaries {
+                canary,
+                keychain,
+                peer,
+                uid: console_uid,
+                work,
+                root,
+                run_dir,
+                other_run,
+                control,
+                link_source,
+                net_host,
+            })?;
             Ok(0)
         }),
         Command::Doctor { builder_runtime } => {

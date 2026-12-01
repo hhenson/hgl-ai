@@ -291,14 +291,16 @@ fn issue_repo(url: &str) -> Result<&str> {
     Err(invalid("invalid GitHub issue repository"))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn issue_labels<G: exec::Gh>(
     gh: &G,
     s: &Settings,
     repo: &str,
     number: u64,
     pr: &Pull,
-    landing_task: Option<u64>,
+    landing_tasks: &[u64],
     use_branch_task: bool,
+    complete_labels: bool,
 ) -> Result<(bool, bool)> {
     let args = [("owner", s.owner.clone()), ("name", repo.to_string())];
     let query = CLOSING_ISSUES.replace("PR_NUMBER", &number.to_string());
@@ -322,27 +324,30 @@ async fn issue_labels<G: exec::Gh>(
         .repo
         .as_ref()
         .is_some_and(|source| source.full_name.eq_ignore_ascii_case(&full));
-    let task = if same_repo {
-        landing_task
-            .or_else(|| {
-                use_branch_task
-                    .then(|| state::issue_from_branch(&pr.head.branch, &s.branch_prefix))
-                    .flatten()
-            })
-            .map(|n| (full.clone(), n))
-    } else {
-        None
-    };
+    let mut tasks = BTreeSet::new();
+    if same_repo {
+        tasks.extend(landing_tasks.iter().map(|n| (full.clone(), *n)));
+        if use_branch_task
+            && (complete_labels || tasks.is_empty())
+            && let Some(n) = state::issue_from_branch(&pr.head.branch, &s.branch_prefix)
+        {
+            tasks.insert((full.clone(), n));
+        }
+    }
     let mut issue_risk = false;
-    let mut bug = same_repo && (!linked.is_empty() || task.is_some());
+    let mut bug = same_repo && (!linked.is_empty() || !tasks.is_empty());
     for key in linked
         .iter()
-        .chain(task.iter().filter(|key| !linked.contains(*key)))
+        .chain(tasks.iter().filter(|key| !linked.contains(*key)))
     {
         let path = format!("repos/{}/issues/{}", key.0, key.1);
-        let issue = match exec::get(gh, &path).await {
+        let mut issue = match exec::get(gh, &path).await {
             Ok(value) => decode::<Issue>(&path, &value)?,
-            Err(e) if !linked.contains(key) && exec::is_not_found(&e) => {
+            Err(e)
+                if !linked.contains(key)
+                    && !landing_tasks.contains(&key.1)
+                    && exec::is_not_found(&e) =>
+            {
                 bug = false;
                 continue;
             }
@@ -354,6 +359,22 @@ async fn issue_labels<G: exec::Gh>(
         }
         // The issue endpoint can return the target of a redirection.
         let returned_repo = issue_repo(&issue.repository_url)?;
+        if complete_labels {
+            let labels_path = format!(
+                "repos/{returned_repo}/issues/{}/labels?per_page=100",
+                issue.number
+            );
+            let pages = exec::get_pages(gh, &labels_path).await?;
+            if pages.is_empty() {
+                return Err(invalid("missing issue labels page"));
+            }
+            issue.labels.clear();
+            for page in pages {
+                issue
+                    .labels
+                    .extend(decode::<Vec<Label>>(&labels_path, &page)?);
+            }
+        }
         if !issue_risk {
             issue_risk =
                 risk_high(gh, &s.owner, returned_repo, issue.number, &issue.labels).await?;
@@ -363,6 +384,73 @@ async fn issue_labels<G: exec::Gh>(
             && has_label(&issue.labels, "bug");
     }
     Ok((issue_risk, bug))
+}
+
+/// Read the automatic-landing policy for an exact PR head. Any failed or
+/// incomplete read is an error and must prevent automatic landing.
+pub async fn auto_land_block<G: exec::Gh>(
+    gh: &G,
+    s: &Settings,
+    repo: &str,
+    number: u64,
+    head: &str,
+    bus: Option<&hgl_ai_bus::Bus>,
+    closes: Option<u64>,
+) -> Result<Option<String>> {
+    hgl_ai_proto::check_head(head)?;
+    let full = s.full(repo);
+    let path = format!("repos/{full}/pulls/{number}");
+    let pr: Pull = decode(&path, &exec::get(gh, &path).await?)?;
+    if pr.head.sha != head
+        || pr.base.branch != "main"
+        || !pr.base.repo.full_name.eq_ignore_ascii_case(&full)
+        || !pr
+            .head
+            .repo
+            .as_ref()
+            .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&full))
+    {
+        return Err(invalid("automatic landing target changed"));
+    }
+    let labels_path = format!("repos/{full}/issues/{number}/labels?per_page=100");
+    let pages = exec::get_pages(gh, &labels_path).await?;
+    if pages.is_empty() {
+        return Err(invalid("missing labels page"));
+    }
+    let mut labels = Vec::new();
+    for page in pages {
+        labels.extend(decode::<Vec<Label>>(&labels_path, &page)?);
+    }
+    let pr_risk = risk_high(gh, &s.owner, &full, number, &labels).await?;
+    let issue_risk = if pr_risk {
+        false
+    } else {
+        let trees = match bus {
+            Some(bus) => bus.trees().await?,
+            None => Vec::new(),
+        };
+        let tasks = [
+            closes,
+            state::registered_pr_task(&trees, repo, &pr.head.branch, number),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        issue_labels(gh, s, repo, number, &pr, &tasks, true, true)
+            .await?
+            .0
+    };
+    let current: Pull = decode(&path, &exec::get(gh, &path).await?)?;
+    if current.head != pr.head || current.base != pr.base {
+        return Err(invalid("automatic landing target changed"));
+    }
+    if pr_risk || issue_risk {
+        return Ok(Some("risk-high".into()));
+    }
+    Ok(s.auto_land_block_labels(repo)
+        .iter()
+        .find(|name| has_label(&labels, name))
+        .cloned())
 }
 
 /// Classify GitHub's PR diff at `head` without changing labels or coordinator state.
@@ -427,8 +515,17 @@ async fn assess<G: exec::Gh>(
             "{repo} #{number} has a comparison file without a path"
         )));
     }
-    let (issue_risk, bug) =
-        issue_labels(gh, s, repo, number, &pr, landing_task, main.is_none()).await?;
+    let (issue_risk, bug) = issue_labels(
+        gh,
+        s,
+        repo,
+        number,
+        &pr,
+        &landing_task.into_iter().collect::<Vec<_>>(),
+        main.is_none(),
+        false,
+    )
+    .await?;
     let raw = exec::get(gh, &path).await?;
     let current: Pull = decode(&path, &raw)?;
     if current.head != pr.head
@@ -471,20 +568,22 @@ pub(crate) async fn for_routing<G: exec::Gh>(
     ready: &PrInfo,
     task: u64,
 ) -> Result<Option<Assessment>> {
+    let main = crate::gate::main_head(gh, s, &ready.row.repo).await?;
+    for_routing_at(gh, s, ready, task, &main).await
+}
+
+pub(crate) async fn for_routing_at<G: exec::Gh>(
+    gh: &G,
+    s: &Settings,
+    ready: &PrInfo,
+    task: u64,
+    main: &str,
+) -> Result<Option<Assessment>> {
     let repo = &ready.row.repo;
     let number = ready.row.number;
     let full = s.full(repo);
-    let main = crate::gate::main_head(gh, s, repo).await?;
-    let Some((mut assessment, assessed, _)) = assess(
-        gh,
-        s,
-        repo,
-        number,
-        &ready.row.head,
-        Some(&main),
-        Some(task),
-    )
-    .await?
+    let Some((mut assessment, assessed, _)) =
+        assess(gh, s, repo, number, &ready.row.head, Some(main), Some(task)).await?
     else {
         return Ok(None);
     };
@@ -822,6 +921,72 @@ mod tests {
             "repository_url": format!("https://api.github.com/repos/{repo}"),
         })
         .to_string()
+    }
+
+    #[tokio::test]
+    async fn auto_landing_checks_labels_and_refuses_unreadable_or_moved_heads() {
+        let mut s = settings();
+        s.gates
+            .entry("hgl-ai".into())
+            .or_default()
+            .auto_land_block_labels = vec!["hold".into(), "needs-native-check".into()];
+        let repo = s.full("hgl-ai");
+        let pull = pr(HEAD, 1, &[]).to_string();
+        for (label, expected) in [
+            ("hold", "hold"),
+            ("needs-native-check", "needs-native-check"),
+            ("risk-high", "risk-high"),
+        ] {
+            let gh = ReadOnly(
+                fake(&[])
+                    .on(PR_PATH, &pull)
+                    .on(
+                        "issues/7/labels?per_page=100",
+                        &json!([{"name":label}]).to_string(),
+                    )
+                    .on("issues/41/labels?per_page=100", "[]")
+                    .on("issues/41", &issue(&repo, 41, None)),
+            );
+            assert_eq!(
+                auto_land_block(&gh, &s, "hgl-ai", 7, HEAD, None, None)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        let gh = ReadOnly(
+            fake(&[(&repo, 53)])
+                .on(PR_PATH, &pull)
+                .on("issues/7/labels?per_page=100", "[]")
+                .on("issues/41/labels?per_page=100", "[]")
+                .on("issues/53/labels?per_page=100", r#"[{"name":"risk-high"}]"#)
+                .on("issues/41", &issue(&repo, 41, None))
+                .on("issues/53", &issue(&repo, 53, Some("risk-high"))),
+        );
+        assert_eq!(
+            auto_land_block(&gh, &s, "hgl-ai", 7, HEAD, None, None)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("risk-high")
+        );
+        let unreadable = ReadOnly(
+            fake(&[])
+                .on(PR_PATH, &pull)
+                .on("issues/7/labels?per_page=100", "{}"),
+        );
+        assert!(
+            auto_land_block(&unreadable, &s, "hgl-ai", 7, HEAD, None, None)
+                .await
+                .is_err()
+        );
+        let moved = ReadOnly(fake(&[]).on(PR_PATH, &pr(BASE, 1, &[]).to_string()));
+        assert!(
+            auto_land_block(&moved, &s, "hgl-ai", 7, HEAD, None, None)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

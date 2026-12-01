@@ -1569,9 +1569,12 @@ dependencies = [
 name = "hgl-ai-seatbelt"
 version = "2026.11.3"
 dependencies = [
+ "hex",
  "libc",
  "rustix",
+ "sha2 0.10.9",
  "tempfile",
+ "toml 0.8.23",
 ]
 
 [[package]]
