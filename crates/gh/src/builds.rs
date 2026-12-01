@@ -797,6 +797,9 @@ async fn resolve(
                 return Ok(state);
             }
             lost = Some(format!("{id} on {label} ended without its verdict"));
+        } else if moved && builds.is_none() {
+            // A durable handoff precedes its replacement's first heartbeat.
+            return Ok(VerdictState::Building(format!("building {id} on {label}")));
         } else if !alive(&builders, label) {
             avoid = Some(label);
             lost = Some(format!("builder {label} of {id} is gone"));

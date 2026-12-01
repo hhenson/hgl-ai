@@ -1452,7 +1452,8 @@ async fn finish(
         );
     // A hub user that may not write verdicts does not try (the run says why).
     let mut verdict_kept = job.verdict.is_none() || !verdicts;
-    let mut to = Vec::new();
+    let mut to = vec![job.reply_to.clone()];
+    to.extend(job.notify.clone());
     let mut pause = Duration::from_secs(1);
     loop {
         // The verdict before the final run: a requester that sees the run ended finds its
@@ -1478,12 +1479,7 @@ async fn finish(
         }
         if !run_kept && verdict_kept {
             match store::run_put_claimed(bus, s, job, seq).await {
-                Ok(true) => {
-                    // Release the reply and notification only after the final run CAS.
-                    run_kept = true;
-                    to.push(job.reply_to.clone());
-                    to.extend(job.notify.clone());
-                }
+                Ok(true) => run_kept = true,
                 Ok(false) => return false,
                 Err(e) if transient(&e) => tracing::warn!("writing run {}: {e}; retrying", s.id),
                 // A refusal or a malformed value stays so: not retried.
@@ -1493,36 +1489,38 @@ async fn finish(
                 }
             }
         }
-        let mut left = Vec::new();
-        for seat in to {
-            if !crate::request::owns_delivery(bus, job, &lane.label, seq)
-                .await
-                .unwrap_or(false)
-            {
-                return false;
-            }
-            match store::publish_receipt(
-                bus,
-                &lane.inbox,
-                &seat,
-                s,
-                job.issue,
-                Some(store::ReceiptGeneration::Delivery(seq)),
-            )
-            .await
-            {
-                Ok(()) => {}
-                Err(e) if transient(&e) => {
-                    tracing::warn!("sending the receipt of {} to {seat}: {e}; retrying", s.id);
-                    left.push(seat);
+        if run_kept && verdict_kept {
+            let mut left = Vec::new();
+            for seat in to {
+                if !crate::request::owns_delivery(bus, job, &lane.label, seq)
+                    .await
+                    .unwrap_or(false)
+                {
+                    return false;
                 }
-                Err(e) => tracing::warn!("the receipt of {} to {seat}: {e}; not retried", s.id),
+                match store::publish_receipt(
+                    bus,
+                    &lane.inbox,
+                    &seat,
+                    s,
+                    job.issue,
+                    Some(store::ReceiptGeneration::Delivery(seq)),
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(e) if transient(&e) => {
+                        tracing::warn!("sending the receipt of {} to {seat}: {e}; retrying", s.id);
+                        left.push(seat);
+                    }
+                    Err(e) => tracing::warn!("the receipt of {} to {seat}: {e}; not retried", s.id),
+                }
             }
-        }
-        to = left;
-        if run_kept && to.is_empty() {
-            prune_logs(&lane.logs, LOGS_KEPT);
-            return true;
+            to = left;
+            if to.is_empty() {
+                prune_logs(&lane.logs, LOGS_KEPT);
+                return true;
+            }
         }
         let deadline = std::time::Instant::now() + pause;
         while std::time::Instant::now() < deadline {
