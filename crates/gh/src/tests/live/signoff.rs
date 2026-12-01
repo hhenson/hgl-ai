@@ -46,12 +46,20 @@ async fn register_seats(b: &Bus, s: &crate::Settings) {
 }
 
 fn github() -> FakeGh {
-    github_at(HEAD, MAIN, &[STALE], false)
+    github_at("alpha", HEAD, MAIN, &[STALE], None, false)
 }
 
-fn github_at(head: &str, main: &str, parents: &[&str], owner_approved: bool) -> FakeGh {
+fn github_at(
+    repo: &str,
+    head: &str,
+    main: &str,
+    parents: &[&str],
+    tree: Option<&str>,
+    owner_approved: bool,
+) -> FakeGh {
     let mut pr = crate::testutil::json("pr-open.json");
     pr["head"]["sha"] = json!(head);
+    pr["head"]["repo"]["full_name"] = json!(format!("hhenson/{repo}"));
     pr["base"]["sha"] = json!(main);
     let reviews = if owner_approved {
         json!([{"user":{"login":"hhenson"}, "state":"APPROVED", "commit_id":head}])
@@ -67,7 +75,10 @@ fn github_at(head: &str, main: &str, parents: &[&str], owner_approved: bool) -> 
             "Accept: application/vnd.github.v3.diff",
             &fixture("pr.diff"),
         )
-        .on("api repos/hhenson/alpha/pulls/7", &pr.to_string())
+        .on(
+            &format!("api repos/hhenson/{repo}/pulls/7"),
+            &pr.to_string(),
+        )
         .on(
             "git/ref/heads/main",
             &json!({"object":{"sha":main}}).to_string(),
@@ -79,7 +90,10 @@ fn github_at(head: &str, main: &str, parents: &[&str], owner_approved: bool) -> 
         .on("compare/", r#"{"ahead_by":0,"files":[]}"#)
         .on("check-runs", r#"{"check_runs":[]}"#)
         .on("/status?per_page", r#"{"statuses":[]}"#)
-        .on("git/commits/", &json!({"parents":parents}).to_string())
+        .on(
+            "git/commits/",
+            &json!({"sha":head, "parents":parents, "tree":{"sha":tree}}).to_string(),
+        )
 }
 
 async fn evaluate(gh: &FakeGh, s: &crate::Settings, b: &Bus, head: &str) -> gate::Outcome {
@@ -92,7 +106,10 @@ async fn evaluate(gh: &FakeGh, s: &crate::Settings, b: &Bus, head: &str) -> gate
         7,
         head,
         pr,
-        &Opts::default(),
+        &Opts {
+            train: true,
+            ..Opts::default()
+        },
         false,
         None,
         None,
@@ -108,19 +125,21 @@ async fn send_receipt(
     reviewer: &str,
     head: &str,
     kind: ReceiptKind,
+    family: Family,
 ) {
     let mut r = state::parse_receipt(&fixture("receipt.json")).unwrap();
+    r.repo.clone_from(&s.repos[0]);
     r.kind = kind;
     r.reviewer = Seat::new(reviewer).unwrap();
     r.head = head.into();
-    r.family = Family::Claude;
+    r.family = family;
     let mut note = Note::new(
         Seat::new(from).unwrap(),
         s.controller.clone(),
         Kind::Receipt,
         serde_json::to_string(&r).unwrap(),
     );
-    note.repo = Some("alpha".into());
+    note.repo = Some(r.repo.clone());
     note.issue = 7;
     note.head = Some(head.into());
     b.send(&note).await.unwrap();
@@ -202,7 +221,9 @@ async fn owner_bar_excludes_spoofs_and_prior_heads_and_uses_the_architect_family
     let s = owner_bar();
     let gh = github();
     register_seats(&b, &s).await;
-    let send = |seat, reviewer, head, kind| send_receipt(&s, &b, seat, reviewer, head, kind);
+    let send = |seat, reviewer, head, kind| {
+        send_receipt(&s, &b, seat, reviewer, head, kind, Family::Claude)
+    };
     let run = || evaluate(&gh, &s, &b, HEAD);
     send("r2", "architect", HEAD, ReceiptKind::Signoff).await;
     send("r2", "r2", HEAD, ReceiptKind::Signoff).await;
@@ -222,6 +243,92 @@ async fn owner_bar_excludes_spoofs_and_prior_heads_and_uses_the_architect_family
     b.tree_del(&successor.key()).await.unwrap();
     let line = run().await.line;
     assert!(line.contains("authors' family (claude)"), "{line}");
+}
+
+#[tokio::test]
+async fn disjoint_train_merge_carries_signoff_and_preserves_reviewer_independence() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = owner_bar();
+    register_seats(&b, &s).await;
+    register_pr_author(&b, "alpha").await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    git(path, &["init", "--quiet", "--template=", "-b", "main"]);
+    git(path, &["commit", "--allow-empty", "-qm", "base"]);
+    let commit = |file, contents| {
+        std::fs::write(path.join(file), contents).unwrap();
+        git(path, &["add", file]);
+        git(path, &["commit", "-qm", contents]);
+        git(path, &["rev-parse", "HEAD"])
+    };
+    git(path, &["switch", "-c", "pr"]);
+    let signed = commit("spec.md", "signed specification");
+    git(path, &["switch", "main"]);
+    let main = commit("separate.md", "upstream change");
+    git(path, &["switch", "pr"]);
+    git(path, &["merge", "--no-ff", "--no-edit", "main"]);
+    let head = git(path, &["rev-parse", "HEAD"]);
+    let tree = git(path, &["rev-parse", "HEAD^{tree}"]);
+    s.clone_url = path.to_str().unwrap().into();
+    let gh = github_at("alpha", &head, &main, &[&signed, &main], Some(&tree), false);
+
+    let send = async |s: &crate::Settings, seat: &str, head: &str, kind, family| {
+        send_receipt(s, &b, seat, seat, head, kind, family).await;
+    };
+    send(
+        &s,
+        "architect",
+        &signed,
+        ReceiptKind::Signoff,
+        Family::Claude,
+    )
+    .await;
+    send(&s, "r2", &head, ReceiptKind::Review, Family::Claude).await;
+    let result = evaluate(&gh, &s, &b, &head).await;
+    assert_eq!(result.kind(), gate::Kind::Blocked, "{}", result.line);
+    assert!(result.line.contains("architect sign-off"));
+    assert!(
+        result.line.contains("authors' family (claude,gpt)"),
+        "{}",
+        result.line
+    );
+
+    send(&s, "r3", &signed, ReceiptKind::Review, Family::Gemini).await;
+    let result = evaluate(&gh, &s, &b, &head).await;
+    assert_eq!(result.kind(), gate::Kind::WouldMerge, "{}", result.line);
+    assert!(result.line.contains("architect sign-off"));
+    assert!(result.line.contains("reviewed parent"));
+
+    let repo = "hgl-ai";
+    s.repos = vec![repo.into()];
+    let rules = s.gates.entry(repo.into()).or_default();
+    rules.owner_bar = true;
+    rules.review_receipt = true;
+    s.receipt_carry_url.clone_from(&s.clone_url);
+    register_pr_author(&b, repo).await;
+    send(
+        &s,
+        "architect",
+        &signed,
+        ReceiptKind::Signoff,
+        Family::Claude,
+    )
+    .await;
+    let gh = github_at(repo, &head, &main, &[&signed, &main], Some(&tree), false);
+    send(&s, "r2", &signed, ReceiptKind::Review, Family::Claude).await;
+    assert!(
+        !gate::has_carried_receipt(&gh, &s, &b, repo, 7, &head, &main)
+            .await
+            .unwrap()
+    );
+    send(&s, "r3", &signed, ReceiptKind::Review, Family::Gemini).await;
+    assert!(
+        gate::has_carried_receipt(&gh, &s, &b, repo, 7, &head, &main)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -262,9 +369,17 @@ async fn a_markdown_conflict_resolution_requires_a_new_signoff() {
         "architect",
         &signed,
         ReceiptKind::Signoff,
+        Family::Claude,
     )
     .await;
-    let gh = github_at(&head, &main, &[&signed, &conflicting_main], false);
+    let gh = github_at(
+        "alpha",
+        &head,
+        &main,
+        &[&signed, &conflicting_main],
+        None,
+        false,
+    );
     let result = evaluate(&gh, &s, &b, &head).await;
     assert_eq!(result.kind(), gate::Kind::Blocked, "{}", result.line);
     assert!(result.line.contains("needs architect sign-off"));
@@ -285,12 +400,22 @@ async fn exact_owner_approval_works_with_a_stale_signoff_and_unavailable_git() {
         "architect",
         STALE,
         ReceiptKind::Signoff,
+        Family::Claude,
     )
     .await;
 
-    let gh = github_at(HEAD, MAIN, &[STALE, MAIN], true);
+    let gh = github_at("alpha", HEAD, MAIN, &[STALE, MAIN], None, true);
     let result = evaluate(&gh, &s, &b, HEAD).await;
     assert_eq!(result.kind(), gate::Kind::WouldMerge, "{}", result.line);
     assert!(result.line.contains("owner sign-off"));
     assert!(!gh.calls().iter().any(|call| call.contains("/git/commits/")));
+
+    let gh = github_at("alpha", HEAD, MAIN, &[STALE, MAIN], None, false);
+    let result = evaluate(&gh, &s, &b, HEAD).await;
+    assert_eq!(result.kind(), gate::Kind::Blocked, "{}", result.line);
+    assert!(
+        result
+            .line
+            .contains("architect sign-off carry could not be checked")
+    );
 }

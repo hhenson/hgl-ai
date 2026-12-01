@@ -1006,6 +1006,13 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                     true,
                 );
             }
+            signoff::Signoff::Unverified(e) => {
+                return done(
+                    Kind::Blocked,
+                    format!("{line} architect sign-off carry could not be checked ({e}) BLOCKED"),
+                    true,
+                );
+            }
             signoff::Signoff::Owner => line.push_str(" owner sign-off"),
             signoff::Signoff::Architect(_) => line.push_str(" architect sign-off"),
         }
@@ -1433,11 +1440,15 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
     let mut authors = state::author_families(&trees, repo, issue);
     let mut facts = Facts {
         pr,
+        main: Some(ahead.to_owned()),
         ..Facts::default()
     };
     if rules.owner_bar {
-        let signoff = signoff::check(gh, s, Some(bus), repo, &facts.pr, Some(issue)).await?;
-        if signoff == signoff::Signoff::Missing {
+        let signoff = signoff::check(gh, s, Some(bus), repo, &facts, &rules, Some(issue)).await?;
+        if matches!(
+            signoff,
+            signoff::Signoff::Missing | signoff::Signoff::Unverified(_)
+        ) {
             return Ok(false);
         }
         signoff.add_families(&mut authors);
@@ -1448,12 +1459,17 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
     if verdicts.get(head) == Some(&Verdict::Findings) {
         return Ok(false);
     }
-    Ok(
-        carry::from_remote(&s.receipt_carry_url, head, ahead, &verdicts)
-            .await
-            .map_err(Error::Invalid)?
-            .is_some(),
+    Ok(carry::from_remote(
+        &s.receipt_carry_url,
+        head,
+        ahead,
+        &verdicts,
+        gh.git_read_token(),
+        carry::Policy::Review,
     )
+    .await
+    .map_err(Error::Invalid)?
+    .is_some())
 }
 
 /// ROLE-11 over what was read: a clean receipt for the given head, sent by the reviewer it
@@ -1713,6 +1729,16 @@ pub async fn main_head<G: Gh>(gh: &G, s: &Settings, repo: &str) -> Result<String
         .ok_or_else(|| resp("git/ref/heads/main", "no object.sha of 40 hex"))
 }
 
+async fn parents<G: Gh>(gh: &G, full: &str, head: &str) -> Result<Vec<String>> {
+    let commit = exec::get(gh, &format!("repos/{full}/git/commits/{head}")).await?;
+    Ok(commit["parents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|parent| parent["sha"].as_str().map(String::from))
+        .collect())
+}
+
 /// Notes read per pass over the controller's notes for receipts.
 const RECEIPT_WINDOW: usize = 1000;
 
@@ -1803,15 +1829,7 @@ async fn fill<G: Gh>(
             );
         }
         Need::Parents => {
-            let commit = exec::get(gh, &format!("repos/{r}/git/commits/{head}")).await?;
-            f.parents = Some(
-                commit["parents"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|parent| parent["sha"].as_str().map(String::from))
-                    .collect(),
-            );
+            f.parents = Some(parents(gh, &r, &head).await?);
         }
         Need::Verdicts => {
             // A stacked head includes the changes of the car ahead. Compare only
@@ -1927,7 +1945,7 @@ async fn fill<G: Gh>(
             });
         }
         Need::Signoff => {
-            f.signoff = Some(signoff::check(gh, s, bus, repo, &f.pr, closes).await?);
+            f.signoff = Some(Box::pin(signoff::check(gh, s, bus, repo, f, rules, closes)).await?);
         }
         Need::Authors => {
             f.authors = Some(match bus {
@@ -1950,7 +1968,15 @@ async fn fill<G: Gh>(
                 .as_deref()
                 .ok_or_else(|| resp("receipt carry", "no main"))?;
             let from = if repo == RECEIPT_CARRY_REPO {
-                carry::from_remote(&s.receipt_carry_url, &head, main, &carry_verdicts(f)).await
+                carry::from_remote(
+                    &s.receipt_carry_url,
+                    &head,
+                    main,
+                    &carry_verdicts(f),
+                    gh.git_read_token(),
+                    carry::Policy::Review,
+                )
+                .await
             } else {
                 let parent = f
                     .parents
