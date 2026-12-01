@@ -120,7 +120,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
     ) {
         use hgl_ai_seatbelt::probe::NodeCanary;
-        if hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::BuilderStep)?
+        if hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::BuilderStep)?.node
             == Some(NodeCanary::NotFound)
         {
             tracing::warn!(
@@ -128,8 +128,11 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 NodeCanary::NotFound.line()
             );
         }
-        // The dependency fetch runs before every build's steps (hgl-ai#555).
-        hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::Fetch)?;
+        // The dependency fetch runs before every build's steps (hgl-ai#555), with the real
+        // fetchers (hgl-ai#611): a failing tool stops the builder, named.
+        for line in hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::Fetch)?.skipped {
+            tracing::warn!("Seatbelt: {line}");
+        }
     }
     let cfg = ctx.load_config()?;
     // The builder's own hub user, where it has one: it alone writes the verdicts.

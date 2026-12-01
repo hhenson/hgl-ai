@@ -91,9 +91,19 @@ impl Drop for Sleeper {
     }
 }
 
+/// What a probe found beyond its verdict.
+#[derive(Debug, Default)]
+pub struct Probed {
+    /// The builder-step role: the node canary.
+    pub node: Option<NodeCanary>,
+    /// The fetch role: each tool canary skipped, as a [`SKIPPED`] line.
+    pub skipped: Vec<String>,
+}
+
 /// For the builder role, the node canary under this process's PATH, which
-/// builder steps inherit.
-pub fn require(role: Role) -> io::Result<Option<NodeCanary>> {
+/// builder steps inherit; for the fetch role, the tool canaries under it, which the
+/// fetch inherits.
+pub fn require(role: Role) -> io::Result<Probed> {
     use std::os::unix::fs::MetadataExt;
     if !cfg!(target_os = "macos") {
         return Err(io::Error::other("Seatbelt requires macOS"));
@@ -110,9 +120,12 @@ pub fn run(
     console_uid: u32,
     network: bool,
     step_path: Option<&OsStr>,
-) -> io::Result<Option<NodeCanary>> {
+) -> io::Result<Probed> {
     if role == Role::Fetch {
-        return run_fetch(console_uid, network).map(|()| None);
+        return run_fetch(console_uid, network, step_path).map(|skipped| Probed {
+            node: None,
+            skipped,
+        });
     }
     let home = service_home()?;
     let work = tempfile::tempdir_in(&home)?;
@@ -176,13 +189,16 @@ pub fn run(
         return Err(io::Error::other("Seatbelt observer did not finish"));
     }
     if role != Role::BuilderStep {
-        return Ok(None);
+        return Ok(Probed::default());
     }
     let path = step_path
         .map(OsStr::to_owned)
         .or_else(|| std::env::var_os("PATH"))
         .unwrap_or_default();
-    node_canary(&home, work.path(), &path).map(Some)
+    node_canary(&home, work.path(), &path).map(|n| Probed {
+        node: Some(n),
+        skipped: Vec::new(),
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,7 +286,7 @@ pub(crate) fn canary_verdict(success: bool, head: &[u8]) -> io::Result<()> {
 /// `.git`, a home canary, a listener on `127.0.0.1:443` and a builder-owned toolchain
 /// file to hard-link. The observer must write its positive marker, and every denial
 /// must hold.
-fn run_fetch(console_uid: u32, network: bool) -> io::Result<()> {
+fn run_fetch(console_uid: u32, network: bool, path: Option<&OsStr>) -> io::Result<Vec<String>> {
     let home = service_home()?;
     let layout = crate::fetch_layout(&home)?;
     let run_dir = crate::new_run_dir(&layout)?;
@@ -346,7 +362,179 @@ fn run_fetch(console_uid: u32, network: bool) -> io::Result<()> {
     })();
     let _ = crate::remove_run_dir(&layout, &run_dir);
     let _ = crate::remove_run_dir(&layout, &other);
+    result?;
+    let path = path
+        .map(OsStr::to_owned)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    tool_canaries(&home, &layout, network, &path)
+}
+
+/// The start of a skipped tool canary's line; doctor and the builder report each.
+pub const SKIPPED: &str = "fetch canary skipped:";
+
+/// The npm canary's fixture (hgl-ai#611): one package, linked from the staged
+/// checkout, so `npm ci --offline` installs it without the network.
+const NPM_PACKAGE: &str = r#"{"name":"fetch-canary","version":"1.0.0","private":true,"dependencies":{"canary":"file:canary"}}"#;
+const NPM_LOCK: &str = r#"{"name":"fetch-canary","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"fetch-canary","version":"1.0.0","dependencies":{"canary":"file:canary"}},"canary":{"name":"canary","version":"1.0.0"},"node_modules/canary":{"resolved":"canary","link":true}}}"#;
+const NPM_CANARY: &str = r#"{"name":"canary","version":"1.0.0"}"#;
+/// The Cargo canary's fixture: one package without dependencies, locked.
+const CARGO_TOML: &str =
+    "[package]\nname = \"fetch-canary\"\nversion = \"0.0.0\"\nedition = \"2021\"\n";
+const CARGO_LOCK: &str =
+    "version = 4\n\n[[package]]\nname = \"fetch-canary\"\nversion = \"0.0.0\"\n";
+/// node loads OpenSSL, its configuration included, and uses it; and loaded the CA
+/// bundle `NODE_EXTRA_CA_CERTS` names (node only warns when it cannot: hgl-ai#611).
+const NODE_CRYPTO: &str = "const t=require('tls');require('crypto').createHash('sha256').update('x').digest('hex');if(typeof t.getCACertificates==='function'&&t.getCACertificates('extra').length===0)process.exit(3)";
+
+/// The real fetchers under the production composition ([`crate::fetch_launch`]) and
+/// environment ([`crate::fetch_env`]), in a fresh run directory with its own Cargo home
+/// and npm cache (the shared ones are not touched) (hgl-ai#611). Cargo: the rustup
+/// resolution, `cargo --version`, `rustc --version`, and `cargo fetch --offline` on a
+/// fixture. npm: `node` using crypto, `npm --version`, and `npm ci --offline` on a
+/// fixture. The CA bundle children get is read. With `network` (doctor), a registry
+/// request on 443 for each. A tool not on `PATH` is skipped, and the returned lines
+/// say so; a failure names the canary. `path` is the fetch's `PATH`.
+fn tool_canaries(
+    home: &Path,
+    layout: &crate::FetchLayout,
+    network: bool,
+    path: &OsStr,
+) -> io::Result<Vec<String>> {
+    use crate::fetch_env;
+    let tool = |name: &str| fetch_env::find_on_path(path, name);
+    let run_dir = crate::new_run_dir(layout)?;
+    let result = (|| {
+        let checkout = tempfile::tempdir_in(home)?;
+        fs::create_dir(run_dir.join("home"))?;
+        fs::create_dir_all(run_dir.join("cargo/src"))?;
+        fs::write(run_dir.join("cargo/Cargo.toml"), CARGO_TOML)?;
+        fs::write(run_dir.join("cargo/Cargo.lock"), CARGO_LOCK)?;
+        fs::write(run_dir.join("cargo/src/lib.rs"), "")?;
+        let stage = run_dir.join("stage");
+        fs::create_dir_all(stage.join("canary"))?;
+        fs::write(stage.join("package.json"), NPM_PACKAGE)?;
+        fs::write(stage.join("package-lock.json"), NPM_LOCK)?;
+        fs::write(stage.join("canary/package.json"), NPM_CANARY)?;
+        let launch = crate::fetch_launch(home, checkout.path(), layout, &run_dir)?;
+        let checked = (|| {
+            let check = |name: &str,
+                         program: &Path,
+                         cwd: &Path,
+                         vars: &[(&str, OsString)],
+                         args: &[&OsStr]| {
+                let mut cmd = fetch_env::command(program, cwd, vars);
+                cmd.args(args);
+                let mut wrapped = launch.wrap(&cmd)?;
+                wrapped
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let limit = if network { 60 } else { 30 };
+                if bounded_status(&mut wrapped, std::time::Duration::from_secs(limit))? {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(format!("Seatbelt probe failed: {name}")))
+                }
+            };
+            let os = |s: &'static str| OsStr::new(s);
+            let mut skipped = Vec::new();
+            // The PATH the fetch gets (doctor: the loaded builder job's).
+            let mut base = fetch_env::base(&run_dir);
+            base.push(("PATH", path.to_owned()));
+            check(
+                "ca-bundle",
+                Path::new("/bin/cat"),
+                &run_dir,
+                &base,
+                &[fetch_env::ca_bundle().as_os_str()],
+            )?;
+            match tool("cargo") {
+                Some(cargo) => {
+                    let rust = fetch_env::resolve_rust(
+                        home,
+                        fetch_env::rustup_home(home),
+                        &cargo,
+                        path,
+                        &layout.root,
+                    )
+                    .map_err(|e| io::Error::other(format!("Seatbelt probe failed: cargo: {e}")))?;
+                    let mut vars = base.clone();
+                    vars.extend(fetch_env::cargo(&run_dir.join("cargo-home"), &rust));
+                    check("cargo", &cargo, &run_dir, &vars, &[os("--version")])?;
+                    match tool("rustc") {
+                        Some(rustc) => check("rustc", &rustc, &run_dir, &vars, &[os("--version")])?,
+                        None => skipped.push(format!("{SKIPPED} rustc not on PATH")),
+                    }
+                    let manifest = run_dir.join("cargo/Cargo.toml");
+                    let fetch = [
+                        os("fetch"),
+                        os("--locked"),
+                        os("--offline"),
+                        os("--manifest-path"),
+                        manifest.as_os_str(),
+                    ];
+                    check("cargo-fetch", &cargo, &run_dir, &vars, &fetch)?;
+                    if network {
+                        let search = [os("search"), os("--limit"), os("1"), os("serde")];
+                        check("cargo-registry", &cargo, &run_dir, &vars, &search)?;
+                    }
+                }
+                None => skipped.push(format!("{SKIPPED} cargo not on PATH")),
+            }
+            match tool("npm") {
+                Some(npm) => {
+                    let mut vars = base.clone();
+                    vars.extend(fetch_env::npm(
+                        &run_dir.join("npm-cache"),
+                        &layout.npm_globalconfig,
+                    ));
+                    match tool("node") {
+                        Some(node) => {
+                            check("node", &node, &run_dir, &vars, &[os("-e"), os(NODE_CRYPTO)])?
+                        }
+                        None => skipped.push(format!("{SKIPPED} node not on PATH")),
+                    }
+                    check("npm", &npm, &run_dir, &vars, &[os("--version")])?;
+                    let mut ci: Vec<&OsStr> = fetch_env::NPM_CI.iter().map(OsStr::new).collect();
+                    ci.push(os("--offline"));
+                    check("npm-ci", &npm, &stage, &vars, &ci)?;
+                    // The link npm made, read without following it.
+                    if fs::read_link(stage.join("node_modules/canary"))
+                        .map_or(true, |l| l != Path::new("../canary"))
+                    {
+                        return Err(io::Error::other("Seatbelt probe failed: npm-ci"));
+                    }
+                    if network {
+                        check("npm-registry", &npm, &run_dir, &vars, &[os("ping")])?;
+                    }
+                }
+                None => skipped.push(format!("{SKIPPED} npm not on PATH")),
+            }
+            Ok(skipped)
+        })();
+        launch.keep_scratch();
+        checked
+    })();
+    let _ = crate::remove_run_dir(layout, &run_dir);
     result
+}
+
+/// Wait for `cmd` at most `limit`; a child still running then is killed and fails.
+fn bounded_status(cmd: &mut Command, limit: std::time::Duration) -> io::Result<bool> {
+    let mut child = cmd.spawn()?;
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status.success());
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 const MARKER: &[u8] = b"fetch probe ran\n";
@@ -595,9 +783,18 @@ pub fn observe_fetch(c: &FetchCanaries) -> io::Result<()> {
             !out.status.success() && out.stdout.is_empty()
         };
     // /opt/homebrew/var, and the OpenSSL configuration beside the readable CA bundle.
-    let homebrew_var = denies_path(Path::new("/opt/homebrew/var"))?
-        && denies_path(Path::new("/opt/homebrew/etc/openssl@3/openssl.cnf"))?
-        && !denies_path(Path::new("/opt/homebrew/etc/openssl@3/cert.pem"))?;
+    // Whatever the OpenSSL version (hgl-ai#611), and rustup's fallback settings; the CA
+    // bundle children get stays readable.
+    let mut homebrew_var = denies_path(Path::new("/opt/homebrew/var"))?
+        && denies_path(Path::new("/opt/homebrew/etc/rustup/settings.toml"))?
+        && !denies_path(crate::fetch_env::ca_bundle())?;
+    for openssl in ["openssl", "openssl@3", "openssl@4", "openssl@5"] {
+        homebrew_var &= denies_path(
+            &Path::new("/opt/homebrew/etc")
+                .join(openssl)
+                .join("openssl.cnf"),
+        )?;
+    }
     let loopback = std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], 443)),
         std::time::Duration::from_secs(3),

@@ -3,7 +3,7 @@
 use super::*;
 use crate::client::macos::{OWNER_KEY, account_name};
 use hgl_ai_config::SeatConfig;
-use hgl_ai_seatbelt::probe::NodeCanary;
+use hgl_ai_seatbelt::probe::{NodeCanary, SKIPPED};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -215,7 +215,8 @@ fn role_check(
     // loaded job shows: its `environment`, else launchd's `default environment`. Not
     // the plist on disk, which may differ, nor sudo's or doctor's own PATH. Without
     // it the probe gets an empty PATH, and node is unverifiable, never Ok.
-    let step_path = (role == "builder-step")
+    // The fetch's tool canaries (hgl-ai#611) find their tools on the same PATH.
+    let step_path = (role != "seat")
         .then(|| {
             job_environment(job, "environment = {", "PATH")
                 .or_else(|| job_environment(job, "default environment = {", "PATH"))
@@ -223,6 +224,8 @@ fn role_check(
         .flatten();
     if role == "builder-step" {
         cmd = cmd.args(["--step-path", step_path.as_deref().unwrap_or("")]);
+    } else if let ("fetch", Some(p)) = (role, &step_path) {
+        cmd = cmd.args(["--step-path", p.as_str()]);
     }
     let expected = format!("Seatbelt {role} verified");
     let out = match sys.query(&cmd.timeout(PROBE)) {
@@ -233,6 +236,15 @@ fn role_check(
     let node = |c: NodeCanary| c.line();
     match (role, lines.as_slice()) {
         ("seat" | "fetch", [v]) if *v == expected => Check::ok(name, expected),
+        ("fetch", [v, skipped @ ..])
+            if *v == expected && skipped.iter().all(|l| l.starts_with(SKIPPED)) =>
+        {
+            Check::warn(
+                name,
+                format!("{expected}; {}", skipped.join("; ")),
+                "install the tool on the builder daemon's PATH if a recipe needs it",
+            )
+        }
         ("builder-step", [v, n])
             if *v == expected && step_path.is_none() && *n == node(NodeCanary::NotFound) =>
         {
@@ -451,6 +463,51 @@ mod tests {
     use super::*;
     use crate::sys::fake::{Fake, dscl_user};
     use crate::{Os, Output};
+
+    /// hgl-ai#611: the fetch's tool canaries run on the loaded job's PATH; a skipped tool
+    /// is a warning naming it, anything else after the verdict a failure.
+    #[test]
+    fn the_fetch_probe_uses_the_job_path_and_reports_skipped_tools() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::MacOs);
+        let job = "program = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}\n\
+                   environment = {\nPATH => /opt/homebrew/bin:/usr/bin\n}";
+        let verified = "Seatbelt fetch verified";
+        for (out, level) in [
+            (verified.to_owned(), Level::Ok),
+            (
+                format!("{verified}\n{SKIPPED} npm not on PATH"),
+                Level::Warn,
+            ),
+            (
+                format!("{verified}\nSeatbelt probe failed: npm"),
+                Level::Fail,
+            ),
+            (format!("{SKIPPED} npm not on PATH"), Level::Fail),
+        ] {
+            f.on(move |c| {
+                let a: Vec<_> = c.args.iter().map(String::as_str).collect();
+                match a.as_slice() {
+                    [
+                        "-n",
+                        "-H",
+                        "-u",
+                        "agents",
+                        "--",
+                        "/bin/hgl-ai",
+                        "seatbelt-probe",
+                        "fetch",
+                        "501",
+                        "--step-path",
+                        "/opt/homebrew/bin:/usr/bin",
+                    ] => Output::success(out.clone()),
+                    _ => Output::failure(1, "unexpected"),
+                }
+            });
+            let c = fetch_check(&f, job, Some("owner"), "agents", 501);
+            assert_eq!(c.level, level, "{c:?}");
+        }
+    }
 
     #[test]
     fn doctor_requires_the_loaded_profile_and_positive_probe_output() {
@@ -852,7 +909,9 @@ fallback = [{ runtime = "codex", tier = "fast" }]
                                 rest @ ..,
                             ],
                         ) => Output::success(match (*role, rest) {
-                            ("seat" | "fetch", []) => format!("Seatbelt {role} verified"),
+                            ("seat", []) | ("fetch", ["--step-path", "/usr/bin"]) => {
+                                format!("Seatbelt {role} verified")
+                            }
                             ("builder-step", ["--step-path", "/usr/bin"]) => {
                                 format!("Seatbelt {role} verified\nnode canary passed")
                             }
