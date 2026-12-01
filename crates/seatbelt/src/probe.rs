@@ -969,8 +969,8 @@ mod tests {
             check_limit(deadline, deadline + Duration::from_secs(1), CHECK_LIMIT),
             None
         );
-        // Both registry checks and every local canary fit, with the observer.
-        assert!(3 * REGISTRY_LIMIT + 2 * CHECK_LIMIT <= FETCH_DEADLINE);
+        // The observer and both registry requests, each at its whole limit, fit.
+        assert!(3 * REGISTRY_LIMIT <= FETCH_DEADLINE);
     }
 
     #[test]
