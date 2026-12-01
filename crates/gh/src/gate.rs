@@ -3,19 +3,12 @@
 //!
 //! - its head is the `HEAD` asked for, or the merge of that head with the present `main`
 //!   that bringing it up to date made;
-//! - it targets `main`, is open, not a draft, has no conflict and no unresolved thread;
-//! - the review bot reviewed the head clean, or the head's first parent where the head only
-//!   merges the present `main` into it and `main` moved since that parent only in files the
-//!   pull request does not touch and in none of the global paths, or (`--triaged`) reviewed
-//!   the head with findings the controller triaged;
-//! - for hgl-ai, the tier label meets the minimum at the head being landed, and
-//!   tier 1 has a clean bot review at that head;
-//! - (except tier 1, or when the repository turns it off) a clean review receipt (PROTO-19),
-//!   from a model family none of the task's authors used (ROLE-11), sent to the controller
-//!   and read from the notes stream on the hub; the authors' families come from the
-//!   implementor trees the bridges registered (`HGL_TREES`). For hgl-ai the receipt is for
-//!   the actual head, or carries through merges from main with documentation-only resolutions and
-//!   a clean bot review and the ROLE-20 gate at the actual head;
+//! - it targets `main`, is open, is not a draft, and has no conflict or blocking review thread;
+//! - for hgl-ai, the tier label meets the minimum at the head being landed;
+//! - unless exempt, it has a clean review receipt (PROTO-19) from a model family none of the
+//!   task's authors used (ROLE-11), read from the hub. It can keep its parent's receipt if
+//!   updating from main only brings in unrelated paths. For hgl-ai, Git verifies receipt carry
+//!   through merges from main, including documentation-only conflict resolutions;
 //! - where the repository names local build verdicts, each passed for this head on this
 //!   `main`; then the branch is not brought up to date;
 //! - it is not behind `main`, or `main` moved only in files it does not touch and in none of
@@ -39,7 +32,6 @@ use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{Family, ReviewReceipt, Verdict};
 use serde_json::Value;
 
-use crate::bot::{BotView, Comment, Review};
 use crate::builds::Requests;
 pub use crate::builds::{GateBuilds, VerdictState};
 use crate::exec::{self, Gh};
@@ -447,11 +439,9 @@ pub struct Facts {
     pub verdict_base: Option<String>,
     /// Git's prediction for the exact train pair, when checked before a build or after a refusal.
     pub train_conflict: bool,
-    pub unresolved: Option<u64>,
+    pub threads: Option<BlockingThreads>,
     /// How many commits `main` has that the head does not.
     pub behind: Option<u64>,
-    pub bot: Option<BotView>,
-    pub bot_reviews: Option<Vec<Review>>,
     /// Parents of the pull request's head.
     pub parents: Option<Vec<String>>,
     pub verdicts: Option<Vec<VerdictResult>>,
@@ -469,8 +459,8 @@ pub struct Facts {
     pub receipts: Option<std::result::Result<Vec<SeenReceipt>, String>>,
     /// The model families of the task's authors, or why they could not be read.
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
-    /// The first reviewed ancestor a receipt can carry from, or why Git could not check.
-    pub receipt_carry: Option<std::result::Result<Option<String>, String>>,
+    /// The verified first-parent chain, excluding the head and ending at the reviewed commit.
+    pub receipt_carry: Option<std::result::Result<Option<Vec<String>>, String>>,
     pub tier: Option<LandingTier>,
 }
 
@@ -480,8 +470,6 @@ pub enum Need {
     Tier,
     Unresolved,
     Behind,
-    BotComments,
-    BotReviews,
     Parents,
     Verdicts,
     Checks,
@@ -496,15 +484,13 @@ pub enum Need {
 
 pub(crate) const RECEIPT_CARRY_REPO: &str = "hgl-ai";
 
-/// Switches the controller gives: `TRIAGED`, `HYGIENE_READ` and `NOUPDATE` of the shell gate,
-/// bound to the head asked for.
+/// The controller's options for the requested head.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Opts {
     /// Main pinned by the fixed-command helper. Its requested head can advance by a verified update.
     pub pinned_main: Option<[u8; 40]>,
     /// Evaluate explicit failures even while review or receipt carry is pending.
     pub train: bool,
-    pub triaged: bool,
     pub hygiene_read: bool,
     pub no_update: bool,
     /// Override the task used to find author families. Defaults to the registered PR task.
@@ -589,7 +575,6 @@ pub enum Kind {
     Updated,
     Wait,
     Blocked,
-    BotLimit,
     Behind,
     /// GitHub shows the pull request conflicting with `main` (`DIRTY`). With `Behind`, a
     /// matter of position: a train builds the branch again (hgl-ai#231).
@@ -615,7 +600,6 @@ impl Kind {
             Kind::Updated => "UPDATED",
             Kind::Wait => "WAIT",
             Kind::Blocked => "BLOCKED",
-            Kind::BotLimit => "BOTLIMIT",
             Kind::Behind => "BEHIND",
             Kind::Conflict => "CONFLICT",
             Kind::Hold => "HOLD",
@@ -653,7 +637,7 @@ pub struct Outcome {
     /// What a landed kind (`Merged`, `AlreadyMerged`, `Resumed`) stands on; only
     /// [`Outcome::landed`] sets it.
     landed: Option<LandedMerge>,
-    /// The gate got past the bot, the threads and the receipt (ROLE-11) at this head:
+    /// The gate got past the threads and the receipt (ROLE-11) at this head:
     /// what is left is position (behind, conflicts), checks, builds and the merge
     /// ([`Outcome::approved`]).
     approved: bool,
@@ -722,7 +706,7 @@ impl Outcome {
         }
     }
 
-    /// The same outcome, the gate past the bot, the threads and the receipt.
+    /// The same outcome, the gate past the threads and the receipt.
     pub(crate) fn approve(mut self) -> Outcome {
         self.approved = true;
         self
@@ -735,7 +719,7 @@ impl Outcome {
         self
     }
 
-    /// Whether the gate got past the bot, the threads and the receipt (ROLE-11) at
+    /// Whether the gate got past the threads and the receipt (ROLE-11) at
     /// [`Outcome::head`]: a train takes a pull request in on `approved` and not BLOCKED
     /// (hgl-ai#231). Always `false` for an outcome the gate did not decide (the landing
     /// verdict's on entry, HOLD before the gate).
@@ -858,7 +842,7 @@ impl Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     Need(Need),
-    /// A fact needed once the gate has approved (past the bot, the threads and the
+    /// A fact needed once the gate has approved (past the threads and the
     /// receipt): a read stopped for it keeps the approval (r5's finding 12 on #257).
     NeedApproved(Need),
     Done(Outcome),
@@ -922,9 +906,9 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             return done(Kind::Blocked, line, false);
         }
     }
-    let tier_one = if tiered && pr.base == "main" && !pr.draft {
+    if tiered && pr.base == "main" && !pr.draft {
         let reason = match *need!(f.tier, Need::Tier) {
-            LandingTier::Labeled(tier) => Ok(tier == 1),
+            LandingTier::Labeled(_) => Ok(()),
             LandingTier::Missing(minimum) => {
                 Err(format!("missing tier label (minimum tier-{minimum})"))
             }
@@ -939,31 +923,38 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                 );
             }
         };
-        match reason {
-            Ok(tier_one) => tier_one,
-            Err(why) => return done(Kind::Blocked, format!("{prefix} {why} BLOCKED"), false),
+        if let Err(why) = reason {
+            return done(Kind::Blocked, format!("{prefix} {why} BLOCKED"), false);
         }
-    } else {
-        false
-    };
-    let needs_receipt = rules.receipt && !tier_one;
+    }
+    let needs_receipt = rules.receipt && !opts.tool_made;
     let hosted_advisory = rules.hosted_advisory_after_builds();
-    let unresolved = *need!(f.unresolved, Need::Unresolved);
+    let threads = need!(f.threads, Need::Unresolved);
+    let unresolved = threads.other + threads.bot_at(head);
     let mut behind = *need!(f.behind, Need::Behind);
-    let bot = need!(f.bot, Need::BotComments);
+    let ms = pr.mergeable_state.clone();
+    let mut line = format!(
+        "{prefix} {ms} head {} unresolved {unresolved} behind {behind}",
+        short(head)
+    );
+    if pr.base != "main" {
+        return done(
+            Kind::Blocked,
+            format!("{line} base {} BLOCKED", pr.base),
+            false,
+        );
+    }
+    if unresolved != 0 {
+        return done(
+            Kind::Blocked,
+            format!("{line} unresolved threads BLOCKED"),
+            false,
+        );
+    }
+    if pr.draft {
+        return done(Kind::Blocked, format!("{line} draft BLOCKED"), false);
+    }
     if opts.train {
-        let bot_findings = !bot.clean_on(head)
-            && (bot.findings_on(head)
-                || need!(f.bot_reviews, Need::BotReviews)
-                    .iter()
-                    .any(|r| r.commit.as_deref() == Some(head)));
-        if unresolved != 0 || bot_findings {
-            return done(
-                Kind::Blocked,
-                format!("{prefix} review findings BLOCKED"),
-                false,
-            );
-        }
         if !rules.verdicts.is_empty()
             && let Some(reason) =
                 need!(f.verdicts, Need::Verdicts)
@@ -988,172 +979,86 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                 false,
             );
         }
-        if needs_receipt {
-            let _ = need!(f.authors, Need::Authors);
-            let _ = need!(f.receipts, Need::Receipts);
-            if carry_verdicts(f).get(head) == Some(&Verdict::Findings) {
-                return done(
-                    Kind::Blocked,
-                    format!("{prefix} review receipt has findings BLOCKED"),
-                    false,
-                );
-            }
-        }
-    }
-    let mut reviewed = "no";
-    // Why the reviewed parent does not count: `main` moved in what the review did not see.
-    let mut parent_stale = None;
-    if bot.clean_on(head) {
-        reviewed = "head";
-    } else if !tier_one {
-        let parents = need!(f.parents, Need::Parents);
-        if parents.len() == 2 && parents[1] == main && bot.clean_on(&parents[0]) {
-            let (mine, theirs) = need!(f.update_files, Need::UpdateFiles);
-            match moved_in(mine, theirs, &rules.global_paths) {
-                None => reviewed = "parent",
-                Some(w) => {
-                    parent_stale = Some(format!("main moved in {w} since {}", short(&parents[0])))
-                }
-            }
-        }
-    }
-    if reviewed == "no" && opts.triaged && !tier_one {
-        let reviews = need!(f.bot_reviews, Need::BotReviews);
-        if reviews.iter().any(|r| r.commit.as_deref() == Some(head)) {
-            reviewed = "triaged";
-        }
-    }
-    let ms = pr.mergeable_state.clone();
-    let mut line = format!(
-        "{prefix} {ms} head {} unresolved {unresolved} behind {behind} reviewed {reviewed}",
-        short(head)
-    );
-    let bot_pending = |line: &str| {
-        if bot.limited() {
-            return Some(done(
-                Kind::BotLimit,
-                format!("{line} review bot out of quota BOTLIMIT"),
-                false,
-            ));
-        }
-        bot.running_on(head)
-            .then(|| done(Kind::Wait, format!("{line} review-running WAIT"), true))
-    };
-    if reviewed == "no"
-        && let Some(step) = bot_pending(&line)
-    {
-        return step;
-    }
-    if pr.base != "main" || unresolved != 0 || reviewed == "no" {
-        let mut why = Vec::new();
-        if pr.base != "main" {
-            why.push(format!("base {}", pr.base));
-        }
-        if unresolved != 0 {
-            why.push("unresolved threads".to_string());
-        }
-        if reviewed == "no" {
-            why.push("no clean review at the head".to_string());
-            if let Some(w) = &parent_stale {
-                why.push(format!("the reviewed parent is not enough: {w}"));
-            }
-        }
-        return done(
-            Kind::Blocked,
-            format!("{line} {}: BLOCKED", why.join(", ")),
-            reviewed == "no",
-        );
-    }
-    if pr.draft {
-        return done(Kind::Blocked, format!("{line} draft BLOCKED"), false);
-    }
-    if tier_one {
-        if need!(f.receipts, Need::Receipts).is_err() {
-            return done(
-                Kind::Blocked,
-                format!("{line} ROLE-11: receipts not read BLOCKED"),
-                false,
-            );
-        }
-        let verdicts = carry_verdicts(f);
-        if let Some(blocked) = [head, asked]
-            .into_iter()
-            .find(|sha| verdicts.get(sha) == Some(&Verdict::Findings))
-        {
-            let _ = need!(f.authors, Need::Authors);
-            let at = if blocked == head {
-                "the head"
-            } else {
-                "the requested head"
-            };
-            return done(
-                Kind::Blocked,
-                format!("{line} ROLE-11: the receipts at {at} have findings BLOCKED"),
-                false,
-            );
-        }
     }
     let mut carried = None;
-    if needs_receipt && !opts.tool_made {
+    if needs_receipt {
         let authors = need!(f.authors, Need::Authors);
         let receipts = need!(f.receipts, Need::Receipts);
-        let receipt_head = if repo == RECEIPT_CARRY_REPO {
-            head
-        } else {
-            asked
-        };
-        match receipt_check(authors, receipts, receipt_head) {
+        match receipt_check(authors, receipts, head) {
             Ok(r) => line.push_str(&format!(
-                " receipt {}/{}",
+                " reviewed head receipt {}/{}",
                 r.receipt.reviewer, r.receipt.family
             )),
-            Err((why, retry)) => {
-                if repo != RECEIPT_CARRY_REPO {
-                    return done(Kind::Blocked, format!("{line} {why} BLOCKED"), retry);
-                }
+            Err((mut why, retry)) => {
                 let verdicts = carry_verdicts(f);
-                if verdicts.get(head) == Some(&Verdict::Findings) {
-                    return done(
-                        Kind::Blocked,
-                        format!("{line} ROLE-11: the receipts at the head have findings BLOCKED"),
-                        false,
-                    );
-                }
-                if !verdicts.values().any(|v| *v == Verdict::Clean)
-                    || need!(f.parents, Need::Parents).len() != 2
+                if verdicts.get(head) != Some(&Verdict::Findings)
+                    && verdicts.values().any(|v| *v == Verdict::Clean)
+                    && let [parent, merged] = need!(f.parents, Need::Parents).as_slice()
                 {
-                    return done(Kind::Blocked, format!("{line} {why} BLOCKED"), retry);
-                }
-                if reviewed != "head" {
-                    if let Some(step) = bot_pending(&line) {
-                        return step;
+                    let mut parent_review = None;
+                    if repo != RECEIPT_CARRY_REPO
+                        && merged == main
+                        && let Ok(r) = receipt_check(authors, receipts, parent)
+                    {
+                        let (mine, theirs) = need!(f.update_files, Need::UpdateFiles);
+                        if let Some(w) = moved_in(mine, theirs, &rules.global_paths) {
+                            why.push_str(&format!(
+                                "; the reviewed parent is not enough: main moved in {w} since {}",
+                                short(parent)
+                            ));
+                        } else {
+                            parent_review = Some(r);
+                        }
                     }
+                    if repo == RECEIPT_CARRY_REPO || parent_review.is_some() {
+                        match need!(f.receipt_carry, Need::ReceiptCarry) {
+                            Ok(Some(ancestors)) => {
+                                if let Some(commit) =
+                                    ancestors.iter().find(|sha| threads.bot_at(sha) != 0)
+                                {
+                                    return done(
+                                        Kind::Blocked,
+                                        format!(
+                                            "{line} unresolved bot P0/P1 threads at carried commit {} BLOCKED",
+                                            short(commit)
+                                        ),
+                                        false,
+                                    );
+                                }
+                                carried = ancestors.last();
+                                line.push_str(" reviewed parent");
+                                if let Some(r) = parent_review {
+                                    line.push_str(&format!(
+                                        " receipt {}/{}",
+                                        r.receipt.reviewer, r.receipt.family
+                                    ));
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                return done(
+                                    Kind::Blocked,
+                                    format!(
+                                        "{line} ROLE-11: receipt carry could not be checked ({e}) BLOCKED"
+                                    ),
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
+                if carried.is_none() {
                     return done(
                         Kind::Blocked,
-                        format!(
-                            "{line} ROLE-11: receipt carry needs a clean bot review at the head BLOCKED"
-                        ),
-                        true,
+                        format!("{line} reviewed no {why} BLOCKED"),
+                        retry,
                     );
-                }
-                match need!(f.receipt_carry, Need::ReceiptCarry) {
-                    Ok(Some(from)) => carried = Some(from),
-                    Ok(None) => return done(Kind::Blocked, format!("{line} {why} BLOCKED"), retry),
-                    Err(e) => {
-                        return done(
-                            Kind::Blocked,
-                            format!(
-                                "{line} ROLE-11: receipt carry could not be checked ({e}) BLOCKED"
-                            ),
-                            false,
-                        );
-                    }
                 }
             }
         }
     }
-    // Approved: past the bot, the threads and the receipt. Every outcome from here on says
-    // so, and a conflicting pull request is approved and conflicting, not refused.
+    // Approved: past the threads and the receipt. A conflicting PR is approved and
+    // conflicting, so the train can route a merge-only sendback.
     let done = |kind: Kind, line: String, retry: bool| {
         Step::Done(Outcome::new(kind, line, retry, head).approve())
     };
@@ -1339,7 +1244,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             checks.len()
         ));
     }
-    if let Some(from) = carried {
+    if let Some(from) = carried.filter(|_| repo == RECEIPT_CARRY_REPO) {
         line.push_str(&format!(" receipt carried from {from} (verified merge)"));
     }
     let files = need!(f.pr_files, Need::PrFiles);
@@ -1435,8 +1340,8 @@ fn carry_verdicts(f: &Facts) -> BTreeMap<&str, Verdict> {
 }
 
 /// Whether the current head has an independently reviewed ancestor whose receipt carries.
-/// Used by the train before requesting a merge-only review, including while CI or the bot
-/// is still pending. The landing gate remains authoritative for those other checks.
+/// Used by the train before requesting a merge-only review, including while CI
+/// is still pending. The landing gate remains authoritative for those checks.
 pub(crate) async fn has_carried_receipt<G: Gh>(
     gh: &G,
     s: &Settings,
@@ -1509,13 +1414,16 @@ fn receipt_check<'a>(
     if let Some(r) = at_head.iter().rev().find(|r| independent_clean(r, authors)) {
         return Ok(r);
     }
-    let why = if at_head.iter().any(|r| r.receipt.verdict == Verdict::Clean) {
+    let why = if at_head
+        .iter()
+        .any(|r| r.receipt.verdict == Verdict::Findings)
+    {
+        "ROLE-11: the receipts at the head have findings".to_string()
+    } else if !at_head.is_empty() {
         format!(
             "ROLE-11: the clean receipts at the head are from the authors' family ({}); another family must review",
             names(authors)
         )
-    } else if !at_head.is_empty() {
-        "ROLE-11: the receipts at the head have findings".to_string()
     } else {
         format!(
             "ROLE-11: no clean review receipt at the head from a family other than the authors' ({})",
@@ -1525,24 +1433,143 @@ fn receipt_check<'a>(
     Err((why, at_head.is_empty()))
 }
 
-const THREADS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
-  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-    reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { isResolved } }
+const THREADS_QUERY: &str = "query($owner: String!, $name: String!, $endCursor: String) {
+  repository(owner: $owner, name: $name) { pullRequest(number: NUMBER) {
+    reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes {
+      isResolved
+      comments(first: 1) { nodes { author { login __typename } url body originalCommit { oid } commit { oid } } }
+    } }
   } }
 }";
 
-/// Unresolved threads over every page of the threads query.
-pub fn unresolved_threads(pages: &[Value]) -> u64 {
+fn review_threads(pages: &[Value]) -> impl Iterator<Item = &Value> {
     pages
         .iter()
-        .flat_map(|p| {
-            p.pointer("/data/repository/pullRequest/reviewThreads/nodes")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-        })
-        .filter(|t| t.get("isResolved").and_then(Value::as_bool) == Some(false))
-        .count() as u64
+        .filter_map(|p| p.pointer("/data/repository/pullRequest/reviewThreads/nodes"))
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter(|t| t["isResolved"].as_bool() == Some(false))
+}
+
+fn github_bot(comment: &Value) -> bool {
+    comment
+        .pointer("/author/__typename")
+        .and_then(Value::as_str)
+        == Some("Bot")
+}
+
+fn bot_author(comment: &Value, bot_login: &str) -> bool {
+    github_bot(comment)
+        && comment
+            .pointer("/author/login")
+            .and_then(Value::as_str)
+            .is_some_and(|login| crate::bot::is_bot(login, bot_login))
+}
+
+fn original_head(comment: &Value) -> Option<&str> {
+    comment
+        .pointer("/originalCommit/oid")
+        .or_else(|| comment.pointer("/commit/oid"))
+        .and_then(Value::as_str)
+}
+
+/// Unresolved threads from other authors always block. The configured bot's
+/// P0/P1 threads block only at the head or on a verified receipt-carry chain.
+#[derive(Debug, Clone, Default)]
+pub struct BlockingThreads {
+    other: u64,
+    bot: BTreeMap<String, u64>,
+}
+
+impl BlockingThreads {
+    fn bot_at(&self, head: &str) -> u64 {
+        self.bot
+            .get(&head.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+fn unresolved_threads(pages: &[Value], bot_login: &str) -> BlockingThreads {
+    let mut threads = BlockingThreads::default();
+    for thread in review_threads(pages) {
+        let Some(comment) = thread.pointer("/comments/nodes/0") else {
+            threads.other += 1;
+            continue;
+        };
+        if bot_author(comment, bot_login) {
+            if let Some(commit) = original_head(comment)
+                && comment["body"]
+                    .as_str()
+                    .and_then(|body| body.lines().next())
+                    .is_some_and(|title| {
+                        title.contains("![P0 Badge](") || title.contains("![P1 Badge](")
+                    })
+            {
+                *threads.bot.entry(commit.to_ascii_lowercase()).or_default() += 1;
+            }
+        } else if !bot_login.is_empty() || !github_bot(comment) {
+            threads.other += 1;
+        }
+    }
+    threads
+}
+
+async fn review_thread_pages<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    repo: &str,
+    pr: u64,
+) -> Result<Vec<Value>> {
+    let vars = [("owner", s.owner.clone()), ("name", repo.into())];
+    let query = THREADS_QUERY.replace("NUMBER", &pr.to_string());
+    exec::graphql(gh, &query, &vars, true).await
+}
+
+pub(crate) async fn blocking_threads<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    repo: &str,
+    pr: &Pr,
+) -> Result<u64> {
+    let pages = review_thread_pages(gh, s, repo, pr.number).await?;
+    let threads = unresolved_threads(&pages, &s.review_bot);
+    Ok(threads.other + threads.bot_at(&pr.head))
+}
+
+/// Open exact-head bot threads for a reviewer. Rebuild the links from numeric
+/// comment IDs so untrusted review text and URLs never enter a routing note.
+pub(crate) async fn advisory_bot_threads<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<Vec<String>> {
+    if s.review_bot.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pages = review_thread_pages(gh, s, repo, pr).await?;
+    let pr_url = format!("https://github.com/{}/pull/{pr}", s.full(repo));
+    let mut links = Vec::new();
+    for comment in review_threads(&pages).filter_map(|t| t.pointer("/comments/nodes/0")) {
+        if bot_author(comment, &s.review_bot)
+            && original_head(comment).is_some_and(|sha| sha.eq_ignore_ascii_case(head))
+        {
+            let link = comment["url"]
+                .as_str()
+                .and_then(|url| url.rsplit_once("#discussion_r"))
+                .and_then(|(_, id)| id.parse::<u64>().ok())
+                .map_or_else(
+                    || format!("{pr_url}/files"),
+                    |id| format!("{pr_url}#discussion_r{id}"),
+                );
+            if !links.contains(&link) {
+                links.push(link);
+            }
+        }
+    }
+    Ok(links)
 }
 
 /// The pull request as `pulls/N` gives it.
@@ -1673,17 +1700,8 @@ async fn fill<G: Gh>(
             f.tier = Some(tier::for_landing(gh, s, repo, &f.pr, main, bus, closes).await?)
         }
         Need::Unresolved => {
-            let vars = [
-                ("owner", s.owner.clone()),
-                ("name", repo.to_string()),
-                ("number", n.to_string()),
-            ];
-            // `number` is an Int: gh sends `-f` values as strings, so it goes in the query.
-            let q = THREADS_QUERY
-                .replace("$number: Int!, ", "")
-                .replace("$number", &n.to_string());
-            let pages = exec::graphql(gh, &q, &vars[..2], true).await?;
-            f.unresolved = Some(unresolved_threads(&pages));
+            let pages = review_thread_pages(gh, s, repo, n).await?;
+            f.threads = Some(unresolved_threads(&pages, &s.review_bot));
         }
         Need::Behind => {
             let v = exec::get(gh, &format!("repos/{r}/compare/{head}...{main}")).await?;
@@ -1692,18 +1710,6 @@ async fn fill<G: Gh>(
                     .and_then(Value::as_u64)
                     .ok_or_else(|| resp("compare", "no ahead_by"))?,
             );
-        }
-        Need::BotComments => {
-            let list =
-                exec::get_list(gh, &format!("repos/{r}/issues/{n}/comments?per_page=100")).await?;
-            let comments: Vec<Comment> = list.iter().map(Comment::from_rest).collect();
-            f.bot = Some(BotView::of(&s.review_bot, &comments, &[]));
-        }
-        Need::BotReviews => {
-            let list =
-                exec::get_list(gh, &format!("repos/{r}/pulls/{n}/reviews?per_page=100")).await?;
-            let reviews: Vec<Review> = list.iter().map(Review::from_rest).collect();
-            f.bot_reviews = Some(BotView::of(&s.review_bot, &[], &reviews).reviews);
         }
         Need::Parents => {
             let v = exec::get(gh, &format!("repos/{r}/git/commits/{head}")).await?;
@@ -1834,9 +1840,21 @@ async fn fill<G: Gh>(
                 .main
                 .as_deref()
                 .ok_or_else(|| resp("receipt carry", "no main"))?;
-            f.receipt_carry = Some(
-                carry::from_remote(&s.receipt_carry_url, &head, main, &carry_verdicts(f)).await,
-            );
+            let from = if repo == RECEIPT_CARRY_REPO {
+                carry::from_remote(&s.receipt_carry_url, &head, main, &carry_verdicts(f)).await
+            } else {
+                let parent = f
+                    .parents
+                    .as_ref()
+                    .and_then(|parents| parents.first())
+                    .ok_or_else(|| resp("git/commits", "no parent"))?;
+                Ok(
+                    Box::pin(matches_branch_update(gh, s, repo, parent, main, &head))
+                        .await?
+                        .then(|| vec![parent.clone()]),
+                )
+            };
+            f.receipt_carry = Some(from);
         }
     }
     Ok(())
@@ -2560,16 +2578,6 @@ mod tests {
     const MAIN: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
     const REPO: &str = "alpha";
 
-    fn bot_clean() -> BotView {
-        let c: Vec<Comment> = json("comments-clean.json")
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(Comment::from_rest)
-            .collect();
-        BotView::of("chatgpt-codex-connector", &c, &[])
-    }
-
     /// Facts under which the gate merges.
     fn allowed() -> Facts {
         Facts {
@@ -2577,10 +2585,8 @@ mod tests {
             main: Some(MAIN.into()),
             verdict_base: None,
             train_conflict: false,
-            unresolved: Some(0),
+            threads: Some(BlockingThreads::default()),
             behind: Some(0),
-            bot: Some(bot_clean()),
-            bot_reviews: None,
             parents: Some(vec!["p".repeat(40)]),
             verdicts: None,
             checks: Some(vec![]),
@@ -2629,8 +2635,7 @@ mod tests {
     #[test]
     fn train_detects_failed_checks_before_review_completes() {
         let mut f = allowed();
-        f.bot = Some(BotView::default());
-        f.bot_reviews = Some(vec![]);
+        f.receipts = Some(Ok(vec![]));
         f.checks = Some(vec![run("ci", "completed", Some("failure"))]);
         let opts = Opts {
             train: true,
@@ -2770,7 +2775,7 @@ mod tests {
         assert_eq!(cmp.files, ["Cargo.lock", "crates/x/src/lib.rs"]);
         assert!(cmp.whole);
         let pages = [json("threads-page1.json"), json("threads-page2.json")];
-        assert_eq!(unresolved_threads(&pages), 2);
+        assert_eq!(unresolved_threads(&pages, "").other, 2);
     }
 
     #[test]
@@ -2802,10 +2807,10 @@ mod tests {
             Step::NeedApproved(Need::Diff)
         );
         let mut f = allowed();
-        f.bot = None;
+        f.threads = None;
         assert_eq!(
             decide(&f, REPO, HEAD, &rules(), &Opts::default()),
-            Step::Need(Need::BotComments)
+            Step::Need(Need::Unresolved)
         );
     }
 
@@ -2876,7 +2881,6 @@ mod tests {
         // The update merge of the asked head onto the present main is the same head, when
         // main moved only in files it does not touch.
         f.parents = Some(vec![HEAD.into(), MAIN.into()]);
-        f.bot = Some(bot_clean());
         assert_eq!(
             decide(&f, REPO, HEAD, &rules(), &Opts::default()),
             Step::Need(Need::UpdateFiles)
@@ -2885,6 +2889,16 @@ mod tests {
             compare_files(&json("compare.json")).unwrap(),
             compare_files(&json("compare-docs.json")).unwrap(),
         ));
+        assert_eq!(
+            decide(&f, REPO, HEAD, &rules(), &Opts::default()),
+            Step::Need(Need::ReceiptCarry)
+        );
+        f.receipt_carry = Some(Ok(None));
+        blocked(&f, "no clean review receipt");
+        f.receipt_carry = Some(Ok(Some(vec![HEAD.into()])));
+        f.threads.as_mut().unwrap().bot.insert(HEAD.into(), 1);
+        blocked(&f, "unresolved bot P0/P1 threads at carried commit");
+        f.threads.as_mut().unwrap().bot.clear();
         match decide(&f, REPO, HEAD, &rules(), &Opts::default()) {
             Step::Merge(line) => assert!(line.contains("reviewed parent"), "{line}"),
             other => panic!("{other:?}"),
@@ -2902,6 +2916,7 @@ mod tests {
         let mut f = allowed();
         f.pr.head = "3".repeat(40);
         f.parents = Some(vec![HEAD.into(), MAIN.into()]);
+        f.receipt_carry = Some(Ok(Some(vec![HEAD.into()])));
         let mine = FileList {
             files: vec!["spec/rules.md".into()],
             whole: true,
@@ -2943,20 +2958,9 @@ mod tests {
         );
         // A review at the merge head itself is the head's.
         let mut at = f.clone();
-        let c: Vec<Comment> = json("comments-clean.json")
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| {
-                let mut c = Comment::from_rest(v);
-                c.body = c
-                    .body
-                    .replace("1f461fa77bba922fe81383df4c475feb58b7c233", &"3".repeat(40));
-                c.body = c.body.replace("1f461fa77b", "3333333333");
-                c
-            })
-            .collect();
-        at.bot = Some(BotView::of("chatgpt-codex-connector", &c, &[]));
+        let mut direct = receipt();
+        direct.head.clone_from(&at.pr.head);
+        at.receipts = Some(Ok(vec![seen("r1", direct)]));
         assert!(
             matches!(decide(&at, "hgl_spec", HEAD, &rules, &Opts::default()), Step::Merge(l) if l.contains("reviewed head"))
         );
@@ -3088,7 +3092,7 @@ mod tests {
     }
 
     #[test]
-    fn carried_receipt_needs_head_checks_and_a_clean_head_review() {
+    fn carried_receipt_needs_head_checks() {
         let mut f = allowed();
         let head = "a".repeat(40);
         f.pr.head.clone_from(&head);
@@ -3104,54 +3108,6 @@ mod tests {
             |f: &Facts, asked, opts: &Opts| decide(f, RECEIPT_CARRY_REPO, asked, &rules, opts);
         let normal = Opts::default();
 
-        // The existing parent-bot shortcut cannot authorize receipt carry.
-        assert!(matches!(
-            step(&f, HEAD, &normal),
-            Step::Done(o) if o.kind == Kind::Blocked && o.retry
-                && o.line.contains("receipt carry needs a clean bot review at the head")
-        ));
-        for (file, kind, retry) in [
-            ("comments-limit.json", Kind::BotLimit, false),
-            ("comments-running.json", Kind::Wait, true),
-        ] {
-            let body = fixture(file).replace("9a8b7c6d5e4f30211203f4e5d6c7b8a9a0b1c2d3", &head);
-            let mut comments: Vec<Value> = serde_json::from_str(&body).unwrap();
-            comments.extend(
-                json("comments-clean.json")
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .cloned(),
-            );
-            let comments: Vec<Comment> = comments.iter().map(Comment::from_rest).collect();
-            f.bot = Some(BotView::of("chatgpt-codex-connector", &comments, &[]));
-            assert!(matches!(
-                step(&f, HEAD, &normal),
-                Step::Done(o) if o.kind == kind && o.retry == retry && o.line.contains("reviewed parent")
-            ));
-        }
-        f.bot = Some(BotView::default());
-        f.bot_reviews = Some(vec![Review {
-            author: "b".into(),
-            commit: Some(head.clone()),
-            state: "COMMENTED".into(),
-            url: None,
-        }]);
-        let triaged = Opts {
-            triaged: true,
-            ..Opts::default()
-        };
-        assert!(matches!(
-            step(&f, &head, &triaged),
-            Step::Done(o) if o.kind == Kind::Blocked && o.line.contains("reviewed triaged")
-        ));
-
-        let body = fixture("comments-clean.json")
-            .replace(HEAD, &head)
-            .replace(&HEAD[..10], &head[..10]);
-        let comments: Vec<Value> = serde_json::from_str(&body).unwrap();
-        let comments: Vec<Comment> = comments.iter().map(Comment::from_rest).collect();
-        f.bot = Some(BotView::of("chatgpt-codex-connector", &comments, &[]));
         assert_eq!(step(&f, &head, &normal), Step::Need(Need::ReceiptCarry));
         f.receipt_carry = Some(Ok(None));
         assert!(matches!(
@@ -3159,7 +3115,7 @@ mod tests {
             Step::Done(o) if o.kind == Kind::Blocked && o.line.contains("no clean review receipt")
         ));
 
-        f.receipt_carry = Some(Ok(Some(HEAD.into())));
+        f.receipt_carry = Some(Ok(Some(vec![HEAD.into()])));
         assert!(matches!(
             step(&f, &head, &normal),
             Step::Done(o) if o.kind == Kind::Wait && o.line.contains("required-checks-missing: lint")
@@ -3193,76 +3149,61 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn review_refusals() {
-        let mut f = allowed();
-        f.bot = Some(BotView::default());
-        let o = outcome(&f, &rules(), &Opts::default());
-        assert_eq!(o.kind, Kind::Blocked);
-        assert!(o.retry, "a review may still come");
-        assert!(
-            o.line.contains("reviewed no") && o.line.contains("no clean review"),
-            "{}",
-            o.line
-        );
-
-        let limited: Vec<Comment> = json("comments-limit.json")
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(Comment::from_rest)
-            .collect();
-        f.bot = Some(BotView::of("chatgpt-codex-connector", &limited, &[]));
-        let o = outcome(&f, &rules(), &Opts::default());
-        assert_eq!(o.kind, Kind::BotLimit);
-        assert!(o.line.ends_with("review bot out of quota BOTLIMIT"));
-
-        let mut r = allowed();
-        let running: Vec<Comment> = json("comments-running.json")
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(Comment::from_rest)
-            .collect();
-        r.pr.head = "9a8b7c6d5e4f30211203f4e5d6c7b8a9a0b1c2d3".into();
-        r.bot = Some(BotView::of("chatgpt-codex-connector", &running, &[]));
-        let o = match decide(&r, REPO, &r.pr.head.clone(), &rules(), &Opts::default()) {
-            Step::Done(o) => o,
-            s => panic!("{s:?}"),
-        };
-        assert_eq!(o.kind, Kind::Wait);
-        assert!(o.line.ends_with("review-running WAIT"));
-    }
-
-    #[test]
-    fn triaged_needs_a_bot_review_at_the_head() {
-        let mut f = allowed();
-        f.bot = Some(BotView::default());
-        let opts = Opts {
-            triaged: true,
-            ..Opts::default()
-        };
-        assert_eq!(
-            decide(&f, REPO, HEAD, &rules(), &opts),
-            Step::Need(Need::BotReviews)
-        );
-        f.bot_reviews = Some(vec![]);
-        assert_eq!(outcome(&f, &rules(), &opts).kind, Kind::Blocked);
-        f.bot_reviews = Some(vec![Review {
-            author: "b".into(),
-            commit: Some(HEAD.into()),
-            state: "COMMENTED".into(),
-            url: None,
-        }]);
-        assert!(
-            matches!(decide(&f, REPO, HEAD, &rules(), &opts), Step::Merge(l) if l.contains("reviewed triaged"))
-        );
+    #[tokio::test]
+    async fn only_open_bot_p0_and_p1_threads_at_the_head_block_a_clean_receipt() {
+        let mut s = settings();
+        let bot = s.review_bot.clone();
+        let cases = [
+            (bot.as_str(), "Bot", "P0", HEAD, false, false, 1),
+            (bot.as_str(), "Bot", "P1", HEAD, false, false, 1),
+            (bot.as_str(), "Bot", "P1", HEAD, true, false, 0),
+            (bot.as_str(), "Bot", "P2", HEAD, false, false, 0),
+            (bot.as_str(), "Bot", "P3", HEAD, false, false, 0),
+            (bot.as_str(), "Bot", "P1", MAIN, false, false, 0),
+            (bot.as_str(), "Bot", "P1", HEAD, false, true, 0),
+            (bot.as_str(), "User", "P2", HEAD, false, false, 1),
+            ("reviewer", "User", "P2", HEAD, false, true, 1),
+        ];
+        for (login, author_type, priority, original, resolved, disabled, blocked) in cases {
+            s.review_bot = if disabled { String::new() } else { bot.clone() };
+            let response = serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{
+                "nodes":[{"isResolved":resolved,"comments":{"nodes":[{
+                    "author":{"login":login,"__typename":author_type},
+                    "body":format!("**<sub><sub>![{priority} Badge](https://img.shields.io/badge/{priority}-orange?style=flat)</sub></sub> A finding**"),
+                    "originalCommit":{"oid":original},
+                    "commit":{"oid":HEAD},
+                }]}}]
+            }}}}});
+            let gh = FakeGh::default().on("reviewThreads", &response.to_string());
+            let mut f = allowed();
+            assert_eq!(
+                blocking_threads(&gh, &s, REPO, &f.pr).await.unwrap(),
+                blocked
+            );
+            let pages = review_thread_pages(&gh, &s, REPO, f.pr.number)
+                .await
+                .unwrap();
+            f.threads = Some(unresolved_threads(&pages, &s.review_bot));
+            for train in [false, true] {
+                let opts = Opts {
+                    train,
+                    ..Opts::default()
+                };
+                match decide(&f, REPO, HEAD, &rules(), &opts) {
+                    Step::Merge(_) if blocked == 0 => {}
+                    Step::Done(o) if blocked == 1 && o.kind == Kind::Blocked => {
+                        assert!(o.line.contains("unresolved threads") && !o.approved());
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
     }
 
     #[test]
     fn plain_refusals() {
         let mut f = allowed();
-        f.unresolved = Some(2);
+        f.threads.as_mut().unwrap().other = 2;
         let o = outcome(&f, &rules(), &Opts::default());
         assert!(
             o.line.contains("unresolved 2") && o.line.contains("unresolved threads") && !o.retry,
@@ -3277,17 +3218,14 @@ mod tests {
         blocked(&f, "draft");
     }
 
-    /// hgl-ai#231, gate changes 1 and 2: `approved` once past the bot, the threads and the
+    /// hgl-ai#231, gate changes 1 and 2: `approved` once past the threads and the
     /// receipt; a conflicting pull request is approved and CONFLICT (position), not BLOCKED.
     #[test]
     fn approved_and_conflicting() {
         let o = |f: &Facts| outcome(f, &rules(), &Opts::default());
         // Before approval: not approved, whatever stops it.
         let mut f = allowed();
-        f.unresolved = Some(1);
-        assert!(!o(&f).approved(), "{}", o(&f).line);
-        let mut f = allowed();
-        f.bot = Some(BotView::of("chatgpt-codex-connector", &[], &[]));
+        f.threads.as_mut().unwrap().other = 1;
         assert!(!o(&f).approved(), "{}", o(&f).line);
         let mut f = allowed();
         f.receipts = Some(Ok(vec![]));
@@ -4144,11 +4082,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tier_gate_requires_the_label_and_receipts_above_tier_one() {
+    async fn tier_gate_requires_the_label_and_receipts_at_every_tier() {
         let s = settings();
         let repo = tier::LANDING_REPO;
         for (labels, path, issue_risk, want) in [
             (&[][..], "docs/help.md", false, "missing tier label"),
+            (
+                &["tier-1"][..],
+                "docs/help.md",
+                false,
+                "authors' families not read",
+            ),
             (
                 &["tier-1"][..],
                 "src/feature.rs",
@@ -4233,7 +4177,7 @@ mod tests {
             return;
         };
         let bus = crate::live_tests::bus(&hub).await;
-        let mut s = settings();
+        let mut s = without_receipts(settings(), &[tier::LANDING_REPO]);
         let repo = tier::LANDING_REPO;
         let gate = s.gates.get_mut(repo).unwrap();
         gate.checks.clear();
@@ -4296,7 +4240,7 @@ mod tests {
             return;
         };
         let bus = crate::live_tests::bus(&hub).await;
-        let mut s = settings();
+        let mut s = without_receipts(settings(), &[tier::LANDING_REPO]);
         let repo = tier::LANDING_REPO;
         s.gates.get_mut(repo).unwrap().verdicts.clear();
         let mut pr = tiered_pr(&s, HEAD, &"b".repeat(40), &["tier-1"]);
@@ -4340,7 +4284,7 @@ mod tests {
     }
 
     #[test]
-    fn tier_one_blocks_authenticated_findings_for_the_exact_head() {
+    fn tier_one_requires_an_independent_receipt_and_blocks_findings_at_the_head() {
         let repo = tier::LANDING_REPO;
         let mut rules = settings().gate_rules(repo);
         rules.required_checks.clear();
@@ -4357,28 +4301,20 @@ mod tests {
             let mut f = allowed();
             f.tier = Some(LandingTier::Labeled(1));
             f.receipts = None;
-            f.authors = Some(Ok(vec![]));
             assert!(matches!(
                 decide(&f, repo, HEAD, &rules, &opts),
                 Step::Need(Need::Receipts)
             ));
             f.receipts = Some(Ok(vec![seen("r1", findings.clone())]));
             assert!(
-                matches!(decide(&f, repo, HEAD, &rules, &opts), Step::Done(out) if out.kind() == Kind::Blocked && out.line.contains("receipts at the head have findings"))
+                matches!(decide(&f, repo, HEAD, &rules, &opts), Step::Done(out) if out.kind() == Kind::Blocked && !out.retry && out.line.contains("receipts at the head have findings"))
             );
-
             let mut stale = findings.clone();
             stale.head = "b".repeat(40);
-            f.receipts = Some(Ok(vec![
-                seen("r1", stale),
-                seen("foreign", findings.clone()),
-            ]));
-            assert!(matches!(
-                decide(&f, repo, HEAD, &rules, &opts),
-                Step::Merge(_)
-            ));
-
-            f.authors = Some(Ok(vec![Family::Gpt]));
+            f.receipts = Some(Ok(vec![seen("r1", stale), seen("foreign", clean.clone())]));
+            assert!(
+                matches!(decide(&f, repo, HEAD, &rules, &opts), Step::Done(out) if out.kind() == Kind::Blocked && out.retry)
+            );
             f.receipts = Some(Ok(vec![
                 seen("r1", findings.clone()),
                 seen("r1", clean.clone()),
@@ -4387,25 +4323,6 @@ mod tests {
                 decide(&f, repo, HEAD, &rules, &opts),
                 Step::Merge(_)
             ));
-
-            let merged = "a".repeat(40);
-            f.pr.head.clone_from(&merged);
-            f.parents = Some(vec![HEAD.into(), MAIN.into()]);
-            for comment in &mut f.bot.as_mut().unwrap().comments {
-                comment.body = comment
-                    .body
-                    .replace(HEAD, &merged)
-                    .replace(&HEAD[..10], &merged[..10]);
-            }
-            f.receipts = Some(Ok(vec![]));
-            assert!(matches!(
-                decide(&f, repo, HEAD, &rules, &opts),
-                Step::Merge(_)
-            ));
-            f.receipts = Some(Ok(vec![seen("r1", findings.clone())]));
-            assert!(
-                matches!(decide(&f, repo, HEAD, &rules, &opts), Step::Done(out) if out.kind() == Kind::Blocked && out.line.contains("receipts at the requested head have findings"))
-            );
         }
     }
 
@@ -4427,14 +4344,11 @@ mod tests {
             false,
         )
         .on("pulls/7", &pr.to_string());
-        let opts = Opts {
-            triaged: true,
-            ..Opts::default()
-        };
+        let opts = Opts::default();
         let out = read_then_evaluate(&gh, &s, None, repo, 7, HEAD, &opts, true, None, None)
             .await
             .unwrap();
-        assert!(out.line.contains("no clean review at the head"));
+        assert!(out.line.contains("authors' families not read"));
         assert!(!out.line.contains(marker));
         assert!(gh.inputs.lock().unwrap().is_empty());
 

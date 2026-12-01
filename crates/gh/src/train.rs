@@ -1578,6 +1578,7 @@ pub async fn request_review<G: crate::exec::Gh>(
         note.repo = Some(repo.to_string());
         note.issue = car.pr;
         note.head = Some(car.head.clone());
+        crate::routing::add_bot_threads(gh, settings, &mut note).await?;
         snapshot.train.pending = Some(Pending {
             op: Operation::Review,
             pr: car.pr,
