@@ -98,10 +98,6 @@ impl Report {
     }
 }
 
-fn modified(p: &Path) -> Option<SystemTime> {
-    std::fs::symlink_metadata(p).and_then(|m| m.modified()).ok()
-}
-
 /// The tree's last turn or build: the newest of its [`TRACES`], their entries, and
 /// `task.json`. Not the turn lock: taking it writes it, the pass's own take included.
 /// `Err` when a trace that is there cannot be read (review 6123977261): its evidence is
