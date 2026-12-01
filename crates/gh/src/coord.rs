@@ -121,10 +121,11 @@ async fn publish(
     infos: &[PrInfo],
     pending: &mut Vec<alerts::Entry>,
 ) -> Result<()> {
-    let (prev, revision) = match b.state_get(state::KEY_PRS).await? {
-        Some(e) => (Table::parse(&e.value).rows, e.revision),
-        None => (Vec::new(), 0),
-    };
+    let (previous_table, revision) = b
+        .state_get(state::KEY_PRS)
+        .await?
+        .map_or_else(Default::default, |e| (e.value, e.revision));
+    let prev = Table::parse(&previous_table).rows;
     let queue = alerts::stage(b, s, pending, &table::alerts(&prev, infos), revision).await?;
     let mut rendered = t.render();
     for repo in s.repos.iter().filter(|repo| s.train_allowed(repo)) {
@@ -178,6 +179,8 @@ async fn publish(
             ));
         }
     }
+    // The pipeline stays as it was until the train pass publishes it again.
+    rendered.push_str(&crate::pipeline::carried(&previous_table, s));
     b.state_update(state::KEY_PRS, &rendered, revision).await?;
     queue.drain(b, s).await
 }
@@ -454,6 +457,7 @@ where
                     rows: infos.iter().map(|i| i.row.clone()).collect(),
                     conflicts,
                 };
+                let mut table_written = false;
                 match bus {
                     None => {
                         let _ = out.write_all(t.render().as_bytes());
@@ -465,6 +469,7 @@ where
                     }
                     Some(b) => {
                         let published = publish(b, s, &t, &infos, &mut pending).await;
+                        table_written = published.is_ok();
                         let held = write_hold(b, &change, &rate, hold.as_deref()).await;
                         let res = published.and(held);
                         if let Err(e) = res {
@@ -545,6 +550,14 @@ where
                         .is_some_and(|h| table::hold_active(h, Utc::now()))
                 {
                     train().await;
+                }
+                // Hub reads only, so a low GitHub allowance does not stop it. A table not
+                // written keeps its revision, which names the alerts still to be sent.
+                if let Some(b) = bus
+                    && table_written
+                    && let Err(e) = crate::pipeline::publish(b, s, &infos, &batch).await
+                {
+                    tracing::warn!("publishing the landing pipeline: {e}");
                 }
             }
             Err(Error::RateLimited(m)) => {

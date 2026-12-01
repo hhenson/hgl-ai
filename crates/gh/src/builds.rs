@@ -107,6 +107,14 @@ impl Want<'_> {
     fn train_slot(&self) -> String {
         format!("{}{}", train_build_prefix(self.repo, self.pr), self.name)
     }
+    /// The dispatch intent all gates of this head, `main`, recipe and platform share.
+    fn pair(&self, platform: impl std::fmt::Display) -> String {
+        let of = format!(
+            "{} {} {} r{} {platform}",
+            self.repo, self.head, self.main, self.recipe
+        );
+        format!("gate.build.{}", hex::encode(&Sha256::digest(of)[..16]))
+    }
     fn matches(&self, a: &Asked) -> bool {
         a.head == self.head && a.main == self.main && a.recipe == self.recipe
     }
@@ -268,6 +276,113 @@ async fn read(bus: &Bus, key: &str, w: &Want<'_>) -> Result<(String, Option<Verd
     Ok((raw, v))
 }
 
+/// A verdict as the console shows it: `pass`, `fail`, `queued`, `building`, `not run` or
+/// `missing`, with the builder and job where known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Observed {
+    pub state: &'static str,
+    pub builder: Option<String>,
+    pub job: Option<String>,
+}
+
+impl Observed {
+    pub(crate) fn missing() -> Observed {
+        Observed {
+            state: "missing",
+            builder: None,
+            job: None,
+        }
+    }
+}
+
+/// Where the verdict `name` of exactly `head` on `main` under `recipe` stands. Reads only:
+/// asks for no build and changes nothing.
+pub(crate) async fn observe(
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    name: &str,
+    head: &str,
+    main: &str,
+    recipe: u64,
+) -> Result<Observed> {
+    let Some(platform) = verdict_platform(name) else {
+        return Ok(Observed::missing());
+    };
+    let w = Want {
+        repo,
+        pr,
+        name,
+        head,
+        main,
+        recipe,
+    };
+    let mut value = read(bus, &w.key(), &w)
+        .await?
+        .1
+        .filter(|v| v.is_for(head, main));
+    let dispatch = bus
+        .state_get(&w.pair(platform))
+        .await?
+        .and_then(|e| serde_json::from_str::<Dispatch>(&e.value).ok())
+        .filter(|d| w.matches(&d.asked));
+    // Another pull request's request for the same pair: its key holds the verdict.
+    if let Some(d) = &dispatch
+        && !value.as_ref().is_some_and(VerdictValue::judged)
+    {
+        let origin = Want {
+            pr: d.pr.unwrap_or(pr),
+            name: d.name.as_deref().unwrap_or(name),
+            ..w
+        };
+        if let Some(v) = read(bus, &origin.key(), &origin).await?.1
+            && v.is_for(head, main)
+        {
+            value = Some(v);
+        }
+    }
+    let asked = dispatch
+        .as_ref()
+        .map(|d| (d.asked.id.clone(), d.asked.builder.clone()))
+        .or_else(|| {
+            let v = value.as_ref()?;
+            Some((v.id.clone()?, v.builder.clone()?))
+        });
+    let run = match &asked {
+        Some((id, builder)) => store::run_get(bus, id)
+            .await
+            .map_err(store_err)?
+            .filter(|s| {
+                s.repo == repo
+                    && s.head.as_deref() == Some(head)
+                    && s.base.as_deref() == Some(main)
+                    && &s.host == builder
+            }),
+        None => None,
+    };
+    let now = utc_now_stamp();
+    let state = match (value.as_ref(), run.as_ref().map(|r| r.status)) {
+        (Some(v), _) if v.word == VerdictWord::Pass => "pass",
+        (Some(v), _) if v.word == VerdictWord::Fail => "fail",
+        (_, Some(BuildStatus::NotRun | BuildStatus::Stopped)) => "not run",
+        (_, Some(BuildStatus::Queued)) => "queued",
+        (Some(v), _) if v.expired(&now) => "missing",
+        (Some(v), _) if v.word == VerdictWord::NotRun => "not run",
+        (Some(_), _) | (None, Some(_)) => "building",
+        (None, None) if asked.is_some() => "queued",
+        (None, None) => "missing",
+    };
+    let (job, builder) = match asked {
+        Some((id, builder)) if state != "missing" => (Some(id), Some(builder)),
+        _ => (None, None),
+    };
+    Ok(Observed {
+        state,
+        builder,
+        job,
+    })
+}
+
 /// `pass` or `fail` for the pair: the gate's answer.
 fn judged(raw: &str, v: &Option<VerdictValue>, w: &Want<'_>) -> Option<VerdictState> {
     let v = v.as_ref().filter(|v| v.is_for(w.head, w.main))?;
@@ -344,12 +459,7 @@ pub(crate) async fn verdict_state_with(
                 "{name} is not a builder platform"
             ))));
         };
-        let pair = format!(
-            "gate.build.{}",
-            hex::encode(
-                &Sha256::digest(format!("{repo} {head} {main} r{} {platform}", w.recipe))[..16]
-            )
-        );
+        let pair = w.pair(platform);
         match Box::pin(resolve(
             bus,
             requests,
