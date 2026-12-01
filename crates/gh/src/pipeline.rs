@@ -1,5 +1,5 @@
 //! What is scheduled to land, for the console's page (hgl-ai#599): the train's cars in
-//! order, then the open pull requests of `train.order.<repo>` that have not entered.
+//! order, then preferred and Ready candidates, then departures awaiting a newer Ready.
 //!
 //! The train keeps what its gate last said of each pull request in `coord.gate.<repo>`
 //! ([`record`], under the landing lock). The coordinator writes the view as `# pipeline
@@ -19,7 +19,6 @@ use hgl_ai_proto::{TreeRecord, Verdict, check_head, utc_now_stamp, utc_stamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::bot::NoteState;
 use crate::builds::Observed;
 use crate::gate::{Kind, Outcome, SeenReceipt};
 use crate::lock::LandLock;
@@ -207,7 +206,7 @@ pub(crate) struct Entry {
     pr: u64,
     /// Place in the order the pull requests will land, from 1, per repository.
     position: usize,
-    /// In the train; else listed in `train.order.<repo>` and not entered.
+    /// Whether this PR is already in the train.
     car: bool,
     head: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -417,6 +416,20 @@ fn judge(f: &Facts) -> (&'static str, Option<String>) {
         Some(_) => return ("blocked", some("leaving the train")),
         None => {}
     }
+    if f.car.is_none()
+        && let Some(why) = f.left
+    {
+        let gate = f
+            .left_gate
+            .map(|reason| format!("; the gate then: {reason}"))
+            .unwrap_or_default();
+        return (
+            "waiting for Ready",
+            some(&format!(
+                "left the train ({why}); needs a newer Ready{gate}"
+            )),
+        );
+    }
     if let Some(label) = f.held {
         return ("held", some(&format!("label {label}")));
     }
@@ -453,18 +466,6 @@ fn judge(f: &Facts) -> (&'static str, Option<String>) {
         }
         if !f.ready {
             return ("not entered", some("not Ready at this head"));
-        }
-        if let Some(why) = f.left {
-            let gate = f
-                .left_gate
-                .map(|reason| format!("; the gate then: {reason}"))
-                .unwrap_or_default();
-            return (
-                "not entered",
-                some(&format!(
-                    "left the train ({why}); needs a newer Ready{gate}"
-                )),
-            );
         }
     }
     let Some(seen) = f.seen else {
@@ -552,7 +553,7 @@ async fn builds_of(
 
 async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> Result<Vec<Entry>> {
     let s = round.s;
-    let order = crate::train::preferred_order(bus, repo).await?;
+    let mut order = crate::train::preferred_order(bus, repo).await?;
     let train: Train = crate::train::read(bus, repo).await?.train;
     let gates = bus
         .state_get(&gate_key(repo))
@@ -569,6 +570,17 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
             .iter()
             .find(|i| i.row.repo == repo && i.row.number == pr)
     };
+    let ready = crate::train::ready_order(round.infos, repo, &train.left);
+    for pr in ready
+        .iter()
+        .filter(|c| crate::train::ready_after_departure(&train.left, c))
+        .map(|c| c.number)
+        .chain(train.left.iter().map(|left| left.pr))
+    {
+        if !order.contains(&pr) {
+            order.push(pr);
+        }
+    }
     let waiting = order
         .iter()
         .copied()
@@ -619,22 +631,14 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
             .map(|(seat, _)| seat.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        let ready_at = info.and_then(|i| i.ready_at.as_deref().and_then(table::parse_time));
+        let ready_at = ready.iter().find(|c| c.number == pr).map(|c| c.ready_at);
         // A car the train merged into has no Ready comment at its head: the train's time.
         let since_ready =
             ready_at.or_else(|| car.and_then(|(_, c)| table::parse_time(&c.ready_at)));
-        let ready = ready_at.is_some()
-            && info.is_some_and(|i| matches!(i.note, Some(NoteState::Ready | NoteState::Approved)));
-        let left = train
-            .left
-            .iter()
-            .rev()
-            .find(|l| l.pr == pr)
-            .filter(|l| {
-                !table::parse_time(&l.at)
-                    .zip(ready_at)
-                    .is_some_and(|(left, ready)| ready > left)
-            })
+        let ready = ready_at.is_some();
+        let departure = train.left.iter().rev().find(|l| l.pr == pr);
+        let left = departure
+            .filter(|l| l.needs_ready(ready_at))
             .map(|l| clean(&l.why, 80));
         // The gate asks no build of a change in skipped paths only.
         let builds = match &base {
@@ -667,6 +671,48 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
             },
             builds: &builds,
         });
+        // The pipeline is a batch projection. The train verifies ancestry and
+        // any unread Ready comments before admission; show outstanding evidence.
+        let (state, why) = if let Some(left) = departure.filter(|_| car.is_none()) {
+            let barrier = left
+                .contaminated_ahead
+                .iter()
+                .find(|sha| read.main.as_ref() != Some(sha))
+                .or_else(|| {
+                    left.contaminated_head.as_ref().filter(|sha| {
+                        left.contaminated_ahead.is_empty() && read.main.as_ref() != Some(sha)
+                    })
+                });
+            if let Some(sha) = barrier {
+                (
+                    "checking readmission history",
+                    Some(clean(
+                        &format!(
+                            "{}; verify {sha} is on main or absent from the candidate head",
+                            left.display_reason()
+                        ),
+                        REASON_BYTES,
+                    )),
+                )
+            } else if let Some(original) = &left.restore_head {
+                (
+                    "checking readmission history",
+                    Some(clean(
+                        &format!(
+                            "{}; verify safe history from original head {original} or main",
+                            left.display_reason()
+                        ),
+                        REASON_BYTES,
+                    )),
+                )
+            } else if info.is_some_and(|i| crate::train::missing_carried_ready(i, &train.left)) {
+                ("checking standing Ready", Some(left.display_reason()))
+            } else {
+                (state, why)
+            }
+        } else {
+            (state, why)
+        };
         let since = round
             .before
             .get(&(repo.to_string(), pr))
