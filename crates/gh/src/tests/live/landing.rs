@@ -3968,39 +3968,14 @@ async fn delegated_landing_finishes_its_own_branch_update() {
 
 async fn delegated_build_rig() -> Option<(GateRig, Bus)> {
     use hgl_ai_install::{
-        nats::{Auth, render_conf},
+        nats::Auth,
         users::{Registry, Role},
     };
-    let bin = on_path("nats-server")?;
-    let dir = tempfile::tempdir().unwrap();
     let mut users = Registry::default();
     let lander = users.issue("lander", Role::Seat, false).unwrap();
     let builder = users.issue("builder", Role::Builder, false).unwrap();
     let admin = users.issue("admin", Role::Admin, false).unwrap();
-    std::fs::create_dir(dir.path().join("store")).unwrap();
-    let conf = dir.path().join("nats.conf");
-    let rendered = render_conf(
-        "127.0.0.1",
-        0,
-        &dir.path().join("store"),
-        &Auth::Users(&users),
-    );
-    std::fs::write(&conf, rendered.replace("port: 0\n", "port: -1\n")).unwrap();
-    let child = Command::new(bin)
-        .arg("-c")
-        .arg(conf)
-        .arg("--ports_file_dir")
-        .arg(dir.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut h = Hub {
-        child,
-        _dir: dir,
-        url: String::new(),
-    };
-    h.url = hub_url(&h);
+    let h = hub_with_auth(&Auth::Users(&users))?;
     let connect = async |credential: &str| {
         Bus::connect_with(&h.url, hgl_ai_bus::parse_credential(credential).unwrap())
             .await

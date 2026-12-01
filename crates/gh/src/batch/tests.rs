@@ -315,6 +315,8 @@ async fn register(bus: &Bus, repo: &Repo) {
         .unwrap();
     }
     bus.host_put(&HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "test".into(),
         bridge: None,
         memcap_gb: 1,

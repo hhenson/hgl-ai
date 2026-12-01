@@ -878,6 +878,18 @@ impl Trees {
     /// Remove the task's tree (PROTO-14): salvage, worktree, branch, directory. The caller
     /// deregisters `Removed::key`. `None` when there is no such tree.
     pub fn remove(&self, seat: &Seat, task: &TaskKey, review: bool) -> Result<Option<Removed>> {
+        self.remove_generation(seat, task, review, None)
+    }
+
+    /// Salvage only the displaced generation. A newer assignment may already
+    /// have reused this directory. Check and remove under the same clone lock.
+    pub fn remove_generation(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        review: bool,
+        generation: Option<(&str, Option<u64>, Option<u64>)>,
+    ) -> Result<Option<Removed>> {
         let dir = self.layout.task_dir(seat, task, review)?;
         if std::fs::symlink_metadata(&dir).is_err() {
             return Ok(None);
@@ -888,6 +900,12 @@ impl Trees {
             return Ok(None);
         }
         let dir = self.layout.confine_existing(&dir)?;
+        if let Some(generation) = generation {
+            let file = read_task(&dir).or_else(|_| read_task_file(&dir.join(REMOVING_FILE)))?;
+            if (file.created_at.as_str(), file.seq, file.handoff_seq) != generation {
+                return Ok(None);
+            }
+        }
         self.remove_locked(seat, task, review, &dir)
     }
 

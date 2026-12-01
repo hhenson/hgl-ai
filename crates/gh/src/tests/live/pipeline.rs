@@ -423,6 +423,7 @@ async fn a_build_reads_as_the_gate_would_take_it() {
     let b = bus(&h).await;
     let rev = 1;
     let builder = BuilderRecord {
+        power: Default::default(),
         label: "linux-1".into(),
         inbox: builder_inbox("linux-1").unwrap(),
         platform: Platform::Linux,

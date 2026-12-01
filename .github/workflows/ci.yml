@@ -176,7 +176,7 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           target/debug/hgl-ai build run hgl-ai --recipe recipes/hgl-ai.toml \
-            --steps build-signal-integration,gh-bot-integration,fetch-integration,bridge-kimi-integration --pr-base "$PR_BASE" \
+            --steps build-signal-integration,build-handoff-integration,gh-bot-integration,gh-gate-integration,fetch-integration,bridge-kimi-integration --pr-base "$PR_BASE" \
             --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs"
       - name: Hub health integration
         env:
@@ -184,6 +184,13 @@ jobs:
         run: |
           target/debug/hgl-ai build run hgl-ai --recipe recipes/hgl-ai.toml \
             --steps hub-health-integration --pr-base "$PR_BASE" \
+            --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs"
+      - name: Cap stopper integration
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          target/debug/hgl-ai build run hgl-ai --recipe recipes/hgl-ai.toml \
+            --steps cap-stopper-integration --pr-base "$PR_BASE" \
             --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs"
       - if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
         run: cargo clean --workspace

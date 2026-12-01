@@ -785,6 +785,8 @@ async fn doctor_boundary_fails_on_one_account_and_passes_on_accounts() {
         }
 
         let rec = |host: &str, accounts_capable| hgl_ai_proto::HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
             host: host.into(),
             seats: Vec::new(),
             memcap_gb: 1,
