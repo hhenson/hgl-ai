@@ -45,6 +45,10 @@ async fn register_seats(b: &Bus, s: &crate::Settings) {
     .unwrap();
 }
 
+async fn bind_pr_task(b: &Bus, repo: &str) {
+    crate::authors::record(b, repo, 7, [980], []).await.unwrap();
+}
+
 fn github() -> FakeGh {
     github_at("alpha", HEAD, MAIN, &[STALE], None, false)
 }
@@ -241,6 +245,7 @@ async fn owner_bar_excludes_spoofs_and_prior_heads_and_uses_the_architect_family
     assert!(run().await.line.contains("needs architect sign-off"));
     b.tree_del(&author.key()).await.unwrap();
     b.tree_del(&successor.key()).await.unwrap();
+    bind_pr_task(&b, "alpha").await;
     let line = run().await.line;
     assert!(line.contains("authors' family (claude)"), "{line}");
 }
@@ -252,6 +257,7 @@ async fn disjoint_train_merge_carries_signoff_and_preserves_reviewer_independenc
     let mut s = owner_bar();
     register_seats(&b, &s).await;
     register_pr_author(&b, "alpha").await;
+    bind_pr_task(&b, "alpha").await;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
@@ -308,6 +314,7 @@ async fn disjoint_train_merge_carries_signoff_and_preserves_reviewer_independenc
     rules.review_receipt = true;
     s.receipt_carry_url.clone_from(&s.clone_url);
     register_pr_author(&b, repo).await;
+    bind_pr_task(&b, repo).await;
     send(
         &s,
         "architect",
