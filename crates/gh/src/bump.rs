@@ -29,6 +29,35 @@ pub fn parse_selector(selector: &str) -> Result<(String, Option<String>)> {
     Ok((repo_key(repo), name))
 }
 
+/// The admin-written bump journal binds the tool's PR to the head and base it prepared.
+/// A branch name, tier label or request from the landing client cannot supply that proof.
+pub(crate) async fn recorded_landing(
+    bus: &hgl_ai_bus::Bus,
+    repo: &str,
+    pr: &crate::gate::Pr,
+    main: &str,
+) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Intent {
+        name: String,
+        next: String,
+        base: String,
+        head: Option<String>,
+        pr: Option<u64>,
+        done: bool,
+    }
+
+    let entry = bus.build_get(&format!("bump.{}", repo_key(repo))).await?;
+    let intent = entry.and_then(|e| serde_json::from_slice::<Intent>(&e.value).ok());
+    Ok(intent.is_some_and(|i| {
+        !i.done
+            && i.pr == Some(pr.number)
+            && i.head.as_deref() == Some(pr.head.as_str())
+            && i.base == main
+            && pr.branch == format!("release-bump/{}/{}/{}", i.name, i.next, i.base)
+    }))
+}
+
 #[derive(Debug, Serialize)]
 pub struct Plan<'a> {
     pub repo: &'a str,
