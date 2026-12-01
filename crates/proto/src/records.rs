@@ -13,6 +13,13 @@ impl fmt::Display for TaskKey {
     }
 }
 
+/// Authorship stamped into an implementor's Ready from its `task.json` at send time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadyAuthors {
+    pub task: TaskKey,
+    pub families: Vec<Family>,
+}
+
 /// Review receipt (PROTO-19), carried as JSON in a `receipt` note's body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewReceipt {

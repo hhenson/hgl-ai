@@ -1,7 +1,7 @@
 //! `hgl-ai note`: send, wait for and peek at notes (docs/protocol.md §2, §4).
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
@@ -131,6 +131,25 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
 }
 
+fn stamp_ready(note: &mut Note, task_dir: &Path) -> anyhow::Result<()> {
+    let task =
+        hgl_ai_tree::read_task(task_dir).context("reading implementor task.json for Ready")?;
+    if task.seat != note.sender || note.repo.as_ref() != Some(&task.repo) {
+        bail!("Ready sender and repository must match the implementor task.json");
+    }
+    let mut families = task.families;
+    families.sort();
+    families.dedup();
+    note.ready_authors = Some(hgl_ai_proto::ReadyAuthors {
+        task: hgl_ai_proto::TaskKey {
+            repo: task.repo,
+            issue: task.issue,
+        },
+        families,
+    });
+    Ok(())
+}
+
 async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
     let body = match (a.body, a.body_file) {
         (Some(b), _) => b,
@@ -162,6 +181,13 @@ async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
     note.head = a.head;
     note.base = a.base;
     note.class = a.class;
+    note.validate()?;
+    if note.kind == Kind::Ready && std::env::var("HGL_AI_ROLE").as_deref() == Ok("implementor") {
+        let dir = std::env::var_os("HGL_AI_TASK_DIR")
+            .filter(|dir| !dir.is_empty())
+            .context("implementor Ready needs HGL_AI_TASK_DIR")?;
+        stamp_ready(&mut note, Path::new(&dir))?;
+    }
     note.validate()?;
     let cfg = ctx.load_config()?;
     hgl_ai_gh::routing::redirect(&cfg.github, &mut note)?;
@@ -630,6 +656,33 @@ mod tests {
                 v["sender"].as_str()
             ),
             (Some(5), Some(1), Some("w4"))
+        );
+    }
+
+    #[test]
+    fn ready_is_stamped_from_the_implementor_task_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("task.json"),
+            serde_json::json!({
+                "seat": "w4", "repo": "alpha", "issue": 980,
+                "base": "origin/main", "start": "a", "created_at": "x",
+                "families": ["gpt", "claude", "gpt"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut note = Note::new(seat("w4"), seat("coord"), Kind::Ready, "[codex] Ready");
+        note.repo = Some("alpha".into());
+        note.issue = 7;
+        note.head = Some("8a5c3d264c2edbbdaa61530d810bff276c3eebba".into());
+        stamp_ready(&mut note, dir.path()).unwrap();
+        note.validate().unwrap();
+        let stamp = note.ready_authors.unwrap();
+        assert_eq!(stamp.task.issue, 980);
+        assert_eq!(
+            stamp.families,
+            [hgl_ai_proto::Family::Claude, hgl_ai_proto::Family::Gpt]
         );
     }
 
