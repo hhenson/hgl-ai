@@ -146,6 +146,7 @@ pub struct GateRules {
     /// A clean review receipt from another family is required (ROLE-11).
     pub receipt: bool,
     pub owner_bar: bool,
+    pub owner_question_labels: Vec<String>,
     pub global_paths: Vec<String>,
     pub tier3_paths: Vec<String>,
     pub tier3_new_exceptions: Vec<String>,
@@ -321,6 +322,7 @@ impl Settings {
         GateRules {
             receipt: r.review_receipt,
             owner_bar: r.owner_bar,
+            owner_question_labels: r.owner_question_labels,
             global_paths,
             tier3_paths: r
                 .tier3_paths

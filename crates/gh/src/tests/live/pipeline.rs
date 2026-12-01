@@ -141,11 +141,11 @@ async fn scene(b: &Bus, s: &Settings) {
     let lock = LandLock::acquire(b, "alpha", "test", Duration::ZERO)
         .await
         .unwrap();
-    pipeline::record(b, "alpha", &lock, 7, MAIN, &outcome, "codex/q7-x")
+    pipeline::record(b, "alpha", &lock, 7, MAIN, &outcome, "codex/q7-x", None)
         .await
         .unwrap();
     assert!(
-        pipeline::record(b, "beta", &lock, 7, MAIN, &outcome, "")
+        pipeline::record(b, "beta", &lock, 7, MAIN, &outcome, "", None)
             .await
             .is_err(),
         "a gate result is written only under its repository's lock"
@@ -506,8 +506,8 @@ async fn gate_results_written_at_once_are_never_lost_silently() {
     for round in 0..20u64 {
         let (a, c) = (round * 2 + 1, round * 2 + 2);
         let (first, second) = tokio::join!(
-            pipeline::record(&b, "alpha", &lock, a, MAIN, &outcome, ""),
-            pipeline::record(&b, "alpha", &lock, c, MAIN, &outcome, ""),
+            pipeline::record(&b, "alpha", &lock, a, MAIN, &outcome, "", None),
+            pipeline::record(&b, "alpha", &lock, c, MAIN, &outcome, "", None),
         );
         assert!(first.is_ok() || second.is_ok(), "{first:?} {second:?}");
         let kept = b
@@ -649,6 +649,7 @@ async fn a_build_reads_as_the_gate_would_take_it() {
     let b = bus(&h).await;
     let rev = 1;
     let builder = BuilderRecord {
+        projected_bases: true,
         power: Default::default(),
         label: "linux-1".into(),
         inbox: builder_inbox("linux-1").unwrap(),
@@ -697,6 +698,7 @@ async fn a_build_reads_as_the_gate_would_take_it() {
         }
         if let Some(status) = run {
             let job = BuildJob {
+                train_base: Vec::new(),
                 v: hgl_ai_proto::build::BUILD_VERSION,
                 id: id.clone(),
                 repo: "alpha".into(),

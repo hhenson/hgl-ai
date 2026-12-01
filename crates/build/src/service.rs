@@ -245,6 +245,7 @@ impl Lane {
     pub fn record(&self) -> BuilderRecord {
         let probe = self.probe.lock().unwrap_or_else(|e| e.into_inner()).clone();
         BuilderRecord {
+            projected_bases: true,
             power: Default::default(),
             label: self.label.clone(),
             inbox: self.inbox.clone(),
@@ -1147,6 +1148,7 @@ async fn execute_job(
         ..meta
     };
     let checkout = Checkout {
+        train_base: job.train_base.clone(),
         id: job.id.clone(),
         repo: job.repo.clone(),
         url: (settings.clone_url)(&job.repo),
