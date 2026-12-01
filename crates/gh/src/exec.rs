@@ -984,6 +984,17 @@ pub(crate) mod fake {
                     }
                     Ok(out)
                 }
+                // Most gate fixtures have only the target PR.
+                None if joined
+                    .starts_with("api --method GET --hostname github.com --include -- ")
+                    && joined.ends_with("/pulls?state=open&per_page=100") =>
+                {
+                    Ok(Output {
+                        ok: true,
+                        stdout: "[]".into(),
+                        stderr: String::new(),
+                    })
+                }
                 // Most landing scripts have no repository configuration files.
                 None if args.iter().any(|a| {
                     a.contains("/contents/recipes/") || a.contains("/contents/release.toml?ref=")

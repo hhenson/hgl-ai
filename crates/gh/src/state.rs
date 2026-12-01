@@ -297,6 +297,10 @@ pub(crate) fn bound_receipt(
         && Some(receipt.head.as_str()) == note.head.as_deref()
         && check_head(&receipt.head).is_ok()
         && check_head(&receipt.main).is_ok()
+        && receipt
+            .review_base
+            .as_deref()
+            .is_none_or(|base| check_head(base).is_ok())
         && !receipt.model.trim().is_empty())
     .then_some(receipt)
 }

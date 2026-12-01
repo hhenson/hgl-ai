@@ -136,7 +136,9 @@ struct PullHistory {
     /// The latest review request still without a receipt at the previously reviewed
     /// head, which the pull request has left: a `ready` at the new head retargets it.
     outstanding: Option<(Seat, String)>,
-    prior_clean: Option<(Seat, String)>,
+    /// The excluded base of a stack delta, by original receipt sequence.
+    delta_bases: BTreeMap<u64, String>,
+    prior_clean: Option<(Seat, String, Option<String>)>,
     merge_reviews: BTreeSet<String>,
     sent_back: bool,
 }
@@ -292,6 +294,9 @@ impl History {
                 let latest = past.receipts.entry(review).or_insert((0, receipt.verdict));
                 if seq >= latest.0 {
                     *latest = (seq, receipt.verdict);
+                    if let Some(base) = receipt.review_base {
+                        past.delta_bases.insert(seq, base);
+                    }
                 }
             }
             _ => {}
@@ -335,12 +340,18 @@ impl History {
             past.prior_clean = answered
                 .clone()
                 .max_by_key(|(request, seq, _, _)| (*request, *seq))
-                .and_then(|(_, _, (sha, seat), verdict)| {
+                .and_then(|(_, seq, (sha, seat), verdict)| {
                     (*verdict == Verdict::Clean
                         && !answered.clone().any(|(_, _, (head, _), verdict)| {
                             head == sha && *verdict == Verdict::Findings
                         }))
-                    .then(|| (seat.clone(), sha.clone()))
+                    .then(|| {
+                        (
+                            seat.clone(),
+                            sha.clone(),
+                            past.delta_bases.get(seq).cloned(),
+                        )
+                    })
                 });
             past.receipts.retain(|(sha, seat), (seq, verdict)| {
                 if sha == head {
@@ -724,7 +735,7 @@ impl Facts<'_> {
         authors: &[Family],
         pool: &hgl_ai_config::ReviewPool,
     ) -> Result<Option<Action>> {
-        let Some((to, prior)) = &past.prior_clean else {
+        let Some((to, prior, review_base)) = &past.prior_clean else {
             return Ok(None);
         };
         let info = pull.pr;
@@ -738,6 +749,11 @@ impl Facts<'_> {
             return Ok(None);
         }
         let main = merge_review_main(gh, self.settings, repo).await?;
+        if let Some(base) = review_base
+            && !crate::gate::stack::on_main(gh, &self.settings.full(repo), &main, base).await?
+        {
+            return Ok(None);
+        }
         let path = format!("repos/{}/git/commits/{head}", self.settings.full(repo));
         let response = gh
             .read_bounded(&path, false, 256 * 1024)
@@ -2219,6 +2235,7 @@ mod tests {
             pr: 17,
             head: head.clone(),
             main: "b".repeat(40),
+            review_base: None,
             reviewer: reviewer.clone(),
             family: Family::Claude,
             model: "claude-test".into(),
@@ -2757,6 +2774,7 @@ mod tests {
                 pr: 7,
                 head: head.into(),
                 main: "d".repeat(40),
+                review_base: None,
                 reviewer: r1.clone(),
                 family: Family::Claude,
                 model: "test".into(),

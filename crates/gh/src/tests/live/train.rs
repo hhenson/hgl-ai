@@ -5107,3 +5107,150 @@ async fn one_pass_builds_successive_clean_cars_after_read_back() {
     );
     lock.release().await;
 }
+
+/// A delta receipt arrives before its predecessor lands. The preferred child cannot
+/// enter first, even if both PRs target main and the predecessor later closes unmerged.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn stacked_pr_waits_for_predecessor_and_then_uses_its_delta_receipt() {
+    use crate::{bot::NoteState, candidates::Candidate, gate};
+    use serde_json::json;
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let s = settings();
+    let repo = "alpha";
+    let full = s.full(repo);
+    let main = "a".repeat(40);
+    let parent = "b".repeat(40);
+    let after = "c".repeat(40);
+    register_pr_author(&bus, repo).await;
+    let mut parent_tree = bus.trees().await.unwrap().pop().unwrap();
+    parent_tree.task.issue = 8;
+    parent_tree.branch = Some("parent".into());
+    bus.tree_put(&parent_tree).await.unwrap();
+    for (pr, head, review_base) in [(7, HEAD, Some(parent.clone())), (8, parent.as_str(), None)] {
+        let mut receipt = state::parse_receipt(&fixture("receipt.json")).unwrap();
+        receipt.pr = pr;
+        receipt.head = head.into();
+        receipt.main.clone_from(&main);
+        receipt.review_base = review_base;
+        let mut note = Note::new(
+            receipt.reviewer.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&receipt).unwrap(),
+        );
+        note.repo = Some(repo.into());
+        note.issue = pr;
+        note.head = Some(head.into());
+        bus.send(&note).await.unwrap();
+    }
+    let child_pr = crate::testutil::json("pr-open.json");
+    let mut parent_pr = child_pr.clone();
+    parent_pr["number"] = json!(8);
+    parent_pr["head"]["ref"] = json!("parent");
+    parent_pr["head"]["sha"] = json!(parent);
+    let github = |base: &str, open: bool| {
+        let opens = if open {
+            json!([child_pr, parent_pr])
+        } else {
+            json!([child_pr])
+        };
+        let gh = FakeGh::default()
+            .on("pulls?state=open", &opens.to_string())
+            .on(
+                &format!("{main}...{HEAD}?per_page=100"),
+                &json!({"ahead_by":2,"commits":[{"sha":parent},{"sha":HEAD}]}).to_string(),
+            )
+            .on(
+                &format!("{main}...{parent}?per_page=100"),
+                &json!({"ahead_by":1,"commits":[{"sha":parent}]}).to_string(),
+            )
+            .on(
+                &format!("{parent}...{base}?per_page=1"),
+                &json!({"status": if base == after {"ahead"} else {"behind"}}).to_string(),
+            )
+            .on("compare/", r#"{"ahead_by":0}"#)
+            .on(
+                "git/ref/heads/main",
+                &json!({"object":{"sha":base}}).to_string(),
+            )
+            .on(
+                "reviewThreads",
+                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+            )
+            .on("check-runs", r#"{"check_runs":[]}"#)
+            .on("/status?", r#"{"statuses":[]}"#)
+            .on("/files?", &fixture("pr-files.json"))
+            .on(
+                "Accept: application/vnd.github.v3.diff",
+                &fixture("pr.diff"),
+            )
+            .on("pulls/7", &child_pr.to_string())
+            .on("pulls/8", &parent_pr.to_string());
+        auto_land_fixture(gh, &full, base).on("alpha/issues/8", &json!({"number":8,"labels":[],"pull_request":{},"repository_url":format!("https://api.github.com/repos/{full}")}).to_string())
+    };
+    let evaluate = async |gh: &FakeGh| {
+        Box::pin(gate::evaluate(
+            gh,
+            &s,
+            Some(&bus),
+            repo,
+            7,
+            HEAD,
+            gate::Pr::from_rest(&child_pr).unwrap(),
+            &gate::Opts::default(),
+            false,
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+    };
+    let gh = github(&main, true);
+    assert!(
+        evaluate(&gh)
+            .await
+            .line
+            .contains("stacked on #8 (not landed)")
+    );
+    let candidate = |number, head: &str| Candidate {
+        repo: repo.into(),
+        number,
+        head: head.into(),
+        note: NoteState::Ready,
+        ready_at: chrono::DateTime::UNIX_EPOCH,
+        url: String::new(),
+    };
+    let gate = train::GateAdapter {
+        gh: &gh,
+        settings: &s,
+        bus: &bus,
+        repo,
+        url: "unused",
+        builds: None,
+    };
+    let lock = LandLock::acquire(&bus, repo, "train", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&bus, repo).await.unwrap();
+    let added = Box::pin(train::admit(
+        &gh,
+        &s,
+        &bus,
+        repo,
+        &lock,
+        &mut snapshot,
+        &[candidate(7, HEAD), candidate(8, &parent)],
+        &gate,
+        false,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(added, [8], "{:?}", gh.calls());
+    let closed = evaluate(&github(&main, false)).await;
+    assert_eq!(closed.kind(), gate::Kind::Blocked, "{}", closed.line);
+    let landed = evaluate(&github(&after, false)).await;
+    assert_eq!(landed.kind(), gate::Kind::WouldMerge, "{}", landed.line);
+    assert!(landed.line.contains("reviewed head receipt r1/claude"));
+}

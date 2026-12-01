@@ -82,6 +82,9 @@ findings, and a `done` note.
   into the base branch. Write `Stacked on #N; lands after it` in the PR body and
   review only the delta over the car ahead (HPH, 2026-11-30, "Since you intend to
   merge 329 next you may as well start the stack onto 327", hgl-ai#342).
+  In every repository the gate blocks a PR that would land commits from another
+  open PR. The train skips the dependent until its predecessor is ahead. A stack
+  delta receipt counts once its exact `review_base` is reachable from `main`.
   The author seat pushes every merge into its PR branch using the fleet bot account
   (gated_main requires approval of the last push; hgl-ai#323).
   A code conflict goes to the author. The controller may prepare the resolution
