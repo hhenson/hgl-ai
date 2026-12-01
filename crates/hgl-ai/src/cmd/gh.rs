@@ -80,6 +80,9 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Read the installed helper's train opt-in for doctor.
+    #[command(hide = true)]
+    CheckTrainLocal { repo: String },
     /// Open or rebuild a draft for batch review.
     Batch {
         #[arg(long, global = true)]
@@ -815,6 +818,13 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
     let cfg = ctx.load_config()?;
     let s = Settings::from_config(&cfg)?;
+    if let Cmd::CheckTrainLocal { repo } = args.cmd.as_ref() {
+        return Ok(if s.train_allowed(repo) {
+            EXIT_OK
+        } else {
+            super::EXIT_NOT_READY
+        });
+    }
     if let Cmd::ReleaseStaleLand { repo, dry_run } = args.cmd.as_ref() {
         return crossing::release_stale(ctx, &cfg, repo, *dry_run).await;
     }
@@ -1016,7 +1026,9 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             }
             Ok(EXIT_OK)
         }
-        Cmd::ReleaseStaleLand { .. } | Cmd::ReleaseStaleLocal { .. } => {
+        Cmd::ReleaseStaleLand { .. }
+        | Cmd::ReleaseStaleLocal { .. }
+        | Cmd::CheckTrainLocal { .. } => {
             unreachable!("handled before GitHub auth")
         }
         Cmd::Batch { dry_run, cmd } => {
