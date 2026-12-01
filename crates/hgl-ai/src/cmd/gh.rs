@@ -130,7 +130,7 @@ enum TrainCmd {
     Status { repo: String },
     /// Remove a car and mark following cars for rebuild.
     Drop { repo: String, pr: u64 },
-    /// Show or edit the preferred order.
+    /// Show the admission preference, or apply it to waiting train cars.
     Order {
         repo: String,
         #[command(subcommand)]
@@ -1168,17 +1168,21 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     let order = match cmd {
                         OrderCmd::Show => preferred_order(&bus, &repo).await.map_err(lift)?,
                         _ if dry_run => anyhow::bail!("order edits do not support dry-run"),
-                        OrderCmd::Set { prs } => edit_order(&bus, &repo, OrderEdit::Set(prs))
-                            .await
-                            .map_err(lift)?,
-                        OrderCmd::Move { pr, before } => {
-                            edit_order(&bus, &repo, OrderEdit::Move { pr, before })
+                        OrderCmd::Set { prs } => {
+                            edit_order(&gh, &s, &bus, &repo, OrderEdit::Set(prs))
                                 .await
                                 .map_err(lift)?
                         }
-                        OrderCmd::Remove { pr } => edit_order(&bus, &repo, OrderEdit::Remove(pr))
-                            .await
-                            .map_err(lift)?,
+                        OrderCmd::Move { pr, before } => {
+                            edit_order(&gh, &s, &bus, &repo, OrderEdit::Move { pr, before })
+                                .await
+                                .map_err(lift)?
+                        }
+                        OrderCmd::Remove { pr } => {
+                            edit_order(&gh, &s, &bus, &repo, OrderEdit::Remove(pr))
+                                .await
+                                .map_err(lift)?
+                        }
                     };
                     println!(
                         "{}",

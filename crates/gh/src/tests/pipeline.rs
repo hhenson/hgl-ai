@@ -33,6 +33,7 @@ fn seen(kind: Kind, line: &str, retry: bool, approved: bool) -> Seen {
 fn facts<'a>(car: Option<(usize, &'a Car)>, seen: Option<&'a Seen>) -> Facts<'a> {
     Facts {
         car,
+        ahead_rebuilding: false,
         head: HEAD,
         pending: None,
         landing: false,
@@ -108,6 +109,17 @@ fn each_state_of_a_car() {
     );
     assert_eq!(state_of(&facts(at, Some(&review))).0, "waiting for review");
 
+    let hosted = seen(
+        Kind::Wait,
+        "alpha #7 checks-not-done: lint WAIT",
+        true,
+        true,
+    );
+    assert_eq!(
+        state_of(&facts(at, Some(&hosted))).0,
+        "waiting for hosted checks"
+    );
+
     let mut building = seen(Kind::Wait, "alpha #7 no verdict WAIT", true, true);
     building.building = true;
     let builds = [
@@ -152,10 +164,7 @@ fn each_state_of_a_car() {
     asked.asked = Some(BASE.into());
     assert_eq!(
         state_of(&facts(Some((0, &asked)), None)),
-        (
-            "merge-only requested",
-            "from w1: merge 33333333 only".into()
-        )
+        ("waiting for author", "from w1: merge 33333333 only".into())
     );
 
     assert_eq!(state_of(&facts(at, None)).0, "entered");
