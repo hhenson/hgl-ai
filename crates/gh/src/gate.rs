@@ -6,11 +6,11 @@
 //! - it targets `main`, is open, is not a draft, and has no conflict or blocking review thread;
 //! - for hgl-ai, the tier label meets the minimum at the head being landed;
 //! - unless exempt, it has a clean review receipt (PROTO-19) from a model family none of the
-//!   task's authors used (ROLE-11), read from the hub. Author families come from the per-PR
-//!   Ready record (`HGL_STATE/prs`), falling back to the implementor trees (`HGL_TREES`).
-//!   It can keep its parent's receipt if updating from main only brings in unrelated paths.
-//!   For hgl-ai, Git verifies receipt carry through merges from main, including
-//!   documentation-only conflict resolutions;
+//!   task's authors used (ROLE-11), read from the hub. Author families combine the per-PR
+//!   Ready record (`HGL_STATE/prs`) with the implementor trees (`HGL_TREES`); the PR record
+//!   remains when its tree moves to another PR. It can keep its parent's receipt if updating
+//!   from main only brings in unrelated paths. For hgl-ai, Git verifies receipt carry through
+//!   merges from main, including documentation-only conflict resolutions;
 //! - where the repository names local build verdicts, each passed for this head on this
 //!   `main`; then the branch is not brought up to date;
 //! - it is not behind `main`, or `main` moved only in files it does not touch and in none of
@@ -1354,21 +1354,28 @@ fn recorded_author(text: &str, repo: &str, number: u64, head: &str) -> Option<Fa
         .map(|author| author.family)
 }
 
-/// Prefer the per-PR Ready record: another PR of the same issue may own the tree's branch now.
+/// Combine the per-PR Ready family with every known task family. The Ready record remains
+/// authoritative for this PR when another PR of the issue owns the tree's branch now.
 async fn pr_author_families(
     bus: &Bus,
     repo: &str,
     pr: &Pr,
     closes: Option<u64>,
 ) -> Result<Vec<Family>> {
-    if let Some(entry) = bus.state_get(state::KEY_PRS).await?
-        && let Some(family) = recorded_author(&entry.value, repo, pr.number, &pr.head)
-    {
-        return Ok(vec![family]);
-    }
+    let recorded = match bus.state_get(state::KEY_PRS).await? {
+        Some(entry) => recorded_author(&entry.value, repo, pr.number, &pr.head),
+        None => None,
+    };
     let trees = bus.trees().await?;
     let issue = closes.unwrap_or_else(|| state::pr_task(&trees, repo, &pr.branch, pr.number));
-    Ok(state::author_families(&trees, repo, issue))
+    let mut authors = state::author_families(&trees, repo, issue);
+    if let Some(family) = recorded
+        && !authors.contains(&family)
+    {
+        authors.push(family);
+        authors.sort();
+    }
+    Ok(authors)
 }
 
 /// Whether the current head has an independently reviewed ancestor whose receipt carries.

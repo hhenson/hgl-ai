@@ -105,6 +105,9 @@ static READY_RUNTIME: LazyLock<Regex> =
 static READY_AUTHOR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bauthor\s+([a-z0-9][a-z0-9_-]{0,31})\s*,\s*family\s+([a-z0-9]+)\s*,\s*model\s+([a-z0-9](?:[a-z0-9_.:/-]{0,126}[a-z0-9])?)").unwrap()
 });
+static READY_MODEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bmodel:\s*([a-z0-9]+)\s+family\s*,\s*([a-z0-9](?:[a-z0-9_.:/-]{0,126}[a-z0-9])?)\s*\(([a-z0-9][a-z0-9_-]{0,31})\)").unwrap()
+});
 
 fn valid_model(model: &str) -> bool {
     model.len() <= 128
@@ -124,11 +127,24 @@ fn valid_model(model: &str) -> bool {
 impl PrAuthor {
     fn from_ready(body: &str) -> Option<Self> {
         let runtime = READY_RUNTIME.captures(body)?.get(1)?.as_str();
-        let fields = READY_AUTHOR.captures(body)?;
-        let seat = Seat::new(fields[1].to_ascii_lowercase()).ok()?;
+        let (seat, family, model) = if let Some(fields) = READY_AUTHOR.captures(body) {
+            (
+                fields.get(1)?.as_str(),
+                fields.get(2)?.as_str(),
+                fields.get(3)?.as_str(),
+            )
+        } else {
+            let fields = READY_MODEL.captures(body)?;
+            (
+                fields.get(3)?.as_str(),
+                fields.get(1)?.as_str(),
+                fields.get(2)?.as_str(),
+            )
+        };
+        let seat = Seat::new(seat.to_ascii_lowercase()).ok()?;
         let runtime = runtime.to_ascii_lowercase().parse().ok()?;
-        let family = fields[2].to_ascii_lowercase().parse().ok()?;
-        let model = fields[3].to_string();
+        let family = family.to_ascii_lowercase().parse().ok()?;
+        let model = model.to_string();
         valid_model(&model).then_some(Self {
             seat,
             runtime,
@@ -992,6 +1008,20 @@ mod tests {
             ("octo", "[claude] Sent back: fix it", "2026-01-05T11:00:00Z"),
         ]);
         assert_eq!(sent_back.row.detail.author, None);
+    }
+
+    #[test]
+    fn ready_566_model_wording_records_its_author() {
+        let author = PrAuthor::from_ready(&crate::testutil::fixture("ready-566.txt")).unwrap();
+        assert_eq!(
+            author,
+            PrAuthor {
+                seat: Seat::new("w10").unwrap(),
+                runtime: Runtime::Claude,
+                family: Family::Claude,
+                model: "claude-opus-5-5".into(),
+            }
+        );
     }
 
     #[test]
