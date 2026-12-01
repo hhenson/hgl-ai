@@ -355,6 +355,38 @@ pub async fn current_main<G: Gh>(gh: &G, full: &str) -> Result<String> {
         .ok_or_else(|| crate::invalid("unreadable main reference"))
 }
 
+/// The PR read starts GitHub's test merge calculation. After a predecessor lands,
+/// that read can still report a successful test merge from before main advanced.
+pub(crate) async fn test_merge_matches<G: Gh>(
+    gh: &G,
+    full: &str,
+    test_merge: Option<&str>,
+    main: &str,
+    head: &str,
+) -> Result<bool> {
+    let Some(test_merge) = test_merge else {
+        return Ok(false);
+    };
+    hgl_ai_proto::check_head(test_merge)?;
+    let commit = match gh
+        .read_bounded(
+            &format!("repos/{full}/git/commits/{test_merge}"),
+            false,
+            256 * 1024,
+        )
+        .await
+    {
+        Err(Error::BoundedReadNotFound) => return Ok(false),
+        other => other?,
+    };
+    let commit: Value =
+        serde_json::from_str(&commit).map_err(|_| crate::invalid("unreadable test merge"))?;
+    Ok(matches!(
+        commit["parents"].as_array().map(Vec::as_slice),
+        Some([base, topic]) if base["sha"] == main && topic["sha"] == head
+    ))
+}
+
 async fn confirm_target<G: Gh>(
     gh: &G,
     target: &MergeRequest,

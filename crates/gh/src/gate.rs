@@ -644,6 +644,10 @@ pub enum GateFailure {
 }
 
 impl GateFailure {
+    pub(crate) fn carries_ready(self) -> bool {
+        matches!(self, Self::Unresolved | Self::BuildNotRun | Self::Stacked)
+    }
+
     pub(crate) fn reason(self) -> &'static str {
         match self {
             Self::Stacked => "stack predecessor has not landed",
@@ -2489,6 +2493,35 @@ async fn merge_step<G: Gh>(
     match v {
         Landing::Merge(_) => {}
         v => return v.outcome(repo, number, head),
+    }
+    // GitHub can dismiss an approval against an old merge base even when the
+    // reviewed head is unchanged. Observe the server's test merge for this pair
+    // before writing the landing intent or asking the owner to approve.
+    if s.train_allowed(repo) {
+        let checked = crate::guard::Checked::new(gh, g);
+        match merge::test_merge_matches(
+            &checked,
+            &s.full(repo),
+            pr.merge_commit.as_deref(),
+            main,
+            head,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return Ok(Outcome::new(
+                    Kind::Wait,
+                    format!(
+                        "{repo} #{number}: waiting for GitHub's test merge at current main and head WAIT"
+                    ),
+                    true,
+                    head,
+                ));
+            }
+            Err(Error::Held { until, .. }) => return held(&until),
+            Err(e) => return Err(e),
+        }
     }
     // The intent's rows 1, 8 and 12: the record this request is sent under. A pin source's
     // intent owes the pins from here on (the fencing design, section 4).

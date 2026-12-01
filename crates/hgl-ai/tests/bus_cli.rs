@@ -430,6 +430,7 @@ fn bridged_seats_refuse_interactive_waits() {
             power: Default::default(),
             host: "build-1".into(),
             seats: vec![SeatRecord {
+                profile: None,
                 seat: Seat::new("w3").unwrap(),
                 role: Role::Implementor,
                 runtime: Runtime::Codex,
@@ -938,6 +939,7 @@ fn high_priority_is_restricted_to_controller_and_triage_assignments() {
             bridge: None,
             accounts_capable: false,
             seats: vec![SeatRecord {
+                profile: None,
                 seat: Seat::new("t1").unwrap(),
                 role: Role::Triage,
                 runtime: Runtime::Codex,
