@@ -1968,8 +1968,9 @@ async fn fill<G: Gh>(
                     s,
                     bus,
                     repo,
-                    n,
+                    &f.pr,
                     &rules.owner_question_labels,
+                    closes,
                 ))
                 .await?,
             );
@@ -2407,8 +2408,9 @@ async fn evaluate_with<G: Gh>(
                         s,
                         bus,
                         repo,
-                        number,
+                        &f.pr,
                         &rules.owner_question_labels,
+                        opts.closes,
                     ))
                     .await?
                 {

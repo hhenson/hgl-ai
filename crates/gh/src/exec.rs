@@ -60,6 +60,7 @@ pub trait Gh: Sync {
     }
 
     /// Read a GitHub API endpoint, limiting the bytes captured and omitting diagnostics.
+    /// A missing first page reports a missing resource. A missing continuation fails the read.
     fn read_bounded(
         &self,
         path: &str,
@@ -73,8 +74,16 @@ pub trait Gh: Sync {
             let mut text = String::new();
             let mut remaining = max;
             let mut next = path.to_owned();
-            for _ in 0..MAX_PAGES {
-                let page = self.read_bounded_page(&next, true, remaining).await?;
+            for page_index in 0..MAX_PAGES {
+                let page = self
+                    .read_bounded_page(&next, true, remaining)
+                    .await
+                    .map_err(|error| match error {
+                        Error::BoundedReadNotFound if page_index > 0 => {
+                            crate::invalid("missing continuation of bounded GitHub response")
+                        }
+                        error => error,
+                    })?;
                 remaining = remaining
                     .checked_sub(page.len())
                     .ok_or(Error::ResponseTooLarge)?;

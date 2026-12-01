@@ -28,8 +28,8 @@ use serde::de::DeserializeOwned;
 
 use crate::{
     Bus, BusError, HUB_API_PREFIX, InboxNote, MAX_NOTE_BYTES, Result, SendReceipt,
-    check_inbox_seat, check_kv_key, keys, kv_read, list_json, live_entry, missing, nats,
-    publish_error, put_json,
+    check_inbox_seat, check_kv_key, keys, kv_read, list_json, list_json_strict, live_entry,
+    missing, nats, publish_error, put_json,
 };
 
 /// One message of a stream, as a feed or a history read returns it.
@@ -813,13 +813,7 @@ impl Bus {
     /// Every live thread record. An unreadable record makes the whole read fail.
     pub async fn threads_strict<T: DeserializeOwned>(&self) -> Result<Vec<T>> {
         let store = self.store(&self.threads, KV_THREADS).await?;
-        let mut records = Vec::new();
-        for id in keys(self, store, |_| true).await? {
-            if let Some((record, _)) = get_record(store, &id).await? {
-                records.push(record);
-            }
-        }
-        Ok(records)
+        list_json_strict(self, store).await
     }
 
     /// Write `HGL_METRICS/<repo>.<date>` (the coordinator's daily sample).
