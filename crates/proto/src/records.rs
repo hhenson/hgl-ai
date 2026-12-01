@@ -78,7 +78,7 @@ fn receipt_family<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Family, D::E
     family
         .to_ascii_lowercase()
         .parse()
-        .map_err(|_| serde::de::Error::custom("receipt family must be claude, gpt or gemini"))
+        .map_err(|_| serde::de::Error::custom("invalid receipt family"))
 }
 
 /// Desk exit codes (PROTO-18).

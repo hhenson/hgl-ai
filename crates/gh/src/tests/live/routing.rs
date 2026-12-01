@@ -443,8 +443,8 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
             "owner does not match",
         ),
         (
-            qualified.body.replace("Gemini", "secret-family"),
-            "family must be claude, gpt or gemini",
+            qualified.body.replace("Gemini", "secret_family"),
+            "invalid receipt family",
         ),
     ] {
         qualified.body = body;
