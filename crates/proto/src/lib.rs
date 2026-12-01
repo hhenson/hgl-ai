@@ -105,6 +105,38 @@ mod tests {
     }
 
     #[test]
+    fn open_families_validate_and_round_trip() {
+        for name in [
+            "claude",
+            "gpt",
+            "gemini",
+            "kimi",
+            "deepseek",
+            "a123-xyz",
+            "abcdefghijklmnopqrstuvw",
+        ] {
+            let family: Family = name.parse().unwrap();
+            assert_eq!(family.as_str(), name);
+            let json = format!("\"{name}\"");
+            assert_eq!(serde_json::to_string(&family).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Family>(&json).unwrap(), family);
+        }
+        for name in [
+            "",
+            "A",
+            "1abc",
+            "a_b",
+            "a.b",
+            "é",
+            "abcdefghijklmnopqrstuvwx",
+        ] {
+            assert!(name.parse::<Family>().is_err(), "{name:?}");
+        }
+        assert!("aa".parse::<Family>().unwrap() < "b".parse().unwrap());
+        assert_eq!("claude".parse::<Family>().unwrap(), Family::Claude);
+    }
+
+    #[test]
     fn seat_names() {
         assert!(Seat::new("w1").is_ok());
         assert!(Seat::new("reviewer_types").is_ok());
