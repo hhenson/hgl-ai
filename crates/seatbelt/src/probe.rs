@@ -193,12 +193,14 @@ fn run_fetch(console_uid: u32, network: bool) -> io::Result<()> {
         // a listener (a refusal would be ECONNREFUSED).
         let _listener = std::net::TcpListener::bind(("127.0.0.1", 443)).ok();
         // The link canary's fixture: a file the builder can link and write, in a
-        // supervisor directory of the fetch cache's root (the volume of `runs/`, outside
-        // every fetch grant). Preflighted unconfined with the observer's own link, into
+        // supervisor directory in `runs/` beside the run directory (so on its volume even
+        // where `runs/` is a mount of its own, and outside every fetch grant). Preflighted unconfined with the observer's own link, into
         // this run directory before its child starts (A2), so that a denial inside the
         // profile is the profile's, not a setup error (another volume, a file or a
         // destination the account cannot write).
-        let fixtures = tempfile::tempdir_in(&layout.root)?;
+        let fixtures = tempfile::Builder::new()
+            .prefix("fixture-")
+            .tempdir_in(&layout.runs)?;
         let link_source = fixtures.path().join("toolchain-file");
         fs::write(&link_source, b"#!/bin/sh\n")?;
         let alias = run_dir.join(LINK_ALIAS);
