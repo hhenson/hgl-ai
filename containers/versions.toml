@@ -1,5 +1,5 @@
 platforms = ["linux/amd64"]
-ubuntu_snapshot = "20261129T000000Z"
+ubuntu_snapshot = "20261201T000000Z"
 base = "docker.io/library/ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db"
 # Default first (hgl-ai), then the toolchains selected by downstream repositories.
 rust = ["1.98.1", "1.100.0"]
@@ -12,7 +12,7 @@ agy = "1.5.20"
 [apt]
 bubblewrap = "0.11.1-1ubuntu0.3"
 build-essential = "12.12ubuntu2.26.04.2"
-ca-certificates = "20260816ubuntu0.26.04.2"
+ca-certificates = "20261130ubuntu0.26.04.1"
 clang = "1:21.1.6-71"
 cmake = "4.2.3-2ubuntu2"
 curl = "8.18.0-1ubuntu2.8"
