@@ -18,7 +18,7 @@
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write as _};
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,6 +39,8 @@ pub struct CmdSpec {
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub env: Vec<(OsString, OsString)>,
+    /// Start with only the supplied environment and unattended runtime settings.
+    pub isolated: bool,
     pub cwd: PathBuf,
     /// Prompt bytes delivered on a pipe, then EOF.
     pub input: Vec<u8>,
@@ -174,6 +176,7 @@ pub async fn run_agent(
             program: spec.program.clone(),
             cwd: spec.cwd.clone(),
             env: spec.env.clone(),
+            isolated: spec.isolated,
             args: vec![arg.into()],
             input: Vec::new(),
         };
@@ -320,6 +323,29 @@ impl AgentEnv {
     }
 }
 
+fn configure_child_env(
+    cmd: &mut Command,
+    policy: AgentEnv,
+    spec: &CmdSpec,
+    filtered_inherited: Option<impl Iterator<Item = OsString>>,
+) {
+    if let Some(inherited) = filtered_inherited
+        && !matches!(policy, AgentEnv::Host)
+    {
+        // CapCommand replays explicit environment edits when creating the child.
+        for key in inherited {
+            if !policy.allows(&key) {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.envs(unattended::ENV.iter().copied());
+    }
+    // Explicit task and sandbox settings override any removals of inherited values.
+    if !spec.isolated {
+        cmd.envs(spec.env.iter().map(|(key, value)| (key, value)));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_with_env(
     env: AgentEnv,
@@ -341,6 +367,8 @@ async fn run_with_env(
     let kimi = matches!(env, AgentEnv::Seat(Runtime::Kimi));
     let program = if lock.is_some() || kimi {
         std::path::Path::new("/bin/sh")
+    } else if spec.isolated {
+        std::path::Path::new("/usr/bin/env")
     } else {
         &spec.program
     };
@@ -355,27 +383,36 @@ async fn run_with_env(
         } else {
             prompt_arg.to_owned()
         };
-        cmd.arg("-c")
-            .arg(script)
-            .arg("hgl-ai-turn")
-            .arg(&spec.program);
+        cmd.arg("-c").arg(script).arg("hgl-ai-turn");
     } else if lock.is_some() {
-        cmd.args(["-c", r#"exec 9<&0; /bin/cat <&9 | "$@""#, "hgl-ai-turn"])
-            .arg(&spec.program);
+        cmd.args(["-c", r#"exec 9<&0; /bin/cat <&9 | "$@""#, "hgl-ai-turn"]);
     }
-    if kimi || (cfg!(target_os = "macos") && !matches!(env, AgentEnv::Host)) {
-        // CapCommand replays explicit environment edits when creating the child.
-        for (key, _) in std::env::vars_os() {
-            if !env.allows(&key) {
-                cmd.env_remove(key);
-            }
+    if spec.isolated {
+        if lock.is_some() || kimi {
+            cmd.arg("/usr/bin/env");
         }
-        cmd.envs(unattended::ENV.iter().copied());
+        cmd.arg("-i");
+        for (key, value) in unattended::ENV {
+            cmd.arg(format!("{key}={value}"));
+        }
+        for (key, value) in &spec.env {
+            let mut assignment = key.clone();
+            assignment.push("=");
+            assignment.push(value);
+            cmd.arg(assignment);
+        }
+        cmd.arg(format!("{MARKER}={marker}"));
     }
+    if lock.is_some() || spec.isolated || kimi {
+        cmd.arg(&spec.program);
+    }
+    configure_child_env(
+        &mut cmd,
+        env,
+        spec,
+        (kimi || cfg!(target_os = "macos")).then(|| std::env::vars_os().map(|(key, _)| key)),
+    );
     cmd.args(&spec.args).current_dir(&spec.cwd);
-    for (k, v) in &spec.env {
-        cmd.env(k, v);
-    }
     cmd.env(MARKER, marker);
     let (stdin, piped) = match lock {
         Some(l) => match l.input(&spec.input) {
@@ -1097,6 +1134,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn macos_seat_keeps_task_environment_after_filtering_inherited_values() {
+        let mut spec = sh("", std::path::Path::new("."));
+        spec.env = vec![
+            ("CARGO_TARGET_DIR".into(), "task/build".into()),
+            ("HGL_AI_TASK_DIR".into(), "task".into()),
+        ];
+        let mut cmd = unattended::command(&spec.program).unwrap();
+        configure_child_env(
+            &mut cmd,
+            AgentEnv::Seat(Runtime::Codex),
+            &spec,
+            Some(
+                [
+                    "CARGO_TARGET_DIR",
+                    "HGL_AI_TASK_DIR",
+                    "HGL_AI_HUB_CREDENTIAL",
+                ]
+                .into_iter()
+                .map(OsString::from),
+            ),
+        );
+        let edits: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        let edit = |key: &str| edits.get(std::ffi::OsStr::new(key)).copied();
+        assert_eq!(edit("CARGO_TARGET_DIR"), Some(Some("task/build".as_ref())));
+        assert_eq!(edit("HGL_AI_TASK_DIR"), Some(Some("task".as_ref())));
+        assert_eq!(edit("HGL_AI_HUB_CREDENTIAL"), Some(None));
+    }
+
     /// A value of `HGL_AI_TURN` unique per process and per call, as `Bridge::next_marker`
     /// makes: `reap` kills every process carrying a turn's marker, so a fixed one lets two
     /// test runs on one host kill each other's children (hgl-ai#77, hgl-ai#72).
@@ -1112,6 +1178,7 @@ mod tests {
             program: "sh".into(),
             args: vec!["-c".into(), script.into()],
             env: vec![],
+            isolated: false,
             cwd: cwd.to_path_buf(),
             input: vec![],
         }

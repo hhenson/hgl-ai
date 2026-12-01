@@ -561,6 +561,51 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     });
     let no_client = server_side || client_user.is_some() || no_seats;
     let path = client_path(sys);
+    if let Some(cfg) = &cfg
+        && let Some(credential_file) = &cfg.precheck.credential_file
+    {
+        let name = "precheck credential";
+        let credential_path = env.expand(credential_file);
+        let valid = matches!(token::read_credential(sys, &credential_path),
+            Ok(Some(hgl_ai_bus::Credential::Nkey { role, .. })) if role.as_deref() == Some("precheck"))
+            && sys.mode(&credential_path).is_ok_and(token::mode_ok);
+        out.push(if valid {
+            Check::ok(name, "precheck-role NKey (mode 600)")
+        } else {
+            Check::fail(
+                name,
+                "missing or invalid precheck-role credential",
+                "install the service credential with mode 600 (docs/install-profiles.md)",
+            )
+        });
+        let saved = env.probe_credentials.saved_agent();
+        for runtime in cfg
+            .precheck
+            .models
+            .iter()
+            .filter_map(|name| {
+                cfg.precheck_binding(name)
+                    .ok()
+                    .map(|binding| binding.runtime)
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let name = format!("precheck CLI {runtime}");
+            out.push(match sys.which_on(&path, runtime.as_str()) {
+                None => Check::fail(
+                    name,
+                    "not on PATH",
+                    format!("install {runtime} for the bridge user"),
+                ),
+                Some(_) if !saved.present(runtime) => Check::fail(
+                    name,
+                    "no saved login for the bridge user",
+                    sign_in_fix(runtime),
+                ),
+                Some(_) => Check::ok(name, "saved login present"),
+            });
+        }
+    }
     let mut signed_in_codex = None;
     for rt in Runtime::ALL
         .iter()

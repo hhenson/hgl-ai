@@ -34,15 +34,15 @@ pub struct ScreenAnswer {
     pub answered_at: chrono::DateTime<chrono::Utc>,
 }
 
-struct ScopedKv<'a> {
+pub(crate) struct ScopedKv<'a> {
     bus: &'a Bus,
-    api: &'static str,
+    pub(crate) api: &'static str,
     bucket: &'static str,
     js: jetstream::Context,
 }
 
 impl Bus {
-    async fn scoped_kv(&self, bucket: &'static str, key: &str) -> Result<ScopedKv<'_>> {
+    pub(crate) async fn scoped_kv(&self, bucket: &'static str, key: &str) -> Result<ScopedKv<'_>> {
         let prefix = self
             .scoped_api
             .get_or_try_init(|| async {
@@ -350,14 +350,19 @@ fn matter_key(matter: &str) -> Result<String> {
 }
 
 impl ScopedKv<'_> {
-    async fn stream(&self) -> Result<Stream<()>> {
+    pub(crate) fn with_bucket(mut self, bucket: &'static str) -> Self {
+        self.bucket = bucket;
+        self
+    }
+
+    pub(crate) async fn stream(&self) -> Result<Stream<()>> {
         self.js
             .get_stream_no_info(format!("KV_{}", self.bucket))
             .await
             .map_err(|e| nats("opening bucket", e))
     }
 
-    async fn get(&self, key: &str) -> Result<Option<StreamMessage>> {
+    pub(crate) async fn get(&self, key: &str) -> Result<Option<StreamMessage>> {
         let subject = format!("$KV.{}.{key}", self.bucket);
         let api = format!("{}.DIRECT.GET.KV_{}.{subject}", self.api, self.bucket);
         let stream = self.stream().await?;
@@ -375,7 +380,7 @@ impl ScopedKv<'_> {
             .await
     }
 
-    async fn update(&self, key: &str, publish: Publish, revision: u64) -> Result<u64> {
+    pub(crate) async fn update(&self, key: &str, publish: Publish, revision: u64) -> Result<u64> {
         let kv_subject = format!("$KV.{}.{key}", self.bucket);
         let subject = if self.api == LEGACY_API {
             kv_subject

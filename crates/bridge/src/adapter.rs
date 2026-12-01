@@ -143,6 +143,7 @@ pub(crate) fn command_with_policy(program: &Path, t: &TurnInput, seatbelt: bool)
         env.push(("NO_COLOR".into(), "1".into()));
     }
     CmdSpec {
+        isolated: false,
         program: program.to_path_buf(),
         args: a,
         env,

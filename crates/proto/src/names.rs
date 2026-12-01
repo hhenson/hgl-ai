@@ -66,6 +66,10 @@ pub const KV_SLACK: &str = "HGL_SLACK";
 
 /// Pre-check rules and counters.
 pub const KV_PRECHECK: &str = "HGL_PRECHECK";
+/// Expiring, immutable judgement requests.
+pub const KV_PRECHECK_REQUESTS: &str = "HGL_PRECHECK_REQUESTS";
+/// Immutable judgement claims and replies.
+pub const KV_PRECHECK_RUNS: &str = "HGL_PRECHECK_RUNS";
 
 /// A bucket no hub role may write and every role reads: `doctor` (`hub boundary`) tries a
 /// write there that its role must not have, to detect one that arrives (hgl-ai#146).
@@ -108,6 +112,7 @@ pub const SCREEN_NOTES_PREFIX: &str = "hgl.notes.screen";
 
 /// The screen's sender name and intake address.
 pub const SCREEN: &str = "screen";
+pub const PRECHECK: &str = "precheck";
 
 /// The sender of the owner's words; never a seat.
 pub const OWNER: &str = "owner";
@@ -116,7 +121,7 @@ pub const OWNER: &str = "owner";
 pub const CONSOLE: &str = "console";
 
 /// Names no configured seat may take.
-pub const RESERVED_SEATS: [&str; 4] = [BROADCAST, OWNER, CONSOLE, SCREEN];
+pub const RESERVED_SEATS: [&str; 5] = [BROADCAST, OWNER, CONSOLE, SCREEN, PRECHECK];
 
 /// A repository argument as the lower-case name used by configuration.
 pub fn repo_key(repo: &str) -> String {
