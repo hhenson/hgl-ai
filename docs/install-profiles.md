@@ -145,7 +145,9 @@ landing config. It checks the registered task and applies the repository's gate
 under its landing lock. For each train repository, set
 `[github.gate.<repo>] train = true` in both configurations, give the lander
 access to the train state, and run one train timer for that repository.
-The helper rechecks the queued front under the lock.
+Run `hgl-ai doctor` from the train login to verify each repository's opt-in
+through the installed helper. The helper rechecks the queued front under the lock.
+The train logs the helper's diagnostics and exit status.
 Automatic landings exclude PRs labelled `risk-high`, `hold`, or
 `needs-native-check` by default. Configure `auto_land_block_labels` in the
 repository's gate table in both the coordinator and lander. `risk-high` on the
