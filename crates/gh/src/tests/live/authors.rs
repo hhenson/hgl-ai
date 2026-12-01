@@ -109,9 +109,14 @@ async fn coordinator_preserves_authorship_through_moves_removal_and_new_heads() 
     b.tree_put(&tree).await.unwrap();
     let gpt = "[codex] Ready: alpha#7 at 1f461fa7\nAuthor w1, family gpt, model gpt-6.2-astra.";
     let original = info(7, HEAD, "codex/980-format-patterns", &[comment(1, gpt)]);
-    crate::routing::round(&FakeGh::default(), &settings(), &b, &[original.clone()])
-        .await
-        .unwrap();
+    crate::routing::round(
+        &FakeGh::default(),
+        &settings(),
+        &b,
+        std::slice::from_ref(&original),
+    )
+    .await
+    .unwrap();
     let key = crate::authors::key("alpha", 7);
     let first = b.state_get(&key).await.unwrap().unwrap();
     assert_eq!(first.value, "family claude\nfamily gpt\ntask 980\n");
@@ -190,9 +195,14 @@ async fn restart_after_record_replays_ready_without_growing_the_ledger() {
         .await
         .unwrap();
     assert!(
-        crate::routing::round(&FakeGh::default(), &settings(), &b, &[original.clone()])
-            .await
-            .is_err()
+        crate::routing::round(
+            &FakeGh::default(),
+            &settings(),
+            &b,
+            std::slice::from_ref(&original)
+        )
+        .await
+        .is_err()
     );
     let key = crate::authors::key("alpha", 7);
     let before = b.state_get(&key).await.unwrap().unwrap();

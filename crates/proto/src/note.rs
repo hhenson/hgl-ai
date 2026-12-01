@@ -156,15 +156,14 @@ impl Note {
                 self.kind
             )));
         }
-        if let Some(authors) = &self.ready_authors {
-            if self.kind != Kind::Ready
+        if let Some(authors) = &self.ready_authors
+            && (self.kind != Kind::Ready
                 || authors.task.issue == 0
-                || self.repo.as_ref() != Some(&authors.task.repo)
-            {
-                return Err(ProtoError::Note(
-                    "Ready authorship needs a matching repository and task".into(),
-                ));
-            }
+                || self.repo.as_ref() != Some(&authors.task.repo))
+        {
+            return Err(ProtoError::Note(
+                "Ready authorship needs a matching repository and task".into(),
+            ));
         }
         if let Some(branch) = &self.branch {
             if !matches!(self.kind, Kind::Sendback | Kind::Approved)

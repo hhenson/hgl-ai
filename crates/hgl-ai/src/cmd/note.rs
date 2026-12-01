@@ -181,6 +181,7 @@ async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
     note.head = a.head;
     note.base = a.base;
     note.class = a.class;
+    note.validate()?;
     if note.kind == Kind::Ready && std::env::var("HGL_AI_ROLE").as_deref() == Ok("implementor") {
         let dir = std::env::var_os("HGL_AI_TASK_DIR")
             .filter(|dir| !dir.is_empty())
