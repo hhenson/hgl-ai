@@ -19,6 +19,7 @@ pub mod lock;
 pub mod precheck;
 pub mod proc;
 pub mod prompt;
+pub mod reclaim;
 mod screen;
 mod seatbelt;
 mod service;

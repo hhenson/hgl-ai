@@ -418,6 +418,27 @@ standing Ready while it is retained.
      the status back), sends it with one attempt per status sequence at a time, and
      retries one no channel took with the `p1` notifications. The telemetry page's Hosts
      tab shows each host's free disk.
+- **PROTO-27 — Reclaiming build output (hgl-ai#538).** The daily report runs a pass over
+  the task directories (`[limits] reclaim`: `dry-run`, the default, or `off`; `on` is not
+  accepted yet):
+  1. Candidate: a task directory whose `task.json` reads and names that directory, idle
+     by its turn lock (not held) and by its turns' traces (`log/`, `prompts/`,
+     `build-logs/` and their entries, `task.json`: none for a day), never by its build
+     output's times; judged under the turn lock, taken first. A directory without one is
+     never selected: it is listed as `unowned`. The seat and task directories are real
+     directories (no symlink) two levels below `work_root`, by canonical path too. The
+     turn lock is taken as it is: never created, never followed through a symlink, never
+     written; a missing or replaced one is a refusal. Under the lock, `task.json` (a
+     regular file) and every path check are read again; any change or doubt is no action.
+  2. Deletable: only its `build` directory (the turn's `CARGO_TARGET_DIR` and
+     `hgl-ai build run`'s outputs, `build/target` and `build/intermediates`), over
+     `[limits] target_budget_gb` (default 50): a real directory, no symlink followed, its
+     canonical path inside the task directory and outside its checkout. Never `src`, a
+     path git tracks, or what salvage would save.
+  3. Standalone targets outside task trees are not covered (hgl-ai#567).
+  4. The dry run uses the same selection and lock and removes nothing. The report lists
+     one `would remove <task> <path> <bytes> <reason>` per path, one `skip <path>
+     <reason>` per refusal, then the totals; paths are relative to `work_root`.
 
 ## 6. Seats and failover
 
