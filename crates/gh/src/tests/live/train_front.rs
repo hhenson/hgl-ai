@@ -423,6 +423,20 @@ async fn front_polls_queued_merges_and_retires_the_intent() {
         .unwrap()
         .front
         .unwrap();
+    // The helper has its own config. Correcting an omitted opt-in must let
+    // the next helper land the very same car, without another admission.
+    let mut disabled = s.clone();
+    disabled.gates.get_mut("alpha").unwrap().train = false;
+    let untouched = FakeGh::default();
+    let error = land_front(&untouched, &disabled, &b, &target)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("train disabled"));
+    assert!(untouched.calls().is_empty());
+    assert_eq!(
+        train::read(&b, "alpha").await.unwrap().train.cars,
+        snap.train.cars
+    );
     let poll = "pulls/7/merge-async/u-1";
     let queued = r#"{"status":"queued","details":{"uuid":"u-1"}}"#;
     let failed_poll = r#"{"status":"failed","details":{"message":"Merge conflict"}}"#;

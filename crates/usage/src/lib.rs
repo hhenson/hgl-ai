@@ -45,6 +45,7 @@ const MAX_FILE_BYTES: u64 = 64 << 20;
 pub struct Sources {
     pub credentials: auth::ProbeCredentials,
     pub claude: PathBuf,
+    pub claude_dir: Option<PathBuf>,
     pub agy: PathBuf,
     pub codex_home: Option<PathBuf>,
     pub agy_home: Option<PathBuf>,
@@ -53,6 +54,13 @@ pub struct Sources {
 }
 
 impl Sources {
+    pub fn claude_login(&self, dir: &Path) -> Self {
+        let mut src = self.clone();
+        src.credentials = src.credentials.claude_login(dir);
+        src.claude_dir = Some(dir.to_path_buf());
+        src
+    }
+
     /// `claude` and `agy` on `PATH` (or `HGL_AI_USAGE_CLAUDE`, `HGL_AI_USAGE_AGY`),
     /// `$CODEX_HOME` or `~/.codex`, and `HGL_AI_USAGE_AGY_HOME` or
     /// `~/.gemini/antigravity-cli`.
@@ -61,6 +69,7 @@ impl Sources {
         let home = var("HOME").map(PathBuf::from);
         Sources {
             credentials: auth::ProbeCredentials::new(home.as_deref(), |k| std::env::var_os(k)),
+            claude_dir: None,
             claude: var("HGL_AI_USAGE_CLAUDE").map_or_else(|| "claude".into(), PathBuf::from),
             agy: var("HGL_AI_USAGE_AGY").map_or_else(|| "agy".into(), PathBuf::from),
             codex_home: var("CODEX_HOME")
@@ -153,6 +162,7 @@ fn record(
 ) -> UsageRecord {
     let collected_at = Utc::now().max(observed_at);
     UsageRecord {
+        profile: None,
         runtime,
         account,
         label: None,
@@ -175,7 +185,7 @@ pub struct ClaudeAccount {
 
 pub async fn claude_account(src: &Sources) -> Result<ClaudeAccount, String> {
     require_credential(src, Runtime::Claude)?;
-    let login = parse::claude_login(&run(&src.claude, &["auth", "status"], src.timeout).await?)?;
+    let login = parse::claude_login(&run_claude(src, &["auth", "status"]).await?)?;
     Ok(ClaudeAccount {
         account: account_fingerprint(&login.id),
         plan: login.plan,
@@ -189,7 +199,7 @@ pub async fn collect_claude(
     login: ClaudeAccount,
 ) -> Result<UsageRecord, String> {
     require_credential(src, Runtime::Claude)?;
-    let text = run(&src.claude, &["-p", "/usage"], src.timeout).await?;
+    let text = run_claude(src, &["-p", "/usage"]).await?;
     let now = Utc::now();
     Ok(record(
         Runtime::Claude,
@@ -365,8 +375,9 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// Run a CLI (stdin closed, in the home directory) and return its standard output.
-async fn run(prog: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let (ok, bytes) = cli_output(prog, args, timeout).await?;
+async fn run_claude(src: &Sources, args: &[&str]) -> Result<String, String> {
+    let (ok, bytes) =
+        cli_output_env(&src.claude, args, src.timeout, src.claude_dir.as_deref()).await?;
     if !ok {
         return Err(if args == ["auth", "status"] {
             "not signed in"
@@ -384,11 +395,28 @@ async fn cli_output(
     args: &[&str],
     timeout: Duration,
 ) -> Result<(bool, Vec<u8>), String> {
+    cli_output_env(prog, args, timeout, None).await
+}
+
+async fn cli_output_env(
+    prog: &Path,
+    args: &[&str],
+    timeout: Duration,
+    claude_dir: Option<&Path>,
+) -> Result<(bool, Vec<u8>), String> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt as _;
     const LIMIT: u64 = 128 * 1024;
     let base = unattended::command(prog).map_err(|_| "cannot prepare CLI")?;
     let mut cmd = tokio::process::Command::from(base);
+    if let Some(dir) = claude_dir {
+        for key in std::env::vars_os().map(|(k, _)| k) {
+            if key.to_string_lossy().starts_with("ANTHROPIC_") || key == "CLAUDE_CODE_OAUTH_TOKEN" {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.env("CLAUDE_CONFIG_DIR", dir);
+    }
     cmd.args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

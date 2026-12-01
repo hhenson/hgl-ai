@@ -200,6 +200,7 @@ async fn a_note_at_the_bus_limit_reaches_each_cli_whole_on_stdin() {
         name: seat("g1"),
         role: Role::Implementor,
         binding: Binding {
+            profile: None,
             runtime: Runtime::Agy,
             family: Some(Family::Gemini),
             tier: Some(Tier::Frontier),
@@ -300,10 +301,7 @@ async fn the_bridges_notes_go_to_the_configured_controller() {
             .stdin
             .contains("The controller is seat `boss`.")
     );
-    let l = h.bus.push(
-        "w1",
-        note(Kind::Landed, "w1", 60, "[claude] Landed: demo#60"),
-    );
+    let l = h.bus.push("w1", landed_for(&h, "w1", 60, false));
     eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
     h.bus.set_state("mode", "drain");
     h.bus.push(

@@ -1,6 +1,7 @@
 //! Agent callers delegate the complete gated operation. The helper acquires its own
 //! landing lock and uses only the landing user's installed configuration and binaries.
 use super::*;
+use hgl_ai_install::LANDING_HELPER as HELPER;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::process::Stdio;
@@ -38,7 +39,6 @@ impl Signals {
 }
 
 const REQUEST_LIMIT: usize = 64 * 1024;
-const HELPER: &str = "/usr/local/libexec/hgl-approve-and-merge";
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Operation {
@@ -131,6 +131,11 @@ pub(super) async fn run(
         };
         let mut cmd = sudo_helper();
         cmd.args([repo, &pr.to_string(), head, &main]);
+        let train = matches!(op, Operation::TrainFront(_));
+        if train {
+            // Forward helper diagnostics from the train's process into its own journal.
+            cmd.stderr(Stdio::piped());
+        }
         let budget = op.budget();
         let data = serde_json::to_vec(&Request {
             operation: op,
@@ -140,7 +145,11 @@ pub(super) async fn run(
             data.len() <= REQUEST_LIMIT,
             "landing options exceed size limit"
         );
-        return supervise_client(cmd, &data, budget + TERM_GRACE * 2).await;
+        let code = supervise_client(cmd, &data, budget + TERM_GRACE * 2).await?;
+        if train {
+            eprintln!("#{pr}: train landing helper exit {code}");
+        }
+        return Ok(code);
     }
     Box::pin(execute(ctx, cfg, s, gh, &bus, op, None)).await
 }
@@ -161,15 +170,30 @@ async fn supervise_client(
     let mut signals = Signals::install()?;
     let mut child = cmd.spawn()?;
     let pid = child.id().expect("just spawned") as libc::pid_t;
+    let stderr = child.stderr.take();
+    let forward_stderr = async {
+        if let Some(mut pipe) = stderr {
+            tokio::io::copy(&mut pipe, &mut tokio::io::stderr()).await?;
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    let request = async {
+        let mut pipe = child.stdin.take().expect("piped");
+        let sent = pipe.write_all(data).await;
+        drop(pipe);
+        let status = child.wait().await?;
+        // sudo or the launcher can refuse before reading stdin. Keep that
+        // refusal's stderr and exit code even if our write saw a broken pipe.
+        if status.success() {
+            sent?;
+        }
+        Ok::<_, std::io::Error>(status)
+    };
     let result = tokio::select! {
         biased;
         why = signals.stop(Instant::now() + budget) => Err(why.into()),
-        r = async {
-            let mut pipe = child.stdin.take().expect("piped");
-            pipe.write_all(data).await?;
-            drop(pipe);
-            Ok(child.wait().await?.code().unwrap_or(1))
-        } => r,
+        r = async { tokio::try_join!(request, forward_stderr) } =>
+            r.map(|(status, ())| status.code().unwrap_or(1)).map_err(Into::into),
     };
     if result.is_err() && child.try_wait()?.is_none() {
         // The unreaped child owns this PID. sudo forwards TERM to the helper.
@@ -454,7 +478,7 @@ async fn execute(
             delegated.map(|(_, deadline)| deadline),
         ))
         .await
-        .map_err(train_error)?;
+        .map_err(front_error)?;
         println!("#{}: front landing {}", f.pr, kind.word());
         return Ok(if kind.satisfied() {
             EXIT_OK
@@ -485,6 +509,23 @@ async fn execute(
         }
     }
     report(ctx, landing)
+}
+
+// The gate and configuration can explain a refusal. Raw GitHub commands and
+// response bodies may contain PR text and are unsuitable for the train journal.
+fn front_error(error: hgl_ai_gh::Error) -> anyhow::Error {
+    use hgl_ai_gh::Error;
+    match error {
+        Error::Command { .. } => anyhow::anyhow!("train landing GitHub command failed"),
+        Error::Response { .. } => {
+            anyhow::anyhow!("train landing received an invalid GitHub response")
+        }
+        Error::Bus(b) => b.into(),
+        Error::Locked(_) | Error::LeaseLost(_) | Error::Held { .. } | Error::LandingStopped(_) => {
+            NotReady(land::status_line(&error.to_string())).into()
+        }
+        other => anyhow::anyhow!(land::status_line(&other.to_string())),
+    }
 }
 
 #[cfg(test)]
@@ -678,6 +719,32 @@ mod tests {
     }
 
     #[test]
+    fn train_front_reports_refusals_without_raw_github_output() {
+        use hgl_ai_gh::Error;
+        let error = front_error(Error::LandingStopped(
+            "front moved\n token=private-marker".into(),
+        ));
+        assert_eq!(
+            crate::cmd::exit_code_for(&error),
+            crate::cmd::EXIT_NOT_READY
+        );
+        assert!(error.to_string().contains("front moved"));
+        assert!(!error.to_string().contains("private-marker"));
+        for raw in [
+            Error::Command {
+                args: "private-marker".into(),
+                msg: "private-marker".into(),
+            },
+            Error::Response {
+                what: "private-marker".into(),
+                msg: "private-marker".into(),
+            },
+        ] {
+            assert!(!front_error(raw).to_string().contains("private-marker"));
+        }
+    }
+
+    #[test]
     fn delegated_train_front_pins_main_and_accepts_only_the_target() {
         let body = json!({"operation": {"TrainFront": {
             "repo": "hgl_spec", "pr": 7, "head": HEAD, "main": MAIN, "revision": 42
@@ -769,7 +836,15 @@ mod tests {
                 .unwrap()
                 .ends_with("gh\nrelease-stale-local\nhgl_spec\n")
         );
+        let out = run(&["--check-train", "demo"]);
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "--config\n/etc/hgl-ai/landing.toml\ngh\ncheck-train-local\ndemo\n"
+        );
         for args in [
+            vec!["--check-train", "--config"],
+            vec!["--check-train", "demo", "other"],
             vec!["--release-stale", "hgl_spec", "release", "--config"],
             vec!["--release-stale", "hgl_spec", "other", "text"],
             vec!["--release-stale", "hgl_spec", "check", "text", "other"],

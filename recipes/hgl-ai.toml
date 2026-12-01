@@ -205,6 +205,16 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "bridge-provider-integration"
+run = "cargo test -p hgl-ai-bridge --locked --features integration-tests tests::provider"
+platforms = ["linux", "macos"]
+paths = ["crates/bridge/**", "crates/usage/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
 name = "gh-routing-integration"
 run = "cargo test -p hgl-ai-gh --locked --features integration-tests live_tests::routing_tiers"
 platforms = ["linux", "macos"]
