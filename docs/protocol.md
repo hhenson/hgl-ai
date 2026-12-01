@@ -321,7 +321,11 @@ alert is sent once per standing Ready while it is retained.
      by its turn lock (not held) and by its turns' traces (`log/`, `prompts/`,
      `build-logs/` and their entries, `task.json`: none for a day), never by its build
      output's times; judged under the turn lock, taken first. A directory without one is
-     never selected: it is listed as `unowned`.
+     never selected: it is listed as `unowned`. The seat and task directories are real
+     directories (no symlink) two levels below `work_root`, by canonical path too. The
+     turn lock is taken as it is: never created, never followed through a symlink, never
+     written; a missing or replaced one is a refusal. Under the lock, `task.json` (a
+     regular file) and every path check are read again; any change or doubt is no action.
   2. Deletable: only its `build` directory (the turn's `CARGO_TARGET_DIR` and
      `hgl-ai build run`'s outputs, `build/target` and `build/intermediates`), over
      `[limits] target_budget_gb` (default 50): a real directory, no symlink followed, its

@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 use hgl_ai_config::Reclaim;
 use hgl_ai_tree::{Layout, TaskFile};
 
-use crate::lock::{FileLock, TURN_LOCK};
+use crate::lock::TURN_LOCK;
 
 /// A task tree's build output: the turn's `CARGO_TARGET_DIR` (crates/bridge/src/turn.rs) and
 /// `hgl-ai build run`'s `$HGL_AI_BUILD_DIR`.
@@ -141,6 +141,108 @@ pub fn reclaim(
 
 /// [`reclaim`], with `before_lock` run on each candidate just before its turn lock is taken
 /// (a test's turn runs there).
+/// `p` is a directory and not a symlink.
+fn real_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+}
+
+/// `p` is a regular file and not a symlink.
+fn real_file(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+}
+
+/// A task directory's turn lock, taken by the pass (review 6123735075): opened as it is,
+/// never created, never followed through a symlink, never truncated or written. Unlocked
+/// on drop.
+struct TurnLock(std::fs::File);
+
+impl Drop for TurnLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: flock(2) on our own open descriptor.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+enum Lock {
+    Taken(TurnLock),
+    /// A turn holds it.
+    Held,
+    /// No lock to take as it is: the reason.
+    Refused(&'static str),
+}
+
+/// Take `dir`'s turn lock without creating or following anything, and check it is still
+/// the file at its path.
+fn take_turn_lock(dir: &Path) -> Lock {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = dir.join(TURN_LOCK);
+    let f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Lock::Refused("no turn lock"),
+        Err(_) => return Lock::Refused("its turn lock is a symlink or unreadable"),
+    };
+    let Ok(held) = f.metadata() else {
+        return Lock::Refused("its turn lock is unreadable");
+    };
+    if !held.is_file() {
+        return Lock::Refused("its turn lock is not a file");
+    }
+    // SAFETY: flock(2) on our own open descriptor.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return if std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
+            Lock::Held
+        } else {
+            Lock::Refused("its turn lock cannot be taken")
+        };
+    }
+    let lock = TurnLock(f);
+    // The file locked is the one at the path now: not swapped since it was opened.
+    match std::fs::symlink_metadata(&path) {
+        Ok(now) if now.is_file() && (now.dev(), now.ino()) == (held.dev(), held.ino()) => {
+            Lock::Taken(lock)
+        }
+        _ => Lock::Refused("its turn lock was replaced"),
+    }
+}
+
+/// Why the task directory `dir` is not one the pass may act on, as it is now: its seat
+/// directory and itself real directories two levels below `root` (canonical path too),
+/// its `task.json` a regular file naming it. `Ok` gives the task file.
+fn owned(layout: &Layout, root_c: &Path, dir: &Path) -> Result<TaskFile, &'static str> {
+    let root = layout.root();
+    let Some(seat) = dir.parent().filter(|s| s.parent() == Some(root)) else {
+        return Err("not a task directory under work_root");
+    };
+    if !real_dir(seat) || !real_dir(dir) {
+        return Err("a symlink or not a directory");
+    }
+    let (Some(s), Some(t)) = (seat.file_name(), dir.file_name()) else {
+        return Err("not a task directory under work_root");
+    };
+    if dir.canonicalize().ok() != Some(root_c.join(s).join(t)) {
+        return Err("not confined to work_root");
+    }
+    if !real_file(&dir.join("task.json")) {
+        return Err("unowned: no readable task.json");
+    }
+    let Ok(f) = hgl_ai_tree::read_task(dir) else {
+        return Err("unowned: no readable task.json");
+    };
+    if !layout
+        .task_dir(&f.seat, &f.task(), f.review)
+        .is_ok_and(|d| d == *dir)
+    {
+        return Err("unowned: task.json names another directory");
+    }
+    Ok(f)
+}
+
 fn reclaim_with(
     layout: &Layout,
     trees: &[(PathBuf, Option<TaskFile>)],
@@ -161,56 +263,54 @@ fn reclaim_with(
         path: rel(root, path),
         reason: reason.to_string(),
     };
-    for (dir, file) in trees {
-        // Rule 7: only a task directory its own readable `task.json` names.
-        let Some(f) = file else {
-            report
-                .lines
-                .push(skip(dir, "unowned: no readable task.json"));
-            continue;
-        };
-        let named = layout
-            .task_dir(&f.seat, &f.task(), f.review)
-            .is_ok_and(|d| d == *dir);
-        if !named {
-            report
-                .lines
-                .push(skip(dir, "unowned: task.json names another directory"));
+    let Ok(root_c) = root.canonicalize() else {
+        return report;
+    };
+    for (dir, _) in trees {
+        // Rules 7 and 8, as the directory is before the lock: nothing is taken or opened
+        // for one that does not qualify.
+        if let Err(why) = owned(layout, &root_c, dir) {
+            report.lines.push(skip(dir, why));
             continue;
         }
-        // Rule 8: the build directory, real and confined.
         let build = dir.join(BUILD_DIR);
-        match std::fs::symlink_metadata(&build) {
-            Err(_) => continue,
-            Ok(m) if m.file_type().is_symlink() => {
-                report.lines.push(skip(&build, "a symlink, not followed"));
-                continue;
-            }
-            Ok(m) if !m.is_dir() => {
-                report.lines.push(skip(&build, "not a directory"));
-                continue;
-            }
-            Ok(_) => {}
+        if std::fs::symlink_metadata(&build).is_err() {
+            continue;
         }
-        let confined = match (build.canonicalize(), dir.canonicalize()) {
-            (Ok(b), Ok(d)) => b.starts_with(&d) && b != d && !b.starts_with(d.join("src")),
-            _ => false,
+        before_lock(dir);
+        // Rule 7: the turn lock first, as it is (review 6123735075).
+        let _lock = match take_turn_lock(dir) {
+            Lock::Taken(l) => l,
+            Lock::Held => {
+                report.lines.push(skip(&build, "in use by a turn"));
+                continue;
+            }
+            Lock::Refused(why) => {
+                report.lines.push(skip(dir, why));
+                continue;
+            }
         };
-        if !confined {
+        // Everything again under the lock: anything changed or uncertain is no action.
+        let f = match owned(layout, &root_c, dir) {
+            Ok(f) => f,
+            Err(why) => {
+                report.lines.push(skip(dir, why));
+                continue;
+            }
+        };
+        if !real_dir(&build) {
+            report
+                .lines
+                .push(skip(&build, "a symlink or not a directory"));
+            continue;
+        }
+        let dir_c = root_c.join(dir.strip_prefix(root).unwrap_or(dir));
+        if build.canonicalize().ok() != Some(dir_c.join(BUILD_DIR)) {
             report
                 .lines
                 .push(skip(&build, "not confined to its task directory"));
             continue;
         }
-        before_lock(dir);
-        // Rule 7: judged and removed under the turn lock, taken first.
-        let guard = match FileLock::try_exclusive(&dir.join(TURN_LOCK)) {
-            Ok(Some(g)) => g,
-            _ => {
-                report.lines.push(skip(&build, "in use by a turn"));
-                continue;
-            }
-        };
         let bytes = hgl_ai_tree::dir_size(&build);
         if bytes <= budget {
             continue;
@@ -234,7 +334,6 @@ fn reclaim_with(
                 .push(skip(&build, &format!("removal failed: {}", e.kind())));
             continue;
         }
-        drop(guard);
         report.lines.push(Line::Remove {
             task: format!(
                 "{}#{}{}",
@@ -253,6 +352,7 @@ fn reclaim_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lock::FileLock;
 
     const OLD: Duration = Duration::from_secs(3 * 86_400 + 3600);
 
@@ -312,6 +412,8 @@ mod tests {
         std::fs::write(dir.join("log/turn-1.out"), "x").unwrap();
         std::fs::write(dir.join("src/lib.rs"), "fn edited() {}").unwrap();
         std::fs::write(dir.join("task.json"), serde_json::to_vec(&f).unwrap()).unwrap();
+        // A turn made it: its lock is there.
+        std::fs::write(dir.join(TURN_LOCK), "").unwrap();
         age_all(&dir, age);
         (dir, Some(f))
     }
@@ -343,7 +445,13 @@ mod tests {
         trees.push((orphan.clone(), None));
         // A task.json naming another directory.
         let (moved, _) = tree(&l, "w3", 6, OLD);
-        trees.push((moved.clone(), Some(task_file("w3", 7))));
+        std::fs::write(
+            moved.join("task.json"),
+            serde_json::to_vec(&task_file("w3", 7)).unwrap(),
+        )
+        .unwrap();
+        set_age(&moved.join("task.json"), OLD);
+        trees.push((moved.clone(), None));
         let dry = reclaim(&l, &trees, 3000, Reclaim::DryRun, now);
         let text = dry.render();
         assert_eq!(
@@ -414,7 +522,7 @@ mod tests {
             on.lines,
             [Line::Skip {
                 path: "w1/demo-1/build".into(),
-                reason: "a symlink, not followed".into()
+                reason: "a symlink or not a directory".into()
             }]
         );
         assert!(elsewhere.join("f").exists());
@@ -456,5 +564,151 @@ mod tests {
         });
         assert_eq!(on.removed().len(), 0, "{}", on.render());
         assert!(dir.join("build").exists());
+    }
+
+    /// A task directory outside `work_root`, with a build to lose and a lock and a task file
+    /// that would let it through: `<outside>/demo-1`.
+    fn outside_tree(d: &Path, seat: &str) -> PathBuf {
+        let l = Layout::new(d.join("elsewhere").display().to_string()).unwrap();
+        let (dir, _) = tree(&l, seat, 1, OLD);
+        dir
+    }
+
+    fn untouched(dir: &Path) {
+        assert!(dir.join("build/debug/blob").exists(), "{}", dir.display());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+            "fn edited() {}"
+        );
+    }
+
+    /// Review 6123735075 (P1, probe 1): a task directory, or its seat directory, that is a
+    /// symlink out of `work_root` is refused in both modes; nothing is created or removed
+    /// out there.
+    #[test]
+    fn a_symlinked_task_or_seat_directory_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("work");
+        let l = Layout::new(root.display().to_string()).unwrap();
+        // `<work_root>/w1/demo-1 -> <outside>/w1/demo-1`.
+        let outside = outside_tree(d.path(), "w1");
+        std::fs::remove_file(outside.join(TURN_LOCK)).unwrap();
+        std::fs::create_dir_all(root.join("w1")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("w1/demo-1")).unwrap();
+        // `<work_root>/w2 -> <outside>/w2`.
+        let outside_seat = outside_tree(d.path(), "w2");
+        std::os::unix::fs::symlink(outside_seat.parent().unwrap(), root.join("w2")).unwrap();
+        let trees = [
+            (root.join("w1/demo-1"), None),
+            (root.join("w2/demo-1"), None),
+        ];
+        for mode in [Reclaim::DryRun, Reclaim::On] {
+            let r = reclaim(&l, &trees, 0, mode, SystemTime::now());
+            assert_eq!(r.removed().len(), 0, "{}", r.render());
+            assert!(
+                r.render()
+                    .contains("skip w1/demo-1 a symlink or not a directory\n"),
+                "{}",
+                r.render()
+            );
+            assert!(
+                r.render()
+                    .contains("skip w2/demo-1 a symlink or not a directory\n"),
+                "{}",
+                r.render()
+            );
+        }
+        untouched(&outside);
+        untouched(&outside_seat);
+        assert!(
+            !outside.join(TURN_LOCK).exists(),
+            "no lock created out there"
+        );
+    }
+
+    /// Review 6123735075 (P1, probe 2): a `turn.lock` that is a symlink is neither followed
+    /// nor written; a missing one is not created.
+    #[test]
+    fn the_turn_lock_is_never_created_followed_or_written() {
+        let d = tempfile::tempdir().unwrap();
+        let l = layout(&d);
+        let (dir, f) = tree(&l, "w1", 1, OLD);
+        std::fs::remove_file(dir.join(TURN_LOCK)).unwrap();
+        std::os::unix::fs::symlink(dir.join("src/lib.rs"), dir.join(TURN_LOCK)).unwrap();
+        let trees = [(dir.clone(), f)];
+        for mode in [Reclaim::DryRun, Reclaim::On] {
+            let r = reclaim(&l, &trees, 0, mode, SystemTime::now());
+            assert!(
+                r.render()
+                    .contains("skip w1/demo-1 its turn lock is a symlink or unreadable\n"),
+                "{}",
+                r.render()
+            );
+        }
+        untouched(&dir);
+        std::fs::remove_file(dir.join(TURN_LOCK)).unwrap();
+        let r = reclaim(&l, &trees, 0, Reclaim::DryRun, SystemTime::now());
+        assert!(
+            r.render().contains("skip w1/demo-1 no turn lock\n"),
+            "{}",
+            r.render()
+        );
+        assert!(!dir.join(TURN_LOCK).exists(), "not created");
+        // A task directory gone just before the lock stays gone.
+        std::fs::write(dir.join(TURN_LOCK), "").unwrap();
+        let r = reclaim_with(&l, &trees, 0, Reclaim::DryRun, SystemTime::now(), |task| {
+            std::fs::remove_dir_all(task).unwrap();
+        });
+        assert_eq!(r.removed().len(), 0);
+        assert!(!dir.exists(), "not made again");
+    }
+
+    /// Review 6123735075 (P1, probe 3): what changes between the first look and the lock is
+    /// seen under the lock: a `task.json` taken away, the task directory or its build
+    /// swapped for a symlink. No action, in either mode.
+    #[test]
+    fn everything_is_checked_again_under_the_lock() {
+        type Swap = fn(&Path, &Path);
+        let swaps: [(&str, Swap); 3] = [
+            ("unowned: no readable task.json", |task, _| {
+                std::fs::rename(task.join("task.json"), task.join("task.removing.json")).unwrap();
+            }),
+            ("a symlink or not a directory", |task, outside| {
+                std::fs::rename(task, task.with_extension("moved")).unwrap();
+                std::os::unix::fs::symlink(outside, task).unwrap();
+            }),
+            ("a symlink or not a directory", |task, outside| {
+                std::fs::rename(task.join(BUILD_DIR), task.join("build.moved")).unwrap();
+                std::os::unix::fs::symlink(outside.join(BUILD_DIR), task.join(BUILD_DIR)).unwrap();
+            }),
+        ];
+        for (i, (why, swap)) in swaps.into_iter().enumerate() {
+            for mode in [Reclaim::DryRun, Reclaim::On] {
+                let d = tempfile::tempdir().unwrap();
+                let l = layout(&d);
+                let (dir, f) = tree(&l, "w1", 1, OLD);
+                let outside = outside_tree(&d.path().join("x"), "w1");
+                let r = reclaim_with(
+                    &l,
+                    &[(dir.clone(), f)],
+                    0,
+                    mode,
+                    SystemTime::now(),
+                    |task| swap(task, &outside),
+                );
+                assert_eq!(r.removed().len(), 0, "swap {i} {mode:?}: {}", r.render());
+                assert!(r.render().contains(why), "swap {i}: {}", r.render());
+                untouched(&outside);
+                let kept = if i == 1 {
+                    dir.with_extension("moved")
+                } else {
+                    dir.clone()
+                };
+                assert!(
+                    kept.join("build/debug/blob").exists() || kept.join("build.moved").exists(),
+                    "swap {i} {mode:?}"
+                );
+            }
+        }
     }
 }
