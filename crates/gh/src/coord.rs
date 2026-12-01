@@ -92,6 +92,8 @@ async fn read_batch(gh: &impl Gh, s: &Settings) -> Result<Value> {
                 .and_then(|prs| prs["nodes"].as_array_mut())
                 .ok_or_else(|| Error::Invalid("missing open PR list".into()))?;
             nodes.extend_from_slice(next);
+            batch["data"][format!("r{i}")]["pullRequests"]["pageInfo"] =
+                page["data"]["r0"]["pullRequests"]["pageInfo"].clone();
             batch["data"]["rateLimit"] = page["data"]["rateLimit"].clone();
         }
     }
@@ -685,6 +687,29 @@ mod tests {
             .on("query Backlog", &fixture("backlog-batch.json"))
             .on("query Intake", &empty_intake(3).to_string())
             .on("graphql", prs)
+    }
+
+    #[tokio::test]
+    async fn batched_train_pages_keep_the_final_cursor_and_all_nodes() {
+        use serde_json::json;
+        let mut s = three();
+        s.gates.entry("alpha".into()).or_default().train = true;
+        let page = |number, more, cursor| {
+            json!({"data":{"rateLimit":{"remaining":1000},"r0":{
+                "pullRequests":{"nodes":[{"number":number}], "pageInfo":{"hasNextPage":more,"endCursor":cursor}}
+            }}})
+        };
+        let gh = FakeGh::default()
+            .on("endCursor=second", &page(2, false, "end").to_string())
+            .on("api graphql", &page(1, true, "second").to_string());
+        let batch = read_batch(&gh, &s).await.unwrap();
+        let prs = &batch["data"]["r0"]["pullRequests"];
+        assert_eq!(prs["nodes"], json!([{"number":1},{"number":2}]));
+        assert_eq!(
+            prs["pageInfo"],
+            json!({"hasNextPage":false,"endCursor":"end"})
+        );
+        assert_eq!(gh.calls().len(), 2);
     }
 
     #[tokio::test]

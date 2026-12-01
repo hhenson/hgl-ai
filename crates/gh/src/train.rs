@@ -210,6 +210,26 @@ pub struct StandingReady {
     pub ready_at: String,
 }
 
+enum HistoryWait {
+    Legacy(String),
+    Unlanded(String),
+    Unverified,
+}
+
+impl HistoryWait {
+    fn message(&self) -> String {
+        match self {
+            Self::Legacy(sha) => {
+                format!("readmission requires safe history from original head {sha} or main")
+            }
+            Self::Unlanded(sha) => format!(
+                "waiting for predecessor {sha} to land, or a new Ready on a head without it"
+            ),
+            Self::Unverified => "waiting for readmission history to be verified".into(),
+        }
+    }
+}
+
 impl Left {
     pub(crate) fn display_reason(&self) -> String {
         hgl_ai_proto::redact::single_line(&self.why, 100)
@@ -219,6 +239,44 @@ impl Left {
         let Some(ready) = ready else { return true };
         self.infrastructure.is_none()
             && crate::table::parse_time(&self.at).is_none_or(|at| ready <= at)
+    }
+
+    fn has_history(&self) -> bool {
+        self.restore_head.is_some()
+            || self.contaminated_head.is_some()
+            || !self.contaminated_ahead.is_empty()
+    }
+
+    async fn history_wait(
+        &self,
+        url: &str,
+        head: &str,
+        main: Option<&str>,
+        token: Option<&str>,
+    ) -> Option<HistoryWait> {
+        if !self.has_history() {
+            return None;
+        }
+        let Some(main) = main else {
+            return Some(HistoryWait::Unverified);
+        };
+        match history::readmission_block(
+            url,
+            head,
+            main,
+            std::slice::from_ref(self),
+            self.pr,
+            token,
+        )
+        .await
+        {
+            Ok(None) => None,
+            Ok(Some(sha)) if self.restore_head.as_ref() == Some(&sha) => {
+                Some(HistoryWait::Legacy(sha))
+            }
+            Ok(Some(sha)) => Some(HistoryWait::Unlanded(sha)),
+            Err(_) => Some(HistoryWait::Unverified),
+        }
     }
 
     fn from_car(car: &Car, why: &str, at: String) -> Self {
@@ -1710,9 +1768,9 @@ pub async fn adopt_author<G: crate::exec::Gh>(
     }
     // The batch orders authenticated GitHub comments and clears Ready on the
     // sendback. Its mark is for this exact new head, on GitHub's clock.
-    if info.ready_at.is_none() {
+    let Some(ready_at) = &info.ready_at else {
         return Ok(false);
-    }
+    };
     let pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
     if pr.state != "open" || pr.draft || pr.merged || pr.head != info.row.head {
         return Err(Error::Invalid(
@@ -1740,6 +1798,7 @@ pub async fn adopt_author<G: crate::exec::Gh>(
     }
     let saved = &mut snapshot.train.cars[index];
     saved.head = pr.head;
+    saved.ready_at.clone_from(ready_at);
     saved.ahead = Some(ahead.to_string());
     saved.merge = Some(MergeKind::Author);
     saved.asked = None;
@@ -3193,6 +3252,15 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
 
 /// Ready evidence comes from the authenticated batch comments, or the exact head of
 /// a car that already entered and then suffered an infrastructure departure.
+fn standing_ready<'a>(info: &crate::table::PrInfo, left: &'a [Left]) -> Option<&'a StandingReady> {
+    left.iter()
+        .rev()
+        .find(|l| l.pr == info.row.number)?
+        .infrastructure
+        .as_ref()
+        .filter(|saved| saved.head == info.row.head)
+}
+
 fn ready_candidate(
     info: &crate::table::PrInfo,
     left: &[Left],
@@ -3200,7 +3268,7 @@ fn ready_candidate(
     use crate::bot::NoteState;
     let note = info
         .note
-        .filter(|n| matches!(n, NoteState::Ready | NoteState::Approved))?;
+        .filter(|s| matches!(s, NoteState::Ready | NoteState::Approved))?;
     if info.row.draft {
         return None;
     }
@@ -3209,18 +3277,14 @@ fn ready_candidate(
         .as_deref()
         .and_then(crate::table::parse_time)
         .or_else(|| {
-            let saved = left
-                .iter()
-                .find(|l| l.pr == info.row.number)?
-                .infrastructure
-                .as_ref()?;
-            let ready = crate::table::parse_time(&saved.ready_at)?;
-            (saved.head == info.row.head
-                && info.ready_cleared.as_deref().is_none_or(|clear| {
-                    crate::table::parse_time(clear)
-                        .is_some_and(|at| at < ready || (at == ready && note == NoteState::Ready))
-                }))
-            .then_some(ready)
+            let saved = standing_ready(info, left)?;
+            let at = crate::table::parse_time(&saved.ready_at)?;
+            (info
+                .carried_ready_at
+                .as_deref()
+                .and_then(crate::table::parse_time)
+                == Some(at))
+            .then_some(at)
         })?;
     Some(crate::candidates::Candidate {
         repo: info.row.repo.clone(),
@@ -3246,36 +3310,99 @@ pub(crate) fn ready_order(
     ready
 }
 
+pub(crate) fn missing_carried_ready(info: &crate::table::PrInfo, left: &[Left]) -> bool {
+    !info.row.draft
+        && info.comment_gap
+        && standing_ready(info, left).is_some()
+        && !matches!(
+            info.note,
+            Some(
+                crate::bot::NoteState::Blocked
+                    | crate::bot::NoteState::Sendback
+                    | crate::bot::NoteState::Landed
+            )
+        )
+        && ready_candidate(info, left).is_none()
+}
+
+/// Only an exact infrastructure departure with an unread comment window can
+/// need an extra GitHub read. The console renders the pending check from its batch.
+async fn complete_departed_ready(
+    gh: &impl crate::exec::Gh,
+    settings: &crate::Settings,
+    repo: &str,
+    infos: &mut [crate::table::PrInfo],
+    left: &[Left],
+) -> Result<()> {
+    use crate::bot;
+    for info in infos
+        .iter_mut()
+        .filter(|i| i.row.repo == repo && missing_carried_ready(i, left))
+    {
+        let raw = crate::exec::get_list(
+            gh,
+            &format!(
+                "repos/{}/issues/{}/comments?per_page=100",
+                settings.full(repo),
+                info.row.number
+            ),
+        )
+        .await?;
+        let comments = raw.iter().map(bot::Comment::from_rest).collect::<Vec<_>>();
+        let notes = bot::by_note_authors(&comments, &settings.note_authors);
+        info.note = bot::note_state(&notes);
+        info.ready_at = bot::ready_mark(&notes, &info.row.head).at;
+        info.carried_ready_at = bot::carried_ready_at(&notes, &info.row.head).map(str::to_owned);
+        info.comment_gap = false;
+    }
+    Ok(())
+}
+
 async fn ready_candidates<G: crate::exec::Gh>(
     gh: &G,
     settings: &crate::Settings,
     repo: &str,
     left: &[Left],
 ) -> Result<(Vec<crate::table::PrInfo>, Vec<crate::candidates::Candidate>)> {
+    let mut infos = open_prs(gh, settings, repo).await?;
+    complete_departed_ready(gh, settings, repo, &mut infos, left).await?;
+    let ready = ready_order(&infos, repo, left);
+    Ok((infos, ready))
+}
+
+async fn open_prs(
+    gh: &impl crate::exec::Gh,
+    settings: &crate::Settings,
+    repo: &str,
+) -> Result<Vec<crate::table::PrInfo>> {
     let (infos, _, unavailable) = crate::coord::round(gh, settings).await?;
     if unavailable.iter().any(|r| r == repo) {
         return Err(Error::Invalid(
             "repository unavailable in coordinator batch".into(),
         ));
     }
-    let ready = ready_order(&infos, repo, left);
-    Ok((infos, ready))
+    Ok(infos)
 }
 
 /// Notify the current implementor once per departure. The same pass also covers
 /// departures made by a manual train run or by an older coordinator.
+#[allow(clippy::too_many_arguments)]
 async fn notify_departed(
+    gh: &impl crate::exec::Gh,
+    url: &str,
     bus: &Bus,
     settings: &crate::Settings,
     repo: &str,
     lock: &LandLock,
     left: &[Left],
     infos: &[crate::table::PrInfo],
+    ready: &[crate::candidates::Candidate],
 ) -> Result<()> {
     if left.is_empty() {
         return Ok(());
     }
     let trees = bus.trees().await?;
+    let mut main = None;
     for departure in left {
         let Some(info) = infos
             .iter()
@@ -3283,8 +3410,12 @@ async fn notify_departed(
         else {
             continue;
         };
-        let at = ready_candidate(info, left).map(|c| c.ready_at);
-        if !departure.needs_ready(at) {
+        let at = ready
+            .iter()
+            .find(|c| c.number == departure.pr)
+            .map(|c| c.ready_at);
+        let needs_ready = departure.needs_ready(at);
+        if !needs_ready && !departure.has_history() {
             continue;
         }
         let issue = crate::state::pr_task(&trees, repo, &info.branch, departure.pr);
@@ -3302,12 +3433,26 @@ async fn notify_departed(
         {
             continue;
         }
+        let action = if needs_ready {
+            "Send a new Ready after resolving the block.".into()
+        } else {
+            if main.is_none() {
+                main = Some(crate::gate::main_head(gh, settings, repo).await?);
+            }
+            let Some(wait @ (HistoryWait::Unlanded(_) | HistoryWait::Legacy(_))) = departure
+                .history_wait(url, &info.row.head, main.as_deref(), gh.git_read_token())
+                .await
+            else {
+                continue;
+            };
+            wait.message()
+        };
         let mut note = hgl_ai_proto::Note::new(
             settings.coord_seat.clone(),
             author.seat.clone(),
             hgl_ai_proto::Kind::Note,
             format!(
-                "[coord] Train: {repo}#{} left ({}). Send a new Ready after resolving the block.",
+                "[coord] Train: {repo}#{} left ({}). {action}",
                 departure.pr,
                 departure.display_reason()
             ),
@@ -3743,7 +3888,8 @@ async fn step_pass<G: crate::exec::Gh>(
         let mut snapshot = read(bus, repo).await?;
         snapshot.coordinator = coordinator;
         if snapshot.train.pending.is_some() {
-            return step_existing(
+            let before = snapshot.train.left.len();
+            let pass = step_existing(
                 gh,
                 settings,
                 bus,
@@ -3755,7 +3901,13 @@ async fn step_pass<G: crate::exec::Gh>(
                 url,
                 false,
             )
-            .await;
+            .await?;
+            if coordinator && snapshot.train.left.len() > before {
+                let left = &snapshot.train.left[before..];
+                let (infos, ready) = ready_candidates(gh, settings, repo, left).await?;
+                notify_departed(gh, url, bus, settings, repo, &lock, left, &infos, &ready).await?;
+            }
+            return Ok(pass);
         }
         // Resume even when the PR is closed or no longer has a Ready in the batch.
         if let Some(car) = snapshot.train.cars.first()
@@ -3777,14 +3929,8 @@ async fn step_pass<G: crate::exec::Gh>(
                 Front::new(repo, car, main, snapshot.revision).pass(false, "resume front landing")
             );
         }
-        let (infos, mut ready) = ready_candidates(gh, settings, repo, &snapshot.train.left).await?;
-        if coordinator {
-            notify_departed(bus, settings, repo, &lock, &snapshot.train.left, &infos).await?;
-        }
-        prioritize(
-            &mut ready,
-            &prune_order(gh, settings, bus, repo, &lock).await?,
-        );
+        let mut infos = open_prs(gh, settings, repo).await?;
+        let order = prune_order(gh, settings, bus, repo, &lock).await?;
         let revision = snapshot.revision;
         let mut pass = step_existing(
             gh,
@@ -3799,9 +3945,30 @@ async fn step_pass<G: crate::exec::Gh>(
             false,
         )
         .await?;
-        if snapshot.revision != revision || pass.front.is_some() {
+        let settled = snapshot.revision != revision || pass.front.is_some();
+        if settled && (!coordinator || snapshot.train.left.is_empty()) {
             return Ok(pass);
         }
+        complete_departed_ready(gh, settings, repo, &mut infos, &snapshot.train.left).await?;
+        let mut ready = ready_order(&infos, repo, &snapshot.train.left);
+        if coordinator {
+            notify_departed(
+                gh,
+                url,
+                bus,
+                settings,
+                repo,
+                &lock,
+                &snapshot.train.left,
+                &infos,
+                &ready,
+            )
+            .await?;
+        }
+        if settled {
+            return Ok(pass);
+        }
+        prioritize(&mut ready, &order);
         let added = admit(
             gh,
             settings,
@@ -3931,49 +4098,36 @@ pub async fn status<G: crate::exec::Gh>(
     } else {
         ready_candidates(gh, settings, repo, &snapshot.train.left).await?
     };
+    let mut main = None;
+    let url = settings.clone_url_for(repo);
     for left in &snapshot.train.left {
-        if !open
+        let Some(info) = open
             .iter()
-            .any(|i| i.row.repo == repo && i.row.number == left.pr)
-        {
+            .find(|i| i.row.repo == repo && i.row.number == left.pr)
+        else {
             continue;
-        }
+        };
         let at = ready
             .iter()
             .find(|c| c.number == left.pr)
             .map(|c| c.ready_at);
-        let action = if left.needs_ready(at) {
-            "waiting for a newer Ready"
-        } else {
-            "waiting for admission"
+        if left.has_history() && main.is_none() {
+            main = Some(crate::gate::main_head(gh, settings, repo).await?);
+        }
+        let wait = left
+            .history_wait(&url, &info.row.head, main.as_deref(), gh.git_read_token())
+            .await;
+        let action = match (left.needs_ready(at), wait) {
+            (true, Some(w)) => format!("waiting for a newer Ready; {}", w.message()),
+            (false, Some(w)) => w.message(),
+            (true, None) => "waiting for a newer Ready".into(),
+            (false, None) => "waiting for admission".into(),
         };
         lines.push(format!(
             "#{}: {action} ({})",
             left.pr,
             left.display_reason()
         ));
-        if let Some(head) = &left.restore_head {
-            hgl_ai_proto::check_head(head)
-                .map_err(|_| Error::Invalid("invalid stored train head".into()))?;
-            lines.push(format!(
-                "#{}: readmission requires safe history (original head {})",
-                left.pr, head
-            ));
-        }
-        if let Some(head) = &left.contaminated_head {
-            hgl_ai_proto::check_head(head)
-                .map_err(|_| Error::Invalid("invalid stored train head".into()))?;
-            let barriers = if left.contaminated_ahead.is_empty() {
-                vec![head.as_str()]
-            } else {
-                left.contaminated_ahead.iter().map(String::as_str).collect()
-            };
-            for barrier in barriers {
-                hgl_ai_proto::check_head(barrier)
-                    .map_err(|_| Error::Invalid("invalid stored train head".into()))?;
-                lines.push(format!("#{}: readmission requires safe history; barrier {}; contact controller if blocked", left.pr, barrier));
-            }
-        }
     }
     let opts = crate::land::LandOpts {
         gate: crate::gate::Opts {
@@ -4435,9 +4589,10 @@ mod tests {
         assert!(ready_after_departure(&left, &candidate));
     }
 
-    #[test]
-    fn infrastructure_ready_is_bound_to_its_head_and_can_be_cleared() {
-        use crate::bot::NoteState;
+    #[tokio::test]
+    async fn infrastructure_ready_survives_approval_at_own_and_an_unread_batch_gap() {
+        use crate::{bot::NoteState, exec::fake::FakeGh};
+        use serde_json::json;
         let settings = crate::testutil::settings();
         let (mut infos, _, _) = crate::table::parse_batch(
             &crate::testutil::json("coord-batch.json"),
@@ -4449,21 +4604,64 @@ mod tests {
         )
         .unwrap();
         let info = infos.iter_mut().find(|i| i.row.number == 11).unwrap();
-        let at = info.ready_at.take().unwrap();
-        info.ready_cleared = Some(at.clone());
-        let left: Vec<Left> = serde_json::from_value(serde_json::json!([{
-            "pr":11, "why":"local build did not run", "at":"20261201T000000Z",
-            "infrastructure":{"head":info.row.head, "ready_at":at}
+        let own = info.row.head.clone();
+        let t1 = info.ready_at.take().unwrap();
+        info.row.head = "a".repeat(40);
+        let t2 = "2026-12-01T00:00:00Z";
+        info.ready_cleared = Some(t2.into());
+        info.carried_ready_at = None;
+        info.comment_gap = true;
+        info.note = Some(NoteState::Approved);
+        let left = serde_json::from_value::<Vec<Left>>(json!([{
+            "pr":11, "why":"local build did not run", "at":"20261201T010000Z",
+            "infrastructure":{"head":info.row.head, "ready_at":t1}
         }]))
         .unwrap();
-        assert!(ready_candidate(info, &left).is_some());
-        info.note = Some(NoteState::Sendback);
-        assert!(ready_candidate(info, &left).is_none());
-        info.note = Some(NoteState::Approved);
-        info.ready_cleared = Some("20261201T010000Z".into());
-        assert!(ready_candidate(info, &left).is_none());
-        info.ready_cleared = None;
-        info.row.head = "a".repeat(40);
+        let comment = |user: &str, body: String, at: &str| json!({"user":{"login":user}, "body":body, "created_at":at});
+        let ready = comment("octo", format!("[codex] Ready: alpha#11 at {own}"), &t1);
+        let approved = comment("octo", format!("[claude] Approved at {own}"), t2);
+        let sent_back = |user| {
+            comment(
+                user,
+                "[claude] Sent back: fix it".into(),
+                "2026-11-30T00:00:00Z",
+            )
+        };
+        for (comments, stands) in [
+            (json!([ready, approved]), true),
+            (json!([ready, sent_back("octo"), approved]), false),
+            (
+                json!([
+                    ready,
+                    comment("octo", "[codex] Approved at deadbeef".into(), t2)
+                ]),
+                false,
+            ),
+            (
+                json!([
+                    ready,
+                    comment("octo", "[codex] Ready at deadbeef".into(), t2)
+                ]),
+                false,
+            ),
+            (json!([ready, sent_back("stranger"), approved]), true),
+            (json!([approved]), false),
+        ] {
+            let gh = FakeGh::default().on("issues/11/comments?", &comments.to_string());
+            let mut incomplete = info.clone();
+            complete_departed_ready(
+                &gh,
+                &settings,
+                "alpha",
+                std::slice::from_mut(&mut incomplete),
+                &left,
+            )
+            .await
+            .unwrap();
+            assert_eq!(ready_candidate(&incomplete, &left).is_some(), stands);
+        }
+        info.row.head = "b".repeat(40);
+        assert!(!missing_carried_ready(info, &left));
         assert!(ready_candidate(info, &left).is_none());
     }
 

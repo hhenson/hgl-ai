@@ -636,11 +636,8 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
         let since_ready =
             ready_at.or_else(|| car.and_then(|(_, c)| table::parse_time(&c.ready_at)));
         let ready = ready_at.is_some();
-        let left = train
-            .left
-            .iter()
-            .rev()
-            .find(|l| l.pr == pr)
+        let departure = train.left.iter().rev().find(|l| l.pr == pr);
+        let left = departure
             .filter(|l| l.needs_ready(ready_at))
             .map(|l| clean(&l.why, 80));
         // The gate asks no build of a change in skipped paths only.
@@ -674,6 +671,48 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
             },
             builds: &builds,
         });
+        // The pipeline is a batch projection. The train verifies ancestry and
+        // any unread Ready comments before admission; show outstanding evidence.
+        let (state, why) = if let Some(left) = departure.filter(|_| car.is_none()) {
+            let barrier = left
+                .contaminated_ahead
+                .iter()
+                .find(|sha| read.main.as_ref() != Some(sha))
+                .or_else(|| {
+                    left.contaminated_head.as_ref().filter(|sha| {
+                        left.contaminated_ahead.is_empty() && read.main.as_ref() != Some(sha)
+                    })
+                });
+            if let Some(sha) = barrier {
+                (
+                    "checking readmission history",
+                    Some(clean(
+                        &format!(
+                            "{}; verify {sha} is on main or absent from the candidate head",
+                            left.display_reason()
+                        ),
+                        REASON_BYTES,
+                    )),
+                )
+            } else if let Some(original) = &left.restore_head {
+                (
+                    "checking readmission history",
+                    Some(clean(
+                        &format!(
+                            "{}; verify safe history from original head {original} or main",
+                            left.display_reason()
+                        ),
+                        REASON_BYTES,
+                    )),
+                )
+            } else if info.is_some_and(|i| crate::train::missing_carried_ready(i, &train.left)) {
+                ("checking standing Ready", Some(left.display_reason()))
+            } else {
+                (state, why)
+            }
+        } else {
+            (state, why)
+        };
         let since = round
             .before
             .get(&(repo.to_string(), pr))

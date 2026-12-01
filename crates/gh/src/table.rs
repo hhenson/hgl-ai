@@ -215,6 +215,9 @@ pub struct PrInfo {
     pub ready_at: Option<String>,
     /// `created_at` of the latest note comment that cleared Ready at this head.
     pub ready_cleared: Option<String>,
+    /// A Ready in the observed window whose later approvals name its source or the built head.
+    pub(crate) carried_ready_at: Option<String>,
+    pub(crate) comment_gap: bool,
     pub url: String,
     pub review_url: Option<String>,
 }
@@ -394,6 +397,7 @@ fn pr_info(
     };
     // Only the fleet's own comments change a note state (anyone can comment).
     let notes = by_note_authors(read_notes, note_authors);
+    let carried_ready_at = crate::bot::carried_ready_at(&notes, &head).map(str::to_owned);
     let mark = ready_mark_across(&notes, &head, gap.as_deref());
     let rollup = nodes(p, &["commits"])
         .first()
@@ -445,6 +449,8 @@ fn pr_info(
         note: note_state(&notes),
         ready_at: mark.at,
         ready_cleared: mark.cleared,
+        carried_ready_at,
+        comment_gap: gap.is_some(),
         url: p
             .get("url")
             .and_then(Value::as_str)
