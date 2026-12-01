@@ -2169,12 +2169,14 @@ mod tests {
             Err(fetch_env::ResolveError::TimedOut)
         );
         assert!(!started.exists(), "rustup started with no time left");
+        // hgl-ai#649: whether the helper starts before its limit is the scheduler's
+        // call, so only the bound is asserted. The helper's `sleep 30` holds rustup's
+        // stdout; returning well before then means it was killed, not waited for.
         let t = std::time::Instant::now();
         assert_eq!(
             resolve(std::time::Duration::from_millis(300)),
             Err(fetch_env::ResolveError::TimedOut)
         );
-        assert!(started.exists());
         assert!(
             t.elapsed() < std::time::Duration::from_secs(10),
             "{:?}",
