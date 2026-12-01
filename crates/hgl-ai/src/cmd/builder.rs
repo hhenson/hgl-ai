@@ -74,15 +74,13 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::Run {
             require_seatbelt: true
         }
-    ) {
-        if hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::BuilderStep)?
-            == Some(hgl_ai_seatbelt::probe::NodeCanary::NotFound)
-        {
-            tracing::warn!(
-                "Seatbelt: {}; steps that need node will not run",
-                hgl_ai_seatbelt::probe::NodeCanary::NotFound.line()
-            );
-        }
+    ) && hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::BuilderStep)?
+        == Some(hgl_ai_seatbelt::probe::NodeCanary::NotFound)
+    {
+        tracing::warn!(
+            "Seatbelt: {}; steps that need node will not run",
+            hgl_ai_seatbelt::probe::NodeCanary::NotFound.line()
+        );
     }
     let cfg = ctx.load_config()?;
     // The builder's own hub user, where it has one: it alone writes the verdicts.
