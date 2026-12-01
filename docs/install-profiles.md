@@ -458,7 +458,10 @@ downloads are also checked against the lockfile's checksums. A corrupt
 archive is removed only when it is a regular file in a real registry
 directory of the fetch cache. Lockfile names and versions are validated
 before they become paths. npm runs on a staged copy of the checkout without
-its `.npmrc` files, with empty user and global configuration. The fetch runs
+its `.npmrc` files (in any case), with empty user and global configuration.
+An npm lockfile or `npm-shrinkwrap.json` naming a git source is refused: npm
+prepares a git dependency with a nested install under that repository's
+own configuration. The fetch runs
 no project code. It starts in the fetch cache with a clean environment and an
 empty `HOME`, so neither the checkout's `.cargo/` or `rust-toolchain.toml`
 nor a step's configuration is read. A checkout with a symlink out of its

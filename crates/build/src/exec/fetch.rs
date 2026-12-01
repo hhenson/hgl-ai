@@ -37,8 +37,71 @@ const LOCK_BYTES: u64 = 64 << 20;
 /// The most files and bytes of the checkout staged for npm.
 const STAGE_FILES: usize = 50_000;
 const STAGE_BYTES: u64 = 1 << 30;
-/// Files npm reads as configuration, never staged.
-const NPM_CONFIG: [&str; 1] = [".npmrc"];
+/// Whether `name` is a file npm reads as configuration (never staged): `.npmrc` in any
+/// case, as a case-insensitive volume (macOS) opens `.NPMRC` for it.
+fn is_npm_config(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().to_lowercase() == ".npmrc"
+}
+
+/// Whether the source a lockfile entry names (its `resolved`, or a version 1 entry's
+/// `version`) is one the fetch takes outside the profile: a registry or other tarball
+/// URL, a local `file:` path, an `npm:` alias, or a plain version or relative link.
+/// Git sources are not: npm prepares a Git dependency with a nested install in the
+/// downloaded repository, under that repository's own `.npmrc`.
+fn npm_source_ok(s: &str) -> bool {
+    match s.split_once(':') {
+        None => true,
+        Some((scheme, _)) => {
+            let scheme = scheme.to_ascii_lowercase();
+            matches!(scheme.as_str(), "https" | "http" | "file" | "npm")
+        }
+    }
+}
+
+/// Refuse an npm lockfile with a source [`npm_source_ok`] does not take: every entry of
+/// a version 2 or 3 `packages` map, and every entry of a version 1 `dependencies` tree.
+fn npm_sources(src: &Path, lock: &Path) -> Result<(), String> {
+    let what = shown(src, lock);
+    let doc: serde_json::Value = serde_json::from_slice(&bounded_read(lock)?).map_err(|e| {
+        format!(
+            "{what}: {}",
+            hgl_ai_proto::redact::single_line(&e.to_string(), 160)
+        )
+    })?;
+    let refuse = |key: &str| {
+        Err(format!(
+            "{what}: {} has a source the fetch does not take (git or other); only registry, tarball and local sources",
+            hgl_ai_proto::redact::single_line(key, 120)
+        ))
+    };
+    if let Some(packages) = doc.get("packages").and_then(|p| p.as_object()) {
+        for (key, entry) in packages {
+            if let Some(r) = entry.get("resolved").and_then(|r| r.as_str())
+                && !npm_source_ok(r)
+            {
+                return refuse(key);
+            }
+        }
+    }
+    let mut todo: Vec<(String, &serde_json::Value)> = doc
+        .get("dependencies")
+        .and_then(|d| d.as_object())
+        .map(|d| d.iter().map(|(k, v)| (k.clone(), v)).collect())
+        .unwrap_or_default();
+    while let Some((key, entry)) = todo.pop() {
+        for field in ["version", "resolved"] {
+            if let Some(s) = entry.get(field).and_then(|s| s.as_str())
+                && !npm_source_ok(s)
+            {
+                return refuse(&key);
+            }
+        }
+        if let Some(deps) = entry.get("dependencies").and_then(|d| d.as_object()) {
+            todo.extend(deps.iter().map(|(k, v)| (format!("{key} > {k}"), v)));
+        }
+    }
+    Ok(())
+}
 
 /// Where a fetch reads and writes.
 pub(crate) struct Paths {
@@ -198,10 +261,11 @@ fn stage_of(src: &Path, root: &Path) -> Result<Stage, String> {
                 continue;
             };
             if kind.is_dir() {
-                if name != ".git" && name != "node_modules" {
+                let lower = name.to_string_lossy().to_lowercase();
+                if lower != ".git" && lower != "node_modules" {
                     todo.push(path);
                 }
-            } else if kind.is_file() && !NPM_CONFIG.iter().any(|c| name == *c) {
+            } else if kind.is_file() && !is_npm_config(&name) {
                 bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
                 if files.len() >= STAGE_FILES || bytes > STAGE_BYTES {
                     return Err(format!(
@@ -306,8 +370,13 @@ pub(crate) fn plan(p: &Paths, tools: &Tools) -> Result<Vec<Fetch>, String> {
         let global = p.scratch.join("npm-globalconfig");
         for (i, lock_path) in survey.locks.iter().enumerate() {
             let dir = lock_path.parent().unwrap_or(&p.src);
-            bounded_read(lock_path)?;
             bounded_read(&dir.join("package.json"))?;
+            // npm reads npm-shrinkwrap.json in place of package-lock.json: both must pass.
+            npm_sources(&p.src, lock_path)?;
+            let shrinkwrap = dir.join("npm-shrinkwrap.json");
+            if std::fs::symlink_metadata(&shrinkwrap).is_ok() {
+                npm_sources(&p.src, &shrinkwrap)?;
+            }
             let cwd = stage.root.join(
                 dir.strip_prefix(&p.src)
                     .expect("a lockfile in the checkout"),
@@ -1047,9 +1116,103 @@ mod tests {
         }
     }
 
+    /// Bot review 6123469706 (1): a Git dependency is prepared by a nested npm under the
+    /// downloaded repository's own `.npmrc`, so no lockfile naming one is fetched, in
+    /// any lockfile version or in an `npm-shrinkwrap.json` beside a clean lockfile.
+    #[test]
+    fn npm_git_sources_are_refused_before_npm_runs() {
+        let f = fixture();
+        let web = web(&f);
+        let lock = web.join("package-lock.json");
+        let clean = fs::read_to_string(&lock).unwrap();
+        for (file, text) in [
+            (
+                "package-lock.json",
+                serde_json::json!({"lockfileVersion": 3, "packages": {
+                    "": {}, "node_modules/g": {"resolved": "git+ssh://git@example.invalid/g.git#0123"}
+                }}),
+            ),
+            (
+                "package-lock.json",
+                serde_json::json!({"lockfileVersion": 1, "dependencies": {
+                    "a": {"version": "1.0.0", "resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz",
+                          "dependencies": {"g": {"version": "github:owner/g#0123"}}}
+                }}),
+            ),
+            (
+                "npm-shrinkwrap.json",
+                serde_json::json!({"lockfileVersion": 3, "packages": {
+                    "": {}, "node_modules/g": {"resolved": "GIT+https://example.invalid/g.git#0123"}
+                }}),
+            ),
+        ] {
+            fs::write(&lock, &clean).unwrap();
+            let _ = fs::remove_file(web.join("npm-shrinkwrap.json"));
+            fs::write(web.join(file), text.to_string()).unwrap();
+            let err = plan(&f.paths, &tools()).err().unwrap();
+            assert!(
+                err.contains("has a source the fetch does not take (git or other)"),
+                "{file}: {err}"
+            );
+        }
+        // Registry and other tarballs, local files, aliases and links are taken.
+        for ok in [
+            "https://registry.npmjs.org/a/-/a-1.0.0.tgz",
+            "http://mirror.invalid/a.tgz",
+            "file:../vendor/a.tgz",
+            "npm:a@1.0.0",
+            "lib",
+            "1.0.0",
+        ] {
+            assert!(npm_source_ok(ok), "{ok}");
+        }
+        for bad in [
+            "git+https://x/y.git#1",
+            "git://x/y",
+            "github:o/r",
+            "gitlab:o/r",
+            "bitbucket:o/r",
+            "gist:1",
+        ] {
+            assert!(!npm_source_ok(bad), "{bad}");
+        }
+    }
+
+    /// Bot review 6123469706 (2): a case-insensitive volume opens `.NPMRC` for
+    /// `.npmrc`; no case of it is staged.
+    #[test]
+    fn no_case_of_npmrc_is_staged() {
+        let f = fixture();
+        let web = web(&f);
+        for name in [".NPMRC", ".Npmrc", ".npmRC"] {
+            let dir = web.join(format!(
+                "case{}",
+                name.len() + name.chars().filter(|c| c.is_ascii_uppercase()).count()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(name), "git=/evil\n").unwrap();
+        }
+        fs::create_dir_all(web.join("NODE_MODULES/x")).unwrap();
+        fs::write(web.join("NODE_MODULES/x/f"), "").unwrap();
+        let plan = plan(&f.paths, &tools()).unwrap();
+        let stage = plan[1].stage.as_ref().unwrap();
+        for (from, _) in &stage.files {
+            let name = from.file_name().unwrap().to_string_lossy().to_lowercase();
+            assert_ne!(name, ".npmrc", "{}", from.display());
+            assert!(
+                !from.to_string_lossy().contains("NODE_MODULES"),
+                "{}",
+                from.display()
+            );
+        }
+        assert!(is_npm_config(std::ffi::OsStr::new(".NpMrC")));
+        assert!(!is_npm_config(std::ffi::OsStr::new(".npmrc.bak")));
+    }
+
     /// hgl-ai#559 r5 round 2 (3, 4): npm itself judges what this host needs. Every npm
-    /// lockfile is checked offline, whatever it holds (a Git-only one included); a
-    /// fetch whose offline recheck still fails is an error, never a pass.
+    /// lockfile is checked offline, whatever it holds (one with only an optional
+    /// package for another platform included); a fetch whose offline recheck still fails
+    /// is an error, never a pass.
     #[test]
     fn every_npm_lockfile_is_checked_offline_by_npm() {
         let f = fixture();
@@ -1057,7 +1220,7 @@ mod tests {
         fs::write(
             f.paths.src.join("crates/console/web/package-lock.json"),
             serde_json::json!({"lockfileVersion": 3, "packages": {
-                "": {}, "node_modules/g": {"resolved": "git+ssh://git@example.invalid/g.git#0123"}
+                "": {}, "node_modules/android": {"resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz", "optional": true, "os": ["android"]}
             }})
             .to_string(),
         )
