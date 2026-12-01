@@ -81,17 +81,35 @@ pub fn targets(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// When cargo last ran in `dir`: it rewrites `.rustc_info.json` on each run.
-fn last_used(dir: &Path) -> Option<SystemTime> {
-    [".rustc_info.json", "CACHEDIR.TAG"]
-        .iter()
-        .filter_map(|f| {
-            std::fs::metadata(dir.join(f))
-                .and_then(|m| m.modified())
-                .ok()
-        })
-        .chain(std::fs::metadata(dir).and_then(|m| m.modified()).ok())
-        .max()
+/// The size of `dir` and the newest modification under it, the directory itself and every
+/// entry below (symlinks not followed). Cargo rewrites the artifacts and fingerprints it
+/// rebuilds, while `.rustc_info.json`, `CACHEDIR.TAG` and the root's mtime can stay as
+/// they were (review 6122726536), so only the whole tree tells when it was last built.
+pub fn usage(dir: &Path) -> (u64, Option<SystemTime>) {
+    let mut bytes = 0;
+    let mut newest = std::fs::symlink_metadata(dir)
+        .and_then(|m| m.modified())
+        .ok();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let Ok(m) = std::fs::symlink_metadata(e.path()) else {
+                continue;
+            };
+            if let Ok(t) = m.modified() {
+                newest = newest.max(Some(t));
+            }
+            if m.is_dir() {
+                stack.push(e.path());
+            } else {
+                bytes += m.len();
+            }
+        }
+    }
+    (bytes, newest)
 }
 
 /// One target directory over the budget and what the pass did with it.
@@ -111,12 +129,12 @@ pub fn reclaim_targets(root: &Path, budget: u64, mode: Reclaim, now: SystemTime)
     }
     let mut out = Vec::new();
     for dir in targets(root) {
-        let bytes = hgl_ai_tree::dir_size(&dir);
+        let (bytes, newest) = usage(&dir);
         if bytes <= budget {
             continue;
         }
         let name = rel(root, &dir);
-        let recent = last_used(&dir)
+        let recent = newest
             .and_then(|t| now.duration_since(t).ok())
             .is_none_or(|age| age < TARGET_QUIET);
         // A turn in the task tree holds its lock; held through the removal.
@@ -172,8 +190,14 @@ mod tests {
         .unwrap();
         std::fs::write(d.join(".rustc_info.json"), "{}").unwrap();
         std::fs::write(d.join("debug/blob"), vec![0u8; bytes]).unwrap();
+        set_age(&d, age, &[".rustc_info.json", "CACHEDIR.TAG", "debug/blob"]);
+        d
+    }
+
+    /// `files` of `d`, `debug/` and `d` itself last modified `age` ago.
+    fn set_age(d: &Path, age: Duration, files: &[&str]) {
         let t = SystemTime::now() - age;
-        for f in [".rustc_info.json", "CACHEDIR.TAG"] {
+        for f in files {
             std::fs::File::options()
                 .write(true)
                 .open(d.join(f))
@@ -181,8 +205,26 @@ mod tests {
                 .set_modified(t)
                 .unwrap();
         }
-        std::fs::File::open(&d).unwrap().set_modified(t).unwrap();
-        d
+        for dir in [d.join("debug"), d.to_path_buf()] {
+            std::fs::File::open(dir).unwrap().set_modified(t).unwrap();
+        }
+    }
+
+    /// Review 6122726536: a rebuild rewrites artifacts below `debug/` and leaves the markers
+    /// and the root as they were. Such a directory was used and is kept.
+    #[test]
+    fn a_rebuild_below_the_root_keeps_the_target_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let t = target(r, "w1/demo-1/build", 4000, OLD);
+        let (_, quiet) = usage(&t);
+        assert!(SystemTime::now().duration_since(quiet.unwrap()).unwrap() > TARGET_QUIET);
+        // An artifact rebuilt in place: the directories' mtimes do not change.
+        std::fs::write(t.join("debug/blob"), vec![1u8; 4000]).unwrap();
+        set_age(&t, OLD, &[".rustc_info.json", "CACHEDIR.TAG"]);
+        let on = reclaim_targets(r, 1000, Reclaim::On, SystemTime::now());
+        assert_eq!(on[0].outcome, "used in the last day; kept");
+        assert!(t.exists());
     }
 
     const OLD: Duration = Duration::from_secs(3 * 86_400);

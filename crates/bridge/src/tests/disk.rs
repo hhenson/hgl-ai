@@ -261,12 +261,14 @@ async fn the_daily_report_reclaims_target_directories() {
         .unwrap()
         .set_modified(old)
         .unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(target.join("CACHEDIR.TAG"))
-        .unwrap()
-        .set_modified(old)
-        .unwrap();
+    for f in ["CACHEDIR.TAG", "blob"] {
+        std::fs::File::options()
+            .write(true)
+            .open(target.join(f))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
     h.bridge(&h.cfg, h.bus.clone()).report(None).await;
     let r = h
         .bus
