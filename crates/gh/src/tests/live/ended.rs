@@ -2,12 +2,13 @@
 //! the coordinator sends the `landed` or `closed` note to `all`, once.
 
 use hgl_ai_proto::{TaskKey, TreeRecord};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
 use crate::coord::ended::{self, KEY_ENDED};
 
 const HEAD: &str = "1111111111111111111111111111111111111111";
+const FULL: &str = "hhenson/alpha";
 
 fn tree(issue: u64, review: bool, seat: &str) -> TreeRecord {
     TreeRecord {
@@ -30,23 +31,48 @@ fn tree(issue: u64, review: bool, seat: &str) -> TreeRecord {
     }
 }
 
-/// Issue 980 closed by its pull request 12, merged in the UI; review tree 12 with it;
-/// issue 981 closed without a pull request; issue 982 still open.
-fn github() -> FakeGh {
-    let pr = json!({"__typename": "PullRequest", "number": 12, "state": "MERGED",
+const RATE: &str = r#"{"cost": 1, "remaining": 4900, "resetAt": "2026-11-30T13:00:00Z"}"#;
+
+fn issue(state: &str, closed: Option<&str>) -> Value {
+    json!({"__typename": "Issue", "state": state, "closedAt": closed})
+}
+
+/// One task's answer with one branch: its open count and closed pull requests.
+fn answer(item: Value, open: u64, closed: &[Value]) -> Value {
+    json!({"item": item, "o0": {"totalCount": open},
+           "d0": {"totalCount": closed.len(), "nodes": closed}})
+}
+
+fn merged_12() -> Value {
+    json!({"number": 12, "state": "MERGED",
         "mergedAt": "2026-11-30T12:00:00Z", "closedAt": "2026-11-30T12:00:00Z",
-        "headRefOid": HEAD, "mergeCommit": {"oid": MERGE}});
-    let data = json!({"data": {
-        "rateLimit": {"cost": 1, "remaining": 4900, "resetAt": "2026-11-30T13:00:00Z"},
-        "t0": {"item": pr},
-        "t1": {"item": {"__typename": "Issue", "state": "CLOSED", "closedAt": "2026-11-30T12:00:05Z"},
-               "b0": {"nodes": [pr]}},
-        "t2": {"item": {"__typename": "Issue", "state": "CLOSED", "closedAt": "2026-11-30T12:30:00Z"},
-               "b0": {"nodes": []}},
-        "t3": {"item": {"__typename": "Issue", "state": "OPEN", "closedAt": null},
-               "b0": {"nodes": [{"number": 14, "state": "OPEN", "headRefOid": HEAD}]}},
-    }});
-    FakeGh::default().on("query Ended", &data.to_string())
+        "headRefOid": HEAD, "mergeCommit": {"oid": MERGE},
+        "headRepository": {"nameWithOwner": FULL}})
+}
+
+fn gh_answering(tasks: Vec<Value>) -> FakeGh {
+    let mut data = json!({"rateLimit": serde_json::from_str::<Value>(RATE).unwrap()});
+    for (i, t) in tasks.into_iter().enumerate() {
+        data[format!("t{i}")] = t;
+    }
+    FakeGh::default().on("query Ended", &json!({ "data": data }).to_string())
+}
+
+/// Review tree 12 of pull request 12, merged in the UI; issue 980, closed by it; issue 981
+/// closed without a pull request; issue 982 still open with an open pull request.
+fn github() -> FakeGh {
+    let mut pr = merged_12();
+    pr["__typename"] = json!("PullRequest");
+    gh_answering(vec![
+        json!({ "item": pr }),
+        answer(
+            issue("CLOSED", Some("2026-11-30T12:00:05Z")),
+            0,
+            &[merged_12()],
+        ),
+        answer(issue("CLOSED", Some("2026-11-30T12:30:00Z")), 0, &[]),
+        answer(issue("OPEN", None), 1, &[]),
+    ])
 }
 
 fn alpha() -> crate::Settings {
@@ -121,31 +147,67 @@ async fn a_ui_merge_and_closed_issues_end_their_tasks_once() {
     ] {
         b.tree_del(&t.key()).await.unwrap();
     }
-    let open = json!({"data": {
-        "rateLimit": {"cost": 1, "remaining": 4900, "resetAt": "2026-11-30T13:00:00Z"},
-        "t0": {"item": {"__typename": "Issue", "state": "OPEN", "closedAt": null}, "b0": {"nodes": []}},
-    }});
-    let gh = FakeGh::default().on("query Ended", &open.to_string());
+    let gh = gh_answering(vec![answer(issue("OPEN", None), 1, &[])]);
     ended::round(&gh, &s, &b).await.unwrap();
     assert_eq!(ends(&b).await, want);
     let left = b.state_get(KEY_ENDED).await.unwrap().unwrap().value;
-    let left: serde_json::Value = serde_json::from_str(&left).unwrap();
+    let left: Value = serde_json::from_str(&left).unwrap();
     assert_eq!(left["sent"], json!({}), "{left}");
 }
 
-/// Issue 983 open, no pull request on its branch, no note for ten days: idle.
+/// Review 6122762587: a landing `gh land` has in flight (its record written, its line not
+/// yet in `landed.log`) is its to announce; the coordinator sends nothing for it.
+#[tokio::test]
+async fn a_landing_in_flight_is_left_to_gh_land() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = alpha();
+    b.tree_put(&tree(12, true, "r1")).await.unwrap();
+    b.tree_put(&tree(980, false, "w1")).await.unwrap();
+    let mut record = crate::progress::Progress::intent(HEAD);
+    record.task = Some(980);
+    crate::progress::put_for_test(&b, "alpha", 12, &record)
+        .await
+        .unwrap();
+    let mut pr = merged_12();
+    pr["__typename"] = json!("PullRequest");
+    let gh = gh_answering(vec![
+        json!({ "item": pr }),
+        answer(
+            issue("CLOSED", Some("2026-11-30T12:00:05Z")),
+            0,
+            &[merged_12()],
+        ),
+    ]);
+    ended::round(&gh, &s, &b).await.unwrap();
+    assert!(ends(&b).await.is_empty());
+    // The landing done: its record gone, its line logged. Still `gh land`'s.
+    crate::progress::delete_for_test(&b, "alpha", 12).await.unwrap();
+    store::put_latest(
+        &b,
+        state::KEY_LANDED,
+        &format!(
+            "{}\n",
+            state::landed_line("20261130T120000Z", "alpha", 12, MERGE)
+        ),
+    )
+    .await
+    .unwrap();
+    ended::round(&gh, &s, &b).await.unwrap();
+    assert!(ends(&b).await.is_empty());
+}
+
+/// Issue 983 open, its branch's only pull request closed before the last note, none open,
+/// no note for ten days: idle.
 fn idle_github() -> FakeGh {
-    let data = json!({"data": {
-        "rateLimit": {"cost": 1, "remaining": 4900, "resetAt": "2026-11-30T13:00:00Z"},
-        "t0": {"item": {"__typename": "Issue", "state": "OPEN", "closedAt": null},
-               "b0": {"nodes": [{"number": 15, "state": "CLOSED", "closedAt": "2026-11-20T00:00:00Z", "headRefOid": HEAD}]}},
-    }});
-    FakeGh::default().on("query Ended", &data.to_string())
+    let closed = json!({"number": 15, "state": "CLOSED", "closedAt": "2026-11-01T00:00:00Z",
+        "mergedAt": null, "headRefOid": HEAD, "headRepository": {"nameWithOwner": FULL}});
+    gh_answering(vec![answer(issue("OPEN", None), 0, &[closed])])
 }
 
 async fn idle_task(b: &Bus) {
     let mut t = tree(983, false, "w4");
-    t.created_at = "20261101T000000Z".into();
+    t.created_at = "20261001T000000Z".into();
     b.tree_put(&t).await.unwrap();
     // The last note about it, ten days before the pass.
     store::put_latest(
@@ -211,7 +273,7 @@ async fn the_reclaim_pass_closes_idle_tasks_when_on() {
     s.reclaim = hgl_ai_config::Reclaim::On;
     idle_task(&b).await;
     let gh = idle_github();
-    // Six days quiet: kept.
+    // Ten days quiet, eleven asked: kept.
     let mut short = s.clone();
     short.reclaim_idle = Duration::from_secs(11 * 86_400);
     ended::round_at(&gh, &short, &b, at("20261130T120000Z"))
@@ -235,13 +297,64 @@ async fn the_reclaim_pass_closes_idle_tasks_when_on() {
         "{}",
         n.body
     );
+    // The next day, its trees still there (a host down): not reclaimed again.
+    ended::round_at(&gh, &s, &b, at("20261202T140000Z"))
+        .await
+        .unwrap();
+    assert_eq!(ends(&b).await.len(), 1);
     // Off: no pass at all.
     s.reclaim = hgl_ai_config::Reclaim::Off;
-    ended::round_at(&gh, &s, &b, at("20261203T130000Z"))
+    ended::round_at(&gh, &s, &b, at("20261204T130000Z"))
         .await
         .unwrap();
     assert_eq!(ends(&b).await.len(), 1);
     assert!(controller_notes(&b, &s).await.is_empty());
+}
+
+/// Review 6122762587, P1: a pass stopped after recording its notes (before or after
+/// sending them) sends each once on restart: the same notes, which the hub drops when sent
+/// already; no second pass makes a new one.
+#[tokio::test]
+async fn a_reclaim_pass_stopped_between_its_writes_sends_once() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = alpha();
+    s.reclaim = hgl_ai_config::Reclaim::On;
+    idle_task(&b).await;
+    let gh = idle_github();
+    ended::round_at(&gh, &s, &b, at("20261201T130000Z"))
+        .await
+        .unwrap();
+    assert_eq!(ends(&b).await.len(), 1);
+    let sent = b
+        .read_notes(&[Seat::broadcast()], 1, 100, Duration::ZERO)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .note;
+    // Stopped after the send, before the record was cleared: the record as the pass wrote it.
+    let e = b.state_get(KEY_ENDED).await.unwrap().unwrap();
+    let mut rec: Value = serde_json::from_str(&e.value).unwrap();
+    rec["sent"] = json!({});
+    rec["pending"] = json!([sent]);
+    b.state_update(KEY_ENDED, &rec.to_string(), e.revision)
+        .await
+        .unwrap();
+    // A restart a second later.
+    ended::round_at(&gh, &s, &b, at("20261201T130001Z"))
+        .await
+        .unwrap();
+    assert_eq!(ends(&b).await.len(), 1, "the hub dropped the copy");
+    let after: Value =
+        serde_json::from_str(&b.state_get(KEY_ENDED).await.unwrap().unwrap().value).unwrap();
+    assert!(after.get("pending").is_none(), "{after}");
+    assert_eq!(after["sent"]["alpha#983"], json!("20261201T130000Z"));
+    // Another restart: no new pass, no new note.
+    ended::round_at(&gh, &s, &b, at("20261201T130002Z"))
+        .await
+        .unwrap();
+    assert_eq!(ends(&b).await.len(), 1);
 }
 
 #[tokio::test]
@@ -274,9 +387,8 @@ async fn the_coordinator_round_sends_the_ends() {
     s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
     b.tree_put(&tree(981, false, "w2")).await.unwrap();
     let data = json!({"data": {
-        "rateLimit": {"cost": 1, "remaining": 4900, "resetAt": "2026-11-30T13:00:00Z"},
-        "t0": {"item": {"__typename": "Issue", "state": "CLOSED", "closedAt": "2026-11-30T12:30:00Z"},
-               "b0": {"nodes": []}},
+        "rateLimit": serde_json::from_str::<Value>(RATE).unwrap(),
+        "t0": answer(issue("CLOSED", Some("2026-11-30T12:30:00Z")), 0, &[]),
     }});
     let gh = FakeGh::default()
         .on("auth status", "")
