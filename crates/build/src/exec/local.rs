@@ -178,6 +178,7 @@ impl Local {
                 cargo,
                 &std::env::var_os("PATH").unwrap_or_default(),
                 &layout.root,
+                hgl_ai_seatbelt::fetch_env::RESOLVE_LIMIT,
             )
             .map_err(|e| format!("cargo: {e}"))?,
             None => hgl_ai_seatbelt::fetch_env::Rust {

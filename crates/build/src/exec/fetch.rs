@@ -2069,7 +2069,8 @@ mod tests {
         let path = std::ffi::OsString::from(bin.as_os_str());
         let home = d.path();
         let resolve = |rh: Option<PathBuf>, cargo: &Path| {
-            fetch_env::resolve_rust(home, rh, cargo, &path, &neutral)
+            fetch_env::resolve_rust(home, rh, cargo, &path, &neutral, fetch_env::RESOLVE_LIMIT)
+                .map_err(|e| e.to_string())
         };
         write(
             &bin.join("rustup"),
@@ -2106,14 +2107,83 @@ mod tests {
         write(&standalone.join("cargo"), "#!/bin/sh\necho cargo 1.98.1\n");
         let _ = fs::remove_file(&seen);
         let path = std::ffi::OsString::from(standalone.as_os_str());
-        let rust = fetch_env::resolve_rust(home, None, &standalone.join("cargo"), &path, &neutral)
-            .unwrap();
+        let resolve_in = |path: &std::ffi::OsStr, cargo: &Path, limit| {
+            fetch_env::resolve_rust(home, None, cargo, path, &neutral, limit)
+        };
+        let rust = resolve_in(&path, &standalone.join("cargo"), fetch_env::RESOLVE_LIMIT).unwrap();
         assert_eq!(rust, fetch_env::Rust::default());
         assert!(!seen.exists(), "rustup ran for a standalone cargo");
+        // A launcher that picks its tool by argument (`exec "/usr/bin/env" cargo "$@"`):
+        // the two wrappers are different tools, so a standalone cargo is not the proxy.
+        let launched = d.path().join("launched");
+        fs::create_dir_all(&launched).unwrap();
+        let env = d.path().join("env");
+        write(&env, "#!/bin/sh\nexec \"$@\"\n");
+        for tool in ["cargo", "rustup"] {
+            let body = format!("#!/bin/sh\nexec \"{}\" {tool} \"$@\"\n", env.display());
+            write(&launched.join(tool), &body);
+        }
+        let path = std::ffi::OsString::from(launched.as_os_str());
+        let rust = resolve_in(&path, &launched.join("cargo"), fetch_env::RESOLVE_LIMIT).unwrap();
+        assert_eq!(rust, fetch_env::Rust::default());
+        assert!(!seen.exists(), "rustup ran for a launched standalone cargo");
+    }
+
+    /// hgl-ai#617: rustup's resolution is bounded: a rustup still running at its limit
+    /// is killed and named; with no time left, rustup is not started. Real processes.
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn the_rustup_resolution_is_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let (bin, rh, neutral) = (
+            d.path().join("bin"),
+            d.path().join("rh"),
+            d.path().join("n"),
+        );
+        for dir in [&bin, &rh, &neutral] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let started = d.path().join("started");
+        let rustup = bin.join("rustup");
+        fs::write(
+            &rustup,
+            format!("#!/bin/sh\n: > '{}'\nexec sleep 30\n", started.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&rustup, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("rustup", bin.join("cargo")).unwrap();
+        let path = std::ffi::OsString::from(bin.as_os_str());
+        let resolve = |limit| {
+            fetch_env::resolve_rust(
+                d.path(),
+                Some(rh.clone()),
+                &bin.join("cargo"),
+                &path,
+                &neutral,
+                limit,
+            )
+        };
+        assert_eq!(
+            resolve(std::time::Duration::ZERO),
+            Err(fetch_env::ResolveError::TimedOut)
+        );
+        assert!(!started.exists(), "rustup started with no time left");
+        let t = std::time::Instant::now();
+        assert_eq!(
+            resolve(std::time::Duration::from_millis(300)),
+            Err(fetch_env::ResolveError::TimedOut)
+        );
+        assert!(started.exists());
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            t.elapsed()
+        );
     }
 
     /// hgl-ai#617: node's CA-bundle check passes a bundle of certificates and fails an
-    /// empty or a junk one, where node lists its extra certificates and where it
+    /// empty, a junk or an unterminated one, where node lists its extra certificates and where it
     /// cannot (the API removed). Real node.
     #[cfg(feature = "integration-tests")]
     #[test]
@@ -2137,10 +2207,21 @@ mod tests {
             "-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n",
         )
         .unwrap();
+        // One CA, complete; then without its END line, which loads none (r6, #618).
+        let text = fs::read_to_string(bundle).unwrap();
+        let begin = text.find("-----BEGIN CERTIFICATE-----").unwrap();
+        let end = "-----END CERTIFICATE-----";
+        let close = begin + text[begin..].find(end).unwrap();
+        let one = d.path().join("one.pem");
+        fs::write(&one, format!("{}\n", &text[begin..close + end.len()])).unwrap();
+        let truncated = d.path().join("truncated.pem");
+        fs::write(&truncated, &text[begin..close]).unwrap();
         for api in ["", "require('tls').getCACertificates=undefined;"] {
             let script = format!("{api}{}", fetch_env::NODE_CA_CHECK);
             for (file, ok) in [
                 (bundle, true),
+                (one.as_path(), true),
+                (truncated.as_path(), false),
                 (empty.as_path(), false),
                 (junk.as_path(), false),
             ] {
@@ -2168,6 +2249,7 @@ mod tests {
             &cargo,
             &path,
             &f.paths.layout.root,
+            fetch_env::RESOLVE_LIMIT,
         )
         .unwrap();
     }

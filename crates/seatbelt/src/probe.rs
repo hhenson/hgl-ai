@@ -1,6 +1,7 @@
 //! Side-effect-free GUI policy check and role-local canaries. The child prints
 //! only fixed observations. Never forward keychain or launchd output.
 use super::*;
+use crate::fetch_env::{Outcome, bounded_output, wait_bounded};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -465,8 +466,15 @@ fn tool_canaries(
         let cargo = tool("cargo");
         let rustup_home = fetch_env::rustup_home(home);
         let rust = match &cargo {
-            Some(cargo) => fetch_env::resolve_rust(home, rustup_home, cargo, path, &layout.root)
-                .map_err(|e| io::Error::other(format!("{FAILED} cargo: {e}")))?,
+            // Bounded by what remains of the deadline; none left, rustup is not run.
+            Some(cargo) => {
+                let limit = check_limit(deadline, Instant::now(), CHECK_LIMIT).unwrap_or_default();
+                fetch_env::resolve_rust(home, rustup_home, cargo, path, &layout.root, limit)
+                    .map_err(|e| match e {
+                        fetch_env::ResolveError::TimedOut => failed("rustup", Outcome::TimedOut),
+                        e => io::Error::other(format!("{FAILED} cargo: {e}")),
+                    })?
+            }
             None => fetch_env::Rust {
                 rustup_home,
                 toolchain: None,
@@ -581,53 +589,9 @@ fn tool_canaries(
     result
 }
 
-/// How a bounded child ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Outcome {
-    Passed,
-    Failed,
-    TimedOut,
-}
-
-/// Wait for `child` at most `limit`; a child still running then is killed.
-fn wait_bounded(child: &mut std::process::Child, limit: Duration) -> io::Result<Outcome> {
-    let deadline = Instant::now() + limit;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(if status.success() {
-                Outcome::Passed
-            } else {
-                Outcome::Failed
-            });
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(Outcome::TimedOut);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 /// Run `cmd` at most `limit`.
 fn bounded_status(cmd: &mut Command, limit: Duration) -> io::Result<Outcome> {
     wait_bounded(&mut cmd.spawn()?, limit)
-}
-
-/// Run `cmd` at most `limit`, with its stdout (at most 1 MiB).
-fn bounded_output(cmd: &mut Command, limit: Duration) -> io::Result<(Outcome, Vec<u8>)> {
-    use std::io::Read as _;
-    let mut child = cmd.stdout(Stdio::piped()).spawn()?;
-    let stdout = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        if let Some(s) = stdout {
-            let _ = s.take(1 << 20).read_to_end(&mut out);
-        }
-        out
-    });
-    let outcome = wait_bounded(&mut child, limit)?;
-    Ok((outcome, reader.join().unwrap_or_default()))
 }
 
 const MARKER: &[u8] = b"fetch probe ran\n";
