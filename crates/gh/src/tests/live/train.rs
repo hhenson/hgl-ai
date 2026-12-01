@@ -942,6 +942,7 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
     rules.verdicts = vec!["macos".into()];
     let url = r.seed.parent().unwrap().join("origin.git");
     let url = url.to_str().unwrap();
+    s.clone_url = url.into();
     let mut nodes = Vec::new();
     let mut cars = Vec::new();
     let mut gh = FakeGh::default()
@@ -1112,6 +1113,68 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
                 .exists()
         );
     }
+    // #10 is building on the synthetic merge of #7, #8 and #9. Check the
+    // edit under a hold as well, before the builder has written any verdict.
+    let original = train::read(&r.b, "demo").await.unwrap().train.cars;
+    let base = job.base.as_deref().unwrap();
+    assert_ne!(base, original[2].head);
+    for held in [false, true] {
+        if held {
+            r.b.state_put("hold", "20990101T000000Z held")
+                .await
+                .unwrap();
+        }
+        train::edit_order(&gh, &s, &r.b, "demo", train::OrderEdit::Set(vec![3]))
+            .await
+            .unwrap();
+        assert_eq!(
+            train::read(&r.b, "demo").await.unwrap().train.cars,
+            original
+        );
+    }
+    r.b.state_del("hold").await.unwrap();
+
+    // The coordinator replays the preference after the job finishes. Exercise
+    // both the exact pass and a pass on the same cumulative tree at another base.
+    let mut run = hgl_ai_build::store::run_get(&r.b, &job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    run.status = hgl_ai_proto::build::BuildStatus::Pass;
+    hgl_ai_build::store::run_put(&r.b, &run).await.unwrap();
+    two.busy = two.slots;
+    r.b.builder_put(&two).await.unwrap();
+    one.busy = one.slots;
+    r.b.builder_put(&one).await.unwrap();
+    let rev = r.rev().await;
+    let path = std::path::Path::new(&ws.src);
+    let merged = git(path, &["rev-parse", "HEAD"]);
+    let tree = git(path, &["rev-parse", "HEAD^{tree}"]);
+    for (head, built_base) in [(&job.head, base), (&merged, r.m1.as_str())] {
+        let key = hgl_ai_proto::build::verdict_key("demo", 10, "macos", head, built_base, rev);
+        r.b.verdict_put(
+            &key,
+            &format!(
+                "{head} {built_base} pass {} {} r{rev} tree={tree}",
+                job.id, run.host
+            ),
+        )
+        .await
+        .unwrap();
+        pass(&restarted).await;
+        assert_eq!(
+            train::read(&restarted, "demo").await.unwrap().train.cars,
+            original
+        );
+        r.b.verdict_del(&key).await.unwrap();
+    }
+    // With no remaining verdict for #10, #3 can move up to the last active build (#9).
+    pass(&restarted).await;
+    let reordered = train::read(&restarted, "demo").await.unwrap().train.cars;
+    assert_eq!(
+        reordered.iter().map(|car| car.pr).collect::<Vec<_>>(),
+        [7, 8, 9, 3, 10]
+    );
     checkout.train_base.swap(0, 1);
     assert!(exec.prepare(&checkout).is_err());
     assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
@@ -2698,14 +2761,16 @@ async fn admission_appends_and_refuses_intervening_push() {
 async fn preferred_order_set_repairs_malformed_state() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
+    let gh = FakeGh::default();
+    let s = settings();
     b.state_put("train.order.alpha", "bad data").await.unwrap();
     assert!(
-        train::edit_order(&b, "alpha", train::OrderEdit::Remove(7))
+        train::edit_order(&gh, &s, &b, "alpha", train::OrderEdit::Remove(7))
             .await
             .is_err()
     );
     assert!(
-        train::edit_order(&b, "alpha", train::OrderEdit::Set(vec![1, 1]))
+        train::edit_order(&gh, &s, &b, "alpha", train::OrderEdit::Set(vec![1, 1]))
             .await
             .is_err()
     );
@@ -2718,7 +2783,7 @@ async fn preferred_order_set_repairs_malformed_state() {
         "bad data"
     );
     assert_eq!(
-        train::edit_order(&b, "alpha", train::OrderEdit::Set(vec![7, 3]))
+        train::edit_order(&gh, &s, &b, "alpha", train::OrderEdit::Set(vec![7, 3]))
             .await
             .unwrap(),
         [7, 3]
@@ -3449,6 +3514,8 @@ async fn excluded_car_leaves_and_followers_rebuild() {
 async fn preferred_order_survives_restart_and_concurrent_edits() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
+    let gh = FakeGh::default();
+    let s = settings();
     b.state_put("train.order.alpha", "4 2 7").await.unwrap();
     assert_eq!(
         train::preferred_order(&b, "alpha").await.unwrap(),
@@ -3458,7 +3525,7 @@ async fn preferred_order_survives_restart_and_concurrent_edits() {
         .await
         .unwrap();
     assert!(
-        train::edit_order(&b, "alpha", train::OrderEdit::Remove(2))
+        train::edit_order(&gh, &s, &b, "alpha", train::OrderEdit::Remove(2))
             .await
             .is_err()
     );
@@ -3467,21 +3534,27 @@ async fn preferred_order_survives_restart_and_concurrent_edits() {
         [4, 2, 7]
     );
     held.release().await;
-    train::edit_order(&b, "alpha", train::OrderEdit::Move { pr: 7, before: 4 })
-        .await
-        .unwrap();
+    train::edit_order(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        train::OrderEdit::Move { pr: 7, before: 4 },
+    )
+    .await
+    .unwrap();
     let restarted = bus(&h).await;
     assert_eq!(
         train::preferred_order(&restarted, "alpha").await.unwrap(),
         [7, 4, 2]
     );
-    train::edit_order(&restarted, "alpha", train::OrderEdit::Remove(4))
+    train::edit_order(&gh, &s, &restarted, "alpha", train::OrderEdit::Remove(4))
         .await
         .unwrap();
     assert_eq!(train::preferred_order(&b, "alpha").await.unwrap(), [7, 2]);
     let (first, second) = tokio::join!(
-        train::edit_order(&b, "alpha", train::OrderEdit::Set(vec![1])),
-        train::edit_order(&restarted, "alpha", train::OrderEdit::Set(vec![2])),
+        train::edit_order(&gh, &s, &b, "alpha", train::OrderEdit::Set(vec![1])),
+        train::edit_order(&gh, &s, &restarted, "alpha", train::OrderEdit::Set(vec![2])),
     );
     assert!(first.is_ok() || second.is_ok());
     let after = train::preferred_order(&b, "alpha").await.unwrap();
