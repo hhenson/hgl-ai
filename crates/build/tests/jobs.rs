@@ -374,7 +374,7 @@ impl Rig {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cargo_cache_reuses_dependencies_and_isolates_parallel_heads() {
+async fn cargo_cache_reuses_the_same_tree_and_isolates_parallel_heads() {
     let cargo_version = Command::new("cargo").arg("--version").output().unwrap();
     assert!(cargo_version.status.success());
     let version = String::from_utf8(cargo_version.stdout).unwrap();
@@ -443,6 +443,7 @@ async fn cargo_cache_reuses_dependencies_and_isolates_parallel_heads() {
     let mut heads = Vec::new();
     for name in ["base", "first", "second"] {
         std::fs::write(seed.join("f.txt"), name).unwrap();
+        std::fs::write(seed.join("src/lib.rs"), format!("#[test] fn {name}() {{}}")).unwrap();
         git(&seed, &["add", "."]);
         git(&seed, &["commit", "-qm", name]);
         heads.push(git(&seed, &["rev-parse", "HEAD"]));
@@ -463,7 +464,8 @@ run = 'test ! -e "$CARGO_TARGET_DIR/debug/probe" && CARGO_HOME="$TMPDIR/cargo-ho
 memcap_gb = 4
 [[step]]
 name = "test"
-run = 'test "$("$CARGO_TARGET_DIR/debug/probe")" = "head=$(cat f.txt)"'
+run = 'test "$("$CARGO_TARGET_DIR/debug/probe")" = "head=$(cat f.txt)" && CARGO_HOME="$TMPDIR/cargo-home" cargo test --offline --lib'
+parser = "cargo"
 time = "30s"
 "#,
         sync.local_addr().unwrap()
@@ -474,6 +476,14 @@ time = "30s"
     r.send(&base).await;
     let receipt = r.receipt(&base.id).await;
     assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
+
+    let logs = r.root.join("work/builder/logs/lab1");
+    let repeat = submit(&heads[0]);
+    r.send(&repeat).await;
+    let receipt = r.receipt(&repeat.id).await;
+    assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
+    let log = std::fs::read_to_string(logs.join(&repeat.id).join("compile.log")).unwrap();
+    assert!(log.contains("Fresh cache-dep"));
 
     let first = submit(&heads[1]);
     let second = submit(&heads[2]);
@@ -487,19 +497,22 @@ time = "30s"
         b.write_all(&[1]).await.unwrap();
     });
     // Receipts carry portable summaries. The fixture owns the builder's local logs.
-    let logs = r.root.join("work/builder/logs/lab1");
-    let mut warm = 0;
-    for job in [first, second] {
+    for (job, name) in [(first, "first"), (second, "second")] {
         let receipt = r.receipt(&job.id).await;
         assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
         let log = std::fs::read_to_string(logs.join(&job.id).join("compile.log")).unwrap();
-        warm += usize::from(log.contains("Fresh cache-dep"));
+        assert!(
+            !log.contains("Fresh cache-dep"),
+            "reused another tree's intermediates"
+        );
+        let log = std::fs::read_to_string(logs.join(&job.id).join("test.log")).unwrap();
+        assert!(log.contains(&format!("test {name} ... ok")), "{log}");
+        assert_eq!(receipt.tests.passed, 1);
     }
     tokio::time::timeout(Duration::from_secs(30), barrier)
         .await
         .expect("both heads must reach the barrier")
         .unwrap();
-    assert_eq!(warm, 1, "one build reused the base build's dependency");
     let jobs = r.root.join("work/builder/jobs");
     assert_eq!(std::fs::read_dir(jobs).unwrap().count(), 0);
     r.stop().await;
