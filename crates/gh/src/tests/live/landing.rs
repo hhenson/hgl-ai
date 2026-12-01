@@ -4017,7 +4017,7 @@ async fn delegated_build_rig() -> Option<(GateRig, Bus)> {
         connect(&lander).await,
     );
     admin.provision().await.unwrap();
-    Some((GateRig::with_hub(h, admin, Some(builder)).await, lander))
+    Some((GateRig::with_hub(h, admin, Some(builder), 1).await, lander))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

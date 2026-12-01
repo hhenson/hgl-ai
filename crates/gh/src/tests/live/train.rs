@@ -343,6 +343,7 @@ async fn departed_follower_alerts_once_and_reuses_ready_when_predecessor_lands()
 
 pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
     let builder = BuilderRecord {
+        projected_bases: true,
         power: Default::default(),
         label: "parked".into(),
         inbox: builder_inbox("parked").unwrap(),
@@ -615,6 +616,7 @@ async fn train_build_request_recovers_each_interrupted_dispatch() {
         });
         b.state_put(&slot, &intent.to_string()).await.unwrap();
         let job = BuildJob {
+            train_base: Vec::new(),
             v: BUILD_VERSION,
             id: id.clone(),
             repo: "demo".into(),
@@ -852,6 +854,200 @@ async fn train_removes_car_with_stored_not_run_after_restart() {
     );
 }
 
+/// The front and first follower have not finished their builds. The next
+/// followers branch independently from main, so their bases must be replayed.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
+    use hgl_ai_build::exec::{Checkout, Executor, local::Local};
+    use hgl_ai_proto::build::BuildJob;
+    use serde_json::{Value, json};
+
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let mut s = without_receipts(settings(), &["demo"]);
+    s.repos = vec!["demo".into()];
+    let rules = s.gates.get_mut("demo").unwrap();
+    rules.train = true;
+    rules.verdicts = vec!["macos".into()];
+    let url = r.seed.parent().unwrap().join("origin.git");
+    let url = url.to_str().unwrap();
+    let mut nodes = Vec::new();
+    let mut cars = Vec::new();
+    let mut gh = FakeGh::default()
+        .on(
+            "pullRequest(number:",
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+        )
+        .on(
+            "git/ref/heads/main",
+            &json!({"object":{"sha":r.m1}}).to_string(),
+        )
+        .on("compare/", r#"{"ahead_by":0}"#)
+        .on("/check-runs?", r#"{"check_runs":[]}"#)
+        .on("/status?", r#"{"statuses":[]}"#)
+        .on("Accept: application/vnd.github.v3.diff", "");
+    for pr in [7, 8, 9, 10, 3] {
+        let branch = format!("car-{pr}");
+        let head = commit_on(&r.seed, &branch, &r.m1, &branch, "change");
+        cars.push(json!({"pr":pr,"own":head,"head":head,"ready_at":"20261201T000000Z"}));
+        nodes
+            .push(json!({"number":pr,"baseRefName":"main","headRefName":branch,"headRefOid":head}));
+        let pull = json!({"number":pr,"state":"open","merged":false,"merge_commit_sha":null,
+            "mergeable":true,"mergeable_state":"clean","head":{"sha":head,"ref":branch,"repo":{"full_name":s.full("demo")}},
+            "base":{"ref":"main"},"draft":false});
+        gh = gh
+            .on(&format!("pulls/{pr}/files"), "[]")
+            .on(&format!("pulls/{pr}"), &pull.to_string())
+            .on(
+                &format!("issues/{pr}/comments?"),
+                &fixture("comments-clean.json").replace(HEAD, &head),
+            );
+    }
+    let batch = json!({"data":{"rateLimit":{"remaining":4900},"r0":{"main":{"target":{"oid":r.m1}},"pullRequests":{"nodes":nodes}}}});
+    let gh = auto_land_fixture(
+        gh.on("api graphql", &batch.to_string()),
+        &s.full("demo"),
+        &r.m1,
+    );
+    r.b.state_put(
+        "train.demo",
+        &json!({"cars":cars,"pending":null,"left":[]}).to_string(),
+    )
+    .await
+    .unwrap();
+    let mut one = parked_builder(&r).await;
+    one.platform = Platform::Macos;
+    one.slots = 2;
+    one.busy = 0;
+    let mut two = one.clone();
+    two.label = "second".into();
+    two.inbox = builder_inbox(&two.label).unwrap();
+    two.busy = 1;
+    r.b.builder_put(&one).await.unwrap();
+    r.b.builder_put(&two).await.unwrap();
+
+    let pass = async |b: &Bus| {
+        let pass = Box::pin(train::step_coordinator(
+            &gh,
+            &s,
+            b,
+            "demo",
+            url,
+            Some(&controller_builds()),
+        ))
+        .await
+        .unwrap();
+        assert!(pass.front.is_none());
+        assert!(pass.lines.iter().any(|s| s == "#7: gate waiting"));
+    };
+    let jobs = async || {
+        let mut jobs = Vec::<BuildJob>::new();
+        for builder in [&one.inbox, &two.inbox] {
+            let (notes, _) =
+                r.b.read_page(std::slice::from_ref(builder), 1, 64)
+                    .await
+                    .unwrap();
+            jobs.extend(
+                notes
+                    .iter()
+                    .filter(|n| n.note.kind == hgl_ai_proto::Kind::Build)
+                    .map(|n| serde_json::from_str::<BuildJob>(&n.note.body).unwrap()),
+            );
+        }
+        jobs.sort_by_key(|j| j.issue);
+        jobs
+    };
+    let dry = train::step(&gh, &s, &r.b, "demo", url, true, Some(&controller_builds()))
+        .await
+        .unwrap();
+    let planned = dry
+        .lines
+        .iter()
+        .filter(|line| line.contains("would build ahead"))
+        .collect::<Vec<_>>();
+    assert_eq!(planned.len(), 2, "{:?}", dry.lines);
+    assert!(planned[0].starts_with("#8:") && planned[1].starts_with("#9:"));
+    assert!(jobs().await.is_empty());
+    pass(&r.b).await;
+    let first = jobs().await;
+    assert_eq!(first.iter().map(|j| j.issue).collect::<Vec<_>>(), [7, 8, 9]);
+    let restarted = bus(&r.h).await;
+    pass(&restarted).await;
+    assert_eq!(jobs().await, first);
+    two.busy = 0;
+    r.b.builder_put(&two).await.unwrap();
+    pass(&restarted).await;
+    let jobs = jobs().await;
+    assert_eq!(
+        jobs.iter().map(|j| j.issue).collect::<Vec<_>>(),
+        [7, 8, 9, 10]
+    );
+    assert_eq!(
+        jobs[3].train_base,
+        cars[..3]
+            .iter()
+            .map(|c| c["head"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    );
+    let (mut infos, _, _) = crate::coord::round(&gh, &s).await.unwrap();
+    let table = crate::pipeline::lines(&r.b, &s, &infos, &batch, "")
+        .await
+        .unwrap();
+    let rows: Vec<Value> = table
+        .lines()
+        .filter_map(|l| l.strip_prefix("# car\t"))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    for (row, job) in rows.iter().skip(1).zip(jobs.iter().skip(1)) {
+        assert_eq!(row["state"], "building ahead");
+        assert_eq!(row["builds"][0]["job"], job.id);
+        assert_eq!(row["base"].as_str(), job.base.as_deref());
+    }
+    infos
+        .iter_mut()
+        .find(|p| p.row.number == 8)
+        .unwrap()
+        .row
+        .head = r.m1.clone();
+    let moved = crate::pipeline::lines(&r.b, &s, &infos, &batch, "")
+        .await
+        .unwrap();
+    assert!(
+        !moved.contains(&jobs[3].id),
+        "a moved predecessor invalidates the projected base"
+    );
+    let job = &jobs[3];
+    let exec = Local::new(
+        r.seed.parent().unwrap().join("build"),
+        Default::default(),
+        Default::default(),
+    );
+    let mut checkout = Checkout {
+        id: job.id.clone(),
+        repo: job.repo.clone(),
+        url: url.into(),
+        head: job.head.clone(),
+        base: job.base.clone(),
+        train_base: job.train_base.clone(),
+        issue: job.issue,
+        shell: false,
+    };
+    let ws = exec.prepare(&checkout).unwrap();
+    assert_eq!(ws.base_sha, job.base);
+    for pr in [7, 8, 9, 10] {
+        assert!(
+            std::path::Path::new(&ws.src)
+                .join(format!("car-{pr}"))
+                .exists()
+        );
+    }
+    checkout.train_base.swap(0, 1);
+    assert!(exec.prepare(&checkout).is_err());
+    assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
+}
+
 /// Build each Ready head onto its own proposed main, then rebuild admitted cars
 /// when the recipe changes. The second branch needs a file from the first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -859,10 +1055,11 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
     use crate::builds::{VerdictState, verdict_state};
     use serde_json::json;
 
-    let Some(r) = GateRig::start(true).await else {
+    let Some(r) = GateRig::start_with_slots(3).await else {
         return;
     };
     let follower = commit_on(&r.seed, "follower", &r.m1, "h.txt", "h\n");
+    let third = commit_on(&r.seed, "third", &r.m1, "third.txt", "third");
     let mut s = without_receipts(settings(), &["demo"]);
     s.repos = vec!["demo".into()];
     let rules = s.gates.get_mut("demo").unwrap();
@@ -884,6 +1081,7 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
             "r0": {"pullRequests": {"nodes": [
                 node(7, &r.head, "octo"),
                 node(8, &follower, "octo"),
+                node(11, &third, "octo"),
                 node(9, &follower, "foreign"),
                 node(10, &follower, "octo")
             ]}}
@@ -908,6 +1106,11 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
         .on("api graphql", &batch.to_string())
         .on("pulls/7/files", "[]")
         .on("pulls/8/files", "[]")
+        .on("pulls/11/files", "[]")
+        .on("issues/11/labels?", "[]")
+        .on("issues/11/events?", "[]")
+        .on("pulls/11", &pr(11, &third, "third"))
+        .on("issues/11/comments?", &reviewed(&third))
         .on("Accept: application/vnd.github.v3.diff", "")
         .on("pulls/7", &pr(7, &r.head, "feature"))
         .on("pulls/8", &pr(8, &follower, "follower"))
@@ -970,16 +1173,36 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
         .await
         .unwrap()
         .lines;
-    assert_eq!(lines, ["#7: entered train", "#8: entered train"]);
+    assert_eq!(
+        lines,
+        [
+            "#7: entered train",
+            "#8: entered train",
+            "#11: entered train"
+        ]
+    );
     assert_eq!(
         hgl_ai_build::store::runs(&r.b, None, false, 3)
             .await
             .unwrap()
             .len(),
-        2
+        3
     );
+    let third_base = hgl_ai_build::store::runs(&r.b, None, false, 3)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|run| run.head.as_deref() == Some(&third))
+        .unwrap()
+        .base
+        .unwrap();
+    assert_ne!(third_base, follower);
     let wait_for_passes = async || {
-        for (pr, head, base) in [(7, r.head.as_str(), r.m1.as_str()), (8, &follower, &r.head)] {
+        for (pr, head, base) in [
+            (7, r.head.as_str(), r.m1.as_str()),
+            (8, &follower, &r.head),
+            (11, &third, &third_base),
+        ] {
             tokio::time::timeout(Duration::from_secs(60), async {
                 loop {
                     match read_verdict(pr, head, base).await.unwrap() {

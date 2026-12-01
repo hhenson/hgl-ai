@@ -861,6 +861,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let id = new_build_id();
     let reply = reply_seat(&id)?;
     let job = BuildJob {
+        train_base: Vec::new(),
         v: BUILD_VERSION,
         id: id.clone(),
         repo: repo.clone(),
@@ -1359,6 +1360,7 @@ async fn shell(ctx: &Ctx, a: ShellArgs) -> anyhow::Result<i32> {
     hgl_ai_proto::check_head(&head)?;
     let id = new_build_id();
     let c = Checkout {
+        train_base: Vec::new(),
         id: id.clone(),
         repo: repo.clone(),
         url: cfg.github.clone_url_for(&repo),
@@ -1680,6 +1682,7 @@ mod tests {
 
     fn rec(label: &str, platform: Platform, reachable: bool, busy: u32) -> BuilderRecord {
         BuilderRecord {
+            projected_bases: true,
             power: Default::default(),
             label: label.into(),
             inbox: Seat::new(format!("builder-{label}")).unwrap(),

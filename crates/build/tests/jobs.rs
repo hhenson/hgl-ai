@@ -284,6 +284,7 @@ impl Rig {
 
     fn job(&self, id: &str, head: &str) -> BuildJob {
         BuildJob {
+            train_base: Vec::new(),
             v: BUILD_VERSION,
             id: id.into(),
             repo: "demo".into(),

@@ -122,6 +122,7 @@ impl World {
 
     fn checkout(&self, id: &str) -> Checkout {
         Checkout {
+            train_base: Vec::new(),
             id: id.into(),
             repo: "demo".into(),
             url: self.origin.clone(),
@@ -537,6 +538,7 @@ async fn receipt(
 fn job(id: &str, head: &str) -> (Note, Seat) {
     let reply = reply_seat(id).unwrap();
     let j = BuildJob {
+        train_base: Vec::new(),
         v: BUILD_VERSION,
         id: id.into(),
         repo: "demo".into(),

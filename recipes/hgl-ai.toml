@@ -118,7 +118,7 @@ needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
 name = "gh-gate-integration"
-run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib live_tests::gate::gate_builds_write_verdicts_and_a_moved_main_is_built_again -- --exact"
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- --exact live_tests::gate::gate_builds_write_verdicts_and_a_moved_main_is_built_again live_tests::train::queued_cars_build_the_entire_prefix_up_to_free_slots"
 platforms = ["linux", "macos"]
 # The test harness and its workspace dependencies.
 paths = [
