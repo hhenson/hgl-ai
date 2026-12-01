@@ -210,7 +210,7 @@ impl GateBuilds {
             && self.ahead.is_some()
             && (self.ahead.as_ref().is_some_and(|parts| !parts.is_empty())
                 && !builder.projected_bases
-                || spare_builders(bus, vec![builder.clone()], builder.platform)
+                || Box::pin(spare_builders(bus, vec![builder.clone()], builder.platform))
                     .await?
                     .is_empty())
         {
@@ -712,12 +712,12 @@ pub(crate) async fn verdict_state_with(
         let capacity = if let Requests::Train(Some((builds, _))) = requests
             && builds.ahead.is_some()
         {
-            match LandLock::acquire_named(
+            match Box::pin(LandLock::acquire_named(
                 bus,
                 &format!("lock.build.ahead.{platform}"),
                 builds.sender.as_str(),
                 std::time::Duration::ZERO,
-            )
+            ))
             .await
             {
                 Ok(lease) => Some(lease),
@@ -1128,7 +1128,7 @@ async fn resolve(
         .filter(|b| builds.ahead.as_ref().is_none_or(|parts| parts.is_empty()) || b.projected_bases)
         .collect();
     let live = if builds.ahead.is_some() {
-        let free = spare_builders(bus, live, platform).await?;
+        let free = Box::pin(spare_builders(bus, live, platform)).await?;
         if free.is_empty() {
             return Ok(VerdictState::Missing(Some(format!(
                 "no free {platform} builder slot"
