@@ -564,6 +564,15 @@ fn coordinator_train_repos(settings: &Settings) -> impl Iterator<Item = &str> {
         .filter(|repo| settings.train_allowed(repo) && settings.coordinator_lands(repo))
 }
 
+fn coordinator_train_settings(
+    cfg: &hgl_ai_config::Config,
+    s: &Settings,
+) -> anyhow::Result<Settings> {
+    let mut settings = s.clone();
+    settings.landing_host_id = Some(crossing::landing_host_id(cfg)?);
+    Ok(settings)
+}
+
 async fn coordinator_train_round(
     ctx: &Ctx,
     cfg: &hgl_ai_config::Config,
@@ -578,16 +587,13 @@ async fn coordinator_train_round(
             return;
         }
     };
-    let mut settings = s.clone();
-    if !cfg.github.landing_via_sudo {
-        match crossing::landing_host_id(cfg) {
-            Ok(id) => settings.landing_host_id = Some(id),
-            Err(_) => {
-                tracing::warn!("train landing identity unavailable");
-                return;
-            }
+    let settings = match coordinator_train_settings(cfg, s) {
+        Ok(settings) => settings,
+        Err(_) => {
+            tracing::warn!("train landing identity unavailable");
+            return;
         }
-    }
+    };
     for repo in coordinator_train_repos(&settings) {
         let url = cfg.github.clone_url_for(repo);
         match hgl_ai_gh::train::step_coordinator(gh, &settings, bus, repo, &url, Some(&builds))
@@ -1345,6 +1351,21 @@ fn formula(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coordinator_train_holder_identifies_client_with_delegated_landing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = hgl_ai_config::Config::new("test");
+        cfg.paths.data_dir = dir.path().to_string_lossy().into_owned();
+        for delegated in [false, true] {
+            cfg.github.landing_via_sudo = delegated;
+            let settings = Settings::from_config(&cfg).unwrap();
+            let settings = coordinator_train_settings(&cfg, &settings).unwrap();
+            let id = crossing::landing_host_id(&cfg).unwrap();
+            assert_eq!(settings.landing_host_id.as_deref(), Some(id.as_str()));
+            assert!(hgl_ai_gh::lock::holder(&settings, "train").ends_with(&format!(") id {id}")));
+        }
+    }
 
     #[test]
     fn coordinator_train_requires_both_repository_opt_ins() {
