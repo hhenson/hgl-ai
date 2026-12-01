@@ -332,6 +332,7 @@ async fn register(bus: &Bus, repo: &Repo) {
         memcap_gb: 1,
         work_root_free_gb: 1,
         min_free_gb: None,
+        free_measured: false,
         updated_at: hgl_ai_proto::utc_now_stamp(),
         accounts_capable: true,
         seats: vec![SeatRecord {

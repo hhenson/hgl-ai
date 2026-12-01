@@ -226,6 +226,7 @@ impl<B: BusApi> Bridge<B> {
                 })
                 .collect()
         };
+        let free = self.free_gb();
         let rec = HostRecord {
             host: self.cfg.host.clone(),
             bridge: Some(BridgeInstance {
@@ -235,8 +236,9 @@ impl<B: BusApi> Bridge<B> {
             }),
             seats,
             memcap_gb: self.cfg.limits.memcap_gb,
-            work_root_free_gb: self.free_gb().unwrap_or(0),
+            work_root_free_gb: free.unwrap_or(0),
             min_free_gb: Some(self.cfg.limits.min_free_gb),
+            free_measured: free.is_some(),
             updated_at: hgl_ai_proto::utc_now_stamp(),
             accounts_capable: true,
         };

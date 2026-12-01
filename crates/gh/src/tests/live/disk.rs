@@ -21,6 +21,7 @@ async fn beat(b: &Bus, free: u64, at: DateTime<Utc>) {
         memcap_gb: 1,
         work_root_free_gb: free,
         min_free_gb: Some(200),
+        free_measured: true,
         updated_at: utc_stamp(at),
         accounts_capable: true,
     })

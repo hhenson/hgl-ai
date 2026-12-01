@@ -1970,6 +1970,7 @@ mod tests {
             memcap_gb: 64,
             work_root_free_gb: 200,
             min_free_gb: None,
+            free_measured: false,
             bridge: None,
             accounts_capable: false,
             updated_at: utc_now_stamp(),

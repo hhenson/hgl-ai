@@ -86,7 +86,9 @@ fn stamp_time(s: &str) -> Option<DateTime<Utc>> {
 }
 
 /// Each host's newest fresh heartbeat; `min_free_gb` from the heartbeat, else `default_min`.
-/// A host with no minimum (0) is not watched.
+/// A host with no minimum (0) is not watched, nor one whose newest heartbeat has no reading
+/// (`free_measured` false: a failed probe, or a bridge too old to say), which keeps its
+/// last level (review 6122762587).
 pub(crate) fn host_disks(
     records: &[HostRecord],
     default_min: u64,
@@ -107,6 +109,7 @@ pub(crate) fn host_disks(
     }
     newest
         .into_iter()
+        .filter(|(_, (_, r))| r.free_measured)
         .map(|(host, (_, r))| HostDisk {
             host,
             free_gb: r.work_root_free_gb,
@@ -333,6 +336,7 @@ mod tests {
             memcap_gb: 1,
             work_root_free_gb: free,
             min_free_gb: min,
+            free_measured: true,
             updated_at: at.into(),
             accounts_capable: true,
         }
@@ -373,6 +377,16 @@ mod tests {
                 rec("old", 1, Some(200), "20261130T100000Z"),
                 rec("legacy", 150, None, "20261130T115900Z"),
                 rec("off", 0, Some(0), "20261130T115900Z"),
+                // A failed probe writes 0: no reading, not a full disk.
+                HostRecord {
+                    free_measured: false,
+                    ..rec("unread", 0, Some(200), "20261130T115900Z")
+                },
+                rec("flaky", 0, Some(200), "20261130T115000Z"),
+                HostRecord {
+                    free_measured: false,
+                    ..rec("flaky", 0, Some(200), "20261130T115900Z")
+                },
                 rec("\u{1b}[31m", 0, Some(1), "20261130T115900Z"),
             ],
             100,
