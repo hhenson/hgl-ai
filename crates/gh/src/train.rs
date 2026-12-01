@@ -2980,7 +2980,13 @@ pub async fn drop_car<G: crate::exec::Gh>(
         }
         return Ok(true);
     }
-    let lock = LandLock::acquire(bus, repo, "train drop", std::time::Duration::ZERO).await?;
+    let lock = LandLock::acquire(
+        bus,
+        repo,
+        &crate::lock::holder(settings, "train drop"),
+        std::time::Duration::ZERO,
+    )
+    .await?;
     let result = async {
         let mut snapshot = read(bus, repo).await?;
         if let Some(p) = &snapshot.train.pending {

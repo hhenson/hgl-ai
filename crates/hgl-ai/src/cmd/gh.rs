@@ -1064,6 +1064,8 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         hgl_ai_gh::train::drop_car(&ReadOnly(gh), &s, &bus, &repo, pr, &url, true)
                             .await
                     } else {
+                        let mut s = s;
+                        s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
                         hgl_ai_gh::train::drop_car(&gh, &s, &bus, &repo, pr, &url, false).await
                     }
                     .map_err(train_error)?;
