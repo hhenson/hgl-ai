@@ -41,6 +41,7 @@ pub mod lock;
 pub mod merge;
 pub mod pins;
 mod pipeline;
+pub mod power;
 pub mod precheck;
 pub use intent::progress;
 pub mod release;

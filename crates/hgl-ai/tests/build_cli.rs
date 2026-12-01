@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 
 use hgl_ai_proto::build::{BuilderRecord, Platform};
 
+#[cfg(feature = "integration-tests")]
+#[path = "build_cli/handoff.rs"]
+mod handoff;
+
 /// This host's platform: the one its builder advertises and builds.
 fn platform() -> &'static str {
     Platform::current()

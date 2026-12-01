@@ -84,7 +84,9 @@ The server user's step of `server install`:
 `server uninstall` removes them, keeping the server user's home and JetStream store
 unless `--purge`, which also removes the user. On macOS `stop` unloads each daemon
 (`launchctl bootout`); `status` then reports it `installed, not loaded`, and `start`
-loads it (`bootstrap`) before `kickstart`.
+loads it (`bootstrap`) before `kickstart`. `uninstall` boots out only loaded
+daemons and removes every installed plist; if a daemon stays loaded, it reports it,
+purges nothing, and can be run again.
 
 For the coordinator token and its permissions, see the [credential table](install.md#credentials).
 
@@ -644,6 +646,69 @@ coordinator, console and Slack service accounts. It also checks admin group
 membership and access to the installing owner's home. To probe both accounts from the
 owner's shell, run `sudo -v` first. Service output goes to
 `/Library/Logs/hgl-ai/{bridge,builder}.log`.
+
+### Attended single-user Mac
+
+Use separate service accounts on shared or unattended hosts. The optional
+single-user client shares the console user's UID and kernel. It relies on
+Seatbelt around every seat and builder step. Builder steps can reach services
+on loopback. A Mac running the hub or a controller must stay awake.
+
+**Rollout.** This installer prepares private state. Activation requires both
+installed launchers to support the selected roles' single-user profile check.
+The required profile is the owner's 172-pass revision `bcfd2cbf`, including
+its final process-info rules. Recheck it in the owner's login after a macOS
+update. The launcher integration and live install are tracked on
+[#412](https://github.com/hhenson/hgl-ai/issues/412).
+
+Use a client configuration with the fleet's repository owner, bare repository
+names, GitHub note authors and seats. Set `single_user.fleet_bot` to the
+expected bot login in `github.note_authors`. Under `[single_user.seat_keys]`,
+map each permitted sender name to its publishing host's **public** user NKey.
+To receive screen answers and digests, set `screen` in that table to the
+screen-role credential's public NKey. The bridge publishes these messages
+on its screen connection. For controller ticks, map `console` to the
+console-role key. For forwarded Ready and Receipt notes, map the original
+sender and the configured coordinator seat to their respective public keys.
+The coordinator verifies the stored source signature before signing the
+forward with the original publisher's key identity.
+
+Install the signing update on the publishers and coordinator first. A key shared by
+several seats authenticates the host for all names mapped to that key. Owner
+notes use the console's protected subject. Single-user clients require a hub
+with separate role accounts. Setting `single_user.sleep_capable`
+to true requires a host without the hub or controller.
+
+From the console login, run
+
+```sh
+hgl-ai --config "$fleet_config" client install --single-user --host "$label" \
+  --hub "$hub" --token-file "$seat_credential"
+```
+
+Supply `--builder-token-file` with a separate builder-role NKey to include the
+builder. The installer creates `~/.hgl-ai-single-user` with mode 0700. Place
+the following files beneath it with mode 0600, then rerun the command.
+
+| File | Used for |
+| --- | --- |
+| `github.token` | A fleet bot token. Install checks the identity with `gh api user` in a clean environment. |
+| `cli-home/.codex/auth.json` | A Codex file login. The installer initializes `cli-home/.codex/config.toml` with file storage. |
+| `cli-home/.kimi-code/config.toml` and `cli-home/.kimi-code/credentials/<key>.json` | A managed Kimi file login. |
+| `claude.oauth` | A Claude setup token for the CLI process. |
+| `gemini.key` | A Gemini API key for agy. All agy bindings, including fallbacks, must use Gemini. |
+
+When the source configuration includes a screen, install also verifies and
+copies its screen-role credential and checks the logins for its bindings.
+Plain `hgl-ai doctor` uses the private installed configuration and seat key
+for its hub boundary check, including when an older default configuration
+exists.
+
+The bot token is required on every client. Vendor credentials are required
+for the configured runtimes. Keep the personal CLI homes and login keychain
+separate. Use `client uninstall --single-user` to remove the login items.
+Adding `--purge` also removes the generated configuration and copied hub
+credentials. The stack's vendor logins and worktrees are retained.
 
 ### Linux seat host and builder
 

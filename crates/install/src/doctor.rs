@@ -98,6 +98,7 @@ mod podman;
 pub use macos::record_bridge_sign_in;
 pub use podman::podman_checks;
 mod separation;
+mod single_user;
 
 pub use codex::*;
 use console::*;
@@ -109,6 +110,28 @@ use separation::*;
 pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     let env = sys.env();
     let mut out = Vec::new();
+    if env.os == crate::Os::MacOs && crate::client::single_user::present(sys) {
+        return match crate::client::single_user::installed_config(sys) {
+            Ok(c) => single_user::checks(sys, hub, &c).await,
+            Err(_) => vec![Check::fail(
+                "config",
+                "private stack configuration missing or invalid",
+                "complete the single-user client install",
+            )],
+        };
+    }
+    let config = crate::load_config(sys, env);
+    match &config {
+        Ok(Some(c)) if c.single_user.is_some() => return single_user::checks(sys, hub, c).await,
+        Err(_) if env.os == crate::Os::MacOs => {
+            return vec![Check::fail(
+                "config",
+                "invalid macOS configuration",
+                "check the configuration before probing CLI logins",
+            )];
+        }
+        _ => {}
+    }
     if env.os == crate::Os::Linux && sys.exists(&podman::podman_unit(sys)) {
         out.extend(podman_checks(sys));
     }
@@ -119,7 +142,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         .then(|| service::system_account(sys, Service::Bridge))
         .flatten()
         .map(|(user, _)| user);
-    let cfg = match crate::load_config(sys, env) {
+    let cfg = match config {
         Ok(Some(c)) => {
             out.push(Check::ok(
                 "config",
@@ -131,6 +154,13 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 ),
             ));
             out.push(Check::ok("owner timezone", c.owner.timezone.name()));
+            if c.node_policy().main_node && c.power.portable {
+                out.push(Check::warn(
+                    "main node power",
+                    c.node_policy().label(),
+                    "keep the main node awake",
+                ));
+            }
             if let Ok(text) = sys.read_to_string(&env.config_path) {
                 out.push(github_defaults_check(&text, &c));
             }
@@ -439,6 +469,22 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         }
         if reached {
             live_hosts = hub.hosts(&health_cfg).await;
+            if let Ok(hosts) = &live_hosts {
+                for host in hosts
+                    .iter()
+                    .filter(|h| h.policy.main_node && h.policy.can_sleep)
+                {
+                    out.push(Check::fail(
+                        "main node power",
+                        format!(
+                            "{}: {}",
+                            hgl_ai_proto::redact::single_line(&host.host, 32),
+                            host.policy.label()
+                        ),
+                        "disable power.can_sleep in this host's client configuration",
+                    ));
+                }
+            }
         }
         if hub_host {
             let rerender = "render nats.conf from the registry again (`hgl-ai server \
@@ -2863,6 +2909,8 @@ mod tests {
 
     fn host(name: &str, accounts_capable: bool) -> hgl_ai_proto::HostRecord {
         hgl_ai_proto::HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
             host: name.into(),
             seats: Vec::new(),
             memcap_gb: 0,
@@ -2898,6 +2946,7 @@ mod tests {
             model: String::new(),
             effort: None,
             turn: Some(hgl_ai_proto::SeatTurn {
+                through: None,
                 task: None,
                 review: false,
                 started_at: String::new(),
