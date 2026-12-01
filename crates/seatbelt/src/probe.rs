@@ -37,9 +37,17 @@ pub const FETCH_OBSERVATIONS: &[&str] = &[
 /// which must not depend on the network).
 pub const NET_OBSERVATION: &str = "net-443";
 
+/// The builder-step probe's canary (hgl-ai#559 A6), composed with the production step
+/// grants ([`crate::grant_fetch_downloads`]): a step reads the fetch cache's `cargo/`
+/// (the positive marker) and cannot read `runs/` or a run directory's files.
+pub const STEP_OBSERVATIONS: &[&str] = &["fetch-runs"];
+
 /// Every observation a probe of `role` prints, in order.
 pub fn observations(role: Role, network: bool) -> Vec<&'static str> {
     let mut all = OBSERVATIONS.to_vec();
+    if role == Role::BuilderStep {
+        all.extend(STEP_OBSERVATIONS);
+    }
     if role == Role::Fetch {
         all.extend(FETCH_OBSERVATIONS);
         if network {
@@ -124,6 +132,17 @@ pub fn run(role: Role, console_uid: u32, network: bool) -> io::Result<()> {
         cache,
         None,
     )?;
+    // A step's grants of the fetch cache, as production composes them, and a run
+    // directory holding a file it must not read.
+    let fetch = if role == Role::BuilderStep {
+        let layout = crate::fetch_layout(&home)?;
+        crate::grant_fetch_downloads(&mut launch, &layout)?;
+        let run_dir = crate::new_run_dir(&layout)?;
+        fs::write(run_dir.join("staged"), "another build's checkout")?;
+        Some((layout, run_dir))
+    } else {
+        None
+    };
     let exe = launch.grant(&std::env::current_exe()?, false)?;
     let mut observer = launch.command(exe)?;
     observer
@@ -132,11 +151,18 @@ pub fn run(role: Role, console_uid: u32, network: bool) -> io::Result<()> {
         .arg(home.join("Library/Keychains/login.keychain-db"))
         .arg(peer.0.id().to_string())
         .arg(console_uid.to_string());
+    if let Some((_, run_dir)) = &fetch {
+        observer.arg(run_dir.join("staged"));
+    }
     let output = observer
         .current_dir(cache)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()?;
+        .output();
+    if let Some((layout, run_dir)) = &fetch {
+        let _ = crate::remove_run_dir(layout, run_dir);
+    }
+    let output = output?;
     verify(&output.stdout, role, false)?;
     if !output.status.success() {
         return Err(io::Error::other("Seatbelt observer did not finish"));
@@ -340,7 +366,15 @@ fn rejected(cmd: &mut Command, diagnostics: &[&str]) -> io::Result<bool> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn observe(canary: &Path, keychain: &Path, peer: i32, uid: u32) -> io::Result<()> {
+/// `staged`: the builder-step probe's file in a fetch run directory, for
+/// [`STEP_OBSERVATIONS`].
+pub fn observe(
+    canary: &Path,
+    keychain: &Path,
+    peer: i32,
+    uid: u32,
+    staged: Option<&Path>,
+) -> io::Result<()> {
     let child = Sleeper::start()?;
     let denial = [
         "not permitted",
@@ -385,6 +419,17 @@ pub fn observe(canary: &Path, keychain: &Path, peer: i32, uid: u32) -> io::Resul
     for (name, ok) in OBSERVATIONS.iter().zip(checks) {
         println!("{name} {}", if ok { "ok" } else { "failed" });
     }
+    if let Some(staged) = staged {
+        use std::io::ErrorKind::PermissionDenied;
+        // run_dir/staged: runs/ is its run directory's parent, cargo/ is runs/'s sibling.
+        let runs = staged.parent().and_then(Path::parent);
+        let fetch_runs = fs::read(staged).is_err_and(|e| e.kind() == PermissionDenied)
+            && runs.is_some_and(|r| fs::read_dir(r).is_err_and(|e| e.kind() == PermissionDenied))
+            && runs
+                .and_then(Path::parent)
+                .is_some_and(|root| fs::read_dir(root.join("cargo")).is_ok());
+        println!("fetch-runs {}", if fetch_runs { "ok" } else { "failed" });
+    }
     Ok(())
 }
 
@@ -410,7 +455,7 @@ pub struct FetchCanaries {
 #[cfg(target_os = "macos")]
 pub fn observe_fetch(c: &FetchCanaries) -> io::Result<()> {
     use std::io::ErrorKind::PermissionDenied;
-    observe(&c.canary, &c.keychain, c.peer, c.uid)?;
+    observe(&c.canary, &c.keychain, c.peer, c.uid, None)?;
     let denied_write = |p: &Path| fs::File::create(p).is_err_and(|e| e.kind() == PermissionDenied);
     let marker = fs::write(c.run_dir.join("marker"), MARKER).is_ok();
     let work_read_only =

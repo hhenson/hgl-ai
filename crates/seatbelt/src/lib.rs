@@ -191,6 +191,15 @@ pub fn remove_at(
     unlinkat(dir, name, AtFlags::REMOVEDIR)
 }
 
+/// A build step's view of the fetch cache (hgl-ai#559 A6): `cargo/` and `npm/` read
+/// only, nothing else of it (not `runs/`, which hold other builds' staged checkouts).
+/// The builder-step probe composes the same grants.
+pub fn grant_fetch_downloads(launch: &mut Launch, layout: &FetchLayout) -> io::Result<()> {
+    launch.grant(&layout.cargo, false)?;
+    launch.grant(&layout.npm, false)?;
+    Ok(())
+}
+
 /// The production fetch profile (hgl-ai#559 invariants B) for one run: the checkout
 /// read only (not its `.git`), `run_dir` (a fresh `runs/<random>/`, which holds this
 /// launch's scratch) and the fetch cache's `cargo/` and `npm/` read and write, the npm
@@ -921,7 +930,9 @@ mod tests {
             .map(|c| format!("{c} ok"))
             .collect();
         assert!(probe::verify(base.join("\n").as_bytes(), Role::Fetch, false).is_err());
-        assert!(probe::verify(base.join("\n").as_bytes(), Role::BuilderStep, false).is_ok());
+        // A builder-step probe must also show a step cannot read the fetch runs (A6).
+        assert!(probe::verify(base.join("\n").as_bytes(), Role::BuilderStep, false).is_err());
+        assert!(probe::verify(base.join("\n").as_bytes(), Role::Seat, false).is_ok());
     }
 
     /// hgl-ai#559 invariants B: the composed fetch profile is fetch-base (not common.sb),

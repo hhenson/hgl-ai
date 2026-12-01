@@ -1218,7 +1218,9 @@ mod tests {
     /// where an archive belongs. The supervisor's next actions (verifying, removing the
     /// run directory, sealing the next one, preparing the shared directories, linking
     /// the step Cargo home) create, write, truncate or remove nothing outside, and do
-    /// not hang.
+    /// not hang. The sites (amendment to the invariants note): the run directory's
+    /// home, stage and marker, the registry and git directories. The npm configuration
+    /// is in no run directory (`the_fetch_cache_layout_is_apart_from_the_step_cache`).
     #[test]
     fn a_hostile_child_leads_the_supervisor_nowhere_outside() {
         let f = fixture();
@@ -1236,6 +1238,7 @@ mod tests {
                 fs::remove_dir_all(run.join("home")).unwrap();
                 std::os::unix::fs::symlink(&outside, run.join("home")).unwrap();
                 std::os::unix::fs::symlink(outside.join("credential"), run.join("marker")).unwrap();
+                std::os::unix::fs::symlink(&outside, run.join("stage")).unwrap();
                 let cargo_home = &f.paths.layout.cargo;
                 let _ = fs::remove_dir_all(cargo_home.join("registry"));
                 fs::create_dir_all(cargo_home.join(REG)).unwrap();

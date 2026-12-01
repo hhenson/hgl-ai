@@ -81,8 +81,7 @@ impl Local {
         // the fetch cache's root (its `runs/` hold other builds' staged checkouts). The
         // steps' Cargo home links to them, and npm reads them as its cache.
         let fetched = hgl_ai_seatbelt::fetch_layout(&home)?;
-        run.grant(&fetched.cargo, false)?;
-        run.grant(&fetched.npm, false)?;
+        hgl_ai_seatbelt::grant_fetch_downloads(&mut run, &fetched)?;
         run.set_env("CARGO_HOME", cache.join("cargo"));
         run.set_env("npm_config_cache", &fetched.npm);
         let npm_logs = cache.join("npm-logs");

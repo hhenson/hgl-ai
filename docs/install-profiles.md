@@ -470,7 +470,8 @@ the root, `runs/`, another run directory and the npm configuration not
 writable, account preferences and `/opt/homebrew/var` unreadable,
 `localhost:443` refused, and a hard link of a toolchain file not writable.
 `doctor` repeats the check as `Seatbelt fetch`, with a permitted connection on
-443 as well.
+443 as well. The builder-step check, composed with the steps' grants, adds that
+a step reads `cargo/` but cannot read `runs/`.
 
 Inside the profile, configuration and project code are still kept out. Each
 fetch runs offline first. If that fails, or leaves a package out, it runs

@@ -46,6 +46,8 @@ enum Command {
         keychain: std::path::PathBuf,
         peer: i32,
         console_uid: u32,
+        /// The builder-step probe's file in a fetch run directory (hgl-ai#559 A6).
+        staged: Option<std::path::PathBuf>,
     },
     /// The fetch profile's canaries (`seatbelt-probe fetch`, hgl-ai#559).
     #[cfg(target_os = "macos")]
@@ -187,8 +189,15 @@ fn dispatch(
             keychain,
             peer,
             console_uid,
+            staged,
         } => Box::pin(async move {
-            hgl_ai_seatbelt::probe::observe(&canary, &keychain, peer, console_uid)?;
+            hgl_ai_seatbelt::probe::observe(
+                &canary,
+                &keychain,
+                peer,
+                console_uid,
+                staged.as_deref(),
+            )?;
             Ok(0)
         }),
         #[cfg(target_os = "macos")]
