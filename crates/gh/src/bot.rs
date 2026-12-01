@@ -321,14 +321,21 @@ pub fn note_state(comments: &[Comment]) -> Option<NoteState> {
 /// `at 1f461fa7g` or `at 1f461fa7_old`). A `Ready` must give at least 8.
 /// The task a note line names: `Ready: <owner/>repo#issue`.
 static NOTE_TASK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:ready|approved|landed)\b:?\s+(?:[a-z0-9_.-]+/)?([a-z0-9_.-]+)#([0-9]+)\b")
-        .unwrap()
+    Regex::new(
+        r"(?i)\b(?:ready|approved|landed)\b:?\s+(?:([a-z0-9_.-]+)/)?([a-z0-9_.-]+)#([0-9]+)\b",
+    )
+    .unwrap()
 });
 
-/// The `repo` (without its owner) and issue a note's first line names, when it names one.
-pub fn note_task(first: &str) -> Option<(String, u64)> {
+/// The task a note's first line names, when it names one: its owner when qualified
+/// (`owner/repo#N`), repository and issue.
+pub fn note_task(first: &str) -> Option<(Option<String>, String, u64)> {
     let m = NOTE_TASK.captures(first)?;
-    Some((m[1].to_string(), m[2].parse().ok()?))
+    Some((
+        m.get(1).map(|o| o.as_str().to_string()),
+        m[2].to_string(),
+        m[3].parse().ok()?,
+    ))
 }
 
 static DECLARED_HEAD: LazyLock<Regex> =
@@ -387,7 +394,7 @@ pub struct ReadyMark {
     pub cleared: Option<String>,
     /// The `repo#issue` the standing Ready names (repo without its owner): the task this
     /// pull request at `head` is for (hgl-ai#538).
-    pub task: Option<(String, u64)>,
+    pub task: Option<(Option<String>, String, u64)>,
 }
 
 /// The [`ReadyMark`] the note comments leave at `head`.
@@ -480,11 +487,11 @@ mod tests {
         let t = |s: &str| note_task(s);
         assert_eq!(
             t("[claude] Ready: hgl-ai#538 at 54ab2c32"),
-            Some(("hgl-ai".into(), 538))
+            Some((None, "hgl-ai".into(), 538))
         );
         assert_eq!(
             t("[codex] (w5) Ready: o/r#7 at 1f461fa7"),
-            Some(("r".into(), 7))
+            Some((Some("o".into()), "r".into(), 7))
         );
         assert_eq!(t("[codex] Ready at 1f461fa7"), None);
         assert_eq!(t("[codex] Ready: see #7"), None);
@@ -651,7 +658,7 @@ mod tests {
                 declared: Some(H1.to_owned()),
                 at: at(&t(3)),
                 cleared: at(&t(2)),
-                task: Some(("r".into(), 7)),
+                task: Some((Some("o".into()), "r".into(), 7)),
             }
         );
         assert_eq!(mark(&all[..3]).at, at(&t(3)));

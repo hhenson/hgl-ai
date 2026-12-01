@@ -131,11 +131,12 @@ pub struct TaskFile {
     /// (PROTO-21): verdicts go to the task's tree with the newest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_seq: Option<u64>,
-    /// The task generation (hgl-ai#538, PROTO-25): the stream sequence of the newest `assign`
-    /// (a review tree: `review`) a turn in this tree ran. An ending note naming another
-    /// generation leaves the tree alone.
+    /// The newest assignment of the task this tree knows of (hgl-ai#538, PROTO-25): the stream
+    /// sequence of its `assign`, written when a turn takes one, else inherited from the
+    /// task's `HGL_TREES` records. It never goes back. An end covering a lower one leaves
+    /// the tree alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generation: Option<u64>,
+    pub assign_seq: Option<u64>,
     /// Implementor trees: the local branch when it differs from the remote branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_branch: Option<String>,
@@ -607,7 +608,7 @@ impl Trees {
             class: None,
             class_seq: None,
             handoff_seq: None,
-            generation: None,
+            assign_seq: None,
         })
     }
 
@@ -817,7 +818,7 @@ impl Trees {
             class: None,
             class_seq: None,
             handoff_seq: None,
-            generation: None,
+            assign_seq: None,
             local_branch: None,
         })
     }
@@ -930,6 +931,21 @@ impl Trees {
             _ => None,
         };
         let deleted = local.as_ref().filter(|_| taken.is_none());
+        // Salvage first, or nothing (hgl-ai#538, PROTO-25 rule 6): a checkout whose files
+        // salvage cannot read (its worktree metadata missing or broken, or no `.git` at
+        // all) and that holds anything besides `.git` is kept, and the removal fails, to be
+        // reported and tried again; never deleted unsalvaged.
+        if !resumed && src.is_dir() {
+            let holds_files = std::fs::read_dir(&src)
+                .map(|rd| rd.flatten().any(|e| e.file_name() != ".git"))
+                .unwrap_or(true);
+            if holds_files && !(checkout && self.git.checkout_git_dir(&src)?.is_some()) {
+                return Err(TreeError::Invalid(format!(
+                    "{}: its files cannot be salvaged (no readable worktree metadata); the tree is kept",
+                    src.display()
+                )));
+            }
+        }
         if !resumed {
             // A git killed with the turn may have left its lock; salvage reads through an
             // index of its own either way. Its `HEAD` and the branch it deletes, detached
@@ -1326,7 +1342,7 @@ impl Trees {
                     class: None,
                     class_seq: None,
                     handoff_seq: None,
-                    generation: None,
+                    assign_seq: None,
                     seq: None,
                 },
             };
@@ -1352,7 +1368,7 @@ impl Trees {
             class_seq: f.class_seq,
             seq: f.seq,
             handoff_seq: f.handoff_seq,
-            generation: f.generation,
+            assign_seq: f.assign_seq,
         }
     }
 

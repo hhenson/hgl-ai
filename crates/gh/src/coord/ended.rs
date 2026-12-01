@@ -1,31 +1,29 @@
-//! Tasks that ended outside `gh land` (hgl-ai#538, docs/protocol.md PROTO-25): the
-//! coordinator sends the `landed` or `closed` note `gh land` would have sent, to `all`, so
-//! each bridge removes the task's trees (PROTO-14).
+//! Tasks whose pull request merged outside `gh land` (hgl-ai#538, docs/protocol.md
+//! PROTO-25): the coordinator sends the `landed` note `gh land` would have sent, to `all`, so
+//! each bridge removes the task's trees (PROTO-14). Fail-safe and narrow: one proof only.
 //!
-//! A task is `(repo, issue, generation)`; the generation is the stream sequence of its
-//! `assign` (a review tree's: its `review`), kept in `task.json` and `HGL_TREES`. An end
-//! names its generation, and a bridge removes only a tree of that generation, so no end,
-//! sent late or again, touches a reassigned task. Evidence (the architect's note on #538):
-//!
-//! 1. PR proof: the pull request recorded for this task generation, by the repository, its
-//!    number and its head from the task's standing `Ready` comment, is merged or closed at
-//!    that head. Never a branch name: a fork, or another pull request on a reused branch,
-//!    proves nothing. A review tree's pull request is its own number.
-//! 2. Issue proof: the issue closed after the generation's newest tree was made, and the
-//!    recorded pull request, if any, is not open.
-//! 3. Unknown defers: no answer for the task, no recorded pull request where one is needed,
-//!    or a recorded one GitHub did not answer for, ends nothing this round.
-//! 4. One publisher: a pull request or task with a landing record in flight
-//!    (`landing.<repo>.<pr>`), or a pull request in `landed.log`, is `gh land`'s.
-//! 5. Replay: an end is recorded (`pending`) before it is sent and cleared with the stream
-//!    sequence it was published at; a resend after a stop is the same message, and one
-//!    after the hub's duplicate window ends only the same generation.
+//! - The proof: the pull request recorded for the task's assignment, by repository, number
+//!   and head, merged at that head. A pull request is recorded for an assignment when a note
+//!   author's standing `Ready` on it names the task at its head and the task's own `ready`
+//!   note at that head is on the bus after the assignment's `assign`. A branch name, an
+//!   issue's state, a closed pull request or a `Ready` from before the assignment ends
+//!   nothing; those stay manual.
+//! - The fence: the end carries the assignment's `assign_seq`; a bridge removes only trees
+//!   whose assignment is at most that, so a later assignment is never ended. A task with a
+//!   tree whose assignment is unknown, or more than one pull request recorded for the
+//!   assignment with any of them open or unanswered, is left alone.
+//! - One publisher: a pull request with a landing record (`landing.<repo>.<pr>`) or in
+//!   `landed.log` is `gh land`'s.
+//! - Replay: an end is recorded (`pending`) before it is sent. Before it is sent, or sent
+//!   again after a stop, it is dropped if a tree now records a later assignment, and looked
+//!   for on the stream by its message id: one found there is recorded with its sequence, not
+//!   sent again.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::{Bus, BusError};
-use hgl_ai_proto::{Kind, Note, Seat, TreeRecord, check_head, utc_stamp};
+use hgl_ai_proto::{Kind, Note, Seat, TaskKey, TreeRecord, check_head, utc_stamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -33,42 +31,24 @@ use crate::exec::{self, Gh};
 use crate::table::PrInfo;
 use crate::{Result, Settings, progress, state};
 
-/// `HGL_STATE` key of the task generations' recorded pull requests, the ends sent and the
-/// ends not yet sent.
+/// `HGL_STATE` key of the recorded pull requests, the ends sent and those not yet sent.
 pub const KEY_ENDED: &str = "coord.ended";
-/// Task generations asked about per query.
-const CHUNK: usize = 25;
+/// Pull requests asked about per query.
+const CHUNK: usize = 40;
+/// Notes read per page when looking for a task's `ready` note.
+const PAGE: usize = 256;
 
-/// One generation of a task with trees: `repo#number@generation`, implementor or review.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Gen {
-    pub repo: String,
-    pub number: u64,
-    /// `None`: trees made before generations were recorded.
-    pub generation: Option<u64>,
-    pub review: bool,
-    /// The newest `created_at` of its trees.
-    pub newest_tree: Option<DateTime<Utc>>,
+fn task_key(repo: &str, number: u64) -> String {
+    format!("{repo}#{number}")
 }
 
-impl Gen {
-    fn key(&self) -> String {
-        gen_key(&self.repo, self.number, self.generation)
-    }
-}
-
-fn gen_key(repo: &str, number: u64, generation: Option<u64>) -> String {
-    match generation {
-        Some(g) => format!("{repo}#{number}@{g}"),
-        None => format!("{repo}#{number}@-"),
-    }
-}
-
-/// The pull request recorded for a task generation (rule 1).
+/// A pull request recorded for an assignment of a task (the proof's evidence).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Recorded {
     pub pr: u64,
     pub head: String,
+    /// The assignment it was recorded for.
+    pub assign_seq: u64,
 }
 
 /// An end sent: its stamp and the stream sequence it was published at.
@@ -81,10 +61,10 @@ struct Sent {
 /// `HGL_STATE/coord.ended`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Record {
-    /// The pull request each task generation's standing `Ready` named, by [`gen_key`].
+    /// The pull requests recorded for each task (`repo#number`).
     #[serde(default)]
-    recorded: BTreeMap<String, Recorded>,
-    /// The ends sent, by [`gen_key`], while the generation's trees remain.
+    recorded: BTreeMap<String, Vec<Recorded>>,
+    /// The ends sent, by `repo#number@assign_seq`, while the task's trees remain.
     #[serde(default)]
     sent: BTreeMap<String, Sent>,
     /// Ends recorded and not yet published, sent as recorded.
@@ -92,235 +72,242 @@ struct Record {
     pending: Vec<Note>,
 }
 
-/// A task generation GitHub says is over.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct End {
-    pub repo: String,
-    pub number: u64,
-    pub generation: Option<u64>,
-    pub kind: Kind,
-    pub at: DateTime<Utc>,
-    /// The pull request that merged or closed (PR proof).
-    pub pr: Option<u64>,
-    pub head: Option<String>,
-    pub merge: Option<String>,
+fn sent_key(repo: &str, number: u64, assign_seq: Option<u64>) -> String {
+    format!(
+        "{repo}#{number}@{}",
+        assign_seq.map_or("-".into(), |a| a.to_string())
+    )
 }
 
-impl End {
-    fn key(&self) -> String {
-        gen_key(&self.repo, self.number, self.generation)
-    }
-
-    pub(crate) fn note(&self, s: &Settings) -> Note {
-        let at = self.at.format("%Y-%m-%dT%H:%M:%SZ");
-        let generation = self
-            .generation
-            .map_or(String::new(), |g| format!(" (generation {g})"));
-        let (repo, n) = (&self.repo, self.number);
-        let body = match (self.kind, self.pr) {
-            (Kind::Landed, Some(pr)) if pr != n => format!(
-                "[coord] Landed: {repo}#{n}{generation}: pull request #{pr} merged at {at} outside `gh land`; the bridges remove the task's trees."
-            ),
-            (Kind::Landed, _) => format!(
-                "[coord] Landed: {repo}#{n}{generation} merged at {at} outside `gh land`; the bridges remove the task's trees."
-            ),
-            (_, Some(pr)) if pr != n => format!(
-                "[coord] Closed: {repo}#{n}{generation}: pull request #{pr} closed unmerged at {at}; the bridges remove the task's trees (unpushed work is salvaged)."
-            ),
-            _ => format!(
-                "[coord] Closed: {repo}#{n}{generation} closed at {at}; the bridges remove the task's trees (unpushed work is salvaged)."
-            ),
-        };
-        let mut note = Note::new(s.coord_seat.clone(), Seat::broadcast(), self.kind, body);
-        // GitHub's time: a resend is the same message, and the hub drops it.
-        note.created_at = utc_stamp(self.at);
-        note.repo = Some(self.repo.clone());
-        note.issue = self.number;
-        note.generation = self.generation;
-        note.head = self.head.clone().filter(|h| check_head(h).is_ok());
-        note.base = self
-            .merge
-            .clone()
-            .filter(|h| self.kind == Kind::Landed && check_head(h).is_ok());
-        note
-    }
+/// A task's trees as the registry has them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Trees {
+    /// The newest assignment any of them records (`assign_seq`).
+    pub assigned: Option<u64>,
+    /// The highest effective assignment (`assign_seq`, else `seq`); `None` when a tree has
+    /// neither: the fence cannot be set, and the task is left alone.
+    pub fence: Option<u64>,
 }
 
-/// The protocol's `YYYYMMDDTHHMMSSZ` stamp.
-fn parse_stamp(s: &str) -> Option<DateTime<Utc>> {
-    chrono::NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%SZ")
-        .ok()
-        .map(|t| t.and_utc())
-}
-
-/// The task generations of `trees` in configured repositories.
-pub(crate) fn generations(trees: &[TreeRecord], repos: &[String]) -> Vec<Gen> {
-    let mut by: BTreeMap<(String, u64, Option<u64>, bool), Gen> = BTreeMap::new();
+/// The tasks of `trees` in configured repositories.
+pub(crate) fn tasks(trees: &[TreeRecord], repos: &[String]) -> BTreeMap<TaskKey, Trees> {
+    let mut by: BTreeMap<TaskKey, (Option<u64>, Option<u64>, bool)> = BTreeMap::new();
     for t in trees {
         if t.task.issue == 0 || !repos.contains(&t.task.repo) {
             continue;
         }
-        let g = by
-            .entry((t.task.repo.clone(), t.task.issue, t.generation, t.review))
-            .or_insert_with(|| Gen {
-                repo: t.task.repo.clone(),
-                number: t.task.issue,
-                generation: t.generation,
-                review: t.review,
-                newest_tree: None,
-            });
-        g.newest_tree = g.newest_tree.max(parse_stamp(&t.created_at));
+        let e = by.entry(t.task.clone()).or_default();
+        e.0 = e.0.max(t.assign_seq);
+        match t.assign_seq.or(t.seq) {
+            Some(a) => e.1 = e.1.max(Some(a)),
+            None => e.2 = true,
+        }
     }
-    by.into_values().collect()
+    by.into_iter()
+        .map(|(k, (assigned, fence, unknown))| {
+            (
+                k,
+                Trees {
+                    assigned,
+                    fence: fence.filter(|_| !unknown),
+                },
+            )
+        })
+        .collect()
 }
 
-/// Record the pull request each standing `Ready` names for its task (rule 1): the task's
-/// newest implementor generation with trees, the pull request's number and head. Only
-/// pull requests read this round with a `Ready` at their head by a note author count.
-fn record_ready(rec: &mut Record, gens: &[Gen], infos: &[PrInfo]) {
+/// Whether the task's own `ready` note at `head` is on the bus after `assign_seq`: the
+/// standing `Ready` is this assignment's, not one from before it.
+async fn ready_after(
+    b: &Bus,
+    s: &Settings,
+    task: &TaskKey,
+    head: &str,
+    assign_seq: u64,
+) -> Result<bool> {
+    let mut from = assign_seq + 1;
+    loop {
+        let (notes, last) = b
+            .read_page(std::slice::from_ref(&s.controller), from, PAGE)
+            .await?;
+        if notes.iter().any(|n| {
+            n.seq > assign_seq
+                && n.note.kind == Kind::Ready
+                && n.note.task().as_ref() == Some(task)
+                && n.note
+                    .head
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(head))
+        }) {
+            return Ok(true);
+        }
+        match last {
+            Some(l) => from = l + 1,
+            None => return Ok(false),
+        }
+    }
+}
+
+/// Record the pull request each standing `Ready` names for its task's current assignment,
+/// when the task's `ready` note at that head followed the assignment. Never moved to a
+/// later assignment: a new one needs its own `Ready`.
+async fn record_ready(
+    b: &Bus,
+    s: &Settings,
+    rec: &mut Record,
+    tasks: &BTreeMap<TaskKey, Trees>,
+    infos: &[PrInfo],
+) -> Result<()> {
     for i in infos {
         let Some(issue) = i.ready_task else { continue };
-        let newest = gens
-            .iter()
-            .filter(|g| !g.review && g.repo == i.row.repo && g.number == issue)
-            .filter_map(|g| g.generation)
-            .max();
-        let Some(generation) = newest else { continue };
-        rec.recorded.insert(
-            gen_key(&i.row.repo, issue, Some(generation)),
-            Recorded {
-                pr: i.row.number,
-                head: i.row.head.clone(),
-            },
-        );
+        let task = TaskKey {
+            repo: i.row.repo.clone(),
+            issue,
+        };
+        let Some(assign_seq) = tasks.get(&task).and_then(|t| t.assigned) else {
+            continue;
+        };
+        let entry = Recorded {
+            pr: i.row.number,
+            head: i.row.head.clone(),
+            assign_seq,
+        };
+        let key = task_key(&task.repo, issue);
+        if rec.recorded.get(&key).is_some_and(|l| l.contains(&entry)) {
+            continue;
+        }
+        if !ready_after(b, s, &task, &entry.head, assign_seq).await? {
+            continue;
+        }
+        let list = rec.recorded.entry(key).or_default();
+        // A new head of the same pull request for the same assignment replaces the old.
+        list.retain(|r| (r.pr, r.assign_seq) != (entry.pr, entry.assign_seq));
+        list.push(entry);
     }
+    Ok(())
 }
 
-/// The query for `gens`: each one's issue or pull request, and its recorded pull request.
-/// Repositories are variables, never query text.
-pub(crate) fn query(
-    owner: &str,
-    gens: &[(Gen, Option<Recorded>)],
-) -> (String, Vec<(String, String)>) {
+/// The query for the pull requests `prs` (`repo`, number): their state at merge.
+pub(crate) fn query(owner: &str, prs: &[(String, u64)]) -> (String, Vec<(String, String)>) {
     let mut decl = String::from("$owner: String!");
     let mut body = String::new();
     let mut vars = vec![("owner".to_string(), owner.to_string())];
-    for (i, (g, recorded)) in gens.iter().enumerate() {
+    for (i, (repo, pr)) in prs.iter().enumerate() {
         decl.push_str(&format!(", $r{i}: String!"));
-        vars.push((format!("r{i}"), g.repo.clone()));
+        vars.push((format!("r{i}"), repo.clone()));
         body.push_str(&format!(
-            "  t{i}: repository(owner: $owner, name: $r{i}) {{\n    item: issueOrPullRequest(number: {}) {{ __typename ... on Issue {{ state closedAt }} ... on PullRequest {{ ...P }} }}\n",
-            g.number
+            "  p{i}: repository(owner: $owner, name: $r{i}) {{ pullRequest(number: {pr}) {{ number state mergedAt headRefOid mergeCommit {{ oid }} }} }}\n"
         ));
-        if let Some(r) = recorded {
-            body.push_str(&format!(
-                "    pr: pullRequest(number: {}) {{ ...P }}\n",
-                r.pr
-            ));
-        }
-        body.push_str("  }\n");
     }
-    let q = format!(
-        "query Ended({decl}) {{\n  rateLimit {{ cost remaining resetAt }}\n{body}}}\nfragment P on PullRequest {{ number state mergedAt closedAt headRefOid mergeCommit {{ oid }} }}"
-    );
+    let q = format!("query Ended({decl}) {{\n  rateLimit {{ cost remaining resetAt }}\n{body}}}");
     (q, vars)
 }
 
-fn time(v: &Value, k: &str) -> Option<DateTime<Utc>> {
-    v.get(k)
-        .and_then(Value::as_str)
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc))
-}
-
-fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
-    v.get(k).and_then(Value::as_str)
-}
-
-/// A merged or closed pull request `p`: its kind and time.
-fn pr_closed(p: &Value) -> Option<(Kind, DateTime<Utc>)> {
-    match text(p, "state")? {
-        "MERGED" => Some((Kind::Landed, time(p, "mergedAt")?)),
-        "CLOSED" => Some((Kind::Closed, time(p, "closedAt")?)),
-        _ => None,
-    }
-}
-
-/// What GitHub's answer `r` says of generation `g` with its recorded pull request: its end,
-/// or `None` (open, or not known: rule 3).
-pub(crate) fn judge(g: &Gen, recorded: Option<&Recorded>, r: &Value) -> Option<End> {
-    let item = r.get("item").filter(|v| !v.is_null())?;
-    let end = |kind, at, pr: Option<u64>, p: Option<&Value>| End {
-        repo: g.repo.clone(),
-        number: g.number,
-        generation: g.generation,
-        kind,
-        at,
-        pr,
-        head: p.and_then(|p| text(p, "headRefOid")).map(str::to_string),
-        merge: p
-            .and_then(|p| p.pointer("/mergeCommit/oid"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-    };
-    // Not evidence for trees made after it (rule 2).
-    let after_trees = |at: DateTime<Utc>| g.newest_tree.is_some_and(|made| made < at);
-    if g.review {
-        // A review tree's task is its pull request: the number names it exactly.
-        if text(item, "__typename") != Some("PullRequest") {
-            return None;
-        }
-        let (kind, at) = pr_closed(item)?;
-        return Some(end(kind, at, Some(g.number), Some(item)));
-    }
-    // Rule 1: the recorded pull request, merged or closed at the recorded head.
-    let recorded_pr = match recorded {
-        Some(rec) => Some((rec, r.get("pr").filter(|v| !v.is_null())?)),
-        None => None,
-    };
-    if let Some((rec, p)) = recorded_pr
-        && p.get("number").and_then(Value::as_u64) == Some(rec.pr)
-        && text(p, "headRefOid").is_some_and(|h| h.eq_ignore_ascii_case(&rec.head))
-        && let Some((kind, at)) = pr_closed(p)
-        && after_trees(at)
-    {
-        return Some(end(kind, at, Some(rec.pr), Some(p)));
-    }
-    // Rule 2: the issue closed after the trees, its recorded pull request not open.
-    if text(item, "__typename") == Some("Issue")
-        && text(item, "state") == Some("CLOSED")
-        && let Some(at) = time(item, "closedAt")
-        && after_trees(at)
-        && !recorded_pr.is_some_and(|(_, p)| text(p, "state") == Some("OPEN"))
-    {
-        return Some(end(Kind::Closed, at, None, None));
-    }
-    None
-}
-
-/// The ends GitHub's answers give for `gens`, in chunks of [`CHUNK`].
-pub(crate) async fn read<G: Gh>(
+/// GitHub's answers, by (`repo`, number); none where there was none.
+async fn read<G: Gh>(
     gh: &G,
     s: &Settings,
-    gens: &[(Gen, Option<Recorded>)],
-) -> Result<Vec<End>> {
-    let mut out = Vec::new();
-    for chunk in gens.chunks(CHUNK) {
+    prs: &[(String, u64)],
+) -> Result<BTreeMap<(String, u64), Value>> {
+    let mut out = BTreeMap::new();
+    for chunk in prs.chunks(CHUNK) {
         let (q, vars) = query(&s.owner, chunk);
         let vars: Vec<(&str, String)> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
         let pages = exec::graphql(gh, &q, &vars, false).await?;
         let Some(data) = pages.first().and_then(|p| p.get("data")) else {
             continue;
         };
-        for (i, (g, recorded)) in chunk.iter().enumerate() {
-            if let Some(r) = data.get(format!("t{i}")).filter(|r| !r.is_null())
-                && let Some(e) = judge(g, recorded.as_ref(), r)
+        for (i, key) in chunk.iter().enumerate() {
+            if let Some(p) = data
+                .pointer(&format!("/p{i}/pullRequest"))
+                .filter(|p| !p.is_null())
             {
-                out.push(e);
+                out.insert(key.clone(), p.clone());
             }
         }
     }
     Ok(out)
+}
+
+/// A task the answers prove over: its recorded pull request merged at its head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct End {
+    pub repo: String,
+    pub number: u64,
+    pub assign_seq: u64,
+    pub at: DateTime<Utc>,
+    pub pr: u64,
+    pub head: String,
+    pub merge: Option<String>,
+}
+
+impl End {
+    pub(crate) fn note(&self, s: &Settings) -> Note {
+        let (repo, n, pr, a) = (&self.repo, self.number, self.pr, self.assign_seq);
+        let at = self.at.format("%Y-%m-%dT%H:%M:%SZ");
+        let body = if pr == n {
+            format!(
+                "[coord] Landed: {repo}#{n} merged at {at} outside `gh land` (assignments up to {a}); the bridges remove the trees."
+            )
+        } else {
+            format!(
+                "[coord] Landed: {repo}#{n}: pull request #{pr} merged at {at} outside `gh land` (assignments up to {a}); the bridges remove the task's trees."
+            )
+        };
+        let mut note = Note::new(s.coord_seat.clone(), Seat::broadcast(), Kind::Landed, body);
+        // GitHub's time: a resend is the same message, and the hub drops it.
+        note.created_at = utc_stamp(self.at);
+        note.repo = Some(repo.clone());
+        note.issue = n;
+        note.assign_seq = Some(a);
+        note.head = Some(self.head.clone()).filter(|h| check_head(h).is_ok());
+        note.base = self.merge.clone().filter(|h| check_head(h).is_ok());
+        note
+    }
+}
+
+fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(Value::as_str)
+}
+
+/// The end `answers` prove for `task` with the pull requests `recorded` for it: one recorded
+/// for its newest assignment merged at its recorded head, the others for that assignment
+/// answered and none open. Anything unknown is no end.
+pub(crate) fn judge(
+    task: &TaskKey,
+    recorded: &[Recorded],
+    answers: &BTreeMap<(String, u64), Value>,
+) -> Option<End> {
+    let newest = recorded.iter().map(|r| r.assign_seq).max()?;
+    let mut merged = None;
+    for r in recorded.iter().filter(|r| r.assign_seq == newest) {
+        let p = answers.get(&(task.repo.clone(), r.pr))?;
+        match text(p, "state")? {
+            "OPEN" => return None,
+            "MERGED"
+                if p.get("number").and_then(Value::as_u64) == Some(r.pr)
+                    && text(p, "headRefOid").is_some_and(|h| h.eq_ignore_ascii_case(&r.head)) =>
+            {
+                let at = text(p, "mergedAt")
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())?
+                    .with_timezone(&Utc);
+                merged = Some(End {
+                    repo: task.repo.clone(),
+                    number: task.issue,
+                    assign_seq: newest,
+                    at,
+                    pr: r.pr,
+                    head: r.head.clone(),
+                    merge: p
+                        .pointer("/mergeCommit/oid")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                });
+            }
+            _ => {}
+        }
+    }
+    merged
 }
 
 /// Pull requests `gh land` recorded in `landed.log`: it sent their notes itself.
@@ -335,51 +322,53 @@ fn landed_by_gh_land(log: &str) -> BTreeSet<(String, u64)> {
         .collect()
 }
 
-/// The pull requests and tasks of `repo` with a landing record in flight (rule 4).
-async fn landing(b: &Bus, repo: &str) -> Result<(BTreeSet<u64>, BTreeSet<u64>)> {
-    let (mut prs, mut tasks) = (BTreeSet::new(), BTreeSet::new());
-    let prefix = format!("landing.{repo}.");
-    for key in b.state_keys(&prefix).await? {
-        let Some(pr) = key
-            .strip_prefix(&prefix)
-            .and_then(|n| n.parse::<u64>().ok())
-        else {
-            continue;
-        };
-        if let Some(p) = progress::read(b, repo, pr).await? {
-            prs.insert(pr);
-            tasks.extend(p.task);
-        }
-    }
-    Ok((prs, tasks))
-}
-
 async fn save(b: &Bus, rec: &Record, revision: u64) -> std::result::Result<u64, BusError> {
     let text = serde_json::to_string(rec).expect("ends encode");
     b.state_update(KEY_ENDED, &text, revision).await
 }
 
-/// Publish the pending ends as recorded, then record each with its stream sequence and
-/// clear them, in one write. `None`: another coordinator wrote first.
+/// Publish the pending ends, then record each with its stream sequence and clear them, in
+/// one write. An end a tree's later assignment supersedes is dropped; one already on the
+/// stream (a stop after its publish) is recorded with the sequence found there, not sent
+/// again. `None`: another coordinator wrote first.
 async fn flush(b: &Bus, rec: &mut Record, revision: u64) -> Result<Option<u64>> {
     if rec.pending.is_empty() {
         return Ok(Some(revision));
     }
+    let trees = b.trees().await?;
     for n in std::mem::take(&mut rec.pending) {
-        let receipt = b.send(&n).await?;
+        let task = n.task();
+        let newer = trees
+            .iter()
+            .any(|t| Some(&t.task) == task.as_ref() && t.assign_seq > n.assign_seq);
+        if newer {
+            tracing::info!(
+                "dropped the {} of {}#{}: a tree records a later assignment",
+                n.kind,
+                n.repo.as_deref().unwrap_or(""),
+                n.issue
+            );
+            continue;
+        }
+        let seq = match b
+            .retained_note(Some(&Seat::broadcast()), 1, &n.msg_id())
+            .await?
+        {
+            Some(found) => found.seq,
+            None => b.send(&n).await?.seq,
+        };
         tracing::info!(
-            "sent {} for {}#{} generation {:?} at seq {}",
+            "{} for {}#{} (assignments up to {:?}) at seq {seq}",
             n.kind,
             n.repo.as_deref().unwrap_or(""),
             n.issue,
-            n.generation,
-            receipt.seq
+            n.assign_seq
         );
         rec.sent.insert(
-            gen_key(n.repo.as_deref().unwrap_or(""), n.issue, n.generation),
+            sent_key(n.repo.as_deref().unwrap_or(""), n.issue, n.assign_seq),
             Sent {
                 at: n.created_at.clone(),
-                seq: receipt.seq,
+                seq,
             },
         );
     }
@@ -405,35 +394,55 @@ pub(crate) async fn round<G: Gh>(
         ),
         None => (Record::default(), 0),
     };
-    // Ends a stopped round recorded go first, as recorded.
+    // Ends a stopped round recorded go first.
     let Some(revision) = flush(b, &mut rec, revision).await? else {
         return Ok(());
     };
-    let gens = generations(&b.trees().await?, &s.repos);
+    let tasks = tasks(&b.trees().await?, &s.repos);
     let before = rec.clone();
-    // Forget the generations whose trees are gone.
-    let live: BTreeSet<String> = gens.iter().map(Gen::key).collect();
-    rec.sent.retain(|k, _| live.contains(k));
+    // Forget the tasks whose trees are gone.
+    let live: BTreeSet<String> = tasks.keys().map(|t| task_key(&t.repo, t.issue)).collect();
     rec.recorded.retain(|k, _| live.contains(k));
+    rec.sent
+        .retain(|k, _| k.rsplit_once('@').is_some_and(|(t, _)| live.contains(t)));
     if let Some(infos) = infos {
-        record_ready(&mut rec, &gens, infos);
+        record_ready(b, s, &mut rec, &tasks, infos).await?;
     }
-    let asked: Vec<(Gen, Option<Recorded>)> = gens
-        .into_iter()
-        .filter(|g| !rec.sent.contains_key(&g.key()))
-        .map(|g| {
-            let r = rec.recorded.get(&g.key()).cloned();
-            (g, r)
+    // The tasks with a fence and recorded pull requests, and no end sent for the newest.
+    let asked: Vec<(TaskKey, Vec<Recorded>)> = tasks
+        .iter()
+        .filter(|(_, t)| t.fence.is_some())
+        .filter_map(|(task, t)| {
+            let list = rec.recorded.get(&task_key(&task.repo, task.issue))?;
+            let newest = list.iter().map(|r| r.assign_seq).max()?;
+            // Only a pull request recorded for the task's current assignment can end it.
+            if Some(newest) != t.assigned {
+                return None;
+            }
+            let sent = rec
+                .sent
+                .contains_key(&sent_key(&task.repo, task.issue, Some(newest)));
+            (!sent).then(|| (task.clone(), list.clone()))
         })
         .collect();
     if !asked.is_empty() {
-        let ends = read(gh, s, &asked).await?;
+        let prs: Vec<(String, u64)> = asked
+            .iter()
+            .flat_map(|(t, l)| l.iter().map(|r| (t.repo.clone(), r.pr)))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let answers = read(gh, s, &prs).await?;
+        let ends: Vec<End> = asked
+            .iter()
+            .filter_map(|(t, l)| judge(t, l, &answers))
+            .collect();
         // After the read: a landing that merged during it has its record by now or, done,
         // its line in `landed.log`; the record is read first, as it goes after the line.
-        let mut landings = BTreeMap::new();
+        let mut in_flight = BTreeSet::new();
         for e in &ends {
-            if !landings.contains_key(&e.repo) {
-                landings.insert(e.repo.clone(), landing(b, &e.repo).await?);
+            if progress::read(b, &e.repo, e.pr).await?.is_some() {
+                in_flight.insert((e.repo.clone(), e.pr));
             }
         }
         let landed = b
@@ -442,15 +451,27 @@ pub(crate) async fn round<G: Gh>(
             .map(|e| landed_by_gh_land(&e.value))
             .unwrap_or_default();
         for e in ends {
-            let (prs, tasks) = &landings[&e.repo];
-            let gh_lands = tasks.contains(&e.number)
-                || e.pr
-                    .is_some_and(|pr| prs.contains(&pr) || landed.contains(&(e.repo.clone(), pr)));
-            if gh_lands {
-                tracing::info!(task = %e.key(), pr = ?e.pr, "left to gh land");
+            let key = (e.repo.clone(), e.pr);
+            if in_flight.contains(&key) || landed.contains(&key) {
+                tracing::info!(task = %task_key(&e.repo, e.number), pr = e.pr, "left to gh land");
                 continue;
             }
             rec.pending.push(e.note(s));
+            // The pull request's own review trees, fenced by what the registry has of them.
+            let pr_task = TaskKey {
+                repo: e.repo.clone(),
+                issue: e.pr,
+            };
+            if e.pr != e.number
+                && let Some(fence) = tasks.get(&pr_task).and_then(|t| t.fence)
+            {
+                let review = End {
+                    number: e.pr,
+                    assign_seq: fence,
+                    ..e.clone()
+                };
+                rec.pending.push(review.note(s));
+            }
         }
     }
     if rec == before {
@@ -470,14 +491,13 @@ pub(crate) async fn round<G: Gh>(
 mod tests {
     use super::*;
     use crate::testutil::settings;
-    use hgl_ai_proto::TaskKey;
     use serde_json::json;
 
     const H: &str = "1111111111111111111111111111111111111111";
     const B: &str = "3333333333333333333333333333333333333333";
     const M: &str = "2222222222222222222222222222222222222222";
 
-    fn tree(issue: u64, review: bool, generation: Option<u64>, created: &str) -> TreeRecord {
+    fn tree(issue: u64, assign_seq: Option<u64>, seq: Option<u64>) -> TreeRecord {
         TreeRecord {
             host: "h".into(),
             seat: Seat::new("w1").unwrap(),
@@ -485,261 +505,154 @@ mod tests {
                 repo: "alpha".into(),
                 issue,
             },
-            review,
+            review: false,
             path: "/w".into(),
             branch: Some("codex/q7-x".into()),
-            created_at: created.into(),
+            created_at: "20261130T100000Z".into(),
             size_bytes: 0,
             families: Vec::new(),
             class: None,
             class_seq: None,
-            seq: None,
+            seq,
             handoff_seq: None,
-            generation,
+            assign_seq,
         }
     }
 
-    fn gen7() -> Gen {
-        generations(
-            &[tree(7, false, Some(40), "20261130T100000Z")],
-            &["alpha".into()],
-        )
-        .remove(0)
+    fn t7() -> TaskKey {
+        TaskKey {
+            repo: "alpha".into(),
+            issue: 7,
+        }
     }
 
-    fn pr(n: u64, state: &str, at: &str, head: &str) -> Value {
+    fn pr(n: u64, state: &str, head: &str) -> Value {
         json!({"number": n, "state": state,
-               "mergedAt": if state == "MERGED" { json!(at) } else { Value::Null },
-               "closedAt": if state == "OPEN" { Value::Null } else { json!(at) },
+               "mergedAt": if state == "MERGED" { json!("2026-11-30T12:00:00Z") } else { Value::Null },
                "headRefOid": head,
                "mergeCommit": if state == "MERGED" { json!({"oid": M}) } else { Value::Null }})
     }
 
-    fn issue(state: &str, closed: Option<&str>) -> Value {
-        json!({"__typename": "Issue", "state": state, "closedAt": closed})
-    }
-
-    fn rec12() -> Recorded {
+    fn rec(pr: u64, head: &str, assign_seq: u64) -> Recorded {
         Recorded {
-            pr: 12,
-            head: H.into(),
+            pr,
+            head: head.into(),
+            assign_seq,
         }
     }
 
+    fn answers(list: &[Value]) -> BTreeMap<(String, u64), Value> {
+        list.iter()
+            .map(|p| {
+                (
+                    ("alpha".to_string(), p["number"].as_u64().unwrap()),
+                    p.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// The fence is the highest effective assignment (a legacy tree's `seq`); a tree with
+    /// neither leaves the task without one (review 6123430846: legacy trees).
     #[test]
-    fn generations_group_trees_by_task_generation_and_kind() {
-        let mut other = tree(9, false, None, "x");
-        other.task.repo = "elsewhere".into();
-        let g = generations(
+    fn tasks_take_the_highest_assignment_and_unknown_means_no_fence() {
+        let t = tasks(
             &[
-                tree(7, false, Some(40), "20261130T100000Z"),
-                tree(7, false, Some(40), "20261130T110000Z"),
-                tree(7, false, Some(55), "20261201T100000Z"),
-                tree(7, true, Some(41), "20261130T100000Z"),
-                other,
+                tree(7, Some(40), Some(40)),
+                tree(7, Some(55), Some(41)),
+                tree(8, None, Some(30)),
+                tree(9, Some(20), None),
+                tree(9, None, None),
             ],
             &["alpha".into()],
         );
-        let keys: Vec<(String, bool)> = g.iter().map(|g| (g.key(), g.review)).collect();
+        let get = |n: u64| {
+            t[&TaskKey {
+                repo: "alpha".into(),
+                issue: n,
+            }]
+                .clone()
+        };
         assert_eq!(
-            keys,
-            [
-                ("alpha#7@40".into(), false),
-                ("alpha#7@41".into(), true),
-                ("alpha#7@55".into(), false)
-            ]
+            get(7),
+            Trees {
+                assigned: Some(55),
+                fence: Some(55)
+            }
         );
-        assert_eq!(g[0].newest_tree, parse_stamp("20261130T110000Z"));
+        assert_eq!(
+            get(8),
+            Trees {
+                assigned: None,
+                fence: Some(30)
+            }
+        );
+        assert_eq!(
+            get(9),
+            Trees {
+                assigned: Some(20),
+                fence: None
+            }
+        );
     }
 
     #[test]
-    fn repositories_are_variables_and_the_recorded_pr_is_asked_by_number() {
-        let (q, vars) = query("o", &[(gen7(), Some(rec12()))]);
+    fn repositories_are_variables_and_prs_are_asked_by_number() {
+        let (q, vars) = query("o", &[("alpha".into(), 12)]);
         assert!(q.starts_with("query Ended($owner: String!, $r0: String!)"));
-        assert!(q.contains("issueOrPullRequest(number: 7)"));
-        assert!(q.contains("pr: pullRequest(number: 12) { ...P }"));
+        assert!(q.contains("pullRequest(number: 12)"));
         assert!(vars.contains(&("r0".into(), "alpha".into())));
         assert!(!q.contains("headRefName"), "never by branch");
     }
 
-    /// Rule 1: the recorded pull request merged in the UI at its recorded head lands the
-    /// generation; the note names it.
+    /// The one proof: the recorded pull request merged at its recorded head; the note
+    /// carries the assignment it was recorded for.
     #[test]
-    fn the_recorded_pull_request_merged_at_its_head_lands_the_generation() {
-        let r =
-            json!({"item": issue("OPEN", None), "pr": pr(12, "MERGED", "2026-11-30T12:00:00Z", H)});
-        let e = judge(&gen7(), Some(&rec12()), &r).unwrap();
-        assert_eq!(
-            (e.kind, e.pr, e.generation),
-            (Kind::Landed, Some(12), Some(40))
-        );
+    fn the_recorded_pull_request_merged_at_its_head_lands_the_task() {
+        let e = judge(&t7(), &[rec(12, H, 55)], &answers(&[pr(12, "MERGED", H)])).unwrap();
+        assert_eq!((e.pr, e.assign_seq), (12, 55));
         let n = e.note(&settings());
         n.validate().unwrap();
-        assert_eq!(n.recipient, Seat::broadcast());
-        assert_eq!(n.generation, Some(40));
+        assert_eq!(
+            (n.kind, n.recipient.clone()),
+            (Kind::Landed, Seat::broadcast())
+        );
+        assert_eq!(n.assign_seq, Some(55));
         assert_eq!(n.created_at, "20261130T120000Z");
         assert_eq!((n.head.as_deref(), n.base.as_deref()), (Some(H), Some(M)));
         assert!(
             n.body.starts_with(
-                "[coord] Landed: alpha#7 (generation 40): pull request #12 merged at 2026-11-30T12:00:00Z"
+                "[coord] Landed: alpha#7: pull request #12 merged at 2026-11-30T12:00:00Z outside `gh land` (assignments up to 55)"
             ),
             "{}",
             n.body
         );
-        // The same end is the same message; another generation's is another.
-        assert_eq!(n.msg_id(), e.note(&settings()).msg_id());
-        let mut other = e.clone();
-        other.generation = Some(41);
-        assert_ne!(n.msg_id(), other.note(&settings()).msg_id());
-        // Closed unmerged at its head: `closed`.
-        let r =
-            json!({"item": issue("OPEN", None), "pr": pr(12, "CLOSED", "2026-11-30T12:00:00Z", H)});
-        let e = judge(&gen7(), Some(&rec12()), &r).unwrap();
-        assert_eq!((e.kind, e.pr), (Kind::Closed, Some(12)));
-        assert_eq!(e.note(&settings()).base, None);
-        assert!(
-            e.note(&settings())
-                .body
-                .contains("pull request #12 closed unmerged")
-        );
-    }
-
-    /// Review 6123144403, P1: another pull request, or the recorded one at another head,
-    /// proves nothing; nor does a merge older than the generation's trees.
-    #[test]
-    fn only_the_recorded_pull_request_at_its_head_proves_an_end() {
-        let open = issue("OPEN", None);
-        // PR 99 merged at head B on the same branch: not the recorded PR.
-        let r = json!({"item": open, "pr": pr(99, "MERGED", "2026-11-30T12:00:00Z", B)});
-        assert_eq!(judge(&gen7(), Some(&rec12()), &r), None);
-        // The recorded PR merged at another head than its Ready named.
-        let r = json!({"item": open, "pr": pr(12, "MERGED", "2026-11-30T12:00:00Z", B)});
-        assert_eq!(judge(&gen7(), Some(&rec12()), &r), None);
-        // Merged before the generation's trees were made.
-        let r = json!({"item": open, "pr": pr(12, "MERGED", "2026-11-30T09:00:00Z", H)});
-        assert_eq!(judge(&gen7(), Some(&rec12()), &r), None);
-        // Open.
-        let r = json!({"item": open, "pr": pr(12, "OPEN", "", H)});
-        assert_eq!(judge(&gen7(), Some(&rec12()), &r), None);
-    }
-
-    /// Rule 3 (review 6123144403, P1): no recorded pull request, or no answer for it, ends
-    /// nothing while the issue is open; a branch is never looked at.
-    #[test]
-    fn unknown_defers() {
-        let open = json!({"item": issue("OPEN", None)});
-        assert_eq!(judge(&gen7(), None, &open), None);
         assert_eq!(
-            judge(&gen7(), Some(&rec12()), &open),
-            None,
-            "no answer for the PR"
-        );
-        assert_eq!(judge(&gen7(), None, &json!({"item": null})), None);
-        let mut no_branch = gen7();
-        no_branch.generation = None;
-        assert_eq!(judge(&no_branch, None, &open), None);
-    }
-
-    /// Rule 2 (review 6123144403, P2): the issue's own close after the generation's trees
-    /// ends it, whatever older merge there was; not while its recorded PR is open, and not
-    /// a close older than the trees.
-    #[test]
-    fn a_later_issue_close_ends_the_generation() {
-        let closed = issue("CLOSED", Some("2026-11-30T13:00:00Z"));
-        let e = judge(&gen7(), None, &json!({"item": closed})).unwrap();
-        assert_eq!((e.kind, e.pr, e.generation), (Kind::Closed, None, Some(40)));
-        assert_eq!(utc_stamp(e.at), "20261130T130000Z");
-        assert!(
-            e.note(&settings()).body.starts_with(
-                "[coord] Closed: alpha#7 (generation 40) closed at 2026-11-30T13:00:00Z"
-            )
-        );
-        // Its recorded PR, merged at another head long before: the close still ends it.
-        let old = pr(12, "MERGED", "2026-11-01T00:00:00Z", B);
-        let e = judge(&gen7(), Some(&rec12()), &json!({"item": closed, "pr": old})).unwrap();
-        assert_eq!(e.kind, Kind::Closed);
-        // Its recorded PR open: not yet.
-        let open = pr(12, "OPEN", "", H);
-        assert_eq!(
-            judge(
-                &gen7(),
-                Some(&rec12()),
-                &json!({"item": closed, "pr": open})
-            ),
-            None
-        );
-        // Closed before the generation's trees (a reopened issue's earlier close).
-        let early = issue("CLOSED", Some("2026-11-30T09:00:00Z"));
-        assert_eq!(judge(&gen7(), None, &json!({"item": early})), None);
-    }
-
-    #[test]
-    fn a_review_tree_ends_with_its_own_pull_request() {
-        let mut g = gen7();
-        g.review = true;
-        let mut item = pr(7, "MERGED", "2026-11-30T12:00:00Z", B);
-        item["__typename"] = json!("PullRequest");
-        let e = judge(&g, None, &json!({"item": item})).unwrap();
-        assert_eq!((e.kind, e.pr), (Kind::Landed, Some(7)));
-        let mut open = pr(7, "OPEN", "", B);
-        open["__typename"] = json!("PullRequest");
-        assert_eq!(judge(&g, None, &json!({"item": open})), None);
-        assert_eq!(
-            judge(
-                &g,
-                None,
-                &json!({"item": issue("CLOSED", Some("2026-11-30T13:00:00Z"))})
-            ),
-            None
+            n.msg_id(),
+            e.note(&settings()).msg_id(),
+            "a resend is the same message"
         );
     }
 
+    /// Fail-safe (review 6123430846): another head, a closed or open pull request, an
+    /// unanswered one, or a second recorded one still open: no end.
     #[test]
-    fn a_standing_ready_records_the_pull_request_for_the_newest_generation() {
-        let gens = generations(
-            &[
-                tree(7, false, Some(40), "20261130T100000Z"),
-                tree(7, false, Some(55), "20261201T100000Z"),
-                tree(7, true, Some(60), "20261201T100000Z"),
-            ],
-            &["alpha".into()],
-        );
-        let info = |number: u64, head: &str, ready_task: Option<u64>| PrInfo {
-            risk_high: false,
-            row: crate::table::Row {
-                repo: "alpha".into(),
-                number,
-                head: head.into(),
-                draft: false,
-                bot: crate::bot::BotState::Clean,
-                unresolved: 0,
-                checks: crate::table::Checks::Pass,
-                updated: "20261128T120000Z".into(),
-                detail: Default::default(),
-            },
-            branch: "codex/q7-x".into(),
-            base: "main".into(),
-            note: None,
-            ready_at: None,
-            ready_cleared: None,
-            ready_task,
-            url: String::new(),
-            review_url: None,
-        };
-        let mut rec = Record::default();
-        record_ready(
-            &mut rec,
-            &gens,
-            &[
-                info(12, H, Some(7)),
-                info(13, B, None),
-                info(14, B, Some(8)),
-            ],
-        );
-        assert_eq!(
-            rec.recorded.into_iter().collect::<Vec<_>>(),
-            [("alpha#7@55".to_string(), rec12())]
-        );
+    fn anything_but_the_proof_ends_nothing() {
+        let one = [rec(12, H, 55)];
+        let end = |l: &[Recorded], a: &[Value]| judge(&t7(), l, &answers(a));
+        assert_eq!(end(&one, &[pr(12, "MERGED", B)]), None, "another head");
+        assert_eq!(end(&one, &[pr(12, "CLOSED", H)]), None, "closed unmerged");
+        assert_eq!(end(&one, &[pr(12, "OPEN", H)]), None, "open");
+        assert_eq!(end(&one, &[]), None, "no answer");
+        let two = [rec(11, B, 55), rec(12, H, 55)];
+        let merged = pr(12, "MERGED", H);
+        assert_eq!(end(&two, &[pr(11, "OPEN", B), merged.clone()]), None);
+        assert_eq!(end(&two, &[merged.clone()]), None, "11 unanswered");
+        assert!(end(&two, &[pr(11, "CLOSED", B), merged.clone()]).is_some());
+        // A pull request recorded for an earlier assignment proves nothing for the newest.
+        let older = [rec(12, H, 40), rec(13, B, 55)];
+        assert_eq!(end(&older, &[merged, pr(13, "OPEN", B)]), None);
+        assert_eq!(end(&[], &[]), None);
     }
 
     #[test]

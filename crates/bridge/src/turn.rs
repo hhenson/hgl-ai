@@ -182,13 +182,12 @@ pub fn newest_handoff(notes: &[(u64, u64, Note)]) -> Option<u64> {
     handoffs(notes).max()
 }
 
-/// The task generation these notes start (PROTO-25): the stream sequence of the newest
-/// `assign` among them, or for a review tree the newest `review`.
-pub fn newest_generation(notes: &[(u64, u64, Note)], review: bool) -> Option<u64> {
-    let kind = if review { Kind::Review } else { Kind::Assign };
+/// The newest assignment these notes take (PROTO-25): the stream sequence of the newest
+/// `assign` among them.
+pub fn newest_assign(notes: &[(u64, u64, Note)]) -> Option<u64> {
     notes
         .iter()
-        .filter(|(_, _, n)| n.kind == kind)
+        .filter(|(_, _, n)| n.kind == Kind::Assign)
         .map(|(seq, _, _)| *seq)
         .max()
 }
@@ -243,7 +242,7 @@ mod tests {
             class_seq,
             seq: handoff_seq,
             handoff_seq,
-            generation: None,
+            assign_seq: None,
         };
         let w1 = rec("w1", Some(Simple), Some(3), Some(3));
         let w2 = rec("w2", Some(Complex), Some(7), Some(7));
@@ -874,12 +873,21 @@ impl<B: BusApi> Bridge<B> {
             if let Some(n) = handoff {
                 f.handoff_seq = Some(n);
             }
-            // The task generation (PROTO-25): the newest `assign` (`review`, for a review
-            // tree) this tree ran. A reassignment makes a new one.
-            let generation =
-                newest_generation(&job.notes, !implementor).filter(|n| f.generation < Some(*n));
-            if let Some(n) = generation {
-                f.generation = Some(n);
+            // The task's newest assignment (PROTO-25, the #538 amendment): an `assign` this turn
+            // takes sets it, and every turn takes the newest the task's `HGL_TREES` records know
+            // (another seat's or host's tree). It never goes back; a `sendback` mints none.
+            let task = f.task();
+            let known = self
+                .tree_records(&task)
+                .await
+                .iter()
+                .filter(|r| r.task == task)
+                .filter_map(|r| r.assign_seq)
+                .max();
+            let newest = f.assign_seq.max(newest_assign(&job.notes)).max(known);
+            let assigned = (newest != f.assign_seq).then_some(newest).flatten();
+            if let Some(n) = assigned {
+                f.assign_seq = Some(n);
             }
             let reclassed = (f.class, f.class_seq) != (class, class_seq);
             if reclassed {
@@ -887,7 +895,7 @@ impl<B: BusApi> Bridge<B> {
                 f.class = class;
                 f.class_seq = class_seq;
             }
-            if (added_author || reclassed || handoff.is_some() || generation.is_some())
+            if (added_author || reclassed || handoff.is_some() || assigned.is_some())
                 && let Err(e) = hgl_ai_tree::write_task(&dir, f)
             {
                 return Outcome::PrepFailed(format!("recording the family and class: {e}"));

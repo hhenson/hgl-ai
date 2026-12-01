@@ -185,11 +185,12 @@ pub struct TreeRecord {
     /// seat, which verdicts go to (PROTO-21). A reused tree takes the later handoff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_seq: Option<u64>,
-    /// The task generation (hgl-ai#538, PROTO-25): the stream sequence of the newest `assign`
-    /// (a review tree: `review`) a turn in this tree ran. An ending note naming another
-    /// generation leaves the tree alone.
+    /// The newest assignment of the task this tree knows of (hgl-ai#538, PROTO-25): the stream
+    /// sequence of its `assign`, written when a turn takes one, else inherited from the
+    /// task's `HGL_TREES` records. It never goes back. An end covering a lower one leaves
+    /// the tree alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generation: Option<u64>,
+    pub assign_seq: Option<u64>,
 }
 
 impl TreeRecord {
@@ -221,6 +222,8 @@ impl TreeRecord {
             }
         }
         self.handoff_seq = self.handoff_seq.max(held.handoff_seq);
+        // The newest assignment known never goes back (hgl-ai#538).
+        self.assign_seq = self.assign_seq.max(held.assign_seq);
         match (held.class_seq, self.class_seq) {
             // No note sequence to order them: keep the held class, if it has one.
             (None, None) => self.class = held.class.or(self.class),

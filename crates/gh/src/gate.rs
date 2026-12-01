@@ -2263,22 +2263,21 @@ async fn merge_step<G: Gh>(
     {
         p.hosted_advisory = advisory.map(str::to_owned);
     }
-    // The task, in the intent before the merge (hgl-ai#538, PROTO-25 rule 4): the
-    // coordinator leaves a task with a landing in flight to this landing, and the landed
-    // notes after the merge name the same task.
+    // The fence of the landed notes, in the intent before the merge (hgl-ai#538, PROTO-25):
+    // the newest assignment any registered tree knows. An assignment made after the merge
+    // has a later sequence, so no send of these notes, a resumed one too, ends it.
     if let Change::Write(p) = &mut begun.change
-        && p.task.is_none()
+        && p.assign_seq.is_none()
+        && let Some(b) = bus
     {
-        p.task = match (opts.closes, bus) {
-            (Some(t), _) => Some(t),
-            (None, Some(b)) => Some(crate::state::pr_task(
-                &b.trees().await?,
-                repo,
-                &pr.branch,
-                number,
-            )),
-            (None, None) => None,
-        };
+        let trees = b.trees().await?;
+        p.assign_seq = Some(
+            trees
+                .iter()
+                .filter_map(|t| t.assign_seq.max(t.seq))
+                .max()
+                .unwrap_or(0),
+        );
     }
     let mut rec = match &begun.change {
         Change::Write(p) => Some(p.as_ref().clone()),

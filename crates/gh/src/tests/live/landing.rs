@@ -1166,15 +1166,21 @@ async fn a_merge_still_pending_keeps_its_record() {
         .unwrap()
         .expect("the record is kept");
     assert_eq!((rec.head.as_str(), rec.merge()), (HEAD, None));
-    // hgl-ai#538 rule 4: the task is in the intent from before the merge, so the
-    // coordinator leaves it to this landing.
-    assert_eq!(rec.task, Some(980));
+    // hgl-ai#538: the fence of the landed notes is in the intent from before the merge (the
+    // newest assignment any registered tree knows; this hub's one tree records none), and
+    // no task is inferred before the merge.
+    assert_eq!((rec.assign_seq, rec.task), (Some(0), None));
     // The lock is free again.
     LandLock::acquire(&b, "alpha", "other", Duration::ZERO)
         .await
         .unwrap()
         .release()
         .await;
+    // Review 6123430846: the task reassigned between the merge and the resume (assignment
+    // 55). The resumed notes carry the fence from before the merge, not 55.
+    let mut reassigned = b.trees().await.unwrap().pop().unwrap();
+    reassigned.assign_seq = Some(55);
+    b.tree_put(&reassigned).await.unwrap();
     // GitHub merged it meanwhile: the next run finishes the landing without merging again.
     let gh = merge_once_gh(|g| g);
     gh.rules
@@ -1193,6 +1199,16 @@ async fn a_merge_still_pending_keeps_its_record() {
     assert_eq!(posts(&gh, "pulls/7/merge-async"), 0);
     let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
     assert_eq!(log.lines().count(), 1, "{log}");
+    let fences: Vec<Option<u64>> = b
+        .read_notes(&[Seat::broadcast()], 1, 100, Duration::ZERO)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.note.kind == Kind::Landed)
+        .map(|n| n.note.assign_seq)
+        .collect();
+    assert!(!fences.is_empty());
+    assert!(fences.iter().all(|f| *f == Some(0)), "{fences:?}");
     assert!(
         crate::progress::read(&b, "alpha", 7)
             .await

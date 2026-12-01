@@ -137,16 +137,21 @@ impl<B: BusApi> Bridge<B> {
         self.bus.ended_get(seat.name(), task).await
     }
 
-    /// The generation recorded in the seat's tree of `task` (PROTO-25): `None` when there is
-    /// no such tree, `Some(None)` when its `task.json` records none (or cannot be read).
-    fn tree_generation(&self, seat: &SeatRt, task: &TaskKey, review: bool) -> Option<Option<u64>> {
+    /// The assignment of the seat's tree of `task` (PROTO-25): its `assign_seq`, else its own
+    /// `seq` (a tree from before the field). `None` when there is no such tree, `Some(None)`
+    /// when neither is known (or `task.json` cannot be read): never covered by an end.
+    fn tree_assign(&self, seat: &SeatRt, task: &TaskKey, review: bool) -> Option<Option<u64>> {
         let dir = self
             .trees
             .layout()
             .task_dir(seat.name(), task, review)
             .ok()
             .filter(|p| p.exists())?;
-        Some(hgl_ai_tree::read_task(&dir).ok().and_then(|f| f.generation))
+        Some(
+            hgl_ai_tree::read_task(&dir)
+                .ok()
+                .and_then(|f| f.assign_seq.or(f.seq)),
+        )
     }
 
     /// `landed` / `closed` (PROTO-14): stop the task's turn, drop its queued notes, remove
@@ -173,15 +178,17 @@ impl<B: BusApi> Bridge<B> {
             return;
         };
         let end = d.seq();
-        // An end naming a generation (PROTO-25) is that generation's only: a tree of another
-        // generation, or a reassignment on its way to this seat (an `assign` after it,
-        // queued or running), is newer work it never touches; it is acked and dropped, and
-        // records no end, so that work's notes stay live.
-        let only = note.generation;
-        if let Some(g) = only {
+        // An end covering assignments up to `e` (PROTO-25) removes only trees whose assignment
+        // is at most `e`. A reassignment on its way to this seat (an `assign` of the task after
+        // `e`, queued or running), or trees all of newer or unknown assignments, are work it
+        // never touches: it is acked and dropped, and records no end, so that work's notes stay
+        // live.
+        let covers = note.assign_seq;
+        let covered = |a: Option<u64>| covers.is_none_or(|e| a.is_some_and(|a| a <= e));
+        if let Some(e) = covers {
             let trees: Vec<Option<u64>> = [false, true]
                 .into_iter()
-                .filter_map(|review| self.tree_generation(seat, &task, review))
+                .filter_map(|review| self.tree_assign(seat, &task, review))
                 .collect();
             let mut queued: Vec<(u64, Kind, Option<TaskKey>)> = st
                 .pending
@@ -197,9 +204,9 @@ impl<B: BusApi> Bridge<B> {
             }
             let newer_assign = queued
                 .iter()
-                .any(|(s, k, t)| *k == Kind::Assign && t.as_ref() == Some(&task) && *s > g);
-            if !trees.contains(&Some(g)) && (!trees.is_empty() || newer_assign) {
-                tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, %task, generation = g, ?trees, newer_assign, "an end of another generation; acked, nothing touched");
+                .any(|(s, k, t)| *k == Kind::Assign && t.as_ref() == Some(&task) && *s > e);
+            if newer_assign || (!trees.is_empty() && !trees.iter().any(|a| covered(*a))) {
+                tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, %task, assign_seq = e, ?trees, newer_assign, "an end of an older assignment; acked, nothing touched");
                 let _ = d.ack().await;
                 lock(&seat.failures).clear(end);
                 return;
@@ -211,13 +218,13 @@ impl<B: BusApi> Bridge<B> {
         if let Some(r) = st.running.as_mut()
             && r.target.task() == Some(&task)
         {
-            let other_generation = only.is_some_and(|g| match &r.target {
+            let newer = match &r.target {
                 Target::Tree { review, .. } => {
-                    self.tree_generation(seat, &task, *review) != Some(Some(g))
+                    !covered(self.tree_assign(seat, &task, *review).flatten())
                 }
                 _ => false,
-            });
-            if ends(r.start) && !other_generation {
+            };
+            if ends(r.start) && !newer {
                 let _ = r.stop.send(Stop::Now);
                 let out = (&mut r.handle).await;
                 let r = st.running.take().expect("checked");
@@ -251,12 +258,11 @@ impl<B: BusApi> Bridge<B> {
                 tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, %target, "the running turn is of a restart after this end; left alone");
                 continue;
             }
-            if let Some(g) = only
-                && self
-                    .tree_generation(seat, &task, review)
-                    .is_some_and(|recorded| recorded != Some(g))
+            if self
+                .tree_assign(seat, &task, review)
+                .is_some_and(|a| !covered(a))
             {
-                tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, %target, generation = g, "a tree of another generation; left alone");
+                tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, %target, assign_seq = ?covers, "a tree of a newer or unknown assignment; left alone");
                 continue;
             }
             if let Some(dir) = self

@@ -113,7 +113,7 @@ async fn hosts_and_trees_round_trip(layout: Layout) {
         class_seq: None,
         seq: None,
         handoff_seq: None,
-        generation: None,
+        assign_seq: None,
     };
     let a = tree("w1", 992, false);
     let b = tree("r1", 992, true);
@@ -225,7 +225,7 @@ async fn concurrent_tree_merges_lose_nothing(layout: Layout) {
         class_seq: None,
         seq: Some(1),
         handoff_seq: None,
-        generation: None,
+        assign_seq: None,
     };
     let mut tasks = Vec::new();
     for (i, f) in [Family::Gemini, Family::Gpt, Family::Claude, Family::Gpt]
@@ -455,7 +455,7 @@ async fn coordination_reads_use_granted_subjects(layout: Layout) {
         class_seq: None,
         seq: None,
         handoff_seq: None,
-        generation: None,
+        assign_seq: None,
     };
     bus.host_put(&host).await.unwrap();
     bus.tree_put(&tree).await.unwrap();

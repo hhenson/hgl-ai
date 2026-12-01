@@ -119,7 +119,7 @@ in numeric order.
   - At shutdown or a lost lease, held and running notes are naked (handed back).
 - **PROTO-9 — Idempotent sends.** Notes normally carry a `Nats-Msg-Id` of
   `<sender>-<created_at>-<sha256(envelope)[0:12]>` over recipient, kind, repo,
-  issue, head, base and body (and `by`, `class`, `branch`, `generation` and non-normal
+  issue, head, base and body (and `by`, `class`, `branch`, `assign_seq` and non-normal
   `priority` when set),
   so a retried send is
   dropped and no other note is. Coordinator PR alerts use the comparison
@@ -170,8 +170,8 @@ in numeric order.
 | `receipt` | reviewer or desk → controller, reviewer → coordinator | Gate result at `head` (§7). |
 | `sendback` | controller or coordinator → implementor | Findings at `head`; fix with new commits. The controller may set `class` to move the task up (ROLE-15). |
 | `approved` | controller → implementor | Sign-off for `head` on a verified `main`. |
-| `landed` | controller → seat, `all`; coordinator → `all` | Merged; carries the merge commit. The bridge removes the issue's worktrees (§5). The coordinator's name the task generation (PROTO-25). |
-| `closed` | controller → seat; coordinator → `all` | Closed unmerged or superseded; same removal as `landed`. The coordinator's name the task generation (PROTO-25). |
+| `landed` | controller → seat, `all`; coordinator → `all` | Merged; carries the merge commit. The bridge removes the issue's worktrees (§5). The coordinator's carry `assign_seq` (PROTO-25). |
+| `closed` | controller → seat; coordinator → `all` | Closed unmerged or superseded; same removal as `landed`. The coordinator's carry `assign_seq` (PROTO-25). |
 | `done` | any → controller | A bounded non-PR assignment finished, or a cleanup receipt. |
 | `note` | any → any | Operational fact: an alert, a `hold`, a `drain`. |
 | `build` | any → `builder-<label>` | Build `repo` at `head` (optionally merged onto `base`); the body is the job JSON (`docs/build.md`). The builder answers with a `receipt`. |
@@ -314,30 +314,35 @@ alert is sent once per standing Ready while it is retained.
   trees whose issue is closed or that are older than `stale_after` (default
   3 days). The bridge posts that list and the disk use of `work_root` to the
   controller daily.
-- **PROTO-25 — Ends by any route (hgl-ai#538).** A task is `(repo, issue, generation)`:
-  the generation is the stream sequence of the `assign` a turn in the tree ran (a review
-  tree's: its `review`), kept in `task.json` and `HGL_TREES`. Each coordinator round
-  reads, in one GraphQL query, every task generation with a tree, and sends the `landed`
-  or `closed` note `gh land` would send, to `all`, carrying `generation`, on evidence
-  only:
-  1. PR proof: the pull request recorded for the generation, by repository, number and
-     head from its standing `Ready` comment by a note author, merged or closed at that
-     head after the generation's newest tree. A review tree's pull request is its own
-     number. A branch name is never evidence.
-  2. Issue proof: the issue closed after the generation's newest tree, its recorded pull
-     request, if any, not open.
-  3. No answer, or a recorded pull request without one, ends nothing that round.
-  4. A task or pull request with a landing record in flight (`gh land` writes the task in
-     its intent before the merge), or a pull request in `landed.log`, is `gh land`'s;
-     both are read after the GitHub read.
-  5. An end is recorded in `coord.ended` before it is sent, and cleared with the stream
-     sequence it was published at; `created_at` is GitHub's time, so a resend within the
-     hub's duplicate window is dropped. A bridge removes, stops and records the end of a
-     tree of the named generation only: an end naming another generation, or arriving
-     while a newer `assign` of the task is queued or running, is acknowledged and changes
-     nothing, so no end, sent late or again, touches a reassigned task. A note without
-     `generation` ends the task as before.
-  6. Removal salvages first and stops when salvage fails (PROTO-14).
+- **PROTO-25 — A UI merge ends its task, fenced (hgl-ai#538).** Fail-safe and narrow:
+  1. `assign_seq`, in `task.json` and `HGL_TREES`: the stream sequence of the newest
+     `assign` of the task a tree knows. A turn that takes an `assign` sets it; every turn
+     takes the newest the task's `HGL_TREES` records know. It never goes back (a registry
+     merge keeps the maximum). A tree without one counts its own `seq`.
+  2. `landed` and `closed` may carry `assign_seq`: a bridge then removes, stops and
+     records the end of only trees whose assignment is at most it (and older than the
+     note, as PROTO-14 has it). A tree of a later or unknown assignment is left alone; a
+     later `assign` of the task queued or running makes the bridge ack the end and touch
+     nothing. A note without `assign_seq` keeps PROTO-14 alone.
+  3. The coordinator's one proof: the pull request recorded for the task's current
+     assignment, by repository, number and head, merged at that head. It is recorded when a
+     note author's standing `Ready` on it names the task (`[owner/]repo#issue`, this
+     repository) at its head and the task's own `ready` note at that head followed the
+     assignment's `assign` on the stream. Every pull request recorded for the assignment
+     must be answered and none open. The `landed` note goes to `all` with the assignment
+     as `assign_seq` and GitHub's merge time as `created_at`, and one for the pull
+     request's own review trees, fenced by the registry. A branch name, an issue's state, a
+     closed pull request, a `Ready` from before the assignment, or a task with a tree of
+     unknown assignment ends nothing: those stay manual.
+  4. A pull request with a landing record, or in `landed.log`, is `gh land`'s. `gh land`
+     writes in its intent, before the merge, the newest assignment any registered tree
+     knows, and every send of its `landed` notes, a resumed one too, carries that value.
+  5. An end is recorded in `coord.ended` before it is sent. Before a send, or a resend after
+     a stop, it is dropped when a tree records a later assignment, and looked for on the
+     stream by its message id: found, it is recorded with that sequence and not sent again.
+  6. Removal salvages first (PROTO-14). A checkout salvage cannot read (no readable
+     worktree metadata, or no `.git`) holding anything besides `.git` is kept: the removal
+     fails, is reported in the cleanup receipt and tried again; never deleted unsalvaged.
 
 ## 6. Seats and failover
 
@@ -478,7 +483,7 @@ alert is sent once per standing Ready while it is retained.
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
 | `botreq.<digest>` | coordinator, owner bot worker | An exact-head bot request queued by review routing. The owner worker uses the same intent for recovery, removes it after recording the request, and retries independently of the PR table. |
 | `train.build.<repo>.<pr>.<name>` | train under the landing lock, builder for cleanup | Latest gate build request for the verdict. Records the head, base, recipe, job ID and builder before publishing the job. A later train pass resumes dispatch or waits for the recorded job. The builder purges the slot once GitHub confirms the PR merged or closed, even before train admission. |
-| `coord.ended` | coordinator service | JSON `{"recorded": {"repo#issue@generation": {"pr","head"}}, "sent": {key: {"at","seq"}}, "pending": [note]}`: each task generation's recorded pull request, the ends PROTO-25 sent with their stream sequence, kept while the generation's trees remain, and the ends recorded and not yet published. |
+| `coord.ended` | coordinator service | JSON `{"recorded": {"repo#issue": [{"pr","head","assign_seq"}]}, "sent": {"repo#number@assign_seq": {"at","seq"}}, "pending": [note]}`: the pull requests recorded for each task's assignments, the ends PROTO-25 sent with their stream sequence, kept while the task's trees remain, and the ends recorded and not yet published. |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
 | `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev> [until=<UTC>\|tree=<40 hex>] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree. The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |

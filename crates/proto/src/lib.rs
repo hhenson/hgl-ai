@@ -365,7 +365,7 @@ mod tests {
             class_seq: Some(3),
             seq: Some(3),
             handoff_seq: Some(3),
-            generation: None,
+            assign_seq: None,
         };
         let mut held = listed.clone();
         held.families = vec![Family::Claude, Family::Gpt];
@@ -380,6 +380,13 @@ mod tests {
         assert_eq!((m.class, m.class_seq), (Some(TaskClass::Standard), Some(9)));
         assert_eq!(m.handoff_seq, Some(9));
         assert_eq!(m.size_bytes, 7, "the listing measures the size");
+        // hgl-ai#538 (review 6123430846): the assignment never goes back.
+        let mut assigned = held.clone();
+        assigned.assign_seq = Some(55);
+        let mut stale = listed.clone();
+        stale.assign_seq = Some(40);
+        stale.merge_held(&assigned);
+        assert_eq!(stale.assign_seq, Some(55));
 
         // A fresher listing is kept whole.
         let mut m = held.clone();

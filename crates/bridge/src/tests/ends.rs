@@ -256,39 +256,42 @@ async fn a_late_end_hands_back_the_newer_notes_of_the_turn_it_stops() {
     stop(tx, j).await;
 }
 
-/// hgl-ai#538 (PROTO-25 rule 5, review 6123144403): an end naming a generation removes a
-/// tree of that generation only. Replayed after the task was reassigned (after the hub's
-/// duplicate window), it is acked and touches nothing: the new tree stays, and the new
-/// generation's notes are not moot.
+fn assign_of(dir: &std::path::Path) -> Option<u64> {
+    hgl_ai_tree::read_task(dir).unwrap().assign_seq
+}
+
+fn end_covering(kind: Kind, to: &str, issue: u64, assign_seq: u64) -> Note {
+    let mut n = note(
+        kind,
+        to,
+        issue,
+        "[coord] Landed: demo by its recorded pull request",
+    );
+    n.assign_seq = Some(assign_seq);
+    n
+}
+
+/// hgl-ai#538 (PROTO-25, the amendment; review 6123144403): an end covering assignment 1,
+/// published again after the task was reassigned (after the hub's duplicate window), is
+/// acked and touches nothing: the new tree stays, and the new assignment's notes are not
+/// moot. An end covering the new assignment removes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_end_of_an_older_generation_leaves_a_reassigned_task_alone() {
+async fn an_end_of_an_older_assignment_leaves_a_reassigned_task_alone() {
     let h = harness();
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
     let (tx, j) = h.start(&["w1"]);
     let dir = h.work().join("w1/demo-70");
-    let generation = |dir: &std::path::Path| hgl_ai_tree::read_task(dir).unwrap().generation;
     let first = h.bus.push(
         "w1",
         note(Kind::Assign, "w1", 70, "[claude] Assign: demo#70 Seventy"),
     );
     eventually("first assign acked", || h.bus.events(first) == [Ev::Ack]).await;
-    assert_eq!(
-        generation(&dir),
-        Some(first),
-        "the assign's sequence is the generation"
-    );
-    let mut end = note(
-        Kind::Closed,
-        "all",
-        70,
-        "[coord] Closed: demo#70 (generation 1)",
-    );
-    end.generation = Some(first);
+    assert_eq!(assign_of(&dir), Some(first), "the assign's sequence");
+    let end = end_covering(Kind::Closed, "all", 70, first);
     let e = h.bus.push("w1", end.clone());
     eventually("the end acked", || h.bus.events(e) == [Ev::Ack]).await;
-    assert!(!dir.exists(), "its generation's tree removed");
+    assert!(!dir.exists(), "its assignment's tree removed");
     assert_eq!(h.bus.ended("w1", "demo", 70), Some(e));
-    // Reassigned: a new generation.
     let second = h.bus.push(
         "w1",
         note(Kind::Assign, "w1", 70, "[claude] Assign: demo#70 again"),
@@ -297,36 +300,102 @@ async fn an_end_of_an_older_generation_leaves_a_reassigned_task_alone() {
         h.bus.events(second) == [Ev::Ack]
     })
     .await;
-    assert_eq!(generation(&dir), Some(second));
-    // The old end published again, later in the stream.
+    assert_eq!(assign_of(&dir), Some(second));
     let replay = h.bus.push("w1", end);
     eventually("the replay acked", || h.bus.events(replay) == [Ev::Ack]).await;
-    assert!(dir.join("src").exists(), "the new generation's tree stays");
+    assert!(dir.join("src").exists(), "the new assignment's tree stays");
     assert_eq!(
         h.bus.ended("w1", "demo", 70),
         Some(e),
         "no end recorded for it"
     );
-    // A note of the new generation sent before the replay still runs.
     let calls = h.calls("codex").len();
     let answer = h
         .bus
         .push("w1", note(Kind::Answer, "w1", 70, "[claude] Answer: go on"));
-    eventually("the new generation's note runs", || {
+    eventually("the new assignment's note runs", || {
         h.bus.events(answer) == [Ev::Ack]
     })
     .await;
     assert_eq!(h.calls("codex").len(), calls + 1);
-    // An end of the current generation removes it.
-    let mut current = note(
-        Kind::Landed,
-        "all",
-        70,
-        "[coord] Landed: demo#70 (generation 2)",
-    );
-    current.generation = Some(second);
-    let c = h.bus.push("w1", current);
+    let c = h
+        .bus
+        .push("w1", end_covering(Kind::Landed, "all", 70, second));
     eventually("the current end acked", || h.bus.events(c) == [Ev::Ack]).await;
     assert!(!dir.exists());
+    stop(tx, j).await;
+}
+
+/// The amendment: a tree made by another turn (a review) inherits the task's assignment from
+/// `HGL_TREES`, and an end covering a newer assignment removes it (`<=`, not `==`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_review_tree_inherits_the_assignment_and_a_later_end_covers_it() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+    let (tx, j) = h.start(&["w1", "r1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 72, "[claude] Assign: demo#72"),
+    );
+    eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    let head = h
+        .git
+        .run(&h.seed, ["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let mut rv = note(Kind::Review, "r1", 72, "[claude] Review: demo#72");
+    rv.head = Some(head);
+    let r = h.bus.push("r1", rv);
+    eventually("review acked", || h.bus.events(r) == [Ev::Ack]).await;
+    let review = h.work().join("r1/demo-72-review");
+    assert_eq!(assign_of(&review), Some(a), "inherited from the registry");
+    // An end covering a later assignment covers this one.
+    let e = h
+        .bus
+        .push("r1", end_covering(Kind::Landed, "all", 72, a + 100));
+    eventually("the end acked", || h.bus.events(e) == [Ev::Ack]).await;
+    assert!(!review.exists());
+    stop(tx, j).await;
+}
+
+/// Review 6123389694 (P1): a newer assignment queued behind another task keeps an end of the
+/// older one from touching anything, though the older tree is still there; the queued
+/// assignment then runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_reassignment_stops_an_older_end() {
+    let h = harness();
+    let (pid, gate) = held_after_the_first(&h);
+    let (tx, j) = h.start(&["w1"]);
+    let dir = h.work().join("w1/demo-73");
+    let first = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 73, "[claude] Assign: demo#73"),
+    );
+    eventually("first assign acked", || h.bus.events(first) == [Ev::Ack]).await;
+    // The seat busy with another task.
+    let other = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 74, "[claude] Assign: demo#74"),
+    );
+    eventually("the other turn runs", || pid.exists()).await;
+    let again = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 73, "[claude] Assign: demo#73 again"),
+    );
+    let e = h
+        .bus
+        .push("w1", end_covering(Kind::Closed, "all", 73, first));
+    eventually("the old end acked", || h.bus.events(e) == [Ev::Ack]).await;
+    assert!(
+        dir.join("src").exists(),
+        "the older tree is not removed under a queued reassignment"
+    );
+    assert_eq!(h.bus.ended("w1", "demo", 73), None);
+    std::fs::write(&gate, "").unwrap();
+    eventually("the other acked", || h.bus.events(other) == [Ev::Ack]).await;
+    eventually("the reassignment runs", || h.bus.events(again) == [Ev::Ack]).await;
+    assert_eq!(assign_of(&dir), Some(again));
     stop(tx, j).await;
 }

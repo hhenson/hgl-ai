@@ -431,6 +431,8 @@ pub fn merged(p: Option<&Progress>, m: &LandedMerge, by: Lander) -> Change {
         rec.branch = p.branch.clone();
         rec.pins = p.pins;
         rec.hosted_advisory = p.hosted_advisory.clone();
+        // The fence written before the merge (hgl-ai#538): every send of the notes keeps it.
+        rec.assign_seq = p.assign_seq;
     }
     Change::Write(Box::new(rec))
 }

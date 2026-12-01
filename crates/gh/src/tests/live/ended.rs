@@ -1,6 +1,5 @@
-//! hgl-ai#538 (PROTO-25): a task generation whose recorded pull request merged or closed
-//! outside `gh land`, or whose issue closed, gets the `landed` or `closed` note to `all`,
-//! naming its generation, once.
+//! hgl-ai#538 (PROTO-25): a task whose recorded pull request merged at its recorded head
+//! outside `gh land` gets the `landed` note to `all`, fenced by its assignment, once.
 
 use hgl_ai_proto::{TaskKey, TreeRecord};
 use serde_json::{Value, json};
@@ -11,7 +10,7 @@ use crate::table::PrInfo;
 
 const HEAD: &str = "1111111111111111111111111111111111111111";
 
-fn tree(issue: u64, review: bool, seat: &str, generation: u64) -> TreeRecord {
+fn tree(issue: u64, review: bool, seat: &str, assign_seq: Option<u64>, seq: u64) -> TreeRecord {
     TreeRecord {
         host: "lab1".into(),
         seat: Seat::new(seat).unwrap(),
@@ -27,9 +26,9 @@ fn tree(issue: u64, review: bool, seat: &str, generation: u64) -> TreeRecord {
         families: Vec::new(),
         class: None,
         class_seq: None,
-        seq: Some(generation),
+        seq: Some(seq),
         handoff_seq: None,
-        generation: Some(generation),
+        assign_seq,
     }
 }
 
@@ -61,36 +60,19 @@ fn ready_12() -> PrInfo {
 
 const RATE: &str = r#"{"cost": 1, "remaining": 4900, "resetAt": "2026-11-30T13:00:00Z"}"#;
 
-fn issue(state: &str, closed: Option<&str>) -> Value {
-    json!({"__typename": "Issue", "state": state, "closedAt": closed})
+fn pr_12(state: &str) -> Value {
+    json!({"number": 12, "state": state,
+        "mergedAt": if state == "MERGED" { json!("2026-11-30T12:00:00Z") } else { Value::Null },
+        "headRefOid": HEAD,
+        "mergeCommit": if state == "MERGED" { json!({"oid": MERGE}) } else { Value::Null }})
 }
 
-fn merged_12() -> Value {
-    json!({"number": 12, "state": "MERGED",
-        "mergedAt": "2026-11-30T12:00:00Z", "closedAt": "2026-11-30T12:00:00Z",
-        "headRefOid": HEAD, "mergeCommit": {"oid": MERGE}})
-}
-
-fn gh_answering(tasks: Vec<Value>) -> FakeGh {
-    let mut data = json!({"rateLimit": serde_json::from_str::<Value>(RATE).unwrap()});
-    for (i, t) in tasks.into_iter().enumerate() {
-        data[format!("t{i}")] = t;
-    }
-    FakeGh::default().on("query Ended", &json!({ "data": data }).to_string())
-}
-
-/// In generation order (`repo#number@generation`): review tree 12 of pull request 12,
-/// merged in the UI; issue 980, whose recorded pull request is 12; issue 981 closed
-/// without one; issue 982 open.
-fn github() -> FakeGh {
-    let mut pr = merged_12();
-    pr["__typename"] = json!("PullRequest");
-    gh_answering(vec![
-        json!({ "item": pr }),
-        json!({"item": issue("OPEN", None), "pr": merged_12()}),
-        json!({"item": issue("CLOSED", Some("2026-11-30T12:30:00Z"))}),
-        json!({"item": issue("OPEN", None)}),
-    ])
+fn github(pr: Value) -> FakeGh {
+    let data = json!({"data": {
+        "rateLimit": serde_json::from_str::<Value>(RATE).unwrap(),
+        "p0": {"pullRequest": pr},
+    }});
+    FakeGh::default().on("query Ended", &data.to_string())
 }
 
 fn alpha() -> crate::Settings {
@@ -99,146 +81,209 @@ fn alpha() -> crate::Settings {
     s
 }
 
+/// A note of `kind` about `alpha#issue` from `from` to `to`; its stream sequence.
+async fn send(b: &Bus, kind: Kind, from: &str, to: &Seat, issue: u64, head: Option<&str>) -> u64 {
+    let mut n = Note::new(
+        Seat::new(from).unwrap(),
+        to.clone(),
+        kind,
+        format!("{kind}"),
+    );
+    n.repo = Some("alpha".into());
+    n.issue = issue;
+    n.head = head.map(str::to_string);
+    b.send(&n).await.unwrap().seq
+}
+
 async fn ends(b: &Bus) -> Vec<(Kind, u64, Option<u64>)> {
     b.read_notes(&[Seat::broadcast()], 1, 100, Duration::ZERO)
         .await
         .unwrap()
         .into_iter()
         .filter(|n| n.note.kind.ends_task())
-        .map(|n| (n.note.kind, n.note.issue, n.note.generation))
+        .map(|n| (n.note.kind, n.note.issue, n.note.assign_seq))
         .collect()
 }
 
-async fn put_trees(b: &Bus) {
-    for t in [
-        tree(12, true, "r1", 41),
-        tree(980, false, "w1", 40),
-        tree(981, false, "w2", 50),
-        tree(982, false, "w3", 60),
-    ] {
-        b.tree_put(&t).await.unwrap();
-    }
+/// The assignment of issue 980, its `ready` at `HEAD` after it, and its trees (w1's, and
+/// r1's review tree of pull request 12). Returns the assignment's and the review's
+/// sequences.
+async fn assigned_and_ready(b: &Bus, s: &crate::Settings) -> (u64, u64) {
+    let a = send(
+        b,
+        Kind::Assign,
+        "controller",
+        &Seat::new("w1").unwrap(),
+        980,
+        None,
+    )
+    .await;
+    send(b, Kind::Ready, "w1", &s.controller, 980, Some(HEAD)).await;
+    let r = send(
+        b,
+        Kind::Review,
+        "controller",
+        &Seat::new("r1").unwrap(),
+        12,
+        Some(HEAD),
+    )
+    .await;
+    b.tree_put(&tree(980, false, "w1", Some(a), a))
+        .await
+        .unwrap();
+    b.tree_put(&tree(12, true, "r1", None, r)).await.unwrap();
+    (a, r)
 }
 
 #[tokio::test]
-async fn a_ui_merge_and_a_closed_issue_end_their_generations_once() {
+async fn a_ui_merge_of_the_recorded_pull_request_lands_the_task_once() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let s = alpha();
-    put_trees(&b).await;
-    let gh = github();
+    let (a, r) = assigned_and_ready(&b, &s).await;
+    let gh = github(pr_12("MERGED"));
     ended::round(&gh, &s, &b, Some(&[ready_12()]))
         .await
         .unwrap();
     let call = gh.calls().pop().unwrap();
-    assert!(call.contains("pr: pullRequest(number: 12)"), "{call}");
+    assert!(call.contains("pullRequest(number: 12)"), "{call}");
     assert!(!call.contains("headRefName"), "never by branch: {call}");
-    let want = vec![
-        (Kind::Landed, 12, Some(41)),
-        (Kind::Landed, 980, Some(40)),
-        (Kind::Closed, 981, Some(50)),
-    ];
+    let want = vec![(Kind::Landed, 980, Some(a)), (Kind::Landed, 12, Some(r))];
     assert_eq!(ends(&b).await, want);
-    let landed = b
-        .read_notes(&[Seat::broadcast()], 1, 100, Duration::ZERO)
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|n| n.note.issue == 980)
-        .unwrap();
-    assert_eq!(landed.note.base.as_deref(), Some(MERGE));
-    assert!(landed.note.body.contains("pull request #12 merged"));
     let rec: Value =
         serde_json::from_str(&b.state_get(KEY_ENDED).await.unwrap().unwrap().value).unwrap();
-    assert_eq!(
-        rec["sent"]["alpha#980@40"]["seq"],
-        json!(landed.seq),
+    assert_eq!(rec["recorded"]["alpha#980"][0]["pr"], json!(12), "{rec}");
+    assert!(
+        rec["sent"][format!("alpha#980@{a}")]["seq"].is_u64(),
         "{rec}"
     );
-    assert_eq!(rec["recorded"]["alpha#980@40"]["pr"], json!(12));
-
-    // The next round, the trees not yet removed: nothing new, and no PR read (the
-    // recorded pull request stays recorded without a Ready this round).
+    // The next round, the trees not yet removed: nothing new.
     ended::round(&gh, &s, &b, None).await.unwrap();
     assert_eq!(ends(&b).await, want);
-
-    // Trees removed: their records are forgotten.
-    for t in [
-        tree(12, true, "r1", 41),
-        tree(980, false, "w1", 40),
-        tree(981, false, "w2", 50),
-    ] {
-        b.tree_del(&t.key()).await.unwrap();
-    }
-    let gh = gh_answering(vec![json!({"item": issue("OPEN", None)})]);
-    ended::round(&gh, &s, &b, None).await.unwrap();
-    assert_eq!(ends(&b).await, want);
-    let rec: Value =
-        serde_json::from_str(&b.state_get(KEY_ENDED).await.unwrap().unwrap().value).unwrap();
-    assert_eq!(rec["sent"], json!({}), "{rec}");
-    assert_eq!(rec["recorded"], json!({}), "{rec}");
 }
 
-/// Rule 5 (PC-10): a round stopped after publishing, before recording the sequence: the
-/// restart publishes the recorded notes as they are (the hub drops the copies), then
-/// records them; a round stopped before publishing publishes them once.
+/// Controller direction on #561: closed unmerged, or still open, is never an end.
 #[tokio::test]
-async fn an_end_recorded_before_a_stop_is_published_once() {
+async fn a_closed_or_open_pull_request_ends_nothing() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let s = alpha();
-    put_trees(&b).await;
-    ended::round(&github(), &s, &b, Some(&[ready_12()]))
+    assigned_and_ready(&b, &s).await;
+    for state in ["CLOSED", "OPEN"] {
+        ended::round(&github(pr_12(state)), &s, &b, Some(&[ready_12()]))
+            .await
+            .unwrap();
+    }
+    assert!(ends(&b).await.is_empty());
+}
+
+/// Review 6123389694 (P1): a standing `Ready` from before the task's assignment is not that
+/// assignment's evidence: nothing is recorded, nothing ends.
+#[tokio::test]
+async fn a_ready_from_before_the_assignment_proves_nothing() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = alpha();
+    send(&b, Kind::Ready, "w1", &s.controller, 980, Some(HEAD)).await;
+    let a = send(
+        &b,
+        Kind::Assign,
+        "controller",
+        &Seat::new("w1").unwrap(),
+        980,
+        None,
+    )
+    .await;
+    b.tree_put(&tree(980, false, "w1", Some(a), a))
         .await
         .unwrap();
-    let sent: Vec<Note> = b
+    ended::round(&github(pr_12("MERGED")), &s, &b, Some(&[ready_12()]))
+        .await
+        .unwrap();
+    assert!(ends(&b).await.is_empty());
+    let rec = b.state_get(KEY_ENDED).await.unwrap().map(|e| e.value);
+    assert!(
+        rec.as_deref().is_none_or(|r| !r.contains("\"pr\"")),
+        "{rec:?}"
+    );
+}
+
+/// Rule 5, review 6123430846 (P1): a round stopped after publishing, before recording: the
+/// restart finds the end on the stream by its message id and records it, sending nothing
+/// again (after the duplicate window too). One stopped before publishing whose task has
+/// since been reassigned drops it.
+#[tokio::test]
+async fn a_pending_end_is_reconciled_with_the_stream_or_dropped() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = alpha();
+    let (a, _) = assigned_and_ready(&b, &s).await;
+    ended::round(&github(pr_12("MERGED")), &s, &b, Some(&[ready_12()]))
+        .await
+        .unwrap();
+    let published: Vec<_> = b
         .read_notes(&[Seat::broadcast()], 1, 100, Duration::ZERO)
         .await
-        .unwrap()
-        .into_iter()
-        .map(|n| n.note)
-        .collect();
-    assert_eq!(sent.len(), 3);
+        .unwrap();
+    assert_eq!(published.len(), 2);
     // The record as it was between the publish and its write.
     let e = b.state_get(KEY_ENDED).await.unwrap().unwrap();
     let mut rec: Value = serde_json::from_str(&e.value).unwrap();
     rec["sent"] = json!({});
-    rec["pending"] = json!(sent);
+    rec["pending"] = json!(published.iter().map(|n| &n.note).collect::<Vec<_>>());
     b.state_update(KEY_ENDED, &rec.to_string(), e.revision)
         .await
         .unwrap();
-    // The restart: GitHub no longer asked about what is pending.
-    let gh = gh_answering(vec![]);
-    ended::round(&gh, &s, &b, None).await.unwrap();
-    assert_eq!(ends(&b).await.len(), 3, "the hub dropped the copies");
+    ended::round(&FakeGh::default(), &s, &b, None)
+        .await
+        .unwrap();
+    assert_eq!(ends(&b).await.len(), 2, "not sent again");
+    let rec: Value =
+        serde_json::from_str(&b.state_get(KEY_ENDED).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(
+        rec["sent"][format!("alpha#980@{a}")]["seq"],
+        json!(published[0].seq),
+        "{rec}"
+    );
+    // A pending end of assignment `a`; the task reassigned since (the registry says so).
+    let e = b.state_get(KEY_ENDED).await.unwrap().unwrap();
+    let mut rec: Value = serde_json::from_str(&e.value).unwrap();
+    let mut stale = published[0].note.clone();
+    stale.created_at = "20261130T130000Z".into();
+    rec["sent"] = json!({});
+    rec["pending"] = json!([stale]);
+    b.state_update(KEY_ENDED, &rec.to_string(), e.revision)
+        .await
+        .unwrap();
+    b.tree_put(&tree(980, false, "w1", Some(a + 50), a))
+        .await
+        .unwrap();
+    ended::round(&github(pr_12("MERGED")), &s, &b, None)
+        .await
+        .unwrap();
+    assert_eq!(ends(&b).await.len(), 2, "the superseded end dropped");
     let rec: Value =
         serde_json::from_str(&b.state_get(KEY_ENDED).await.unwrap().unwrap().value).unwrap();
     assert!(rec.get("pending").is_none(), "{rec}");
-    assert_eq!(rec["sent"].as_object().unwrap().len(), 3, "{rec}");
 }
 
-/// Rule 4 (review 6123144403, P2): a landing in flight whose intent names the task (and the
-/// pull request) is `gh land`'s; after it, `landed.log` keeps it so.
+/// Rule 4: a landing in flight for the recorded pull request, or one `landed.log` has,
+/// is `gh land`'s.
 #[tokio::test]
 async fn a_landing_in_flight_is_left_to_gh_land() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let s = alpha();
-    b.tree_put(&tree(980, false, "w1", 40)).await.unwrap();
-    let mut record = crate::progress::Progress::intent(HEAD);
-    record.task = Some(980);
-    // The landing's pull request is another than the one recorded for the task.
-    crate::progress::put_for_test(&b, "alpha", 77, &record)
+    assigned_and_ready(&b, &s).await;
+    crate::progress::put_for_test(&b, "alpha", 12, &crate::progress::Progress::intent(HEAD))
         .await
         .unwrap();
-    let gh = gh_answering(vec![
-        json!({"item": issue("CLOSED", Some("2026-11-30T12:00:05Z")), "pr": merged_12()}),
-    ]);
+    let gh = github(pr_12("MERGED"));
     ended::round(&gh, &s, &b, Some(&[ready_12()]))
         .await
         .unwrap();
-    assert!(ends(&b).await.is_empty(), "the task's landing is in flight");
-    crate::progress::delete_for_test(&b, "alpha", 77)
+    assert!(ends(&b).await.is_empty(), "the landing is in flight");
+    crate::progress::delete_for_test(&b, "alpha", 12)
         .await
         .unwrap();
     store::put_latest(
@@ -252,9 +297,27 @@ async fn a_landing_in_flight_is_left_to_gh_land() {
     .await
     .unwrap();
     ended::round(&gh, &s, &b, None).await.unwrap();
+    assert!(ends(&b).await.is_empty(), "landed by gh land");
+}
+
+/// A tree whose assignment is unknown (neither `assign_seq` nor `seq`) leaves its task
+/// without a fence: nothing ends (review 6123430846: legacy trees).
+#[tokio::test]
+async fn a_task_without_a_fence_is_left_alone() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = alpha();
+    assigned_and_ready(&b, &s).await;
+    let mut unknown = tree(980, false, "w9", None, 1);
+    unknown.seq = None;
+    b.tree_put(&unknown).await.unwrap();
+    ended::round(&github(pr_12("MERGED")), &s, &b, Some(&[ready_12()]))
+        .await
+        .unwrap();
     assert!(
-        ends(&b).await.is_empty(),
-        "the recorded PR landed by gh land"
+        !ends(&b).await.iter().any(|(_, issue, _)| *issue == 980),
+        "{:?}",
+        ends(&b).await
     );
 }
 
@@ -264,10 +327,26 @@ async fn the_coordinator_round_sends_the_ends() {
     let b = bus(&h).await;
     let mut s = settings();
     s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
-    b.tree_put(&tree(981, false, "w2", 50)).await.unwrap();
+    let a = send(
+        &b,
+        Kind::Assign,
+        "controller",
+        &Seat::new("w1").unwrap(),
+        980,
+        None,
+    )
+    .await;
+    b.tree_put(&tree(980, false, "w1", Some(a), a))
+        .await
+        .unwrap();
+    // Recorded by an earlier round.
+    let rec = json!({"recorded": {"alpha#980": [{"pr": 12, "head": HEAD, "assign_seq": a}]}});
+    b.state_update(KEY_ENDED, &rec.to_string(), 0)
+        .await
+        .unwrap();
     let data = json!({"data": {
         "rateLimit": serde_json::from_str::<Value>(RATE).unwrap(),
-        "t0": {"item": issue("CLOSED", Some("2026-11-30T12:30:00Z"))},
+        "p0": {"pullRequest": pr_12("MERGED")},
     }});
     let gh = FakeGh::default()
         .on("auth status", "")
@@ -283,5 +362,5 @@ async fn the_coordinator_round_sends_the_ends() {
     coord::run(&gh, &s, Some(&b), &o, &mut Vec::new())
         .await
         .unwrap();
-    assert_eq!(ends(&b).await, [(Kind::Closed, 981, Some(50))]);
+    assert_eq!(ends(&b).await, [(Kind::Landed, 980, Some(a))]);
 }

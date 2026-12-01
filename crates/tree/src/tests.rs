@@ -2812,3 +2812,29 @@ fn a_failed_salvage_stops_the_removal() {
     let saved = std::fs::read_to_string(removed.salvage.expect("salvaged")).unwrap();
     assert!(saved.contains("unsaved work"), "{saved}");
 }
+
+/// Review 6123430846 (data loss): a real checkout with an uncommitted file whose worktree
+/// metadata is missing cannot be salvaged: the removal fails and the tree, its file and its
+/// record stay. A checkout holding nothing but `.git` has nothing to lose and goes.
+#[test]
+fn a_checkout_salvage_cannot_read_is_kept() {
+    let e = env();
+    let w1 = e
+        .trees
+        .create(&seat("w1"), &task(87), &implement("Missing metadata"))
+        .unwrap();
+    let src = w1.dir.join("src");
+    std::fs::write(src.join("edited.txt"), "unsaved work\n").unwrap();
+    std::fs::write(src.join(".git"), "gitdir: ../missing-metadata\n").unwrap();
+    let err = e.trees.remove(&seat("w1"), &task(87), false).unwrap_err();
+    assert!(err.to_string().contains("cannot be salvaged"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(src.join("edited.txt")).unwrap(),
+        "unsaved work\n"
+    );
+    assert!(w1.dir.join("task.json").is_file(), "the tree is whole");
+    // No `.git` at all, files present: kept too.
+    std::fs::remove_file(src.join(".git")).unwrap();
+    assert!(e.trees.remove(&seat("w1"), &task(87), false).is_err());
+    assert!(src.join("edited.txt").exists());
+}

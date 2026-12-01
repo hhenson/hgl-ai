@@ -124,7 +124,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         class_seq: None,
         seq: Some(handoff),
         handoff_seq: Some(handoff),
-        generation: None,
+        assign_seq: None,
     };
     b.tree_put(&tree(&w1, 1)).await.unwrap();
 
@@ -627,7 +627,7 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         class_seq: None,
         seq: Some(1),
         handoff_seq: Some(1),
-        generation: None,
+        assign_seq: None,
     })
     .await
     .unwrap();

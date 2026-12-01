@@ -86,6 +86,11 @@ pub struct Progress {
     /// Task resolved before notifying its trees, which may disappear before a retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<u64>,
+    /// The newest assignment its `landed` notes cover (hgl-ai#538, PROTO-25): the highest
+    /// `assign_seq` (or `seq`) of any registered tree, read before the merge. Every send, a
+    /// resumed one too, carries this value, so no assignment made after the merge is ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assign_seq: Option<u64>,
     pub updated_at: String,
 }
 
@@ -109,6 +114,7 @@ impl Progress {
             config_revisions: Vec::new(),
             hosted_advisory: None,
             task: None,
+            assign_seq: None,
             updated_at: hgl_ai_proto::utc_now_stamp(),
         }
     }

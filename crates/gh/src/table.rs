@@ -431,10 +431,7 @@ fn pr_info(
         ready_at: mark.at,
         ready_cleared: mark.cleared,
         // The task the standing Ready names, in this repository only.
-        ready_task: mark
-            .task
-            .filter(|(r, _)| r.eq_ignore_ascii_case(repo))
-            .map(|(_, issue)| issue),
+        ready_task: ready_task(mark.task, owner, repo),
         url: p
             .get("url")
             .and_then(Value::as_str)
@@ -466,6 +463,19 @@ fn check_counts(rollup: &Value) -> Option<(u64, u64)> {
     let ok = passed("checkRunCountsByState", &["SUCCESS", "NEUTRAL", "SKIPPED"])
         + passed("statusContextCountsByState", &["SUCCESS"]);
     Some((ok, total))
+}
+
+/// The issue a standing `Ready` names in `owner/repo` (hgl-ai#538): another repository, or
+/// another owner when qualified (`elsewhere/repo#N`), is none.
+pub(crate) fn ready_task(
+    task: Option<(Option<String>, String, u64)>,
+    owner: &str,
+    repo: &str,
+) -> Option<u64> {
+    task.filter(|(o, r, _)| {
+        r.eq_ignore_ascii_case(repo) && o.as_ref().is_none_or(|o| o.eq_ignore_ascii_case(owner))
+    })
+    .map(|(_, _, issue)| issue)
 }
 
 /// A time as the protocol writes it: RFC 3339 (`2026-11-27T08:55:49Z`) or the compact
@@ -808,6 +818,24 @@ mod tests {
             assert_eq!((i.note, &i.ready_at), (None, &None));
             assert_eq!(i.ready_cleared.as_deref(), Some(READ));
         }
+    }
+
+    /// Review 6123430846 (P2): a qualified Ready naming another owner's repository of the
+    /// same name names no task here.
+    #[test]
+    fn a_ready_names_a_task_only_in_this_repository() {
+        let t = |o: Option<&str>, r: &str| Some((o.map(String::from), r.to_string(), 980));
+        assert_eq!(ready_task(t(None, "alpha"), "hhenson", "alpha"), Some(980));
+        assert_eq!(
+            ready_task(t(Some("HHenson"), "alpha"), "hhenson", "alpha"),
+            Some(980)
+        );
+        assert_eq!(
+            ready_task(t(Some("elsewhere"), "alpha"), "hhenson", "alpha"),
+            None
+        );
+        assert_eq!(ready_task(t(None, "beta"), "hhenson", "alpha"), None);
+        assert_eq!(ready_task(None, "hhenson", "alpha"), None);
     }
 
     #[test]

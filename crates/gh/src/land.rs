@@ -1048,6 +1048,17 @@ pub(crate) async fn after_merge<G: Gh>(
             }
             p.task = Some(task);
             p.landed_body = Some(b.clone());
+            // A merge adopted without an intent has no fence from before it: the newest
+            // assignment known now, stored with the body, so every send carries the same.
+            if p.assign_seq.is_none() {
+                let all = bus.trees().await?;
+                p.assign_seq = Some(
+                    all.iter()
+                        .filter_map(|t| t.assign_seq.max(t.seq))
+                        .max()
+                        .unwrap_or(0),
+                );
+            }
             if !p.has(progress::NOTES) && p.notes_at.is_none() {
                 p.notes_at = Some(utc_now_stamp());
             }
@@ -1094,6 +1105,7 @@ pub(crate) async fn after_merge<G: Gh>(
                 &body,
                 &seats,
                 &at,
+                p.assign_seq,
             )
             .await?,
         );
@@ -1431,6 +1443,7 @@ async fn send_landed(
     body: &str,
     seats: &[Seat],
     created_at: &str,
+    assign_seq: Option<u64>,
 ) -> Result<Vec<String>> {
     let mut sent = Vec::new();
     // The issue's worktrees, and the review trees named by the pull request's number.
@@ -1449,6 +1462,7 @@ async fn send_landed(
             n.issue = *task;
             n.head = Some(head.to_string()).filter(|h| hgl_ai_proto::check_head(h).is_ok());
             n.base = Some(merge.to_string());
+            n.assign_seq = assign_seq;
             // Not held: the notes record what GitHub did; their fixed ids drop a copy.
             bus.send(&n).await?;
             sent.push(format!("sent landed for {repo}-{task} to {seat}"));
