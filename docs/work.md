@@ -46,7 +46,7 @@ Roles and gates are in `docs/roles.md`; notes and worktrees in `docs/protocol.md
 6. Open the pull request: what changed, the rule ids, the checks with counts, and
    `Closes #N` (in another repository `Part of hhenson/hgl-compiler#N`). Where Core and
    the compiler both change, Core's pull request comes first and the compiler pins it.
-7. Address any P1 threads the optional review bot opens at the current head.
+7. Address open P0 and P1 bot threads at the current head or along its receipt-carry chain.
    Fix defects in the change or link a follow-up issue and resolve the thread.
 8. Take it out of draft, comment `[…] Ready:` with the links, the exact head and the
    check counts, add `codex-ready`, and send a `ready` note with the head. Do not merge.

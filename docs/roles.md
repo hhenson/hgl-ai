@@ -133,8 +133,9 @@ In practice:
   at its exact head from a model family that did not work on the task, or a
   receipt that carries from a reviewed parent. The bridges record the authors'
   families in `HGL_TREES`. Set `[github.gate.<repo>] review_receipt = false` to
-  exempt a repository. When the optional review bot is configured, its open P1
-  threads from the landing head also block. Set `[github] review_bot = ""` to
+  exempt a repository. When the optional review bot is configured, its open P0 and P1
+  threads at the landing head or along the verified receipt-carry chain also
+  block. Set `[github] review_bot = ""` to
   disable it. The coordinator sends the open threads at the current head to the
   reviewer, who replies to each thread and sends back fixes, defers to an issue,
   or dismisses the finding. For hgl-ai a receipt carries from a first-parent

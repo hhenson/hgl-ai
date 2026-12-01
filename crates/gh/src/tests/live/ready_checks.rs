@@ -826,9 +826,9 @@ async fn open_bot_threads_go_to_the_reviewer_without_a_precheck_sendback() {
         return;
     };
     let seq = f.ready("unit tests").await;
-    let thread = |id, login, sha, resolved, priority| {
+    let thread = |id, login, author_type, sha, resolved, priority| {
         json!({"isResolved":resolved,"comments":{"nodes":[{
-            "author":{"login":login},
+            "author":{"login":login,"__typename":author_type},
             "originalCommit":{"oid":sha},
             "commit":{"oid":HEAD},
             "url":format!("https://untrusted.invalid/#discussion_r{id}"),
@@ -837,11 +837,12 @@ async fn open_bot_threads_go_to_the_reviewer_without_a_precheck_sendback() {
     };
     let stale = "0".repeat(40);
     let nodes = [
-        thread(100, "testbot", HEAD, false, "P1"),
-        thread(200, "testbot[bot]", HEAD, false, "P2"),
-        thread(300, "testbot", HEAD, true, "P1"),
-        thread(400, "testbot", stale.as_str(), false, "P1"),
-        thread(500, "stranger", HEAD, false, "P1"),
+        thread(100, "testbot", "Bot", HEAD, false, "P1"),
+        thread(200, "testbot[bot]", "Bot", HEAD, false, "P2"),
+        thread(300, "testbot", "Bot", HEAD, true, "P1"),
+        thread(400, "testbot", "Bot", stale.as_str(), false, "P1"),
+        thread(500, "stranger", "Bot", HEAD, false, "P1"),
+        thread(600, "testbot", "User", HEAD, false, "P1"),
     ];
     let response = json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":nodes}}}}});
     let gh = f.gh(FakeGh::default().on("reviewThreads", &response.to_string()));
@@ -856,7 +857,7 @@ async fn open_bot_threads_go_to_the_reviewer_without_a_precheck_sendback() {
             f.settings.full("alpha")
         )));
     }
-    for id in [300, 400, 500] {
+    for id in [300, 400, 500, 600] {
         assert!(!note.body.contains(&format!("discussion_r{id}")));
     }
     assert!(note.body.contains("Reply to each thread"));

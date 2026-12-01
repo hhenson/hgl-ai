@@ -439,7 +439,7 @@ pub struct Facts {
     pub verdict_base: Option<String>,
     /// Git's prediction for the exact train pair, when checked before a build or after a refusal.
     pub train_conflict: bool,
-    pub unresolved: Option<u64>,
+    pub threads: Option<BlockingThreads>,
     /// How many commits `main` has that the head does not.
     pub behind: Option<u64>,
     /// Parents of the pull request's head.
@@ -459,8 +459,8 @@ pub struct Facts {
     pub receipts: Option<std::result::Result<Vec<SeenReceipt>, String>>,
     /// The model families of the task's authors, or why they could not be read.
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
-    /// The first reviewed ancestor a receipt can carry from, or why Git could not check.
-    pub receipt_carry: Option<std::result::Result<Option<String>, String>>,
+    /// The verified first-parent chain, excluding the head and ending at the reviewed commit.
+    pub receipt_carry: Option<std::result::Result<Option<Vec<String>>, String>>,
     pub tier: Option<LandingTier>,
 }
 
@@ -929,7 +929,8 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     }
     let needs_receipt = rules.receipt && !opts.tool_made;
     let hosted_advisory = rules.hosted_advisory_after_builds();
-    let unresolved = *need!(f.unresolved, Need::Unresolved);
+    let threads = need!(f.threads, Need::Unresolved);
+    let unresolved = threads.other + threads.bot_at(head);
     let mut behind = *need!(f.behind, Need::Behind);
     let ms = pr.mergeable_state.clone();
     let mut line = format!(
@@ -1011,8 +1012,20 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                     }
                     if repo == RECEIPT_CARRY_REPO || parent_review.is_some() {
                         match need!(f.receipt_carry, Need::ReceiptCarry) {
-                            Ok(Some(from)) => {
-                                carried = Some(from);
+                            Ok(Some(ancestors)) => {
+                                if let Some(commit) =
+                                    ancestors.iter().find(|sha| threads.bot_at(sha) != 0)
+                                {
+                                    return done(
+                                        Kind::Blocked,
+                                        format!(
+                                            "{line} unresolved bot P0/P1 threads at carried commit {} BLOCKED",
+                                            short(commit)
+                                        ),
+                                        false,
+                                    );
+                                }
+                                carried = ancestors.last();
                                 line.push_str(" reviewed parent");
                                 if let Some(r) = parent_review {
                                     line.push_str(&format!(
@@ -1438,11 +1451,19 @@ fn review_threads(pages: &[Value]) -> impl Iterator<Item = &Value> {
         .filter(|t| t["isResolved"].as_bool() == Some(false))
 }
 
-fn bot_author(comment: &Value, bot_login: &str) -> bool {
+fn github_bot(comment: &Value) -> bool {
     comment
-        .pointer("/author/login")
+        .pointer("/author/__typename")
         .and_then(Value::as_str)
-        .is_some_and(|login| crate::bot::is_bot(login, bot_login))
+        == Some("Bot")
+}
+
+fn bot_author(comment: &Value, bot_login: &str) -> bool {
+    github_bot(comment)
+        && comment
+            .pointer("/author/login")
+            .and_then(Value::as_str)
+            .is_some_and(|login| crate::bot::is_bot(login, bot_login))
 }
 
 fn original_head(comment: &Value) -> Option<&str> {
@@ -1452,31 +1473,46 @@ fn original_head(comment: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-/// Human threads need resolution. Of the configured bot's threads, only an open
-/// P1 from the head under review blocks.
-fn unresolved_threads(pages: &[Value], bot_login: &str, head: &str) -> u64 {
-    review_threads(pages)
-        .filter(|t| {
-            let Some(comment) = t.pointer("/comments/nodes/0") else {
-                return true;
-            };
-            if bot_login.is_empty() {
-                return comment
-                    .pointer("/author/__typename")
-                    .and_then(Value::as_str)
-                    != Some("Bot");
+/// Unresolved threads from other authors always block. The configured bot's
+/// P0/P1 threads block only at the head or on a verified receipt-carry chain.
+#[derive(Debug, Clone, Default)]
+pub struct BlockingThreads {
+    other: u64,
+    bot: BTreeMap<String, u64>,
+}
+
+impl BlockingThreads {
+    fn bot_at(&self, head: &str) -> u64 {
+        self.bot
+            .get(&head.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+fn unresolved_threads(pages: &[Value], bot_login: &str) -> BlockingThreads {
+    let mut threads = BlockingThreads::default();
+    for thread in review_threads(pages) {
+        let Some(comment) = thread.pointer("/comments/nodes/0") else {
+            threads.other += 1;
+            continue;
+        };
+        if bot_author(comment, bot_login) {
+            if let Some(commit) = original_head(comment)
+                && comment["body"]
+                    .as_str()
+                    .and_then(|body| body.lines().next())
+                    .is_some_and(|title| {
+                        title.contains("![P0 Badge](") || title.contains("![P1 Badge](")
+                    })
+            {
+                *threads.bot.entry(commit.to_ascii_lowercase()).or_default() += 1;
             }
-            if !bot_author(comment, bot_login) {
-                return true;
-            }
-            original_head(comment).is_some_and(|sha| sha.eq_ignore_ascii_case(head))
-                && comment["body"].as_str().is_some_and(|body| {
-                    body.lines()
-                        .next()
-                        .is_some_and(|title| title.contains("![P1 Badge]("))
-                })
-        })
-        .count() as u64
+        } else if !bot_login.is_empty() || !github_bot(comment) {
+            threads.other += 1;
+        }
+    }
+    threads
 }
 
 async fn review_thread_pages<G: Gh>(
@@ -1497,7 +1533,8 @@ pub(crate) async fn blocking_threads<G: Gh>(
     pr: &Pr,
 ) -> Result<u64> {
     let pages = review_thread_pages(gh, s, repo, pr.number).await?;
-    Ok(unresolved_threads(&pages, &s.review_bot, &pr.head))
+    let threads = unresolved_threads(&pages, &s.review_bot);
+    Ok(threads.other + threads.bot_at(&pr.head))
 }
 
 /// Open exact-head bot threads for a reviewer. Rebuild the links from numeric
@@ -1662,7 +1699,10 @@ async fn fill<G: Gh>(
         Need::Tier => {
             f.tier = Some(tier::for_landing(gh, s, repo, &f.pr, main, bus, closes).await?)
         }
-        Need::Unresolved => f.unresolved = Some(blocking_threads(gh, s, repo, &f.pr).await?),
+        Need::Unresolved => {
+            let pages = review_thread_pages(gh, s, repo, n).await?;
+            f.threads = Some(unresolved_threads(&pages, &s.review_bot));
+        }
         Need::Behind => {
             let v = exec::get(gh, &format!("repos/{r}/compare/{head}...{main}")).await?;
             f.behind = Some(
@@ -1811,7 +1851,7 @@ async fn fill<G: Gh>(
                 Ok(
                     Box::pin(matches_branch_update(gh, s, repo, parent, main, &head))
                         .await?
-                        .then(|| parent.clone()),
+                        .then(|| vec![parent.clone()]),
                 )
             };
             f.receipt_carry = Some(from);
@@ -2545,7 +2585,7 @@ mod tests {
             main: Some(MAIN.into()),
             verdict_base: None,
             train_conflict: false,
-            unresolved: Some(0),
+            threads: Some(BlockingThreads::default()),
             behind: Some(0),
             parents: Some(vec!["p".repeat(40)]),
             verdicts: None,
@@ -2735,7 +2775,7 @@ mod tests {
         assert_eq!(cmp.files, ["Cargo.lock", "crates/x/src/lib.rs"]);
         assert!(cmp.whole);
         let pages = [json("threads-page1.json"), json("threads-page2.json")];
-        assert_eq!(unresolved_threads(&pages, "", HEAD), 2);
+        assert_eq!(unresolved_threads(&pages, "").other, 2);
     }
 
     #[test]
@@ -2767,7 +2807,7 @@ mod tests {
             Step::NeedApproved(Need::Diff)
         );
         let mut f = allowed();
-        f.unresolved = None;
+        f.threads = None;
         assert_eq!(
             decide(&f, REPO, HEAD, &rules(), &Opts::default()),
             Step::Need(Need::Unresolved)
@@ -2855,7 +2895,10 @@ mod tests {
         );
         f.receipt_carry = Some(Ok(None));
         blocked(&f, "no clean review receipt");
-        f.receipt_carry = Some(Ok(Some(HEAD.into())));
+        f.receipt_carry = Some(Ok(Some(vec![HEAD.into()])));
+        f.threads.as_mut().unwrap().bot.insert(HEAD.into(), 1);
+        blocked(&f, "unresolved bot P0/P1 threads at carried commit");
+        f.threads.as_mut().unwrap().bot.clear();
         match decide(&f, REPO, HEAD, &rules(), &Opts::default()) {
             Step::Merge(line) => assert!(line.contains("reviewed parent"), "{line}"),
             other => panic!("{other:?}"),
@@ -2873,7 +2916,7 @@ mod tests {
         let mut f = allowed();
         f.pr.head = "3".repeat(40);
         f.parents = Some(vec![HEAD.into(), MAIN.into()]);
-        f.receipt_carry = Some(Ok(Some(HEAD.into())));
+        f.receipt_carry = Some(Ok(Some(vec![HEAD.into()])));
         let mine = FileList {
             files: vec!["spec/rules.md".into()],
             whole: true,
@@ -3072,7 +3115,7 @@ mod tests {
             Step::Done(o) if o.kind == Kind::Blocked && o.line.contains("no clean review receipt")
         ));
 
-        f.receipt_carry = Some(Ok(Some(HEAD.into())));
+        f.receipt_carry = Some(Ok(Some(vec![HEAD.into()])));
         assert!(matches!(
             step(&f, &head, &normal),
             Step::Done(o) if o.kind == Kind::Wait && o.line.contains("required-checks-missing: lint")
@@ -3107,22 +3150,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_open_bot_p1_threads_at_the_head_block_a_clean_receipt() {
+    async fn only_open_bot_p0_and_p1_threads_at_the_head_block_a_clean_receipt() {
         let mut s = settings();
         let bot = s.review_bot.clone();
         let cases = [
-            (bot.as_str(), "P1", HEAD, false, false, 1),
-            (bot.as_str(), "P1", HEAD, true, false, 0),
-            (bot.as_str(), "P2", HEAD, false, false, 0),
-            (bot.as_str(), "P1", MAIN, false, false, 0),
-            (bot.as_str(), "P1", HEAD, false, true, 0),
-            ("reviewer", "P2", HEAD, false, true, 1),
+            (bot.as_str(), "Bot", "P0", HEAD, false, false, 1),
+            (bot.as_str(), "Bot", "P1", HEAD, false, false, 1),
+            (bot.as_str(), "Bot", "P1", HEAD, true, false, 0),
+            (bot.as_str(), "Bot", "P2", HEAD, false, false, 0),
+            (bot.as_str(), "Bot", "P3", HEAD, false, false, 0),
+            (bot.as_str(), "Bot", "P1", MAIN, false, false, 0),
+            (bot.as_str(), "Bot", "P1", HEAD, false, true, 0),
+            (bot.as_str(), "User", "P2", HEAD, false, false, 1),
+            ("reviewer", "User", "P2", HEAD, false, true, 1),
         ];
-        for (login, priority, original, resolved, disabled, blocked) in cases {
+        for (login, author_type, priority, original, resolved, disabled, blocked) in cases {
             s.review_bot = if disabled { String::new() } else { bot.clone() };
             let response = serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{
                 "nodes":[{"isResolved":resolved,"comments":{"nodes":[{
-                    "author":{"login":login,"__typename":if login == bot {"Bot"} else {"User"}},
+                    "author":{"login":login,"__typename":author_type},
                     "body":format!("**<sub><sub>![{priority} Badge](https://img.shields.io/badge/{priority}-orange?style=flat)</sub></sub> A finding**"),
                     "originalCommit":{"oid":original},
                     "commit":{"oid":HEAD},
@@ -3130,8 +3176,14 @@ mod tests {
             }}}}});
             let gh = FakeGh::default().on("reviewThreads", &response.to_string());
             let mut f = allowed();
-            f.unresolved = Some(blocking_threads(&gh, &s, REPO, &f.pr).await.unwrap());
-            assert_eq!(f.unresolved, Some(blocked), "{login} {priority} {original}");
+            assert_eq!(
+                blocking_threads(&gh, &s, REPO, &f.pr).await.unwrap(),
+                blocked
+            );
+            let pages = review_thread_pages(&gh, &s, REPO, f.pr.number)
+                .await
+                .unwrap();
+            f.threads = Some(unresolved_threads(&pages, &s.review_bot));
             for train in [false, true] {
                 let opts = Opts {
                     train,
@@ -3151,7 +3203,7 @@ mod tests {
     #[test]
     fn plain_refusals() {
         let mut f = allowed();
-        f.unresolved = Some(2);
+        f.threads.as_mut().unwrap().other = 2;
         let o = outcome(&f, &rules(), &Opts::default());
         assert!(
             o.line.contains("unresolved 2") && o.line.contains("unresolved threads") && !o.retry,
@@ -3173,7 +3225,7 @@ mod tests {
         let o = |f: &Facts| outcome(f, &rules(), &Opts::default());
         // Before approval: not approved, whatever stops it.
         let mut f = allowed();
-        f.unresolved = Some(1);
+        f.threads.as_mut().unwrap().other = 1;
         assert!(!o(&f).approved(), "{}", o(&f).line);
         let mut f = allowed();
         f.receipts = Some(Ok(vec![]));

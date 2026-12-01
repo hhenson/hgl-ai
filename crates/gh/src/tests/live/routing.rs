@@ -186,7 +186,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
     };
     let threads = serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{
         "isResolved":false,"comments":{"nodes":[{
-            "author":{"login":s.review_bot},"originalCommit":{"oid":HEAD},
+            "author":{"login":s.review_bot,"__typename":"Bot"},"originalCommit":{"oid":HEAD},
             "url":"https://github.com/owner/alpha/pull/7#discussion_r738"
         }]}
     }]}}}}});
