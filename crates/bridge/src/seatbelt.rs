@@ -6,26 +6,34 @@ use hgl_ai_config::Config;
 use hgl_ai_proto::Runtime;
 use hgl_ai_seatbelt::{Launch, Mode, Network, Role, service_home};
 
-pub(crate) fn profile_dirs(cfg: &Config) -> io::Result<Vec<(String, PathBuf)>> {
+pub(crate) fn profile_dirs(cfg: &Config) -> Vec<(String, PathBuf)> {
     cfg.profile
         .iter()
-        .map(|(name, profile)| {
+        .filter_map(|(name, profile)| {
             let path = if let Some(path) = &profile.config_dir {
-                hgl_ai_config::expand(path).map_err(io::Error::other)?
+                let path = hgl_ai_config::expand(path).ok()?;
+                hgl_ai_config::provider::canonical_or_missing(&path).ok()?
             } else {
-                let file = hgl_ai_config::expand(
-                    profile
-                        .env_file
-                        .as_deref()
-                        .ok_or_else(|| io::Error::other("invalid profile"))?,
-                )
-                .map_err(io::Error::other)?;
-                let env = hgl_ai_config::provider::load(&file, &[]).map_err(io::Error::other)?;
-                PathBuf::from(env.config_dir())
+                let file = hgl_ai_config::expand(profile.env_file.as_deref()?).ok()?;
+                hgl_ai_config::provider::state_path_hint(&file)?
             };
-            Ok((name.clone(), path.canonicalize()?))
+            Some((name.clone(), path))
         })
         .collect()
+}
+
+pub(crate) fn checked_login_dir(cfg: &Config, name: &str) -> Result<PathBuf, &'static str> {
+    if !cfg!(target_os = "linux") {
+        return Err("Claude login profiles require Linux");
+    }
+    let profile = cfg.profile.get(name).ok_or("unknown login profile")?;
+    let path = profile.config_dir.as_deref().ok_or("not a login profile")?;
+    let path = hgl_ai_config::expand(path).map_err(|_| "invalid login directory")?;
+    let others = profile_dirs(cfg)
+        .into_iter()
+        .filter_map(|(n, p)| (n != name).then_some(p))
+        .collect::<Vec<_>>();
+    hgl_ai_config::provider::login_dir(&path, &others)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -37,7 +45,7 @@ pub(crate) fn seat(
     clone: Option<&PathBuf>,
     screen: bool,
     provider_state: Option<&Path>,
-    provider_file: Option<&Path>,
+    _provider_file: Option<&Path>,
 ) -> io::Result<Option<Launch>> {
     if !hgl_ai_seatbelt::needs_profile(opts.require_seatbelt)? {
         return Ok(None);
@@ -49,9 +57,6 @@ pub(crate) fn seat(
         .map(PathBuf::as_path)
         .unwrap_or_else(|| Path::new(runtime.as_str()));
     run.grant_program(bin)?;
-    if let Some(path) = provider_file {
-        run.deny_file(path)?;
-    }
     if runtime == Runtime::Claude {
         let selected = provider_state.map(Path::canonicalize).transpose()?;
         if selected.is_some() {
@@ -64,14 +69,17 @@ pub(crate) fn seat(
                 run.deny_tree(&native)?;
             }
         }
-        for (_, path) in profile_dirs(cfg)? {
-            if selected.as_ref() != Some(&path) {
+        for (_, path) in profile_dirs(cfg) {
+            if selected.as_ref() != Some(&path) && path.exists() {
                 run.deny_tree(&path)?;
             }
         }
         for profile in cfg.profile.values() {
             if let Some(path) = &profile.env_file {
-                run.deny_file(&hgl_ai_config::expand(path).map_err(io::Error::other)?)?;
+                let path = hgl_ai_config::expand(path).map_err(io::Error::other)?;
+                if path.exists() {
+                    run.deny_file(&path)?;
+                }
             }
         }
     }

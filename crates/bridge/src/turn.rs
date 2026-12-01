@@ -870,26 +870,8 @@ impl<B: BusApi> Bridge<B> {
                     Err(e) => return Outcome::PrepFailed(format!("provider: {e}")),
                 }
             } else {
-                if !cfg!(target_os = "linux") {
-                    return Outcome::PrepFailed("Claude login profiles require Linux".into());
-                }
-                let path = match profile
-                    .config_dir
-                    .as_deref()
-                    .and_then(|p| hgl_ai_config::expand(p).ok())
-                {
-                    Some(path) => path,
-                    None => return Outcome::PrepFailed("invalid login directory".into()),
-                };
-                let others: Vec<_> = self
-                    .cfg
-                    .profile
-                    .iter()
-                    .filter(|(name, _)| Some(*name) != r.profile.as_ref())
-                    .filter_map(|(_, p)| p.config_dir.as_deref())
-                    .filter_map(|p| hgl_ai_config::expand(p).ok())
-                    .collect();
-                match hgl_ai_config::provider::login_dir(&path, &others) {
+                let name = r.profile.as_deref().expect("profile selected");
+                match crate::seatbelt::checked_login_dir(&self.cfg, name) {
                     Ok(dir) => login_dir = Some(dir),
                     Err(e) => return Outcome::PrepFailed(format!("profile: {e}")),
                 }
@@ -907,10 +889,7 @@ impl<B: BusApi> Bridge<B> {
                 Ok(path) => path,
                 Err(_) => return Outcome::PrepFailed("invalid profile directory".into()),
             };
-            let dirs = match crate::seatbelt::profile_dirs(&self.cfg) {
-                Ok(dirs) => dirs,
-                Err(_) => return Outcome::PrepFailed("invalid profile directory".into()),
-            };
+            let dirs = crate::seatbelt::profile_dirs(&self.cfg);
             if dirs.iter().any(|(name, dir)| {
                 Some(name) != r.profile.as_ref()
                     && (dir.starts_with(&selected) || selected.starts_with(dir))

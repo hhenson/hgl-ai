@@ -424,13 +424,8 @@ impl<B: BusApi> Bridge<B> {
         let source = &self.opts.usage_sources;
         match binding.profile.as_ref() {
             None => Some(source.clone()),
-            Some(name) => self
-                .cfg
-                .profile
-                .get(name)?
-                .config_dir
-                .as_deref()
-                .and_then(|p| hgl_ai_config::expand(p).ok())
+            Some(name) => crate::seatbelt::checked_login_dir(&self.cfg, name)
+                .ok()
                 .map(|dir| source.claude_login(&dir)),
         }
     }
@@ -477,6 +472,30 @@ impl<B: BusApi> Bridge<B> {
                     continue;
                 }
             };
+            if b.runtime == Runtime::Claude
+                && current_binding.runtime == Runtime::Claude
+                && current_binding.profile.as_ref().is_some_and(|name| {
+                    self.cfg
+                        .profile
+                        .get(name)
+                        .is_some_and(|p| p.config_dir.is_some())
+                })
+                && current_source.is_none()
+                && self.login_source(&b).is_some()
+            {
+                skipped.push(format!("{} (refused login unavailable)", self.describe(&b)));
+                continue;
+            }
+            if b.profile.as_ref().is_some_and(|name| {
+                self.cfg
+                    .profile
+                    .get(name)
+                    .is_some_and(|p| p.config_dir.is_some())
+            }) && self.login_source(&b).is_none()
+            {
+                skipped.push(format!("{} (invalid login directory)", self.describe(&b)));
+                continue;
+            }
             if b.runtime == Runtime::Claude
                 && b.runtime == current_binding.runtime
                 && (b.profile.is_some() || current_binding.profile.is_some())

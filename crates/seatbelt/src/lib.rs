@@ -635,7 +635,10 @@ impl Launch {
     /// Deny access to a provider's credential file even if a broader root is granted.
     pub fn deny_file(&mut self, path: &Path) -> io::Result<()> {
         let real = path.canonicalize()?;
-        for path in [path, real.as_path()] {
+        for path in [Some(path), (real != path).then_some(real.as_path())]
+            .into_iter()
+            .flatten()
+        {
             let key = format!("DENY{}", self.params.len());
             self.params.push((key.clone(), path.as_os_str().to_owned()));
             self.final_rules.push_str(&format!(
@@ -648,7 +651,10 @@ impl Launch {
     /// Deny a credential directory after all broad grants.
     pub fn deny_tree(&mut self, path: &Path) -> io::Result<()> {
         let real = path.canonicalize()?;
-        for path in [path, real.as_path()] {
+        for path in [Some(path), (real != path).then_some(real.as_path())]
+            .into_iter()
+            .flatten()
+        {
             let key = format!("DENY{}", self.params.len());
             self.params.push((key.clone(), path.as_os_str().to_owned()));
             self.final_rules.push_str(&format!(

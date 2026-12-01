@@ -6,8 +6,9 @@ async fn provider_turn_gets_private_environment_and_session() {
     let mut h = harness();
     let state = h.root.join("provider-state");
     std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
     let env_path = h.root.join("provider.env");
-    std::fs::write(&env_path, format!("ANTHROPIC_BASE_URL=https://example.invalid\nANTHROPIC_AUTH_TOKEN=fake-token-123456789\nCLAUDE_CONFIG_DIR={}\n", state.display())).unwrap();
+    std::fs::write(&env_path, format!("ANTHROPIC_BASE_URL=https://example.invalid\nANTHROPIC_AUTH_TOKEN=fake-token-123456789\nCLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\nCLAUDE_CONFIG_DIR={}\n", state.display())).unwrap();
     std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     h.cfg.profile.insert(
         "demo".into(),
@@ -16,6 +17,24 @@ async fn provider_turn_gets_private_environment_and_session() {
             family: Some("provider-vendor".parse().unwrap()),
             env_file: Some(env_path.display().to_string()),
             config_dir: None,
+        },
+    );
+    h.cfg.profile.insert(
+        "missing".into(),
+        hgl_ai_config::Profile {
+            runtime: Runtime::Claude,
+            family: Some("vendor".parse().unwrap()),
+            env_file: Some(h.root.join("absent.env").display().to_string()),
+            config_dir: None,
+        },
+    );
+    h.cfg.profile.insert(
+        "unprovisioned".into(),
+        hgl_ai_config::Profile {
+            runtime: Runtime::Claude,
+            family: None,
+            env_file: None,
+            config_dir: Some(h.root.join("absent-login").display().to_string()),
         },
     );
     h.cfg.seats[0].binding = Binding {
@@ -31,7 +50,7 @@ async fn provider_turn_gets_private_environment_and_session() {
 test "$ANTHROPIC_AUTH_TOKEN" = 'fake-token-123456789' || exit 8
 test "$ANTHROPIC_BASE_URL" = 'https://example.invalid' || exit 8
 test -z "${CLAUDE_CODE_OAUTH_TOKEN+x}" || exit 8
-printf '%s\n' '{"type":"result","is_error":false,"result":"fake-token-123456789","usage":{"input_tokens":7,"output_tokens":2},"session_id":"provider-session"}'
+printf '%s\n' '{"type":"result","is_error":false,"result":"fake-token-123456789","usage":{"input_tokens":11000,"output_tokens":2},"session_id":"provider-session"}'
 printf 'fake-token-' >&2; printf '123456789\n' >&2
 "#);
     let (tx, j) = h.start(&["w1"]);
@@ -47,7 +66,7 @@ printf 'fake-token-' >&2; printf '123456789\n' >&2
     assert_eq!(usage[0].provider, "demo");
     assert_eq!(
         (usage[0].input_tokens, usage[0].output_tokens),
-        (Some(7), Some(2))
+        (Some(11000), Some(2))
     );
     let saved = hgl_ai_tree::read_task(&task_dir).unwrap();
     assert_eq!(saved.sessions["claude@demo"], "provider-session");
@@ -268,4 +287,160 @@ esac
             .iter()
             .any(|n| n.body.contains("same or unresolved account"))
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_login_refusal_does_not_probe_native_account() {
+    let mut h = harness();
+    let state = h.root.join("lost-login");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        state.join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"fixture"}}"#,
+    )
+    .unwrap();
+    h.cfg.profile.insert(
+        "lost".into(),
+        hgl_ai_config::Profile {
+            runtime: Runtime::Claude,
+            family: None,
+            env_file: None,
+            config_dir: Some(state.display().to_string()),
+        },
+    );
+    h.cfg.seats[0].binding = Binding {
+        runtime: Runtime::Claude,
+        profile: Some("lost".into()),
+        family: None,
+        model: Some("claude-sonnet".into()),
+        tier: None,
+        effort: None,
+    };
+    h.cfg.seats[0].fallback.clear();
+    h.script(
+        "claude-usage",
+        r#"echo '{"loggedIn":true,"email":"native@example.test"}'"#,
+    );
+    h.script("claude", &format!(r#"rm -f "$CLAUDE_CONFIG_DIR/.credentials.json"; rmdir "$CLAUDE_CONFIG_DIR"; cat '{}'; exit 1"#, fixture("claude-quota.synthetic.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 16, "[claude] Assign: demo#16 Sixteen"),
+    );
+    eventually("no fallback notice", || {
+        !h.bus.sent_containing("no fallback left").is_empty()
+    })
+    .await;
+    stop(tx, j).await;
+    assert!(h.bus.quota_refusals().is_empty());
+    assert!(h.calls("claude-usage").is_empty());
+}
+
+#[test]
+fn invalid_login_profiles_are_not_used_for_account_probes() {
+    use std::os::unix::fs::symlink;
+    let mut h = harness();
+    let state = h.root.join("state-check");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    h.cfg.profile.insert(
+        "one".into(),
+        hgl_ai_config::Profile {
+            runtime: Runtime::Claude,
+            family: None,
+            env_file: None,
+            config_dir: Some(state.display().to_string()),
+        },
+    );
+    assert!(crate::seatbelt::checked_login_dir(&h.cfg, "one").is_ok());
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(crate::seatbelt::checked_login_dir(&h.cfg, "one").is_err());
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let alias = h.root.join("state-link");
+    symlink(&state, &alias).unwrap();
+    h.cfg.profile.get_mut("one").unwrap().config_dir = Some(alias.display().to_string());
+    assert!(crate::seatbelt::checked_login_dir(&h.cfg, "one").is_err());
+    h.cfg.profile.get_mut("one").unwrap().config_dir = Some(state.display().to_string());
+    h.cfg.profile.insert(
+        "two".into(),
+        hgl_ai_config::Profile {
+            runtime: Runtime::Claude,
+            family: None,
+            env_file: None,
+            config_dir: Some(state.join("child").display().to_string()),
+        },
+    );
+    assert!(crate::seatbelt::checked_login_dir(&h.cfg, "one").is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_fallback_is_never_probed_by_failover_or_collector() {
+    let mut h = harness();
+    h.opts.usage_every = Duration::from_millis(150);
+    h.opts.usage_min_every = Duration::from_millis(100);
+    for (name, mode) in [("good", 0o700), ("bad", 0o755)] {
+        let dir = h.root.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::write(
+            dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"fixture"}}"#,
+        )
+        .unwrap();
+        h.cfg.profile.insert(
+            name.into(),
+            hgl_ai_config::Profile {
+                runtime: Runtime::Claude,
+                family: None,
+                env_file: None,
+                config_dir: Some(dir.display().to_string()),
+            },
+        );
+    }
+    let binding = |name: &str| Binding {
+        runtime: Runtime::Claude,
+        profile: Some(name.into()),
+        family: None,
+        model: Some("claude-sonnet".into()),
+        tier: None,
+        effort: None,
+    };
+    h.cfg.seats[0].binding = binding("good");
+    h.cfg.seats[0].fallback = vec![binding("bad")];
+    let marker = h.root.join("bad-probed");
+    h.script(
+        "claude-usage",
+        &format!(
+            r#"
+case "$CLAUDE_CONFIG_DIR" in */bad) touch '{}';; esac
+case "$1 $2" in
+  'auth status') echo '{{"loggedIn":true,"orgId":"org","email":"good@example.test"}}' ;;
+  '-p /usage') echo 'Current week (all models): 20% used' ;;
+  *) exit 2 ;;
+esac
+"#,
+            marker.display()
+        ),
+    );
+    h.script(
+        "claude",
+        &format!("cat '{}'; exit 1", fixture("claude-quota.synthetic.jsonl")),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 17, "[claude] Assign: demo#17 Seventeen"),
+    );
+    eventually("invalid fallback skipped and valid login collected", || {
+        !h.bus.sent_containing("invalid login directory").is_empty()
+            && h.bus
+                .usage()
+                .iter()
+                .any(|r| r.profile.as_deref() == Some("good"))
+    })
+    .await;
+    stop(tx, j).await;
+    assert!(!marker.exists());
+    assert_eq!(h.calls("claude").len(), 1);
 }
