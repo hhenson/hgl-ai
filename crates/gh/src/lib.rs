@@ -143,6 +143,7 @@ pub fn short(sha: &str) -> &str {
 pub struct GateRules {
     /// A clean review receipt from another family is required (ROLE-11).
     pub receipt: bool,
+    pub owner_bar: bool,
     pub global_paths: Vec<String>,
     pub tier3_paths: Vec<String>,
     pub tier3_new_exceptions: Vec<String>,
@@ -317,6 +318,7 @@ impl Settings {
         global_paths.extend(r.global_paths.iter().cloned());
         GateRules {
             receipt: r.review_receipt,
+            owner_bar: r.owner_bar,
             global_paths,
             tier3_paths: r
                 .tier3_paths

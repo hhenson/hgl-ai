@@ -16,6 +16,8 @@ impl fmt::Display for TaskKey {
 /// Review receipt (PROTO-19), carried as JSON in a `receipt` note's body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewReceipt {
+    #[serde(default, skip_serializing_if = "ReceiptKind::is_review")]
+    pub kind: ReceiptKind,
     pub repo: String,
     pub pr: u64,
     pub head: String,
@@ -32,6 +34,20 @@ pub struct ReviewReceipt {
     pub findings: Vec<ReceiptFinding>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub disputes: std::collections::BTreeMap<String, DisputeOutcome>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReceiptKind {
+    #[default]
+    Review,
+    Signoff,
+}
+
+impl ReceiptKind {
+    fn is_review(&self) -> bool {
+        *self == Self::Review
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

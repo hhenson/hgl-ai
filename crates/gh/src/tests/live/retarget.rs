@@ -102,6 +102,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     let ready = |repo, head| note(Kind::Ready, &w1, repo, 980, head, "Ready to review");
     let receipt = |head: &str| {
         let body = serde_json::to_string(&ReviewReceipt {
+            kind: hgl_ai_proto::ReceiptKind::Review,
             repo: "alpha".into(),
             pr: 7,
             head: head.into(),
@@ -369,6 +370,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     };
     let answer = |by: &Seat, family, body: &str| {
         let receipt = ReviewReceipt {
+            kind: hgl_ai_proto::ReceiptKind::Review,
             repo: "alpha".into(),
             pr: 7,
             head: latest.clone(),

@@ -4,7 +4,7 @@
 //! author's seat.
 
 use hgl_ai_bus::Bus;
-use hgl_ai_proto::{Kind, Note, Seat, TaskClass};
+use hgl_ai_proto::{Kind, Note, ReceiptKind, ReviewReceipt, Role, Seat, TaskClass, Verdict};
 
 use crate::exec::{self, Gh};
 use crate::{Result, Settings, gate, invalid, land, short, state};
@@ -30,6 +30,116 @@ pub enum VerdictOutcome {
     Would(String),
     /// The verdict does not apply: the line says why.
     Refused(String),
+}
+
+pub struct SignoffRequest<'a> {
+    pub repo: &'a str,
+    pub pr: u64,
+    pub head: &'a str,
+    pub seat: &'a Seat,
+    pub evidence: &'a str,
+    pub dry_run: bool,
+}
+
+pub async fn signoff<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    request: SignoffRequest<'_>,
+) -> Result<VerdictOutcome> {
+    let SignoffRequest {
+        repo,
+        pr: number,
+        head,
+        seat,
+        evidence,
+        dry_run,
+    } = request;
+    hgl_ai_proto::check_head(head)?;
+    let repo = s.repo_name(repo);
+    if !s.repos.contains(&repo) {
+        return Err(invalid("sign-off requires a configured repository"));
+    }
+    if evidence.trim().is_empty() {
+        return Err(invalid("empty sign-off body"));
+    }
+    let hosts = bus.hosts().await?;
+    let architect = hosts
+        .iter()
+        .filter(|host| host.host == s.host)
+        .flat_map(|host| &host.seats)
+        .find(|record| &record.seat == seat && record.role == Role::Architect)
+        .ok_or_else(|| invalid("sign-off requires a registered architect seat on this host"))?;
+    let pr = gate::fetch_pr(gh, s, &repo, number).await?;
+    let full = s.full(&repo);
+    if pr.head != head || pr.state != "open" || pr.merged || !pr.head_is_on(&full) {
+        return Ok(VerdictOutcome::Refused(format!(
+            "{repo}#{number} is not open at the requested head in {full}"
+        )));
+    }
+    let trees = bus.trees().await?;
+    if state::is_tree_author(&trees, seat, &repo, number, &pr.branch, None) {
+        return Ok(VerdictOutcome::Refused(
+            "an author seat cannot sign off".into(),
+        ));
+    }
+    let receipt = ReviewReceipt {
+        kind: ReceiptKind::Signoff,
+        repo: repo.clone(),
+        pr: number,
+        head: head.into(),
+        main: gate::main_head(gh, s, &repo).await?,
+        reviewer: seat.clone(),
+        family: architect.family,
+        model: architect.model.clone(),
+        verdict: Verdict::Clean,
+        evidence: evidence.trim_end().into(),
+        limitations: String::new(),
+        findings: Vec::new(),
+        disputes: Default::default(),
+    };
+    if !state::architect_family_matches(&hosts, &receipt) {
+        return Err(invalid("conflicting architect seat records"));
+    }
+    let body = serde_json::to_string(&receipt).map_err(|_| invalid("cannot encode sign-off"))?;
+    let mut note = Note::new(seat.clone(), s.controller.clone(), Kind::Receipt, body);
+    note.repo = Some(repo.clone());
+    note.issue = number;
+    note.head = Some(head.into());
+    note.branch = Some(pr.branch.clone());
+    hgl_ai_bus::check_note(&note)?;
+    if dry_run {
+        return Ok(VerdictOutcome::Would(format!(
+            "would comment and send sign-off for {repo}#{number} at {head}"
+        )));
+    }
+    let latest = gate::fetch_pr(gh, s, &repo, number).await?;
+    if latest.head != head
+        || latest.state != "open"
+        || latest.merged
+        || latest.branch != pr.branch
+        || !latest.head_is_on(&full)
+    {
+        return Ok(VerdictOutcome::Refused(format!(
+            "{repo}#{number} changed before sign-off"
+        )));
+    }
+    let comment = format!(
+        "[{}] ({seat}) Sign-off: {repo}#{number} at {head}\n\n{}\n",
+        architect.runtime, receipt.evidence
+    );
+    exec::write_json(
+        gh,
+        "POST",
+        &format!("repos/{full}/issues/{number}/comments"),
+        &serde_json::json!({"body": comment}),
+    )
+    .await
+    .map_err(crate::redacted_gh_error("posting the sign-off comment"))?;
+    bus.send(&note).await?;
+    Ok(VerdictOutcome::Sent(format!(
+        "sign-off for {repo}#{number} at {head}: commented and sent"
+    )))
 }
 
 /// The body with a first line that names the runtime and the action (PROTO-11), unless it
