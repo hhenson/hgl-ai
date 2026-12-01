@@ -18,6 +18,7 @@ hgl-ai-proto.workspace = true
 hgl-ai-config.workspace = true
 hgl-ai-bus.workspace = true
 hgl-ai-cap.workspace = true
+hgl-ai-seatbelt.workspace = true
 async-nats.workspace = true
 serde.workspace = true
 serde_json.workspace = true
