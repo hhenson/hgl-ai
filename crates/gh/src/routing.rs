@@ -1710,19 +1710,19 @@ async fn execute<G: Gh>(
             {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
-                return deliver(bus, lease, item.seq, None, note).await;
+                return deliver(bus, lease, item, None, note).await;
             }
             let trees = bus.trees().await?;
             let issue = state::pr_task(&trees, repo, branch, *pr);
             let Some(owner) = state::current_implementor(&trees, repo, issue) else {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
-                return deliver(bus, lease, item.seq, None, note).await;
+                return deliver(bus, lease, item, None, note).await;
             };
             let Some(receipt) = state::routed_receipt(&s.owner, n) else {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
-                return deliver(bus, lease, item.seq, None, note).await;
+                return deliver(bus, lease, item, None, note).await;
             };
             let findings = format!(
                 "Review findings from {} ({} {}).\n\n{}\n\nLimitations: {}",
@@ -1811,7 +1811,7 @@ async fn execute<G: Gh>(
             }
             let note = forward_ready(&s.controller, item, None);
             record_note(bus, lease, s, item, *pr, &note, "superseded-forward").await?;
-            return deliver(bus, lease, item.seq, pending.delivered_line(&note), note).await;
+            return deliver(bus, lease, item, pending.delivered_line(&note), note).await;
         }
         Action::Candidate { pr } => {
             events::record(
@@ -1851,7 +1851,7 @@ async fn execute<G: Gh>(
     } else {
         record_note(bus, lease, s, item, pr, &note, rule).await?;
     }
-    deliver(bus, lease, item.seq, line, note).await
+    deliver(bus, lease, item, line, note).await
 }
 
 async fn record_handoff(
@@ -1994,12 +1994,13 @@ fn forward_ready(to: &Seat, item: &StreamNote, handoff: Option<&ReadyHandoff>) -
 async fn deliver(
     bus: &Bus,
     lease: &LandLock,
-    seq: u64,
+    item: &StreamNote,
     line: Option<String>,
     note: Note,
 ) -> Result<(Option<String>, Option<StreamNote>)> {
     lease.confirm("routing").await?;
-    let sent = bus.send_with_id(&note, &routed_id(seq)).await?;
+    let seq = item.seq;
+    let sent = bus.send_routed(item, &note, &routed_id(seq)).await?;
     if !sent.duplicate
         && let Some((repo, head)) = ready_identity(&note)
     {

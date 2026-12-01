@@ -98,6 +98,7 @@ mod podman;
 pub use macos::record_bridge_sign_in;
 pub use podman::podman_checks;
 mod separation;
+mod single_user;
 
 pub use codex::*;
 use console::*;
@@ -109,6 +110,28 @@ use separation::*;
 pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     let env = sys.env();
     let mut out = Vec::new();
+    if env.os == crate::Os::MacOs && crate::client::single_user::present(sys) {
+        return match crate::client::single_user::installed_config(sys) {
+            Ok(c) => single_user::checks(sys, hub, &c).await,
+            Err(_) => vec![Check::fail(
+                "config",
+                "private stack configuration missing or invalid",
+                "complete the single-user client install",
+            )],
+        };
+    }
+    let config = crate::load_config(sys, env);
+    match &config {
+        Ok(Some(c)) if c.single_user.is_some() => return single_user::checks(sys, hub, c).await,
+        Err(_) if env.os == crate::Os::MacOs => {
+            return vec![Check::fail(
+                "config",
+                "invalid macOS configuration",
+                "check the configuration before probing CLI logins",
+            )];
+        }
+        _ => {}
+    }
     if env.os == crate::Os::Linux && sys.exists(&podman::podman_unit(sys)) {
         out.extend(podman_checks(sys));
     }
@@ -119,7 +142,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         .then(|| service::system_account(sys, Service::Bridge))
         .flatten()
         .map(|(user, _)| user);
-    let cfg = match crate::load_config(sys, env) {
+    let cfg = match config {
         Ok(Some(c)) => {
             out.push(Check::ok(
                 "config",

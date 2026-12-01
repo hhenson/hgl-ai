@@ -18,6 +18,28 @@ this repository.
   exception is a note from `owner`, which only the console can send (OWN-5); quote it
   by its handle and date (OWN-10).
 
+NKey clients attach an `Hgl-Note-Signature` header to notes. It contains the
+Unix signing time in seconds, a dot, and a hex Ed25519 signature. The signed
+bytes are `hgl-ai note v1`, NUL, the time (i64 big-endian), the byte length
+of `Nats-Msg-Id` (u64 big-endian), that ID, and the exact JSON payload.
+The signing time must be within half the stream deduplication window of the
+stored publish time. Restricted single-user intake verifies the signature
+against the key configured for the sender, checks the stored subject and
+matches any repository against the fleet list. Unsigned fleet notes require a
+publisher upgrade. The owner subject retains its console-only publish ACL.
+Restricted clients require the imported JetStream API on a role-account hub.
+
+For Ready and Receipt notes the original publisher also supplies its public
+NKey in `Hgl-Note-Signer`. Before forwarding, the coordinator reads the input
+stream sequence and verifies that key's signature over the stored note. It
+puts the verified key in `Hgl-Original-Key`, or `unverified` if the input
+has no valid signature. It signs the outgoing envelope using the same time,
+ID and payload encoding. The prefix consists of `hgl-ai routed note v1`,
+the original recipient seat, and the original key header, each followed by
+NUL. Restricted controllers require both the configured coordinator signature
+and the configured original sender key. A console tick uses the console key
+and the configured controller recipient. Screen notes use the screen key.
+
 ## 2. Access
 
 - **PROTO-4 — One command-line tool.** Every participant uses the `hgl-ai`

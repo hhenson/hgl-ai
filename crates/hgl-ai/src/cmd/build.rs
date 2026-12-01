@@ -607,7 +607,14 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         ))
         .into());
     }
-    let cfg = ctx.load_config().ok();
+    let cfg = if ctx.config_path()?.try_exists()? {
+        Some(ctx.load_config()?)
+    } else {
+        None
+    };
+    if let Some(cfg) = &cfg {
+        super::client::require_legacy_mode(cfg)?;
+    }
     let src = source_dir(a.dir.clone())?;
     let repo = repo_name(a.repo.clone(), &src)?;
     let id = match &a.id {
@@ -1341,6 +1348,7 @@ fn executor_for(cfg: &Config, platform: Platform) -> anyhow::Result<(Arc<dyn Exe
 
 async fn shell(ctx: &Ctx, a: ShellArgs) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
+    super::client::require_legacy_mode(&cfg)?;
     let src = source_dir(a.dir.clone())?;
     let repo = repo_name(a.repo.clone(), &src)?;
     let head = match &a.head {

@@ -297,7 +297,12 @@ impl Bus {
             };
             match message {
                 Ok(m) if m.sequence > after => {
-                    let note = match super::parse_note(m.subject.as_str(), &m.payload) {
+                    let note = match self.intake.parse(
+                        m.subject.as_str(),
+                        &m.payload,
+                        Some(&m.headers),
+                        m.time.unix_timestamp(),
+                    ) {
                         Ok(note) => note,
                         Err(_) if oldest_first => {
                             after = m.sequence;
@@ -306,7 +311,9 @@ impl Bus {
                             }
                             continue;
                         }
-                        Err(_) => return Err(BusError::Nats(format!("invalid reply to {address}"))),
+                        Err(r) => {
+                            return Err(BusError::Nats(format!("the reply to {address}: {r}")));
+                        }
                     };
                     let id = m.headers.get(async_nats::header::NATS_MESSAGE_ID)
                         .map(|h| h.as_str().to_owned());

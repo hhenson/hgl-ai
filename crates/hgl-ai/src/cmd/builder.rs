@@ -135,6 +135,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
     }
     let cfg = ctx.load_config()?;
+    if matches!(args.cmd, Cmd::Run) {
+        super::client::require_legacy_mode(&cfg)?;
+    }
     // The builder's own hub user, where it has one: it alone writes the verdicts.
     let builder_cred =
         match (&args.cmd, &cfg.builder.credential) {
@@ -147,7 +150,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             _ => None,
         };
     let bus = match &builder_cred {
-        Some(c) => Bus::connect_with(&cfg.hub.url, Some(c.clone())).await?,
+        Some(c) => Bus::connect_configured(&cfg, Some(c.clone())).await?,
         None => Bus::connect(&cfg).await?,
     };
     match args.cmd {

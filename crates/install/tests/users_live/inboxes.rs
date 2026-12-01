@@ -157,3 +157,186 @@ async fn own_inboxes_work_on_an_older_hub() {
         assert_eq!(hub.shared_inbox(who, false).await, Some(true), "{who}");
     }
 }
+
+#[tokio::test]
+async fn single_user_intake_authenticates_seat_and_repository_before_delivery() {
+    let Some(hub) = Hub::accounts() else { return };
+    hub.bus("hub-admin").await.provision().await.unwrap();
+    let controller = Seat::new("controller").unwrap();
+    let local = Seat::new("worker").unwrap();
+    let allowed = hub.bus("build-1").await;
+    let foreign = hub.bus("lab2").await;
+    let console = hub.bus("console").await;
+    let mut cfg = hgl_ai_config::Config::new("client");
+    cfg.github.repos = vec!["sample".into()];
+    cfg.github.note_authors = vec!["fleet".into()];
+    cfg.hub.url = hub.url.clone();
+    cfg.single_user = Some(hgl_ai_config::SingleUser {
+        fleet_bot: "fleet".into(),
+        seat_keys: [(
+            controller.clone(),
+            nkeys::KeyPair::from_seed(&hub.seed("build-1"))
+                .unwrap()
+                .public_key(),
+        )]
+        .into(),
+        ..Default::default()
+    });
+    cfg.validate().unwrap();
+    let reader = Bus::connect_configured(&cfg, Some(hub.creds["lab2"].clone()))
+        .await
+        .unwrap();
+    let mut inbox = reader.inbox(&local).await.unwrap();
+    let mut note = Note::new(controller, local.clone(), Kind::Assign, "work");
+    note.repo = Some("sample".into());
+    note.issue = 1;
+    let mut spoof = note.clone();
+    spoof.body = "pretends to be the controller".into();
+    foreign.send(&spoof).await.unwrap();
+    let mut outside = note.clone();
+    outside.repo = Some("elsewhere".into());
+    allowed.send(&outside).await.unwrap();
+    allowed.send(&note).await.unwrap();
+    let owner = Note::new(Seat::owner(), local.clone(), Kind::Note, "owner");
+    assert!(foreign.send(&owner).await.is_err());
+    console.send(&owner).await.unwrap();
+    let ds = inbox.fetch(4, Duration::from_secs(1)).await.unwrap();
+    let got: Vec<_> = ds.iter().map(|d| &d.note).collect();
+    assert_eq!(got, [&note, &owner]);
+    for d in ds {
+        d.ack().await.unwrap();
+    }
+    let read = reader
+        .read_notes(&[local], 1, 8, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(read.into_iter().map(|d| d.note).collect::<Vec<_>>(), [note]);
+}
+
+#[tokio::test]
+async fn single_user_requires_imported_role_api_even_with_a_labelled_nkey() {
+    for accounts in [false, true] {
+        let Some(hub) = (if accounts {
+            Hub::accounts()
+        } else {
+            Hub::start()
+        }) else {
+            return;
+        };
+        let mut cfg = hgl_ai_config::Config::new("client");
+        cfg.hub.url = hub.url.clone();
+        cfg.single_user = Some(Default::default());
+        let mut mislabeled = hub.creds["hub-admin"].clone();
+        if let Credential::Nkey { role, .. } = &mut mislabeled {
+            *role = Some("seat".into());
+        }
+        for (cred, allowed) in [(hub.creds["lab2"].clone(), accounts), (mislabeled, false)] {
+            let result = Bus::connect_configured(&cfg, Some(cred)).await;
+            if allowed {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(BusError::Nats(s)) if s.contains("role-account hub")));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn restricted_controller_accepts_verified_forwards_and_console_ticks() {
+    use hgl_ai_bus::StreamNote;
+    let Some(hub) = Hub::accounts() else { return };
+    hub.bus("hub-admin").await.provision().await.unwrap();
+    let mut cfg = hgl_ai_config::Config::new("client");
+    cfg.hub.url = hub.url.clone();
+    cfg.github.coord_seat = "router".into();
+    cfg.github.controller = "lead".into();
+    cfg.github.note_authors.push("fleet".into());
+    cfg.github.repos = vec!["sample".into()];
+    let controller = cfg.controller().unwrap();
+    let router = Seat::new(&cfg.github.coord_seat).unwrap();
+    let worker = Seat::new("worker").unwrap();
+    let public = |user| {
+        nkeys::KeyPair::from_seed(&hub.seed(user))
+            .unwrap()
+            .public_key()
+    };
+    cfg.single_user = Some(hgl_ai_config::SingleUser {
+        fleet_bot: "fleet".into(),
+        seat_keys: [
+            (worker.clone(), public("build-1")),
+            (router.clone(), public("hub-coord")),
+            (Seat::console(), public("console")),
+        ]
+        .into(),
+        ..Default::default()
+    });
+    cfg.validate().unwrap();
+    let reader = Bus::connect_configured(&cfg, Some(hub.creds["lab2"].clone()))
+        .await
+        .unwrap();
+    let mut inbox = reader.inbox(&controller).await.unwrap();
+    let coord = hub.bus("hub-coord").await;
+    let publisher = hub.bus("build-1").await;
+    let console = hub.bus("console").await;
+    let mut expected = Vec::new();
+    for kind in [Kind::Ready, Kind::Receipt] {
+        let mut original = Note::new(worker.clone(), router.clone(), kind, "review handoff");
+        original.repo = Some("sample".into());
+        original.issue = 5;
+        original.head = Some("a".repeat(40));
+        for (sender, trusted) in [(&reader, false), (&publisher, true)] {
+            let id = format!("original-{kind}-{trusted}");
+            let seq = sender.send_with_id(&original, &id).await.unwrap().seq;
+            let source = StreamNote {
+                seq,
+                note: original.clone(),
+            };
+            let mut forwarded = original.clone();
+            forwarded.recipient = controller.clone();
+            if kind == Kind::Ready {
+                forwarded.body = format!("coordinator escalation\n\n{}", original.body);
+            }
+            coord
+                .send_routed(&source, &forwarded, &format!("coord-routing-{seq}"))
+                .await
+                .unwrap();
+            if trusted {
+                expected.push(forwarded.clone());
+                // Both the original publisher and the forwarder must be authorized.
+                reader
+                    .send_routed(&source, &forwarded, &format!("foreign-router-{seq}"))
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    let tick = Note::new(
+        Seat::console(),
+        controller.clone(),
+        Kind::Tick,
+        "report due",
+    );
+    reader.send_with_id(&tick, "foreign-tick").await.unwrap();
+    console.send(&tick).await.unwrap();
+    expected.push(tick);
+    let wrong_kind = Note::new(
+        Seat::console(),
+        controller.clone(),
+        Kind::Note,
+        "ordinary note",
+    );
+    console.send(&wrong_kind).await.unwrap();
+    let seen = reader.peek(&controller, 20, Duration::ZERO).await.unwrap();
+    assert_eq!(
+        seen.into_iter().map(|d| d.note).collect::<Vec<_>>(),
+        expected
+    );
+    let seen = inbox.fetch(20, Duration::from_secs(2)).await.unwrap();
+    assert_eq!(
+        seen.iter().map(|d| &d.note).collect::<Vec<_>>(),
+        expected.iter().collect::<Vec<_>>()
+    );
+    for d in seen {
+        d.ack().await.unwrap();
+    }
+}
