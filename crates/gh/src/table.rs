@@ -416,7 +416,10 @@ fn pr_info(
             number,
             draft: p.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
             bot: match view.state_at(&head) {
-                BotState::None if crate::bot_request::requested(&comments, owner, &head) => {
+                BotState::None
+                    if !bot.is_empty()
+                        && crate::bot_request::requested(&comments, owner, &head) =>
+                {
                     BotState::Requested
                 }
                 state => state,
@@ -631,20 +634,17 @@ pub enum TableWord {
     /// Read GitHub: the table is stale, has no row for it, names another head, or says it
     /// can land.
     Ask(String),
-    /// The review bot reports its usage limit.
-    Limit,
     /// Not yet: no GitHub call is worth making.
     NotYet(String),
 }
 
-/// Defer when the table reports unresolved threads, a bot review that needs attention, or a failed
-/// hosted check in required mode. Advisory mode leaves checks and local verdicts to the gate.
+/// Defer on a failed hosted check in required mode. The gate reads the current review threads
+/// and, in advisory mode, the checks and local verdicts.
 pub fn table_word(
     text: Option<&str>,
     repo: &str,
     number: u64,
     head: &str,
-    triaged: bool,
     require_hosted_checks: bool,
     now: DateTime<Utc>,
 ) -> TableWord {
@@ -659,26 +659,13 @@ pub fn table_word(
     let Some(r) = t.rows.iter().find(|r| r.repo == repo && r.number == number) else {
         return TableWord::Ask("no row for it".into());
     };
-    if r.bot == BotState::Limit {
-        return TableWord::Limit;
-    }
     if r.head != head {
         return TableWord::Ask(format!("the table shows head {}", short(&r.head)));
     }
-    let mut why = Vec::new();
-    if r.unresolved != 0 {
-        why.push(format!("{} unresolved", r.unresolved));
-    }
     if require_hosted_checks && r.checks == Checks::Fail {
-        why.push("a check failed".to_string());
-    }
-    if r.bot != BotState::Clean && !triaged {
-        why.push(format!("bot {}", r.bot.as_str()));
-    }
-    if why.is_empty() {
-        TableWord::Ask("the table says it can land".into())
+        TableWord::NotYet("a check failed".into())
     } else {
-        TableWord::NotYet(why.join(", "))
+        TableWord::Ask("the table has no blocking check".into())
     }
 }
 
@@ -1063,58 +1050,29 @@ mod tests {
         let text = fixture("coord-batch.prs");
         let now = at("2026-01-05T12:05:00Z");
         let h = |c: &str| c.repeat(40);
-        let w = |n: u64, head: &str, triaged: bool| {
-            table_word(Some(&text), "alpha", n, head, triaged, true, now)
-        };
+        let w =
+            |n: u64, head: &str, required| table_word(Some(&text), "alpha", n, head, required, now);
         assert_eq!(
-            w(11, &h("1"), false),
-            TableWord::NotYet("2 unresolved, bot findings".into())
-        );
-        assert_eq!(
-            w(12, &h("2"), false),
+            w(12, &h("2"), true),
             TableWord::NotYet("a check failed".into())
         );
+        assert!(matches!(w(12, &h("2"), false), TableWord::Ask(_)));
+        for (n, sha) in [(11, "1"), (13, "3"), (14, "4"), (12, "9"), (99, "9")] {
+            assert!(matches!(w(n, &h(sha), true), TableWord::Ask(_)));
+        }
         assert!(matches!(
-            table_word(Some(&text), "alpha", 12, &h("2"), false, false, now),
+            table_word(Some(&text), "beta", 3, &"a3".repeat(20), true, now),
             TableWord::Ask(_)
         ));
-        assert_eq!(
-            table_word(Some(&text), "alpha", 11, &h("1"), false, false, now),
-            TableWord::NotYet("2 unresolved, bot findings".into())
-        );
-        assert_eq!(
-            w(13, &h("3"), true),
-            TableWord::NotYet("1 unresolved".into())
-        );
-        assert!(
-            matches!(w(14, &h("4"), false), TableWord::NotYet(_)),
-            "a draft has no review"
-        );
-        assert!(
-            matches!(w(12, &h("9"), false), TableWord::Ask(_)),
-            "another head"
-        );
-        assert!(matches!(w(99, &h("9"), false), TableWord::Ask(_)), "no row");
-        assert_eq!(
-            table_word(Some(&text), "beta", 3, &"a3".repeat(20), false, true, now),
-            TableWord::Limit
-        );
         let late = at("2026-01-05T12:20:01Z");
-        assert!(
-            matches!(
-                table_word(Some(&text), "alpha", 11, &h("1"), false, true, late),
-                TableWord::Ask(_)
-            ),
-            "stale"
-        );
         assert!(matches!(
-            table_word(None, "alpha", 11, &h("1"), false, true, now),
+            table_word(Some(&text), "alpha", 12, &h("2"), true, late),
             TableWord::Ask(_)
         ));
-        let ready = text.replace("open\tclean\t0\tfail", "open\tclean\t0\tpass");
-        assert!(
-            matches!(table_word(Some(&ready), "alpha", 12, &h("2"), false, true, now), TableWord::Ask(w) if w.contains("can land"))
-        );
+        assert!(matches!(
+            table_word(None, "alpha", 12, &h("2"), true, now),
+            TableWord::Ask(_)
+        ));
     }
 
     #[test]

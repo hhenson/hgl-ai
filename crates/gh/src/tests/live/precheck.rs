@@ -179,40 +179,30 @@ async fn pc3_alone_reads_short_ready_and_configured_clone_url() {
 }
 
 #[tokio::test]
-async fn pc6_counts_only_allowed_replies_to_earlier_head() {
+async fn legacy_pc6_does_not_enforce_bot_threads() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    let value = serde_json::json!({"reason":"test", "rules":[
+    let rules = serde_json::json!({"reason":"test", "rules":[
         {"id":"PC-6","status":"active","kind":"mechanical","catches":"x","check":"x","applies":["*"],"ask":"x","example":"x","sources":["x"]}
     ]}).to_string();
-    b.precheck_rules_set(&value, 0).await.unwrap();
+    b.precheck_rules_set(&rules, 0).await.unwrap();
     let mut s = settings();
-    s.owner = "owner".into();
     s.repos = vec!["alpha".into()];
-    s.note_authors = vec!["fleet".into()];
-    s.review_bot = "reviewer-bot".into();
-    let old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    for (commit, reply, verdict) in [
-        (old, "foreign", "findings"),
-        (old, "fleet", "pass"),
-        (HEAD, "foreign", "pass"),
-    ] {
-        let page = serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"isResolved":true,"comments":{"totalCount":2,"nodes":[{"author":{"login":"reviewer-bot"},"originalCommit":{"oid":commit}},{"author":{"login":reply}}]}}]}}}}}).to_string();
-        let gh = FakeGh::default()
-            .on("graphql", &page)
-            .on(
-                "git/ref/heads/main",
-                "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}",
-            )
-            .on("pulls/7", &fixture("pr-open.json"));
-        assert_eq!(
-            crate::precheck::evaluate(&gh, &s, &b, "alpha", 7, HEAD)
-                .await
-                .unwrap()
-                .verdict,
-            verdict
-        );
-    }
+    let gh = FakeGh::default()
+        .on(
+            "git/ref/heads/main",
+            r#"{"object":{"sha":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"}}"#,
+        )
+        .on("pulls/7", &fixture("pr-open.json"));
+    let assessment = crate::precheck::evaluate(&gh, &s, &b, "alpha", 7, HEAD)
+        .await
+        .unwrap();
+    assert_eq!(assessment.verdict, "pass");
+    assert!(
+        gh.calls()
+            .iter()
+            .all(|call| !call.contains("reviewThreads"))
+    );
 }
 
 #[tokio::test]

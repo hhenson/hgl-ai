@@ -92,6 +92,9 @@ pub(crate) async fn enqueue(
     pr: u64,
     head: &str,
 ) -> Result<()> {
+    if s.review_bot.is_empty() {
+        return Ok(());
+    }
     validate(s, repo, pr, head)?;
     let intent = Intent {
         repo: repo.into(),
@@ -123,6 +126,9 @@ pub async fn check<G: Gh>(
     pr: u64,
     head: &str,
 ) -> Result<Request> {
+    if s.review_bot.is_empty() {
+        return Ok(Request::Refused("review bot is disabled".into()));
+    }
     validate(s, repo, pr, head)?;
     let path = format!("repos/{}/issues/{pr}/comments?per_page=100", s.full(repo));
     let comments: Vec<Comment> = exec::get_list(gh, &path)
@@ -179,6 +185,9 @@ pub async fn request<G: Gh>(
     pr: u64,
     head: &str,
 ) -> Result<Request> {
+    if s.review_bot.is_empty() {
+        return Ok(Request::Refused("review bot is disabled".into()));
+    }
     validate(s, repo, pr, head)?;
     check_hold(bus).await?;
     verify_owner(gh, s).await?;
@@ -244,6 +253,9 @@ pub async fn pass<G: Gh>(
     bus: &Bus,
     dry_run: bool,
 ) -> Result<Vec<(String, u64, String, Result<Request>)>> {
+    if s.review_bot.is_empty() {
+        return Ok(Vec::new());
+    }
     use crate::{bot::BotState, state, table::Table};
     check_hold(bus).await?;
     let mut outcomes = Vec::new();

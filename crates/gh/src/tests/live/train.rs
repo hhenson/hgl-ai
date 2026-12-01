@@ -291,7 +291,7 @@ async fn conflicting_train_pair() {
     let mut posted: Vec<Value> = serde_json::from_str(&comments).unwrap();
     posted.push(json!({"user":{"login":"octo"},"body":pending.notes[0].body}));
     let mut restarted = github().on("-X POST", "{}");
-    for _ in 0..4 {
+    for _ in 0..2 {
         restarted = restarted.once("issues/8/comments?", &comments);
     }
     let restarted = restarted.on("issues/8/comments?", &json!(posted).to_string());
@@ -554,7 +554,7 @@ async fn train_removes_car_with_stored_not_run_after_restart() {
         .on("compare/", r#"{"ahead_by":0}"#)
         .on("/check-runs?", r#"{"check_runs":[]}"#)
         .on("/status?", r#"{"statuses":[]}"#);
-    for _ in 0..4 {
+    for _ in 0..1 {
         gh = gh.once("issues/7/comments?", &reviewed);
     }
     let gh = gh
@@ -3627,7 +3627,7 @@ async fn dry_run_predicts_three_car_train_without_writes() {
     git(&["commit", "-qm", "main"]);
     let main = git(&["rev-parse", "HEAD"]);
     let b = bus(&h).await;
-    let mut s = settings();
+    let mut s = without_receipts(settings(), &["alpha"]);
     s.repos.push("alpha".into());
     s.gates.entry("alpha".into()).or_default().train = true;
     let pr = |n: u64, head: &str| {
