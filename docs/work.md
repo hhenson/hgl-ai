@@ -71,6 +71,11 @@ findings, and a `done` note.
   `[github.gate.<repo>] coordinator_lands` opts in (explicit configuration only), the
   coordinator takes them as landing candidates in this order. Repositories in
   `github.spec_repos` require `owner_bar = true` to opt into coordinator landing or the train.
+  An owner-bar PR needs architect sign-off or the owner's approval at its head.
+  The PR and its associated issues must have no open owner questions (PROTO-19).
+  The gate checks configured labels and open questions in `HGL_THREADS` under the landing lock.
+  The owner bar applies to the specification and Core. The standard library uses
+  the independent review receipt.
   On hgl-ai a clean reviewer receipt carries through merges of `main` with no
   conflict outside documentation files once the checks pass at the new head
   (ROLE-10, ROLE-11). A conflict resolved outside `docs/**` and `*.md` gets a
