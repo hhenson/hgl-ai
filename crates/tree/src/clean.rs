@@ -79,7 +79,6 @@ impl GitHubPulls for crate::stale::Unknown {
 /// the `HEAD` the removal verified. Only this module reads it; a create or a report resumes
 /// it through the same gates ([`Trees::resume_clean`]).
 pub const CLEANING_FILE: &str = "task.cleaning.json";
-const CLEANING_TMP: &str = "task.cleaning.json.tmp";
 
 /// What [`CLEANING_FILE`] holds.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -91,7 +90,7 @@ struct Cleaning {
 /// The task directory's own entries beside `src`, the bridge's, disposable with the tree,
 /// with whether each is a directory (else a regular file). Anything else, or one of
 /// another type (a symlink or a FIFO included), keeps the tree.
-pub const BRIDGE_ENTRIES: [(&str, bool); 10] = [
+pub const BRIDGE_ENTRIES: [(&str, bool); 9] = [
     ("src", true),
     (TASK_FILE, false),
     ("turn.lock", false),
@@ -101,15 +100,12 @@ pub const BRIDGE_ENTRIES: [(&str, bool); 10] = [
     ("prompts", true),
     ("build-logs", true),
     (CLEANING_FILE, false),
-    (CLEANING_TMP, false),
 ];
 
-/// What a removed tree's directory holds until its last step.
-const LAST_ENTRIES: [(&str, bool); 3] = [
-    (CLEANING_FILE, false),
-    (CLEANING_TMP, false),
-    ("turn.lock", false),
-];
+/// What a removed tree's directory holds until its last step, in the order it goes: the
+/// record last, so a stop at any point leaves it recognizable (the record alone, or an
+/// empty directory).
+const LAST_ENTRIES: [(&str, bool); 2] = [("turn.lock", false), (CLEANING_FILE, false)];
 
 /// Build-output directories, each with the manifests that make one its tool's output root:
 /// the directory counts only beside one of them (a regular file). Any other ignored path
@@ -191,17 +187,36 @@ fn is_dir(p: &Path) -> bool {
 }
 
 /// Whether `name`, a file in a `__pycache__` beside `dir` (`<module>.<tag>[.opt-N].pyc`),
-/// is the bytecode of a regular source `dir/<module>.py`.
+/// is the bytecode of a regular source `dir/<module>.py`. Parsed from the right: the
+/// optional optimization level, then the interpreter tag; the whole rest is the module, dots
+/// and all (`widget.preview.cpython-312.pyc` is `widget.preview.py`'s). A name that does not
+/// parse so is not.
 fn has_source(dir: &Path, name: &str) -> bool {
-    let Some(module) = name
-        .strip_suffix(".pyc")
-        .and_then(|s| s.split_once('.'))
-        .map(|(m, _)| m)
-        .filter(|m| !m.is_empty())
-    else {
+    let Some(rest) = name.strip_suffix(".pyc") else {
         return false;
     };
-    is_file(&dir.join(format!("{module}.py")))
+    let rest = match rest.rsplit_once('.') {
+        Some((r, opt))
+            if opt
+                .strip_prefix("opt-")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            r
+        }
+        _ => rest,
+    };
+    let Some((module, tag)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    let tag_ok = tag.starts_with(|c: char| c.is_ascii_lowercase())
+        && tag.bytes().any(|b| b.is_ascii_digit())
+        && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    !module.is_empty() && tag_ok && is_file(&dir.join(format!("{module}.py")))
+}
+
+/// Whether nothing is at `p`: only a "not found", never another error.
+fn absent(p: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Whether the `__pycache__` directory `cache` holds only bytecode of sources beside it:
@@ -367,7 +382,7 @@ impl Trees {
             task: f.clone(),
             head: head.clone(),
         };
-        write_cleaning(&dir, &c)?;
+        write_fresh(&dir, CLEANING_FILE, &c)?;
         let task_file = dir.join(TASK_FILE);
         std::fs::remove_file(&task_file).map_err(|e| TreeError::io(&task_file, e))?;
         // The last gate: git's own refusal of anything it would lose.
@@ -382,7 +397,7 @@ impl Trees {
         if let Some(why) = refused {
             // A tree again, as it was: `task.json` first, so a stop between the two leaves
             // a live tree with a stale record.
-            crate::write_task(&dir, &f)?;
+            write_fresh(&dir, TASK_FILE, &f)?;
             remove_regular(&dir.join(CLEANING_FILE))?;
             return kept(format!("git worktree remove refused: {why}"));
         }
@@ -395,10 +410,17 @@ impl Trees {
     /// tree again (`task.json` back from the record) and judged from the start by
     /// [`Trees::remove_if_clean`]; with the checkout gone the rest goes as a removal's would,
     /// any entry not the bridge's keeping it.
-    pub fn resume_clean(&self, locked: &Path, gh: &dyn GitHubPulls) -> Result<Clean> {
+    ///
+    /// `held` is whether the caller holds the turn lock. Without it (the lock already gone
+    /// in the last step) only that last state is finished: no `task.json`, no checkout,
+    /// nothing but the record.
+    pub fn resume_clean(&self, locked: &Path, gh: &dyn GitHubPulls, held: bool) -> Result<Clean> {
         let Some((dir, c)) = self.cleaning_at(locked) else {
             return kept("a stopped removal's record cannot be read, or names another tree");
         };
+        if !held && only_bridge_entries(&dir, &[(CLEANING_FILE, false)]).is_err() {
+            return kept("a stopped removal without its turn lock holds more than its record");
+        }
         {
             let _guard = self.lock_clone(&c.task.repo)?;
             if let Some(gone) = self.resume_locked(&dir, &c)? {
@@ -431,7 +453,7 @@ impl Trees {
     /// reused); with it gone the removal finishes and the tree is made anew. Anything else is
     /// an error, and nothing is removed.
     pub(crate) fn resume_for_create(&self, dir: &Path) -> Result<()> {
-        if std::fs::symlink_metadata(dir.join(CLEANING_FILE)).is_err() {
+        if absent(&dir.join(CLEANING_FILE)) {
             return Ok(());
         }
         let refuse = |why: &str| {
@@ -472,14 +494,35 @@ impl Trees {
     /// the directory is a live tree (again), else what finishing the removed checkout did.
     fn resume_locked(&self, dir: &Path, c: &Cleaning) -> Result<Option<Clean>> {
         let record = dir.join(CLEANING_FILE);
-        if std::fs::symlink_metadata(dir.join(TASK_FILE)).is_ok() {
-            // Stopped before it took effect: the tree is live.
+        let keep = |why: &str| Ok(Some(Clean::Kept(why.to_string())));
+        let task_file = dir.join(TASK_FILE);
+        if !absent(&task_file) {
+            // Stopped before it took effect: the tree is live, but only with a readable
+            // record of its own; anything else at `task.json` keeps it all.
+            let live = read_regular(&task_file)
+                .ok()
+                .and_then(|t| serde_json::from_str::<TaskFile>(&t).ok())
+                .is_some_and(|f| {
+                    (f.seat.as_str(), f.task(), f.review)
+                        == (c.task.seat.as_str(), c.task.task(), c.task.review)
+                });
+            if !live {
+                return keep("task.json is not a readable record of this tree");
+            }
             remove_regular(&record)?;
             return Ok(None);
         }
-        if std::fs::symlink_metadata(dir.join("src")).is_ok() {
-            // Stopped before the checkout went: a tree again, judged anew.
-            crate::write_task(dir, &c.task)?;
+        let src = dir.join("src");
+        if !absent(&src) {
+            // Stopped before the checkout went: a tree again, judged anew. Only with every
+            // entry the bridge's, and `task.json` written fresh, nothing opened by name.
+            if !is_dir(&src) {
+                return keep("src is not a directory");
+            }
+            if let Err(why) = only_bridge_entries(dir, &BRIDGE_ENTRIES) {
+                return keep(&why);
+            }
+            write_fresh(dir, TASK_FILE, &c.task)?;
             remove_regular(&record)?;
             return Ok(None);
         }
@@ -495,7 +538,7 @@ impl Trees {
     /// `HEAD` unless another live tree names it, then the entries but the record and the
     /// turn lock.
     fn checkout_gone(&self, clone: &Path, dir: &Path, c: &Cleaning, freed: u64) -> Result<Clean> {
-        if std::fs::symlink_metadata(dir.join("src")).is_ok() {
+        if !absent(&dir.join("src")) {
             return kept("the checkout is still there");
         }
         if let Err(why) = only_bridge_entries(dir, &BRIDGE_ENTRIES) {
@@ -541,12 +584,10 @@ impl Trees {
         ))
     }
 
-    /// The last step, under the clone's lock: the record, the turn lock and the directory,
-    /// only while nothing else is in it. `Some` is why it is kept.
+    /// The last step, under the clone's lock: the turn lock, the record last, and the
+    /// directory, only while nothing else is in it. `Some` is why it is kept.
     fn finish_locked(&self, dir: &Path, removed: &TaskFile) -> Result<Option<String>> {
-        if std::fs::symlink_metadata(dir.join(TASK_FILE)).is_ok()
-            || std::fs::symlink_metadata(dir.join("src")).is_ok()
-        {
+        if !absent(&dir.join(TASK_FILE)) || !absent(&dir.join("src")) {
             return Ok(Some("the directory is a tree again".into()));
         }
         let still = read_regular(&dir.join(CLEANING_FILE))
@@ -675,16 +716,38 @@ impl Trees {
     }
 }
 
-/// Write `c` as the directory's [`CLEANING_FILE`], atomically.
-fn write_cleaning(dir: &Path, c: &Cleaning) -> Result<()> {
-    let p = dir.join(CLEANING_FILE);
-    let tmp = dir.join(CLEANING_TMP);
-    let text = serde_json::to_string_pretty(c).map_err(|source| TreeError::Json {
+/// Write `value` as JSON to `dir/name`, atomically, through a temporary file made fresh in
+/// the bridge's `tmp/` (created exclusively: never an existing name opened, nothing of
+/// anyone's truncated) and renamed into place.
+fn write_fresh<T: serde::Serialize>(dir: &Path, name: &str, value: &T) -> Result<()> {
+    use std::io::Write;
+    let p = dir.join(name);
+    let text = serde_json::to_string_pretty(value).map_err(|source| TreeError::Json {
         path: p.clone(),
         source,
     })?;
-    std::fs::write(&tmp, text + "\n").map_err(|e| TreeError::io(&tmp, e))?;
-    std::fs::rename(&tmp, &p).map_err(|e| TreeError::io(&p, e))
+    let tmp = dir.join("tmp");
+    if absent(&tmp) {
+        std::fs::create_dir(&tmp).map_err(|e| TreeError::io(&tmp, e))?;
+    } else if !is_dir(&tmp) {
+        return Err(TreeError::Invalid(format!(
+            "{} is not the bridge's directory",
+            tmp.display()
+        )));
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let fresh = tmp.join(format!(".{name}.{}.{nanos}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&fresh)
+        .map_err(|e| TreeError::io(&fresh, e))?;
+    f.write_all((text + "\n").as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| TreeError::io(&fresh, e))?;
+    std::fs::rename(&fresh, &p).map_err(|e| TreeError::io(&p, e))
 }
 
 /// Whether every entry of `dir` is one of `allowed`, of its type. `Err` is why not.
@@ -779,6 +842,10 @@ mod tests {
             "py/other/a.py",
             "py/other/__pycache__/a.cpython-312.pyc",
             "py/other/__pycache__/absent.cpython-312.pyc",
+            "py/dot/widget.py",
+            "py/dot/__pycache__/widget.preview.cpython-312.pyc",
+            "py/dot2/widget.preview.py",
+            "py/dot2/__pycache__/widget.preview.cpython-312.opt-1.pyc",
             "notes/__pycache__/x.cpython-312.pyc",
         ] {
             file(f);
@@ -808,6 +875,8 @@ mod tests {
             "py/pkg/n.pyc",
             "py/pkg/__pycache__/m.cpython-312.pyc",
             "py/other/__pycache__/a.cpython-312.pyc",
+            "py/dot2/__pycache__/widget.preview.cpython-312.opt-1.pyc",
+            "py/dot2/__pycache__/",
         ] {
             assert!(is_build_output(src, p), "{p}");
         }
@@ -823,6 +892,9 @@ mod tests {
             // Bytecode without its own source, alone or in a cache (r6 on 8cd2481b).
             "py/other/__pycache__/absent.cpython-312.pyc",
             "py/other/__pycache__/",
+            // A dotted module is matched whole, not by its first part (r6 on 4f2c2a31).
+            "py/dot/__pycache__/widget.preview.cpython-312.pyc",
+            "py/dot/__pycache__/",
             // Under a build directory is not the root itself.
             "target/notes.md",
             // Of the wrong type, or not as named.

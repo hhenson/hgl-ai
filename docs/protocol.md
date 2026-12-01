@@ -337,22 +337,26 @@ alert is sent once per standing Ready while it is retained.
      --ignored=matching --ignore-submodules=none` shows nothing staged, unstaged or
      untracked, and ignored paths only build output at its real root, as git names it:
      `target/` beside `Cargo.toml`; `node_modules/` beside `package.json`; `dist/`, `build/`, `.venv/` beside
-     their tool's manifest; `__pycache__/` beside a `.py` file; a `*.pyc` file beside its
-     `.py` or in such a `__pycache__/`. Not a path under one, not one elsewhere, not one of
+     their tool's manifest; a `*.pyc` file of its own module's source, the module name
+     matched whole (beside it, or beside its `__pycache__/`); a `__pycache__/` holding only
+     such files. Not a path under one, not one elsewhere, not one of
      another type. `HEAD` unchanged since step 2.
   5. The record leaves `task.json` for `task.cleaning.json` (the record and the verified
      `HEAD`; only the clean removal reads it): no tree to reuse from here. `git worktree
      remove` without `--force` is the last gate (refused: `task.json` goes back). Then the
      local branch, by one compare-and-delete at that `HEAD`, unless another live tree names
      it; the bridge's entries; the registry record, only while it is this tree's (`seq`,
-     `created_at`); last the directory, only while it holds nothing else.
+     `created_at`); last the turn lock, the record and the directory, only while it holds
+     nothing else. Every file it writes goes through a fresh temporary file of its own.
 
   A removal stopped at any point is resumed by the next report or create under the turn
   lock, through the same gates and never forced. With `task.json` still there, the tree is
-  live and the record stale. With the checkout still there, the tree is live again
+  live and the record stale, but only with a readable record of this tree there; anything
+  else keeps it. With the checkout still there, the tree is live again
   (`task.json` back), reused by a create or judged anew by the report. With it gone, the
-  rest finishes; an entry not the bridge's keeps the directory. The record is read only as
-  a regular file naming its own directory.
+  rest finishes; an entry not the bridge's keeps the directory. With the turn lock already
+  gone, only the record alone is finished. The record is read only as a regular file naming
+  its own directory.
 
   Anything else (a tree with no commits, a pull request open or closed unmerged, no pull
   request, an unreadable checkout, no answer) keeps the tree, listed with its reason in the

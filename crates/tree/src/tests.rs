@@ -3222,7 +3222,7 @@ fn a_stopped_clean_removal_resumes_through_its_gates() {
     let (dir, h) = pushed_tree(&e, 134);
     stop_before_git(&dir, &h);
     std::fs::write(dir.join("src/late.txt"), "late").unwrap();
-    let r = e.trees.resume_clean(&dir, &gh_for(&h)).unwrap();
+    let r = e.trees.resume_clean(&dir, &gh_for(&h), true).unwrap();
     assert!(
         matches!(&r, Clean::Kept(w) if w.contains("untracked late.txt")),
         "{r:?}"
@@ -3231,7 +3231,7 @@ fn a_stopped_clean_removal_resumes_through_its_gates() {
     // Without it, removed as any tree would be.
     std::fs::remove_file(dir.join("src/late.txt")).unwrap();
     stop_before_git(&dir, &h);
-    let r = e.trees.resume_clean(&dir, &gh_for(&h)).unwrap();
+    let r = e.trees.resume_clean(&dir, &gh_for(&h), true).unwrap();
     assert!(matches!(r, Clean::Removed(..)), "{r:?}");
 
     // Sendback 7207: the checkout present, an uncommitted change to a tracked file, and the
@@ -3239,7 +3239,7 @@ fn a_stopped_clean_removal_resumes_through_its_gates() {
     let (dir, h) = pushed_tree(&e, 141);
     stop_before_git(&dir, &h);
     std::fs::write(dir.join("src/work.txt"), "an uncommitted edit\n").unwrap();
-    let r = e.trees.resume_clean(&dir, &gh_for(&h)).unwrap();
+    let r = e.trees.resume_clean(&dir, &gh_for(&h), true).unwrap();
     assert!(
         matches!(&r, Clean::Kept(w) if w.contains("uncommitted changes")),
         "{r:?}"
@@ -3265,7 +3265,7 @@ fn a_stopped_clean_removal_resumes_through_its_gates() {
         "l\n",
         "a later commit",
     );
-    let r = e.trees.resume_clean(&dir, &gh_for(&h)).unwrap();
+    let r = e.trees.resume_clean(&dir, &gh_for(&h), true).unwrap();
     assert!(
         matches!(&r, Clean::Kept(w) if w.contains("no merged pull request")),
         "{r:?}"
@@ -3297,7 +3297,7 @@ fn a_stopped_clean_removal_resumes_through_its_gates() {
     std::fs::write(dir.join("notes.md"), "notes").unwrap();
     let why = e.trees.finish_removal(&dir, &record).unwrap();
     assert!(why.is_some_and(|w| w.contains("notes.md")));
-    let r = e.trees.resume_clean(&dir, &gh_for(&h)).unwrap();
+    let r = e.trees.resume_clean(&dir, &gh_for(&h), true).unwrap();
     assert!(
         matches!(&r, Clean::Kept(w) if w.contains("notes.md")),
         "{r:?}"
@@ -3308,6 +3308,103 @@ fn a_stopped_clean_removal_resumes_through_its_gates() {
         .unwrap_err();
     assert!(err.to_string().contains("notes.md"), "{err}");
     assert!(dir.join("notes.md").exists());
+}
+
+/// r6 on 4f2c2a31 (4748954170): anything at `task.json` that is not a readable record of
+/// this tree (a directory here) keeps the stopped removal, its record and the checkout's
+/// uncommitted file; neither the report nor a create treats it as absent.
+#[test]
+fn an_unreadable_task_json_keeps_a_stopped_removal() {
+    let e = env();
+    let (dir, h) = pushed_tree(&e, 142);
+    stop_before_git(&dir, &h);
+    std::fs::create_dir(dir.join("task.json")).unwrap();
+    std::fs::write(dir.join("src/late.txt"), "late").unwrap();
+    let r = e
+        .trees
+        .resume_clean(&dir, &merged_with(&h, &h), true)
+        .unwrap();
+    assert!(
+        matches!(&r, Clean::Kept(w) if w.contains("not a readable record")),
+        "{r:?}"
+    );
+    let err = e
+        .trees
+        .create(&seat("w1"), &task(142), &implement("Clean removal"))
+        .unwrap_err();
+    assert!(err.to_string().contains("not a readable record"), "{err}");
+    assert!(dir.join("src/late.txt").exists());
+    assert!(dir.join(crate::clean::CLEANING_FILE).is_file());
+}
+
+/// r6 on 4f2c2a31 (4748954174): restoring `task.json` writes a fresh temporary file of its
+/// own; a file someone saved as `task.json.tmp` is not opened, and keeps the directory.
+#[test]
+fn restoring_task_json_never_touches_a_sibling_file() {
+    let e = env();
+    let (dir, h) = pushed_tree(&e, 143);
+    stop_before_git(&dir, &h);
+    std::fs::write(dir.join("task.json.tmp"), "mine").unwrap();
+    let r = e
+        .trees
+        .resume_clean(&dir, &merged_with(&h, &h), true)
+        .unwrap();
+    assert!(
+        matches!(&r, Clean::Kept(w) if w.contains("task.json.tmp beside src")),
+        "{r:?}"
+    );
+    assert!(
+        e.trees
+            .create(&seat("w1"), &task(143), &implement("Clean removal"))
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("task.json.tmp")).unwrap(),
+        "mine"
+    );
+    assert!(dir.join("src/work.txt").exists());
+}
+
+/// r6 on 4f2c2a31 (4748954180): the last step removes the record last. Stopped after the
+/// turn lock went, the record alone is still recognized: the report finishes it without a
+/// turn lock only in that state, and a file added since keeps it from the report and from
+/// a create alike.
+#[test]
+fn the_last_step_stays_recognizable_until_the_directory_goes() {
+    let e = env();
+    let gh = |h: &str| merged_with(h, h);
+    let (dir, h) = pushed_tree(&e, 144);
+    let listed = read_task(&dir).unwrap();
+    let r = e.trees.remove_if_clean(&dir, &listed, &gh(&h)).unwrap();
+    assert!(matches!(r, Clean::Removed(..)), "{r:?}");
+    // Stopped after the turn lock went: the record alone.
+    std::fs::remove_file(dir.join("turn.lock")).unwrap();
+    std::fs::write(dir.join("handoff.md"), "notes").unwrap();
+    let r = e.trees.resume_clean(&dir, &gh(&h), false).unwrap();
+    assert!(
+        matches!(&r, Clean::Kept(w) if w.contains("more than its record")),
+        "{r:?}"
+    );
+    let err = e
+        .trees
+        .create(&seat("w1"), &task(144), &implement("Clean removal"))
+        .unwrap_err();
+    assert!(err.to_string().contains("handoff.md"), "{err}");
+    assert!(dir.join("handoff.md").exists());
+    // The record alone: finished by the report without a turn lock.
+    std::fs::remove_file(dir.join("handoff.md")).unwrap();
+    let Clean::Removed(_, record) = e.trees.resume_clean(&dir, &gh(&h), false).unwrap() else {
+        panic!("removed")
+    };
+    assert_eq!(e.trees.finish_removal(&dir, &record).unwrap(), None);
+    assert!(!dir.exists());
+    // Without a turn lock, a checkout still there is never touched.
+    let (dir, h) = pushed_tree(&e, 145);
+    stop_before_git(&dir, &h);
+    std::fs::remove_file(dir.join("turn.lock")).unwrap();
+    let r = e.trees.resume_clean(&dir, &gh(&h), false).unwrap();
+    assert!(matches!(r, Clean::Kept(_)), "{r:?}");
+    assert!(dir.join(crate::clean::CLEANING_FILE).is_file() && dir.join("src/work.txt").exists());
 }
 
 /// The record read from a stopped removal's directory, as the removal had it.
@@ -3336,7 +3433,10 @@ fn a_stopped_removal_record_must_be_this_directorys_own() {
     )
     .unwrap();
     std::fs::remove_file(dir.join("task.json")).unwrap();
-    let r = e.trees.resume_clean(&dir, &merged_with(&h, &h)).unwrap();
+    let r = e
+        .trees
+        .resume_clean(&dir, &merged_with(&h, &h), true)
+        .unwrap();
     assert!(
         matches!(&r, Clean::Kept(w) if w.contains("names another tree")),
         "{r:?}"
@@ -3364,7 +3464,7 @@ fn a_stopped_removal_record_must_be_this_directorys_own() {
     std::thread::spawn(move || {
         let _ = tx.send(
             trees
-                .resume_clean(&d, &crate::stale::Unknown)
+                .resume_clean(&d, &crate::stale::Unknown, true)
                 .map(|c| format!("{c:?}")),
         );
     });
