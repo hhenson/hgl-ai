@@ -43,6 +43,8 @@ struct H {
     /// The issues whose title was asked for, in order.
     asked: Arc<std::sync::Mutex<Vec<u64>>>,
     title: Arc<dyn crate::IssueTitle + Send + Sync>,
+    /// Pull request states by number, as GitHub would answer; one not here is unknown.
+    prs: Arc<std::sync::Mutex<HashMap<u64, hgl_ai_tree::clean::PrState>>>,
 }
 
 struct Call {
@@ -191,6 +193,7 @@ fn harness() -> H {
         titles,
         asked,
         title,
+        prs: Arc::default(),
     };
     for rt in ["claude", "codex", "agy"] {
         h.script(rt, "echo no fake set >&2; exit 9");
@@ -343,6 +346,10 @@ esac"#,
         );
         let deps = Deps {
             closed: Arc::new(|_: &str, _: u64, _: bool| None),
+            pr: {
+                let prs = self.prs.clone();
+                Arc::new(move |_: &str, n: u64| prs.lock().unwrap().get(&n).cloned())
+            },
             title: self.title.clone(),
             disk: self.disk.clone(),
         };
@@ -514,6 +521,7 @@ async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire(n: usize)
 mod reuse;
 
 mod class;
+mod clean;
 mod disk;
 mod ends;
 mod failover;

@@ -64,6 +64,43 @@ impl FileLock {
         }))
     }
 
+    /// Take an existing turn lock as it is, for a pass that judges the tree (hgl-ai#538):
+    /// never created, never followed through a symlink, never written. `Ok(None)` when a turn
+    /// holds it; an error when it is missing, not a regular file, or replaced at its path
+    /// since it was opened. Unlocked on drop.
+    pub fn existing_turn(path: &Path) -> std::io::Result<Option<FileLock>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)?;
+            let held = file.metadata()?;
+            if !held.is_file() {
+                return Err(std::io::Error::other("the turn lock is not a regular file"));
+            }
+            if !try_flock(&file)? {
+                return Ok(None);
+            }
+            let lock = FileLock {
+                file,
+                path: path.to_path_buf(),
+                unlock: true,
+            };
+            let now = std::fs::symlink_metadata(path)?;
+            if !now.is_file() || (now.dev(), now.ino()) != (held.dev(), held.ino()) {
+                return Err(std::io::Error::other("the turn lock was replaced"));
+            }
+            Ok(Some(lock))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(std::io::Error::other("turn locks are taken on Unix only"))
+        }
+    }
+
     /// Serialize host-local registry operations across processes. Lock files are stable:
     /// they must not be removed while another process may have one open.
     pub async fn registry(work_root: &Path, key: &str) -> std::io::Result<FileLock> {

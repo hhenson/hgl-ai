@@ -6,12 +6,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use hgl_ai_proto::{BridgeInstance, HostRecord, Kind, Note, Seat, SeatRecord, TaskKey};
+use hgl_ai_tree::clean::Clean;
 use hgl_ai_tree::stale::{self, human_age, human_bytes};
 use hgl_ai_tree::{IsClosed, Removed};
 use tokio::sync::watch;
 
 use crate::bus::BusApi;
 use crate::disk::GB;
+use crate::lock::FileLock;
 use crate::{Bridge, FETCH_STOP_TIMEOUT, Gate, RunState, down, lock};
 
 impl<B: BusApi> Bridge<B> {
@@ -281,7 +283,65 @@ impl<B: BusApi> Bridge<B> {
                 );
             }
         }
+        if hold.is_some() {
+            body.push_str("Clean removal: not run during the hold.\n");
+        } else {
+            self.remove_clean(&list, &mut body).await;
+        }
         self.tell(&self.host_seat(), Kind::Note, None, body).await;
+    }
+
+    /// The clean-only removal (hgl-ai#538, PROTO-25): each listed tree of a seat this bridge
+    /// serves, judged and removed under its turn lock, taken as it is
+    /// ([`FileLock::existing_turn`]); [`hgl_ai_tree::Trees::remove_if_clean`] decides. A removed tree is
+    /// deregistered; a kept one with a recorded pull request is listed with the reason.
+    pub(crate) async fn remove_clean(&self, list: &[hgl_ai_tree::LocalTree], body: &mut String) {
+        let served: Vec<Seat> = lock(&self.served).keys().cloned().collect();
+        let (mut removed, mut kept) = (Vec::new(), Vec::new());
+        for t in list
+            .iter()
+            .filter(|t| t.file.is_some() && served.contains(&t.record.seat))
+        {
+            let key = t.record.key();
+            let guard = match FileLock::existing_turn(&t.dir.join(crate::lock::TURN_LOCK)) {
+                Ok(Some(g)) => g,
+                Ok(None) => continue,
+                Err(e) => {
+                    kept.push(format!("- {key}: turn lock: {e}"));
+                    continue;
+                }
+            };
+            let (trees, pr) = (self.trees.clone(), self.deps.pr.clone());
+            let (seat, task, review) = (
+                t.record.seat.clone(),
+                t.record.task.clone(),
+                t.record.review,
+            );
+            let res = tokio::task::spawn_blocking(move || {
+                trees.remove_if_clean(&seat, &task, review, pr.as_ref())
+            })
+            .await;
+            drop(guard);
+            match res {
+                Ok(Ok(Clean::Removed(rm))) => {
+                    let _reg = self.registry_lock(&rm.key).await;
+                    if let Err(e) = self.bus.tree_del(&rm.key).await {
+                        tracing::warn!(key = %rm.key, "deregistering: {e}");
+                    }
+                    removed.push(format!("- {key} ({})", human_bytes(rm.freed_bytes)));
+                }
+                Ok(Ok(Clean::Kept(why))) if why == "no pull request recorded" => {}
+                Ok(Ok(Clean::Kept(why))) => kept.push(format!("- {key}: {why}")),
+                Ok(Err(e)) => kept.push(format!("- {key}: {e}")),
+                Err(e) => kept.push(format!("- {key}: {e}")),
+            }
+        }
+        if !removed.is_empty() {
+            let _ = writeln!(body, "Removed, merged and clean:\n{}", removed.join("\n"));
+        }
+        if !kept.is_empty() {
+            let _ = writeln!(body, "Kept:\n{}", kept.join("\n"));
+        }
     }
 }
 

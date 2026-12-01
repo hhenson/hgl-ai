@@ -314,6 +314,31 @@ alert is sent once per standing Ready while it is retained.
   trees whose issue is closed or that are older than `stale_after` (default
   3 days). The bridge posts that list and the disk use of `work_root` to the
   controller daily.
+- **PROTO-25 — A merged, clean tree is removed by its own bridge (hgl-ai#538).** Pull-based
+  and local: no end note, no fence, no salvage, because nothing that needs salvage is
+  removed. In its daily report each bridge judges its served seats' trees, each under its
+  turn lock taken as it is (never created, never followed, never written), `task.json`
+  read again there. It removes a tree only when all of these hold, in this order:
+  1. An implementor tree records the pull request and head (`pr`, `pr_head` in
+     `task.json`); an `assign` or `sendback` clears them. A review tree is its own pull
+     request and the commit it was made at.
+  2. GitHub first: the pull request is merged and its final head is the recorded head (a
+     review tree: merged or closed). No answer is no removal.
+  3. Beside `src`, only the bridge's own entries: `task.json`, `turn.lock`, `tmp/`,
+     `build/`, `log/`, `prompts/`, `build-logs/`.
+  4. The checkout last, read with pinned flags: no merge, rebase, cherry-pick, revert or
+     bisect in progress; no `skip-worktree` or `assume-unchanged` bit; `git status
+     --porcelain=v2 --untracked-files=all --ignored=matching --ignore-submodules=none`
+     shows nothing staged, unstaged or untracked, and ignored paths only under build
+     output (`target/`, `node_modules/`, `dist/`, `build/`, `.venv/`, `__pycache__/`,
+     `*.pyc`); `HEAD` is the recorded head (a review tree: the commit it was made at).
+  5. `git worktree remove` without `--force` is the last gate; then the bridge's entries,
+     the local branch when its tip is the merged head, and the directory go, and the
+     tree is deregistered.
+
+  Anything else, or any doubt (no answer, an unreadable checkout, missing metadata), keeps
+  the tree, listed with its reason in the report. `landed` and `closed` remove trees as
+  PROTO-14 has it; that removal keeps a checkout whose files salvage cannot read.
 
 ## 6. Seats and failover
 

@@ -227,3 +227,35 @@ impl IsClosed for GhClosed {
         Some(v.get("state")?.as_str()? != "OPEN")
     }
 }
+
+/// A pull request's state and final head, for the clean-only removal (hgl-ai#538). `None`
+/// when `gh` cannot tell: the tree is kept.
+impl hgl_ai_tree::clean::PrFinal for GhClosed {
+    fn pr_state(&self, repo: &str, pr: u64) -> Option<hgl_ai_tree::clean::PrState> {
+        use hgl_ai_tree::clean::PrState;
+        let args = [
+            "pr",
+            "view",
+            &pr.to_string(),
+            "--repo",
+            &format!("{}/{repo}", self.owner),
+            "--json",
+            "state,headRefOid",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let out = self.rt.block_on(self.gh.as_ref()?.exec(args, None)).ok()?;
+        if !out.ok {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_str(&out.stdout).ok()?;
+        match v.get("state")?.as_str()? {
+            "MERGED" => Some(PrState::Merged {
+                head: v.get("headRefOid")?.as_str()?.to_string(),
+            }),
+            "CLOSED" => Some(PrState::Closed),
+            "OPEN" => Some(PrState::Open),
+            _ => None,
+        }
+    }
+}

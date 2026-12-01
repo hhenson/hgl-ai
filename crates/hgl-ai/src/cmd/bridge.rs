@@ -115,6 +115,7 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
     let trees = Trees::new(&cfg, Git::default())?;
     let deps = Deps {
         closed: Arc::new(super::tree::GhClosed::new(&cfg, GhLaunch::Unattended)),
+        pr: Arc::new(super::tree::GhClosed::new(&cfg, GhLaunch::Unattended)),
         title: Arc::new(GhTitle::new(&cfg)),
         disk: Arc::new(Statvfs),
     };

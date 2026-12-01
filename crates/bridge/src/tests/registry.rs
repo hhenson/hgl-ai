@@ -237,6 +237,7 @@ async fn report_checks_tree_after_taking_registry_file_lock() {
         .unwrap();
     let deps = Deps {
         closed: Arc::new(|_: &str, _: u64, _: bool| None),
+        pr: Arc::new(|_: &str, _: u64| None),
         title: h.title.clone(),
         disk: h.disk.clone(),
     };

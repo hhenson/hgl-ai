@@ -862,13 +862,22 @@ impl<B: BusApi> Bridge<B> {
             if let Some(n) = handoff {
                 f.handoff_seq = Some(n);
             }
+            // An `assign` or `sendback` starts new work: the recorded pull request and head no
+            // longer describe the tree (hgl-ai#538), until the next is recorded.
+            let cleared = implementor
+                && newest_handoff(&job.notes).is_some()
+                && (f.pr.is_some() || f.pr_head.is_some());
+            if cleared {
+                f.pr = None;
+                f.pr_head = None;
+            }
             let reclassed = (f.class, f.class_seq) != (class, class_seq);
             if reclassed {
                 tracing::info!(seat = %name, target = %job.target, from = ?f.class, to = ?class, ?class_seq, "task class");
                 f.class = class;
                 f.class_seq = class_seq;
             }
-            if (added_author || reclassed || handoff.is_some())
+            if (added_author || reclassed || handoff.is_some() || cleared)
                 && let Err(e) = hgl_ai_tree::write_task(&dir, f)
             {
                 return Outcome::PrepFailed(format!("recording the family and class: {e}"));

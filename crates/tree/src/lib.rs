@@ -5,6 +5,7 @@
 //! Git work is synchronous (it shells out to `git`); callers on an async runtime run it
 //! on a blocking thread. Registration is async, through [`Registry`].
 
+pub mod clean;
 pub mod git;
 pub mod layout;
 pub mod slug;
@@ -134,6 +135,13 @@ pub struct TaskFile {
     /// Implementor trees: the local branch when it differs from the remote branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_branch: Option<String>,
+    /// Implementor trees: the pull request and the head the bridge recorded for it (hgl-ai#538,
+    /// PROTO-25), cleared by an `assign` or `sendback`. With both, and the pull request merged
+    /// at that head, a clean tree is removed ([`Trees::remove_if_clean`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_head: Option<String>,
 }
 
 impl TaskFile {
@@ -593,6 +601,8 @@ impl Trees {
             base: base_ref,
             main,
             local_branch,
+            pr: None,
+            pr_head: None,
             start,
             created_at: hgl_ai_proto::utc_now_stamp(),
             conflicts: Vec::new(),
@@ -812,6 +822,8 @@ impl Trees {
             class_seq: None,
             handoff_seq: None,
             local_branch: None,
+            pr: None,
+            pr_head: None,
         })
     }
 
@@ -923,6 +935,21 @@ impl Trees {
             _ => None,
         };
         let deleted = local.as_ref().filter(|_| taken.is_none());
+        // Salvage first, or nothing (hgl-ai#538): a checkout whose files salvage cannot read
+        // (its worktree metadata missing or broken, or no `.git` at all) and that holds
+        // anything besides `.git` is kept, and the removal fails, to be reported and tried
+        // again; never deleted unsalvaged.
+        if !resumed && src.is_dir() {
+            let holds_files = std::fs::read_dir(&src)
+                .map(|rd| rd.flatten().any(|e| e.file_name() != ".git"))
+                .unwrap_or(true);
+            if holds_files && !(checkout && self.git.checkout_git_dir(&src)?.is_some()) {
+                return Err(TreeError::Invalid(format!(
+                    "{}: its files cannot be salvaged (no readable worktree metadata); the tree is kept",
+                    src.display()
+                )));
+            }
+        }
         if !resumed {
             // A git killed with the turn may have left its lock; salvage reads through an
             // index of its own either way. Its `HEAD` and the branch it deletes, detached
