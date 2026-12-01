@@ -67,15 +67,23 @@ pub(crate) fn registered_pr_task(
     branch: &str,
     pr: u64,
 ) -> Option<u64> {
-    trees
-        .iter()
-        .filter(|t| {
-            t.task.repo == repo
-                && !t.review
-                && (t.task.issue == pr || t.branch.as_deref() == Some(branch))
-        })
+    registered_pr_tasks(trees, repo, branch, pr)
         .max_by_key(|t| (t.task.issue == pr, handoff(t), t.task.issue))
         .map(|t| t.task.issue)
+}
+
+/// All live implementor bindings for the pull request or its exact branch.
+pub(crate) fn registered_pr_tasks<'a>(
+    trees: &'a [TreeRecord],
+    repo: &'a str,
+    branch: &'a str,
+    pr: u64,
+) -> impl Iterator<Item = &'a TreeRecord> {
+    trees.iter().filter(move |t| {
+        t.task.repo == repo
+            && !t.review
+            && (t.task.issue == pr || t.branch.as_deref() == Some(branch))
+    })
 }
 
 /// The seats a `landed` note should reach besides `all`: the implementor trees registered
@@ -322,6 +330,10 @@ pub(crate) fn bound_receipt(
         && Some(receipt.head.as_str()) == note.head.as_deref()
         && check_head(&receipt.head).is_ok()
         && check_head(&receipt.main).is_ok()
+        && receipt
+            .review_base
+            .as_deref()
+            .is_none_or(|base| check_head(base).is_ok())
         && !receipt.model.trim().is_empty())
     .then_some(receipt)
 }

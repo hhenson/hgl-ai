@@ -187,6 +187,23 @@ pub trait IssueTitle {
     fn branch_merged(&self, _repo: &str, _branch: &str) -> std::result::Result<bool, String> {
         Ok(false)
     }
+    /// Head of a same-repository open PR for this task and branch.
+    fn task_branch_head(
+        &self,
+        _repo: &str,
+        _issue: u64,
+        _branch: &str,
+    ) -> std::result::Result<Option<String>, String> {
+        Ok(None)
+    }
+    /// Head branch and commit if this task number itself names an open PR.
+    fn task_pr(
+        &self,
+        _repo: &str,
+        _issue: u64,
+    ) -> std::result::Result<Option<(String, String)>, String> {
+        Ok(None)
+    }
     /// Exact head of an open same-repository PR, if one exists for this branch.
     fn open_branch_head(
         &self,
@@ -572,8 +589,19 @@ impl<B: BusApi> Bridge<B> {
             }
             probes_stop.send_replace(true);
         });
+        let native_claude = seats
+            .iter()
+            .flat_map(|s| std::iter::once(&s.binding).chain(&s.fallback))
+            .any(|b| b.runtime == Runtime::Claude && b.profile.is_none());
+        let login_profiles = seats
+            .iter()
+            .flat_map(|s| std::iter::once(&s.binding).chain(&s.fallback))
+            .filter_map(|b| b.profile.clone())
+            .collect();
+        self.start_login_usage(login_profiles, &mut services, probes_stopped.clone());
         let (usage, refusal_tasks) = self.start_usage(
             seats.iter().flat_map(SeatConfig::runtimes),
+            native_claude,
             &mut services,
             probes_stopped.clone(),
         );

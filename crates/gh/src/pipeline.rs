@@ -107,6 +107,8 @@ pub(crate) struct Seen {
     pr: u64,
     head: String,
     base: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix: Option<String>,
     word: String,
     retry: bool,
     approved: bool,
@@ -128,6 +130,7 @@ impl Seen {
             pr,
             head: outcome.head().to_string(),
             base: base.to_string(),
+            prefix: None,
             word: outcome.kind().word().to_string(),
             retry: outcome.retry,
             approved: outcome.approved(),
@@ -154,6 +157,7 @@ fn parse_gates(value: &str) -> Vec<Seen> {
 }
 
 /// Keep the gate's result for the page. The caller holds the repository's landing lock.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn record(
     bus: &Bus,
     repo: &str,
@@ -162,6 +166,7 @@ pub(crate) async fn record(
     base: &str,
     outcome: &Outcome,
     branch: &str,
+    prefix: Option<String>,
 ) -> Result<()> {
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for gate result".into()));
@@ -172,11 +177,12 @@ pub(crate) async fn record(
         .as_ref()
         .map(|e| parse_gates(&e.value))
         .unwrap_or_default();
-    let seen = Seen::of(pr, base, outcome, branch);
+    let mut seen = Seen::of(pr, base, outcome, branch);
+    seen.prefix = prefix;
     if all.contains(&seen) {
         return Ok(());
     }
-    all.retain(|s| s.pr != pr);
+    all.retain(|s| s.pr != pr || s.prefix.is_some() != seen.prefix.is_some());
     all.push(seen);
     let drop = all.len().saturating_sub(GATES_KEEP);
     all.drain(..drop);
@@ -481,6 +487,14 @@ fn judge(f: &Facts) -> (&'static str, Option<String>) {
         } else {
             some(&builds)
         };
+        if seen.prefix.is_some()
+            && f.car.is_some_and(|(i, _)| i > 0)
+            && f.builds
+                .iter()
+                .any(|b| matches!(b.state.as_str(), "queued" | "building"))
+        {
+            return ("building ahead", why);
+        }
         return ("waiting for build", why);
     }
     if seen.word == Kind::Hold.word() {
@@ -564,7 +578,7 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
         .await
         .map_err(|_| Error::Invalid("unreadable build recipe".into()))?
         .map(|r| r.revision);
-    let info = |pr: u64| {
+    let info_for = |pr: u64| {
         round
             .infos
             .iter()
@@ -584,7 +598,7 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
     let waiting = order
         .iter()
         .copied()
-        .filter(|pr| !train.cars.iter().any(|c| c.pr == *pr) && info(*pr).is_some());
+        .filter(|pr| !train.cars.iter().any(|c| c.pr == *pr) && info_for(*pr).is_some());
     let listed: Vec<(u64, Option<usize>)> = train
         .cars
         .iter()
@@ -596,7 +610,7 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
     let mut out = Vec::new();
     for (position, (pr, index)) in listed.into_iter().enumerate() {
         let car = index.map(|i| (i, &train.cars[i]));
-        let info = info(pr);
+        let info = info_for(pr);
         let head = match (info, car) {
             (Some(info), _) => info.row.head.clone(),
             (None, Some((_, car))) => car.head.clone(),
@@ -615,9 +629,25 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
             Some(ahead) => Some(ahead.head.clone()).filter(|h| check_head(h).is_ok()),
             None => read.main.clone(),
         };
-        let seen = gates
-            .iter()
-            .find(|g| g.pr == pr && g.head == head && Some(&g.base) == base.as_ref());
+        let prefix = index.filter(|i| *i > 0).and_then(|i| {
+            let ahead = &train.cars[..i];
+            let current = ahead.iter().all(|c| {
+                !c.rebuild && info_for(c.pr).is_some_and(|p| p.row.head == c.head && !p.row.draft)
+            });
+            let main = read.main.as_deref()?;
+            current.then(|| crate::train::ahead::prefix_key(main, ahead))
+        });
+        let projected = prefix.as_ref().and_then(|prefix| {
+            gates
+                .iter()
+                .find(|g| g.pr == pr && g.head == head && g.prefix.as_ref() == Some(prefix))
+        });
+        let seen = projected.or_else(|| {
+            gates.iter().find(|g| {
+                g.pr == pr && g.head == head && g.prefix.is_none() && Some(&g.base) == base.as_ref()
+            })
+        });
+        let base = projected.map(|g| g.base.clone()).or(base);
         let labels = read.labels.get(&pr).map(Vec::as_slice).unwrap_or_default();
         let held = held_by(s, repo, labels);
         let authors = author_of(
@@ -659,7 +689,12 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
             left: left.as_deref(),
             left_gate: gates
                 .iter()
-                .find(|g| g.pr == pr && g.head == head && g.word == Kind::Blocked.word())
+                .find(|g| {
+                    g.pr == pr
+                        && g.head == head
+                        && g.prefix.is_none()
+                        && g.word == Kind::Blocked.word()
+                })
                 .map(|g| g.reason.as_str()),
             seen,
             receipts: s.gate_rules(repo).receipt,

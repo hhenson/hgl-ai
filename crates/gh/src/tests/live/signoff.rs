@@ -17,6 +17,7 @@ fn owner_bar() -> crate::Settings {
 
 async fn register_seats(b: &Bus, s: &crate::Settings) {
     let record = |seat: &str, role: Role| SeatRecord {
+        profile: None,
         seat: Seat::new(seat).unwrap(),
         role,
         runtime: Runtime::Claude,
@@ -74,6 +75,7 @@ fn github_at(
     FakeGh::default()
         .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}"#)
         .on("issues/7/labels?", "[]")
+        .on("issues/980/labels?", "[]")
         .on("pulls/7/reviews?", &reviews.to_string())
         .on("issues/7/comments", "{}")
         .on("pulls/7/files", &fixture("pr-files.json"))

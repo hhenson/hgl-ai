@@ -192,7 +192,7 @@ in numeric order.
 | `receipt` | reviewer or desk → controller, reviewer → coordinator | Gate result at `head` (§7). |
 | `sendback` | controller or coordinator → implementor | Findings at `head`; fix with new commits. The controller may set `class` to move the task up (ROLE-15). |
 | `approved` | controller → implementor | Sign-off for `head` on a verified `main`. |
-| `landed` | controller → seat, `all` | Merged; carries the merge commit. The bridge removes the issue's worktrees (§5). |
+| `landed` | controller → seat, `all` | Merged; carries the merge commit, PR head and branch. The bridge removes matching worktrees (§5). |
 | `closed` | controller → seat | Closed unmerged or superseded; same removal as `landed`. |
 | `done` | any → controller | A bounded non-PR assignment finished, or a cleanup receipt. |
 | `note` | any → any | Operational fact: an alert, a `hold`, a `drain`. |
@@ -218,12 +218,14 @@ the coordinator, `note send --to controller` routes `ready` and structured revie
 receipts through the coordinator. The coordinator validates against the current PR
 round and forwards exceptions with the original sender, kind and head. It sends the
 controller a digest of routine routes and clean landing candidates after each round.
-A Ready with `(merge only)` on its first line can return to the prior reviewer
-after a clean receipt and a matching Ready comment from a configured GitHub
-author. Its new head must have exactly two parents, the reviewed head first and
-current main or the train's requested predecessor second. The coordinator
-requests review of the merge and its resolution, including any open bot threads at
-that head.
+A Ready can return to the prior reviewer after a clean receipt and a matching
+Ready comment from a configured GitHub author when its first-parent chain reaches
+the reviewed head through merge commits only. The tip merges current main or the
+train's requested predecessor; every intermediate merged base is contained in
+current main. No `(merge only)` marker is required. The coordinator requests
+review of the merge chain and its resolutions, including any open bot threads at
+that head. Coordinator- and controller-issued merge-review receipts do not count
+as rework toward the repeat-review escalation.
 A forwarded Ready opens with the reason the controller must arrange review, the
 round number and prior reviewer when known. The original body follows, or its
 stream sequence if the body will not fit. The digest records the same handoff.
@@ -301,12 +303,15 @@ standing Ready while it is retained.
   removed after the listing is not registered again.
 - **PROTO-14 — Removal is the bridge's.** The startup drain is bounded as above;
   a later ending note still removes the task and drops its older queued notes.
-  On `landed` or `closed` for an
-  issue, the bridge stops any turn in that task, salvages (below) its uncommitted changes and
+  On `landed`, the bridge selects implementor trees at the PR branch and review trees
+  at its head or keyed to the PR number. A branchless note leaves unidentified trees
+  alone. On `closed`, it selects the issue's trees. For selected trees it stops the turn,
+  salvages (below) its uncommitted changes and
   the commits origin lacks of its `HEAD` and of the branch it deletes, removes the worktree
   and its branch, deletes the task directory, deregisters it, and sends a
   `done` cleanup receipt to the controller. Agents do not remove trees. Before
-  acknowledging the note it records the end in `HGL_ENDED` (§8); a note of that
+  acknowledging the note it records the end in `HGL_ENDED` (§8) when no other tree
+  of that issue remains at the seat; a note of that
   task to that seat with a lower stream sequence is then moot, on any host, and
   is acknowledged without a turn. A note of a task is held while `HGL_ENDED`
   cannot be read, an ending note while its end cannot be recorded (PROTO-8). An ending
@@ -324,7 +329,10 @@ standing Ready while it is retained.
   removal first, its local branch included unless a live tree has it now; refused, the
   note is held. Every create makes the tree at the task head fetched from origin in that
   create, else at the base when the branch is not on origin (TREE-START); nothing local
-  chooses the commit. A local branch is never adopted: one left over is salvaged of the
+  chooses the commit. A new task keyed to an open PR uses its head branch. Before a turn,
+  a clean tree on a different branch may adopt it only when GitHub identifies an open
+  task PR and origin confirms its exact head. At creation, a leftover local branch is
+  salvaged of the
   commits origin lacks, then set to that head in the step that makes the checkout. Local
   branches are matched by full name (`refs/heads/<name>`). A fetch of the task branch
   that fails fails the create, and the note is held. Salvage is one step, taken before
@@ -519,6 +527,10 @@ standing Ready while it is retained.
   "disputes": {"PC-10": "false-positive"}
 }
 ```
+
+  For a stack delta review, include `review_base` with the full predecessor SHA
+  used for the diff. The gate counts a clean delta receipt once that SHA is
+  reachable from the current `main`. Full reviews omit `review_base`.
 
   `findings` and `disputes` are optional. In each finding, `rule` is an
   existing pre-check ID that should have caught it. Omit `rule` for an
@@ -1016,6 +1028,9 @@ the current implementor, PR head, main and standing Ready. The hub record
 `coord.precheck.<digest>` tracks the bot wait and at most two sendbacks per PR.
 A sendback reserves its slot before posting a marked PR comment. A retry
 recognizes the allowed author's marker and the retained note's message ID.
+If replanning a current parked Ready produces neither a review nor a more
+specific handoff, the coordinator escalates it with `no automatic review route`
+instead of leaving it waiting without a disposition.
 
 A pre-check sendback carries `sendback_class: "precheck"`. It goes to the current
 author and carries no task difficulty. Review sendbacks omit this field and

@@ -66,6 +66,10 @@ fn front_github(
             .on("pulls/7/reviews", "[]")
             .on("pulls/7", pr)
             .on("pulls/8", &open.replace("\"number\": 7", "\"number\": 8"))
+            .on(
+                &format!("git/commits/{TEST_MERGE}"),
+                &json!({"parents":[{"sha":main},{"sha":head}]}).to_string(),
+            )
             .on("/comments?", comments)
             .on("compare/", r#"{"ahead_by":0,"files":[]}"#)
             .on("check-runs", r#"{"check_runs":[]}"#)
@@ -239,6 +243,27 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
     assert!(untouched.calls().is_empty());
     let target = pass(&plan, false).await.front.unwrap();
 
+    // After the predecessor lands, the open PR can still advertise its previous
+    // successful test merge. Recheck without posting an approval or merge intent.
+    let old_test_merge = "7".repeat(40);
+    let stale = github(
+        FakeGh::default()
+            .on(
+                &format!("git/commits/{old_test_merge}"),
+                &json!({"parents":[{"sha":git(path, &["rev-parse", "main^^"])},{"sha":head}]})
+                    .to_string(),
+            )
+            .on("pulls/7/reviews", "[]"),
+        &open.replace(TEST_MERGE, &old_test_merge),
+    );
+    assert_eq!(
+        land_front(&stale, &s, &owner, &target).await.unwrap(),
+        GateKind::Wait
+    );
+    assert_eq!(posts(&stale, "reviews"), 0);
+    assert_eq!(posts(&stale, "merge-async"), 0);
+    assert!(!crate::intent::record_exists(&b, "alpha", 7).await.unwrap());
+
     for gh in [
         github(FakeGh::default(), &open.replace(&head, HEAD)),
         github(FakeGh::default().on("check-runs", r#"{"check_runs":[{"id":1,"name":"secret-marker","status":"completed","conclusion":"failure"}]}"#), &open),
@@ -289,7 +314,14 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
 
     // The owner sent one PUT but lost the response. Keep both the car and its intent.
     let sent = github(
-        FakeGh::default().fail("pulls/7/merge-async --input", "EOF"),
+        FakeGh::default()
+            .on("--include -- repos/hhenson/alpha/pulls/7/reviews", "[]")
+            .on(
+                "pulls/7/reviews --input",
+                &json!({"id":9,"user":{"login":"hhenson"},"state":"APPROVED","commit_id":head})
+                    .to_string(),
+            )
+            .fail("pulls/7/merge-async --input", "EOF"),
         &open,
     );
     assert_eq!(
@@ -297,6 +329,7 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
         GateKind::Wait
     );
     assert_eq!(posts(&sent, "merge-async"), 1);
+    assert_eq!(posts(&sent, "reviews"), 1);
     let intent = crate::progress::read(&b, "alpha", 7)
         .await
         .unwrap()
@@ -390,6 +423,20 @@ async fn front_polls_queued_merges_and_retires_the_intent() {
         .unwrap()
         .front
         .unwrap();
+    // The helper has its own config. Correcting an omitted opt-in must let
+    // the next helper land the very same car, without another admission.
+    let mut disabled = s.clone();
+    disabled.gates.get_mut("alpha").unwrap().train = false;
+    let untouched = FakeGh::default();
+    let error = land_front(&untouched, &disabled, &b, &target)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("train disabled"));
+    assert!(untouched.calls().is_empty());
+    assert_eq!(
+        train::read(&b, "alpha").await.unwrap().train.cars,
+        snap.train.cars
+    );
     let poll = "pulls/7/merge-async/u-1";
     let queued = r#"{"status":"queued","details":{"uuid":"u-1"}}"#;
     let failed_poll = r#"{"status":"failed","details":{"message":"Merge conflict"}}"#;

@@ -51,6 +51,7 @@ impl Bridge<Bus> {
                 .flat_map(|s| &s.bindings)
                 .map(|b| b.runtime)
                 .filter(|r| *r == hgl_ai_proto::Runtime::Claude),
+            true,
             &mut collectors,
             stopped,
         );

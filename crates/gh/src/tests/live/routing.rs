@@ -92,6 +92,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         ]
         .into_iter()
         .map(|(reviewer, family)| SeatRecord {
+            profile: None,
             seat: reviewer.clone(),
             role: Role::Reviewer,
             runtime: Runtime::Agy,
@@ -177,6 +178,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
             pr: 7,
             head: head.into(),
             main: "a".repeat(40),
+            review_base: None,
             reviewer: r2.clone(),
             family: Family::Gemini,
             model: "gemini-test".into(),
@@ -573,6 +575,7 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         power: Default::default(),
         host: "test".into(),
         seats: vec![SeatRecord {
+            profile: None,
             seat: reviewer.clone(),
             role: Role::Reviewer,
             runtime: Runtime::Agy,

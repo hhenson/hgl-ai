@@ -373,7 +373,9 @@ pub(crate) async fn prepare_handoff(
         return Ok(None);
     }
     let mut builders = bus.builders().await?;
-    builders.retain(|b| b.label != old.label && b.reachable);
+    builders.retain(|b| {
+        b.label != old.label && b.reachable && (job.train_base.is_empty() || b.projected_bases)
+    });
     let selected = match &replay {
         Some(m) => m.to.as_ref().map(|dest| {
             // The persisted destination can be offline at restart.
