@@ -431,7 +431,13 @@ impl<B: BusApi> Bridge<B> {
     /// `runtime family/model`.
     pub(super) fn describe(&self, b: &Binding) -> String {
         match self.cfg.resolve(b) {
-            Ok(r) => format!("{} {}/{}", r.runtime, r.family, r.model),
+            Ok(r) => {
+                let runtime = r
+                    .profile
+                    .as_ref()
+                    .map_or_else(|| r.runtime.to_string(), |p| format!("{}@{p}", r.runtime));
+                format!("{} {}/{}", runtime, r.family, r.model)
+            }
             Err(e) => format!("{} ({e})", b.runtime),
         }
     }

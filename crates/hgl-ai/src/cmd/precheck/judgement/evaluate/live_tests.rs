@@ -22,7 +22,7 @@ fn models(names: &[&str]) -> Vec<Model> {
         .map(|name| Model {
             seat: Seat::new(*name).unwrap(),
             binding: Resolved {
-                provider: None,
+                profile: None,
                 runtime: Runtime::Codex,
                 family: Family::Gpt,
                 model: "cheap".into(),

@@ -468,7 +468,7 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
         name: Seat::new("w1").unwrap(),
         role: Role::Implementor,
         binding: Binding {
-            provider: None,
+            profile: None,
             runtime: Runtime::Codex,
             family: None,
             tier: Some(Tier::Fast),
@@ -644,7 +644,7 @@ fn two_bridges_for_one_seat_only_one_serves() {
             name: Seat::new("w1").unwrap(),
             role: Role::Implementor,
             binding: Binding {
-                provider: None,
+                profile: None,
                 runtime: Runtime::Codex,
                 family: None,
                 tier: Some(Tier::Fast),
@@ -771,7 +771,7 @@ fn seat_host(root: &Path, hub: &Hub, token: &Path, name: &str, body: &str) -> (P
         name: Seat::new("w1").unwrap(),
         role: Role::Implementor,
         binding: Binding {
-            provider: None,
+            profile: None,
             runtime: Runtime::Codex,
             family: None,
             tier: Some(Tier::Fast),
@@ -1154,7 +1154,7 @@ fn pending_review_priority_orders_live_turns() {
         name: Seat::new("r1").unwrap(),
         role: Role::Reviewer,
         binding: Binding {
-            provider: None,
+            profile: None,
             runtime: Runtime::Codex,
             family: None,
             tier: Some(Tier::Fast),
@@ -1268,7 +1268,7 @@ fn startup_drains_live_backlog_before_dispatch() {
         name: Seat::new("r1").unwrap(),
         role: Role::Reviewer,
         binding: Binding {
-            provider: None,
+            profile: None,
             runtime: Runtime::Codex,
             family: None,
             tier: Some(Tier::Fast),

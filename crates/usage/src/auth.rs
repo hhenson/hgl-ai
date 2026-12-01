@@ -36,6 +36,12 @@ impl ProbeCredentials {
         file_only
     }
 
+    pub fn claude_login(&self, dir: &Path) -> Self {
+        let mut login = self.screen();
+        login.claude = Some(dir.to_path_buf());
+        login
+    }
+
     /// Judge availability using the same saved CLI logins as the precheck worker.
     pub fn saved_agent(&self) -> Self {
         let mut saved = self.screen();

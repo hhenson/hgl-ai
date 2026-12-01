@@ -87,6 +87,8 @@ pub struct UsageBucket {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageRecord {
     pub runtime: Runtime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// [`account_fingerprint`] of the runtime's account id.
     pub account: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +143,8 @@ impl UsageRecord {
 #[serde(tag = "kind", rename = "quota_refusal")]
 pub struct QuotaRefusal {
     pub runtime: Runtime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub account: String,
     pub host: String,
     pub seat: Seat,
@@ -231,6 +235,7 @@ mod tests {
     #[test]
     fn record_round_trip() {
         let r = UsageRecord {
+            profile: None,
             runtime: Runtime::Agy,
             account: account_fingerprint("x"),
             label: None,

@@ -217,6 +217,7 @@ pub enum AgentLaunch<'a> {
 pub enum Auth<'a> {
     Native(&'a ProbeCredentials),
     Provider(&'a hgl_ai_config::provider::ProviderEnv),
+    Login(&'a ProbeCredentials),
 }
 
 /// Start a headless model only after its noninteractive login check succeeds.
@@ -238,7 +239,7 @@ pub async fn run_agent(
 ) -> Run {
     let (sandbox, env) = match launch {
         AgentLaunch::Host => (None, AgentEnv::Host),
-        AgentLaunch::Seat(sandbox) if matches!(auth, Auth::Provider(_)) => {
+        AgentLaunch::Seat(sandbox) if matches!(auth, Auth::Provider(_) | Auth::Login(_)) => {
             (sandbox, AgentEnv::Provider)
         }
         AgentLaunch::Seat(sandbox) => (sandbox, AgentEnv::Seat(runtime)),
@@ -265,10 +266,12 @@ pub async fn run_agent(
         }
     }
     let probe = match auth {
-        Auth::Native(credentials) => match unattended::auth_probe(credentials, runtime) {
-            Ok(probe) => probe,
-            Err(why) => return not_started(Ended::SpawnFailed(why.into())),
-        },
+        Auth::Native(credentials) | Auth::Login(credentials) => {
+            match unattended::auth_probe(credentials, runtime) {
+                Ok(probe) => probe,
+                Err(why) => return not_started(Ended::SpawnFailed(why.into())),
+            }
+        }
         Auth::Provider(_)
             if runtime == Runtime::Claude && matches!(launch, AgentLaunch::Seat(_)) =>
         {
@@ -406,6 +409,10 @@ impl AgentEnv {
         match self {
             Self::Host => true,
             Self::Screen => key == "CLAUDE_CONFIG_DIR",
+            Self::Provider if cfg!(target_os = "linux") => {
+                !key.starts_with("ANTHROPIC_")
+                    && !matches!(key, "CLAUDE_CONFIG_DIR" | "CLAUDE_CODE_OAUTH_TOKEN")
+            }
             Self::Provider => matches!(key, "GH_TOKEN" | "GITHUB_TOKEN"),
             Self::Seat(_) if matches!(key, "GH_TOKEN" | "GITHUB_TOKEN") => true,
             Self::Seat(Runtime::Claude) => matches!(
@@ -1214,6 +1221,10 @@ mod tests {
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_BASE_URL",
             "GH_TOKEN",
+            "HGL_AI_CONFIG",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "CARGO_HOME",
         ];
         configure_child_env(
             &mut cmd,
@@ -1226,6 +1237,14 @@ mod tests {
             assert_eq!(edits.get(std::ffi::OsStr::new(key)).copied(), Some(None));
         }
         assert!(!edits.contains_key(std::ffi::OsStr::new("GH_TOKEN")));
+        if cfg!(target_os = "linux") {
+            for key in &inherited[5..] {
+                assert!(
+                    !edits.contains_key(std::ffi::OsStr::new(key)),
+                    "{key} must be inherited"
+                );
+            }
+        }
     }
 
     #[test]

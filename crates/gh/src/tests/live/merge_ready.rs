@@ -7,7 +7,7 @@ async fn history(bus: &Bus, settings: &crate::Settings, reviewer: &Seat, previou
     bus.host_put(&HostRecord {
         host: "test".into(),
         seats: vec![SeatRecord {
-            provider: None,
+            profile: None,
             seat: reviewer.clone(),
             role: Role::Reviewer,
             runtime: Runtime::Agy,

@@ -89,7 +89,7 @@ fn harness() -> H {
     cfg.paths.data_dir = root.join("data").display().to_string();
     cfg.github.clone_url = format!("{}/{{repo}}.git", root.display());
     let b = |runtime, family, tier, effort: Option<&str>| Binding {
-        provider: None,
+        profile: None,
         runtime,
         family,
         tier: Some(tier),
@@ -147,6 +147,7 @@ fn harness() -> H {
     )
     .unwrap();
     opts.usage_sources = hgl_ai_usage::Sources {
+        claude_dir: None,
         credentials: hgl_ai_usage::auth::ProbeCredentials::new(Some(&root), |_| None),
         claude: bin.join("claude-usage"),
         agy: bin.join("agy-usage"),

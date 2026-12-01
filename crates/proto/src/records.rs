@@ -94,7 +94,7 @@ pub mod desk_exit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
+    pub profile: Option<String>,
     pub seat: Seat,
     pub role: Role,
     pub runtime: Runtime,

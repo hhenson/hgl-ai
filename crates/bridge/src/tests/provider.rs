@@ -9,17 +9,18 @@ async fn provider_turn_gets_private_environment_and_session() {
     let env_path = h.root.join("provider.env");
     std::fs::write(&env_path, format!("ANTHROPIC_BASE_URL=https://example.invalid\nANTHROPIC_AUTH_TOKEN=fake-token-123456789\nCLAUDE_CONFIG_DIR={}\n", state.display())).unwrap();
     std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    h.cfg.provider.insert(
+    h.cfg.profile.insert(
         "demo".into(),
-        hgl_ai_config::Provider {
+        hgl_ai_config::Profile {
             runtime: Runtime::Claude,
-            family: "provider-vendor".parse().unwrap(),
-            env_file: env_path.display().to_string(),
+            family: Some("provider-vendor".parse().unwrap()),
+            env_file: Some(env_path.display().to_string()),
+            config_dir: None,
         },
     );
     h.cfg.seats[0].binding = Binding {
         runtime: Runtime::Claude,
-        provider: Some("demo".into()),
+        profile: Some("demo".into()),
         family: None,
         model: Some("demo-model".into()),
         tier: None,
@@ -58,4 +59,213 @@ printf 'fake-token-' >&2; printf '123456789\n' >&2
         let bytes = std::fs::read(entry.unwrap().path()).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("fake-token-123456789"));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn login_profile_turn_uses_private_directory() {
+    let mut h = harness();
+    let state = h.root.join("login-state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        state.join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"fixture"}}"#,
+    )
+    .unwrap();
+    h.cfg.profile.insert(
+        "other".into(),
+        hgl_ai_config::Profile {
+            runtime: Runtime::Claude,
+            family: None,
+            env_file: None,
+            config_dir: Some(state.display().to_string()),
+        },
+    );
+    h.cfg.seats[0].binding = Binding {
+        runtime: Runtime::Claude,
+        profile: Some("other".into()),
+        family: None,
+        model: Some("claude-sonnet".into()),
+        tier: None,
+        effort: None,
+    };
+    h.cfg.seats[0].fallback.clear();
+    h.script(
+        "claude",
+        &format!(
+            r#"
+test "$CLAUDE_CONFIG_DIR" = '{}' || exit 8
+test -z "${{CLAUDE_CODE_OAUTH_TOKEN+x}}" || exit 8
+test -z "${{ANTHROPIC_API_KEY+x}}" || exit 8
+printf '%s\n' '{{"type":"result","is_error":false,"result":"ok","session_id":"login-session"}}'
+"#,
+            state.display()
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 13, "[claude] Assign: demo#13 Thirteen"),
+    );
+    eventually("login assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    stop(tx, j).await;
+    let saved = hgl_ai_tree::read_task(&h.work().join("w1/demo-13")).unwrap();
+    assert_eq!(saved.sessions["claude@other"], "login-session");
+    assert!(h.bus.provider_turns().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn login_refusal_and_failover_use_each_account() {
+    let mut h = harness();
+    h.opts.usage_every = Duration::from_millis(150);
+    h.opts.usage_min_every = Duration::from_millis(100);
+    for name in ["first", "second"] {
+        let dir = h.root.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"fixture"}}"#,
+        )
+        .unwrap();
+        h.cfg.profile.insert(
+            name.into(),
+            hgl_ai_config::Profile {
+                runtime: Runtime::Claude,
+                family: None,
+                env_file: None,
+                config_dir: Some(dir.display().to_string()),
+            },
+        );
+    }
+    let binding = |name: &str| Binding {
+        runtime: Runtime::Claude,
+        profile: Some(name.into()),
+        family: None,
+        model: Some("claude-sonnet".into()),
+        tier: None,
+        effort: None,
+    };
+    h.cfg.seats[0].binding = binding("first");
+    h.cfg.seats[0].fallback = vec![binding("second")];
+    h.script("claude-usage", r#"
+case "$1 $2" in
+  'auth status') name="${CLAUDE_CONFIG_DIR##*/}"; printf '{"loggedIn":true,"orgId":"org","email":"%s@example.test","planTier":"max"}\n' "$name" ;;
+  '-p /usage') echo 'Current week (all models): 20% used' ;;
+  *) exit 2 ;;
+esac
+"#);
+    h.script(
+        "claude",
+        &format!(
+            r#"
+case "$CLAUDE_CONFIG_DIR" in
+  */first) cat '{}'; exit 1 ;;
+  */second) cat '{}' ;;
+  *) exit 8 ;;
+esac
+"#,
+            fixture("claude-quota.synthetic.jsonl"),
+            fixture("claude-ok.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 14, "[claude] Assign: demo#14 Fourteen"),
+    );
+    eventually("login failover completed", || h.bus.events(a) == [Ev::Ack]).await;
+    eventually("both login usages and refusal", || {
+        h.bus.quota_refusals().len() == 1
+            && h.bus
+                .usage()
+                .iter()
+                .any(|r| r.profile.as_deref() == Some("first"))
+            && h.bus
+                .usage()
+                .iter()
+                .any(|r| r.profile.as_deref() == Some("second"))
+    })
+    .await;
+    stop(tx, j).await;
+    let refusal = &h.bus.quota_refusals()[0];
+    assert_eq!(refusal.profile.as_deref(), Some("first"));
+    assert_eq!(
+        refusal.account,
+        hgl_ai_proto::account_fingerprint("org/first@example.test")
+    );
+    let records = h.bus.usage();
+    assert!(
+        records
+            .iter()
+            .any(|r| r.profile.as_deref() == Some("second")
+                && r.account == hgl_ai_proto::account_fingerprint("org/second@example.test"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn login_failover_skips_same_account() {
+    let mut h = harness();
+    for name in ["one", "two"] {
+        let dir = h.root.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"fixture"}}"#,
+        )
+        .unwrap();
+        h.cfg.profile.insert(
+            name.into(),
+            hgl_ai_config::Profile {
+                runtime: Runtime::Claude,
+                family: None,
+                env_file: None,
+                config_dir: Some(dir.display().to_string()),
+            },
+        );
+    }
+    let binding = |name: &str| Binding {
+        runtime: Runtime::Claude,
+        profile: Some(name.into()),
+        family: None,
+        model: Some("claude-sonnet".into()),
+        tier: None,
+        effort: None,
+    };
+    h.cfg.seats[0].binding = binding("one");
+    h.cfg.seats[0].fallback = vec![binding("two")];
+    h.script(
+        "claude-usage",
+        r#"
+case "$1 $2" in
+  'auth status') echo '{"loggedIn":true,"orgId":"org","email":"same@example.test"}' ;;
+  '-p /usage') echo 'Current week (all models): 20% used' ;;
+  *) exit 2 ;;
+esac
+"#,
+    );
+    h.script(
+        "claude",
+        &format!("cat '{}'; exit 1", fixture("claude-quota.synthetic.jsonl")),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 15, "[claude] Assign: demo#15 Fifteen"),
+    );
+    eventually("same account skipped", || {
+        !h.bus
+            .sent_containing("same or unresolved account")
+            .is_empty()
+    })
+    .await;
+    stop(tx, j).await;
+    assert_eq!(h.calls("claude").len(), 1);
+    assert!(
+        h.bus
+            .sent_containing("claude@two")
+            .iter()
+            .any(|n| n.body.contains("same or unresolved account"))
+    );
 }

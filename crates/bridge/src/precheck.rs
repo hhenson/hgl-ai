@@ -65,6 +65,7 @@ pub async fn serve(
     let mut collectors = JoinSet::new();
     let (usage, refusals) = bridge.start_usage(
         models.values().map(|model| model.runtime),
+        true,
         &mut collectors,
         stopped,
     );
@@ -202,6 +203,7 @@ impl Worker<'_> {
             usage.after_turn(
                 binding.runtime,
                 run.quota.then(|| RefusedTurn {
+                    profile: None,
                     seat,
                     family: binding.family,
                     model: binding.model.clone(),

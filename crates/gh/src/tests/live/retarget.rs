@@ -29,7 +29,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
         seats: [(&r1, Family::Claude), (&r2, Family::Gemini)]
             .into_iter()
             .map(|(reviewer, family)| SeatRecord {
-                provider: None,
+                profile: None,
                 seat: reviewer.clone(),
                 role: Role::Reviewer,
                 runtime: Runtime::Agy,

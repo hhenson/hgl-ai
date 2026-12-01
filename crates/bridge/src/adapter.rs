@@ -533,7 +533,7 @@ mod tests {
 
     fn resolved(runtime: Runtime, family: Family, model: &str, effort: Option<&str>) -> Resolved {
         Resolved {
-            provider: None,
+            profile: None,
             runtime,
             family,
             model: model.into(),

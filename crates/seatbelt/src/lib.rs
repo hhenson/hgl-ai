@@ -638,8 +638,21 @@ impl Launch {
         for path in [path, real.as_path()] {
             let key = format!("DENY{}", self.params.len());
             self.params.push((key.clone(), path.as_os_str().to_owned()));
-            self.profile.push_str(&format!(
+            self.final_rules.push_str(&format!(
                 "(deny file-read* file-write* (literal (param \"{key}\")))\n"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Deny a credential directory after all broad grants.
+    pub fn deny_tree(&mut self, path: &Path) -> io::Result<()> {
+        let real = path.canonicalize()?;
+        for path in [path, real.as_path()] {
+            let key = format!("DENY{}", self.params.len());
+            self.params.push((key.clone(), path.as_os_str().to_owned()));
+            self.final_rules.push_str(&format!(
+                "(deny file-read* file-write* (subpath (param \"{key}\")))\n"
             ));
         }
         Ok(())
@@ -900,6 +913,30 @@ mod tests {
         );
         run.final_rules.clear();
         assert!(run.with_launcher(&canary, OsStr::new("cli")).is_err());
+    }
+
+    #[test]
+    fn credential_denials_follow_broad_grants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = tmp.path().join("secret");
+        let state = tmp.path().join("state");
+        fs::write(&secret, "fixture").unwrap();
+        fs::create_dir(&state).unwrap();
+        let run = &mut fixture(tmp.path(), Role::Seat, Mode::MultiUser);
+        run.deny_file(&secret).unwrap();
+        run.deny_tree(&state).unwrap();
+        assert!(
+            !run.profile
+                .contains("(deny file-read* file-write* (literal (param \"DENY")
+        );
+        assert!(
+            run.final_rules
+                .contains("(deny file-read* file-write* (literal (param \"DENY")
+        );
+        assert!(
+            run.final_rules
+                .contains("(deny file-read* file-write* (subpath (param \"DENY")
+        );
     }
 
     #[test]

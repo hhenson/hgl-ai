@@ -846,6 +846,81 @@ impl<B: BusApi> Bridge<B> {
             Ok(r) => r,
             Err(e) => return Outcome::PrepFailed(format!("seat binding: {e}")),
         };
+        let (cwd, writable) = match &job.target {
+            Target::Inbox => (dir.clone(), vec![dir.clone()]),
+            Target::Tree { task, .. } => {
+                let mut w = vec![dir.clone()];
+                if let Ok(c) = self.trees.layout().clone_dir(&task.repo) {
+                    w.push(c);
+                }
+                (dir.join("src"), w)
+            }
+        };
+        let mut provider_file = None;
+        let mut login_dir = None;
+        let provider_env = if let Some(profile) = r.profile.as_ref().map(|p| &self.cfg.profile[p]) {
+            if let Some(env_file) = &profile.env_file {
+                let path = match hgl_ai_config::expand(env_file) {
+                    Ok(path) => path,
+                    Err(_) => return Outcome::PrepFailed("invalid provider env path".into()),
+                };
+                provider_file = Some(path.clone());
+                match hgl_ai_config::provider::load(&path, &writable) {
+                    Ok(env) => Some(env),
+                    Err(e) => return Outcome::PrepFailed(format!("provider: {e}")),
+                }
+            } else {
+                if !cfg!(target_os = "linux") {
+                    return Outcome::PrepFailed("Claude login profiles require Linux".into());
+                }
+                let path = match profile
+                    .config_dir
+                    .as_deref()
+                    .and_then(|p| hgl_ai_config::expand(p).ok())
+                {
+                    Some(path) => path,
+                    None => return Outcome::PrepFailed("invalid login directory".into()),
+                };
+                let others: Vec<_> = self
+                    .cfg
+                    .profile
+                    .iter()
+                    .filter(|(name, _)| Some(*name) != r.profile.as_ref())
+                    .filter_map(|(_, p)| p.config_dir.as_deref())
+                    .filter_map(|p| hgl_ai_config::expand(p).ok())
+                    .collect();
+                match hgl_ai_config::provider::login_dir(&path, &others) {
+                    Ok(dir) => login_dir = Some(dir),
+                    Err(e) => return Outcome::PrepFailed(format!("profile: {e}")),
+                }
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(selected) = provider_env
+            .as_ref()
+            .map(|p| PathBuf::from(p.config_dir()))
+            .or_else(|| login_dir.clone())
+        {
+            let selected = match selected.canonicalize() {
+                Ok(path) => path,
+                Err(_) => return Outcome::PrepFailed("invalid profile directory".into()),
+            };
+            let dirs = match crate::seatbelt::profile_dirs(&self.cfg) {
+                Ok(dirs) => dirs,
+                Err(_) => return Outcome::PrepFailed("invalid profile directory".into()),
+            };
+            if dirs.iter().any(|(name, dir)| {
+                Some(name) != r.profile.as_ref()
+                    && (dir.starts_with(&selected) || selected.starts_with(dir))
+            }) {
+                return Outcome::PrepFailed("profile directories must be separate".into());
+            }
+        }
+        let login_credentials = login_dir
+            .as_deref()
+            .map(|d| self.opts.usage_sources.credentials.claude_login(d));
         let mut added_author = false;
         if let Some(f) = file.as_mut() {
             let implementor = !matches!(job.target, Target::Tree { review: true, .. });
@@ -900,18 +975,8 @@ impl<B: BusApi> Bridge<B> {
                 ));
             }
         }
-        let (cwd, writable) = match &job.target {
-            Target::Inbox => (dir.clone(), vec![dir.clone()]),
-            Target::Tree { task, .. } => {
-                let mut w = vec![dir.clone()];
-                if let Ok(c) = self.trees.layout().clone_dir(&task.repo) {
-                    w.push(c);
-                }
-                (dir.join("src"), w)
-            }
-        };
         let session_key = r
-            .provider
+            .profile
             .as_ref()
             .map_or_else(|| r.runtime.to_string(), |p| format!("{}@{p}", r.runtime));
         let resume = file
@@ -963,21 +1028,9 @@ impl<B: BusApi> Bridge<B> {
             writable: &writable,
         };
         let mut spec = adapter::command_with_policy(&program, &input, cfg!(target_os = "macos"));
-        let mut provider_file = None;
-        let provider_env = if let Some(provider) = r.provider.as_ref() {
-            let profile = &self.cfg.provider[provider];
-            let path = match hgl_ai_config::expand(&profile.env_file) {
-                Ok(path) => path,
-                Err(_) => return Outcome::PrepFailed("invalid provider env path".into()),
-            };
-            provider_file = Some(path.clone());
-            match hgl_ai_config::provider::load(&path, &writable) {
-                Ok(env) => Some(env),
-                Err(e) => return Outcome::PrepFailed(format!("provider: {e}")),
-            }
-        } else {
-            None
-        };
+        if let Some(dir) = &login_dir {
+            spec.env.push(("CLAUDE_CONFIG_DIR".into(), dir.into()));
+        }
         if let Some(env) = &provider_env {
             spec.env
                 .extend(env.entries().map(|(k, v)| (k.into(), v.into())));
@@ -1017,7 +1070,10 @@ impl<B: BusApi> Bridge<B> {
             &dir,
             writable.get(1),
             false,
-            provider_env.as_ref().map(|p| Path::new(p.config_dir())),
+            provider_env
+                .as_ref()
+                .map(|p| Path::new(p.config_dir()))
+                .or(login_dir.as_deref()),
             provider_file.as_deref(),
         ) {
             Ok(sandbox) => sandbox,
@@ -1034,7 +1090,10 @@ impl<B: BusApi> Bridge<B> {
             r.runtime,
             match &provider_env {
                 Some(env) => proc::Auth::Provider(env),
-                None => proc::Auth::Native(&self.opts.usage_sources.credentials),
+                None => match &login_credentials {
+                    Some(credentials) => proc::Auth::Login(credentials),
+                    None => proc::Auth::Native(&self.opts.usage_sources.credentials),
+                },
             },
             &spec,
             &proc::Masker::default(),
@@ -1154,17 +1213,19 @@ impl<B: BusApi> Bridge<B> {
             Ended::CannotStart(_) | Ended::SpawnFailed(_) | Ended::ShutdownKilled
         ) {
             let refusal = quota.then(|| crate::usage::RefusedTurn {
+                profile: r.profile.clone(),
                 seat: name.clone(),
                 family: r.family,
                 model: r.model.clone(),
                 at: hgl_ai_proto::utc_now_stamp(),
                 id: marker.clone(),
             });
-            if provider_env.is_none() {
+            if provider_env.is_none() && (login_dir.is_none() || refusal.is_some()) {
                 seat.usage[&r.runtime].after_turn(r.runtime, refusal);
             }
         }
-        if let Some(provider) = &r.provider
+        if let Some(provider) = &r.profile
+            && provider_env.is_some()
             && !matches!(
                 run.ended,
                 Ended::CannotStart(_) | Ended::SpawnFailed(_) | Ended::ShutdownKilled

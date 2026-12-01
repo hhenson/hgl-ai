@@ -89,6 +89,7 @@ impl Screen<'_> {
                 usage.after_turn(
                     model.runtime,
                     parsed.quota.then(|| RefusedTurn {
+                        profile: None,
                         seat: Seat::screen(),
                         family: model.family,
                         model: model.model.clone(),

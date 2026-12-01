@@ -6,6 +6,28 @@ use hgl_ai_config::Config;
 use hgl_ai_proto::Runtime;
 use hgl_ai_seatbelt::{Launch, Mode, Network, Role, service_home};
 
+pub(crate) fn profile_dirs(cfg: &Config) -> io::Result<Vec<(String, PathBuf)>> {
+    cfg.profile
+        .iter()
+        .map(|(name, profile)| {
+            let path = if let Some(path) = &profile.config_dir {
+                hgl_ai_config::expand(path).map_err(io::Error::other)?
+            } else {
+                let file = hgl_ai_config::expand(
+                    profile
+                        .env_file
+                        .as_deref()
+                        .ok_or_else(|| io::Error::other("invalid profile"))?,
+                )
+                .map_err(io::Error::other)?;
+                let env = hgl_ai_config::provider::load(&file, &[]).map_err(io::Error::other)?;
+                PathBuf::from(env.config_dir())
+            };
+            Ok((name.clone(), path.canonicalize()?))
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn seat(
     cfg: &Config,
@@ -29,6 +51,29 @@ pub(crate) fn seat(
     run.grant_program(bin)?;
     if let Some(path) = provider_file {
         run.deny_file(path)?;
+    }
+    if runtime == Runtime::Claude {
+        let selected = provider_state.map(Path::canonicalize).transpose()?;
+        if selected.is_some() {
+            let home = service_home()?;
+            let native = std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".claude"));
+            if native.exists() {
+                run.deny_tree(&native)?;
+            }
+        }
+        for (_, path) in profile_dirs(cfg)? {
+            if selected.as_ref() != Some(&path) {
+                run.deny_tree(&path)?;
+            }
+        }
+        for profile in cfg.profile.values() {
+            if let Some(path) = &profile.env_file {
+                run.deny_file(&hgl_ai_config::expand(path).map_err(io::Error::other)?)?;
+            }
+        }
     }
     Ok(Some(run))
 }
