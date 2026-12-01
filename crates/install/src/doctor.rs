@@ -91,6 +91,7 @@ const PROBE: Duration = Duration::from_secs(20);
 
 mod codex;
 mod console;
+mod deps;
 mod host;
 mod macos;
 mod podman;
@@ -567,7 +568,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         .filter(|&rt| !no_client && seat_uses(cfg.as_ref(), rt))
     {
         let name = format!("cli {rt}");
-        let Some(bin) = sys.which_on(&path, rt.as_str()) else {
+        let Some(bin) = skill::runtime_bin(sys, Some(&path), rt) else {
             out.push(Check::fail(
                 name,
                 "not on PATH; a seat uses it",
@@ -966,6 +967,11 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 format!("check ownership and `chmod 600 {credential}`"),
             ),
         });
+    }
+    if let Some(c) = cfg.as_ref()
+        && let Some(check) = deps::dependency_cache(sys, c)
+    {
+        out.push(check);
     }
     // `gh` with the token the coordinator uses (`[github] token_file`), when there is one.
     let token_file = cfg.as_ref().and_then(|c| c.github.token_file.clone());
@@ -1552,32 +1558,43 @@ mod tests {
         cfg.server = None;
         cfg.builder.credential = Some("~/builder.cred".into());
         crate::save_config(&f, &f.env, &cfg).unwrap();
-        let uid = std::fs::metadata(&f.env.home).unwrap().uid();
-        f.on(move |c| {
-            if c.program == "id" {
-                Output::success(format!("{uid}\n"))
-            } else {
-                Output::success("")
-            }
-        });
         let target = f.env.home.join("real.cred");
         let credential = f.env.home.join("builder.cred");
+        // Check the mode took: the macOS Seatbelt drops setuid and setgid without an error.
+        let chmod = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o7777, mode);
+        };
         std::fs::write(&target, "token").unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
-        symlink(&target, &credential).unwrap();
-        let cs = run(&f, &FakeHub::up()).await;
-        assert!(
+        chmod(&target, 0o600);
+        let owner = std::fs::metadata(&target).unwrap().uid();
+        let user_is = |uid: u32| {
+            f.on(move |c| {
+                if c.program == "id" {
+                    Output::success(format!("{uid}\n"))
+                } else {
+                    Output::success("")
+                }
+            })
+        };
+        let level = async || {
+            let cs = run(&f, &FakeHub::up()).await;
             cs.iter()
-                .any(|c| c.name == "builder credential" && c.level == Level::Fail)
-        );
+                .find(|c| c.name == "builder credential")
+                .map(|c| c.level)
+        };
+        user_is(owner);
+        symlink(&target, &credential).unwrap();
+        assert_eq!(level().await, Some(Level::Fail), "symlink");
         std::fs::remove_file(&credential).unwrap();
         std::fs::rename(&target, &credential).unwrap();
-        std::fs::set_permissions(&credential, std::fs::Permissions::from_mode(0o4600)).unwrap();
-        let cs = run(&f, &FakeHub::up()).await;
-        assert!(
-            cs.iter()
-                .any(|c| c.name == "builder credential" && c.level == Level::Fail)
-        );
+        assert_eq!(level().await, Some(Level::Ok), "own regular 600 file");
+        user_is(owner + 1);
+        assert_eq!(level().await, Some(Level::Fail), "another user's file");
+        user_is(owner);
+        // A special bit that every builder keeps: doctor must compare all of 0o7777.
+        chmod(&credential, 0o1600);
+        assert_eq!(level().await, Some(Level::Fail), "sticky bit");
     }
 
     #[tokio::test]

@@ -663,7 +663,21 @@ async fn advisory_hosted_checks_are_reported_after_an_interrupted_landing() {
     b.verdict_put(&key, &format!("{HEAD} {} pass", "a".repeat(40)))
         .await
         .unwrap();
+    let held = crate::lock::LandLock::acquire(&other, "alpha", "another landing", Duration::ZERO)
+        .await
+        .unwrap();
+    let epoch = crate::lock::epoch_key("alpha");
+    let before = b.state_get(&epoch).await.unwrap().unwrap().revision;
     let missing = planned(&s).await;
+    assert!(
+        missing
+            .line
+            .contains(&format!("would request a build of {HEAD} on linux"))
+    );
+    assert_eq!(b.state_get(&epoch).await.unwrap().unwrap().revision, before);
+    assert!(b.state_keys("gate.build.").await.unwrap().is_empty());
+    assert!(b.build_keys("run.").await.unwrap().is_empty());
+    held.release().await;
     assert_eq!(missing.kind(), crate::gate::Kind::Wait, "{}", missing.line);
     assert!(missing.line.contains("no-local-build-verdict (linux)"));
     b.verdict_put(&key, &format!("{HEAD} {main} pass"))

@@ -41,6 +41,7 @@ pub fn choose(
 /// takes it.
 pub fn queued(job: &BuildJob, b: &BuilderRecord) -> Summary {
     Summary {
+        builder_job: true,
         checkout_sha: None,
         tree: None,
         v: BUILD_VERSION,

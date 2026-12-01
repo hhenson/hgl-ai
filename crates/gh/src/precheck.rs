@@ -692,8 +692,8 @@ fn bot_threads_open(
 }
 
 fn ready_fields(body: &str) -> bool {
-    let family = regex::Regex::new(r"(?i)(?:\[(?:codex|claude|gemini|gpt|openai|anthropic|google)\]|\bfamily\s*[:=]\s*[a-z0-9_-]+|\b(?:claude|gemini|gpt|openai|anthropic|google|codex)(?:\s|[,)]|$))").unwrap().is_match(body);
-    let model = regex::Regex::new(r"(?i)\b(?:gpt-[a-z0-9][a-z0-9.-]*|claude-[a-z0-9][a-z0-9.-]*|gemini-[a-z0-9][a-z0-9.-]*|(?:claude|gemini|gpt)\s+[a-z0-9. -]*[0-9][a-z0-9. -]*|model\s*[:=]\s*[a-z0-9][a-z0-9._-]*)\b").unwrap().is_match(body);
+    let family = regex::Regex::new(r"(?i)(?:\[(?:codex|claude|gemini|gpt|openai|anthropic|google|kimi)\]|\bfamily\s*[:=]\s*[a-z0-9_-]+|\b(?:claude|gemini|gpt|openai|anthropic|google|codex|kimi)(?:\s|[,)]|$))").unwrap().is_match(body);
+    let model = regex::Regex::new(r"(?i)\b(?:gpt-[a-z0-9][a-z0-9.-]*|claude-[a-z0-9][a-z0-9.-]*|gemini-[a-z0-9][a-z0-9.-]*|kimi-code/[a-z0-9][a-z0-9.-]*|(?:claude|gemini|gpt)\s+[a-z0-9. -]*[0-9][a-z0-9. -]*|model\s*[:=]\s*[a-z0-9][a-z0-9._-]*)\b").unwrap().is_match(body);
     let scope =
         regex::Regex::new(r"(?i)\b(?:unit|integration|jetstream|nats|end.to.end|e2e|live|recipe|fmt|clippy|docs.only|web)\b")
             .unwrap()
@@ -881,6 +881,12 @@ mod tests {
         );
         let moved = "2234567890abcdef1234567890abcdef12345678";
         assert!(exact_ready(&[comment("fleet", &full, "1")], &authors, moved).is_none());
+        let kimi =
+            format!("[kimi] Ready: repo#1 at {head}\nFamily kimi, model kimi-code/k3. Unit tests.");
+        assert!(ready_fields(&kimi));
+        assert!(exact_ready(&[comment("fleet", &kimi, "1")], &authors, head).is_some());
+        assert!(exact_ready(&[comment("foreign", &kimi, "1")], &authors, head).is_none());
+        assert!(exact_ready(&[comment("fleet", &kimi, "1")], &authors, moved).is_none());
         assert!(
             exact_ready(
                 &[

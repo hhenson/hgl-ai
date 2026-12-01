@@ -15,8 +15,10 @@ RUN set -eu; for pin in $RUST_TOOLCHAINS; do \
 
 ARG NATS
 ARG NATS_SHA256
+# --retry-all-errors: --retry alone gives up on statuses such as 618. With no
+# --retry-delay the wait doubles from 1s.
 RUN set -eu; name="nats-server-v${NATS}-linux-$(dpkg --print-architecture)"; \
-    curl --retry 3 -fsSLo nats.tgz "https://github.com/nats-io/nats-server/releases/download/v${NATS}/${name}.tar.gz"; \
+    curl --retry 6 --retry-all-errors -fsSLo nats.tgz "https://github.com/nats-io/nats-server/releases/download/v${NATS}/${name}.tar.gz"; \
     echo "$NATS_SHA256  nats.tgz" | sha256sum -c -; \
     tar -xzf nats.tgz --strip-components=1 -C /usr/local/bin "$name/nats-server"; rm nats.tgz
 

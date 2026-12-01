@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, path::Path};
 
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{
-    BuildJob, Summary, TRAIN_BUILD_PREFIX, VerdictValue, VerdictWord, recipe_key, run_key,
-    train_build_prefix, verdict_key, verdict_prefix,
+    BuildJob, BuildStatus, Summary, TRAIN_BUILD_PREFIX, VerdictValue, VerdictWord, recipe_key,
+    run_key, train_build_prefix, verdict_key, verdict_prefix,
 };
 use hgl_ai_proto::{Kind, Note, Seat};
 
@@ -138,6 +138,47 @@ pub async fn recipe_history(bus: &Bus, repo: &str) -> Result<Vec<(u64, i64)>, St
         .into_iter()
         .map(|e| (e.revision, e.created))
         .collect())
+}
+
+pub const ABANDONED: &str = "abandoned after builder restart";
+pub const CANCELLED: &str = "cancelled while queued";
+pub const CARGO_CACHE_MISS: &str =
+    "offline builder Cargo cache cannot satisfy the dependency fetch";
+
+pub async fn run_update(bus: &Bus, s: &Summary, revision: u64) -> Result<(), StoreError> {
+    let bytes = serde_json::to_vec(&bounded(s)).map_err(|e| StoreError::Other(e.to_string()))?;
+    bus.build_update(&run_key(&s.id), &bytes, revision).await?;
+    Ok(())
+}
+
+/// Competes with the builder's queued-to-running transition at the same revision.
+pub async fn cancel_queued(bus: &Bus, id: &str) -> Result<Summary, StoreError> {
+    let Some((s, revision)) = run_revision(bus, id).await? else {
+        return Err(StoreError::Other(format!("no build {id}")));
+    };
+    if s.status == BuildStatus::NotRun && s.reason.as_deref() == Some(CANCELLED) {
+        return Ok(s);
+    }
+    if s.status != BuildStatus::Queued {
+        return Err(StoreError::Other(format!("build {id} is {}", s.status)));
+    }
+    let cancelled = crate::driver::not_run(s, CANCELLED);
+    run_update(bus, &cancelled, revision).await?;
+    Ok(cancelled)
+}
+
+pub async fn run_revision(bus: &Bus, id: &str) -> Result<Option<(Summary, u64)>, StoreError> {
+    let Some(e) = bus.build_get(&run_key(id)).await? else {
+        return Ok(None);
+    };
+    let s: Summary = serde_json::from_slice(&e.value)
+        .map_err(|e| StoreError::Other(format!("run.{id}: {e}")))?;
+    if s.id != id {
+        return Err(StoreError::Other(
+            "build summary id differs from its key".into(),
+        ));
+    }
+    Ok(Some((s, e.revision)))
 }
 
 /// Put `run.<id>` (the bounded copy); a final one also trims to [`RUN_RETENTION`].
@@ -389,6 +430,17 @@ pub async fn verdicts_sweep(
     ended: Option<&PrEnded>,
 ) -> Result<usize, StoreError> {
     let mut n = 0;
+    for key in bus.state_keys("gate.build.").await? {
+        if let Some(e) = bus.state_get(&key).await?
+            && now - e.created > max_age
+        {
+            match bus.state_update(&key, "", e.revision).await {
+                Ok(_) => n += 1,
+                Err(BusError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
     let mut prs = if ended.is_some() {
         train_requests(bus, TRAIN_BUILD_PREFIX).await?
     } else {
@@ -470,19 +522,27 @@ fn probe_denial(result: Result<(), BusError>, key: &str) -> Result<Option<String
 pub async fn trim(bus: &Bus, keep: usize) -> Result<usize, StoreError> {
     let keys = bus.build_keys("run.").await?;
     let n = keys.len().saturating_sub(keep);
-    for k in &keys[..n] {
-        bus.build_del(k).await?;
+    let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
+    let mut removed = 0;
+    for key in &keys[..n] {
+        let Some(e) = bus.build_get(key).await? else {
+            continue;
+        };
+        if let Ok(s) = serde_json::from_slice::<Summary>(&e.value)
+            && e.created > cutoff
+            && (!s.status.is_final() || matches!(s.reason.as_deref(), Some(CANCELLED | ABANDONED)))
+        {
+            // A queued delivery can still arrive, including one the operator cancelled.
+            continue;
+        }
+        bus.build_del(key).await?;
+        removed += 1;
     }
-    Ok(n)
+    Ok(removed)
 }
 
 pub async fn run_get(bus: &Bus, id: &str) -> Result<Option<Summary>, StoreError> {
-    let Some(e) = bus.build_get(&run_key(id)).await? else {
-        return Ok(None);
-    };
-    serde_json::from_slice(&e.value)
-        .map(Some)
-        .map_err(|e| StoreError::Other(format!("run.{id}: {e}")))
+    Ok(run_revision(bus, id).await?.map(|(run, _)| run))
 }
 
 /// Recent runs, newest first: at most `limit`, of `repo` if given, failed ones only if

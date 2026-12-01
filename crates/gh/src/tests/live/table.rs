@@ -1,5 +1,131 @@
 use super::*;
 
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn coordinator_runs_train_hook_once_and_never_under_hold() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+    let gh = FakeGh::default()
+        .on("auth status", "")
+        .on("query Backlog", &fixture("backlog-batch.json"))
+        .on("query Intake", &empty_intake(3).to_string())
+        .on("graphql", &fixture("coord-batch.json"));
+    let opts = CoordOpts {
+        once: true,
+        dry_run: false,
+        interval: coord::MIN_INTERVAL,
+    };
+    let calls = AtomicUsize::new(0);
+    coord::run_with_hook(&gh, &s, Some(&b), &opts, &mut Vec::new(), &(), || async {
+        calls.fetch_add(1, Ordering::SeqCst);
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    b.state_put(state::KEY_HOLD, "2100-01-01T00:00:00Z")
+        .await
+        .unwrap();
+    coord::run_with_hook(&gh, &s, Some(&b), &opts, &mut Vec::new(), &(), || async {
+        calls.fetch_add(1, Ordering::SeqCst);
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn invalid_train_order_does_not_stop_coordinator_table() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+    s.gates.entry("alpha".into()).or_default().train = true;
+    b.state_put("train.order.alpha", "invalid").await.unwrap();
+    let gh = FakeGh::default()
+        .on("auth status", "")
+        .on("query Backlog", &fixture("backlog-batch.json"))
+        .on("query Intake", &empty_intake(3).to_string())
+        .on("graphql", &fixture("coord-batch.json"));
+    let opts = CoordOpts {
+        once: true,
+        dry_run: false,
+        interval: coord::MIN_INTERVAL,
+    };
+    coord::run(&gh, &s, Some(&b), &opts, &mut Vec::new())
+        .await
+        .unwrap();
+    let value = b.state_get(state::KEY_PRS).await.unwrap().unwrap().value;
+    assert_eq!(Table::parse(&value).rows.len(), 6);
+    assert!(!value.contains("# train\talpha"));
+}
+
+#[tokio::test]
+async fn poll_counts_conflicts_across_open_pr_pages() {
+    use serde_json::json;
+
+    let Some(hub) = hub() else { return };
+    let bus = self::bus(&hub).await;
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| super::git(dir.path(), args);
+    let commit = |file: &str, contents: &str| {
+        std::fs::write(dir.path().join(file), contents).unwrap();
+        git(&["add", file]);
+        git(&["commit", "-qm", "change"]);
+        git(&["rev-parse", "HEAD"])
+    };
+    git(&["init", "-q", "--template=", "-b", "main"]);
+    let base = commit("shared", "base\n");
+    git(&["switch", "-qc", "car"]);
+    let conflicting = commit("shared", "car\n");
+    git(&["switch", "-qc", "clean", &base]);
+    let clean = commit("other", "clean\n");
+    git(&["switch", "-q", "main"]);
+    let main = commit("shared", "main\n");
+
+    let mut settings = settings();
+    settings.repos = vec!["alpha".into()];
+    settings.clone_url = dir.path().to_str().unwrap().to_owned();
+    let batch = |main: &str| {
+        json!({"data": {
+            "rateLimit": {"cost": 1, "remaining": 1000, "resetAt": "2100-01-01T00:00:00Z"},
+            "r0": {"main": {"target": {"oid": main}}, "pullRequests": {
+                "totalCount": 3,
+                "pageInfo": {"hasNextPage": true, "endCursor": "pr-page-one"},
+                "nodes": [{"number": 1, "headRefOid": clean, "baseRefName": "main"}]
+            }}
+        }})
+        .to_string()
+    };
+    let more = json!({"data": {"repository": {"pullRequests": {
+        "pageInfo": {"hasNextPage": false},
+        "nodes": [{"number": 2, "headRefOid": conflicting}, {"number": 3, "headRefOid": base}]
+    }}}})
+    .to_string();
+    let opts = CoordOpts {
+        once: true,
+        dry_run: false,
+        interval: coord::MIN_INTERVAL,
+    };
+    for (main, expected) in [(&main, (1, 3)), (&base, (0, 3))] {
+        let gh = FakeGh::default()
+            .on("auth status", "")
+            .on("query Backlog", &fixture("backlog-batch.json"))
+            .on("query Intake", &empty_intake(1).to_string())
+            .on("endCursor=pr-page-one", &more)
+            .on("graphql", &batch(main));
+        coord::run(&gh, &settings, Some(&bus), &opts, &mut Vec::new())
+            .await
+            .unwrap();
+        let table = bus.state_get(state::KEY_PRS).await.unwrap().unwrap();
+        assert_eq!(Table::parse(&table.value).conflicts, Some(expected));
+        assert!(gh.calls().iter().all(|call| !call.contains("-X POST")));
+    }
+}
+
 #[tokio::test]
 async fn compare_and_set_writers() {
     let Some(h) = hub() else { return };

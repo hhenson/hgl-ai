@@ -37,6 +37,21 @@ it("hides an unlabelled fingerprint", () => {
   expect(renderToStaticMarkup(createElement(UsageMeters, { store: s }))).not.toContain("0123456789ab");
 });
 
+it("shows Kimi's monthly limits with separate overall and code scopes", () => {
+  const s = new Store({ staleAfterMs: 1000, hostsTtlMs: 1000 }, () => Date.UTC(2026, 10, 30), 1);
+  s.put("HGL_USAGE", "kimi.0123456789ab", JSON.stringify({
+    runtime: "kimi", account: "0123456789ab", host: "fixture", observed_at: "20261130T000000Z",
+    buckets: [
+      { scope: "all", window: "month", used_pct: 40, resets_at: "20261201T000000Z" },
+      { scope: "code", window: "month", used_pct: 30, resets_at: "20261201T000000Z" },
+    ],
+  }));
+  s.flush();
+  expect(s.rows("usage").map(({runtime, scope, window, used_pct}) => [runtime, scope, window, used_pct]))
+    .toEqual([["kimi", "all", "month", 40], ["kimi", "code", "month", 30]]);
+  expect(renderToStaticMarkup(createElement(UsageMeters, { store: s }))).toContain("month window");
+});
+
 it("shows unknown windows when no duration is known and classifies before rounding", () => {
   const s = new Store({ staleAfterMs: 1000, hostsTtlMs: 1000 }, () => Date.UTC(2026, 10, 30), 1);
   const add = (account: string, label: string, window: string, used: number) => {

@@ -17,6 +17,14 @@ const tree = (seat: string, issue: number, review = false, last = "-\t-\t-\t-") 
   `# tree\tlab1\t${seat}\talpha\t${issue}\t${review ? "review" : "implement"}\t20261128T080000Z\t${last}\n`;
 
 describe("Store", () => {
+  it("shows the preferred train order and rejects malformed rows", () => {
+    const { s } = store();
+    s.put("HGL_STATE", "prs", "# train\talpha\t7\t1\tready\n# train\talpha\t9\t2\tauthor-working\n# train\tbad/repo\t1\t3\tready\n");
+    s.flush();
+    expect(s.rows("train").map((row) => [row.id, row.position, row.state])).toEqual([
+      ["alpha#7", 1, "ready"], ["alpha#9", 2, "author working"],
+    ]);
+  });
   it("turns a put or delete into one transaction of the rows that changed", () => {
     const { s, seen } = store();
     s.put("HGL_STATE", "tasks", "alpha\t7\tassign\tcontroller\tw1\t20261128T081500Z\n" + tree("w1", 7, false, "assign\tcontroller\tw1\t20261128T081500Z"));
