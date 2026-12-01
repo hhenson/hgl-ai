@@ -124,35 +124,51 @@ pub struct Over {
 /// turn lock is held, or that cargo used within [`TARGET_QUIET`], is kept; the others are
 /// listed (`dry-run`) or removed (`on`). Blocking: run it off the runtime.
 pub fn reclaim_targets(root: &Path, budget: u64, mode: Reclaim, now: SystemTime) -> Vec<Over> {
+    reclaim_with(root, budget, mode, now, |_| {})
+}
+
+/// [`reclaim_targets`], with `before_lock` run on each directory just before its turn lock
+/// is taken (a test's turn builds there).
+fn reclaim_with(
+    root: &Path,
+    budget: u64,
+    mode: Reclaim,
+    now: SystemTime,
+    mut before_lock: impl FnMut(&Path),
+) -> Vec<Over> {
     if mode == Reclaim::Off {
         return Vec::new();
     }
     let mut out = Vec::new();
     for dir in targets(root) {
-        let (bytes, newest) = usage(&dir);
-        if bytes <= budget {
-            continue;
-        }
-        let name = rel(root, &dir);
-        let recent = newest
-            .and_then(|t| now.duration_since(t).ok())
-            .is_none_or(|age| age < TARGET_QUIET);
-        // A turn in the task tree holds its lock; held through the removal.
+        before_lock(&dir);
+        // A turn in the task tree holds its lock. Taken before the measurement and held
+        // through the removal (review 6122837434): no turn builds between the two.
         let lock = dir.parent().map(|p| p.join(TURN_LOCK));
         let guard = match lock.filter(|l| l.is_file()) {
             Some(l) => match FileLock::try_exclusive(&l) {
                 Ok(Some(g)) => Some(g),
                 _ => {
-                    out.push(Over {
-                        name,
-                        bytes,
-                        outcome: "in use by a turn; kept",
-                    });
+                    let bytes = hgl_ai_tree::dir_size(&dir);
+                    if bytes > budget {
+                        out.push(Over {
+                            name: rel(root, &dir),
+                            bytes,
+                            outcome: "in use by a turn; kept",
+                        });
+                    }
                     continue;
                 }
             },
             None => None,
         };
+        let (bytes, newest) = usage(&dir);
+        if bytes <= budget {
+            continue;
+        }
+        let recent = newest
+            .and_then(|t| now.duration_since(t).ok())
+            .is_none_or(|age| age < TARGET_QUIET);
         let outcome = if recent {
             "used in the last day; kept"
         } else if mode == Reclaim::DryRun {
@@ -168,7 +184,7 @@ pub fn reclaim_targets(root: &Path, budget: u64, mode: Reclaim, now: SystemTime)
         };
         drop(guard);
         out.push(Over {
-            name,
+            name: rel(root, &dir),
             bytes,
             outcome,
         });
@@ -228,6 +244,28 @@ mod tests {
     }
 
     const OLD: Duration = Duration::from_secs(3 * 86_400);
+
+    /// Review 6122837434: a turn that builds and ends after the pass lists the directory
+    /// and before it takes the lock. The measurement comes after the lock, so the build is
+    /// seen and the directory kept.
+    #[test]
+    fn a_build_just_before_the_lock_is_seen() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let t = target(r, "w1/demo-1/build", 4000, OLD);
+        std::fs::write(r.join("w1/demo-1").join(TURN_LOCK), "").unwrap();
+        let on = reclaim_with(r, 1000, Reclaim::On, SystemTime::now(), |dir| {
+            // The turn: lock, rebuild an artifact, unlock.
+            let held = FileLock::try_exclusive(&dir.parent().unwrap().join(TURN_LOCK))
+                .unwrap()
+                .unwrap();
+            std::fs::write(dir.join("debug/blob"), vec![1u8; 4000]).unwrap();
+            set_age(dir, OLD, &[".rustc_info.json", "CACHEDIR.TAG"]);
+            drop(held);
+        });
+        assert_eq!(on[0].outcome, "used in the last day; kept");
+        assert!(t.exists());
+    }
 
     #[test]
     fn largest_names_second_level_dirs() {
