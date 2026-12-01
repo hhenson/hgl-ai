@@ -170,13 +170,12 @@ pub struct RepoGate {
     pub train: bool,
 }
 
-/// The built-in specification repositories, whose pull requests the owner merges:
-/// `coordinator_lands` is refused for them, and for every one in `github.spec_repos`,
-/// whatever the configuration says. Compared case-insensitively ([`owner_merged`]).
+/// Built-in specification repositories reserved for controller review routing and
+/// excluded from coordinator landing. Compared case-insensitively ([`owner_merged`]).
 pub const OWNER_MERGED: &[&str] = &["hgl_spec", "hgl_core"];
 
-/// Whether the owner merges `repo`: a specification repository, built in ([`OWNER_MERGED`])
-/// or listed in `spec_repos` (`github.spec_repos`), in any letter case.
+/// Whether `repo` has the specification repository routing policy, built in
+/// ([`OWNER_MERGED`]) or listed in `github.spec_repos`, in any letter case.
 pub fn owner_merged(repo: &str, spec_repos: &[String]) -> bool {
     OWNER_MERGED
         .iter()
@@ -444,6 +443,12 @@ fn default_gates() -> BTreeMap<String, RepoGate> {
             "hgl-project".to_string(),
             checks(&["docs/readthedocs.org:hgl-project"]),
         ),
+        ("hgl_spec".to_string(), RepoGate::default()),
+        ("hgl_core".to_string(), RepoGate::default()),
+        ("hgl_std".to_string(), RepoGate::default()),
+        // Judge the hosted runs on the head while hgraph's builders are being provisioned.
+        ("hgraph".to_string(), RepoGate::default()),
+        ("hgl-runtime".to_string(), RepoGate::default()),
         ("homebrew-hgraph".to_string(), checks(&["linux-formula"])),
     ])
 }
@@ -468,25 +473,17 @@ fn default_pins() -> Vec<Pin> {
     ]
 }
 
-/// Refuse train and coordinator landing for repositories the owner merges.
+/// Refuse coordinator-driven landing for specification repositories.
 pub fn validate_gates(
     gates: &BTreeMap<String, RepoGate>,
     spec_repos: &[String],
 ) -> Result<(), String> {
-    if let Some((repo, _)) = gates
-        .iter()
-        .find(|(r, g)| g.train && owner_merged(r, spec_repos))
-    {
-        return Err(format!(
-            "github.gate.{repo}: train is refused for owner-merged or spec repository {repo}"
-        ));
-    }
     match gates
         .iter()
         .find(|(r, g)| g.coordinator_lands && owner_merged(r, spec_repos))
     {
         Some((r, _)) => Err(format!(
-            "github.gate.{r}: coordinator_lands is refused; the owner merges {r}"
+            "github.gate.{r}: coordinator_lands is refused for specification repository {r}"
         )),
         None => Ok(()),
     }
@@ -579,7 +576,13 @@ tier3 = []"#,
         assert!(all["hgl-ai"].train);
         assert_eq!(of("hgl-project"), ["docs/readthedocs.org:hgl-project"]);
         assert_eq!(of("homebrew-hgraph"), ["linux-formula"]);
-        assert!(of("hgl_spec").is_empty() && of("hgl_core").is_empty());
+        for repo in ["hgl_spec", "hgl_core", "hgl_std", "hgl-runtime", "hgraph"] {
+            let rules = &all[repo];
+            assert!(rules.review_receipt, "{repo}");
+            assert!(rules.checks.is_empty(), "{repo}");
+            assert!(rules.verdicts.is_empty(), "{repo}");
+            assert_eq!(rules.hosted, HostedChecks::Required, "{repo}");
+        }
         let compiler = of("hgl-compiler");
         assert_eq!(
             compiler,
@@ -693,7 +696,7 @@ tier3 = []"#,
         validate_gates(&g, &[]).unwrap();
     }
     #[test]
-    fn train_is_opt_in_and_forbidden_for_owner_merged_repositories() {
+    fn train_can_be_enabled_per_repository_including_specs() {
         assert!(!RepoGate::default().train);
         let g: RepoGate = toml::from_str("train = true").unwrap();
         assert!(g.train);
@@ -703,14 +706,11 @@ tier3 = []"#,
                 .iter()
                 .all(|(repo, gate)| gate.train == (repo == "hgl-ai"))
         );
-        for repo in ["hgl_spec", "HGL_CORE"] {
+        let spec = vec!["another-spec".into()];
+        for repo in ["hgl_spec", "hgl_core", "hgl_std", "hgraph", "another-spec"] {
             let mut entries = gates();
             entries.insert(repo.into(), g.clone());
-            assert!(validate_gates(&entries, &[]).is_err());
+            validate_gates(&entries, &spec).unwrap();
         }
-        let mut entries = gates();
-        entries.insert("hgl-ai".into(), g);
-        assert!(validate_gates(&entries, &[]).is_ok());
-        assert!(validate_gates(&entries, &["HGL-AI".into()]).is_err());
     }
 }

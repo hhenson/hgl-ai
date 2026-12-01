@@ -183,6 +183,7 @@ seats = ["r1", "r2"]                    # fallback for omitted tiers
 review_receipt = true                  # default: a clean receipt from another family (ROLE-11)
 verdicts = ["linux", "mac", "windows"] # local build verdicts the merge needs (a platform; `mac` is macOS)
 hosted = "required"                   # default: enforce hosted checks (ROLE-20)
+# train = true                        # opt in per repository, including specs
 checks = ["lint", "test (ubuntu-latest)", "cpp (plain, runtime and core)", "cpp (plain, sdk)",
           "cpp (sanitize, runtime and core)", "cpp (sanitize, sdk)"]   # required (ROLE-20)
 relax_required = ["lint", "test (ubuntu-latest)", "cpp (plain, runtime and core)", "cpp (plain, sdk)",
@@ -205,8 +206,23 @@ train = true
 [github.gate.hgl-project]
 checks = ["docs/readthedocs.org:hgl-project"]   # a commit status
 
+[github.gate.hgl_spec]
+review_receipt = true                 # also hgl_core and hgl_std; no named checks or verdicts
+
+[github.gate.hgl_core]
+review_receipt = true
+
+[github.gate.hgl_std]
+review_receipt = true
+
+[github.gate.hgraph]
+hosted = "required"                   # require hosted checks on the head while builders are unavailable
+
+[github.gate.hgl-runtime]
+review_receipt = true
+
 [github.gate.homebrew-hgraph]
-checks = ["linux-formula"]                      # hgl_spec, hgl_core: none
+checks = ["linux-formula"]
 
 [models.claude]
 frontier = "claude-opus-5-5"
