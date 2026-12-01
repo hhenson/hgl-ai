@@ -230,9 +230,16 @@ pub(crate) async fn round(
         .chain(inbox_reports)
         .collect();
     reports.sort_unstable_by_key(|report| report.seq);
-    let train = bus
-        .state_get("prs")
-        .await?
+    let prs = bus.state_get("prs").await?;
+    let conflicts = prs.as_ref().and_then(|entry| {
+        let (conflicts, checked) = entry
+            .value
+            .lines()
+            .find_map(|line| line.strip_prefix("# conflicts ")?.split_once(" checked "))?;
+        let (conflicts, checked) = (conflicts.parse().ok()?, checked.parse().ok()?);
+        (conflicts <= checked).then_some((conflicts, checked))
+    });
+    let train = prs
         .map(|entry| {
             entry
                 .value
@@ -272,6 +279,7 @@ pub(crate) async fn round(
         decisions: decisions.into(),
         questions: open,
         train,
+        conflicts,
     };
     let has_content = !batch.is_empty();
     if !has_content && last.is_some() {

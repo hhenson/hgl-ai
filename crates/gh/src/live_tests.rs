@@ -673,6 +673,8 @@ mod intent;
 mod landing;
 #[path = "tests/live/lock.rs"]
 mod lock;
+#[path = "tests/live/merge_ready.rs"]
+mod merge_ready;
 #[path = "tests/live/pins.rs"]
 mod pins;
 #[path = "tests/live/precheck.rs"]

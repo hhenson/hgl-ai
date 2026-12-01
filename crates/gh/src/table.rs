@@ -97,6 +97,8 @@ pub struct Table {
     pub read: String,
     pub rate: Option<RateLimit>,
     pub rows: Vec<Row>,
+    /// Conflicting and checked PRs against each repository's main in this poll.
+    pub conflicts: Option<(usize, usize)>,
 }
 
 impl Table {
@@ -107,6 +109,9 @@ impl Table {
                 "# cost {} remaining {} resetAt {}\n",
                 r.cost, r.remaining, r.reset_at
             ));
+        }
+        if let Some((conflicts, checked)) = self.conflicts {
+            s.push_str(&format!("# conflicts {conflicts} checked {checked}\n"));
         }
         for r in &self.rows {
             s.push_str(&format!(
@@ -131,6 +136,14 @@ impl Table {
     pub fn parse(text: &str) -> Table {
         let mut t = Table::default();
         for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("# conflicts ") {
+                t.conflicts = rest
+                    .split_once(" checked ")
+                    .and_then(|(conflicts, checked)| {
+                        Some((conflicts.parse().ok()?, checked.parse().ok()?))
+                    });
+                continue;
+            }
             if let Some(rest) = line.strip_prefix("# pr\t") {
                 if let [repo, num, p, n, ..] = rest.split('\t').collect::<Vec<_>>()[..]
                     && let (Ok(p), Ok(n)) = (p.trim().parse(), n.trim().parse())
@@ -220,8 +233,10 @@ pub fn batch_query(n_repos: usize) -> String {
 {repos}}}
 fragment R on Repository {{
   name
+  main: ref(qualifiedName: \"refs/heads/main\") {{ target {{ oid }} }}
   pullRequests(states: OPEN, first: 50, orderBy: {{field: CREATED_AT, direction: ASC}}) {{
     totalCount
+    pageInfo {{ hasNextPage endCursor }}
     nodes {{
       number isDraft headRefOid headRefName baseRefName updatedAt url
       labels(first: 100) {{ nodes {{ name }} pageInfo {{ hasNextPage }} }}
@@ -927,6 +942,7 @@ mod tests {
             read: READ.into(),
             rate: Some(rate),
             rows: infos.iter().map(|i| i.row.clone()).collect(),
+            conflicts: None,
         };
         assert_eq!(t.render(), fixture("coord-batch.prs"));
         let by = |n: u64| infos.iter().find(|i| i.row.number == n).unwrap();

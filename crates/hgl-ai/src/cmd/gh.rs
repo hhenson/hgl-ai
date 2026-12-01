@@ -602,7 +602,9 @@ async fn coordinator_train_round(
     }
     for repo in coordinator_train_repos(&settings) {
         let url = cfg.github.clone_url_for(repo);
-        match hgl_ai_gh::train::step(gh, &settings, bus, repo, &url, false, Some(&builds)).await {
+        match hgl_ai_gh::train::step_coordinator(gh, &settings, bus, repo, &url, Some(&builds))
+            .await
+        {
             Ok(pass) => {
                 if let Some(front) = pass.front {
                     match Box::pin(crossing::run(
