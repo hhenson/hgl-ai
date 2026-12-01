@@ -1028,7 +1028,15 @@ pub(crate) async fn after_merge<G: Gh>(
                 number,
                 &merge,
                 &what,
-                (task != number).then_some(task),
+                if task != number {
+                    let issue =
+                        exec::get(gh, &format!("repos/{}/issues/{task}", s.full(repo))).await?;
+                    (issue.get("state").and_then(|v| v.as_str()) == Some("closed")
+                        && issue.get("pull_request").is_none())
+                    .then_some(task)
+                } else {
+                    None
+                },
             );
             for line in &imports {
                 b.push_str(line);
@@ -1083,6 +1091,7 @@ pub(crate) async fn after_merge<G: Gh>(
                 number,
                 task,
                 outcome.head(),
+                &pr.branch,
                 &merge,
                 &body,
                 &seats,
@@ -1420,6 +1429,7 @@ async fn send_landed(
     number: u64,
     task: u64,
     head: &str,
+    branch: &str,
     merge: &str,
     body: &str,
     seats: &[Seat],
@@ -1441,6 +1451,7 @@ async fn send_landed(
             n.repo = Some(repo.to_string());
             n.issue = *task;
             n.head = Some(head.to_string()).filter(|h| hgl_ai_proto::check_head(h).is_ok());
+            n.branch = Some(branch.to_string());
             n.base = Some(merge.to_string());
             // Not held: the notes record what GitHub did; their fixed ids drop a copy.
             bus.send(&n).await?;

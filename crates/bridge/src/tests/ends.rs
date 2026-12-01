@@ -255,3 +255,39 @@ async fn a_late_end_hands_back_the_newer_notes_of_the_turn_it_stops() {
     );
     stop(tx, j).await;
 }
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn landing_one_branch_keeps_another_tree_for_the_same_issue() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let mut cfg = h.cfg.clone();
+    let mut second_seat = cfg.seats[0].clone();
+    second_seat.name = seat("w2");
+    cfg.seats.push(second_seat);
+    let (tx, j) = h.start_with(&cfg, &["w1", "w2"]);
+    for seat in ["w1", "w2"] {
+        let a = h.bus.push(
+            seat,
+            note(Kind::Assign, seat, 626, "[codex] Assign: demo#626 Fix"),
+        );
+        eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    }
+    let first = h.work().join("w1/demo-626");
+    let second = h.work().join("w2/demo-626");
+    let branch = hgl_ai_tree::read_task(&first).unwrap().branch.unwrap();
+    let mut other = hgl_ai_tree::read_task(&second).unwrap();
+    other.branch = Some("codex/q626-other-pr".into());
+    hgl_ai_tree::write_task(&second, &other).unwrap();
+    for seat in ["w1", "w2"] {
+        let mut landed = note(Kind::Landed, seat, 626, "[codex] Landed: demo#7");
+        landed.branch = Some(branch.clone());
+        landed.head = Some("a".repeat(40));
+        let l = h.bus.push(seat, landed);
+        eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    }
+    assert!(!first.exists());
+    assert!(second.exists(), "the other PR's tree must remain");
+    assert_eq!(h.bus.ended("w2", "demo", 626), None);
+    stop(tx, j).await;
+}

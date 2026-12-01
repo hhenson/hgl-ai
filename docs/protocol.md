@@ -170,7 +170,7 @@ in numeric order.
 | `receipt` | reviewer or desk → controller, reviewer → coordinator | Gate result at `head` (§7). |
 | `sendback` | controller or coordinator → implementor | Findings at `head`; fix with new commits. The controller may set `class` to move the task up (ROLE-15). |
 | `approved` | controller → implementor | Sign-off for `head` on a verified `main`. |
-| `landed` | controller → seat, `all` | Merged; carries the merge commit. The bridge removes the issue's worktrees (§5). |
+| `landed` | controller → seat, `all` | Merged; carries the merge commit, PR head and branch. The bridge removes matching worktrees (§5). |
 | `closed` | controller → seat | Closed unmerged or superseded; same removal as `landed`. |
 | `done` | any → controller | A bounded non-PR assignment finished, or a cleanup receipt. |
 | `note` | any → any | Operational fact: an alert, a `hold`, a `drain`. |
@@ -279,8 +279,8 @@ standing Ready while it is retained.
   removed after the listing is not registered again.
 - **PROTO-14 — Removal is the bridge's.** The startup drain is bounded as above;
   a later ending note still removes the task and drops its older queued notes.
-  On `landed` or `closed` for an
-  issue, the bridge stops any turn in that task, salvages (below) its uncommitted changes and
+  On `landed`, the bridge selects implementor trees at the PR branch and review trees at
+  its head. On `closed`, it selects the issue's trees. For selected trees it stops the turn, salvages (below) its uncommitted changes and
   the commits origin lacks of its `HEAD` and of the branch it deletes, removes the worktree
   and its branch, deletes the task directory, deregisters it, and sends a
   `done` cleanup receipt to the controller. Agents do not remove trees. Before

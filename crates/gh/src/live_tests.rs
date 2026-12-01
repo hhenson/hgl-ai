@@ -140,7 +140,7 @@ fn auto_land_fixture(gh: FakeGh, full: &str, main: &str) -> FakeGh {
             .on(&format!("issues/{pr}/labels?per_page=100"), "[]")
             .on(&format!("issues/{pr}/events?per_page=100"), "[]");
     }
-    gh.on("issues/980", &json!({"number":980,"labels":[],"repository_url":format!("https://api.github.com/repos/{full}")}).to_string())
+    gh.on("issues/980", &json!({"number":980,"state":"closed","labels":[],"repository_url":format!("https://api.github.com/repos/{full}")}).to_string())
 }
 
 fn locked(r: Result<LandLock, Error>) -> String {
@@ -157,6 +157,7 @@ const MERGED_ASYNC: &str = "{\"status\":\"merged\",\"details\":{\"message\":\"me
 /// A scripted GitHub under which the gate merges `alpha#7` at `HEAD`.
 fn mergeable() -> FakeGh {
     FakeGh::default()
+        .on("issues/980", r#"{"state":"closed"}"#)
         .approved_landing(
             "hhenson/alpha",
             HEAD,
@@ -326,6 +327,7 @@ async fn authored_and_reviewed(b: &Bus) {
 fn entry_reads_gh(open: usize, after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
     let main = "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}";
     let mut gh = FakeGh::default()
+        .on("issues/980", r#"{"state":"closed"}"#)
         .approved_landing(
             "hhenson/alpha",
             HEAD,

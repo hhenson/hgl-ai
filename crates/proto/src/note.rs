@@ -49,7 +49,7 @@ pub struct Note {
     pub priority: NotePriority,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
-    /// The PR's head branch on origin, for an implementor verdict.
+    /// The PR's head branch on origin, for a verdict or landing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     /// Base branch or commit for `assign`; merge commit for `landed`.
@@ -153,12 +153,12 @@ impl Note {
             )));
         }
         if let Some(branch) = &self.branch {
-            if !matches!(self.kind, Kind::Sendback | Kind::Approved)
+            if !matches!(self.kind, Kind::Sendback | Kind::Approved | Kind::Landed)
                 || self.repo.is_none()
                 || self.issue == 0
             {
                 return Err(ProtoError::Note(
-                    "a PR branch needs a verdict on a task".into(),
+                    "a PR branch needs a verdict or landing on a task".into(),
                 ));
             }
             check_branch(branch)?;
