@@ -107,6 +107,66 @@ export function parsePrs(text: string): { read: string; rows: PrRow[] } {
   return { read, rows };
 }
 
+export interface PipelineBuild {
+  platform: string;
+  state: string;
+  builder: string | null;
+  job: string | null;
+}
+
+/** One `# car` line of `HGL_STATE/prs`: a pull request scheduled to land. */
+export interface Scheduled {
+  repo: string;
+  pr: number;
+  position: number;
+  /** In the train, not waiting to enter it. */
+  car: boolean;
+  head: string;
+  base: string | null;
+  tier: number | null;
+  author: string | null;
+  state: string;
+  why: string | null;
+  receipt: string | null;
+  bot: string | null;
+  builds: PipelineBuild[];
+  since: string;
+  ready: string | null;
+  gate: string | null;
+}
+
+const text = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+const count = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) > 0;
+
+/** `# pipeline <UTC>` and the `# car <JSON>` lines after it (the coordinator), in the
+ *  order the pull requests will land. A line that does not parse is skipped. */
+export function parsePipeline(table: string): { read: string; rows: Scheduled[] } {
+  let read = "";
+  const rows: Scheduled[] = [];
+  for (const line of table.split("\n")) {
+    if (line.startsWith("# pipeline ")) read = line.slice(11).trim();
+    if (!line.startsWith("# car\t")) continue;
+    let v: Record<string, unknown>;
+    try {
+      v = JSON.parse(line.slice(6));
+    } catch {
+      continue;
+    }
+    const repo = text(v?.repo), head = text(v?.head), state = text(v?.state), since = text(v?.since);
+    if (!repo || !/^[A-Za-z0-9_.-]+$/.test(repo) || !count(v.pr) || !count(v.position) || !head || !state || !since) continue;
+    const builds = (Array.isArray(v.builds) ? (v.builds as Record<string, unknown>[]) : []).flatMap((b) => {
+      const platform = text(b?.platform), at = text(b?.state);
+      return platform && at ? [{ platform, state: at, builder: text(b.builder), job: text(b.job) }] : [];
+    });
+    rows.push({
+      repo, pr: v.pr, position: v.position, car: v.car === true, head, state, since, builds,
+      base: text(v.base), tier: count(v.tier) ? v.tier : null, author: text(v.author), why: text(v.why),
+      receipt: text(v.receipt), bot: text(v.bot), ready: text(v.ready), gate: text(v.gate),
+    });
+  }
+  return { read, rows };
+}
+
 export interface QueueRow {
   repo: string;
   number: number;

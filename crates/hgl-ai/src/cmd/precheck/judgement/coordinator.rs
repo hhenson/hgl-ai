@@ -1,4 +1,4 @@
-use super::{LocalRunner, Model, Request, Runner, evaluate, resolve_models};
+use super::{ConfiguredRunner, Model, Request, Runner, evaluate, resolve_models};
 use hgl_ai_bus::Bus;
 use hgl_ai_gh::{
     Settings,
@@ -11,7 +11,7 @@ const SHADOW: &str = "precheck.shadow.";
 
 struct RateLimited;
 
-pub(crate) struct Coordinator<R = LocalRunner> {
+pub(crate) struct Coordinator<R = ConfiguredRunner> {
     models: Vec<Model>,
     shadow: bool,
     runner: R,
@@ -24,9 +24,7 @@ impl Coordinator {
             models: resolve_models(cfg)?,
             shadow: cfg.precheck.shadow || cfg.precheck.models.len() != 1,
             wake: Notify::new(),
-            runner: LocalRunner {
-                mem_bytes: cfg.limits.memcap_gb.saturating_mul(1 << 30),
-            },
+            runner: ConfiguredRunner::new(cfg),
         })
     }
 }

@@ -44,6 +44,7 @@ pub struct Cmd {
     pub cwd: Option<PathBuf>,
     pub timeout: Option<Duration>,
     unattended: bool,
+    output_limit: u64,
     pub input: Input,
 }
 
@@ -56,6 +57,7 @@ impl Cmd {
             cwd: None,
             timeout: None,
             unattended: false,
+            output_limit: u64::MAX,
             input: Input::Null,
         }
     }
@@ -88,6 +90,11 @@ impl Cmd {
             cmd = cmd.env(key, value);
         }
         cmd.secret(Vec::new())
+    }
+    /// Maximum stdout and stderr retained per pipe.
+    pub fn bounded_output(mut self, limit: u64) -> Self {
+        self.output_limit = limit;
+        self
     }
     pub fn timeout(mut self, t: Duration) -> Self {
         self.timeout = Some(t);
@@ -185,6 +192,14 @@ impl Output {
     }
 }
 
+/// Holds the macOS client installation lock until dropped.
+#[must_use]
+pub enum ClientInstallLock {
+    Directory(std::fs::File),
+    #[cfg(test)]
+    Fixture(tokio::sync::OwnedSemaphorePermit),
+}
+
 /// Host access. Reads and `query` are side-effect free; everything else changes the host.
 pub trait System {
     fn env(&self) -> &Env;
@@ -224,6 +239,10 @@ pub trait System {
     /// Whether the hub at `url` accepts the NKey `seed` within a few seconds: the reload
     /// probe of `server user add`, whose key only the newly written `nats.conf` holds.
     fn hub_serves(&self, url: &str, seed: &str) -> bool;
+    /// Wait between two looks at the host.
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
 
     /// Write atomically with `mode`, creating parent directories.
     fn write(&self, p: &Path, data: &[u8], mode: u32) -> io::Result<()>;
@@ -254,6 +273,12 @@ pub trait System {
             options.custom_flags(libc::O_NONBLOCK);
         }
         options.open(p).is_ok()
+    }
+    /// Same directory inode locked by the macOS multi-user installer script.
+    fn macos_client_install_lock(&self) -> io::Result<ClientInstallLock> {
+        let directory = std::fs::File::open("/Library/LaunchDaemons")?;
+        directory.try_lock()?;
+        Ok(ClientInstallLock::Directory(directory))
     }
     /// The numeric owner of `p`.
     fn owner_uid(&self, p: &Path) -> io::Result<u32> {
@@ -679,12 +704,13 @@ fn exec(cmd: &Cmd) -> io::Result<Output> {
             let _ = stdin.write_all(&bytes);
         });
     }
+    let output_limit = cmd.output_limit;
     let reader = |r: Option<Box<dyn io::Read + Send>>| {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            if let Some(mut r) = r {
-                let _ = r.read_to_end(&mut buf);
+            if let Some(r) = r {
+                let _ = r.take(output_limit).read_to_end(&mut buf);
             }
             let _ = tx.send(buf);
         });
@@ -866,6 +892,7 @@ pub(crate) mod fake {
     pub struct Fake {
         pub env: Env,
         pub root: PathBuf,
+        install_lock: std::sync::Arc<tokio::sync::Semaphore>,
         pub tools: RefCell<BTreeMap<String, PathBuf>>,
         /// Every command, with `true` for `run` and `false` for `query`.
         pub cmds: RefCell<Vec<(bool, Cmd)>>,
@@ -874,8 +901,10 @@ pub(crate) mod fake {
         pub ports_open: std::cell::Cell<bool>,
         /// The answer to every confirmation.
         pub confirms: std::cell::Cell<bool>,
+        /// How often [`System::sleep`] was asked for; nothing waits.
+        pub slept: std::cell::Cell<u32>,
         /// Paths outside the fake's root that exist (installed system units).
-        pub present: RefCell<std::collections::BTreeSet<PathBuf>>,
+        pub present: std::rc::Rc<RefCell<std::collections::BTreeSet<PathBuf>>>,
         /// Paths outside the fake's root this process may read.
         pub readable: RefCell<std::collections::BTreeSet<PathBuf>>,
         /// The answers to `read_secret`, in order; none left is no terminal.
@@ -898,13 +927,15 @@ pub(crate) mod fake {
             Fake {
                 env: env(&home, os),
                 root: root.to_path_buf(),
+                install_lock: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
                 tools: RefCell::new(BTreeMap::new()),
                 cmds: RefCell::new(Vec::new()),
                 said: RefCell::new(Vec::new()),
                 respond: RefCell::new(Box::new(|_| Output::success(""))),
                 ports_open: std::cell::Cell::new(true),
                 confirms: std::cell::Cell::new(true),
-                present: RefCell::new(std::collections::BTreeSet::new()),
+                slept: Default::default(),
+                present: Default::default(),
                 readable: RefCell::new(std::collections::BTreeSet::new()),
                 secrets: RefCell::new(std::collections::VecDeque::new()),
                 procs: RefCell::new(BTreeMap::new()),
@@ -956,6 +987,14 @@ pub(crate) mod fake {
     }
 
     impl System for Fake {
+        fn macos_client_install_lock(&self) -> io::Result<ClientInstallLock> {
+            let permit = self
+                .install_lock
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+            Ok(ClientInstallLock::Fixture(permit))
+        }
         fn env(&self) -> &Env {
             &self.env
         }
@@ -1018,6 +1057,9 @@ pub(crate) mod fake {
                 .borrow_mut()
                 .push((false, Cmd::new("probe").arg(url)));
             self.serves.get()
+        }
+        fn sleep(&self, _d: Duration) {
+            self.slept.set(self.slept.get() + 1);
         }
         fn write(&self, p: &Path, data: &[u8], mode: u32) -> io::Result<()> {
             self.guard(p);

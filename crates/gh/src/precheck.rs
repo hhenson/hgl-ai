@@ -76,10 +76,7 @@ pub(crate) async fn evaluate_rules<G: Gh>(
     let enabled = |id| rules.enabled(id, repo, &full);
     for rule in &rules.rules {
         if enabled(&rule.id)
-            && ![
-                "PC-1", "PC-2", "PC-3", "PC-4", "PC-5", "PC-6", "PC-7", "PC-8",
-            ]
-            .contains(&rule.id.as_str())
+            && !["PC-1", "PC-2", "PC-3", "PC-4", "PC-5", "PC-7", "PC-8"].contains(&rule.id.as_str())
         {
             return Err(invalid(format!(
                 "enabled mechanical rule {} has no implementation",
@@ -193,25 +190,6 @@ pub(crate) async fn evaluate_rules<G: Gh>(
                     }
                 }
             }
-        }
-    }
-    if enabled("PC-6") {
-        let query = format!(
-            "query($owner: String!, $name: String!, $endCursor: String) {{ repository(owner: $owner, name: $name) {{ pullRequest(number: {pr}) {{ reviewThreads(first: 100, after: $endCursor) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ isResolved comments(first: 100) {{ totalCount nodes {{ author {{ login }} originalCommit {{ oid }} commit {{ oid }} }} }} }} }} }} }} }}"
-        );
-        let pages = exec::graphql(
-            gh,
-            &query,
-            &[("owner", s.owner.clone()), ("name", repo.into())],
-            true,
-        )
-        .await
-        .map_err(crate::redacted_gh_error("could not read review threads"))?;
-        if bot_threads_open(&pages, &s.review_bot, &s.note_authors, &pull.head)? {
-            findings.push(finding(
-                "PC-6",
-                "A bot review thread is unresolved or has no reply.",
-            ));
         }
     }
     if enabled("PC-4") || enabled("PC-8") {
@@ -621,76 +599,6 @@ fn unsafe_test_diff(diff: &str) -> bool {
     false
 }
 
-fn bot_threads_open(
-    pages: &[serde_json::Value],
-    bot_login: &str,
-    authors: &[String],
-    head: &str,
-) -> Result<bool> {
-    let mut open = false;
-    if pages.is_empty() {
-        return Err(invalid("incomplete review threads"));
-    }
-    for (i, page) in pages.iter().enumerate() {
-        let threads = page
-            .pointer("/data/repository/pullRequest/reviewThreads")
-            .ok_or_else(|| invalid("incomplete review threads"))?;
-        let nodes = threads
-            .get("nodes")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| invalid("incomplete review threads"))?;
-        let has_next = threads
-            .pointer("/pageInfo/hasNextPage")
-            .and_then(|v| v.as_bool())
-            .ok_or_else(|| invalid("incomplete review threads"))?;
-        if has_next != (i + 1 < pages.len()) {
-            return Err(invalid("incomplete review threads"));
-        }
-        for thread in nodes {
-            let resolved = thread
-                .get("isResolved")
-                .and_then(|v| v.as_bool())
-                .ok_or_else(|| invalid("incomplete review threads"))?;
-            let count = thread
-                .pointer("/comments/totalCount")
-                .and_then(|v| v.as_u64())
-                .ok_or_else(|| invalid("incomplete review threads"))?;
-            let comments = thread
-                .pointer("/comments/nodes")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| invalid("incomplete review threads"))?;
-            if count != comments.len() as u64 || comments.is_empty() {
-                return Err(invalid("incomplete review thread comments"));
-            }
-            let first = &comments[0];
-            let Some(author) = first.pointer("/author/login").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if !bot::is_bot(author, bot_login) {
-                continue;
-            }
-            let commit = first
-                .pointer("/originalCommit/oid")
-                .or_else(|| first.pointer("/commit/oid"))
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| invalid("bot thread has no commit"))?;
-            hgl_ai_proto::check_head(commit).map_err(|_| invalid("invalid bot thread commit"))?;
-            if commit.eq_ignore_ascii_case(head) {
-                continue;
-            }
-            let replied = comments
-                .iter()
-                .skip(1)
-                .filter_map(|c| c.pointer("/author/login").and_then(|v| v.as_str()))
-                .any(|login| !bot::is_bot(login, bot_login) && bot::is_note_author(login, authors));
-            if !resolved || !replied {
-                open = true;
-            }
-        }
-    }
-    Ok(open)
-}
-
 fn ready_fields(body: &str) -> bool {
     let family = regex::Regex::new(r"(?i)(?:\[(?:codex|claude|gemini|gpt|openai|anthropic|google|kimi)\]|\bfamily\s*[:=]\s*[a-z0-9_-]+|\b(?:claude|gemini|gpt|openai|anthropic|google|codex|kimi)(?:\s|[,)]|$))").unwrap().is_match(body);
     let model = regex::Regex::new(r"(?i)\b(?:gpt-[a-z0-9][a-z0-9.-]*|claude-[a-z0-9][a-z0-9.-]*|gemini-[a-z0-9][a-z0-9.-]*|kimi-code/[a-z0-9][a-z0-9.-]*|(?:claude|gemini|gpt)\s+[a-z0-9. -]*[0-9][a-z0-9. -]*|model\s*[:=]\s*[a-z0-9][a-z0-9._-]*)\b").unwrap().is_match(body);
@@ -787,12 +695,14 @@ impl Rules {
 
     /// Whether a code-backed rule is enabled for this repository.
     pub fn enabled(&self, id: &str, repo: &str, full_repo: &str) -> bool {
-        self.rules.iter().any(|r| {
-            r.id == id
-                && matches!(r.kind, Kind::Mechanical)
-                && !matches!(r.status, Status::Retired)
-                && r.applies_to_repo(repo, full_repo)
-        })
+        // Legacy rule lists can still contain PC-6. Reviewers now triage bot threads.
+        id != "PC-6"
+            && self.rules.iter().any(|r| {
+                r.id == id
+                    && matches!(r.kind, Kind::Mechanical)
+                    && !matches!(r.status, Status::Retired)
+                    && r.applies_to_repo(repo, full_repo)
+            })
     }
 }
 
@@ -1053,48 +963,6 @@ mod tests {
             "conflict.txt"
         ));
         assert!(!mentions_path("conflict.txt.extra", "conflict.txt"));
-    }
-
-    #[test]
-    fn bot_threads_require_reply_resolution_and_complete_pages() {
-        let old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let page = |resolved, author: Option<&str>, commit, reply: Option<&str>, next| {
-            let mut comments = vec![
-                serde_json::json!({"author":author.map(|v| serde_json::json!({"login":v})),"originalCommit":{"oid":commit}}),
-            ];
-            if let Some(reply) = reply {
-                comments.push(serde_json::json!({"author":{"login":reply}}));
-            }
-            serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":next},"nodes":[{"isResolved":resolved,"comments":{"totalCount":comments.len(),"nodes":comments}}]}}}}})
-        };
-        let authors = vec!["fleet".into()];
-        let check = |p| bot_threads_open(&[p], "reviewer-bot", &authors, head);
-        assert!(check(page(false, Some("reviewer-bot"), old, Some("fleet"), false)).unwrap());
-        assert!(
-            check(page(
-                true,
-                Some("reviewer-bot"),
-                old,
-                Some("stranger"),
-                false
-            ))
-            .unwrap()
-        );
-        assert!(
-            check(page(
-                true,
-                Some("reviewer-bot"),
-                old,
-                Some("reviewer-bot"),
-                false
-            ))
-            .unwrap()
-        );
-        assert!(!check(page(true, Some("reviewer-bot"), old, Some("fleet"), false)).unwrap());
-        assert!(!check(page(false, Some("reviewer-bot"), head, None, false)).unwrap());
-        assert!(!check(page(false, None, old, None, false)).unwrap());
-        assert!(check(page(true, Some("reviewer-bot"), old, Some("fleet"), true)).is_err());
     }
 
     #[test]

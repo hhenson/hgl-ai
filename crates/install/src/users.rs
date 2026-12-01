@@ -17,10 +17,10 @@ use hgl_ai_proto::build::KV_BUILD;
 pub use hgl_ai_proto::build::KV_VERDICTS;
 use hgl_ai_proto::{
     CONSOLE_PREFIX, KV_CANARY, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_PRECHECK,
-    KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, OWNER_NOTES_PREFIX,
-    OWNER_PREFIX, SLACK_DIGEST_PREFIX, SLACK_FEED, SLACK_OWNER_FILTER, SLACK_STATUS_FEED,
-    STREAM_NOTES, STREAM_OWNER, STREAM_USAGE, SUBJECT_PREFIX, USAGE_PREFIX, VIEWER_INBOX,
-    VIEWER_STATE_KEYS,
+    KV_PRECHECK_REQUESTS, KV_PRECHECK_RUNS, KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES,
+    KV_USAGE, OWNER_NOTES_PREFIX, OWNER_PREFIX, SLACK_DIGEST_PREFIX, SLACK_FEED,
+    SLACK_OWNER_FILTER, SLACK_STATUS_FEED, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
+    SUBJECT_PREFIX, USAGE_PREFIX, VIEWER_INBOX, VIEWER_STATE_KEYS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -135,7 +135,7 @@ fn conf_list(items: &[String]) -> String {
 
 /// The roles with an account of their own, in access-table order. The lander
 /// inherits the seat column except for its dedicated configuration writes.
-pub const ACCOUNT_ROLES: [Role; 9] = [
+pub const ACCOUNT_ROLES: [Role; 10] = [
     Role::Seat,
     Role::Coord,
     Role::Builder,
@@ -144,6 +144,7 @@ pub const ACCOUNT_ROLES: [Role; 9] = [
     Role::Screen,
     Role::ScreenRules,
     Role::PrecheckRules,
+    Role::Precheck,
     Role::Lander,
 ];
 
@@ -584,6 +585,7 @@ mod tests {
             ("screen", Role::Screen),
             ("screen-rules", Role::ScreenRules),
             ("precheck-rules", Role::PrecheckRules),
+            ("precheck", Role::Precheck),
             ("hub-admin", Role::Admin),
         ] {
             reg.issue(n, r, false).unwrap();
@@ -768,6 +770,7 @@ mod tests {
         let mut coord = writes(Role::Seat);
         coord.insert(4, "$KV.HGL_METRICS.>".into());
         coord.insert(5, "$KV.HGL_PRECHECK.counter.>".into());
+        coord.insert(6, "$KV.HGL_PRECHECK_REQUESTS.precheck.request.*.*".into());
         coord.insert(coord.len() - 1, "hgl.routing.event.>".into());
         assert_eq!(writes(Role::Coord), coord);
         let mut builder = writes(Role::Seat);
@@ -825,6 +828,18 @@ mod tests {
             [
                 "$JS.API.DIRECT.GET.KV_HGL_PRECHECK.$KV.HGL_PRECHECK.rules",
                 "$KV.HGL_PRECHECK.rules"
+            ]
+        );
+        assert_eq!(
+            role_services(Role::Precheck)
+                .iter()
+                .map(|service| service.subject.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "$JS.API.DIRECT.GET.KV_HGL_PRECHECK_REQUESTS.$KV.HGL_PRECHECK_REQUESTS.precheck.request.*.*",
+                "$JS.API.STREAM.INFO.KV_HGL_PRECHECK_REQUESTS",
+                "$KV.HGL_PRECHECK_RUNS.precheck.claim.*.*",
+                "$KV.HGL_PRECHECK_RUNS.precheck.reply.*.*",
             ]
         );
         // Seats read `HGL_OWNER` by sequence: no consumer, no feed, no ack.
@@ -904,7 +919,11 @@ mod tests {
             }
             if !matches!(
                 r,
-                Role::Slack | Role::Screen | Role::ScreenRules | Role::PrecheckRules
+                Role::Slack
+                    | Role::Screen
+                    | Role::ScreenRules
+                    | Role::PrecheckRules
+                    | Role::Precheck
             ) {
                 for b in VIEWER_BUCKETS {
                     assert!(has(r, &format!("$JS.API.CONSUMER.LIST.KV_{b}")), "{r}: {b}");
@@ -938,6 +957,7 @@ mod tests {
             Role::Screen,
             Role::ScreenRules,
             Role::PrecheckRules,
+            Role::Precheck,
         ] {
             assert!(!conf.contains(&format!("{}_PUBLISH", r.account())), "{r}");
         }
@@ -985,7 +1005,7 @@ mod tests {
             crate::nats::render_conf("127.0.0.1", 4222, Path::new("/s"), auth)
         };
         let users = audit(&conf(&crate::nats::Auth::Users(&reg)), &reg).unwrap();
-        assert_eq!(users.layout, Layout::OneAccount { users: 11 });
+        assert_eq!(users.layout, Layout::OneAccount { users: 12 });
         let token = audit(&conf(&crate::nats::Auth::Token("t")), &reg).unwrap();
         assert_eq!(token.layout, Layout::Token);
         let text = conf(&crate::nats::Auth::Accounts(&reg));

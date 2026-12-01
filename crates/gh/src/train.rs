@@ -444,8 +444,9 @@ impl BuildPosition<'_> {
 impl<G: crate::exec::Gh> GateAdapter<'_, G> {
     async fn evaluate(&self, number: u64, head: &str, base: &str) -> Result<crate::gate::Outcome> {
         let pr = crate::gate::fetch_pr(self.gh, self.settings, self.repo, number).await?;
+        let branch = pr.branch.clone();
         // Keep the gate's large future off the train driver's worker stack.
-        Box::pin(crate::gate::evaluate_train(
+        let outcome = Box::pin(crate::gate::evaluate_train(
             self.gh,
             self.settings,
             self.bus,
@@ -459,7 +460,17 @@ impl<G: crate::exec::Gh> GateAdapter<'_, G> {
             },
             self.builds,
         ))
-        .await
+        .await?;
+        // Only an acting pass holds the lock and keeps what the gate said, for the page.
+        if let Some((_, lock)) = self.builds
+            && outcome.head() == head
+            && crate::pipeline::record(self.bus, self.repo, lock, number, base, &outcome, &branch)
+                .await
+                .is_err()
+        {
+            tracing::warn!("keeping the gate result of {}#{number}", self.repo);
+        }
+        Ok(outcome)
     }
 
     async fn admission(
@@ -1578,6 +1589,7 @@ pub async fn request_review<G: crate::exec::Gh>(
         note.repo = Some(repo.to_string());
         note.issue = car.pr;
         note.head = Some(car.head.clone());
+        crate::routing::add_bot_threads(gh, settings, &mut note).await?;
         snapshot.train.pending = Some(Pending {
             op: Operation::Review,
             pr: car.pr,
@@ -3679,7 +3691,13 @@ pub async fn drop_car<G: crate::exec::Gh>(
         }
         return Ok(true);
     }
-    let lock = LandLock::acquire(bus, repo, "train drop", std::time::Duration::ZERO).await?;
+    let lock = LandLock::acquire(
+        bus,
+        repo,
+        &crate::lock::holder(settings, "train drop"),
+        std::time::Duration::ZERO,
+    )
+    .await?;
     let result = async {
         let mut snapshot = read(bus, repo).await?;
         if let Some(p) = &snapshot.train.pending {

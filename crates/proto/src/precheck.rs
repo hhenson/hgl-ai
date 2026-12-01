@@ -136,3 +136,98 @@ mod tests {
         assert!(serde_json::from_str::<Rule>(r#"{"id":"PC-1","status":"invented"}"#).is_err());
     }
 }
+
+/// Only the worker and coordinator have access to the expiring run mailbox.
+pub const RUN_REQUEST_KEYS: &str = "precheck.request.*.*";
+pub const RUN_CLAIM_KEYS: &str = "precheck.claim.*.*";
+pub const RUN_REPLY_KEYS: &str = "precheck.reply.*.*";
+pub const MAX_PROMPT_BYTES: usize = 128 * 1024;
+pub const MAX_REPLY_BYTES: usize = 64 * 1024;
+pub const MODEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(150);
+pub const RUN_RETENTION: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunId {
+    pub digest: String,
+    pub binding: crate::Seat,
+}
+
+impl RunId {
+    pub fn valid(&self) -> bool {
+        crate::check_head(&self.digest).is_ok() && !self.binding.is_reserved()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelBinding {
+    pub runtime: crate::Runtime,
+    pub family: crate::Family,
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunRequest {
+    pub id: RunId,
+    pub model: ModelBinding,
+    pub prompt: String,
+}
+
+impl RunRequest {
+    pub fn valid(&self) -> bool {
+        self.id.valid()
+            && !self.prompt.is_empty()
+            && self.prompt.len() <= MAX_PROMPT_BYTES
+            && self.model.model.len() <= 120
+            && self
+                .model
+                .effort
+                .as_ref()
+                .is_none_or(|effort| effort.len() <= 32)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tokens {
+    pub input: u64,
+    pub output: u64,
+    pub cached_input: u64,
+    pub reasoning: u64,
+    pub cache_write: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelStatus {
+    Complete,
+    Failed,
+    TimedOut,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunReply {
+    pub status: ModelStatus,
+    pub text: String,
+    pub tokens: Option<Tokens>,
+}
+
+impl RunReply {
+    pub fn unavailable(status: ModelStatus) -> Self {
+        Self {
+            status,
+            text: String::new(),
+            tokens: None,
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        self.text.len() <= MAX_REPLY_BYTES
+            && (self.status == ModelStatus::Complete || self.text.is_empty())
+    }
+}

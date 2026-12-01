@@ -60,7 +60,9 @@ macro_rules! string_enum {
 mod kinds;
 mod names;
 mod note;
+mod power;
 mod records;
+pub use power::{NodePolicy, Power};
 mod seat;
 
 pub use kinds::*;
@@ -102,6 +104,38 @@ mod tests {
         let wire = serde_json::to_string(&new).unwrap();
         assert!(wire.contains(r#""token":"ab""#));
         assert_eq!(serde_json::from_str::<LockRecord>(&wire).unwrap(), new);
+    }
+
+    #[test]
+    fn open_families_validate_and_round_trip() {
+        for name in [
+            "claude",
+            "gpt",
+            "gemini",
+            "kimi",
+            "deepseek",
+            "a123-xyz",
+            "abcdefghijklmnopqrstuvw",
+        ] {
+            let family: Family = name.parse().unwrap();
+            assert_eq!(family.as_str(), name);
+            let json = format!("\"{name}\"");
+            assert_eq!(serde_json::to_string(&family).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Family>(&json).unwrap(), family);
+        }
+        for name in [
+            "",
+            "A",
+            "1abc",
+            "a_b",
+            "a.b",
+            "é",
+            "abcdefghijklmnopqrstuvwx",
+        ] {
+            assert!(name.parse::<Family>().is_err(), "{name:?}");
+        }
+        assert!("aa".parse::<Family>().unwrap() < "b".parse().unwrap());
+        assert_eq!("claude".parse::<Family>().unwrap(), Family::Claude);
     }
 
     #[test]

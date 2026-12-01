@@ -14,6 +14,10 @@ use hgl_ai_tree::{Create, Trees};
 #[path = "bridge_cli/handover.rs"]
 mod handover;
 
+#[cfg(feature = "integration-tests")]
+#[path = "bridge_cli/precheck.rs"]
+mod precheck;
+
 /// A scratch directory under cargo's target tmp dir, removed on drop.
 struct Scratch(PathBuf);
 
@@ -365,6 +369,26 @@ struct Hub {
 
 impl Hub {
     fn start(dir: &Path) -> Option<Hub> {
+        let token = format!("br{}", std::process::id());
+        let store = dir.join("store");
+        let mut args: Vec<&std::ffi::OsStr> = [
+            "-js",
+            "-a",
+            "127.0.0.1",
+            "-p",
+            "-1",
+            "--auth",
+            &token,
+            "-sd",
+        ]
+        .into_iter()
+        .map(std::ffi::OsStr::new)
+        .collect();
+        args.push(store.as_os_str());
+        Self::start_with(dir, &args, token.clone())
+    }
+
+    fn start_with(dir: &Path, args: &[&std::ffi::OsStr], token: String) -> Option<Hub> {
         let Some(bin) = std::env::split_paths(&std::env::var_os("PATH")?)
             .map(|d| d.join("nats-server"))
             .find(|p| p.is_file())
@@ -372,16 +396,14 @@ impl Hub {
             eprintln!("skipped: nats-server is not on PATH");
             return None;
         };
-        let token = format!("br{}", std::process::id());
-        let child = Command::new(bin)
-            .args(["-js", "-a", "127.0.0.1", "-p", "-1", "--auth", &token])
-            .arg("-sd")
-            .arg(dir.join("store"))
+        let log = dir.join("nats-test.log");
+        let mut child = Command::new(bin)
+            .args(args)
             .arg("--ports_file_dir")
             .arg(dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .expect("start nats-server");
         let ports = dir.join(format!("nats-server_{}.ports", child.id()));
@@ -395,8 +417,9 @@ impl Hub {
                 break url;
             }
             assert!(
-                Instant::now() < deadline,
-                "nats-server did not report its port"
+                child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "nats-server did not report its port: {}",
+                std::fs::read_to_string(&log).unwrap_or_default()
             );
             std::thread::sleep(Duration::from_millis(50));
         };
@@ -970,6 +993,7 @@ fn a_cap_inside_a_turn_is_held_to_the_turn_cap() {
         o = out.display()
     );
     let spec = CmdSpec {
+        isolated: false,
         program: "sh".into(),
         args: vec!["-c".into(), script.into()],
         env: vec![

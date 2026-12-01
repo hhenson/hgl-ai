@@ -215,3 +215,162 @@ async fn precheck_writer_reads_only_the_rule_key_on_both_layouts() {
         assert_eq!(refusals(&mut denied, 2).await.len(), 2);
     }
 }
+
+#[tokio::test]
+async fn precheck_mailbox_authenticates_writers_and_reuses_replies_on_both_layouts() {
+    use hgl_ai_proto::precheck::{ModelBinding, ModelStatus, RunId, RunReply, RunRequest};
+    use hgl_ai_proto::{Family, KV_PRECHECK_RUNS, Runtime};
+
+    for accounts in [false, true] {
+        let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
+            return;
+        };
+        let admin = seeded(&hub).await;
+        let coord = hub.bus("hub-coord").await;
+        let seat = hub.bus("build-1").await;
+        let first = hub.bus("precheck").await;
+        let second = hub.bus("precheck").await;
+        let request = RunRequest {
+            id: RunId {
+                digest: "a".repeat(40),
+                binding: Seat::new("fast").unwrap(),
+            },
+            model: ModelBinding {
+                runtime: Runtime::Claude,
+                family: Family::Claude,
+                model: "fast".into(),
+                effort: None,
+            },
+            prompt: "Redacted diff".into(),
+        };
+        let id = &request.id;
+        let reply = RunReply {
+            status: ModelStatus::Complete,
+            text: "first result".into(),
+            tokens: None,
+        };
+        assert!(first.precheck_request_create(&request).await.is_err());
+        assert!(seat.precheck_request_create(&request).await.is_err());
+        coord.precheck_request_create(&request).await.unwrap();
+        assert_eq!(first.precheck_requests().await.unwrap(), vec![id.clone()]);
+        let before = first.precheck_request_get(id).await.unwrap().unwrap();
+        assert_eq!(before.request.prompt, request.prompt);
+        assert!(seat.precheck_request_get(id).await.is_err());
+        assert!(coord.precheck_claim(id).await.is_err());
+        assert!(coord.precheck_reply_create(id, &reply).await.is_err());
+        assert!(first.precheck_reply_get(id).await.is_err());
+        let (a, b) = tokio::join!(first.precheck_claim(id), second.precheck_claim(id));
+        assert_ne!(a.unwrap(), b.unwrap());
+        assert!(first.precheck_reply_create(id, &reply).await.unwrap());
+        drop(first);
+        drop(second);
+        drop(coord);
+
+        let worker = hub.bus("precheck").await;
+        let coord = hub.bus("hub-coord").await;
+        coord.precheck_request_create(&request).await.unwrap();
+        assert_eq!(
+            worker
+                .precheck_request_get(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .created,
+            before.created
+        );
+        assert!(!worker.precheck_claim(id).await.unwrap());
+        assert!(
+            !worker
+                .precheck_reply_create(id, &RunReply::unavailable(ModelStatus::Failed))
+                .await
+                .unwrap()
+        );
+
+        let reply_key = format!(
+            "$KV.{KV_PRECHECK_RUNS}.precheck.reply.{}.{}",
+            id.digest, id.binding
+        );
+        let (client, mut denied) = spy(&hub, "precheck").await;
+        let route = |s: &str| {
+            if accounts {
+                local_subject(s)
+            } else {
+                s.to_owned()
+            }
+        };
+        // Even a publish bypassing the library's revision precondition cannot overwrite.
+        let js = jetstream::new(client.clone());
+        assert!(
+            js.publish(route(&reply_key), "{}".into())
+                .await
+                .unwrap()
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            coord.precheck_reply_get(id).await.unwrap().unwrap().text,
+            reply.text
+        );
+
+        let oversized = RunId {
+            digest: "b".repeat(40),
+            binding: id.binding.clone(),
+        };
+        let oversized_key = format!(
+            "$KV.{KV_PRECHECK_RUNS}.precheck.reply.{}.{}",
+            oversized.digest, oversized.binding,
+        );
+        let oversized_reply = RunReply {
+            status: ModelStatus::Complete,
+            text: "x".repeat(hgl_ai_proto::precheck::MAX_REPLY_BYTES + 1),
+            tokens: None,
+        };
+        assert!(
+            worker
+                .precheck_reply_create(&oversized, &oversized_reply)
+                .await
+                .is_err()
+        );
+        js.publish(
+            route(&oversized_key),
+            serde_json::to_vec(&oversized_reply).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+        assert!(matches!(
+            coord.precheck_reply_get(&oversized).await,
+            Err(BusError::Undecodable { .. })
+        ));
+
+        let subjects = [
+            "$KV.HGL_STATE.forbidden",
+            "$KV.HGL_PRECHECK.rules",
+            "$KV.HGL_USAGE.forbidden",
+            "hgl.notes.w1",
+            "$JS.API.DIRECT.GET.KV_HGL_PRECHECK.$KV.HGL_PRECHECK.rules",
+            "$JS.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.seed.a",
+            "$JS.API.STREAM.MSG.GET.HGL_NOTES",
+        ];
+        for subject in subjects {
+            client
+                .publish(route(subject), "forged".into())
+                .await
+                .unwrap();
+        }
+        client.flush().await.unwrap();
+        assert_eq!(
+            refusals(&mut denied, subjects.len()).await.len(),
+            subjects.len()
+        );
+        for subject in [
+            "$KV.HGL_STATE.forbidden",
+            "$KV.HGL_USAGE.forbidden",
+            "hgl.notes.w1",
+        ] {
+            assert!(!stored(&admin, subject).await, "{subject}");
+        }
+        assert_eq!(coord.precheck_rules_get().await.unwrap().unwrap().0, "seed");
+    }
+}
