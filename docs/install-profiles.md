@@ -439,37 +439,45 @@ recipe's resource limits. Other unconfined callers require the multi-user
 profile. Set `HGL_AI_LOG=info` to log the selected macOS step mode.
 
 Confined steps build offline. Before the first step of a build, the builder
-fetches dependencies outside the profile, with network, into the builder
-account's fetch cache `~/.cache/hgl-ai/seatbelt-fetch`. That cache holds a
-Cargo home, an npm cache and the fetch scratch. Only the fetch writes it;
-steps read it. Steps cannot write it, so no step can leave configuration or
-data for a later fetch. The steps' own Cargo home,
+fetches dependencies with network into the builder account's fetch cache,
+`~/.cache/hgl-ai/seatbelt-fetch`. That cache holds a Cargo home, an npm cache
+and the fetch scratch. Every fetcher runs under the Seatbelt fetch profile.
+That profile allows network on ports 443 and 80, reads the checkout read-only,
+and writes only the fetch cache and its own scratch. It reads no home,
+credential, keychain or step cache, and sees no process outside its own
+tree. So whatever npm or Cargo resolves or runs, it cannot reach the account
+or leave the cache. Steps read the fetch cache and cannot write it, so no step
+can leave configuration or data for a later fetch. The steps' own Cargo home,
 `~/.cache/hgl-ai/seatbelt-builder/cargo`, keeps their extracted sources. Its
 `registry/cache`, `registry/index`, `git/db` and `git/checkouts` are links into
 the fetch cache, and the builder restores any link a step replaced. npm reads
-the fetch cache as its cache.
+the fetch cache as its cache. The builder checks the fetch profile at every
+start, as it does the builder-step profile: a home canary unreadable, the
+checkout read-only, the cache writable. `doctor` repeats the check as
+`Seatbelt fetch`.
 
-Each fetch runs offline first: `cargo fetch --locked --offline` for the
-checkout's `Cargo.lock`, and `npm ci --ignore-scripts --offline` for each
-`package-lock.json`. Only if that fails does it fetch online, and then the
-offline check must pass. So the fetcher itself decides what this host needs,
-including npm's platform-specific packages and git dependencies. Cargo's
-downloads are also checked against the lockfile's checksums. A corrupt
-archive is removed only when it is a regular file in a real registry
-directory of the fetch cache. Lockfile names and versions are validated
-before they become paths. npm runs on a staged copy of the checkout without
-its `.npmrc` files (in any case), with empty user and global configuration.
-An npm lockfile or `npm-shrinkwrap.json` naming a git source is refused: npm
-prepares a git dependency with a nested install under that repository's
-own configuration. The fetch runs
-no project code. It starts in the fetch cache with a clean environment and an
-empty `HOME`, so neither the checkout's `.cargo/` or `rust-toolchain.toml`
-nor a step's configuration is read. A checkout with a symlink out of its
-tree is refused. A failed fetch reports the build `not-run`, never `fail`;
-its logs are `fetch-*.log` beside the step logs. `doctor`, run as the
-builder account, checks main's `Cargo.lock` against the downloads, git
-checkouts at their locked commit included. It warns about anything missing
-and about a clone it cannot inspect.
+Inside the profile, configuration and project code are still kept out. Each
+fetch runs offline first: `cargo fetch --locked --offline` for the checkout's
+`Cargo.lock`, and `npm ci --ignore-scripts --offline` for each
+`package-lock.json`. If that fails, or leaves a package out, the fetch goes
+online, and then the offline check must pass. Cargo's downloads must match the
+lockfile's checksums; no download is ever removed. npm's installed tree must
+hold every package this host is eligible for. An optional package for another
+platform may be absent; one for this host may not. Lockfile names and
+versions are validated before they become paths. npm runs on a staged copy of
+the checkout with no `.npmrc` in any case, and the staging volume's own lookup
+confirms it. npm also gets empty user and global configuration. An npm
+lockfile or `npm-shrinkwrap.json` naming a git source, or a local path outside
+the checkout, is refused. npm prepares a git dependency with a nested install
+under that repository's own configuration. The fetchers start in the fetch
+cache with a clean environment and an empty `HOME`, so neither the checkout's
+`.cargo/` or `rust-toolchain.toml` nor a step's configuration is read. A
+checkout with a symlink out of its tree is refused. A failed fetch reports the
+build `not-run`, never `fail`; its logs are `fetch-*.log` beside the step
+logs. `doctor`, run as the builder account, checks main's `Cargo.lock` against
+the downloads. A git checkout must be at its locked commit and hold the
+package's manifest. Doctor warns about anything missing and about a clone it
+cannot inspect.
 
 SSH-only macOS builders require a native builder installation. The builder
 skips such a `[[builder.remote]]` entry with a warning, alerts the controller,

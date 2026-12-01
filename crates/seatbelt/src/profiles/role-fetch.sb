@@ -1,0 +1,15 @@
+; Part 2 of 4, the builder's dependency fetch (hgl-ai#555): cargo fetch and
+; npm ci, with network, before a build's confined steps. Parameters: WORK (the
+; checkout, read only), CACHE (the fetch cache: Cargo home, npm cache and the
+; fetch's scratch, read and write), and the read-only toolchain roots.
+; Not readable: the builder's hub credential, any home, any token file, the
+; step cache. Not writable: anything but CACHE and this run's TMP (common.sb;
+; the Darwin temporary and cache directories are this run's TMP for a fetch).
+(allow file-read-metadata
+  (path-ancestors (param "WORK"))
+  (path-ancestors (param "CACHE")))
+(allow file-read* (subpath (param "WORK")))
+(allow file-read* file-write* (subpath (param "CACHE")))
+; securityd: TLS through Security.framework's legacy path, as for a seat.
+; Keychain files stay denied in deny-last.sb.
+(allow mach-lookup (global-name "com.apple.SecurityServer"))

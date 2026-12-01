@@ -120,6 +120,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
     ) {
         hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::BuilderStep)?;
+        // The dependency fetch runs before every build's steps (hgl-ai#555).
+        hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::Fetch)?;
     }
     let cfg = ctx.load_config()?;
     // The builder's own hub user, where it has one: it alone writes the verdicts.

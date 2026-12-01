@@ -288,6 +288,13 @@ mod tests {
         std::fs::create_dir_all(checkout.join(".git")).unwrap();
         std::fs::write(checkout.join(".cargo-ok"), "").unwrap();
         std::fs::write(checkout.join(".git/HEAD"), format!("{rev}\n")).unwrap();
+        // Marker and HEAD alone are not a checkout (r5 round 3, 7): the manifest too.
+        assert_eq!(dependency_cache(&f, &cfg).unwrap().level, Level::Warn);
+        std::fs::write(
+            checkout.join("Cargo.toml"),
+            "[package]\nname = \"g\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
         assert_eq!(dependency_cache(&f, &cfg).unwrap().level, Level::Ok);
     }
 

@@ -192,10 +192,22 @@ impl Local {
         if !fetches.is_empty() {
             tracing::info!(
                 what = ?fetches.iter().map(|f| f.what.as_str()).collect::<Vec<_>>(),
-                "fetching dependencies outside the builder-step profile"
+                "fetching dependencies under the fetch profile"
             );
+            let src = PathBuf::from(&ws.src);
             super::fetch::run(fetches, log_dir, cancel, |cmd, log| {
-                run_capped(cmd, fetch_cap(), log, cancel)
+                // A fresh fetch profile for every fetcher run: its scratch goes with it.
+                match fetch_launch(&home, &src, &fetched, cmd) {
+                    Ok((launch, wrapped)) => {
+                        let r = run_capped(&wrapped, fetch_cap(), log, cancel);
+                        drop(launch);
+                        r
+                    }
+                    Err(e) => StepRun {
+                        error: Some(format!("Seatbelt fetch: {e}")),
+                        ..StepRun::default()
+                    },
+                }
             })?;
         }
         let step_home = step_cargo_home(&hgl_ai_seatbelt::builder_cache(&home), cargo);
@@ -209,6 +221,36 @@ fn step_cargo_home(cache: &Path, cargo: Option<&CargoPaths>) -> PathBuf {
         Some(CargoPaths::Task { home, .. }) => home.clone(),
         _ => cache.join("cargo"),
     }
+}
+
+/// `cmd` under the Seatbelt fetch profile (hgl-ai#559): the checkout `src` read only,
+/// the fetch cache `fetched` read and written, network, nothing else of the account.
+/// The [`hgl_ai_seatbelt::Launch`] holds the run's scratch until the child has exited.
+pub(crate) fn fetch_launch(
+    home: &Path,
+    src: &Path,
+    fetched: &Path,
+    cmd: &Command,
+) -> std::io::Result<(hgl_ai_seatbelt::Launch, Command)> {
+    use hgl_ai_seatbelt::{Launch, Mode, Network, Role};
+    let scratch = fetched.join("tmp");
+    std::fs::create_dir_all(&scratch)?;
+    let mut launch = Launch::new(
+        Role::Fetch,
+        Network::Fetch,
+        Mode::MultiUser,
+        src,
+        fetched,
+        &scratch,
+        None,
+    )?;
+    launch.toolchain(home)?;
+    let mut wrapped = launch.command(cmd.get_program())?;
+    wrapped.args(cmd.get_args());
+    if let Some(dir) = cmd.get_current_dir() {
+        wrapped.current_dir(dir);
+    }
+    Ok((launch, wrapped))
 }
 
 /// A fetch's memory and time.

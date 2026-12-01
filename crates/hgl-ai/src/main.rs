@@ -46,6 +46,9 @@ enum Command {
         keychain: std::path::PathBuf,
         peer: i32,
         console_uid: u32,
+        /// The fetch profile's checkout and cache (`seatbelt-probe fetch`).
+        work: Option<std::path::PathBuf>,
+        cache: Option<std::path::PathBuf>,
     },
     /// Manage this host's seats.
     Seat(cmd::seat::Args),
@@ -157,6 +160,7 @@ fn dispatch(
             let role = match role.as_str() {
                 "seat" => Role::Seat,
                 "builder-step" => Role::BuilderStep,
+                "fetch" => Role::Fetch,
                 _ => anyhow::bail!("unknown Seatbelt role"),
             };
             hgl_ai_seatbelt::probe::run(role, console_uid)?;
@@ -169,8 +173,11 @@ fn dispatch(
             keychain,
             peer,
             console_uid,
+            work,
+            cache,
         } => Box::pin(async move {
-            hgl_ai_seatbelt::probe::observe(&canary, &keychain, peer, console_uid)?;
+            let fetch = work.as_deref().zip(cache.as_deref());
+            hgl_ai_seatbelt::probe::observe(&canary, &keychain, peer, console_uid, fetch)?;
             Ok(0)
         }),
         Command::Doctor { builder_runtime } => {

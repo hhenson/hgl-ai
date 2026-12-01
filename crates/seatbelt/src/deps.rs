@@ -5,23 +5,22 @@
 //! Confinement: a lockfile is untrusted text. Its names, versions and revisions are
 //! validated before any becomes part of a path, and every file read or offered for
 //! removal is a regular file reached through real directories of the Cargo home, never
-//! a link (see [`removable`]).
+//! a link (see [`is_archive`]). Nothing here or in its callers removes a download: a
+//! copy that does not match is simply not counted.
 
 use std::path::{Path, PathBuf};
 
 /// The gaps of one lockfile in one Cargo home.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CargoGaps {
-    /// `name version` of each locked package the home lacks (or holds only corrupt).
+    /// `name version` of each locked package the home lacks: no archive with the
+    /// lockfile's checksum, or no usable checkout of its locked commit.
     pub missing: Vec<String>,
-    /// Downloaded `.crate` files whose SHA-256 is not the lockfile's checksum; each is
-    /// [`removable`].
-    pub corrupt: Vec<PathBuf>,
 }
 
 impl CargoGaps {
     pub fn is_empty(&self) -> bool {
-        self.missing.is_empty() && self.corrupt.is_empty()
+        self.missing.is_empty()
     }
 }
 
@@ -71,10 +70,10 @@ fn valid_version(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
 }
 
-/// Whether `path` is one downloaded archive of `cargo_home`, safe to remove as the
-/// builder: `<cargo_home>/registry/cache/<registry>/<name>-<version>.crate`, its every
-/// directory a real one (no link anywhere below `cargo_home`), the file itself regular.
-pub fn removable(cargo_home: &Path, path: &Path) -> bool {
+/// Whether `path` is one downloaded archive of `cargo_home`, safe to read:
+/// `<cargo_home>/registry/cache/<registry>/<name>-<version>.crate`, its every directory
+/// a real one (no link anywhere below `cargo_home`), the file itself regular.
+fn is_archive(cargo_home: &Path, path: &Path) -> bool {
     let Ok(rel) = path.strip_prefix(cargo_home.join("registry/cache")) else {
         return false;
     };
@@ -153,6 +152,44 @@ fn checkout_head(dir: &Path) -> Option<String> {
     })
 }
 
+/// Whether a checkout holds the manifest of package `name`: a regular `Cargo.toml`
+/// whose `[package] name` is it, at most six directories down, links not followed.
+fn has_package(dir: &Path, name: &str) -> bool {
+    use std::io::Read as _;
+    let mut todo = vec![(dir.to_path_buf(), 0usize)];
+    let mut seen = 0usize;
+    while let Some((d, depth)) = todo.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > 20_000 {
+                return false;
+            }
+            let Ok(kind) = e.file_type() else { continue };
+            let file = e.file_name();
+            if kind.is_dir() && depth < 6 && file != ".git" && file != "target" {
+                todo.push((e.path(), depth + 1));
+            } else if kind.is_file() && file == "Cargo.toml" {
+                let mut text = String::new();
+                let read = std::fs::File::open(e.path())
+                    .and_then(|f| f.take(1 << 20).read_to_string(&mut text));
+                let declared = read.is_ok()
+                    && text
+                        .parse::<toml::Table>()
+                        .ok()
+                        .and_then(|t| t.get("package")?.get("name")?.as_str().map(str::to_owned))
+                        .is_some_and(|n| n == name);
+                if declared {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Check every registry and git package of `lock` (a `Cargo.lock`'s text) against
 /// `cargo_home`: a registry package needs its `.crate` with the locked checksum; a git
 /// package a finished checkout (`.cargo-ok`) at its locked commit. Path packages need
@@ -189,22 +226,16 @@ pub fn cargo_gaps(cargo_home: &Path, lock: &str) -> Result<CargoGaps, String> {
             let found: Vec<PathBuf> = registries
                 .iter()
                 .map(|r| r.join(&file))
-                .filter(|f| removable(cargo_home, f))
+                .filter(|f| is_archive(cargo_home, f))
                 .collect();
+            // Another registry may publish other bytes under the same name and version:
+            // a copy counts only with the locked checksum, and none is ever removed.
             let good = match field("checksum") {
                 // An old lockfile without checksums: presence is all there is to check.
                 None => !found.is_empty(),
-                Some(want) => {
-                    let mut good = false;
-                    for f in &found {
-                        if sha256(f).is_ok_and(|h| h.eq_ignore_ascii_case(want)) {
-                            good = true;
-                        } else {
-                            gaps.corrupt.push(f.clone());
-                        }
-                    }
-                    good
-                }
+                Some(want) => found
+                    .iter()
+                    .any(|f| sha256(f).is_ok_and(|h| h.eq_ignore_ascii_case(want))),
             };
             if !good {
                 gaps.missing.push(label);
@@ -220,6 +251,7 @@ pub fn cargo_gaps(cargo_home: &Path, lock: &str) -> Result<CargoGaps, String> {
                     .is_some_and(|n| n.len() >= 7 && rev.starts_with(n))
                     && is_real_file(&d.join(".cargo-ok"))
                     && checkout_head(d).is_some_and(|h| h.eq_ignore_ascii_case(rev))
+                    && has_package(d, name)
             });
             if !checked_out {
                 gaps.missing.push(label);
@@ -261,6 +293,12 @@ mod tests {
         fs::write(d.join(".cargo-ok"), "").unwrap();
         fs::write(d.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(d.join(".git/refs/heads/main"), format!("{rev}\n")).unwrap();
+        fs::create_dir_all(d.join("gitdep")).unwrap();
+        fs::write(
+            d.join("gitdep/Cargo.toml"),
+            "[package]\nname = \"gitdep\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
         d
     }
 
@@ -290,7 +328,62 @@ mod tests {
         checkout(home.path(), REV);
         let gaps = cargo_gaps(home.path(), &lock(&checksum())).unwrap();
         assert_eq!(gaps.missing, ["itoa 1.0.19"]);
-        assert_eq!(gaps.corrupt, [reg.join("itoa-1.0.19.crate")]);
+        // Nothing is removed: the tampered copy is just not counted.
+        assert_eq!(
+            fs::read(reg.join("itoa-1.0.19.crate")).unwrap(),
+            b"tampered"
+        );
+    }
+
+    /// hgl-ai#559 r5 round 3 (6): two registries may publish other bytes under one name
+    /// and version. The one with the locked checksum counts; the other is left alone.
+    #[test]
+    fn another_registrys_archive_is_neither_counted_against_nor_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let ours = home.path().join(REG);
+        let other = home
+            .path()
+            .join("registry/cache/mirror.example-0123456789abcdef");
+        for (dir, bytes) in [(&ours, ITOA), (&other, b"other registry bytes".as_slice())] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("itoa-1.0.19.crate"), bytes).unwrap();
+        }
+        checkout(home.path(), REV);
+        assert!(
+            cargo_gaps(home.path(), &lock(&checksum()))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            fs::read(other.join("itoa-1.0.19.crate")).unwrap(),
+            b"other registry bytes"
+        );
+    }
+
+    /// hgl-ai#559 r5 round 3 (7): a marker and a HEAD are not a checkout; the package's
+    /// manifest must be there.
+    #[test]
+    fn a_checkout_without_the_package_manifest_is_a_gap() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = home.path().join(REG);
+        fs::create_dir_all(&reg).unwrap();
+        fs::write(reg.join("itoa-1.0.19.crate"), ITOA).unwrap();
+        let d = checkout(home.path(), REV);
+        assert!(
+            cargo_gaps(home.path(), &lock(&checksum()))
+                .unwrap()
+                .is_empty()
+        );
+        fs::write(d.join("gitdep/Cargo.toml"), "[package]\nname = \"other\"\n").unwrap();
+        assert_eq!(
+            cargo_gaps(home.path(), &lock(&checksum())).unwrap().missing,
+            ["gitdep 0.2.0"]
+        );
+        fs::remove_dir_all(d.join("gitdep")).unwrap();
+        assert_eq!(
+            cargo_gaps(home.path(), &lock(&checksum())).unwrap().missing,
+            ["gitdep 0.2.0"]
+        );
     }
 
     /// hgl-ai#559 r5 round 2 (6): a directory named for the commit is not a checkout.
@@ -372,18 +465,18 @@ mod tests {
         assert_eq!(fs::read(&outside).unwrap(), b"keep");
     }
 
-    /// Only a regular archive reached through the home's real directories is read or
-    /// offered for removal: a linked registry directory or archive is neither.
+    /// Only a regular archive reached through the home's real directories is read: a
+    /// linked registry directory or archive is not.
     #[test]
-    fn links_in_the_registry_are_neither_read_nor_removable() {
+    fn links_in_the_registry_are_not_read() {
         let home = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         fs::write(elsewhere.path().join("itoa-1.0.19.crate"), b"victim").unwrap();
         fs::create_dir_all(home.path().join("registry/cache")).unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), home.path().join(REG)).unwrap();
         let gaps = cargo_gaps(home.path(), &lock(&checksum())).unwrap();
-        assert!(gaps.corrupt.is_empty(), "{gaps:?}");
-        assert!(!removable(
+        assert_eq!(gaps.missing[0], "itoa 1.0.19", "{gaps:?}");
+        assert!(!is_archive(
             home.path(),
             &home.path().join(REG).join("itoa-1.0.19.crate")
         ));
@@ -395,12 +488,12 @@ mod tests {
         )
         .unwrap();
         let gaps = cargo_gaps(home.path(), &lock(&checksum())).unwrap();
-        assert!(gaps.corrupt.is_empty(), "{gaps:?}");
+        assert_eq!(gaps.missing[0], "itoa 1.0.19", "{gaps:?}");
         let file = home.path().join(REG).join("itoa-1.0.19.crate");
-        assert!(!removable(home.path(), &file));
+        assert!(!is_archive(home.path(), &file));
         fs::remove_file(&file).unwrap();
         fs::write(&file, b"x").unwrap();
-        assert!(removable(home.path(), &file));
+        assert!(is_archive(home.path(), &file));
         for bad in [
             home.path().join(REG).join("../itoa-1.0.19.crate"),
             home.path().join("registry/cache/itoa-1.0.19.crate"),
@@ -408,7 +501,7 @@ mod tests {
             home.path().join(REG).join("notes.txt"),
             elsewhere.path().join("itoa-1.0.19.crate"),
         ] {
-            assert!(!removable(home.path(), &bad), "{}", bad.display());
+            assert!(!is_archive(home.path(), &bad), "{}", bad.display());
         }
         assert_eq!(
             fs::read(elsewhere.path().join("itoa-1.0.19.crate")).unwrap(),

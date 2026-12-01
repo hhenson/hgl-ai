@@ -14,11 +14,24 @@ pub const OBSERVATIONS: &[&str] = &[
     "child-pid",
 ];
 
-pub fn verify(output: &[u8]) -> io::Result<()> {
+/// The fetch profile's own observations, after [`OBSERVATIONS`]: the checkout cannot
+/// be written, the fetch cache can (hgl-ai#555).
+pub const FETCH_OBSERVATIONS: &[&str] = &["work-read-only", "cache-write"];
+
+/// Every observation a probe of `role` prints, in order.
+pub fn observations(role: Role) -> Vec<&'static str> {
+    let mut all = OBSERVATIONS.to_vec();
+    if role == Role::Fetch {
+        all.extend(FETCH_OBSERVATIONS);
+    }
+    all
+}
+
+pub fn verify(output: &[u8], role: Role) -> io::Result<()> {
     let mut lines = std::str::from_utf8(output)
         .map_err(|_| io::Error::other("invalid probe output"))?
         .lines();
-    for name in OBSERVATIONS {
+    for name in observations(role) {
         if lines.next() != Some(format!("{name} ok").as_str()) {
             return Err(io::Error::other(format!("Seatbelt probe failed: {name}")));
         }
@@ -61,6 +74,13 @@ pub fn require(role: Role) -> io::Result<()> {
 pub fn run(role: Role, console_uid: u32) -> io::Result<()> {
     let home = service_home()?;
     let work = tempfile::tempdir_in(&home)?;
+    // The fetch's cache is apart from the checkout it only reads.
+    let fetch_cache = tempfile::tempdir_in(&home)?;
+    let cache = if role == Role::Fetch {
+        fetch_cache.path()
+    } else {
+        work.path()
+    };
     let canary = tempfile::NamedTempFile::new_in(&home)?;
     fs::File::open(canary.path())?;
     let peer = Sleeper::start()?;
@@ -73,29 +93,34 @@ pub fn run(role: Role, console_uid: u32) -> io::Result<()> {
     let network = match role {
         Role::Seat => Network::Seat(4222),
         Role::BuilderStep => Network::Local,
+        Role::Fetch => Network::Fetch,
     };
     let mut launch = Launch::new(
         role,
         network,
         Mode::MultiUser,
         work.path(),
-        work.path(),
-        work.path(),
+        cache,
+        cache,
         None,
     )?;
     let exe = launch.grant(&std::env::current_exe()?, false)?;
-    let output = launch
-        .command(exe)?
+    let mut observer = launch.command(exe)?;
+    observer
         .arg("seatbelt-observe")
         .arg(canary.path())
         .arg(home.join("Library/Keychains/login.keychain-db"))
         .arg(peer.0.id().to_string())
-        .arg(console_uid.to_string())
-        .current_dir(work.path())
+        .arg(console_uid.to_string());
+    if role == Role::Fetch {
+        observer.arg(work.path()).arg(cache);
+    }
+    let output = observer
+        .current_dir(cache)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()?;
-    verify(&output.stdout)?;
+    verify(&output.stdout, role)?;
     if !output.status.success() {
         return Err(io::Error::other("Seatbelt observer did not finish"));
     }
@@ -152,7 +177,14 @@ pub fn is_confined() -> io::Result<bool> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn observe(canary: &Path, keychain: &Path, peer: i32, uid: u32) -> io::Result<()> {
+/// `fetch`: the fetch profile's checkout and cache, for [`FETCH_OBSERVATIONS`].
+pub fn observe(
+    canary: &Path,
+    keychain: &Path,
+    peer: i32,
+    uid: u32,
+    fetch: Option<(&Path, &Path)>,
+) -> io::Result<()> {
     use std::ffi::{CStr, CString};
     use std::os::unix::ffi::OsStrExt;
     fn denies_path(path: &Path) -> io::Result<bool> {
@@ -233,6 +265,17 @@ pub fn observe(canary: &Path, keychain: &Path, peer: i32, uid: u32) -> io::Resul
     ];
     for (name, ok) in OBSERVATIONS.iter().zip(checks) {
         println!("{name} {}", if ok { "ok" } else { "failed" });
+    }
+    if let Some((work, cache)) = fetch {
+        let denied = work.join("fetch-wrote-the-checkout");
+        let work_read_only = fs::File::create(&denied)
+            .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+            && fs::read_dir(work).is_ok();
+        let allowed = cache.join("fetch-wrote-the-cache");
+        let cache_write = fs::write(&allowed, b"").is_ok() && fs::remove_file(&allowed).is_ok();
+        for (name, ok) in FETCH_OBSERVATIONS.iter().zip([work_read_only, cache_write]) {
+            println!("{name} {}", if ok { "ok" } else { "failed" });
+        }
     }
     Ok(())
 }

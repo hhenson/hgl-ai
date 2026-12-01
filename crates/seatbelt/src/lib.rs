@@ -23,6 +23,9 @@ pub const EXEC: &str = "/usr/bin/sandbox-exec";
 pub enum Role {
     Seat,
     BuilderStep,
+    /// The builder's dependency fetch (hgl-ai#555): network, the checkout read only,
+    /// and writes to the fetch cache and its own scratch only.
+    Fetch,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,6 +39,8 @@ pub enum Network {
     Seat(u16),
     Local,
     Proxy(u16),
+    /// The dependency fetch: HTTPS and HTTP to any host, and DNS.
+    Fetch,
 }
 
 impl Role {
@@ -43,6 +48,7 @@ impl Role {
         match self {
             Self::Seat => "seat",
             Self::BuilderStep => "builder-step",
+            Self::Fetch => "fetch",
         }
     }
 }
@@ -267,6 +273,7 @@ impl Launch {
                 match role {
                     Role::Seat => part!("role-seat"),
                     Role::BuilderStep => part!("role-builder-step"),
+                    Role::Fetch => part!("role-fetch"),
                 }
             ),
             final_rules: format!(
@@ -275,6 +282,7 @@ impl Launch {
                     Network::Seat(_) => part!("net-seat"),
                     Network::Local => part!("net-local"),
                     Network::Proxy(_) => part!("net-proxy"),
+                    Network::Fetch => part!("net-fetch"),
                 },
                 part!("deny-last")
             ),
@@ -292,7 +300,9 @@ impl Launch {
             .transpose()?
             .unwrap_or_else(|| home.clone());
         let real_tmp = darwin_tmp.canonicalize()?;
-        let os_dirs = mode == Mode::MultiUser;
+        // The fetch writes nothing outside the fetch cache and this run's scratch: not
+        // the account's shared Darwin temporary and cache directories either.
+        let os_dirs = mode == Mode::MultiUser && role != Role::Fetch;
         for (key, path) in [
             ("WORK", work),
             ("CACHE", cache),
@@ -523,10 +533,10 @@ mod tests {
     fn fixture(root: &Path, role: Role, mode: Mode) -> Launch {
         Launch::prepare(
             role,
-            if role == Role::Seat {
-                Network::Seat(5123)
-            } else {
-                Network::Local
+            match role {
+                Role::Seat => Network::Seat(5123),
+                Role::BuilderStep => Network::Local,
+                Role::Fetch => Network::Fetch,
             },
             mode,
             root,
@@ -721,24 +731,88 @@ mod tests {
 
     #[test]
     fn doctor_rejects_every_missing_or_permitted_observation() {
-        let good: Vec<_> = probe::OBSERVATIONS
-            .iter()
-            .map(|check| format!("{check} ok"))
-            .collect();
-        assert!(probe::verify(good.join("\n").as_bytes()).is_ok());
-        for (i, name) in probe::OBSERVATIONS.iter().enumerate() {
-            let mut bad = good.clone();
-            bad[i] = format!("{name} failed: private fixture");
-            assert_eq!(
-                probe::verify(bad.join("\n").as_bytes())
-                    .unwrap_err()
-                    .to_string(),
-                format!("Seatbelt probe failed: {name}")
-            );
-            bad.remove(i);
-            assert!(probe::verify(bad.join("\n").as_bytes()).is_err());
+        for role in [Role::Seat, Role::BuilderStep, Role::Fetch] {
+            let names = probe::observations(role);
+            let good: Vec<_> = names.iter().map(|check| format!("{check} ok")).collect();
+            assert!(probe::verify(good.join("\n").as_bytes(), role).is_ok());
+            for (i, name) in names.iter().enumerate() {
+                let mut bad = good.clone();
+                bad[i] = format!("{name} failed: private fixture");
+                assert_eq!(
+                    probe::verify(bad.join("\n").as_bytes(), role)
+                        .unwrap_err()
+                        .to_string(),
+                    format!("Seatbelt probe failed: {name}")
+                );
+                bad.remove(i);
+                assert!(probe::verify(bad.join("\n").as_bytes(), role).is_err());
+            }
+            assert!(probe::verify(b"", role).is_err());
         }
-        assert!(probe::verify(b"").is_err());
+        // A fetch probe must also show the checkout read-only and the cache writable.
+        let base: Vec<_> = probe::OBSERVATIONS
+            .iter()
+            .map(|c| format!("{c} ok"))
+            .collect();
+        assert!(probe::verify(base.join("\n").as_bytes(), Role::Fetch).is_err());
+        assert!(probe::verify(base.join("\n").as_bytes(), Role::BuilderStep).is_ok());
+    }
+
+    /// hgl-ai#555: the fetch profile reads the checkout, writes only the fetch cache and
+    /// its own scratch (not the account's Darwin directories), reaches the network on
+    /// 443 and 80, and keeps every process, keychain and GUI denial last.
+    #[test]
+    fn the_fetch_profile_writes_only_its_cache_and_scratch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let checkout = tmp.path().join("checkout");
+        let cache = tmp.path().join("cache");
+        fs::create_dir_all(&checkout).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        for d in ["darwin-tmp", "darwin-cache"] {
+            fs::create_dir_all(tmp.path().join(d)).unwrap();
+        }
+        let run = Launch::prepare(
+            Role::Fetch,
+            Network::Fetch,
+            Mode::MultiUser,
+            &checkout,
+            &cache,
+            &cache,
+            None,
+            &tmp.path().join("darwin-tmp"),
+            &tmp.path().join("darwin-cache"),
+        )
+        .unwrap();
+        let param = |k: &str| -> PathBuf {
+            run.params
+                .iter()
+                .find(|(n, _)| n == k)
+                .unwrap()
+                .1
+                .clone()
+                .into()
+        };
+        let scratch = param("TMP");
+        assert!(scratch.starts_with(cache.canonicalize().unwrap()));
+        assert_eq!(param("DARWIN_TMP"), scratch);
+        assert_eq!(param("DARWIN_CACHE"), scratch);
+        assert_eq!(param("WORK"), checkout.canonicalize().unwrap());
+        let text = format!("{}\n{}", run.profile, run.final_rules);
+        assert!(text.contains(part!("role-fetch")));
+        assert!(text.contains(part!("net-fetch")));
+        assert!(!text.contains(part!("role-builder-step")));
+        assert!(!text.contains(part!("net-local")));
+        // WORK is read, never written; CACHE is both.
+        let rules: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with(';'))
+            .collect();
+        let rules = rules.join("\n");
+        assert!(rules.contains("(allow file-read* (subpath (param \"WORK\")))"));
+        assert!(!rules.contains("file-write* (subpath (param \"WORK\"))"));
+        assert!(rules.contains("(allow file-read* file-write* (subpath (param \"CACHE\")))"));
+        assert!(!rules.contains("localhost"));
+        assert!(text.trim_end().ends_with(part!("deny-last").trim_end()));
     }
 
     #[cfg(feature = "integration-tests")]

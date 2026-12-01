@@ -1,0 +1,9 @@
+; Part 3 of 4, the dependency fetch: registries and tarball hosts on 443 and
+; 80, and DNS. No loopback: nothing on this host is a fetch source, and no
+; local service (the hub, a proxy, ssh) is reachable from it.
+; Open point: this allows any host on those two ports, as net-seat.sb does.
+(allow network-outbound
+  (remote tcp "*:443")
+  (remote tcp "*:80")
+  (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
+(allow mach-lookup (global-name "com.apple.dnssd.service"))
