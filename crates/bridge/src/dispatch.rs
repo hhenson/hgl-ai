@@ -72,11 +72,11 @@ impl<B: BusApi> Bridge<B> {
             return;
         }
         tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, from = %d.note().sender, "note");
-        if (d.note().kind == Kind::Landed || d.note().branch.is_some() || d.note().pr.is_some())
+        if (d.note().kind.ends_task() || d.note().branch.is_some() || d.note().pr.is_some())
             && !self.cfg.controller().is_ok_and(|s| d.note().sender == s)
             && d.note().sender.as_str() != self.cfg.github.coord_seat
         {
-            tracing::warn!(target: "hgl_ai_bridge", %seq, "PR-scoped note from an unexpected seat; terminated");
+            tracing::warn!(target: "hgl_ai_bridge", %seq, "task-ending or PR-scoped note from an unexpected seat; terminated");
             let _ = d.term().await;
             return;
         }

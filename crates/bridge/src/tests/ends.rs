@@ -350,3 +350,44 @@ async fn landing_resumes_a_removal_with_its_record_set_aside() {
     assert!(!dir.exists());
     stop(tx, j).await;
 }
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_controller_or_coordinator_can_end_a_task() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 630, "[claude] Assign: demo#630"),
+    );
+    eventually("assigned", || h.bus.events(a) == [Ev::Ack]).await;
+    let dir = h.work().join("w1/demo-630");
+    for kind in [Kind::Closed, Kind::Landed] {
+        let mut forged = note(kind, "w1", 630, "[w2] task ended");
+        forged.sender = seat("w2");
+        let n = h.bus.push("w1", forged);
+        eventually("foreign end terminated", || h.bus.events(n) == [Ev::Term]).await;
+        assert!(dir.exists());
+        assert_eq!(h.bus.ended("w1", "demo", 630), None);
+    }
+    let n = h.bus.push(
+        "w1",
+        note(Kind::Closed, "w1", 630, "[claude] Closed: demo#630"),
+    );
+    eventually("controller end acked", || h.bus.events(n) == [Ev::Ack]).await;
+    assert!(!dir.exists());
+    assert_eq!(h.bus.ended("w1", "demo", 630), Some(n));
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 631, "[claude] Assign: demo#631"),
+    );
+    eventually("second assignment", || h.bus.events(a) == [Ev::Ack]).await;
+    let mut closed = note(Kind::Closed, "w1", 631, "[coord] Closed: demo#631");
+    closed.sender = seat("coord");
+    let n = h.bus.push("w1", closed);
+    eventually("coordinator end acked", || h.bus.events(n) == [Ev::Ack]).await;
+    assert!(!h.work().join("w1/demo-631").exists());
+    assert_eq!(h.bus.ended("w1", "demo", 631), Some(n));
+    stop(tx, j).await;
+}
