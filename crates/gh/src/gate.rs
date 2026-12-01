@@ -1644,6 +1644,13 @@ const RECEIPT_WINDOW: usize = 1000;
 /// The review receipts for `repo` #`pr` among the controller's notes on the hub (HGL_NOTES
 /// keeps 14 days): `receipt` notes whose body holds PROTO-19 JSON for this pull request.
 pub async fn receipts(bus: &Bus, s: &Settings, repo: &str, pr: u64) -> Result<Vec<SeenReceipt>> {
+    let mut out = all_receipts(bus, s).await?;
+    out.retain(|r| r.receipt.repo == repo && r.receipt.pr == pr);
+    Ok(out)
+}
+
+/// The review receipts of every pull request, as [`receipts`] reads them.
+pub(crate) async fn all_receipts(bus: &Bus, s: &Settings) -> Result<Vec<SeenReceipt>> {
     let hosts = bus.hosts().await?;
     let mut out = Vec::new();
     let mut from = 1;
@@ -1662,8 +1669,6 @@ pub async fn receipts(bus: &Bus, s: &Settings, repo: &str, pr: u64) -> Result<Ve
             let receipt =
                 state::bound_receipt(&s.owner, &sn.note, sn.note.recipient == s.controller);
             if let Some(r) = receipt
-                && r.repo == repo
-                && r.pr == pr
                 && state::reviewer_family_matches(&hosts, &r) != Some(false)
             {
                 let seen = SeenReceipt {

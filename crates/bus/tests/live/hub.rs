@@ -77,7 +77,7 @@ async fn provision_is_idempotent_and_corrects_settings(layout: Layout) {
         (
             1,
             jetstream::stream::StorageType::File,
-            Duration::from_secs(30 * 60)
+            Duration::from_secs(5 * 60)
         )
     );
     let ended = kv("HGL_ENDED").await;

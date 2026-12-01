@@ -96,6 +96,9 @@ fn read_in(
                 .is_ok_and(|p| !p.as_os_str().is_empty())
     }) {
         step.to_string()
+    } else if crate::exec::fetch::is_fetch_log(step) {
+        // The dependency fetch's logs, which its error names (hgl-ai#611).
+        step.to_string()
     } else {
         return Err("file is not named by the build summary".into());
     };
@@ -340,6 +343,51 @@ mod tests {
         assert!(read(dir.path(), &s, Some("artifacts/other/report"), None).is_err());
         s.steps[0].name = "nested/step".into();
         assert!(read(dir.path(), &s, Some("nested/step"), None).is_err());
+    }
+
+    /// hgl-ai#611: a build the fetch stopped has no step; its error names the fetch log.
+    #[test]
+    fn the_fetch_logs_are_readable_and_nothing_beside_them() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "fetch-npm-0.log",
+            "fetch-npm-0-offline.log",
+            "fetch-cargo.log",
+            "fetch-prepare.log",
+            "fetch-npm-0.log.bak",
+            "fetch-other.log",
+            "secret",
+        ] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let s = summary();
+        for name in [
+            "fetch-npm-0.log",
+            "fetch-npm-0-offline.log",
+            "fetch-cargo.log",
+            "fetch-prepare.log",
+        ] {
+            assert_eq!(
+                read(dir.path(), &s, Some(name), None).unwrap(),
+                name.as_bytes()
+            );
+        }
+        for name in [
+            "fetch-npm-0.log.bak",
+            "fetch-other.log",
+            "secret",
+            "../fetch-cargo.log",
+            "x/fetch-cargo.log",
+        ] {
+            assert!(read(dir.path(), &s, Some(name), None).is_err(), "{name}");
+        }
+        std::fs::remove_file(dir.path().join("fetch-cargo.log")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("secret"),
+            dir.path().join("fetch-cargo.log"),
+        )
+        .unwrap();
+        assert!(read(dir.path(), &s, Some("fetch-cargo.log"), None).is_err());
     }
 
     #[test]

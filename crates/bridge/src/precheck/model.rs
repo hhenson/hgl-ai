@@ -76,10 +76,12 @@ pub async fn run(
     let mut events = Events::default();
     let mut parser = Parser::new(model.runtime);
     let result = {
+        let masker = proc::Masker::default();
         let process = proc::run_agent(
             model.runtime,
             &credentials,
             &spec,
+            &masker,
             proc::AgentLaunch::Host,
             limits,
             stopped,

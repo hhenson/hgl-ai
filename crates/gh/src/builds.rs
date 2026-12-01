@@ -107,6 +107,14 @@ impl Want<'_> {
     fn train_slot(&self) -> String {
         format!("{}{}", train_build_prefix(self.repo, self.pr), self.name)
     }
+    /// The dispatch intent all gates of this head, `main`, recipe and platform share.
+    fn pair(&self, platform: impl std::fmt::Display) -> String {
+        let of = format!(
+            "{} {} {} r{} {platform}",
+            self.repo, self.head, self.main, self.recipe
+        );
+        format!("gate.build.{}", hex::encode(&Sha256::digest(of)[..16]))
+    }
     fn matches(&self, a: &Asked) -> bool {
         a.head == self.head && a.main == self.main && a.recipe == self.recipe
     }
@@ -268,6 +276,165 @@ async fn read(bus: &Bus, key: &str, w: &Want<'_>) -> Result<(String, Option<Verd
     Ok((raw, v))
 }
 
+/// A verdict as the console shows it: `pass`, `fail`, `queued`, `building`, `not run` or
+/// `missing`, with the builder and job where known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Observed {
+    pub state: &'static str,
+    pub builder: Option<String>,
+    pub job: Option<String>,
+}
+
+impl Observed {
+    pub(crate) fn missing() -> Observed {
+        Observed {
+            state: "missing",
+            builder: None,
+            job: None,
+        }
+    }
+}
+
+/// Where the verdict `name` of exactly `head` on `main` under `recipe` stands. Reads only:
+/// asks for no build and changes nothing.
+pub(crate) async fn observe(
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    name: &str,
+    head: &str,
+    main: &str,
+    recipe: u64,
+) -> Result<Observed> {
+    let Some(platform) = verdict_platform(name) else {
+        return Ok(Observed::missing());
+    };
+    let w = Want {
+        repo,
+        pr,
+        name,
+        head,
+        main,
+        recipe,
+    };
+    // The dispatch intent as `resolve` takes it: of this pair, and not aged out.
+    let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
+    let dispatch = bus.state_get(&w.pair(platform)).await?.and_then(|e| {
+        serde_json::from_str::<Dispatch>(&e.value)
+            .ok()
+            .filter(|d| w.matches(&d.asked) && (d.exhausted || e.created > cutoff))
+    });
+    // Another pull request's request for the same pair: its key holds the verdict.
+    let origin = Want {
+        pr: dispatch.as_ref().and_then(|d| d.pr).unwrap_or(pr),
+        name: dispatch
+            .as_ref()
+            .and_then(|d| d.name.as_deref())
+            .unwrap_or(name),
+        ..w
+    };
+    let value = read(bus, &origin.key(), &origin)
+        .await?
+        .1
+        .filter(|v| v.is_for(head, main));
+    let own = if origin.pr != pr || origin.name != name {
+        read(bus, &w.key(), &w)
+            .await?
+            .1
+            .filter(|v| v.is_for(head, main) && v.judged())
+    } else {
+        None
+    };
+    let judged_of = |v: &VerdictValue| Observed {
+        state: if v.word == VerdictWord::Pass {
+            "pass"
+        } else {
+            "fail"
+        },
+        builder: v.builder.clone(),
+        job: v.id.clone(),
+    };
+    if let Some(v) = own.iter().chain(&value).find(|v| v.judged()) {
+        return Ok(judged_of(v));
+    }
+    // A value of an earlier attempt says nothing of the one asked for now.
+    let ours = value.filter(|v| {
+        dispatch
+            .as_ref()
+            .is_none_or(|d| v.id.as_deref() == Some(&d.asked.id))
+    });
+    let asked = dispatch
+        .as_ref()
+        .map(|d| (d.asked.id.clone(), d.asked.builder.clone()))
+        .or_else(|| {
+            let v = ours.as_ref()?;
+            Some((v.id.clone()?, v.builder.clone()?))
+        });
+    let of = |state: &'static str, asked: Option<(String, String)>| {
+        let (job, builder) = asked.unzip();
+        Observed {
+            state,
+            builder,
+            job,
+        }
+    };
+    if dispatch.as_ref().is_some_and(|d| d.exhausted) {
+        return Ok(of("not run", asked));
+    }
+    let refused = ours.as_ref().filter(|v| v.word == VerdictWord::NotRun);
+    let Some((id, label)) = asked.clone() else {
+        return Ok(of(refused.map_or("missing", |_| "not run"), None));
+    };
+    let run = store::run_get(bus, &id)
+        .await
+        .map_err(store_err)?
+        .filter(|s| {
+            s.repo == repo
+                && s.head.as_deref() == Some(head)
+                && s.base.as_deref() == Some(main)
+                && s.host == label
+        });
+    let status = run.as_ref().map(|r| r.status);
+    if refused.is_some() || matches!(status, Some(BuildStatus::NotRun | BuildStatus::Stopped)) {
+        let reason = run
+            .as_ref()
+            .and_then(|r| r.not_run_reason())
+            .or_else(|| refused.and_then(|v| v.reason.clone()));
+        // These the gate asks again.
+        return Ok(match reason.as_deref() {
+            Some(store::CARGO_CACHE_MISS | store::ABANDONED | store::CANCELLED) => {
+                Observed::missing()
+            }
+            _ => of("not run", asked),
+        });
+    }
+    if ours.as_ref().is_some_and(|v| v.expired(&utc_now_stamp())) {
+        return Ok(Observed::missing());
+    }
+    if status.is_some_and(|s| s.is_final()) {
+        // A final verdict is published before the summary. Re-read across the race.
+        let again = read(bus, &origin.key(), &origin).await?.1;
+        return Ok(again
+            .filter(|v| v.is_for(head, main) && v.judged())
+            .map_or_else(Observed::missing, |v| judged_of(&v)));
+    }
+    let builders = live_builders(bus).await?;
+    let queued = status == Some(BuildStatus::Queued);
+    if !alive(&builders, &label) || (queued && !taking(&builders, &label)) {
+        return Ok(Observed::missing());
+    }
+    let running = status == Some(BuildStatus::Running)
+        || ours.is_some_and(|v| v.word == VerdictWord::Running);
+    Ok(of(
+        if running && !queued {
+            "building"
+        } else {
+            "queued"
+        },
+        asked,
+    ))
+}
+
 /// `pass` or `fail` for the pair: the gate's answer.
 fn judged(raw: &str, v: &Option<VerdictValue>, w: &Want<'_>) -> Option<VerdictState> {
     let v = v.as_ref().filter(|v| v.is_for(w.head, w.main))?;
@@ -344,12 +511,7 @@ pub(crate) async fn verdict_state_with(
                 "{name} is not a builder platform"
             ))));
         };
-        let pair = format!(
-            "gate.build.{}",
-            hex::encode(
-                &Sha256::digest(format!("{repo} {head} {main} r{} {platform}", w.recipe))[..16]
-            )
-        );
+        let pair = w.pair(platform);
         match Box::pin(resolve(
             bus,
             requests,
@@ -438,6 +600,20 @@ async fn pending_legacy(
     Ok(None)
 }
 
+/// The builders heard from lately. JetStream expires each record two minutes after its
+/// last heartbeat; stale timestamps are rejected on hubs retaining records for longer.
+async fn live_builders(bus: &Bus) -> Result<Vec<BuilderRecord>> {
+    let cutoff = hgl_ai_proto::utc_stamp(
+        chrono::Utc::now() - chrono::Duration::seconds(hgl_ai_bus::HOSTS_TTL.as_secs() as i64),
+    );
+    Ok(bus
+        .builders()
+        .await?
+        .into_iter()
+        .filter(|b| b.updated_at >= cutoff)
+        .collect())
+}
+
 async fn resolve(
     bus: &Bus,
     requests: Requests<'_>,
@@ -469,17 +645,7 @@ async fn resolve(
             dispatch = Some(d);
         }
     }
-    // JetStream expires each builder record two minutes after its last heartbeat.
-    // Also reject stale timestamps on hubs retaining records for longer.
-    let cutoff = hgl_ai_proto::utc_stamp(
-        chrono::Utc::now() - chrono::Duration::seconds(hgl_ai_bus::HOSTS_TTL.as_secs() as i64),
-    );
-    let builders: Vec<_> = bus
-        .builders()
-        .await?
-        .into_iter()
-        .filter(|b| b.updated_at >= cutoff)
-        .collect();
+    let builders = live_builders(bus).await?;
     if value.is_none() && dispatch.is_none() && entry.is_none() {
         dispatch = pending_legacy(bus, w, &builders).await?;
     }

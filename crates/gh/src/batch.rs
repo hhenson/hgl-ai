@@ -541,7 +541,7 @@ fn eligible_families(trees: &[TreeRecord], repo: &str, members: &[Member]) -> Re
         }
         authors.extend(families);
     }
-    let eligible: Vec<_> = Family::ALL
+    let eligible: Vec<_> = Family::BUILTIN
         .iter()
         .copied()
         .filter(|f| !authors.contains(f))
