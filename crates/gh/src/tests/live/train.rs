@@ -585,6 +585,7 @@ async fn train_build_request_recovers_each_interrupted_dispatch() {
         let outcome = verdict_state_with(
             Some(bus),
             Requests::Train(Some((&controller_builds(), &lock))),
+            None,
             "demo",
             7,
             r.name,
@@ -682,6 +683,7 @@ async fn train_build_request_recovers_each_interrupted_dispatch() {
         verdict_state_with(
             Some(&other),
             Requests::Train(None),
+            None,
             "demo",
             7,
             r.name,

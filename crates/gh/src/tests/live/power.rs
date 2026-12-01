@@ -487,7 +487,7 @@ async fn moved_gate_build_fences_pending_writes_and_follows_two_hops() {
     let base = "b".repeat(40);
     let (_, recipe) = builds::recipe_put(&b, GATE_RECIPE, None).await.unwrap();
     let gate = async |requests| {
-        verdict_state_with(Some(&b), requests, "demo", 7, "macos", HEAD, &base)
+        verdict_state_with(Some(&b), requests, None, "demo", 7, "macos", HEAD, &base)
             .await
             .unwrap()
     };

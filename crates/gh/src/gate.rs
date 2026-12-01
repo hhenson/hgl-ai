@@ -1801,10 +1801,19 @@ async fn fill<G: Gh>(
                 }
             }
             let mut out = Vec::new();
+            let trees =
+                crate::builds::LandingTrees::new(s.clone_url_for(repo), gh.git_read_token());
             for name in &rules.verdicts {
                 // Keep the two-bucket verdict read off the merge train's call stack.
                 let st = Box::pin(crate::builds::verdict_state_with(
-                    bus, requests, repo, n, name, &head, base,
+                    bus,
+                    requests,
+                    Some(&trees),
+                    repo,
+                    n,
+                    name,
+                    &head,
+                    base,
                 ))
                 .await?;
                 out.push((name.clone(), st));
