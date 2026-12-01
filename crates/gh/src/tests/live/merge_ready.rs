@@ -361,8 +361,18 @@ async fn merge_only_ready_routes_to_prior_reviewer_without_queueing_the_bot() {
         .on("reviewThreads", &threads.to_string());
     let github = tier_reads(github, &settings, &head, &main, "src/changed.rs", &[]);
     let (first, second) = tokio::join!(
-        crate::routing::round(&github, &settings, &bus, &current_infos),
-        crate::routing::round(&github, &settings, &restarted, &current_infos)
+        Box::pin(crate::routing::round(
+            &github,
+            &settings,
+            &bus,
+            &current_infos
+        )),
+        Box::pin(crate::routing::round(
+            &github,
+            &settings,
+            &restarted,
+            &current_infos
+        ))
     );
     first.unwrap();
     second.unwrap();

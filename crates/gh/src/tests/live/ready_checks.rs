@@ -446,6 +446,10 @@ async fn parked_merge_only_ready_routes_instead_of_waiting_forever() {
             !observation["delivered"].is_null(),
             "trusted mirror: {trusted_mirror}"
         );
+        assert_eq!(
+            observation["expected"]["kind"],
+            json!(if trusted_mirror { "review" } else { "ready" })
+        );
         f.run(&gh, &()).await.unwrap();
         assert_eq!(f.outputs(seq).await, outputs);
     }
@@ -476,6 +480,55 @@ async fn parked_ready_without_a_supported_route_is_escalated() {
     );
     f.run(&gh, &()).await.unwrap();
     assert_eq!(f.outputs(seq).await, outputs);
+}
+
+#[tokio::test]
+async fn parked_third_substantive_round_escalates_before_precheck_sendback() {
+    let Some(mut f) = Flow::new(&[("PC-10", "judgement", "active")]).await else {
+        return;
+    };
+    let seq = f.ready("unit tests").await;
+    f.run(&f.gh(FakeGh::default()), &Pending).await.unwrap();
+    assert!(f.outputs(seq).await.is_empty());
+
+    for head in ["b".repeat(40), "c".repeat(40)] {
+        let mut review = Note::new(
+            f.settings.controller.clone(),
+            Seat::new("r1").unwrap(),
+            Kind::Review,
+            "Review",
+        );
+        review.repo = Some("alpha".into());
+        review.issue = 7;
+        review.head = Some(head.clone());
+        f.bus.send(&review).await.unwrap();
+        let mut receipt = Note::new(
+            Seat::new("r1").unwrap(),
+            f.settings.controller.clone(),
+            Kind::Receipt,
+            json!({
+                "repo": "alpha", "pr": 7, "head": head, "main": "a".repeat(40),
+                "reviewer": "r1", "family": "claude", "model": "test", "verdict": "clean",
+                "evidence": "reviewed", "limitations": "test"
+            })
+            .to_string(),
+        );
+        receipt.repo = Some("alpha".into());
+        receipt.issue = 7;
+        receipt.head = Some(head);
+        f.bus.send(&receipt).await.unwrap();
+    }
+
+    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
+    f.run(&gh, &Judge::default()).await.unwrap();
+    let outputs = f.outputs(seq).await;
+    assert!(outputs.iter().all(|note| note.kind != Kind::Sendback));
+    assert!(outputs.iter().any(|note| {
+        note.kind == Kind::Ready
+            && note.recipient == f.settings.controller
+            && note.body.contains("repeat review escalation; round 3")
+    }));
+    assert!(gh.inputs.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

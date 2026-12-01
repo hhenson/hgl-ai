@@ -587,10 +587,10 @@ impl<G: Gh> Job<'_, G> {
             let escalated = escalation
                 .as_ref()
                 .is_some_and(|h| n == &forward_ready(&s.controller, item, Some(h)));
-            if escalation.is_some() && !observed {
-                ledger::complete_handoff(bus, lease, &s.full(repo), pr, seq, &sent).await?;
-            }
             if ours || forwarded || observed || escalated {
+                if escalated && !observed {
+                    ledger::complete_handoff(bus, lease, &s.full(repo), pr, seq, &sent).await?;
+                }
                 if let Some(h) = &escalation {
                     *digest = ready_forward_line(n, Some(h));
                 }
@@ -772,6 +772,14 @@ impl<G: Gh> Job<'_, G> {
             return Ok(false);
         }
         let facts = Facts::load(bus, s, infos).await?;
+        let action = facts.plan(gh, &item.note).await?;
+        if let Action::Forward {
+            ready: Some(route), ..
+        } = &action
+            && matches!(route.reason, ReadyReason::ReviewedTwice)
+        {
+            return self.finish_handoff(route.clone(), digest).await;
+        }
         if !state.findings.is_empty() && book.rounds.len() < 2 {
             observation.sendback = true;
             observation.sent = state.findings.keys().cloned().collect();
@@ -789,7 +797,6 @@ impl<G: Gh> Job<'_, G> {
             self.save(&book, &mut revision).await?;
             return self.sendback(&path, &mut book, &mut revision).await;
         }
-        let action = facts.plan(gh, &item.note).await?;
         if matches!(action, Action::AlreadyRouted) {
             return Ok(true);
         }
@@ -826,10 +833,7 @@ impl<G: Gh> Job<'_, G> {
             *digest = line;
             return Ok(true);
         }
-        if let Action::MergeReview {
-            pr: planned, to, ..
-        } = &action
-        {
+        if let Action::MergeReview { pr: planned, .. } = &action {
             if *planned != pr {
                 return self
                     .finish_handoff(handoff(ReadyReason::NoAutomaticRoute), digest)
@@ -838,26 +842,32 @@ impl<G: Gh> Job<'_, G> {
             let mut details = String::new();
             details.push_str(judgement_note.unwrap_or_default());
             state.append_review_details(&mut details);
-            observation.expect(Kind::Review, &s.coord_seat, to, pr);
-            ledger::save(bus, lease, &s.full(repo), &observation).await?;
             book.pending_route = Some(Routed {
                 seq,
                 state: state.after_review(previous),
             });
-            self.save(&book, &mut revision).await?;
             if !self.still_current(&path, &request).await? {
                 return Ok(false);
             }
             let pending = Pending::new(item, action);
-            let (line, sent) =
-                execute_merge_review(gh, s, bus, lease, item, &pending, &details, infos).await?;
-            if let Some(sent) = sent {
-                if sent.note.kind == Kind::Ready {
-                    ledger::complete_handoff(bus, lease, &s.full(repo), pr, seq, &sent).await?;
-                } else {
-                    ledger::complete(bus, lease, &s.full(repo), pr, seq, &sent).await?;
-                }
-            }
+            let (line, _) = execute_merge_review(
+                gh,
+                s,
+                bus,
+                lease,
+                item,
+                &pending,
+                &details,
+                infos,
+                |note, line| async move {
+                    observation.expect_note(&note);
+                    ledger::save(bus, lease, &s.full(repo), &observation).await?;
+                    self.save(&book, &mut revision).await?;
+                    self.publish_observed(note).await?;
+                    Ok((line, None))
+                },
+            )
+            .await?;
             *digest = line;
             return Ok(true);
         }
@@ -1081,8 +1091,6 @@ impl<G: Gh> Job<'_, G> {
     }
 
     async fn deliver_observed(&self, note: Note) -> Result<()> {
-        let seq = self.item.seq;
-        let id = routed_id(seq);
         let rule = match note.kind {
             Kind::Sendback => "precheck-sendback",
             Kind::Review => "ready-review",
@@ -1096,6 +1104,12 @@ impl<G: Gh> Job<'_, G> {
             )
             .await?;
         }
+        self.publish_observed(note).await
+    }
+
+    async fn publish_observed(&self, note: Note) -> Result<()> {
+        let seq = self.item.seq;
+        let id = routed_id(seq);
         self.lease.confirm("routing").await?;
         let ack = self.bus.send_routed(self.item, &note, &id).await?;
         let sent = if ack.duplicate {
