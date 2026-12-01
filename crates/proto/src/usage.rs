@@ -160,6 +160,32 @@ impl QuotaRefusal {
     }
 }
 
+/// Token usage reported by one provider-backed turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename = "provider_turn")]
+pub struct ProviderTurnUsage {
+    pub runtime: Runtime,
+    pub account: String,
+    pub host: String,
+    pub seat: Seat,
+    pub provider: String,
+    pub family: Family,
+    pub model: String,
+    pub at: String,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+impl ProviderTurnUsage {
+    pub fn subject(&self) -> String {
+        usage_subject(self.runtime, &self.account)
+    }
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        check_account(&self.account)?;
+        self.provider.parse::<Family>()?;
+        crate::check_stamp(&self.at)
+    }
+}
+
 /// `HGL_USAGE/label.<account>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageLabel {

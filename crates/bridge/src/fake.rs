@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use hgl_ai_bus::{BusError, Result};
 use hgl_ai_proto::{
-    HostRecord, Kind, Note, QuotaRefusal, Seat, TaskKey, TreeRecord, UsageRecord, ended_key,
+    HostRecord, Kind, Note, ProviderTurnUsage, QuotaRefusal, Seat, TaskKey, TreeRecord,
+    UsageRecord, ended_key,
 };
 use hgl_ai_tree::Registry;
 use tokio::sync::Notify;
@@ -37,6 +38,7 @@ struct Inner {
     notify: Notify,
     sent: Mutex<Vec<Note>>,
     quota_refusals: Mutex<Vec<QuotaRefusal>>,
+    provider_turns: Mutex<Vec<ProviderTurnUsage>>,
     usage: Mutex<Vec<UsageRecord>>,
     state: Mutex<HashMap<String, String>>,
     precheck_rules: Mutex<Option<(String, u64)>>,
@@ -176,6 +178,10 @@ impl FakeBus {
 
     pub fn sent(&self) -> Vec<Note> {
         g(&self.0.sent).clone()
+    }
+
+    pub fn provider_turns(&self) -> Vec<ProviderTurnUsage> {
+        g(&self.0.provider_turns).clone()
     }
 
     pub fn quota_refusals(&self) -> Vec<QuotaRefusal> {
@@ -435,6 +441,10 @@ impl BusApi for FakeBus {
     }
     async fn usage_put(&self, rec: UsageRecord) -> Result<()> {
         g(&self.0.usage).push(rec);
+        Ok(())
+    }
+    async fn provider_turn(&self, event: &ProviderTurnUsage, _turn_id: &str) -> Result<()> {
+        g(&self.0.provider_turns).push(event.clone());
         Ok(())
     }
     async fn quota_refusal(&self, event: &QuotaRefusal, _: &str) -> Result<()> {

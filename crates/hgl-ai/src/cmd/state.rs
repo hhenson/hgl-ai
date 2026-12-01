@@ -262,6 +262,7 @@ mod tests {
         let h = HostRecord {
             host: "build-1".into(),
             seats: vec![SeatRecord {
+                provider: None,
                 seat: Seat::new("w3").unwrap(),
                 role: Role::Implementor,
                 runtime: Runtime::Codex,

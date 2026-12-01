@@ -55,6 +55,8 @@ impl Screen<'_> {
                 &path,
                 None,
                 true,
+                None,
+                None,
             ) {
                 Ok(sandbox) => sandbox,
                 Err(e) => {
@@ -65,7 +67,7 @@ impl Screen<'_> {
             let spec = command(bin, &model, prompt, &path, &marker, sandbox.as_ref());
             let outcome = proc::run_agent(
                 model.runtime,
-                &self.bridge.opts.usage_sources.credentials.screen(),
+                proc::Auth::Native(&self.bridge.opts.usage_sources.credentials.screen()),
                 &spec,
                 &proc::Masker::default(),
                 proc::AgentLaunch::Screen(sandbox.as_ref()),

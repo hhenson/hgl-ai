@@ -51,6 +51,7 @@ async fn precheck_worker_reuses_a_durable_result_after_restart() {
     cfg.precheck.bindings.insert(
         binding.clone(),
         Binding {
+            provider: None,
             runtime: Runtime::Codex,
             family: None,
             tier: Some(Tier::Fast),

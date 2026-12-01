@@ -632,6 +632,19 @@ impl Launch {
         self.grant(&real, false)
     }
 
+    /// Deny access to a provider's credential file even if a broader root is granted.
+    pub fn deny_file(&mut self, path: &Path) -> io::Result<()> {
+        let real = path.canonicalize()?;
+        for path in [path, real.as_path()] {
+            let key = format!("DENY{}", self.params.len());
+            self.params.push((key.clone(), path.as_os_str().to_owned()));
+            self.profile.push_str(&format!(
+                "(deny file-read* file-write* (literal (param \"{key}\")))\n"
+            ));
+        }
+        Ok(())
+    }
+
     pub fn set_env(&mut self, key: &str, val: impl AsRef<OsStr>) {
         self.env.push((key.into(), val.as_ref().to_owned()));
     }

@@ -90,6 +90,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         ]
         .into_iter()
         .map(|(reviewer, family)| SeatRecord {
+            provider: None,
             seat: reviewer.clone(),
             role: Role::Reviewer,
             runtime: Runtime::Agy,
@@ -566,6 +567,7 @@ async fn routing_replans_unsent_reviews_on_recovery() {
     b.host_put(&HostRecord {
         host: "test".into(),
         seats: vec![SeatRecord {
+            provider: None,
             seat: reviewer.clone(),
             role: Role::Reviewer,
             runtime: Runtime::Agy,

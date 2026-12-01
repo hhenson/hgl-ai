@@ -17,6 +17,7 @@ fn kimi_harness() -> H {
     )
     .unwrap();
     h.cfg.seats[0].binding = Binding {
+        provider: None,
         runtime: Runtime::Kimi,
         family: None,
         tier: Some(Tier::Frontier),

@@ -5,7 +5,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use hgl_ai_bus::Result;
-use hgl_ai_proto::{HostRecord, Note, QuotaRefusal, Seat, TaskKey, UsageRecord};
+use hgl_ai_proto::{HostRecord, Note, ProviderTurnUsage, QuotaRefusal, Seat, TaskKey, UsageRecord};
 use hgl_ai_tree::Registry;
 
 pub trait BusApi: Registry + Send + Sync + 'static {
@@ -31,6 +31,11 @@ pub trait BusApi: Registry + Send + Sync + 'static {
     fn quota_refusal(
         &self,
         event: &QuotaRefusal,
+        turn_id: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn provider_turn(
+        &self,
+        event: &ProviderTurnUsage,
         turn_id: &str,
     ) -> impl Future<Output = Result<()>> + Send;
     /// How long a lease lives without a refresh (`HGL_LOCKS`' `max_age`).
@@ -141,6 +146,9 @@ impl BusApi for hgl_ai_bus::Bus {
     }
     async fn quota_refusal(&self, event: &QuotaRefusal, turn_id: &str) -> Result<()> {
         self.usage_quota_refusal(event, turn_id).await.map(drop)
+    }
+    async fn provider_turn(&self, event: &ProviderTurnUsage, turn_id: &str) -> Result<()> {
+        self.usage_provider_turn(event, turn_id).await.map(drop)
     }
     async fn lease_max_age(&self) -> Result<Duration> {
         hgl_ai_bus::Bus::locks_max_age(self).await

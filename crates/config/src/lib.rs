@@ -11,6 +11,7 @@ pub mod builder;
 pub mod console;
 pub mod github;
 mod owner;
+pub mod provider;
 pub mod slack;
 pub use builder::{Builder, Remote};
 pub use console::{
@@ -66,6 +67,8 @@ pub struct Config {
     pub precheck: Precheck,
     #[serde(default = "default_models")]
     pub models: BTreeMap<Family, TierModels>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider: BTreeMap<String, Provider>,
     #[serde(default, rename = "seat")]
     pub seats: Vec<SeatConfig>,
     /// Tool-free controller screen, served by `bridge run --seat screen`.
@@ -498,11 +501,22 @@ pub fn default_models() -> BTreeMap<Family, TierModels> {
     ])
 }
 
+/// Named model provider used by a seat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Provider {
+    pub runtime: Runtime,
+    pub family: Family,
+    pub env_file: String,
+}
+
 /// A runtime and model choice: either a pinned `model` or a `family` + `tier`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
     pub runtime: Runtime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<Family>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -550,6 +564,7 @@ pub struct Screen {
 fn screen_bindings() -> Vec<Binding> {
     vec![
         Binding {
+            provider: None,
             runtime: Runtime::Codex,
             family: None,
             tier: None,
@@ -557,6 +572,7 @@ fn screen_bindings() -> Vec<Binding> {
             effort: Some("low".into()),
         },
         Binding {
+            provider: None,
             runtime: Runtime::Claude,
             family: None,
             tier: Some(Tier::Fast),
@@ -621,6 +637,7 @@ impl Default for Server {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
     pub runtime: Runtime,
+    pub provider: Option<String>,
     pub family: Family,
     pub model: String,
     pub effort: Option<String>,
@@ -758,6 +775,7 @@ impl Config {
             github: Github::default(),
             precheck: Precheck::default(),
             models: default_models(),
+            provider: BTreeMap::new(),
             seats: Vec::new(),
             screen: None,
             server: None,
@@ -873,9 +891,23 @@ impl Config {
                     "precheck.bindings: {name} is a reserved name or a configured seat"
                 )));
             }
+            if binding.provider.is_some() {
+                return Err(ConfigError::Invalid(
+                    "providers are only supported for seats".into(),
+                ));
+            }
             self.resolve(binding).map_err(ConfigError::Invalid)?;
         }
         for name in &self.precheck.models {
+            if self
+                .seats
+                .iter()
+                .any(|s| &s.name == name && s.binding.provider.is_some())
+            {
+                return Err(ConfigError::Invalid(
+                    "provider seats cannot be used for precheck".into(),
+                ));
+            }
             if !(seen.contains(name) || self.precheck.bindings.contains_key(name))
                 || !precheck.insert(name)
             {
@@ -912,6 +944,11 @@ impl Config {
                 ));
             }
             for binding in &screen.bindings {
+                if binding.provider.is_some() {
+                    return Err(ConfigError::Invalid(
+                        "providers are only supported for seats".into(),
+                    ));
+                }
                 self.resolve(binding).map_err(ConfigError::Invalid)?;
             }
         }
@@ -948,7 +985,27 @@ impl Config {
 
     /// Resolve a binding to one model (docs/design.md §3).
     pub fn resolve(&self, b: &Binding) -> std::result::Result<Resolved, String> {
-        let (family, model) = match (&b.model, b.family, b.tier) {
+        let provider = match &b.provider {
+            Some(name) => {
+                if name.parse::<Family>().is_err() {
+                    return Err("invalid provider name".into());
+                }
+                let p = self
+                    .provider
+                    .get(name)
+                    .ok_or_else(|| "unknown provider".to_string())?;
+                if p.runtime != Runtime::Claude || b.runtime != p.runtime {
+                    return Err("provider requires its configured Claude runtime".into());
+                }
+                if b.family.is_some_and(|f| f != p.family) {
+                    return Err("binding family differs from provider".into());
+                }
+                Some(p)
+            }
+            None => None,
+        };
+        let requested_family = provider.map(|p| p.family).or(b.family);
+        let (family, model) = match (&b.model, requested_family, b.tier) {
             (Some(m), f, None) => (
                 f.or_else(|| self.family_of(m))
                     .unwrap_or(native_family(b.runtime)),
@@ -965,7 +1022,7 @@ impl Config {
             (Some(_), _, Some(_)) => return Err("give `model` or `tier`, not both".into()),
             (None, _, None) => return Err("give `model` or `tier`".into()),
         };
-        if !runtime_supports(b.runtime, family) {
+        if provider.is_none() && !runtime_supports(b.runtime, family) {
             return Err(format!("runtime {} cannot run a {family} model", b.runtime));
         }
         if b.runtime == Runtime::Kimi && b.effort.as_deref().is_some_and(|e| !EFFORTS.contains(&e))
@@ -974,6 +1031,7 @@ impl Config {
         }
         Ok(Resolved {
             runtime: b.runtime,
+            provider: b.provider.clone(),
             family,
             model,
             effort: b.effort.clone(),
@@ -1143,6 +1201,36 @@ model = "claude-opus-5-5-high"
 "#;
 
     #[test]
+    fn provider_binding_uses_profile_family() {
+        let cfg: Config = toml::from_str(
+            r#"
+host = "test"
+[provider.deepseek]
+runtime = "claude"
+family = "deepseek"
+env_file = "~/provider.env"
+[[seat]]
+name = "w1"
+role = "implementor"
+runtime = "claude"
+provider = "deepseek"
+model = "deepseek-flash[1m]"
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let binding = &cfg.seats[0].binding;
+        let resolved = cfg.resolve(binding).unwrap();
+        assert_eq!(resolved.family.as_str(), "deepseek");
+        assert_eq!(resolved.provider.as_deref(), Some("deepseek"));
+        let mut mismatched = binding.clone();
+        mismatched.family = Some(Family::Claude);
+        assert!(cfg.resolve(&mismatched).is_err());
+        mismatched.provider = Some("unknown".into());
+        assert!(cfg.resolve(&mismatched).is_err());
+    }
+
+    #[test]
     fn parse_and_resolve() {
         let c: Config = toml::from_str(SAMPLE).unwrap();
         c.validate().unwrap();
@@ -1167,6 +1255,7 @@ model = "claude-opus-5-5-high"
     fn rejects_bad_bindings() {
         let mut c = Config::new("h");
         let b = |runtime, family, tier: Option<Tier>, model: Option<&str>| Binding {
+            provider: None,
             runtime,
             family,
             tier,

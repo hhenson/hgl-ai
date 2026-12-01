@@ -148,6 +148,7 @@ mod tests {
 
     fn resolved(runtime: Runtime, model: &str, effort: Option<&str>) -> Resolved {
         Resolved {
+            provider: None,
             runtime,
             family: Family::Claude,
             model: model.into(),

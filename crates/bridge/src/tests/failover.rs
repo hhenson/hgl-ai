@@ -19,6 +19,7 @@ async fn quota_refusal_naks_fails_over_and_tells_the_controller() {
     h.bus.put_host(hgl_ai_proto::HostRecord {
         host: "build-2".into(),
         seats: vec![hgl_ai_proto::SeatRecord {
+            provider: None,
             seat: seat("r9"),
             role: Role::Reviewer,
             runtime: Runtime::Codex,
@@ -386,6 +387,7 @@ async fn a_failover_that_breaks_role_9_is_not_taken() {
     h.bus.put_host(hgl_ai_proto::HostRecord {
         host: "build-2".into(),
         seats: vec![hgl_ai_proto::SeatRecord {
+            provider: None,
             seat: seat("r9"),
             role: Role::Reviewer,
             runtime: Runtime::Claude,
@@ -546,6 +548,7 @@ async fn same_family_fallback_after_refusal_still_checks_reviewers() {
     h.bus.put_host(hgl_ai_proto::HostRecord {
         host: "build-2".into(),
         seats: vec![hgl_ai_proto::SeatRecord {
+            provider: None,
             seat: seat("r9"),
             role: Role::Reviewer,
             runtime: Runtime::Codex,
@@ -596,6 +599,7 @@ async fn recorded_authors_are_checked_for_failover() {
         host: "build-2".into(),
         seats: vec![
             hgl_ai_proto::SeatRecord {
+                provider: None,
                 seat: seat("r8"),
                 role: Role::Reviewer,
                 runtime: Runtime::Codex,
@@ -605,6 +609,7 @@ async fn recorded_authors_are_checked_for_failover() {
                 turn: None,
             },
             hgl_ai_proto::SeatRecord {
+                provider: None,
                 seat: seat("r9"),
                 role: Role::Reviewer,
                 runtime: Runtime::Claude,

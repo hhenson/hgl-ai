@@ -6,6 +6,7 @@ use hgl_ai_config::Config;
 use hgl_ai_proto::Runtime;
 use hgl_ai_seatbelt::{Launch, Mode, Network, Role, service_home};
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn seat(
     cfg: &Config,
     opts: &crate::Options,
@@ -13,17 +14,22 @@ pub(crate) fn seat(
     work: &Path,
     clone: Option<&PathBuf>,
     screen: bool,
+    provider_state: Option<&Path>,
+    provider_file: Option<&Path>,
 ) -> io::Result<Option<Launch>> {
     if !hgl_ai_seatbelt::needs_profile(opts.require_seatbelt)? {
         return Ok(None);
     }
-    let mut run = profile(cfg, opts, runtime, work, clone, screen)?;
+    let mut run = profile(cfg, opts, runtime, work, clone, screen, provider_state)?;
     let bin = opts
         .bins
         .get(&runtime)
         .map(PathBuf::as_path)
         .unwrap_or_else(|| Path::new(runtime.as_str()));
     run.grant_program(bin)?;
+    if let Some(path) = provider_file {
+        run.deny_file(path)?;
+    }
     Ok(Some(run))
 }
 
@@ -34,6 +40,7 @@ fn profile(
     work: &Path,
     clone: Option<&PathBuf>,
     screen: bool,
+    provider_state: Option<&Path>,
 ) -> io::Result<Launch> {
     #[cfg(test)]
     if let Some(root) = &opts.scripted_cli_root {
@@ -46,11 +53,13 @@ fn profile(
         Runtime::Agy => ("", ".gemini"),
         Runtime::Kimi => ("KIMI_CODE_HOME", hgl_ai_config::KIMI_HOME),
     };
-    let state = (runtime != Runtime::Agy)
-        .then(|| std::env::var_os(key))
-        .flatten()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(default));
+    let state = provider_state.map(Path::to_path_buf).unwrap_or_else(|| {
+        (runtime != Runtime::Agy)
+            .then(|| std::env::var_os(key))
+            .flatten()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(default))
+    });
     std::fs::create_dir_all(&state)?;
     let port = cfg
         .hub

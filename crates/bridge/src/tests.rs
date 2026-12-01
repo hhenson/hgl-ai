@@ -89,6 +89,7 @@ fn harness() -> H {
     cfg.paths.data_dir = root.join("data").display().to_string();
     cfg.github.clone_url = format!("{}/{{repo}}.git", root.display());
     let b = |runtime, family, tier, effort: Option<&str>| Binding {
+        provider: None,
         runtime,
         family,
         tier: Some(tier),
@@ -525,3 +526,6 @@ mod trees;
 mod turns;
 
 mod priority;
+
+#[cfg(feature = "integration-tests")]
+mod provider;

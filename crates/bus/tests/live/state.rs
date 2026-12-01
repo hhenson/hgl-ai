@@ -48,6 +48,7 @@ async fn hosts_and_trees_round_trip(layout: Layout) {
     let host = HostRecord {
         host: "build-1".into(),
         seats: vec![SeatRecord {
+            provider: None,
             seat: seat("w3"),
             role: Role::Implementor,
             runtime: Runtime::Codex,
@@ -295,6 +296,7 @@ async fn bridge_host_names_the_serving_host(layout: Layout) {
     let host = HostRecord {
         host: "build-1".into(),
         seats: vec![SeatRecord {
+            provider: None,
             seat: seat("w3"),
             role: Role::Implementor,
             runtime: Runtime::Codex,
