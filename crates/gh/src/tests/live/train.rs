@@ -3518,6 +3518,12 @@ async fn non_front_docs_merge_carries_before_car_ahead_lands() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     register_pr_author(&b, "hgl-ai").await;
+    crate::authors::record(&b, "hgl-ai", 980, [980], [Family::Gpt])
+        .await
+        .unwrap();
+    crate::authors::record(&b, "hgl-ai", 7, [980], [Family::Gpt])
+        .await
+        .unwrap();
     let source = tempfile::tempdir().unwrap();
     let path = source.path();
     git(path, &["init", "--quiet", "--template=", "-b", "main"]);
@@ -4792,6 +4798,7 @@ async fn author_merge_keeps_position_only_after_new_ready() {
         branch: "car".into(),
         base: "main".into(),
         note: Some(NoteState::Ready),
+        ready_families: Vec::new(),
         ready_at: None,
         ready_cleared: None,
         carried_ready_at: None,

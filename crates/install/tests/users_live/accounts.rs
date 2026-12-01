@@ -50,6 +50,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "rule.>" => ("rule.seed", "other"),
                             "log.>" => ("log.seed", "other"),
                             "decisions.log" => ("decisions.log", "seed.a"),
+                            "authors.>" => ("authors.seed", "seed.a"),
                             _ => ("links.a.b", "d.a.b.c"),
                         };
                         let value = if keys == "decisions.log" {
@@ -58,6 +59,9 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "seed"
                         };
                         assert_eq!(get(key).await.as_deref(), Some(value), "{what}");
+                        if keys == "authors.>" {
+                            continue;
+                        }
                         if bucket != hgl_ai_proto::KV_PRECHECK || role == Role::PrecheckRules {
                             assert_eq!(get(private).await, None, "{what}");
                         }

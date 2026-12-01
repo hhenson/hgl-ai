@@ -202,6 +202,9 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             if role != Role::Builder {
                 deny.push(verdicts);
             }
+            if role != Role::Coord {
+                deny.push(format!("$KV.{KV_STATE}.authors.>"));
+            }
             deny.extend(
                 [
                     "$JS.API.STREAM.CREATE.>",

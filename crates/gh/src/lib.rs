@@ -21,6 +21,7 @@
 //! | [`tap`] | `gh tap release`, `gh tap formula`: the Homebrew tap |
 //! | [`verdict`] | `gh approve`, `gh sendback`: the controller's verdict on an exact head |
 
+pub(crate) mod authors;
 pub mod backlog;
 pub mod batch;
 pub mod bot;
@@ -224,6 +225,7 @@ impl Settings {
     pub fn from_config(cfg: &Config) -> Result<Settings> {
         let g = &cfg.github;
         g.validate_repo_names().map_err(invalid)?;
+        hgl_ai_config::github::validate_gates(&g.gate, &g.spec_repos).map_err(invalid)?;
         let dur = |what: &str, s: &str| {
             parse_duration(s).ok_or_else(|| invalid(format!("{what}: duration {s:?}")))
         };
@@ -338,12 +340,11 @@ impl Settings {
     }
 
     /// Whether the coordinator lands `repo`'s pull requests (`[github.gate.<repo>]
-    /// coordinator_lands`). Specification repositories, including `github.spec_repos`,
-    /// are excluded from this coordinator path.
+    /// coordinator_lands`).
     pub fn coordinator_lands(&self, repo: &str) -> bool {
-        let repo = &self.repo_name(repo);
-        !hgl_ai_config::github::owner_merged(repo, &self.spec_repos)
-            && self.gates.get(repo).is_some_and(|g| g.coordinator_lands)
+        self.gates
+            .get(&self.repo_name(repo))
+            .is_some_and(|g| g.coordinator_lands)
     }
 
     pub(crate) fn auto_land_block_labels(&self, repo: &str) -> Vec<String> {
@@ -430,8 +431,7 @@ pub(crate) mod testutil {
         s
     }
 
-    /// `s` with `coordinator_lands` set to `on` for `repos`, bypassing the configuration's
-    /// check, as a hand-edited `[github.gate.<repo>]` would.
+    /// `s` with `coordinator_lands` set to `on` for `repos`.
     pub fn with_coordinator_lands(mut s: Settings, repos: &[&str], on: bool) -> Settings {
         for r in repos {
             s.gates.entry(r.to_string()).or_default().coordinator_lands = on;
@@ -484,16 +484,36 @@ mod tests {
     #[test]
     fn train_requires_explicit_repo_opt_in() {
         let mut s = testutil::settings();
-        s.spec_repos.push("another-spec".into());
-        for repo in ["hgl_spec", "hgl_core", "another-spec"] {
-            assert!(!s.train_allowed(repo));
-            s.gates.entry(repo.into()).or_default().train = true;
-            s.repos.retain(|r| r != repo);
-            assert!(!s.train_allowed(repo));
-            s.repos.push(repo.into());
-            assert!(s.train_allowed(repo));
-            assert!(!s.coordinator_lands(repo));
-        }
+        let repo = "another-repo";
+        s.repos.push(repo.into());
+        assert!(!s.train_allowed(repo));
+        s.gates.entry(repo.into()).or_default().train = true;
+        assert!(s.train_allowed(repo));
+        s.repos.retain(|r| r != repo);
+        assert!(!s.train_allowed(repo));
+    }
+
+    #[test]
+    fn a_configured_spec_repo_with_owner_bar_can_opt_into_automation() {
+        let repo = "another-spec";
+        let mut cfg = Config::new("test");
+        cfg.github.repos.push(repo.into());
+        cfg.github.spec_repos.push(repo.into());
+        cfg.github.gate.insert(
+            repo.into(),
+            RepoGate {
+                coordinator_lands: true,
+                train: true,
+                ..RepoGate::default()
+            },
+        );
+        assert!(cfg.validate().is_err());
+        assert!(Settings::from_config(&cfg).is_err());
+        cfg.github.gate.get_mut(repo).unwrap().owner_bar = true;
+        cfg.validate().unwrap();
+        let s = Settings::from_config(&cfg).unwrap();
+        assert!(s.coordinator_lands("Another-Spec"));
+        assert!(s.train_allowed(repo));
     }
 
     #[test]

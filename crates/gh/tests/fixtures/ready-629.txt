@@ -1,0 +1,3 @@
+[kimi] Ready: hgl-ai#629 at 1cecd489f02886a2f66ce185bc5c1630d8d66c2f
+
+Family kimi, model kimi-code/k3.1-pro.
