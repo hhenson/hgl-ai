@@ -474,8 +474,10 @@ versioned path the profile denies, and node exits when it cannot read it), and
 `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS`, Homebrew's CA bundle where present,
 else
 `/private/etc/ssl/cert.pem`. Cargo also gets `CARGO_HOME`, the canonical rustup
-home the profile grants as `RUSTUP_HOME`, and, where `cargo` is a rustup proxy
-(it resolves beside `rustup`), `RUSTUP_TOOLCHAIN`: the default toolchain the
+home resolved once at planning, which every fetch launch grants as that path
+and names as `RUSTUP_HOME`, and, where `cargo` is a rustup proxy (it runs the
+same executable as `rustup`, through links or Homebrew's wrapper scripts; a
+standalone Cargo beside `rustup` is not one), `RUSTUP_TOOLCHAIN`: the default toolchain the
 builder resolves with `rustup show active-toolchain`, outside the profile, from
 the fetch cache's root. Inside the profile the proxy cannot read a fallback
 settings file under `/opt/homebrew/etc` (Homebrew's wrapper names one), so it
@@ -498,13 +500,18 @@ writable, account preferences and `/opt/homebrew/var` unreadable,
 It then runs the real fetchers, with the fetch's environment, in a run
 directory of their own: `cat` of the CA bundle; the rustup resolution,
 `cargo --version`, `rustc --version` and `cargo fetch --offline` on a
-one-package fixture; `node` using crypto and holding the CA bundle,
-`npm --version` and
+one-package fixture; `node` using crypto and holding the CA bundle (its
+extra certificates where node lists them, else the bundle parsed; never
+skipped), `npm --version` and
 `npm ci --offline` on a one-package fixture. `node --version` alone loads no
 OpenSSL configuration. A failing canary stops the builder, named; a tool not on
 its PATH is skipped with a warning. `doctor` repeats the check as
 `Seatbelt fetch`, on the loaded job's PATH, with a permitted connection on 443,
-`cargo search` and `npm ping` as well; a skipped tool is a warning. The
+`cargo search` and `npm ping` as well; a skipped tool is a warning. If the job
+shows no PATH, doctor passes an empty one and the tools are unverifiable (a
+warning). The whole probe has one deadline (180 s), each canary its own limit
+within it (60 s for a registry request); doctor waits for it, and a failure or
+timeout names the canary. The
 builder-step check, composed with the steps' grants, adds that
 a step reads `cargo/` but cannot read `runs/`.
 

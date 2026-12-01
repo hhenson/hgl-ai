@@ -2,6 +2,7 @@
 //! only fixed observations. Never forward keychain or launchd output.
 use super::*;
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 pub const OBSERVATIONS: &[&str] = &[
     "sandbox",
@@ -287,6 +288,7 @@ pub(crate) fn canary_verdict(success: bool, head: &[u8]) -> io::Result<()> {
 /// file to hard-link. The observer must write its positive marker, and every denial
 /// must hold.
 fn run_fetch(console_uid: u32, network: bool, path: Option<&OsStr>) -> io::Result<Vec<String>> {
+    let deadline = Instant::now() + FETCH_DEADLINE;
     let home = service_home()?;
     let layout = crate::fetch_layout(&home)?;
     let run_dir = crate::new_run_dir(&layout)?;
@@ -326,7 +328,14 @@ fn run_fetch(console_uid: u32, network: bool, path: Option<&OsStr>) -> io::Resul
             })?;
         fs::remove_file(&alias)?;
         let exe = std::env::current_exe()?.canonicalize()?;
-        let mut launch = crate::fetch_launch(&home, checkout.path(), &layout, &run_dir)?;
+        let rustup_home = crate::fetch_env::rustup_home(&home);
+        let mut launch = crate::fetch_launch(
+            &home,
+            checkout.path(),
+            &layout,
+            &run_dir,
+            rustup_home.as_deref(),
+        )?;
         // Readable inside, as a toolchain file is: the canary then tests the link alone.
         launch.grant(&link_source, false)?;
         let mut observer = launch.command(&exe)?;
@@ -343,20 +352,27 @@ fn run_fetch(console_uid: u32, network: bool, path: Option<&OsStr>) -> io::Resul
             .arg(&layout.npm_globalconfig)
             .arg(&link_source)
             .arg(if network { "index.crates.io" } else { "-" });
-        let output = observer
-            .current_dir(&run_dir)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
+        let limit = check_limit(deadline, Instant::now(), REGISTRY_LIMIT)
+            .ok_or_else(|| failed("observer", Outcome::TimedOut))?;
+        let output = bounded_output(
+            observer
+                .current_dir(&run_dir)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null()),
+            limit,
+        );
         launch.keep_scratch();
-        let output = output?;
-        verify(&output.stdout, Role::Fetch, network)?;
-        if !output.status.success() {
+        let (outcome, stdout) = output?;
+        if outcome == Outcome::TimedOut {
+            return Err(failed("observer", outcome));
+        }
+        verify(&stdout, Role::Fetch, network)?;
+        if outcome != Outcome::Passed {
             return Err(io::Error::other("Seatbelt observer did not finish"));
         }
         // The positive marker, read through the run directory's handle.
         if read_marker(&run_dir)?.as_deref() != Some(MARKER) {
-            return Err(io::Error::other("Seatbelt probe failed: marker"));
+            return Err(failed("marker", Outcome::Failed));
         }
         Ok(())
     })();
@@ -367,7 +383,7 @@ fn run_fetch(console_uid: u32, network: bool, path: Option<&OsStr>) -> io::Resul
         .map(OsStr::to_owned)
         .or_else(|| std::env::var_os("PATH"))
         .unwrap_or_default();
-    tool_canaries(&home, &layout, network, &path)
+    tool_canaries(&home, &layout, network, &path, deadline)
 }
 
 /// The start of a skipped tool canary's line; doctor and the builder report each.
@@ -383,23 +399,52 @@ const CARGO_TOML: &str =
     "[package]\nname = \"fetch-canary\"\nversion = \"0.0.0\"\nedition = \"2021\"\n";
 const CARGO_LOCK: &str =
     "version = 4\n\n[[package]]\nname = \"fetch-canary\"\nversion = \"0.0.0\"\n";
-/// node loads OpenSSL, its configuration included, and uses it; and loaded the CA
-/// bundle `NODE_EXTRA_CA_CERTS` names (node only warns when it cannot: hgl-ai#611).
-const NODE_CRYPTO: &str = "const t=require('tls');require('crypto').createHash('sha256').update('x').digest('hex');if(typeof t.getCACertificates==='function'&&t.getCACertificates('extra').length===0)process.exit(3)";
+/// node loads OpenSSL, its configuration included, and uses it.
+const NODE_CRYPTO: &str = "require('crypto').createHash('sha256').update('x').digest('hex')";
+
+/// The fetch probe's whole run, the observer and every tool canary (hgl-ai#617): doctor
+/// waits this long and [`PROBE_SETUP`] more for it. A canary has its own limit too,
+/// [`CHECK_LIMIT`] or [`REGISTRY_LIMIT`], cut to what remains of this.
+pub const FETCH_DEADLINE: Duration = Duration::from_secs(180);
+/// What the fetch probe spends outside its deadline: the account's setup and cleanup.
+pub const PROBE_SETUP: Duration = Duration::from_secs(20);
+/// A local canary's limit.
+const CHECK_LIMIT: Duration = Duration::from_secs(30);
+/// A registry request's limit (doctor), and the observer's, which connects on 443.
+const REGISTRY_LIMIT: Duration = Duration::from_secs(60);
+
+/// The time a canary may take: its own `limit`, cut to what remains before `deadline`;
+/// none when nothing remains.
+fn check_limit(deadline: Instant, now: Instant, limit: Duration) -> Option<Duration> {
+    Some(deadline.checked_duration_since(now)?.min(limit)).filter(|d| !d.is_zero())
+}
+
+/// The error naming a failed canary, which doctor reports by name.
+fn failed(name: &str, outcome: Outcome) -> io::Error {
+    match outcome {
+        Outcome::TimedOut => io::Error::other(format!("{FAILED} {name} timed out")),
+        _ => io::Error::other(format!("{FAILED} {name}")),
+    }
+}
+
+/// The start of a failed canary's error; the canary's name follows.
+pub const FAILED: &str = "Seatbelt probe failed:";
 
 /// The real fetchers under the production composition ([`crate::fetch_launch`]) and
 /// environment ([`crate::fetch_env`]), in a fresh run directory with its own Cargo home
 /// and npm cache (the shared ones are not touched) (hgl-ai#611). Cargo: the rustup
 /// resolution, `cargo --version`, `rustc --version`, and `cargo fetch --offline` on a
-/// fixture. npm: `node` using crypto, `npm --version`, and `npm ci --offline` on a
-/// fixture. The CA bundle children get is read. With `network` (doctor), a registry
-/// request on 443 for each. A tool not on `PATH` is skipped, and the returned lines
-/// say so; a failure names the canary. `path` is the fetch's `PATH`.
+/// fixture. npm: `node` using crypto and the CA bundle, `npm --version`, and
+/// `npm ci --offline` on a fixture. The CA bundle children get is read. With `network`
+/// (doctor), a registry request on 443 for each. A tool not on `PATH` is skipped, and
+/// the returned lines say so; a failure names the canary. `path` is the fetch's `PATH`.
+/// Every canary ends by `deadline`.
 fn tool_canaries(
     home: &Path,
     layout: &crate::FetchLayout,
     network: bool,
     path: &OsStr,
+    deadline: Instant,
 ) -> io::Result<Vec<String>> {
     use crate::fetch_env;
     let tool = |name: &str| fetch_env::find_on_path(path, name);
@@ -416,13 +461,37 @@ fn tool_canaries(
         fs::write(stage.join("package.json"), NPM_PACKAGE)?;
         fs::write(stage.join("package-lock.json"), NPM_LOCK)?;
         fs::write(stage.join("canary/package.json"), NPM_CANARY)?;
-        let launch = crate::fetch_launch(home, checkout.path(), layout, &run_dir)?;
+        // One rustup home for the grant and Cargo's environment (hgl-ai#617).
+        let cargo = tool("cargo");
+        let rustup_home = fetch_env::rustup_home(home);
+        let rust = match &cargo {
+            Some(cargo) => fetch_env::resolve_rust(home, rustup_home, cargo, path, &layout.root)
+                .map_err(|e| io::Error::other(format!("{FAILED} cargo: {e}")))?,
+            None => fetch_env::Rust {
+                rustup_home,
+                toolchain: None,
+            },
+        };
+        let launch = crate::fetch_launch(
+            home,
+            checkout.path(),
+            layout,
+            &run_dir,
+            rust.rustup_home.as_deref(),
+        )?;
         let checked = (|| {
             let check = |name: &str,
                          program: &Path,
                          cwd: &Path,
                          vars: &[(&str, OsString)],
                          args: &[&OsStr]| {
+                let limit = if name.ends_with("-registry") {
+                    REGISTRY_LIMIT
+                } else {
+                    CHECK_LIMIT
+                };
+                let limit = check_limit(deadline, Instant::now(), limit)
+                    .ok_or_else(|| failed(name, Outcome::TimedOut))?;
                 let mut cmd = fetch_env::command(program, cwd, vars);
                 cmd.args(args);
                 let mut wrapped = launch.wrap(&cmd)?;
@@ -430,11 +499,9 @@ fn tool_canaries(
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
-                let limit = if network { 60 } else { 30 };
-                if bounded_status(&mut wrapped, std::time::Duration::from_secs(limit))? {
-                    Ok(())
-                } else {
-                    Err(io::Error::other(format!("Seatbelt probe failed: {name}")))
+                match bounded_status(&mut wrapped, limit)? {
+                    Outcome::Passed => Ok(()),
+                    outcome => Err(failed(name, outcome)),
                 }
             };
             let os = |s: &'static str| OsStr::new(s);
@@ -449,16 +516,8 @@ fn tool_canaries(
                 &base,
                 &[fetch_env::ca_bundle().as_os_str()],
             )?;
-            match tool("cargo") {
+            match cargo {
                 Some(cargo) => {
-                    let rust = fetch_env::resolve_rust(
-                        home,
-                        fetch_env::rustup_home(home),
-                        &cargo,
-                        path,
-                        &layout.root,
-                    )
-                    .map_err(|e| io::Error::other(format!("Seatbelt probe failed: cargo: {e}")))?;
                     let mut vars = base.clone();
                     vars.extend(fetch_env::cargo(&run_dir.join("cargo-home"), &rust));
                     check("cargo", &cargo, &run_dir, &vars, &[os("--version")])?;
@@ -491,7 +550,9 @@ fn tool_canaries(
                     ));
                     match tool("node") {
                         Some(node) => {
-                            check("node", &node, &run_dir, &vars, &[os("-e"), os(NODE_CRYPTO)])?
+                            check("node", &node, &run_dir, &vars, &[os("-e"), os(NODE_CRYPTO)])?;
+                            let ca = [os("-e"), os(fetch_env::NODE_CA_CHECK)];
+                            check("node-ca-bundle", &node, &run_dir, &vars, &ca)?;
                         }
                         None => skipped.push(format!("{SKIPPED} node not on PATH")),
                     }
@@ -503,7 +564,7 @@ fn tool_canaries(
                     if fs::read_link(stage.join("node_modules/canary"))
                         .map_or(true, |l| l != Path::new("../canary"))
                     {
-                        return Err(io::Error::other("Seatbelt probe failed: npm-ci"));
+                        return Err(failed("npm-ci", Outcome::Failed));
                     }
                     if network {
                         check("npm-registry", &npm, &run_dir, &vars, &[os("ping")])?;
@@ -520,21 +581,53 @@ fn tool_canaries(
     result
 }
 
-/// Wait for `cmd` at most `limit`; a child still running then is killed and fails.
-fn bounded_status(cmd: &mut Command, limit: std::time::Duration) -> io::Result<bool> {
-    let mut child = cmd.spawn()?;
-    let deadline = std::time::Instant::now() + limit;
+/// How a bounded child ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Passed,
+    Failed,
+    TimedOut,
+}
+
+/// Wait for `child` at most `limit`; a child still running then is killed.
+fn wait_bounded(child: &mut std::process::Child, limit: Duration) -> io::Result<Outcome> {
+    let deadline = Instant::now() + limit;
     loop {
         if let Some(status) = child.try_wait()? {
-            return Ok(status.success());
+            return Ok(if status.success() {
+                Outcome::Passed
+            } else {
+                Outcome::Failed
+            });
         }
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Ok(false);
+            return Ok(Outcome::TimedOut);
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Run `cmd` at most `limit`.
+fn bounded_status(cmd: &mut Command, limit: Duration) -> io::Result<Outcome> {
+    wait_bounded(&mut cmd.spawn()?, limit)
+}
+
+/// Run `cmd` at most `limit`, with its stdout (at most 1 MiB).
+fn bounded_output(cmd: &mut Command, limit: Duration) -> io::Result<(Outcome, Vec<u8>)> {
+    use std::io::Read as _;
+    let mut child = cmd.stdout(Stdio::piped()).spawn()?;
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(s) = stdout {
+            let _ = s.take(1 << 20).read_to_end(&mut out);
+        }
+        out
+    });
+    let outcome = wait_bounded(&mut child, limit)?;
+    Ok((outcome, reader.join().unwrap_or_default()))
 }
 
 const MARKER: &[u8] = b"fetch probe ran\n";
@@ -850,4 +943,45 @@ pub fn observe_fetch(c: &FetchCanaries) -> io::Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// hgl-ai#617: a canary has its own limit, cut to what remains of the probe's one
+    /// deadline; past it, none runs. Scripted instants.
+    #[test]
+    fn a_canary_gets_what_remains_of_the_deadline() {
+        let start = Instant::now();
+        let deadline = start + FETCH_DEADLINE;
+        assert_eq!(
+            check_limit(deadline, start, REGISTRY_LIMIT),
+            Some(REGISTRY_LIMIT)
+        );
+        let late = deadline - Duration::from_secs(21);
+        assert_eq!(
+            check_limit(deadline, late, REGISTRY_LIMIT),
+            Some(Duration::from_secs(21))
+        );
+        assert_eq!(check_limit(deadline, deadline, CHECK_LIMIT), None);
+        assert_eq!(
+            check_limit(deadline, deadline + Duration::from_secs(1), CHECK_LIMIT),
+            None
+        );
+        // Both registry checks and every local canary fit, with the observer.
+        assert!(3 * REGISTRY_LIMIT + 2 * CHECK_LIMIT <= FETCH_DEADLINE);
+    }
+
+    #[test]
+    fn a_failed_canary_is_named() {
+        assert_eq!(
+            failed("cargo-registry", Outcome::TimedOut).to_string(),
+            format!("{FAILED} cargo-registry timed out")
+        );
+        assert_eq!(
+            failed("node-ca-bundle", Outcome::Failed).to_string(),
+            format!("{FAILED} node-ca-bundle")
+        );
+    }
 }

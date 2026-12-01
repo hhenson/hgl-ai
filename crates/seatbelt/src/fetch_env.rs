@@ -39,6 +39,16 @@ pub fn base(run: &Path) -> Vec<(&'static str, OsString)> {
     ]
 }
 
+/// `node -e` script: node under [`base`] has the CA bundle `NODE_EXTRA_CA_CERTS` names
+/// (node only warns when it cannot load one: hgl-ai#611). Where node lists its extra
+/// certificates (`tls.getCACertificates`), at least one; elsewhere (hgl-ai#617), the
+/// bundle read as node reads it, holding at least one certificate, each one parsed.
+/// A node with neither API fails: the check never passes unchecked.
+pub const NODE_CA_CHECK: &str = "const t=require('tls'),c=require('crypto');\
+if(typeof t.getCACertificates==='function'){if(t.getCACertificates('extra').length===0)process.exit(3)}\
+else{const e='-----END CERTIFICATE-----',p=require('fs').readFileSync(process.env.NODE_EXTRA_CA_CERTS,'latin1').split(e).map(s=>s.slice(s.indexOf('-----BEGIN CERTIFICATE-----'))).filter(s=>s.startsWith('-----BEGIN'));\
+if(p.length===0)process.exit(3);for(const s of p)new c.X509Certificate(s+e)}";
+
 /// What a fetch child's Cargo runs, resolved once by the supervisor.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rust {
@@ -125,13 +135,55 @@ pub fn rustup_home(home: &Path) -> Option<PathBuf> {
     rustup.canonicalize().ok().filter(|p| p.is_dir())
 }
 
-/// Whether `cargo` is `rustup`'s proxy: both resolve into one directory (rustup's
-/// links, or Homebrew's wrapper scripts beside its `rustup`).
+/// Whether `cargo` is `rustup`'s proxy: both resolve to one executable, through links
+/// (rustup's hard links or symlinks) and wrapper scripts (Homebrew's `exec ".../cargo"`
+/// beside its `rustup`, into `libexec/bin/cargo -> rustup`). A cargo that is its own
+/// executable is not, even beside rustup (hgl-ai#617: a standalone Cargo).
 pub fn is_rustup_proxy(cargo: &Path, rustup: &Path) -> bool {
-    match (cargo.canonicalize(), rustup.canonicalize()) {
-        (Ok(c), Ok(r)) => c.parent().is_some() && c.parent() == r.parent(),
+    match (executable_identity(cargo), executable_identity(rustup)) {
+        (Some(c), Some(r)) => c == r,
         _ => false,
     }
+}
+
+/// The device and inode of what `path` runs: links resolved, then a wrapper script's
+/// one `exec` target followed, four levels at most.
+fn executable_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut path = path.canonicalize().ok()?;
+    for _ in 0..4 {
+        // A regular file only: opening a FIFO would block.
+        let m = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
+        match wrapper_target(&path) {
+            Some(next) => path = next.canonicalize().ok()?,
+            None => return Some((m.dev(), m.ino())),
+        }
+    }
+    None
+}
+
+/// A wrapper script's target: a `#!` text file of at most 4 KiB with one
+/// `exec "ABSOLUTE"`, as Homebrew writes; else none (a binary, or any other script, is
+/// its own executable).
+fn wrapper_target(path: &Path) -> Option<PathBuf> {
+    use std::io::Read as _;
+    let mut head = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(4097)
+        .read_to_end(&mut head)
+        .ok()?;
+    if head.len() > 4096 || !head.starts_with(b"#!") {
+        return None;
+    }
+    let text = std::str::from_utf8(&head).ok()?;
+    let mut targets = text.lines().filter_map(|line| {
+        let (_, rest) = line.split_once("exec \"")?;
+        let (target, _) = rest.split_once('"')?;
+        Some(PathBuf::from(target)).filter(|p| p.is_absolute())
+    });
+    let target = targets.next()?;
+    targets.next().is_none().then_some(target)
 }
 
 /// The toolchain name `rustup show active-toolchain` prints first: a bounded run of
@@ -222,26 +274,72 @@ mod tests {
         assert!(parse_active_toolchain("a".repeat(129).as_bytes()).is_none());
     }
 
-    /// Homebrew: `bin/cargo` and `bin/rustup` link into one Cellar `bin/`; rustup-init:
-    /// both in `~/.cargo/bin`. A cargo elsewhere is not the proxy.
+    /// Homebrew: `bin/cargo` and `bin/rustup` link to Cellar wrapper scripts, which exec
+    /// `libexec/bin/cargo -> rustup` and `libexec/bin/rustup`. rustup-init: `cargo` a
+    /// hard link or symlink to `rustup`. A cargo elsewhere is not the proxy.
     #[test]
-    fn a_rustup_proxy_resolves_beside_rustup() {
+    fn a_rustup_proxy_resolves_to_rustup() {
+        use std::os::unix::fs::symlink;
         let d = tempfile::tempdir().unwrap();
         let cellar = d.path().join("Cellar/rustup/1/bin");
+        let libexec = d.path().join("Cellar/rustup/1/libexec/bin");
         let bin = d.path().join("bin");
         let other = d.path().join("other");
-        for dir in [&cellar, &bin, &other] {
+        let init = d.path().join("cargo-home/bin");
+        for dir in [&cellar, &libexec, &bin, &other, &init] {
             std::fs::create_dir_all(dir).unwrap();
         }
+        std::fs::write(libexec.join("rustup"), b"\x7fELF rustup").unwrap();
+        symlink("rustup", libexec.join("cargo")).unwrap();
         for name in ["cargo", "rustup"] {
-            std::fs::write(cellar.join(name), "#!/bin/sh\n").unwrap();
-            std::os::unix::fs::symlink(cellar.join(name), bin.join(name)).unwrap();
+            let wrapper = format!(
+                "#!/bin/bash\nRUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS=\"/x/settings.toml\" exec \"{}\"  \"$@\"\n",
+                libexec.join(name).display()
+            );
+            std::fs::write(cellar.join(name), wrapper).unwrap();
+            symlink(cellar.join(name), bin.join(name)).unwrap();
         }
         std::fs::write(other.join("cargo"), "").unwrap();
         assert!(is_rustup_proxy(&bin.join("cargo"), &bin.join("rustup")));
         assert!(is_rustup_proxy(&cellar.join("cargo"), &bin.join("rustup")));
         assert!(!is_rustup_proxy(&other.join("cargo"), &bin.join("rustup")));
         assert!(!is_rustup_proxy(&bin.join("absent"), &bin.join("rustup")));
+        // rustup-init's links.
+        std::fs::write(init.join("rustup"), b"\x7fELF rustup").unwrap();
+        std::fs::hard_link(init.join("rustup"), init.join("cargo")).unwrap();
+        symlink("rustup", init.join("rustc")).unwrap();
+        assert!(is_rustup_proxy(&init.join("cargo"), &init.join("rustup")));
+        assert!(is_rustup_proxy(&init.join("rustc"), &init.join("rustup")));
+    }
+
+    /// hgl-ai#617: a standalone Cargo beside rustup is its own executable, as is a
+    /// wrapper that execs one; neither is the proxy.
+    #[test]
+    fn a_standalone_cargo_beside_rustup_is_not_the_proxy() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path();
+        std::fs::write(bin.join("rustup"), b"\x7fELF rustup").unwrap();
+        std::fs::write(bin.join("cargo"), b"\x7fELF cargo 1.98.1").unwrap();
+        assert!(!is_rustup_proxy(&bin.join("cargo"), &bin.join("rustup")));
+        let wrapper = format!(
+            "#!/bin/sh\nexec \"{}\" \"$@\"\n",
+            bin.join("cargo").display()
+        );
+        std::fs::write(bin.join("cargo-wrapper"), wrapper).unwrap();
+        assert!(!is_rustup_proxy(
+            &bin.join("cargo-wrapper"),
+            &bin.join("rustup")
+        ));
+        // A script with two execs is not a wrapper this follows.
+        let two = format!(
+            "#!/bin/sh\nexec \"{0}\"\nexec \"{0}\"\n",
+            bin.join("rustup").display()
+        );
+        std::fs::write(bin.join("cargo-two"), two).unwrap();
+        assert!(!is_rustup_proxy(
+            &bin.join("cargo-two"),
+            &bin.join("rustup")
+        ));
     }
 
     /// hgl-ai#611: no child reads a host OpenSSL configuration, and every child gets a

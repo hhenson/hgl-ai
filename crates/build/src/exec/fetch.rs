@@ -2063,7 +2063,8 @@ mod tests {
             fs::write(path, body).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         };
-        write(&bin.join("cargo"), "#!/bin/sh\n");
+        // rustup-init's proxy: a link to rustup.
+        std::os::unix::fs::symlink("rustup", bin.join("cargo")).unwrap();
         write(&other.join("cargo"), "#!/bin/sh\n");
         let path = std::ffi::OsString::from(bin.as_os_str());
         let home = d.path();
@@ -2097,6 +2098,61 @@ mod tests {
         assert!(err.contains("no default toolchain"), "{err}");
         write(&bin.join("rustup"), &script("x;y (default)\\n", 0));
         assert!(resolve(Some(rustup_home), &bin.join("cargo")).is_err());
+        // hgl-ai#617: a standalone Cargo beside rustup, no rustup home: not the proxy, no
+        // toolchain, and planning goes on (rustup is not run).
+        let standalone = d.path().join("standalone");
+        fs::create_dir_all(&standalone).unwrap();
+        write(&standalone.join("rustup"), &script("", 1));
+        write(&standalone.join("cargo"), "#!/bin/sh\necho cargo 1.98.1\n");
+        let _ = fs::remove_file(&seen);
+        let path = std::ffi::OsString::from(standalone.as_os_str());
+        let rust = fetch_env::resolve_rust(home, None, &standalone.join("cargo"), &path, &neutral)
+            .unwrap();
+        assert_eq!(rust, fetch_env::Rust::default());
+        assert!(!seen.exists(), "rustup ran for a standalone cargo");
+    }
+
+    /// hgl-ai#617: node's CA-bundle check passes a bundle of certificates and fails an
+    /// empty or a junk one, where node lists its extra certificates and where it
+    /// cannot (the API removed). Real node.
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn the_node_ca_check_never_passes_unchecked() {
+        let node = crate::exec::local::find_on_path("node").expect("node on PATH");
+        let bundle = [
+            "/etc/ssl/cert.pem",
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+        ]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+        .expect("a system CA bundle");
+        let d = tempfile::tempdir().unwrap();
+        let empty = d.path().join("empty.pem");
+        fs::write(&empty, "").unwrap();
+        let junk = d.path().join("junk.pem");
+        fs::write(
+            &junk,
+            "-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        for api in ["", "require('tls').getCACertificates=undefined;"] {
+            let script = format!("{api}{}", fetch_env::NODE_CA_CHECK);
+            for (file, ok) in [
+                (bundle, true),
+                (empty.as_path(), false),
+                (junk.as_path(), false),
+            ] {
+                let status = Command::new(&node)
+                    .args(["-e", &script])
+                    .env("NODE_EXTRA_CA_CERTS", file)
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .unwrap();
+                assert_eq!(status.success(), ok, "{api:?} {}", file.display());
+            }
+        }
     }
 
     #[cfg(feature = "integration-tests")]
@@ -2451,8 +2507,15 @@ mod tests {
                 ],
             );
             cmd.args(["install", "--no-audit", "--no-fund"]);
-            let launch =
-                hgl_ai_seatbelt::fetch_launch(&home, checkout.path(), &layout, &run_dir).unwrap();
+            let rustup_home = fetch_env::rustup_home(&home);
+            let launch = hgl_ai_seatbelt::fetch_launch(
+                &home,
+                checkout.path(),
+                &layout,
+                &run_dir,
+                rustup_home.as_deref(),
+            )
+            .unwrap();
             let mut wrapped = launch.command(cmd.get_program()).unwrap();
             wrapped.args(cmd.get_args()).current_dir(&root);
             let out = wrapped.output().unwrap();
