@@ -4,6 +4,27 @@
 use super::*;
 use hgl_ai_tree::clean::Pull;
 
+/// One daily report of a bridge serving `seats`, run directly and awaited; its body. The
+/// report a bridge runs at its start can come before its seats are served, judging none
+/// of their trees (the hosted runner's timeout, controller seq 8500): tests do not race it.
+async fn report_serving(h: &H, seats: &[&str]) -> String {
+    let bridge = h.bridge(&h.cfg, h.bus.clone());
+    for s in h
+        .cfg
+        .seats
+        .iter()
+        .filter(|s| seats.contains(&s.name.as_str()))
+    {
+        let rt = Arc::new(crate::SeatRt::new(s.clone(), Arc::default()));
+        crate::lock(&bridge.served).insert(s.name.clone(), rt);
+    }
+    let before = h.bus.sent_containing("work_root uses").len();
+    bridge.report(None).await;
+    let sent = h.bus.sent_containing("work_root uses");
+    assert_eq!(sent.len(), before + 1, "one report");
+    sent[before].body.clone()
+}
+
 /// Commit and push work in the tree at `dir`, and have GitHub hold it in pull request `pr`,
 /// merged at that head. Returns the head.
 fn pushed_and_merged(h: &H, dir: &std::path::Path, pr: u64) -> String {
@@ -57,16 +78,8 @@ async fn the_report_removes_merged_clean_trees_and_lists_the_kept() {
     pushed_and_merged(&h, &clean, 12);
     pushed_and_merged(&h, &dirty, 13);
     std::fs::write(dirty.join("src/notes.txt"), "a draft").unwrap();
-    // The next bridge serving w1 runs its daily report at start.
-    let (tx, j) = h.start(&["w1"]);
-    eventually("the report", || {
-        !h.bus
-            .sent_containing("Removed, merged and clean")
-            .is_empty()
-    })
-    .await;
-    stop(tx, j).await;
-    let r = &h.bus.sent_containing("Removed, merged and clean")[0].body;
+    let report = report_serving(&h, &["w1"]).await;
+    let r = &report;
     assert!(r.contains("- build-1.w1.demo-60 ("), "{r}");
     assert!(
         r.contains("Kept:\n- build-1.w1.demo-61: untracked notes.txt"),
@@ -97,12 +110,8 @@ async fn a_held_turn_lock_keeps_the_tree_unjudged() {
     let held = FileLock::try_exclusive(&dir.join(crate::lock::TURN_LOCK))
         .unwrap()
         .unwrap();
-    let (tx, j) = h.start(&["w1"]);
-    eventually("the report", || {
-        !h.bus.sent_containing("work_root uses").is_empty()
-    })
-    .await;
-    stop(tx, j).await;
+    let report = report_serving(&h, &["w1"]).await;
+    assert!(!report.contains("Removed"), "{report}");
     drop(held);
     assert!(dir.join("src/work.txt").exists(), "not judged while held");
 }
@@ -129,14 +138,11 @@ async fn a_newer_record_at_the_key_survives_the_removal() {
     newer.seq = Some(newer.seq.unwrap_or(0) + 1000);
     newer.created_at = "2099-01-01T00:00:00Z".into();
     h.bus.tree_put(&newer).await.unwrap();
-    let (tx, j) = h.start(&["w1"]);
-    eventually("the report", || {
-        !h.bus
-            .sent_containing("Removed, merged and clean")
-            .is_empty()
-    })
-    .await;
-    stop(tx, j).await;
+    let report = report_serving(&h, &["w1"]).await;
+    assert!(
+        report.contains("Removed, merged and clean:\n- build-1.w1.demo-64 ("),
+        "{report}"
+    );
     assert!(!dir.exists(), "removed");
     assert_eq!(
         h.bus.trees().get(key),
@@ -160,14 +166,11 @@ async fn an_unreadable_hold_runs_no_removal() {
     let dir = h.work().join("w1/demo-65");
     pushed_and_merged(&h, &dir, 16);
     h.bus.set_state_down(true);
-    let (tx, j) = h.start(&["w1"]);
-    eventually("the report", || {
-        !h.bus
-            .sent_containing("the hold could not be read")
-            .is_empty()
-    })
-    .await;
-    stop(tx, j).await;
+    let report = report_serving(&h, &["w1"]).await;
+    assert!(
+        report.contains("Clean removal: not run; the hold could not be read."),
+        "{report}"
+    );
     assert!(dir.join("src/work.txt").exists(), "not removed");
 }
 
@@ -214,10 +217,8 @@ async fn a_stopped_removal_keeps_its_registration_until_the_checkout_goes() {
             }
         }
     }
-    let (tx, j) = h.start(&["w1"]);
-    eventually("the report", || !h.bus.sent_containing("Kept:").is_empty()).await;
-    stop(tx, j).await;
-    let r = &h.bus.sent_containing("Kept:")[0].body;
+    let report = report_serving(&h, &["w1"]).await;
+    let r = &report;
     assert!(
         r.contains("- build-1.w1.demo-66: untracked late.txt"),
         "{r}"
