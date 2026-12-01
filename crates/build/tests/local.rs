@@ -55,6 +55,7 @@ fn concurrent_checkouts_share_a_clone() {
                 let (ex, head, url) = (ex.clone(), head.clone(), bare.display().to_string());
                 std::thread::spawn(move || {
                     let c = Checkout {
+                        train_base: Vec::new(),
                         id: format!("20261127-12000{round}-00000{i}"),
                         repo: "demo".into(),
                         url,
@@ -469,6 +470,7 @@ fn remote_macos_prepare_and_shell_refuse_before_ssh() {
         conn,
     );
     let checkout = Checkout {
+        train_base: Vec::new(),
         id: "fixture".into(),
         repo: "demo".into(),
         url: String::new(),

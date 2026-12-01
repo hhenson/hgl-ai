@@ -688,6 +688,7 @@ pub struct Outcome {
     /// ([`Outcome::approved`]).
     approved: bool,
     pub(crate) waiting_for_verdict: bool,
+    pub(crate) missing_platforms: Vec<hgl_ai_proto::build::Platform>,
 }
 
 pub use crate::landing::LandedMerge;
@@ -749,6 +750,7 @@ impl Outcome {
             landed: None,
             approved: false,
             waiting_for_verdict: false,
+            missing_platforms: Vec::new(),
             failure: GateFailure::Blocked,
         }
     }
@@ -787,6 +789,7 @@ impl Outcome {
             landed: Some(m.clone()),
             approved: false,
             waiting_for_verdict: false,
+            missing_platforms: Vec::new(),
             failure: GateFailure::Blocked,
         }
     }
@@ -825,6 +828,7 @@ impl Outcome {
             landed: None,
             approved: self.approved,
             waiting_for_verdict: false,
+            missing_platforms: Vec::new(),
             failure: GateFailure::Blocked,
         }
     }
@@ -1852,6 +1856,7 @@ async fn fill<G: Gh>(
     need: Need,
     closes: Option<u64>,
     requests: Requests<'_>,
+    position: Option<crate::train::BuildPosition<'_>>,
 ) -> Result<()> {
     let r = s.full(repo);
     let n = f.pr.number;
@@ -1886,14 +1891,19 @@ async fn fill<G: Gh>(
             // what this car contributes to the base its builder would use.
             let base = f.verdict_base.as_deref().unwrap_or(main);
             if f.verdicts.is_none()
-                && Box::pin(skip_local_verdicts(
-                    gh,
-                    &r,
-                    base,
-                    &head,
-                    &rules.verdicts_skip_paths,
-                ))
-                .await?
+                && if let Some(url) = position.and_then(|p| p.projected_url()) {
+                    crate::train::history::skips_paths(url, base, &head, &rules.verdicts_skip_paths)
+                        .await?
+                } else {
+                    Box::pin(skip_local_verdicts(
+                        gh,
+                        &r,
+                        base,
+                        &head,
+                        &rules.verdicts_skip_paths,
+                    ))
+                    .await?
+                }
             {
                 rules.verdicts_skipped = true;
                 rules.verdicts.clear();
@@ -1904,8 +1914,13 @@ async fn fill<G: Gh>(
                 }
             }
             let mut out = Vec::new();
-            let trees =
-                crate::builds::LandingTrees::new(s.clone_url_for(repo), gh.git_read_token());
+            let trees = crate::builds::LandingTrees::new(
+                position
+                    .and_then(|p| p.projected_url())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| s.clone_url_for(repo)),
+                gh.git_read_token(),
+            );
             for name in &rules.verdicts {
                 // Keep the two-bucket verdict read off the merge train's call stack.
                 let st = Box::pin(crate::builds::verdict_state_with(
@@ -2284,6 +2299,7 @@ async fn evaluate_with<G: Gh>(
                     n,
                     opts.closes,
                     requests,
+                    position,
                 );
                 match crate::land::report_wait(read, opts.pinned_main.is_some(), n).await {
                     Err(Error::Held { until, .. }) if matches!(step, Step::NeedApproved(_)) => {
@@ -2312,6 +2328,13 @@ async fn evaluate_with<G: Gh>(
                     f.train_conflict = true;
                     continue;
                 }
+                let prefix_current = match position {
+                    Some(pos) => {
+                        pos.still_current(gh, s, repo, f.main.as_deref().unwrap_or_default())
+                            .await?
+                    }
+                    None => true,
+                };
                 let latest = fetch_pr(gh, s, repo, number).await?;
                 if latest.head != f.pr.head
                     || latest.state != "open"
@@ -2319,6 +2342,7 @@ async fn evaluate_with<G: Gh>(
                     || latest.merged
                     || !latest.head_is_on(&s.full(repo))
                     || latest.base != f.pr.base
+                    || !prefix_current
                     || f.main.as_deref() != Some(main_head(gh, s, repo).await?.as_str())
                 {
                     return Ok(Outcome::new(
@@ -2335,6 +2359,10 @@ async fn evaluate_with<G: Gh>(
                         ));
                     }
                     lock.confirm("train build request").await?;
+                    if let Some(pos) = position {
+                        pos.record_prefix(bus, repo, lock, number, o, &latest.branch)
+                            .await?;
+                    }
                 }
                 fill(
                     gh,
@@ -2346,24 +2374,29 @@ async fn evaluate_with<G: Gh>(
                     Need::Verdicts,
                     opts.closes,
                     Requests::Train(train_builds.take()),
+                    position,
                 )
                 .await?;
             }
             Step::Done(mut o) => {
                 if !act && builds.is_none() && o.waiting_for_verdict {
-                    let missing = f
+                    o.missing_platforms = f
                         .verdicts
                         .iter()
                         .flatten()
                         .filter_map(|(name, state)| {
-                            if !matches!(state, VerdictState::Missing(_)) {
-                                return None;
+                            if matches!(state, VerdictState::Missing(_)) {
+                                hgl_ai_proto::build::verdict_platform(name)
+                            } else {
+                                None
                             }
-                            let platform = hgl_ai_proto::build::verdict_platform(name)?;
-                            Some(format!(
-                                "would request a build of {} on {platform}",
-                                f.pr.head
-                            ))
+                        })
+                        .collect();
+                    let missing = o
+                        .missing_platforms
+                        .iter()
+                        .map(|platform| {
+                            format!("would request a build of {} on {platform}", f.pr.head)
                         })
                         .collect::<Vec<_>>();
                     if !missing.is_empty() {
@@ -3741,6 +3774,7 @@ mod tests {
                     Need::Verdicts,
                     None,
                     Requests::Train(None),
+                    None,
                 )
                 .await
                 .unwrap();

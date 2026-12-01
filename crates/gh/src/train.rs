@@ -1,6 +1,7 @@
 //! Durable state for the landing train. Mutations are serialized by the landing lock
 //! and use the revision read with the state; a stale writer must start over.
 
+pub(crate) mod ahead;
 mod front;
 pub mod history;
 pub(crate) use front::can_land_open;
@@ -520,9 +521,55 @@ pub struct GateAdapter<'a, G> {
 pub(crate) struct BuildPosition<'a> {
     pub base: &'a str,
     url: &'a str,
+    prefix: Option<ahead::Prefix<'a>>,
+    synthetic: bool,
 }
 
-impl BuildPosition<'_> {
+impl<'a> BuildPosition<'a> {
+    pub(crate) fn projected_url(self) -> Option<&'a str> {
+        self.synthetic.then_some(self.url)
+    }
+
+    /// Keep the projected base discoverable if dispatch takes the last slot
+    /// and the process stops before recording the final gate result.
+    pub(crate) async fn record_prefix(
+        self,
+        bus: &Bus,
+        repo: &str,
+        lock: &LandLock,
+        pr: u64,
+        outcome: &crate::gate::Outcome,
+        branch: &str,
+    ) -> Result<()> {
+        if let Some(prefix) = self.prefix {
+            crate::pipeline::record(
+                bus,
+                repo,
+                lock,
+                pr,
+                self.base,
+                outcome,
+                branch,
+                Some(prefix.key()),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn still_current(
+        self,
+        gh: &impl crate::exec::Gh,
+        settings: &crate::Settings,
+        repo: &str,
+        main: &str,
+    ) -> Result<bool> {
+        if let Some(prefix) = self.prefix {
+            return prefix.current(gh, settings, repo, main).await;
+        }
+        Ok(true)
+    }
+
     pub(crate) async fn conflicts<G: crate::exec::Gh>(self, gh: &G, head: &str) -> Result<bool> {
         Ok(matches!(
             history::predict_with_token(self.url, head, self.base, gh.git_read_token()).await?,
@@ -533,6 +580,40 @@ impl BuildPosition<'_> {
 
 impl<G: crate::exec::Gh> GateAdapter<'_, G> {
     async fn evaluate(&self, number: u64, head: &str, base: &str) -> Result<crate::gate::Outcome> {
+        // The separate capacity-limited pass owns follower requests. Admission
+        // can see an unstacked predecessor whose head alone omits earlier cars.
+        let mut request = self.builds;
+        if request.is_some()
+            && read(self.bus, self.repo)
+                .await?
+                .train
+                .cars
+                .first()
+                .is_some_and(|car| car.pr != number)
+        {
+            request = None;
+        }
+        Box::pin(self.evaluate_position(
+            number,
+            head,
+            BuildPosition {
+                base,
+                url: self.url,
+                prefix: None,
+                synthetic: false,
+            },
+            request,
+        ))
+        .await
+    }
+
+    async fn evaluate_position(
+        &self,
+        number: u64,
+        head: &str,
+        position: BuildPosition<'_>,
+        request: Option<(&crate::gate::GateBuilds, &LandLock)>,
+    ) -> Result<crate::gate::Outcome> {
         let pr = crate::gate::fetch_pr(self.gh, self.settings, self.repo, number).await?;
         let branch = pr.branch.clone();
         // Keep the gate's large future off the train driver's worker stack.
@@ -544,19 +625,25 @@ impl<G: crate::exec::Gh> GateAdapter<'_, G> {
             number,
             head,
             pr,
-            BuildPosition {
-                base,
-                url: self.url,
-            },
-            self.builds,
+            position,
+            request,
         ))
         .await?;
         // Only an acting pass holds the lock and keeps what the gate said, for the page.
         if let Some((_, lock)) = self.builds
             && outcome.head() == head
-            && crate::pipeline::record(self.bus, self.repo, lock, number, base, &outcome, &branch)
-                .await
-                .is_err()
+            && crate::pipeline::record(
+                self.bus,
+                self.repo,
+                lock,
+                number,
+                position.base,
+                &outcome,
+                &branch,
+                position.prefix.map(|p| p.key()),
+            )
+            .await
+            .is_err()
         {
             tracing::warn!("keeping the gate result of {}#{number}", self.repo);
         }
@@ -2916,6 +3003,38 @@ async fn excluded_can_reset<G: crate::exec::Gh>(gh: &G, car: &Car, url: &str) ->
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn settle_pending(
+    gh: &impl crate::exec::Gh,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    p: Pending,
+    url: &str,
+    dry_run: bool,
+) -> Result<Pass> {
+    if dry_run && p.op == Operation::Merge {
+        let (action, _, _) = merge_decision(gh, settings, repo, &p, url).await?;
+        return Ok(vec![format!("#{}: would settle {:?}", p.pr, action)].into());
+    }
+    if !dry_run {
+        resume(gh, settings, bus, repo, lock, snapshot, url).await?;
+    }
+    Ok(vec![format!(
+        "#{}: {} pending {:?}",
+        p.pr,
+        if dry_run {
+            "would settle"
+        } else {
+            "settled or waiting for"
+        },
+        p.op
+    )]
+    .into())
+}
+
 /// Advance existing cars from front to back. Returns after a durable action so the
 /// next invocation first reconciles its read-back. It never lands a car.
 #[allow(clippy::too_many_arguments)]
@@ -2935,25 +3054,11 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
     }
-    if let Some(p) = snapshot.train.pending.clone() {
-        if dry_run && p.op == Operation::Merge {
-            let (action, _, _) = merge_decision(gh, settings, repo, &p, url).await?;
-            return Ok(vec![format!("#{}: would settle {:?}", p.pr, action)].into());
-        }
-        if !dry_run {
-            resume(gh, settings, bus, repo, lock, snapshot, url).await?;
-        }
-        return Ok(vec![format!(
-            "#{}: {} pending {:?}",
-            p.pr,
-            if dry_run {
-                "would settle"
-            } else {
-                "settled or waiting for"
-            },
-            p.op
-        )]
-        .into());
+    if let Some(pending) = snapshot.train.pending.clone() {
+        return settle_pending(
+            gh, settings, bus, repo, lock, snapshot, pending, url, dry_run,
+        )
+        .await;
     }
     let mut lines = Vec::new();
     for index in 0..snapshot.train.cars.len() {
@@ -3485,7 +3590,22 @@ pub async fn step<G: crate::exec::Gh>(
     dry_run: bool,
     builds: Option<&crate::gate::GateBuilds>,
 ) -> Result<Pass> {
-    step_pass(gh, settings, bus, repo, url, dry_run, builds, false).await
+    let mut pass = Box::pin(step_pass(
+        gh, settings, bus, repo, url, dry_run, builds, false,
+    ))
+    .await?;
+    if dry_run {
+        let gate = GateAdapter {
+            gh,
+            settings,
+            bus,
+            repo,
+            url,
+            builds: None,
+        };
+        pass.lines.extend(Box::pin(ahead::schedule(&gate)).await?);
+    }
+    Ok(pass)
 }
 
 /// Run the configured coordinator's pass with routing events before merge-only effects.
@@ -3705,7 +3825,7 @@ async fn step_pass<G: crate::exec::Gh>(
             }
             let base = cars.last().map_or(main.as_str(), |(_, head)| head);
             let outcome = gate.evaluate(car.pr, &car.head, base).await?;
-            if outcome.waiting_for_verdict {
+            if index == 0 && outcome.waiting_for_verdict {
                 lines.push(outcome.line.clone());
             }
             let verdict = car_gate(outcome);
@@ -3843,7 +3963,7 @@ async fn step_pass<G: crate::exec::Gh>(
             {
                 continue;
             }
-            if outcome.waiting_for_verdict {
+            if tail.is_none() && outcome.waiting_for_verdict {
                 lines.push(outcome.line);
             }
             lines.push(format!("#{}: would enter train", candidate.number));
@@ -3895,17 +4015,16 @@ async fn step_pass<G: crate::exec::Gh>(
         };
         let mut snapshot = read(bus, repo).await?;
         snapshot.coordinator = coordinator;
-        if snapshot.train.pending.is_some() {
+        if let Some(pending) = snapshot.train.pending.clone() {
             let before = snapshot.train.left.len();
-            let pass = step_existing(
+            let pass = settle_pending(
                 gh,
                 settings,
                 bus,
                 repo,
                 &lock,
                 &mut snapshot,
-                &gate,
-                &[],
+                pending,
                 url,
                 false,
             )
@@ -3999,6 +4118,24 @@ async fn step_pass<G: crate::exec::Gh>(
         Ok(pass)
     }
     .await;
+    if result.is_ok()
+        && let Some(builds) = builds
+    {
+        let gate = GateAdapter {
+            gh,
+            settings,
+            bus,
+            repo,
+            url,
+            builds: Some((builds, &lock)),
+        };
+        if let Err(error) = Box::pin(ahead::schedule(&gate)).await {
+            tracing::warn!(
+                "train build-ahead pass deferred: {}",
+                crate::redacted_gh_error("checking projected builds")(error)
+            );
+        }
+    }
     lock.release().await;
     result
 }
