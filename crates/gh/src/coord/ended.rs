@@ -756,11 +756,19 @@ mod tests {
         let t = task(true);
         let open = issue("OPEN", None);
         let after = pr(12, "MERGED", "2026-11-30T12:00:00Z");
-        let e = end(judge(&t, &answer(open.clone(), 0, &[after.clone()]), FULL));
+        let e = end(judge(
+            &t,
+            &answer(open.clone(), 0, std::slice::from_ref(&after)),
+            FULL,
+        ));
         assert_eq!(e.kind, Kind::Landed);
         // A follow-up's open pull request on the branch keeps the task.
         assert_eq!(
-            judge(&t, &answer(open.clone(), 1, &[after.clone()]), FULL),
+            judge(
+                &t,
+                &answer(open.clone(), 1, std::slice::from_ref(&after)),
+                FULL
+            ),
             Verdict::Keep
         );
         // A tree made after the merge is a follow-up's.
@@ -773,7 +781,11 @@ mod tests {
         let mut busy = t.clone();
         busy.last_note = parse_stamp("20261130T120500Z");
         assert_eq!(
-            judge(&busy, &answer(open.clone(), 0, &[after.clone()]), FULL),
+            judge(
+                &busy,
+                &answer(open.clone(), 0, std::slice::from_ref(&after)),
+                FULL
+            ),
             Verdict::Open
         );
         // Review 6122762587: a fork's merged pull request of the same branch name.
@@ -801,7 +813,11 @@ mod tests {
         let t = task(true);
         let open = issue("OPEN", None);
         let closed = pr(12, "CLOSED", "2026-11-30T12:00:00Z");
-        let e = end(judge(&t, &answer(open.clone(), 0, &[closed.clone()]), FULL));
+        let e = end(judge(
+            &t,
+            &answer(open.clone(), 0, std::slice::from_ref(&closed)),
+            FULL,
+        ));
         assert_eq!((e.kind, e.pr), (Kind::Closed, Some(12)));
         let n = e.note(&settings());
         assert!(
@@ -812,7 +828,11 @@ mod tests {
         assert_eq!(n.base, None);
         // A successor open: kept. Newer work: not ended, open (idle only when quiet).
         assert_eq!(
-            judge(&t, &answer(open.clone(), 1, &[closed.clone()]), FULL),
+            judge(
+                &t,
+                &answer(open.clone(), 1, std::slice::from_ref(&closed)),
+                FULL
+            ),
             Verdict::Keep
         );
         let mut newer = t.clone();
@@ -841,7 +861,7 @@ mod tests {
             r[format!("d{j}")] = json!({"totalCount": 0, "nodes": []});
         }
         assert_eq!(judge(&t, &r, FULL), Verdict::Keep);
-        let (q, _) = query("o", &[t.clone()]);
+        let (q, _) = query("o", std::slice::from_ref(&t));
         assert!(
             !q.contains(&format!("$b0_{MAX_BRANCHES}")),
             "only the limit asked"

@@ -367,7 +367,13 @@ mod tests {
         for p in ["build/debug", "build", "build/CACHEDIR.TAG"] {
             set_age(&t.join(p), OLD);
         }
-        let on = reclaim_builds(r, &[t.clone()], 1000, Reclaim::On, SystemTime::now());
+        let on = reclaim_builds(
+            r,
+            std::slice::from_ref(&t),
+            1000,
+            Reclaim::On,
+            SystemTime::now(),
+        );
         assert_eq!(on[0].outcome, "used in the last day; kept");
         assert!(t.join(BUILD_DIR).exists());
     }
@@ -380,16 +386,16 @@ mod tests {
         let r = d.path();
         let t = tree(r, "w1/demo-1", 2000, OLD);
         let now = SystemTime::now();
-        let dry = reclaim_builds(r, &[t.clone()], 1000, Reclaim::DryRun, now);
+        let dry = reclaim_builds(r, std::slice::from_ref(&t), 1000, Reclaim::DryRun, now);
         assert_eq!(dry[0].outcome, "would be removed (dry run)");
         // Today's turn: its log is new, the build directory untouched.
         std::fs::write(t.join("log/turn-2.out"), "cargo build: Fresh").unwrap();
-        let on = reclaim_builds(r, &[t.clone()], 1000, Reclaim::On, now);
+        let on = reclaim_builds(r, std::slice::from_ref(&t), 1000, Reclaim::On, now);
         assert_eq!(on[0].outcome, "used in the last day; kept");
         // `hgl-ai build run` in the tree: its log directory is the trace.
         age_all(&t, OLD);
         std::fs::create_dir_all(t.join("build-logs/20261201-000000-abcdef")).unwrap();
-        let on = reclaim_builds(r, &[t.clone()], 1000, Reclaim::On, now);
+        let on = reclaim_builds(r, std::slice::from_ref(&t), 1000, Reclaim::On, now);
         assert_eq!(on[0].outcome, "used in the last day; kept");
         assert!(t.join(BUILD_DIR).exists());
     }
@@ -403,7 +409,7 @@ mod tests {
         let t = tree(r, "w1/demo-1", 2000, OLD);
         let on = reclaim_with(
             r,
-            &[t.clone()],
+            std::slice::from_ref(&t),
             1000,
             Reclaim::On,
             SystemTime::now(),
@@ -431,7 +437,13 @@ mod tests {
         let held = FileLock::try_exclusive(&t.join(TURN_LOCK))
             .unwrap()
             .unwrap();
-        let on = reclaim_builds(r, &[t.clone()], 1000, Reclaim::On, SystemTime::now());
+        let on = reclaim_builds(
+            r,
+            std::slice::from_ref(&t),
+            1000,
+            Reclaim::On,
+            SystemTime::now(),
+        );
         assert_eq!(on[0].outcome, "in use by a turn; kept");
         drop(held);
         // Below the budget: nothing to report.
