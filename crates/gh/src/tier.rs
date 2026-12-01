@@ -212,6 +212,29 @@ struct LinkedIssue {
     repository: Repository,
 }
 
+pub(crate) async fn closing_issue_pages<G: exec::Gh>(
+    gh: &G,
+    s: &Settings,
+    repo: &str,
+    number: u64,
+) -> Result<Vec<Value>> {
+    let args = [("owner", s.owner.clone()), ("name", repo.to_string())];
+    let query = CLOSING_ISSUES.replace("PR_NUMBER", &number.to_string());
+    exec::graphql(gh, &query, &args, true).await
+}
+
+pub(crate) fn linked_issues(nodes: &Value) -> Result<Vec<(String, u64)>> {
+    Ok(decode::<Vec<LinkedIssue>>("linked issues", nodes)?
+        .into_iter()
+        .map(|issue| {
+            (
+                issue.repository.full_name.to_ascii_lowercase(),
+                issue.number,
+            )
+        })
+        .collect())
+}
+
 #[derive(Deserialize)]
 struct Issue {
     number: u64,
@@ -307,21 +330,13 @@ async fn issue_labels<G: exec::Gh>(
     use_branch_task: bool,
     complete_labels: bool,
 ) -> Result<(bool, bool)> {
-    let args = [("owner", s.owner.clone()), ("name", repo.to_string())];
-    let query = CLOSING_ISSUES.replace("PR_NUMBER", &number.to_string());
-    let pages = exec::graphql(gh, &query, &args, true).await?;
+    let pages = closing_issue_pages(gh, s, repo, number).await?;
     let mut linked = BTreeSet::new();
     for page in pages {
         let issues = page
             .pointer("/data/repository/pullRequest/closingIssuesReferences/nodes")
-            .cloned()
-            .unwrap_or(Value::Null);
-        for issue in decode::<Vec<LinkedIssue>>("linked issues", &issues)? {
-            linked.insert((
-                issue.repository.full_name.to_ascii_lowercase(),
-                issue.number,
-            ));
-        }
+            .unwrap_or(&Value::Null);
+        linked.extend(linked_issues(issues)?);
     }
     let full = pr.base.repo.full_name.to_ascii_lowercase();
     let same_repo = pr

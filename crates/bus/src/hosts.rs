@@ -196,4 +196,10 @@ impl Bus {
         let store = self.store(&self.trees, KV_TREES).await?;
         list_json(self, store).await
     }
+
+    /// Every registered tree. An unreadable record makes the whole read fail.
+    pub async fn trees_strict(&self) -> Result<Vec<TreeRecord>> {
+        let store = self.store(&self.trees, KV_TREES).await?;
+        list_json_strict(self, store).await
+    }
 }

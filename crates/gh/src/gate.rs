@@ -26,6 +26,7 @@
 //! needs; [`evaluate`] fetches facts until it decides, and acts unless it is a dry run.
 
 mod carry;
+mod owner_questions;
 mod signoff;
 pub(crate) mod stack;
 
@@ -464,6 +465,7 @@ pub struct Facts {
     /// Receipts for this PR, with clean delta receipts restricted to bases on actual main.
     pub receipts: Option<std::result::Result<Vec<SeenReceipt>, String>>,
     pub(crate) signoff: Option<signoff::Signoff>,
+    pub(crate) owner_question: Option<Option<owner_questions::OwnerQuestion>>,
     /// The model families of the task's authors, or why they could not be read.
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
     /// The verified first-parent chain, excluding the head and ending at the reviewed commit.
@@ -487,6 +489,7 @@ pub enum Need {
     UpdateFiles,
     Receipts,
     Signoff,
+    OwnerQuestion,
     Authors,
     ReceiptCarry,
 }
@@ -1015,6 +1018,13 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         );
     }
     if rules.owner_bar {
+        if let Some(question) = need!(f.owner_question, Need::OwnerQuestion) {
+            return done(
+                Kind::Blocked,
+                format!("{line} {} BLOCKED", question.reason()),
+                true,
+            );
+        }
         match need!(f.signoff, Need::Signoff) {
             signoff::Signoff::Missing => {
                 return done(
@@ -1992,6 +2002,20 @@ async fn fill<G: Gh>(
         Need::Signoff => {
             f.signoff = Some(Box::pin(signoff::check(gh, s, bus, repo, f, rules, closes)).await?);
         }
+        Need::OwnerQuestion => {
+            f.owner_question = Some(
+                Box::pin(owner_questions::check(
+                    gh,
+                    s,
+                    bus,
+                    repo,
+                    &f.pr,
+                    &rules.owner_question_labels,
+                    closes,
+                ))
+                .await?,
+            );
+        }
         Need::Authors => {
             f.authors = Some(match bus {
                 Some(b) => {
@@ -2419,6 +2443,25 @@ async fn evaluate_with<G: Gh>(
                         &f.pr.head,
                     ));
                 }
+                if rules.owner_bar
+                    && let Some(question) = Box::pin(owner_questions::check(
+                        gh,
+                        s,
+                        bus,
+                        repo,
+                        &f.pr,
+                        &rules.owner_question_labels,
+                        opts.closes,
+                    ))
+                    .await?
+                {
+                    return Ok(Outcome::new(
+                        Kind::Blocked,
+                        format!("{line} {} BLOCKED", question.reason()),
+                        true,
+                        &f.pr.head,
+                    ));
+                }
                 // Every outcome of the merge step is the approved gate's.
                 let merging = merge_step(
                     gh,
@@ -2826,6 +2869,7 @@ mod tests {
             update_files: None,
             receipts: Some(Ok(vec![seen("r1", receipt())])),
             signoff: None,
+            owner_question: None,
             authors: Some(Ok(vec![Family::Gpt])),
             receipt_carry: None,
             tier: Some(LandingTier::Labeled(3)),

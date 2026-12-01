@@ -1,7 +1,7 @@
 //! `hgl-ai ask`, `thread`, `status`, `decision`: the agents' side of the owner channel
 //! (docs/owner.md §6). The owner answers in the console, never here.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use hgl_ai_bus::{Bus, MAX_NOTE_BYTES};
@@ -38,7 +38,7 @@ pub struct AskArgs {
     /// p1 blocks work now, p2 blocks work soon, p3 whenever.
     #[arg(long)]
     priority: Priority,
-    /// The issue it concerns (`repo#number`) or another identifier.
+    /// Defaults to the current task issue (`repo#number`) when run in a task tree.
     #[arg(long, value_name = "R#N")]
     issue: Option<String>,
     #[arg(long)]
@@ -68,7 +68,12 @@ pub async fn ask(ctx: &Ctx, a: AskArgs) -> anyhow::Result<i32> {
     let q = Ask {
         title: a.title,
         priority: a.priority,
-        issue: a.issue,
+        issue: ask_issue(
+            a.issue,
+            std::env::var_os("HGL_AI_TASK_DIR")
+                .as_deref()
+                .map(Path::new),
+        )?,
         context,
         question: a.question,
         options: a.options,
@@ -82,6 +87,45 @@ pub async fn ask(ctx: &Ctx, a: AskArgs) -> anyhow::Result<i32> {
         println!("{id}");
     }
     Ok(EXIT_OK)
+}
+
+fn ask_issue(issue: Option<String>, task_dir: Option<&Path>) -> anyhow::Result<Option<String>> {
+    match (issue, task_dir) {
+        (Some(issue), _) => Ok(Some(issue)),
+        (None, Some(dir)) => {
+            let task =
+                hgl_ai_tree::read_task(dir).context("reading the current task for --issue")?;
+            Ok(Some(format!("{}#{}", task.repo, task.issue)))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ask_defaults_to_the_current_task_and_preserves_an_explicit_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let task = serde_json::from_value(serde_json::json!({
+            "seat": "w1", "repo": "example", "issue": 42, "base": "origin/main",
+            "start": "0".repeat(40), "created_at": "20261201T000000Z"
+        }))
+        .unwrap();
+        hgl_ai_tree::write_task(dir.path(), &task).unwrap();
+        assert_eq!(
+            ask_issue(None, Some(dir.path())).unwrap().as_deref(),
+            Some("example#42")
+        );
+        assert_eq!(
+            ask_issue(Some("elsewhere#7".into()), Some(dir.path()))
+                .unwrap()
+                .as_deref(),
+            Some("elsewhere#7")
+        );
+        assert_eq!(ask_issue(None, None).unwrap(), None);
+    }
 }
 
 #[derive(clap::Args)]
