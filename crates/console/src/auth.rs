@@ -98,6 +98,8 @@ pub enum Persist {
     P2(Vec<(String, String)>),
     /// The `p1` notifications no channel took yet: thread ids and titles.
     P1(Vec<(String, String)>),
+    /// The coordinator's disk reports handled and those no channel took yet (hgl-ai#538).
+    Disk(crate::DiskNotices),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

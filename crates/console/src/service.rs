@@ -91,6 +91,56 @@ pub fn on_status(app: &App, payload: &[u8]) -> Option<Notification> {
     })
 }
 
+/// Notify the owner of a status report that calls for it ([`on_status`]): recorded as
+/// handled and unsent before the attempt, so a redelivery after a stop is not sent again
+/// and a failed one is kept and retried ([`disk_retry`]).
+pub async fn tell_status(app: &App, seq: u64, payload: &[u8]) {
+    let Some(n) = on_status(app, payload) else {
+        return;
+    };
+    {
+        let mut d = app.disk.lock().expect("disk");
+        if seq <= d.through {
+            return;
+        }
+        d.through = seq;
+        let urgent = matches!(n.priority, NPriority::Urgent);
+        d.unsent.push((seq, n.title.clone(), urgent));
+        app.auth.persist(crate::auth::Persist::Disk(d.clone()));
+    }
+    if notify(app, n).await {
+        let mut d = app.disk.lock().expect("disk");
+        d.unsent.retain(|(s, _, _)| *s != seq);
+        app.auth.persist(crate::auth::Persist::Disk(d.clone()));
+    }
+}
+
+/// Send the kept disk notifications again; returns how many are still undelivered.
+pub async fn disk_retry(app: &App) -> usize {
+    let kept = app.disk.lock().expect("disk").unsent.clone();
+    let mut sent = Vec::new();
+    for (seq, title, urgent) in &kept {
+        let n = Notification {
+            title: title.clone(),
+            priority: if *urgent {
+                NPriority::Urgent
+            } else {
+                NPriority::High
+            },
+            link: format!("{}/", app.auth.origin()),
+        };
+        if notify(app, n).await {
+            sent.push(*seq);
+        }
+    }
+    let mut d = app.disk.lock().expect("disk");
+    if !sent.is_empty() {
+        d.unsent.retain(|(s, _, _)| !sent.contains(s));
+        app.auth.persist(crate::auth::Persist::Disk(d.clone()));
+    }
+    d.unsent.len()
+}
+
 /// The hourly notification of the `p2` questions that came in, if any.
 pub fn p2_batch(app: &App) -> Option<Notification> {
     let pending = app.pending_p2.lock().expect("pending").clone();
@@ -178,11 +228,13 @@ async fn p1_loop(app: Arc<App>, bus: Arc<Bus>) {
     let mut wait = P1_RETRY_MIN;
     loop {
         tokio::time::sleep(wait).await;
-        if app.unsent_p1.lock().expect("unsent").is_empty() {
+        if app.unsent_p1.lock().expect("unsent").is_empty()
+            && app.disk.lock().expect("disk").unsent.is_empty()
+        {
             wait = P1_RETRY_MIN;
             continue;
         }
-        let left = p1_retry(&app, Some(&bus)).await;
+        let left = p1_retry(&app, Some(&bus)).await + disk_retry(&app).await;
         wait = p1_backoff(wait, left);
     }
 }
@@ -279,10 +331,7 @@ pub async fn fold_batch(
                 m.ack().await?;
             }
             Ok(Applied::Status) => {
-                // At most once: the report itself stays in the console.
-                if let Some(n) = on_status(app, &m.payload) {
-                    notify(app, n).await;
-                }
+                tell_status(app, m.seq, &m.payload).await;
                 m.ack().await?;
             }
             Ok(Applied::Skipped(why)) => {
@@ -387,6 +436,8 @@ fn status_channel(app: &App) -> Option<(&str, &str)> {
 const P2_KEY: &str = "p2.pending";
 /// The key of the undelivered `p1` notifications in `HGL_CONSOLE`.
 const P1_KEY: &str = "p1.unsent";
+/// The key of the disk notifications handled and undelivered in `HGL_CONSOLE`.
+const DISK_KEY: &str = "disk.notices";
 
 // One write per key at a time; newer snapshots supersede failed writes. Independent
 // keys can progress while another key is being retried.
@@ -465,6 +516,7 @@ fn persist_key(p: &crate::auth::Persist) -> &str {
         Persist::Put(k, _) | Persist::Del(k) => k,
         Persist::P2(_) => P2_KEY,
         Persist::P1(_) => P1_KEY,
+        Persist::Disk(_) => DISK_KEY,
     }
 }
 
@@ -501,6 +553,19 @@ pub async fn restore(app: &Arc<App>, bus: &Arc<Bus>) {
         Ok(None) => {}
         Err(e) => tracing::warn!("reading the undelivered p1 notifications: {e}"),
     }
+    match bus.console_get::<crate::DiskNotices>(DISK_KEY).await {
+        Ok(Some(v)) => {
+            let mut d = app.disk.lock().expect("disk");
+            d.through = d.through.max(v.through);
+            for x in v.unsent {
+                if !d.unsent.contains(&x) {
+                    d.unsent.push(x);
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!("reading the disk notifications: {e}"),
+    }
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tracing::info!("{} sessions kept on the hub", stored.len());
     app.auth.attach(stored, tx);
@@ -511,6 +576,10 @@ pub async fn restore(app: &Arc<App>, bus: &Arc<Bus>) {
     let unsent = app.unsent_p1.lock().expect("unsent").clone();
     if !unsent.is_empty() {
         app.auth.persist(crate::auth::Persist::P1(unsent));
+    }
+    let disk = app.disk.lock().expect("disk").clone();
+    if disk != crate::DiskNotices::default() {
+        app.auth.persist(crate::auth::Persist::Disk(disk));
     }
     let b = bus.clone();
     tokio::spawn(persist_loop(
@@ -527,6 +596,7 @@ pub async fn restore(app: &Arc<App>, bus: &Arc<Bus>) {
                     Persist::P2(v) => b.console_put(P2_KEY, v).await,
                     Persist::P1(v) if v.is_empty() => b.console_del(P1_KEY).await,
                     Persist::P1(v) => b.console_put(P1_KEY, v).await,
+                    Persist::Disk(v) => b.console_put(DISK_KEY, v).await,
                 }
             }
         },
@@ -1311,6 +1381,49 @@ pub(crate) mod tests {
         }))
         .unwrap();
         assert!(on_status(&a, &plain).is_none());
+    }
+
+    /// Review 6122762587: a disk notification no channel took is kept and retried; a
+    /// redelivered status (a stop before its ack) is not handled twice.
+    #[tokio::test]
+    async fn disk_notifications_are_kept_until_delivered_and_sent_once() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = hgl_ai_config::Config::new("hub");
+        cfg.paths.data_dir = d.path().display().to_string();
+        cfg.console = Some(hgl_ai_config::Console {
+            url: "https://console.example.com".into(),
+            notify: vec![hgl_ai_config::Notify::Ntfy {
+                url: "http://127.0.0.1:1/nobody".into(),
+                token_file: None,
+            }],
+            ..hgl_ai_config::Console::default()
+        });
+        let down = App::new(cfg).unwrap();
+        let coord = Seat::new(down.cfg.github.coord_seat.clone()).unwrap();
+        let report = serde_json::to_vec(&serde_json::json!({
+            "v": 1, "sender": coord, "at": "20261130T120000Z",
+            "body": "Disk critical on hub: 150 GB free. More.", "disk_alert": "critical",
+        }))
+        .unwrap();
+        tell_status(&down, 7, &report).await;
+        let kept = down.disk.lock().unwrap().clone();
+        assert_eq!(kept.through, 7);
+        assert_eq!(
+            kept.unsent,
+            [(7, "Disk critical on hub: 150 GB free".to_string(), true)]
+        );
+        // Redelivered: handled already, not tried or kept again.
+        tell_status(&down, 7, &report).await;
+        assert_eq!(*down.disk.lock().unwrap(), kept);
+        assert_eq!(disk_retry(&down).await, 1, "still down");
+        // A channel takes it (the test app has none, which takes everything).
+        let up = app(d.path());
+        *up.disk.lock().unwrap() = kept;
+        assert_eq!(disk_retry(&up).await, 0);
+        assert!(up.disk.lock().unwrap().unsent.is_empty());
+        tell_status(&up, 8, &report).await;
+        let after = up.disk.lock().unwrap().clone();
+        assert_eq!((after.through, after.unsent.len()), (8, 0));
     }
 
     #[test]
