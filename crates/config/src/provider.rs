@@ -12,6 +12,9 @@ impl ProviderEnv {
     pub fn entries(&self) -> impl Iterator<Item = (&str, &str)> {
         self.values.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.values.get(key).map(String::as_str)
+    }
     pub fn config_dir(&self) -> &str {
         &self.values["CLAUDE_CONFIG_DIR"]
     }

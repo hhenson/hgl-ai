@@ -1511,6 +1511,8 @@ dependencies = [
  "hgl-ai-usage",
  "libc",
  "nkeys",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",

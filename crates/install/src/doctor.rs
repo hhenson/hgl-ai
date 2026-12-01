@@ -104,6 +104,35 @@ use console::*;
 pub use host::*;
 use separation::*;
 
+// Never retain or report an endpoint response: providers may echo credentials in errors.
+async fn provider_probe(env: &hgl_ai_config::provider::ProviderEnv, model: &str) -> bool {
+    let Some(base) = env.get("ANTHROPIC_BASE_URL") else {
+        return false;
+    };
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(PROBE)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return false;
+    };
+    let body = serde_json::json!({"model": model, "max_tokens": 1, "messages": [{"role":"user", "content":"Hi"}]}).to_string();
+    let mut request = client
+        .post(format!("{}/v1/messages", base.trim_end_matches('/')))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .body(body);
+    request = if let Some(token) = env.get("ANTHROPIC_AUTH_TOKEN") {
+        request.bearer_auth(token)
+    } else if let Some(token) = env.get("ANTHROPIC_API_KEY") {
+        request.header("x-api-key", token)
+    } else {
+        return false;
+    };
+    request.send().await.is_ok_and(|r| r.status().is_success())
+}
+
 /// Run every check. Checks that need the configuration are skipped when it
 /// does not load.
 pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
@@ -621,21 +650,36 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             ));
             continue;
         };
-        out.push(match signed_in(sys, rt, &bin) {
-            Some(true) => {
-                if rt == Runtime::Codex {
-                    signed_in_codex = Some(bin.clone());
+        let provider_only = rt == Runtime::Claude
+            && cfg.as_ref().is_some_and(|c| {
+                c.seats
+                    .iter()
+                    .flat_map(|s| std::iter::once(&s.binding).chain(&s.fallback))
+                    .filter(|b| b.runtime == rt)
+                    .all(|b| b.provider.is_some())
+            });
+        if provider_only {
+            out.push(Check::ok(
+                &name,
+                "installed; provider authentication checked separately",
+            ));
+        } else {
+            out.push(match signed_in(sys, rt, &bin) {
+                Some(true) => {
+                    if rt == Runtime::Codex {
+                        signed_in_codex = Some(bin.clone());
+                    }
+                    Check::ok(name, format!("{} (signed in)", bin.display()))
                 }
-                Check::ok(name, format!("{} (signed in)", bin.display()))
-            }
-            Some(false) => Check::fail(name, "not signed in; a seat uses it", sign_in_fix(rt)),
-            None => Check::new(
-                name,
-                Level::Warn,
-                format!("{} (sign-in unknown)", bin.display()),
-                None,
-            ),
-        });
+                Some(false) => Check::fail(name, "not signed in; a seat uses it", sign_in_fix(rt)),
+                None => Check::new(
+                    name,
+                    Level::Warn,
+                    format!("{} (sign-in unknown)", bin.display()),
+                    None,
+                ),
+            });
+        }
         let sp = env.contract(&skill::skill_path(env, rt));
         out.push(match skill::status(sys, rt) {
             Status::Current => Check::ok(format!("skill {rt}"), sp),
@@ -648,6 +692,46 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 Check::fail(format!("skill {rt}"), format!("no {sp}"), reinstall.clone())
             }
         });
+    }
+
+    if !no_client && let Some(cfg) = &cfg {
+        let mut seen = std::collections::BTreeSet::new();
+        for binding in cfg
+            .seats
+            .iter()
+            .flat_map(|s| std::iter::once(&s.binding).chain(&s.fallback))
+        {
+            let Some(provider) = &binding.provider else {
+                continue;
+            };
+            if !seen.insert(provider.clone()) {
+                continue;
+            }
+            let name = format!("provider {provider}");
+            let path = env.expand(&cfg.provider[provider].env_file);
+            let writable = [env.expand(&cfg.paths.work_root)];
+            let loaded = hgl_ai_config::provider::load(&path, &writable);
+            let check = match (loaded, cfg.resolve(binding)) {
+                (Err(why), _) => Check::fail(&name, why, "fix the provider env file"),
+                (_, Err(_)) => Check::fail(
+                    &name,
+                    "invalid provider binding",
+                    "fix the provider binding",
+                ),
+                (Ok(values), Ok(resolved)) => {
+                    if provider_probe(&values, &resolved.model).await {
+                        Check::ok(&name, "private env file and one-token probe passed")
+                    } else {
+                        Check::fail(
+                            &name,
+                            "one-token provider probe failed",
+                            "check provider connectivity and credentials",
+                        )
+                    }
+                }
+            };
+            out.push(check);
+        }
     }
 
     if let Some(c) = &cfg {
@@ -3375,5 +3459,55 @@ mod tests {
             assert_eq!(v.level, level, "{version}: {v:?}");
             assert!(v.detail.contains(version), "{v:?}");
         }
+    }
+}
+
+#[cfg(all(test, feature = "integration-tests", unix))]
+mod provider_probe_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn one_token_probe_sends_the_fake_provider_credentials() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut chunk = [0; 2048];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&bytes);
+                if text.contains("\r\n\r\n") && text.contains("\"max_tokens\":1") {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            bytes
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let path = dir.path().join("fake.env");
+        std::fs::write(&path, format!("ANTHROPIC_BASE_URL=http://{address}\nANTHROPIC_AUTH_TOKEN=fake-token-123456789\nCLAUDE_CONFIG_DIR={}\n", state.display())).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let env = hgl_ai_config::provider::load(&path, &[]).ok().unwrap();
+        assert!(provider_probe(&env, "fake-model").await);
+        let request = String::from_utf8(server.await.unwrap()).unwrap();
+        assert!(request.contains("POST /v1/messages"));
+        assert!(
+            request
+                .to_lowercase()
+                .contains("authorization: bearer fake-token-123456789")
+        );
+        assert!(request.contains("\"max_tokens\":1"));
     }
 }

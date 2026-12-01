@@ -868,3 +868,10 @@ required for the write boundary.
    service credential for the mailbox. Run `hgl-ai doctor` as the bridge user
    to check the credential and saved CLI logins. Restart the bridge service and
    coordinator after changing their bindings.
+
+A Claude provider profile reads its private env file as the bridge user. Set its
+mode to `0600`, use a separate Claude configuration directory, and keep the env
+file outside task and clone writable roots. `hgl-ai doctor` validates the file
+and sends a one-token request to the configured provider; it does not print the
+provider response. Add a seat with `hgl-ai seat add --provider NAME` alongside
+its runtime and model or tier. See the provider example in `docs/design.md`.

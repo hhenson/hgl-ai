@@ -411,7 +411,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
         doing_url: url,
         since: t ? opt(t.started_at) : null,
         role: s.role,
-        runtime: s.runtime,
+        runtime: s.provider ? `${s.runtime}@${s.provider}` : s.runtime,
         model: s.model,
         effort: opt(s.effort),
       } });

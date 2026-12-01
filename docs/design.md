@@ -498,3 +498,36 @@ number for deletions or the new line number for additions and context.
 A rule's `applies` accepts path globs (`*` for any path, `**` across
 directories, `?` for one non-slash character) and `diff:<literal>` matches.
 The command skips incomplete or oversized input with an error.
+
+### Provider-backed seats
+
+A named provider binds a Claude seat to an Anthropic-compatible endpoint and a
+separate model family. For example:
+
+```toml
+[provider.example]
+runtime = "claude"
+family = "vendor-name"
+env_file = "~/.config/hgl-ai/providers/example.env"
+
+[[seat]]
+name = "w1"
+role = "implementor"
+runtime = "claude"
+provider = "example"
+model = "vendor-model"
+```
+
+The provider env file must be a regular file owned by the bridge user, mode
+`0600`, outside the writable task and clone grants. It supplies
+`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` (or `ANTHROPIC_API_KEY`) and a
+separate `CLAUDE_CONFIG_DIR`. Only `ANTHROPIC_*`, `CLAUDE_*`, and
+`API_TIMEOUT_MS` entries are accepted. Values are loaded per turn. The provider
+family is used for independent-review checks. Use the same family name for
+profiles of the same vendor. Provider sessions use `claude@<provider>` so they
+cannot resume a native Claude session.
+
+Upgrade all hosts before advertising a new family: older binaries reject names
+they do not know. On Linux, same-user processes can read the env file; on macOS,
+Seatbelt denies it to the turn. The runtime holds the token in its environment,
+and bridge output masking does not cover files the agent writes itself.
