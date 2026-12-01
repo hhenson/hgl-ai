@@ -1139,7 +1139,8 @@ pub(crate) async fn round_with<G: Gh>(
     infos: &[PrInfo],
     judgement: &impl Judgement,
 ) -> Result<()> {
-    if settings.coord_seat == settings.controller || settings.coord_seat.is_reserved() {
+    let shared = settings.coord_seat == settings.controller;
+    if settings.coord_seat.is_reserved() {
         return Ok(());
     }
     let lease = match LandLock::acquire_named(
@@ -1159,9 +1160,17 @@ pub(crate) async fn round_with<G: Gh>(
         let trees = bus.trees().await?;
         crate::authors::record_round(bus, infos, &trees).await?;
         record_controller_readys(bus, settings).await?;
-        run(gh, settings, bus, infos, &lease, judgement).await
+        if shared {
+            Ok(())
+        } else {
+            run(gh, settings, bus, infos, &lease, judgement).await
+        }
     }
     .await;
+    if shared {
+        lease.release().await;
+        return result;
+    }
     let result = if result.as_ref().is_err_and(stop_round) {
         result
     } else {

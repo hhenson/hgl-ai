@@ -291,14 +291,17 @@ async fn ready_566_comment_alone_records_family_but_leaves_task_unknown() {
 async fn stale_stamp_does_not_hold_a_later_ready() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    authored_and_reviewed(&b).await;
+    reviewed(&b, false).await;
     let mut tree = b.trees().await.unwrap().pop().unwrap();
     tree.families = vec![Family::Gpt, Family::Claude];
     b.tree_put(&tree).await.unwrap();
     let mut stale = stamped_ready(&"8".repeat(40));
     stale.issue = 8;
     b.send(&stale).await.unwrap();
-    b.send(&stamped_ready(HEAD)).await.unwrap();
+    let mut current_ready = stamped_ready(HEAD);
+    current_ready.ready_authors.as_mut().unwrap().families = vec![Family::Gpt, Family::Claude];
+    b.send(&current_ready).await.unwrap();
+    b.tree_del(&tree.key()).await.unwrap();
     let gpt = "[codex] Ready: alpha#7 at 1f461fa7\nAuthor w1, family gpt, model gpt-6.2-astra.";
     let current = info(7, HEAD, "codex/980-format-patterns", &[comment(1, gpt)]);
     crate::routing::round(&FakeGh::default(), &settings(), &b, &[current])
@@ -325,14 +328,16 @@ async fn stale_stamp_does_not_hold_a_later_ready() {
 async fn controller_addressed_ready_survives_a_routing_mode_change() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    authored_and_reviewed(&b).await;
+    reviewed(&b, false).await;
     let mut tree = b.trees().await.unwrap().pop().unwrap();
     tree.families = vec![Family::Gpt, Family::Claude];
     tree.branch = Some("codex/980-sibling".into());
     b.tree_put(&tree).await.unwrap();
     let mut ready = stamped_ready(HEAD);
     ready.recipient = settings().controller.clone();
+    ready.ready_authors.as_mut().unwrap().families = vec![Family::Gpt, Family::Claude];
     b.send(&ready).await.unwrap();
+    b.tree_del(&tree.key()).await.unwrap();
     let gpt = "[codex] Ready: alpha#7 at 1f461fa7\nAuthor w1, family gpt, model gpt-6.2-astra.";
     let current = info(7, HEAD, "codex/980-format-patterns", &[comment(1, gpt)]);
     let mut routed = settings();
@@ -353,7 +358,7 @@ async fn controller_addressed_ready_survives_a_routing_mode_change() {
             .unwrap()
             .unwrap()
             .value,
-        "family gpt\ntask 980\n"
+        "family claude\nfamily gpt\ntask 980\n"
     );
     assert_claude_blocked(&gate(&b).await);
     let (notes, _) = b
@@ -370,23 +375,42 @@ async fn controller_addressed_ready_survives_a_routing_mode_change() {
 async fn ready_pr_number_disambiguates_prs_at_the_same_head() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
+    reviewed(&b, false).await;
+    let tree = b.trees().await.unwrap().pop().unwrap();
+    b.tree_del(&tree.key()).await.unwrap();
     let seven = info(7, HEAD, "seven", &[]);
     let eight = info(8, HEAD, "eight", &[]);
-    b.send(&stamped_ready(HEAD)).await.unwrap();
+    let mut task_ready = stamped_ready(HEAD);
+    task_ready.issue = 980;
+    task_ready.ready_authors.as_mut().unwrap().families = vec![Family::Gpt, Family::Claude];
+    b.send(&task_ready).await.unwrap();
+    crate::routing::round(
+        &FakeGh::default(),
+        &settings(),
+        &b,
+        &[seven.clone(), eight.clone()],
+    )
+    .await
+    .unwrap();
+    for pr in [7, 8] {
+        assert!(
+            crate::authors::authors(&b, "alpha", pr, "branch", None)
+                .await
+                .is_err()
+        );
+    }
+
+    let mut pr_ready = stamped_ready(HEAD);
+    pr_ready.ready_authors.as_mut().unwrap().families = vec![Family::Gpt, Family::Claude];
+    b.send(&pr_ready).await.unwrap();
     crate::routing::round(&FakeGh::default(), &settings(), &b, &[seven, eight])
         .await
         .unwrap();
+    assert_claude_blocked(&gate(&b).await);
     assert!(
-        b.state_get(&crate::authors::key("alpha", 7))
+        crate::authors::authors(&b, "alpha", 8, "branch", None)
             .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        b.state_get(&crate::authors::key("alpha", 8))
-            .await
-            .unwrap()
-            .is_none()
+            .is_err()
     );
 }
 
@@ -441,5 +465,51 @@ async fn task_ready_preserves_families_but_only_pr_ready_binds_the_pull_request(
     crate::routing::round(&FakeGh::default(), &settings(), &b, &[current])
         .await
         .unwrap();
+    assert_claude_blocked(&gate(&b).await);
+}
+
+#[tokio::test]
+async fn shared_controller_coordinator_seat_still_records_ready_stamps() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    reviewed(&b, false).await;
+    let tree = b.trees().await.unwrap().pop().unwrap();
+    let gpt = "[codex] Ready: alpha#7 at 1f461fa7\nAuthor w1, family gpt, model gpt-6.2-astra.";
+    let current = info(7, HEAD, "codex/980-format-patterns", &[comment(1, gpt)]);
+    crate::routing::round(
+        &FakeGh::default(),
+        &settings(),
+        &b,
+        std::slice::from_ref(&current),
+    )
+    .await
+    .unwrap();
+    b.tree_del(&tree.key()).await.unwrap();
+    assert_eq!(
+        b.state_get(&crate::authors::key("alpha", 7))
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        "family gpt\ntask 980\n"
+    );
+
+    let mut shared = settings();
+    shared.coord_seat = shared.controller.clone();
+    let mut ready = stamped_ready(HEAD);
+    ready.recipient = shared.controller.clone();
+    ready.ready_authors.as_mut().unwrap().families = vec![Family::Gpt, Family::Claude];
+    b.send(&ready).await.unwrap();
+    crate::routing::round(&FakeGh::default(), &shared, &b, &[current])
+        .await
+        .unwrap();
+    assert_eq!(
+        b.state_get(&crate::authors::key("alpha", 7))
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        "family claude\nfamily gpt\ntask 980\n"
+    );
     assert_claude_blocked(&gate(&b).await);
 }

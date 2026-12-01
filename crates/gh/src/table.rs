@@ -87,15 +87,24 @@ pub struct PrDetail {
     pub counts: Option<(u64, u64)>,
 }
 
-static READY_FAMILY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bfamily\s+([a-z][a-z0-9-]{0,22})").unwrap());
 static READY_MODEL_FAMILY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bmodel:\s*([a-z][a-z0-9-]{0,22})\s+family\b").unwrap());
+static READY_IDENTITY_FAMILY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:author|seat)\s+[a-z0-9][a-z0-9_-]{0,31}\s*[;,]\s*family\s+([a-z][a-z0-9-]{0,22})").unwrap()
+});
+static READY_FIELD_FAMILY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)(?:^|[.!?]\s+)family\s*:?[ \t]*`?([a-z][a-z0-9-]{0,22})(?:[ \t]*[`,.]|$)")
+        .unwrap()
+});
+static READY_POSTFIX_FAMILY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*`?([a-z][a-z0-9-]{0,22})`?\s+family\b").unwrap());
 
 fn ready_family(body: &str) -> Option<Family> {
-    let fields = READY_FAMILY
+    let fields = READY_MODEL_FAMILY
         .captures(body)
-        .or_else(|| READY_MODEL_FAMILY.captures(body))?;
+        .or_else(|| READY_IDENTITY_FAMILY.captures(body))
+        .or_else(|| READY_FIELD_FAMILY.captures(body))
+        .or_else(|| READY_POSTFIX_FAMILY.captures(body))?;
     fields[1].to_ascii_lowercase().parse().ok()
 }
 
@@ -962,6 +971,25 @@ mod tests {
             let info = alpha11_with(&[("octo", &body, "2026-01-05T10:00:00Z")]);
             assert_eq!(info.ready_families, [family]);
         }
+    }
+
+    #[test]
+    fn ready_family_comes_only_from_a_declaration() {
+        for (fixture, family) in [
+            ("ready-25.txt", Family::Claude),
+            ("ready-357.txt", Family::Gpt),
+            ("ready-530.txt", Family::Gpt),
+        ] {
+            let body = crate::testutil::fixture(fixture);
+            assert_eq!(ready_family(&body), Some(family), "{fixture}");
+        }
+        assert_eq!(ready_family("GPT family"), Some(Family::Gpt));
+        assert_eq!(ready_family("Claude family"), Some(Family::Claude));
+        assert_eq!(
+            ready_family("The early family recording is filed as #34."),
+            None
+        );
+        assert_eq!(ready_family("Family bad_name, model x"), None);
     }
 
     #[test]
