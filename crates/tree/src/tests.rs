@@ -3234,6 +3234,27 @@ fn a_stopped_clean_removal_resumes_through_its_gates() {
     let r = e.trees.resume_clean(&dir, &gh_for(&h)).unwrap();
     assert!(matches!(r, Clean::Removed(..)), "{r:?}");
 
+    // Sendback 7207: the checkout present, an uncommitted change to a tracked file, and the
+    // record. The report keeps it, and a create reuses it; the change survives both.
+    let (dir, h) = pushed_tree(&e, 141);
+    stop_before_git(&dir, &h);
+    std::fs::write(dir.join("src/work.txt"), "an uncommitted edit\n").unwrap();
+    let r = e.trees.resume_clean(&dir, &gh_for(&h)).unwrap();
+    assert!(
+        matches!(&r, Clean::Kept(w) if w.contains("uncommitted changes")),
+        "{r:?}"
+    );
+    stop_before_git(&dir, &h);
+    let c = e
+        .trees
+        .create(&seat("w1"), &task(141), &implement("Clean removal"))
+        .unwrap();
+    assert!(c.reused);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/work.txt")).unwrap(),
+        "an uncommitted edit\n"
+    );
+
     // A later commit made while stopped is judged too: not in the merged pull request.
     let (dir, h) = pushed_tree(&e, 135);
     stop_before_git(&dir, &h);
