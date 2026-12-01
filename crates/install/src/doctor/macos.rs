@@ -3,6 +3,7 @@
 use super::*;
 use crate::client::macos::{OWNER_KEY, account_name};
 use hgl_ai_config::SeatConfig;
+use hgl_ai_seatbelt::probe::NodeCanary;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -189,21 +190,58 @@ fn profile_check(
     else {
         return Check::fail(name, "cannot identify the loaded daemon executable", fix);
     };
-    let cmd = if me == Some(user) {
+    let mut cmd = if me == Some(user) {
         Cmd::new(exe)
     } else {
         Cmd::new("sudo").args(["-n", "-H", "-u", user, "--", exe])
     }
     .args(["seatbelt-probe", role, &console.to_string()]);
+    if service == Service::Builder {
+        // Steps get the loaded daemon's PATH; sudo and doctor's own PATH differ.
+        let Some(path) = job_environment(job, "PATH")
+            .or_else(|| service::daemon_property(sys, service, "EnvironmentVariables.PATH"))
+        else {
+            return Check::fail(name, "cannot read the builder's step PATH", fix);
+        };
+        cmd = cmd.args(["--step-path", &path]);
+    }
     let expected = format!("Seatbelt {role} verified");
-    match sys.query(&cmd.timeout(PROBE)) {
-        Ok(o) if o.ok() && o.stdout.trim() == expected => Check::ok(name, expected),
+    let out = match sys.query(&cmd.timeout(PROBE)) {
+        Ok(o) if o.ok() => o.stdout,
+        _ => String::new(),
+    };
+    let lines: Vec<_> = out.lines().map(str::trim).collect();
+    let node = |c: NodeCanary| c.line();
+    match (service, lines.as_slice()) {
+        (Service::Bridge, [v]) if *v == expected => Check::ok(name, expected),
+        (Service::Builder, [v, n]) if *v == expected && *n == node(NodeCanary::Passed) => {
+            Check::ok(name, format!("{expected}; {n}"))
+        }
+        (Service::Builder, [v, n]) if *v == expected && *n == node(NodeCanary::NotFound) => {
+            Check::warn(
+                name,
+                format!("{expected}; {n}"),
+                "install node on the builder daemon's PATH if a recipe needs it",
+            )
+        }
         _ => Check::fail(
             name,
             "could not verify all confinement probes as the daemon user",
             fix,
         ),
     }
+}
+
+/// `KEY => value` in the `environment = {` block of `launchctl print`.
+fn job_environment(job: &str, key: &str) -> Option<String> {
+    job.lines()
+        .map(str::trim)
+        .skip_while(|l| *l != "environment = {")
+        .skip(1)
+        .take_while(|l| *l != "}")
+        .find_map(|l| l.strip_prefix(key)?.trim_start().strip_prefix("=> "))
+        .map(str::to_owned)
+        .filter(|v| !v.is_empty())
 }
 
 pub(super) fn installing_owner(sys: &dyn System, s: Service) -> Option<String> {
@@ -417,6 +455,67 @@ mod tests {
             .level,
             Level::Fail
         );
+    }
+
+    #[test]
+    fn builder_probe_uses_the_loaded_job_path_and_reports_missing_node() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::MacOs);
+        let job = "program = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}\n\
+                   default environment = {\nPATH => /usr/bin:/bin\n}\n\
+                   environment = {\nPATHEXT => x\nPATH => /opt/homebrew/bin:/usr/bin\n}";
+        let verified = "Seatbelt builder-step verified";
+        for (out, level) in [
+            (format!("{verified}\nnode canary passed"), Level::Ok),
+            (
+                format!("{verified}\nnode not found on the builder step PATH"),
+                Level::Warn,
+            ),
+            (verified.to_owned(), Level::Fail),
+            (format!("{verified}\nnode canary failed"), Level::Fail),
+        ] {
+            f.on(move |c| {
+                let a: Vec<_> = c.args.iter().map(String::as_str).collect();
+                match a.as_slice() {
+                    [
+                        "-n",
+                        "-H",
+                        "-u",
+                        "agents",
+                        "--",
+                        "/bin/hgl-ai",
+                        "seatbelt-probe",
+                        "builder-step",
+                        "501",
+                        "--step-path",
+                        "/opt/homebrew/bin:/usr/bin",
+                    ] => Output::success(out.clone()),
+                    _ => Output::failure(1, "unexpected"),
+                }
+            });
+            let c = profile_check(&f, Service::Builder, job, Some("owner"), "agents", 501);
+            assert_eq!(c.level, level, "{c:?}");
+        }
+        // No PATH in the loaded job: the plist's, else an explicit failure.
+        let bare = "program = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}";
+        f.on(|c| {
+            let a: Vec<_> = c.args.iter().map(String::as_str).collect();
+            match (c.program.as_str(), a.as_slice()) {
+                ("plutil", ["-extract", "EnvironmentVariables.PATH", ..]) => {
+                    Output::success("/usr/local/bin")
+                }
+                ("sudo", [.., "--step-path", "/usr/local/bin"]) => Output::success(
+                    "Seatbelt builder-step verified\nnode not found on the builder step PATH",
+                ),
+                _ => Output::failure(1, "unexpected"),
+            }
+        });
+        let c = profile_check(&f, Service::Builder, bare, Some("owner"), "agents", 501);
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        f.on(|_| Output::failure(1, "absent"));
+        let c = profile_check(&f, Service::Builder, bare, Some("owner"), "agents", 501);
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.line().contains("step PATH"), "{c:?}");
     }
 
     #[test]
@@ -648,7 +747,7 @@ fallback = [{ runtime = "codex", tier = "fast" }]
                             if *target == format!("system/{label}") =>
                         {
                             Output::success(
-                                "state = running\npid = 41\nprogram = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}",
+                                "state = running\npid = 41\nprogram = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}\nenvironment = {\nPATH => /usr/bin\n}",
                             )
                         }
                         ("launchctl", ["print", target])
@@ -687,8 +786,15 @@ fallback = [{ runtime = "codex", tier = "fast" }]
                                 "seatbelt-probe",
                                 role,
                                 "501",
+                                rest @ ..,
                             ],
-                        ) => Output::success(format!("Seatbelt {role} verified")),
+                        ) => Output::success(match (*role, rest) {
+                            ("seat", []) => "Seatbelt seat verified".to_owned(),
+                            ("builder-step", ["--step-path", "/usr/bin"]) => {
+                                format!("Seatbelt {role} verified\nnode canary passed")
+                            }
+                            _ => String::new(),
+                        }),
                         ("ps", ["-o", "uid=", "-p", "41"]) => Output::success(live),
                         ("dscl", [".", "-read", record, "NFSHomeDirectory"])
                             if *record == dscl_user("owner") =>

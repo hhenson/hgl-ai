@@ -443,9 +443,10 @@ for offline builds. SSH-only macOS builders require a native builder installatio
 Reinstall existing daemon plists to enable the startup confinement check.
 Doctor repeats it as each running role on every invocation, including after
 macOS updates. It checks a private canary, LaunchServices, the keychain,
-launchd and process visibility. For the builder role, when node is on PATH,
-it also runs `node --version` with stdout and stderr in a file outside the
-step grants, as a step's log is (hgl-ai#583). A failing recipe step keeps
+launchd and process visibility. For the builder role it also runs
+`node --version` as a step would: the builder-step profile, the loaded builder job's PATH, and stdout and stderr
+in a file outside the step grants (hgl-ai#583). Without node on that PATH it
+reports "node not found" (doctor: a warning). A failing recipe step keeps
 its own stderr in the step log. The separate live console check requires the
 owner to watch while each role invokes `open`.
 

@@ -48,17 +48,24 @@ impl Drop for Sleeper {
     }
 }
 
-pub fn require(role: Role) -> io::Result<()> {
+/// For the builder role, the node canary under this process's PATH, which
+/// builder steps inherit.
+pub fn require(role: Role) -> io::Result<Option<NodeCanary>> {
     use std::os::unix::fs::MetadataExt;
     if !cfg!(target_os = "macos") {
         return Err(io::Error::other("Seatbelt requires macOS"));
     }
-    run(role, fs::metadata("/dev/console")?.uid())
+    run(role, fs::metadata("/dev/console")?.uid(), None)
 }
 
 /// Invoked in the role account, outside the profile. A new canary, peer process
 /// and scratch directory for every invocation, including after an OS update.
-pub fn run(role: Role, console_uid: u32) -> io::Result<()> {
+/// `step_path`: the PATH builder steps get (default: this process's own).
+pub fn run(
+    role: Role,
+    console_uid: u32,
+    step_path: Option<&OsStr>,
+) -> io::Result<Option<NodeCanary>> {
     let home = service_home()?;
     let work = tempfile::tempdir_in(&home)?;
     let canary = tempfile::NamedTempFile::new_in(&home)?;
@@ -99,26 +106,44 @@ pub fn run(role: Role, console_uid: u32) -> io::Result<()> {
     if !output.status.success() {
         return Err(io::Error::other("Seatbelt observer did not finish"));
     }
-    if role == Role::BuilderStep {
-        node_canary(&mut launch, &home, work.path())?;
+    if role != Role::BuilderStep {
+        return Ok(None);
     }
-    Ok(())
+    let path = step_path
+        .map(OsStr::to_owned)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    node_canary(&home, work.path(), &path).map(Some)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeCanary {
+    Passed,
+    NotFound,
+}
+
+impl NodeCanary {
+    /// The probe's output line, which doctor matches.
+    pub fn line(self) -> &'static str {
+        match self {
+            Self::Passed => "node canary passed",
+            Self::NotFound => "node not found on the builder step PATH",
+        }
+    }
 }
 
 /// A builder step's stdout and stderr are a log file outside its grants. Run
-/// `node --version` the same way when node is on PATH: node aborts at startup
-/// when the profile hides that file's metadata (hgl-ai#583).
-fn node_canary(launch: &mut Launch, home: &Path, work: &Path) -> io::Result<()> {
-    let node = match launch.grant_program(Path::new("node")) {
-        Ok(node) => node,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
+/// `node --version` as a step would: the builder-step profile with no grant of
+/// its own, `env -i` with the step PATH, output into a file outside the grants.
+/// node aborts at startup when the profile hides that file's metadata
+/// (hgl-ai#583).
+pub(crate) fn node_canary(home: &Path, work: &Path, step_path: &OsStr) -> io::Result<NodeCanary> {
+    if !on_path(step_path, "node") {
+        return Ok(NodeCanary::NotFound);
+    }
     let log = tempfile::NamedTempFile::new_in(home)?;
-    launch.stdio_file(log.path())?;
-    let status = launch
-        .command(node)?
-        .arg("--version")
+    let launch = Launch::builder_step(work, work, home, log.path())?;
+    let status = canary_command(&launch, step_path)?
         .current_dir(work)
         .stdin(Stdio::null())
         .stdout(log.reopen()?)
@@ -126,7 +151,32 @@ fn node_canary(launch: &mut Launch, home: &Path, work: &Path) -> io::Result<()> 
         .status()?;
     let mut head = [0u8; 2];
     let read = io::Read::read(&mut log.reopen()?, &mut head)?;
-    canary_verdict(status.success(), &head[..read])
+    canary_verdict(status.success(), &head[..read]).map(|()| NodeCanary::Passed)
+}
+
+/// Takes the launch by reference, so it cannot add a grant.
+pub(crate) fn canary_command(launch: &Launch, step_path: &OsStr) -> io::Result<Command> {
+    let mut cmd = launch.command("/usr/bin/env")?;
+    cmd.arg("-i");
+    let mut path = OsString::from("PATH=");
+    path.push(step_path);
+    cmd.arg(path);
+    for (key, val) in &launch.env {
+        let mut pair = key.clone();
+        pair.push("=");
+        pair.push(val);
+        cmd.arg(pair);
+    }
+    cmd.args(["node", "--version"]);
+    Ok(cmd)
+}
+
+pub(crate) fn on_path(step_path: &OsStr, program: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(step_path)
+        .filter(|dir| dir.is_absolute())
+        .filter_map(|dir| fs::metadata(dir.join(program)).ok())
+        .any(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 pub(crate) fn canary_verdict(success: bool, head: &[u8]) -> io::Result<()> {
