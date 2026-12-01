@@ -1299,6 +1299,18 @@ while kill -0 "$parent" 2>/dev/null; do /bin/sleep 0.1; done
     let land = |timeout| landing_operation(repo, &head, timeout, false);
     let helper =
         |operation: &serde_json::Value| hub.start_landing_helper(repo, &head, &main, operation);
+    let probe = ["gh", "check-train-local", repo];
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.github.gate.get_mut(repo).unwrap().train = false;
+    cfg.save(&hub.config).unwrap();
+    assert_eq!(hub.run(&probe).status.code(), Some(3));
+    let disabled = helper(&front).wait_with_output().unwrap();
+    assert_eq!(disabled.status.code(), Some(1));
+    assert!(err(&disabled).contains("train = true"), "{disabled:?}");
+    assert!(bus.lock_get(key).await.unwrap().is_none());
+    cfg.github.gate.get_mut(repo).unwrap().train = true;
+    cfg.save(&hub.config).unwrap();
+    ok(&hub.run(&probe));
     bus.state_put("hold", "test hold").await.unwrap();
     for (op, report) in [
         (land(120), "hold active (test hold) HOLD"),
