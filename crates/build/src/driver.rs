@@ -10,6 +10,7 @@ use hgl_ai_proto::build::{
     BUILD_VERSION, BuildStatus, StepSelection, StepStatus, StepSummary, Summary, Tests,
 };
 use hgl_ai_proto::utc_now_stamp;
+use sha2::{Digest, Sha256};
 
 use crate::exec::{Cancel, CargoPaths, Executor, StepSpec, Workspace, expand_vars};
 use crate::parse::{self, Reports};
@@ -112,7 +113,42 @@ pub fn build_env(id: &str, ws: &Workspace) -> Vec<(String, String)> {
         ("HGL_AI_SRC".into(), ws.src.clone()),
         ("HGL_AI_BUILD_DIR".into(), ws.build.clone()),
         ("CARGO_TARGET_DIR".into(), format!("{}/target", ws.build)),
+        (
+            "CARGO_BUILD_BUILD_DIR".into(),
+            format!("{}/intermediates", ws.build),
+        ),
         ("TMPDIR".into(), ws.tmp.clone()),
+    ]
+}
+
+/// A slot can recreate different trees at the same path. Local builds can also
+/// point several worktrees at one output root. Bind Cargo's two directories to
+/// both identities, and start cold when Git cannot describe the working files.
+fn cargo_outputs(
+    ws: &Workspace,
+    cargo: Option<&CargoPaths>,
+    tree: Option<&str>,
+) -> [(String, String); 2] {
+    let key = match tree {
+        Some(tree) => {
+            let mut hash = Sha256::new();
+            hash.update(ws.src.as_bytes());
+            hash.update([0]);
+            hash.update(tree.as_bytes());
+            hex::encode(&hash.finalize()[..16])
+        }
+        None => hgl_ai_proto::build::new_build_id(),
+    };
+    let root = format!("{}/cargo/{key}", ws.build);
+    let intermediates = match cargo {
+        Some(CargoPaths::BuilderLease(slot)) => format!("{}/{key}", slot.display()),
+        _ => format!("{root}/intermediates"),
+    };
+    // The builder recreates its entire job directory on each checkout.
+    let target_root = if ws.job.is_some() { &ws.build } else { &root };
+    [
+        ("CARGO_TARGET_DIR".into(), format!("{target_root}/target")),
+        ("CARGO_BUILD_BUILD_DIR".into(), intermediates),
     ]
 }
 
@@ -203,8 +239,12 @@ pub fn drive(
     let mut collect = Collect::default();
     let mut stop_rest: Option<String> = None;
     let mut build_env = opts.env.clone();
-    if let Some(cargo) = &opts.cargo {
-        build_env.extend(cargo.environment());
+    let tree = s.tree.as_deref().filter(|_| !meta.dirty);
+    let outputs = cargo_outputs(ws, opts.cargo.as_ref(), tree);
+    build_env.retain(|(k, _)| !outputs.iter().any(|(name, _)| k == name));
+    build_env.extend_from_slice(&outputs);
+    if let Some(CargoPaths::Task { home }) = &opts.cargo {
+        build_env.push(("CARGO_HOME".into(), home.display().to_string()));
     }
     let planned = selection::plan(exec, ws, plan, &opts.trigger);
     // Dependencies before the first step, outside every step's profile (hgl-ai#555). A
@@ -311,6 +351,9 @@ pub fn drive(
             continue;
         }
         for (k, v) in recipe.env.iter().chain(&step.env) {
+            if outputs.iter().any(|(name, _)| k.eq_ignore_ascii_case(name)) {
+                continue;
+            }
             let v = expand_vars(v, &env);
             env.push((k.clone(), v));
         }
