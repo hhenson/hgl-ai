@@ -4,6 +4,7 @@ use hgl_ai_proto::build::VerdictValue;
 /// hgl-ai#6: the gate asks a builder for the local build verdict of the head merged onto
 /// the `main` it saw, and reads the key of exactly that pair; a `main` that has moved is
 /// another key, asked again; a build that fails or does not merge says so.
+#[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gate_builds_write_verdicts_and_a_moved_main_is_built_again() {
     use crate::builds::VerdictState;
@@ -22,6 +23,7 @@ async fn gate_builds_write_verdicts_and_a_moved_main_is_built_again() {
     let verdict = VerdictValue::parse(v).unwrap();
     assert_eq!(verdict.builder.as_deref(), Some("lab1"));
     assert_eq!(verdict.recipe, Some(r.rev().await));
+    assert!(verdict.delivery.is_some());
     let tree = git(&r.seed, &["rev-parse", &format!("{head}^{{tree}}")]);
     assert_eq!(verdict.tree.as_ref(), Some(&tree));
     let k1 = r.key(&head, &m1).await;
@@ -303,6 +305,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
     };
     let platform = hgl_ai_proto::build::Platform::current().unwrap();
     let parked = hgl_ai_proto::build::BuilderRecord {
+        power: Default::default(),
         label: "parked".into(),
         inbox: hgl_ai_proto::build::builder_inbox("parked").unwrap(),
         platform,
