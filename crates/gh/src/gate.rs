@@ -2700,6 +2700,15 @@ mod tests {
     }
 
     #[test]
+    fn release_gate_refuses_a_push_even_when_it_only_merges_current_main() {
+        let mut f = allowed();
+        f.pr.branch = format!("release-bump/alpha/1.2.3/{MAIN}");
+        f.pr.head = "b".repeat(40);
+        f.parents = Some(vec![HEAD.into(), MAIN.into()]);
+        blocked(&f, "head moved");
+    }
+
+    #[test]
     fn train_detects_failed_checks_before_review_completes() {
         let mut f = allowed();
         f.receipts = Some(Ok(vec![]));
