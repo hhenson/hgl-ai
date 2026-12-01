@@ -458,7 +458,8 @@ composes its own base, not `common.sb`. It can write only `cargo/`, `npm/` and
 its own fresh `runs/<random>/`, which also holds its temporary directories. It
 reads the checkout, but not its `.git`, the toolchain and system code, the
 Homebrew program trees and CA bundle, and a short list of `/private/etc`
-files; nothing else of `/opt/homebrew/etc`. It connects only to port 443 and DNS, with loopback denied. It reads no
+files; nothing else of `/opt/homebrew/etc`. It connects only to port 443 and
+DNS, with loopback denied. It reads no
 home, credential, keychain, account preferences, `/opt/homebrew/var`, step
 cache or other run directory. The builder writes a run directory only before
 its child starts: an empty `home/` and, for npm, a copy of the checkout. After
@@ -470,7 +471,8 @@ Every fetcher gets one environment, built by `fetch_env` for the fetch and its
 probe alike (hgl-ai#611): `env -i`, `PATH`, the locale, the developer
 directory, `OPENSSL_CONF=/dev/null` (Homebrew's OpenSSL configuration is a
 versioned path the profile denies, and node exits when it cannot read it), and
-`SSL_CERT_FILE`, Homebrew's CA bundle where present, else
+`SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS`, Homebrew's CA bundle where present,
+else
 `/private/etc/ssl/cert.pem`. Cargo also gets `CARGO_HOME`, the canonical rustup
 home the profile grants as `RUSTUP_HOME`, and, where `cargo` is a rustup proxy
 (it resolves beside `rustup`), `RUSTUP_TOOLCHAIN`: the default toolchain the
@@ -496,12 +498,14 @@ writable, account preferences and `/opt/homebrew/var` unreadable,
 It then runs the real fetchers, with the fetch's environment, in a run
 directory of their own: `cat` of the CA bundle; the rustup resolution,
 `cargo --version`, `rustc --version` and `cargo fetch --offline` on a
-one-package fixture; `node` using crypto, `npm --version` and
+one-package fixture; `node` using crypto and holding the CA bundle,
+`npm --version` and
 `npm ci --offline` on a one-package fixture. `node --version` alone loads no
 OpenSSL configuration. A failing canary stops the builder, named; a tool not on
 its PATH is skipped with a warning. `doctor` repeats the check as
 `Seatbelt fetch`, on the loaded job's PATH, with a permitted connection on 443,
-`cargo search` and `npm ping` as well; a skipped tool is a warning. The builder-step check, composed with the steps' grants, adds that
+`cargo search` and `npm ping` as well; a skipped tool is a warning. The
+builder-step check, composed with the steps' grants, adds that
 a step reads `cargo/` but cannot read `runs/`.
 
 Inside the profile, configuration and project code are still kept out. Each

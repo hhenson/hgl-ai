@@ -12,9 +12,10 @@ const CA_BUNDLES: [&str; 2] = [
     "/private/etc/ssl/cert.pem",
 ];
 
-/// `SSL_CERT_FILE` for every fetch child: a bundle the profile grants, not OpenSSL's
-/// own default, a versioned path (`openssl@4/cert.pem`) that is a link outside the
-/// grants.
+/// `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS` for every fetch child: a bundle the
+/// profile grants, not OpenSSL's own default, a versioned path (`openssl@4/cert.pem`)
+/// that is a link outside the grants; npm failed with `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`
+/// on mac192 (hgl-ai#611).
 pub fn ca_bundle() -> &'static Path {
     CA_BUNDLES
         .iter()
@@ -24,15 +25,17 @@ pub fn ca_bundle() -> &'static Path {
 }
 
 /// Every fetch child's variables but its fetcher's: its run directory's `home/` and
-/// scratch, no OpenSSL configuration and [`ca_bundle`]. OpenSSL's own configuration is
-/// a versioned path under `/opt/homebrew/etc` the profile denies, and node exits when
-/// it cannot read it (hgl-ai#611); host configuration does not steer the fetch.
+/// scratch, no OpenSSL configuration and [`ca_bundle`], for OpenSSL's default store and
+/// node's, whichever store node uses. OpenSSL's own configuration is a versioned path
+/// under `/opt/homebrew/etc` the profile denies, and node exits when it cannot read it
+/// (hgl-ai#611); host configuration does not steer the fetch.
 pub fn base(run: &Path) -> Vec<(&'static str, OsString)> {
     vec![
         ("HOME", run.join("home").into_os_string()),
         ("TMPDIR", run.as_os_str().to_owned()),
         ("OPENSSL_CONF", "/dev/null".into()),
         ("SSL_CERT_FILE", ca_bundle().as_os_str().to_owned()),
+        ("NODE_EXTRA_CA_CERTS", ca_bundle().as_os_str().to_owned()),
     ]
 }
 
@@ -249,11 +252,9 @@ mod tests {
         let vars = base(run);
         let get = |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
         assert_eq!(get("OPENSSL_CONF").unwrap(), "/dev/null");
-        assert!(
-            CA_BUNDLES
-                .iter()
-                .any(|b| get("SSL_CERT_FILE").unwrap() == *b)
-        );
+        for key in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"] {
+            assert!(CA_BUNDLES.iter().any(|b| get(key).unwrap() == *b), "{key}");
+        }
         assert_eq!(get("HOME").unwrap(), run.join("home").as_os_str());
         let profile = include_str!("profiles/fetch-base.sb");
         for bundle in CA_BUNDLES {

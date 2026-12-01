@@ -383,8 +383,9 @@ const CARGO_TOML: &str =
     "[package]\nname = \"fetch-canary\"\nversion = \"0.0.0\"\nedition = \"2021\"\n";
 const CARGO_LOCK: &str =
     "version = 4\n\n[[package]]\nname = \"fetch-canary\"\nversion = \"0.0.0\"\n";
-/// node loads OpenSSL, its configuration included, and uses it.
-const NODE_CRYPTO: &str = "require('crypto').createHash('sha256').update('x').digest('hex')";
+/// node loads OpenSSL, its configuration included, and uses it; and loaded the CA
+/// bundle `NODE_EXTRA_CA_CERTS` names (node only warns when it cannot: hgl-ai#611).
+const NODE_CRYPTO: &str = "const t=require('tls');require('crypto').createHash('sha256').update('x').digest('hex');if(typeof t.getCACertificates==='function'&&t.getCACertificates('extra').length===0)process.exit(3)";
 
 /// The real fetchers under the production composition ([`crate::fetch_launch`]) and
 /// environment ([`crate::fetch_env`]), in a fresh run directory with its own Cargo home

@@ -1033,14 +1033,18 @@ mod tests {
         let plan = plan(&f.paths, &tools()).unwrap();
         assert_eq!(plan.len(), 2);
         let run = f.paths.layout.runs.join("run-x");
-        let bundle = format!("SSL_CERT_FILE={}", fetch_env::ca_bundle().display());
+        let bundle = fetch_env::ca_bundle().display();
         for fetch in &plan {
             for off in [true, false] {
                 let a = args(&fetch.command(&f.paths, &run, off));
                 let once = |k: &str| a.iter().filter(|x| x.starts_with(k)).count() == 1;
-                assert!(once("OPENSSL_CONF=") && once("SSL_CERT_FILE="), "{a:?}");
+                for key in ["OPENSSL_CONF=", "SSL_CERT_FILE=", "NODE_EXTRA_CA_CERTS="] {
+                    assert!(once(key), "{key}: {a:?}");
+                }
                 assert!(a.contains(&"OPENSSL_CONF=/dev/null".to_string()), "{a:?}");
-                assert!(a.contains(&bundle), "{a:?}");
+                for key in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"] {
+                    assert!(a.contains(&format!("{key}={bundle}")), "{key}: {a:?}");
+                }
                 let cargo = matches!(fetch.tool, Tool::Cargo(_));
                 for want in [
                     "RUSTUP_HOME=/rustup",
