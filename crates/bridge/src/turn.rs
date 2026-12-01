@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hgl_ai_proto::redact::single_line;
-use hgl_ai_proto::{Kind, Note, Role, TaskClass, TaskKey, TreeRecord};
+use hgl_ai_proto::{Kind, Note, Role, Runtime, TaskClass, TaskKey, TreeRecord};
 use hgl_ai_tree::{Create, Refresh, TASK_FILE};
 use tokio::sync::watch;
 
@@ -1148,6 +1148,11 @@ impl<B: BusApi> Bridge<B> {
                 "quota refusal".into()
             } else {
                 err
+            }),
+            Ended::Exited(code) if r.runtime == Runtime::Kimi => Outcome::Failed(match code {
+                4 => "Kimi session is in use".into(),
+                0 => "Kimi exited without a successful session result".into(),
+                _ => format!("Kimi turn failed (exit {code})"),
             }),
             Ended::Exited(code) => {
                 let tail = run

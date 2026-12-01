@@ -1505,6 +1505,7 @@ dependencies = [
  "hgl-ai-config",
  "hgl-ai-owner",
  "hgl-ai-proto",
+ "hgl-ai-seatbelt",
  "hgl-ai-usage",
  "libc",
  "nkeys",
@@ -1568,9 +1569,12 @@ dependencies = [
 name = "hgl-ai-seatbelt"
 version = "2026.11.3"
 dependencies = [
+ "hex",
  "libc",
  "rustix",
+ "sha2 0.10.9",
  "tempfile",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -1627,11 +1631,14 @@ dependencies = [
  "jiff 1.0.3",
  "libc",
  "regex",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "tempfile",
  "tokio",
+ "toml 0.8.23",
  "tracing",
 ]
 

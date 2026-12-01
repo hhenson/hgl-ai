@@ -158,11 +158,25 @@ impl Options {
             config_path: Config::default_path().ok(),
             bins: Runtime::ALL
                 .iter()
-                .map(|r| (*r, PathBuf::from(r.as_str())))
+                .map(|&r| (r, runtime_program(r)))
                 .collect(),
             cap_method: None,
         }
     }
+}
+
+fn runtime_program(runtime: Runtime) -> PathBuf {
+    if runtime == Runtime::Kimi
+        && let Ok(home) = hgl_ai_seatbelt::service_home()
+    {
+        let program = home
+            .join(hgl_ai_config::KIMI_BIN_DIR)
+            .join(runtime.as_str());
+        if proc::executable(&program) {
+            return program;
+        }
+    }
+    runtime.as_str().into()
 }
 
 /// Answers an issue's GitHub title, which names a new implementor branch (WORK §2 step 3);

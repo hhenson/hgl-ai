@@ -128,6 +128,29 @@ fn render(
     let mut blocks = Vec::new();
     section(&mut text, &mut blocks, &title);
 
+    if let Some((conflicts, checked)) = batch.conflicts {
+        section(
+            &mut text,
+            &mut blocks,
+            &format!("PRs conflicting with main: {conflicts} of {checked} checked"),
+        );
+    }
+
+    if !batch.train.is_empty() {
+        let rows = batch
+            .train
+            .iter()
+            .take(30)
+            .map(|s| digest::preview(s, 120))
+            .collect::<Vec<_>>()
+            .join("\n");
+        section(
+            &mut text,
+            &mut blocks,
+            &format!("Preferred train order\n{rows}"),
+        );
+    }
+
     for (seq, markdown) in report_sections(batch, through, timezone) {
         fallback(&mut text, &digest::preview(&markdown, 512));
         blocks.push(json!({ "type": "markdown", "text": markdown }));
@@ -211,6 +234,26 @@ fn section(text: &mut String, blocks: &mut Vec<Value>, part: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digest_renders_preferred_order_as_plain_text() {
+        let batch: Digest = serde_json::from_value(json!({
+            "v": digest::VERSION, "through": 0, "reports": [], "decisions": [],
+            "questions": [], "train": ["alpha #7: ready", "alpha #3: waiting-review"],
+            "conflicts": [1, 3],
+            "more_reports": 0, "more_decisions": 0, "more_questions": 0
+        }))
+        .unwrap();
+        let (text, blocks) = render(
+            &batch,
+            DateTime::UNIX_EPOCH,
+            "https://console.example.com",
+            OwnerTimeZone::default(),
+        );
+        assert!(text.contains("PRs conflicting with main: 1 of 3 checked"));
+        assert!(text.contains("alpha #7: ready\nalpha #3: waiting-review"));
+        assert_eq!(blocks[2]["text"]["type"], "plain_text");
+    }
 
     #[test]
     fn digest_renders_window_reports_and_decisions_in_owner_zone() {
