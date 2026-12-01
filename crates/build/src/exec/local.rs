@@ -114,13 +114,7 @@ impl Local {
                 std::fs::create_dir_all(slot)?;
                 grant(slot, true)?;
             }
-            Some(CargoPaths::Task { home, build }) => {
-                grant(home, true)?;
-                if build != Path::new(&ws.build) {
-                    std::fs::create_dir_all(build)?;
-                    grant(build, true)?;
-                }
-            }
+            Some(CargoPaths::Task { home }) => grant(home, true)?,
             None => {}
         }
         for sdk in self.sdk.keys().filter_map(|k| self.sdk(k)) {
@@ -270,7 +264,7 @@ impl MacStepMode {
 
 fn task_environment(step: &StepSpec) -> Vec<(String, String)> {
     match &step.cargo {
-        Some(cargo @ CargoPaths::Task { .. }) => cargo.environment(),
+        Some(CargoPaths::Task { home }) => vec![("CARGO_HOME".into(), home.display().to_string())],
         _ => Vec::new(),
     }
 }
@@ -1007,7 +1001,6 @@ touch "$TMPDIR/proof""#
         let step = StepSpec {
             cargo: Some(CargoPaths::Task {
                 home: root.join("cargo-home"),
-                build: root.join("build"),
             }),
             name: "task-cargo".into(),
             cwd: ".".into(),
@@ -1015,7 +1008,7 @@ touch "$TMPDIR/proof""#
                 ("CARGO_HOME".into(), "recipe-cargo-home".into()),
                 (
                     "CARGO_BUILD_BUILD_DIR".into(),
-                    "recipe-intermediates".into(),
+                    root.join("build/intermediates").display().to_string(),
                 ),
             ],
             script: "true".into(),
@@ -1084,10 +1077,7 @@ touch "$TMPDIR/proof""#
         local
             .grant_step_paths(
                 &ws,
-                Some(&CargoPaths::Task {
-                    home: home.clone(),
-                    build: build.clone(),
-                }),
+                Some(&CargoPaths::Task { home: home.clone() }),
                 |path, write| {
                     assert!(path.is_dir());
                     grants.push((path.to_owned(), write));
@@ -1095,10 +1085,7 @@ touch "$TMPDIR/proof""#
                 },
             )
             .unwrap();
-        assert_eq!(
-            grants,
-            [(output, true), (home, true), (build.clone(), true)]
-        );
+        assert_eq!(grants, [(output, true), (home, true)]);
         let mut lease_grant = None;
         let slot = local.cargo_cache_dir().join("slot");
         let job = Workspace {
