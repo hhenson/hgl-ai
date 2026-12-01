@@ -52,7 +52,7 @@ impl Local {
         cancel: &Cancel,
         cap: CapSpec,
     ) -> std::io::Result<StepRun> {
-        use hgl_ai_seatbelt::{Launch, Mode, Network, Role, service_home};
+        use hgl_ai_seatbelt::{Launch, service_home};
         let home = service_home()?;
         // Only the supervisor knows the grant roots. A recipe's cwd and env may
         // select paths inside them but must never widen the profile.
@@ -62,23 +62,11 @@ impl Local {
         } else {
             Path::new(&ws.tmp)
         };
-        let cache = home.join(".cache/hgl-ai/seatbelt-builder");
-        std::fs::create_dir_all(&cache)?;
-        let mut run = Launch::new(
-            Role::BuilderStep,
-            Network::Local,
-            Mode::MultiUser,
-            work,
-            &cache,
-            scratch,
-            None,
-        )?;
+        // run_capped gives the step `log` as stdout and stderr.
+        let mut run = Launch::builder_step(work, scratch, &home, log)?;
         self.grant_step_paths(ws, step.cargo.as_ref(), |path, write| {
             run.grant(path, write).map(drop)
         })?;
-        run.toolchain(&home)?;
-        run.set_env("CARGO_HOME", cache.join("cargo"));
-        run.set_env("npm_config_cache", cache.join("npm"));
         // Recipe variables reach only env inside the sandbox, never the launcher
         // or dynamic loader. Drop the daemon's credentials before starting sh.
         let mut cmd = run.command("/usr/bin/env")?;
@@ -95,7 +83,12 @@ impl Local {
             && result.limit.is_none()
             && !result.stopped
         {
-            result.error = Some(step_diagnostic(log));
+            let tail = diagnostic_tail(log);
+            result.error = Some(if cargo_fetch_unavailable(&tail) {
+                crate::store::CARGO_CACHE_MISS.to_owned()
+            } else {
+                step_diagnostic(&tail)
+            });
         }
         Ok(result)
     }
@@ -141,6 +134,95 @@ impl Local {
     fn cargo_cache_dir(&self) -> PathBuf {
         self.root.join("cargo-cache").join(self.platform.as_str())
     }
+
+    /// How this host's macOS steps for `ws` run.
+    fn mac_mode(&self, ws: &Workspace) -> std::io::Result<MacStepMode> {
+        let foreground = ws.job.is_none() && !self.require_seatbelt;
+        let needs_profile = hgl_ai_seatbelt::needs_profile(self.require_seatbelt)?;
+        MacStepMode::select(
+            needs_profile,
+            foreground,
+            hgl_ai_seatbelt::is_console_developer,
+        )
+    }
+
+    /// The fetch phase of profiled steps (hgl-ai#555, #559 invariants A): every fetcher
+    /// a child under the fetch profile in a fresh run directory, the directories steps
+    /// link to made the same way, then the steps' Cargo home linked to them. Other modes
+    /// have the network they need.
+    fn profiled_fetch(
+        &self,
+        ws: &Workspace,
+        cargo: Option<&CargoPaths>,
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<(), String> {
+        let home = hgl_ai_seatbelt::service_home().map_err(|e| e.to_string())?;
+        let layout =
+            hgl_ai_seatbelt::fetch_layout(&home).map_err(|e| format!("the fetch cache: {e}"))?;
+        let src = PathBuf::from(&ws.src);
+        let paths = super::fetch::Paths {
+            src: src.clone(),
+            layout: layout.clone(),
+            rustup_home: super::fetch::rustup_home(&home),
+        };
+        let tools = super::fetch::Tools {
+            cargo: find_on_path("cargo"),
+            npm: find_on_path("npm"),
+        };
+        let fetches = super::fetch::plan(&paths, &tools)?;
+        // A fresh fetch profile for every child, scoped to its run directory; its
+        // scratch is kept and goes with the run directory (A3).
+        let mut runner = |cmd: &Command, log: &Path, run: &Path| {
+            let launched = hgl_ai_seatbelt::fetch_launch(&home, &src, &layout, run)
+                .and_then(|launch| wrap(&launch, cmd).map(|w| (launch, w)));
+            match launched {
+                Ok((launch, wrapped)) => {
+                    let r = run_capped_piped(&wrapped, fetch_cap(), log, cancel);
+                    launch.keep_scratch();
+                    r
+                }
+                Err(e) => StepRun {
+                    error: Some(format!("Seatbelt fetch: {e}")),
+                    ..StepRun::default()
+                },
+            }
+        };
+        let mut runs = super::fetch::LayoutRuns(&layout);
+        if !fetches.is_empty() {
+            tracing::info!(
+                what = ?fetches.iter().map(|f| f.what.as_str()).collect::<Vec<_>>(),
+                "fetching dependencies under the fetch profile"
+            );
+            super::fetch::run(fetches, &paths, &mut runs, log_dir, cancel, &mut runner)?;
+        }
+        super::fetch::prepare_shared(&paths, &mut runs, log_dir, &mut runner)?;
+        let step_home = step_cargo_home(&hgl_ai_seatbelt::builder_cache(&home), cargo);
+        super::fetch::link_step_cargo_home(&step_home, &layout.cargo)
+    }
+}
+
+/// The Cargo home a profiled step uses: the task's, else the builder cache's.
+fn step_cargo_home(cache: &Path, cargo: Option<&CargoPaths>) -> PathBuf {
+    match cargo {
+        Some(CargoPaths::Task { home, .. }) => home.clone(),
+        _ => cache.join("cargo"),
+    }
+}
+
+/// `cmd` (program, arguments, working directory) under `launch`'s profile.
+fn wrap(launch: &hgl_ai_seatbelt::Launch, cmd: &Command) -> std::io::Result<Command> {
+    let mut wrapped = launch.command(cmd.get_program())?;
+    wrapped.args(cmd.get_args());
+    if let Some(dir) = cmd.get_current_dir() {
+        wrapped.current_dir(dir);
+    }
+    Ok(wrapped)
+}
+
+/// A fetch's memory and time.
+fn fetch_cap() -> CapSpec {
+    CapSpec::new(8 << 30).with_time(Duration::from_secs(30 * 60))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -287,33 +369,66 @@ impl HostOps for Local {
     }
 }
 
-/// Keep the command's own final diagnostic within the summary's output budget.
-fn step_diagnostic(log: &Path) -> String {
+/// Inspect only complete lines at the end of a failed profiled step.
+fn diagnostic_tail(log: &Path) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let tail = || -> std::io::Result<String> {
         let mut file = std::fs::File::open(log)?;
         let len = file.metadata()?.len();
-        file.seek(SeekFrom::Start(len.saturating_sub(4096)))?;
+        file.seek(SeekFrom::Start(len.saturating_sub(8192)))?;
         let mut bytes = Vec::new();
-        file.take(4096).read_to_end(&mut bytes)?;
+        file.take(8192).read_to_end(&mut bytes)?;
         let text = String::from_utf8_lossy(&bytes);
-        // A partial first line could begin in the middle of a secret.
-        let complete = if len > 4096 {
+        Ok(if len > 8192 {
             text.split_once('\n').map_or("", |(_, rest)| rest)
         } else {
             &text
-        };
-        let line = complete
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("see step log");
-        Ok(hgl_ai_proto::redact::single_line(line.trim(), 384))
+        }
+        .to_owned())
     };
-    format!(
-        "Seatbelt builder-step: {}",
-        tail().unwrap_or_else(|_| "see step log".into())
-    )
+    tail().unwrap_or_default()
+}
+
+fn cargo_fetch_unavailable(tail: &str) -> bool {
+    let cargo = [
+        "failed to download",
+        "download of ",
+        "failed to get ",
+        "failed to fetch",
+        "unable to update",
+        "no matching package named",
+    ]
+    .iter()
+    .any(|s| tail.contains(s));
+    cargo
+        && [
+            "--offline",
+            "Could not resolve host",
+            "Could not resolve hostname",
+            "Operation not permitted",
+            "Permission denied",
+            "Network is unreachable",
+        ]
+        .iter()
+        .any(|s| tail.contains(s))
+}
+
+/// The last non-blank line of `log`, redacted, escaped and bounded for fetch diagnostics.
+pub(crate) fn log_tail(log: &Path) -> String {
+    diagnostic_line(&diagnostic_tail(log))
+}
+
+fn diagnostic_line(tail: &str) -> String {
+    let line = tail
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("see step log");
+    hgl_ai_proto::redact::single_line(line.trim(), 384)
+}
+
+fn step_diagnostic(tail: &str) -> String {
+    format!("Seatbelt builder-step: {}", diagnostic_line(tail))
 }
 
 /// User and system time of reaped children so far.
@@ -332,7 +447,6 @@ fn children_cpu() -> Duration {
 /// Run `cmd` under `spec` with stdout and stderr into `log`. The shared runner of local
 /// steps and of `build shell`'s probes.
 pub fn run_capped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
-    let started = Instant::now();
     let mut r = StepRun {
         cap: Some(spec.mem_bytes),
         ..StepRun::default()
@@ -351,11 +465,86 @@ pub fn run_capped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> 
             return r;
         }
     };
+    run_capped_with(cmd, spec, file.into(), err.into(), cancel, r)
+}
+
+/// The most bytes of a fetch's output kept in its log.
+const FETCH_LOG_BYTES: u64 = 64 << 20;
+
+/// [`run_capped`] for a child that must not hold the supervisor's log (hgl-ai#559 A5):
+/// its stdout and stderr are the write ends of one pipe, and a supervisor thread copies
+/// at most [`FETCH_LOG_BYTES`] of it into `log`. The child never has a descriptor of the
+/// log file, which it could seek, truncate or keep after the build.
+pub fn run_capped_piped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
+    use std::io::{Read as _, Write as _};
+    let mut r = StepRun {
+        cap: Some(spec.mem_bytes),
+        ..StepRun::default()
+    };
+    let mut file = match std::fs::File::create(log) {
+        Ok(f) => f,
+        Err(e) => {
+            r.error = Some(format!("{}: {e}", log.display()));
+            return r;
+        }
+    };
+    // Both ends close on exec: the child gets only the write end, as its stdout and
+    // stderr.
+    let (mut reader, writer) = match std::io::pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            r.error = Some(format!("a pipe for the fetch's output: {e}"));
+            return r;
+        }
+    };
+    let err = match writer.try_clone() {
+        Ok(w) => w,
+        Err(e) => {
+            r.error = Some(format!("a pipe for the fetch's output: {e}"));
+            return r;
+        }
+    };
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 64 << 10];
+        let mut kept = 0u64;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let room = FETCH_LOG_BYTES.saturating_sub(kept) as usize;
+                    if room > 0 {
+                        let _ = file.write_all(&buf[..n.min(room)]);
+                        kept += n.min(room) as u64;
+                    }
+                }
+            }
+        }
+        let _ = done.send(());
+    });
+    // The CapCommand, and with it this process's copies of the write end, is consumed
+    // by the spawn.
+    let r = run_capped_with(cmd, spec, writer.into(), err.into(), cancel, r);
+    // A descendant that outlives the child may still hold the pipe: the copy is waited
+    // for briefly, then left to end on its own.
+    let _ = finished.recv_timeout(Duration::from_secs(5));
+    r
+}
+
+fn run_capped_with(
+    cmd: &Command,
+    spec: CapSpec,
+    stdout: Stdio,
+    stderr: Stdio,
+    cancel: &Cancel,
+    mut r: StepRun,
+) -> StepRun {
+    let started = Instant::now();
     let before = children_cpu();
     let child = CapCommand::new(spec, cmd)
         .stdin(Stdio::null())
-        .stdout(file)
-        .stderr(err)
+        .stdout(stdout)
+        .stderr(stderr)
         .spawn();
     let child = match child {
         Ok(c) => c,
@@ -431,6 +620,56 @@ impl Executor for Local {
         checkout(self, &self.root.display().to_string(), c)
     }
 
+    fn gate_preflight(&self, ws: &Workspace, log: &Path, cancel: &Cancel) -> Option<String> {
+        if self.platform != Platform::Macos || !Path::new(&ws.src).join("Cargo.lock").is_file() {
+            return None;
+        }
+        match hgl_ai_seatbelt::needs_profile(self.require_seatbelt) {
+            Ok(false) => return None,
+            Err(_) => return Some("could not determine the builder profile".into()),
+            Ok(true) => {}
+        }
+        // Fetch for this host using the same Cargo home and profile as the recipe.
+        let script = r#"host=$(rustc -vV | sed -n 's/^host: //p')
+cargo fetch --offline --locked --target "$host""#;
+        let step = StepSpec {
+            name: "cargo-preflight".into(),
+            cwd: ".".into(),
+            cargo: None,
+            script: script.into(),
+            env: Vec::new(),
+            mem_bytes: 1 << 30,
+            time: Duration::from_secs(120),
+            address_limit: false,
+        };
+        let cap = CapSpec::new(step.mem_bytes)
+            .with_time(step.time)
+            .with_address_limit(false);
+        match self.profiled_step(ws, &step, log, cancel, cap) {
+            Ok(r) if r.error.as_deref() == Some(crate::store::CARGO_CACHE_MISS) => r.error,
+            // An invalid manifest or lockfile is for the recipe to diagnose.
+            Ok(_) => None,
+            Err(_) => Some("could not start the offline Cargo preflight".into()),
+        }
+    }
+
+    fn fetch_dependencies(
+        &self,
+        ws: &Workspace,
+        cargo: Option<&CargoPaths>,
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<(), String> {
+        if self.platform != Platform::Macos {
+            return Ok(());
+        }
+        match self.mac_mode(ws) {
+            Ok(MacStepMode::MultiUser) => self.profiled_fetch(ws, cargo, log_dir, cancel),
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!("Seatbelt builder-step: {e}")),
+        }
+    }
+
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
@@ -439,15 +678,7 @@ impl Executor for Local {
             return run_capped(&direct_step(ws, step), spec, log, cancel);
         }
 
-        let foreground = ws.job.is_none() && !self.require_seatbelt;
-        hgl_ai_seatbelt::needs_profile(self.require_seatbelt)
-            .and_then(|needs_profile| {
-                MacStepMode::select(
-                    needs_profile,
-                    foreground,
-                    hgl_ai_seatbelt::is_console_developer,
-                )
-            })
+        self.mac_mode(ws)
             .and_then(|mode| {
                 tracing::info!(mode = mode.label(), "macOS local build step");
                 match mode {
@@ -918,6 +1149,24 @@ touch "$TMPDIR/proof""#
     }
 
     #[test]
+    fn profiled_dependency_fetch_is_an_infrastructure_refusal() {
+        for tail in [
+            "error: failed to download `dep v1.2.3`\nCaused by: attempting to make an HTTP request, but --offline was specified",
+            "error: failed to get dep as a dependency\nCaused by: Could not resolve host: index.crates.io",
+            "error: no matching package named dep found\nAs a reminder, you are using offline mode (--offline)",
+        ] {
+            assert!(cargo_fetch_unavailable(tail));
+        }
+        for tail in [
+            "error: expected a semicolon",
+            "a network unit test: Permission denied",
+            "download of dep failed checksum verification",
+        ] {
+            assert!(!cargo_fetch_unavailable(tail));
+        }
+    }
+
+    #[test]
     fn builder_step_reason_bounds_and_redacts_the_command_error() {
         let log = tempfile::NamedTempFile::new().unwrap();
         let secret = format!("ghp_{}", "a".repeat(36));
@@ -930,7 +1179,7 @@ touch "$TMPDIR/proof""#
             ),
         )
         .unwrap();
-        let message = step_diagnostic(log.path());
+        let message = step_diagnostic(&diagnostic_tail(log.path()));
         assert!(message.starts_with("Seatbelt builder-step: tool denied [redacted]"));
         assert!(!message.contains(&secret) && !message.contains('\x1b'));
         assert!(message.len() < 420);

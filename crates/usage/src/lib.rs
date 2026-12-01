@@ -6,12 +6,14 @@
 //! | claude | `claude -p "/usage"` | `orgId/email` of `claude auth status` |
 //! | codex | the last `rate_limits` of the newest `~/.codex/sessions/**/rollout-*.jsonl` | `tokens.account_id` of `~/.codex/auth.json` |
 //! | agy | `agy -p "/usage" --output-format json` | the `applyAuthResult: email=` line of its newest log |
+//! | kimi | Kimi Code's subscription usage endpoint | user id from its profile endpoint |
 //!
 //! Probing costs no model turn: slash commands only. A source that fails or does not parse
 //! skips its runtime or keeps the raw lines; it never fails the collection. No token is
 //! read into a kept value: the account files are parsed into the id fields alone.
 
 pub mod auth;
+mod kimi;
 pub mod parse;
 pub mod unattended;
 
@@ -92,8 +94,13 @@ pub async fn collect(src: &Sources, runtimes: &[Runtime], host: &str) -> Vec<Col
             |r| Collected::Record(Box::new(r)),
         ))
     };
-    let (c, x, a) = tokio::join!(one(Runtime::Claude), one(Runtime::Codex), one(Runtime::Agy));
-    [c, x, a].into_iter().flatten().collect()
+    let (c, x, a, k) = tokio::join!(
+        one(Runtime::Claude),
+        one(Runtime::Codex),
+        one(Runtime::Agy),
+        one(Runtime::Kimi)
+    );
+    [c, x, a, k].into_iter().flatten().collect()
 }
 
 fn require_credential(src: &Sources, rt: Runtime) -> Result<(), String> {
@@ -113,6 +120,7 @@ pub async fn collect_runtime(
         Runtime::Claude => collect_claude(src, host, claude_account(src).await?).await,
         Runtime::Codex => codex(src, host).await,
         Runtime::Agy => agy(src, host).await,
+        Runtime::Kimi => kimi::collect(src, host).await,
     }
 }
 
@@ -129,6 +137,7 @@ pub async fn fingerprint(src: &Sources, runtime: Runtime) -> Result<String, Stri
             let home = src.agy_home.clone().ok_or("no home for agy's logs")?;
             blocking(move || agy_login(&home)).await?
         }
+        Runtime::Kimi => return kimi::fingerprint(src).await,
     };
     Ok(account_fingerprint(&id))
 }

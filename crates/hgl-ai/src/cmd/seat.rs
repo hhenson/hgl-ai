@@ -29,7 +29,7 @@ struct AddArgs {
     /// controller, architect, triage, implementor or reviewer.
     #[arg(long)]
     role: Role,
-    /// claude, codex or agy.
+    /// claude, codex, agy or kimi.
     #[arg(long)]
     runtime: Runtime,
     /// frontier, balanced or fast; the model comes from `[models.<family>]`.

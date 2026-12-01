@@ -123,8 +123,7 @@ pub(crate) fn report_wait<F: Future>(
     }
 }
 
-/// Consult the shared table before running the gate. A bot limit or a delegated
-/// deferral supplies the outcome directly.
+/// Consult the shared table for failed hosted checks before running the gate.
 async fn wait_for_table(
     bus: &Bus,
     repo: &str,
@@ -142,16 +141,10 @@ async fn wait_for_table(
             repo,
             number,
             head,
-            opts.triaged,
             require_hosted_checks,
             chrono::Utc::now(),
         ) {
             TableWord::Ask(_) => return Ok(None),
-            TableWord::Limit => {
-                let line =
-                    format!("{repo} #{number}: the review bot reports its usage limit BOTLIMIT");
-                return Ok(Some(Outcome::new(Kind::BotLimit, line, false, head)));
-            }
             TableWord::NotYet(why) if opts.pinned_main.is_some() => {
                 return Ok(Some(Outcome::new(
                     Kind::Wait,

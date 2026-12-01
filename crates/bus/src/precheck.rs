@@ -1,4 +1,5 @@
 use super::*;
+use futures::TryStreamExt;
 
 impl Bus {
     /// Read the rule list and its revision on either hub layout.
@@ -121,4 +122,156 @@ impl Bus {
         })
         .await
     }
+}
+
+use async_nats::jetstream::context::Publish;
+use hgl_ai_proto::{
+    KV_PRECHECK_REQUESTS, KV_PRECHECK_RUNS,
+    precheck::{RUN_REQUEST_KEYS, RunId, RunReply, RunRequest},
+};
+use serde::Serialize;
+
+/// Read the request and the broker timestamp used to expire it.
+pub struct QueuedRun {
+    pub request: RunRequest,
+    pub created: chrono::DateTime<chrono::Utc>,
+}
+
+impl Bus {
+    /// Create once. A restarted coordinator keeps the original request and deadline.
+    pub async fn precheck_request_create(&self, request: &RunRequest) -> Result<()> {
+        if !request.valid() {
+            return Err(nats("pre-check request", "invalid request"));
+        }
+        let key = run_key("request", &request.id)?;
+        self.precheck_run_create(KV_PRECHECK_REQUESTS, &key, request)
+            .await
+            .map(drop)
+    }
+
+    pub async fn precheck_request_get(&self, id: &RunId) -> Result<Option<QueuedRun>> {
+        let key = run_key("request", id)?;
+        let kv = self.precheck_mailbox(KV_PRECHECK_REQUESTS).await?;
+        let Some(message) = kv.get(&key).await? else {
+            return Ok(None);
+        };
+        let invalid = || BusError::Undecodable {
+            key: "pre-check request".into(),
+        };
+        let request: RunRequest =
+            serde_json::from_slice(&message.payload).map_err(|_| invalid())?;
+        if request.id != *id || !request.valid() {
+            return Err(invalid());
+        }
+        let created = chrono::DateTime::from_timestamp(
+            message.time.unix_timestamp(),
+            message.time.nanosecond(),
+        )
+        .ok_or_else(|| nats("pre-check request", "invalid timestamp"))?;
+        Ok(Some(QueuedRun { request, created }))
+    }
+
+    /// The worker lists only request subjects, without a consumer or sequential stream reads.
+    pub async fn precheck_requests(&self) -> Result<Vec<RunId>> {
+        let kv = self.precheck_mailbox(KV_PRECHECK_REQUESTS).await?;
+        let stream = kv.stream().await?;
+        let info = format!("{}.STREAM.INFO.KV_{KV_PRECHECK_REQUESTS}", kv.api);
+        let prefix = format!("$KV.{KV_PRECHECK_REQUESTS}.precheck.request.");
+        self.guarded(&info, async {
+            let mut subjects = stream
+                .info_with_subjects(format!("$KV.{KV_PRECHECK_REQUESTS}.{RUN_REQUEST_KEYS}"))
+                .await
+                .map_err(|e| nats("listing pre-check requests", e))?;
+            let mut ids = Vec::new();
+            while let Some((subject, _)) = subjects
+                .try_next()
+                .await
+                .map_err(|e| nats("listing pre-check requests", e))?
+            {
+                if let Some((digest, binding)) = subject
+                    .strip_prefix(&prefix)
+                    .and_then(|name| name.split_once('.'))
+                    && let Ok(binding) = Seat::new(binding)
+                {
+                    let id = RunId {
+                        digest: digest.to_owned(),
+                        binding,
+                    };
+                    if id.valid() {
+                        ids.push(id);
+                    }
+                }
+            }
+            Ok(ids)
+        })
+        .await
+    }
+
+    /// Reserve the one model invocation before starting it. A claim left by an
+    /// interrupted invocation gives no verdict and still prevents another invocation.
+    pub async fn precheck_claim(&self, id: &RunId) -> Result<bool> {
+        self.precheck_run_create(KV_PRECHECK_RUNS, &run_key("claim", id)?, &true)
+            .await
+    }
+
+    pub async fn precheck_reply_get(&self, id: &RunId) -> Result<Option<RunReply>> {
+        let key = run_key("reply", id)?;
+        let kv = self.precheck_mailbox(KV_PRECHECK_RUNS).await?;
+        let Some(message) = kv.get(&key).await? else {
+            return Ok(None);
+        };
+        let invalid = || BusError::Undecodable {
+            key: "pre-check reply".into(),
+        };
+        let reply: RunReply = serde_json::from_slice(&message.payload).map_err(|_| invalid())?;
+        if !reply.valid() {
+            return Err(invalid());
+        }
+        Ok(Some(reply))
+    }
+
+    /// The first reply wins, including on a retry after an uncertain publish.
+    pub async fn precheck_reply_create(&self, id: &RunId, reply: &RunReply) -> Result<bool> {
+        if !reply.valid() {
+            return Err(nats("pre-check reply", "invalid reply"));
+        }
+        self.precheck_run_create(KV_PRECHECK_RUNS, &run_key("reply", id)?, reply)
+            .await
+    }
+
+    async fn precheck_mailbox(&self, bucket: &'static str) -> Result<crate::screen::ScopedKv<'_>> {
+        self.scoped_kv(
+            KV_PRECHECK_REQUESTS,
+            "precheck.request.0000000000000000000000000000000000000000.probe",
+        )
+        .await
+        .map(|kv| kv.with_bucket(bucket))
+    }
+
+    async fn precheck_run_create(
+        &self,
+        bucket: &'static str,
+        key: &str,
+        record: &impl Serialize,
+    ) -> Result<bool> {
+        let payload =
+            serde_json::to_vec(record).map_err(|_| nats("pre-check run", "invalid record"))?;
+        check_value_size("pre-check run", payload.len())?;
+        let kv = self.precheck_mailbox(bucket).await?;
+        match kv
+            .update(key, Publish::build().payload(payload.into()), 0)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(BusError::Conflict { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn run_key(kind: &str, id: &RunId) -> Result<String> {
+    if !id.valid() {
+        return Err(nats("pre-check run", "invalid run ID"));
+    }
+    Ok(format!("precheck.{kind}.{}.{}", id.digest, id.binding))
 }

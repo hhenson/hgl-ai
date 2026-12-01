@@ -202,7 +202,7 @@ impl<'a> FakeRunner<'a> {
 }
 
 impl Runner for FakeRunner<'_> {
-    async fn run(&self, model: &Model, prompt: &str) -> Reply {
+    async fn run(&self, _: &Bus, _: &RunId, model: &Model, prompt: &str) -> Result<Reply> {
         self.calls.fetch_add(1, SeqCst);
         self.entered.notify_one();
         if let Some(resume) = self.resume {
@@ -227,7 +227,7 @@ impl Runner for FakeRunner<'_> {
             "failed" => RunStatus::Failed,
             _ => RunStatus::Complete,
         };
-        Reply {
+        Ok(Reply {
             status,
             text: text.to_string(),
             tokens: Some(Tokens {
@@ -235,7 +235,7 @@ impl Runner for FakeRunner<'_> {
                 output: 10,
                 ..Tokens::default()
             }),
-        }
+        })
     }
 }
 
@@ -701,4 +701,127 @@ async fn shadow_request_survives_restart_and_only_enforcing_runs_return_findings
     assert!(
         matches!(enforcing.check(&gh,&b,&s,req).await.unwrap(),JudgementResult::Finished(f) if f.findings.contains_key("PC-10") && f.checked_rules.contains("PC-10"))
     );
+}
+
+#[tokio::test]
+async fn remote_judgement_reuses_mailbox_reply_and_rechecks_head_and_rules() {
+    use crate::cmd::precheck::judgement::remote::scripted_timeout;
+    use hgl_ai_proto::precheck::{ModelStatus, RunReply};
+
+    for change in ["none", "head", "rules"] {
+        let Some(h) = hub() else { return };
+        let coord = bus(&h).await;
+        let worker = Bus::connect_url(&h.url, None).await.unwrap();
+        let version = seed(&coord).await;
+        let gh = ScriptedGh {
+            change_kind: Change::Head,
+            ..Default::default()
+        };
+        let models = models(&["fast"]);
+        let runner = scripted_timeout(Duration::from_secs(5));
+        let settings = settings();
+        let req = request();
+        let check = check_request(version);
+        let run = evaluate_at(
+            &gh,
+            &coord,
+            &settings,
+            &req,
+            &models,
+            &runner,
+            Some((&check, false)),
+        );
+        let answer = async {
+            let id = loop {
+                if let Some(id) = worker.precheck_requests().await.unwrap().pop() {
+                    break id;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let queued = worker.precheck_request_get(&id).await.unwrap().unwrap();
+            assert!(worker.precheck_claim(&id).await.unwrap());
+            assert!(!queued.request.prompt.contains("forged evidence"));
+            let answer = FakeRunner::new()
+                .run(&worker, &id, &models[0], &queued.request.prompt)
+                .await
+                .unwrap();
+            if change == "head" {
+                gh.change.store(true, SeqCst);
+            }
+            if change == "rules" {
+                let (rules, rev) = coord.precheck_rules_get().await.unwrap().unwrap();
+                worker.precheck_rules_set(&rules, rev).await.unwrap();
+            }
+            worker
+                .precheck_reply_create(
+                    &id,
+                    &RunReply {
+                        status: ModelStatus::Complete,
+                        text: answer.text,
+                        tokens: answer.tokens,
+                    },
+                )
+                .await
+                .unwrap();
+            id
+        };
+        let (report, id) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, answer) })
+                .await
+                .unwrap();
+        let report = report.unwrap();
+        let status = if change == "none" {
+            RunStatus::Complete
+        } else {
+            RunStatus::Stale
+        };
+        assert_eq!(report.runs[0].status, status);
+        if change == "none" {
+            // Rewind to the durable worker reply and reconstruct coordinator state.
+            let key = format!("precheck.judgement.{}", id.digest);
+            let entry = coord.state_get(&key).await.unwrap().unwrap();
+            coord.state_update(&key, "", entry.revision).await.unwrap();
+            let reopened = Bus::connect_url(&h.url, None).await.unwrap();
+            let report = evaluate_at(
+                &gh,
+                &reopened,
+                &settings,
+                &req,
+                &models,
+                &runner,
+                Some((&check, false)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.runs[0].status, RunStatus::Complete);
+            assert!(!worker.precheck_claim(&id).await.unwrap());
+        }
+    }
+}
+
+#[tokio::test]
+async fn remote_judgement_with_no_worker_records_a_timeout_without_a_verdict() {
+    use crate::cmd::precheck::judgement::remote::scripted_timeout;
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let version = seed(&b).await;
+    let req = check_request(version);
+    let report = evaluate_at(
+        &ScriptedGh::default(),
+        &b,
+        &settings(),
+        &request(),
+        &models(&["fast"]),
+        &scripted_timeout(Duration::from_millis(200)),
+        Some((&req, false)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.runs[0].status, RunStatus::TimedOut);
+    let JudgementResult::Finished(evaluation) = report.routing_result(&req, false) else {
+        panic!("missing worker should finish the round");
+    };
+    assert!(evaluation.findings.is_empty());
+    assert!(evaluation.checked_rules.is_empty());
+    assert!(evaluation.missing_round);
 }

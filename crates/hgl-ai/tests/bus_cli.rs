@@ -216,6 +216,33 @@ fn ok(o: &Output) -> String {
     out(o)
 }
 
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn train_order_cli_recovers_bad_state_and_reports_lock_contention() {
+    let Some(hub) = Hub::start("train-order") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
+    bus.state_put("train.order.alpha", "not-an-order")
+        .await
+        .unwrap();
+    let held = hgl_ai_gh::lock::LandLock::acquire(&bus, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let blocked = hub.run(&["gh", "train", "order", "alpha", "set", "7", "3"]);
+    assert_eq!(blocked.status.code(), Some(3), "{}", err(&blocked));
+    held.release().await;
+    assert_eq!(
+        ok(&hub.run(&["gh", "train", "order", "alpha", "set", "7", "3"])).trim(),
+        "7 3"
+    );
+    assert_eq!(
+        ok(&hub.run(&["gh", "train", "order", "alpha", "show"])).trim(),
+        "7 3"
+    );
+}
+
 /// `hgl-ai init`, the system installer's upgrade step, retires the viewer's consumers on
 /// `HGL_TREES`, which it no longer reads (hgl-ai#173), and leaves the fleet's alone.
 #[test]
@@ -281,7 +308,7 @@ fn notes_send_wait_peek() {
     };
     assert_eq!(
         ok(&hub.run(&["init"])),
-        "provisioned HGL_NOTES HGL_ROUTING HGL_OWNER HGL_USAGE_LOG HGL_STATE HGL_HOSTS HGL_TREES HGL_LOCKS HGL_ENDED HGL_THREADS HGL_METRICS HGL_CONSOLE HGL_SLACK HGL_SCREEN HGL_PRECHECK HGL_USAGE HGL_BUILD HGL_VERDICTS\n"
+        "provisioned HGL_NOTES HGL_ROUTING HGL_OWNER HGL_USAGE_LOG HGL_STATE HGL_HOSTS HGL_TREES HGL_LOCKS HGL_ENDED HGL_THREADS HGL_METRICS HGL_CONSOLE HGL_SLACK HGL_SCREEN HGL_PRECHECK HGL_PRECHECK_REQUESTS HGL_PRECHECK_RUNS HGL_USAGE HGL_BUILD HGL_VERDICTS\n"
     );
     let json: serde_json::Value = serde_json::from_str(&ok(&hub.run(&["--json", "init"]))).unwrap();
     assert!(

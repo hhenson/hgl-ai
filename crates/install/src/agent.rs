@@ -47,7 +47,7 @@ pub fn plan(sys: &dyn System, cfg: &Config, seat: &str, cwd: Option<PathBuf>) ->
     let r = cfg
         .resolve(&sc.binding)
         .map_err(|e| other(format!("seat {seat}: {e}")))?;
-    let bin = sys.which(r.runtime.as_str()).ok_or_else(|| {
+    let bin = crate::skill::runtime_bin(sys, None, r.runtime).ok_or_else(|| {
         other(format!(
             "{} is not on PATH; install it and sign in",
             r.runtime
@@ -72,6 +72,9 @@ pub fn plan(sys: &dyn System, cfg: &Config, seat: &str, cwd: Option<PathBuf>) ->
         .args(["new-session", "-d", "-s", &session, "-c"])
         .arg(cwd.display().to_string());
     for (k, v) in vars {
+        cmd = cmd.arg("-e").arg(format!("{k}={v}"));
+    }
+    if let Some((k, v)) = hgl_ai_config::model_env(&r) {
         cmd = cmd.arg("-e").arg(format!("{k}={v}"));
     }
     let cmd = cmd.arg(bin.display().to_string()).args(runtime_args(&r));

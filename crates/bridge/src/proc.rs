@@ -18,7 +18,7 @@
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write as _};
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,6 +39,8 @@ pub struct CmdSpec {
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub env: Vec<(OsString, OsString)>,
+    /// Start with only the supplied environment and unattended runtime settings.
+    pub isolated: bool,
     pub cwd: PathBuf,
     /// Prompt bytes delivered on a pipe, then EOF.
     pub input: Vec<u8>,
@@ -155,6 +157,14 @@ pub async fn run_agent(
     if let Some(why) = missing_program(spec) {
         return not_started(Ended::CannotStart(why));
     }
+    if runtime == Runtime::Kimi {
+        if !matches!(launch, AgentLaunch::Seat(_)) {
+            return not_started(Ended::CannotStart("Kimi requires a seat launch".into()));
+        }
+        if let Err(why) = crate::adapter::kimi::check_prompt(&spec.input) {
+            return not_started(Ended::CannotStart(why.into()));
+        }
+    }
     let probe = match unattended::auth_probe(credentials, runtime) {
         Ok(probe) => probe,
         Err(why) => return not_started(Ended::SpawnFailed(why.into())),
@@ -166,6 +176,7 @@ pub async fn run_agent(
             program: spec.program.clone(),
             cwd: spec.cwd.clone(),
             env: spec.env.clone(),
+            isolated: spec.isolated,
             args: vec![arg.into()],
             input: Vec::new(),
         };
@@ -293,7 +304,45 @@ impl AgentEnv {
             ),
             Self::Seat(Runtime::Codex) => matches!(key, "CODEX_HOME" | "OPENAI_API_KEY"),
             Self::Seat(Runtime::Agy) => key == "GEMINI_API_KEY",
+            Self::Seat(Runtime::Kimi) => {
+                // On macOS the Seatbelt profile supplies its own tool paths.
+                matches!(key, "KIMI_CODE_HOME" | "HGL_AI_CONFIG")
+                    || (cfg!(target_os = "linux")
+                        && matches!(
+                            key,
+                            "CARGO_HOME"
+                                | "RUSTUP_HOME"
+                                | "GH_CONFIG_DIR"
+                                | "GIT_CONFIG_GLOBAL"
+                                | "XDG_CONFIG_HOME"
+                                | "XDG_RUNTIME_DIR"
+                                | "DBUS_SESSION_BUS_ADDRESS"
+                        ))
+            }
         }
+    }
+}
+
+fn configure_child_env(
+    cmd: &mut Command,
+    policy: AgentEnv,
+    spec: &CmdSpec,
+    filtered_inherited: Option<impl Iterator<Item = OsString>>,
+) {
+    if let Some(inherited) = filtered_inherited
+        && !matches!(policy, AgentEnv::Host)
+    {
+        // CapCommand replays explicit environment edits when creating the child.
+        for key in inherited {
+            if !policy.allows(&key) {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.envs(unattended::ENV.iter().copied());
+    }
+    // Explicit task and sandbox settings override any removals of inherited values.
+    if !spec.isolated {
+        cmd.envs(spec.env.iter().map(|(key, value)| (key, value)));
     }
 }
 
@@ -315,8 +364,11 @@ async fn run_with_env(
     }
     // For a locked turn the cap inherits the lock on fd 0 even through
     // systemd-run. Retain it on fd 9 while piping the finite prompt to the CLI.
-    let program = if lock.is_some() {
+    let kimi = matches!(env, AgentEnv::Seat(Runtime::Kimi));
+    let program = if lock.is_some() || kimi {
         std::path::Path::new("/bin/sh")
+    } else if spec.isolated {
+        std::path::Path::new("/usr/bin/env")
     } else {
         &spec.program
     };
@@ -324,23 +376,43 @@ async fn run_with_env(
         Ok(cmd) => cmd,
         Err(_) => return not_started(Ended::SpawnFailed("cannot prepare CLI".into())),
     };
-    if lock.is_some() {
-        cmd.args(["-c", r#"exec 9<&0; /bin/cat <&9 | "$@""#, "hgl-ai-turn"])
-            .arg(&spec.program);
+    if kimi {
+        let prompt_arg = crate::adapter::kimi::PROMPT_ARG;
+        let script = if lock.is_some() {
+            format!("exec 9<&0; {prompt_arg}")
+        } else {
+            prompt_arg.to_owned()
+        };
+        cmd.arg("-c").arg(script).arg("hgl-ai-turn");
+    } else if lock.is_some() {
+        cmd.args(["-c", r#"exec 9<&0; /bin/cat <&9 | "$@""#, "hgl-ai-turn"]);
     }
-    if cfg!(target_os = "macos") && !matches!(env, AgentEnv::Host) {
-        // CapCommand replays explicit environment edits when creating the child.
-        for (key, _) in std::env::vars_os() {
-            if !env.allows(&key) {
-                cmd.env_remove(key);
-            }
+    if spec.isolated {
+        if lock.is_some() || kimi {
+            cmd.arg("/usr/bin/env");
         }
-        cmd.envs(unattended::ENV.iter().copied());
+        cmd.arg("-i");
+        for (key, value) in unattended::ENV {
+            cmd.arg(format!("{key}={value}"));
+        }
+        for (key, value) in &spec.env {
+            let mut assignment = key.clone();
+            assignment.push("=");
+            assignment.push(value);
+            cmd.arg(assignment);
+        }
+        cmd.arg(format!("{MARKER}={marker}"));
     }
+    if lock.is_some() || spec.isolated || kimi {
+        cmd.arg(&spec.program);
+    }
+    configure_child_env(
+        &mut cmd,
+        env,
+        spec,
+        (kimi || cfg!(target_os = "macos")).then(|| std::env::vars_os().map(|(key, _)| key)),
+    );
     cmd.args(&spec.args).current_dir(&spec.cwd);
-    for (k, v) in &spec.env {
-        cmd.env(k, v);
-    }
     cmd.env(MARKER, marker);
     let (stdin, piped) = match lock {
         Some(l) => match l.input(&spec.input) {
@@ -553,13 +625,13 @@ pub(crate) fn missing_program(spec: &CmdSpec) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn executable(p: &std::path::Path) -> bool {
+pub(crate) fn executable(p: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(not(unix))]
-fn executable(p: &std::path::Path) -> bool {
+pub(crate) fn executable(p: &std::path::Path) -> bool {
     p.is_file()
 }
 
@@ -1019,6 +1091,8 @@ mod tests {
         assert!(!AgentEnv::Screen.allows("CLAUDE_CODE_OAUTH_TOKEN".as_ref()));
         for rt in Runtime::ALL {
             assert!(AgentEnv::Seat(*rt).allows("PATH".as_ref()));
+            assert!(AgentEnv::Seat(*rt).allows("GH_TOKEN".as_ref()));
+            assert!(AgentEnv::Seat(*rt).allows("GITHUB_TOKEN".as_ref()));
             assert!(!AgentEnv::Seat(*rt).allows("HGL_AI_HUB_CREDENTIAL".as_ref()));
             assert!(!AgentEnv::Seat(*rt).allows("SSH_AUTH_SOCK".as_ref()));
             assert_eq!(
@@ -1029,7 +1103,64 @@ mod tests {
                 AgentEnv::Seat(*rt).allows("OPENAI_API_KEY".as_ref()),
                 *rt == Runtime::Codex
             );
+            assert_eq!(
+                AgentEnv::Seat(*rt).allows("KIMI_CODE_HOME".as_ref()),
+                *rt == Runtime::Kimi
+            );
         }
+        let kimi = AgentEnv::Seat(Runtime::Kimi);
+        assert!(!kimi.allows("KIMI_MODEL_API_KEY".as_ref()));
+        assert!(!kimi.allows("GEMINI_API_KEY".as_ref()));
+    }
+
+    #[test]
+    fn seat_environment_preserves_kimi_linux_tool_config() {
+        let kimi = AgentEnv::Seat(Runtime::Kimi);
+        for key in [
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "GH_CONFIG_DIR",
+            "GIT_CONFIG_GLOBAL",
+            "XDG_CONFIG_HOME",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ] {
+            assert_eq!(
+                kimi.allows(key.as_ref()),
+                cfg!(target_os = "linux"),
+                "{key}"
+            );
+            assert!(!AgentEnv::Screen.allows(key.as_ref()), "{key}");
+        }
+    }
+
+    #[test]
+    fn macos_seat_keeps_task_environment_after_filtering_inherited_values() {
+        let mut spec = sh("", std::path::Path::new("."));
+        spec.env = vec![
+            ("CARGO_TARGET_DIR".into(), "task/build".into()),
+            ("HGL_AI_TASK_DIR".into(), "task".into()),
+        ];
+        let mut cmd = unattended::command(&spec.program).unwrap();
+        configure_child_env(
+            &mut cmd,
+            AgentEnv::Seat(Runtime::Codex),
+            &spec,
+            Some(
+                [
+                    "CARGO_TARGET_DIR",
+                    "HGL_AI_TASK_DIR",
+                    "HGL_AI_HUB_CREDENTIAL",
+                ]
+                .into_iter()
+                .map(OsString::from),
+            ),
+        );
+        let edits: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        let edit = |key: &str| edits.get(std::ffi::OsStr::new(key)).copied();
+        assert_eq!(edit("CARGO_TARGET_DIR"), Some(Some("task/build".as_ref())));
+        assert_eq!(edit("HGL_AI_TASK_DIR"), Some(Some("task".as_ref())));
+        assert_eq!(edit("HGL_AI_HUB_CREDENTIAL"), Some(None));
     }
 
     /// A value of `HGL_AI_TURN` unique per process and per call, as `Bridge::next_marker`
@@ -1047,6 +1178,7 @@ mod tests {
             program: "sh".into(),
             args: vec!["-c".into(), script.into()],
             env: vec![],
+            isolated: false,
             cwd: cwd.to_path_buf(),
             input: vec![],
         }

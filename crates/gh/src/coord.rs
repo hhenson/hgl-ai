@@ -26,6 +26,7 @@ use crate::table::{self, Alert, HoldChange, PrInfo, RateLimit, Row, Table};
 use crate::{Error, Result, Settings, intake, state, store};
 
 mod alerts;
+mod conflicts;
 mod harvest;
 mod tiers;
 
@@ -44,15 +45,23 @@ pub struct CoordOpts {
 
 /// One round's read: the pull requests, the allowance, and repositories with no answer.
 pub async fn round<G: Gh>(gh: &G, s: &Settings) -> Result<(Vec<PrInfo>, RateLimit, Vec<String>)> {
+    parse_batch(s, &read_batch(gh, s).await?)
+}
+
+async fn read_batch(gh: &impl Gh, s: &Settings) -> Result<Value> {
     let q = table::batch_query(s.repos.len());
     let mut vars = vec![("owner".to_string(), s.owner.clone())];
     for (i, r) in s.repos.iter().enumerate() {
         vars.push((format!("r{i}"), r.clone()));
     }
     let vars: Vec<(&str, String)> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    let pages = exec::graphql(gh, &q, &vars, false).await?;
+    let mut pages = exec::graphql(gh, &q, &vars, false).await?;
+    Ok(pages.remove(0))
+}
+
+fn parse_batch(s: &Settings, batch: &Value) -> Result<(Vec<PrInfo>, RateLimit, Vec<String>)> {
     table::parse_batch(
-        &pages[0],
+        batch,
         &s.repos,
         &s.review_bot,
         &s.note_authors,
@@ -117,8 +126,59 @@ async fn publish(
         None => (Vec::new(), 0),
     };
     let queue = alerts::stage(b, s, pending, &table::alerts(&prev, infos), revision).await?;
-    b.state_update(state::KEY_PRS, &t.render(), revision)
-        .await?;
+    let mut rendered = t.render();
+    for repo in s.repos.iter().filter(|repo| s.train_allowed(repo)) {
+        let order = match crate::train::preferred_order(b, repo).await {
+            Ok(order) => order,
+            Err(Error::Invalid(_)) => {
+                tracing::warn!("invalid preferred train order for {repo}");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let train = match crate::train::read(b, repo).await {
+            Ok(train) => train,
+            Err(Error::Invalid(_)) => {
+                tracing::warn!("invalid train state for {repo}");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        for (position, number) in order.into_iter().enumerate() {
+            let car = train.train.cars.iter().find(|car| car.pr == number);
+            let info = infos
+                .iter()
+                .find(|info| info.row.repo == *repo && info.row.number == number);
+            let current = car.zip(info).is_some_and(|(car, info)| {
+                car.head == info.row.head
+                    && info.ready_at.is_some()
+                    && matches!(
+                        info.note,
+                        Some(crate::bot::NoteState::Ready | crate::bot::NoteState::Approved)
+                    )
+            });
+            let status = if car.is_some_and(|car| car.asked.is_some()) {
+                "conflict"
+            } else if current {
+                "ready"
+            } else if info.is_some_and(|info| {
+                info.ready_at.is_some()
+                    && matches!(
+                        info.note,
+                        Some(crate::bot::NoteState::Ready | crate::bot::NoteState::Approved)
+                    )
+            }) {
+                "waiting-review"
+            } else {
+                "author-working"
+            };
+            rendered.push_str(&format!(
+                "# train\t{repo}\t{number}\t{}\t{status}\n",
+                position + 1
+            ));
+        }
+    }
+    b.state_update(state::KEY_PRS, &rendered, revision).await?;
     queue.drain(b, s).await
 }
 
@@ -278,6 +338,23 @@ pub async fn run_with_judgement<G: Gh>(
     out: &mut impl Write,
     judgement: &impl routing::Judgement,
 ) -> Result<()> {
+    run_with_hook(gh, s, bus, o, out, judgement, || async {}).await
+}
+
+/// Invoke the supplied train driver after each successful, unheld coordinator round.
+pub async fn run_with_hook<G: Gh, F, Fut>(
+    gh: &G,
+    s: &Settings,
+    bus: Option<&Bus>,
+    o: &CoordOpts,
+    out: &mut impl Write,
+    judgement: &impl routing::Judgement,
+    mut train: F,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let bus = if o.dry_run { None } else { bus };
     if let Err(auth) = exec::check_auth(gh).await {
         if let Err(e) = retry_alerts(bus, s).await {
@@ -339,17 +416,35 @@ pub async fn run_with_judgement<G: Gh>(
         } else {
             Ok(())
         };
-        let read = round(gh, s).await;
+        let read = async {
+            let batch = read_batch(gh, s).await?;
+            let (infos, rate, missing) = parse_batch(s, &batch)?;
+            Ok((batch, infos, rate, missing))
+        }
+        .await;
         if read.is_err()
             && let Err(e) = retry_alerts(bus, s).await
         {
             tracing::warn!("retrying coordinator alerts: {e}");
         }
         match read {
-            Ok((infos, rate, missing)) => {
+            Ok((batch, infos, rate, missing)) => {
                 for m in &missing {
                     tracing::warn!("{}: no answer for this repository", s.full(m));
                 }
+                let change = table::hold_after(&rate, s.hold_below, hold.as_deref(), now);
+                let mut scan_error = None;
+                let conflicts = if matches!(change, HoldChange::Set(_)) {
+                    None
+                } else {
+                    match conflicts::survey(gh, s, &batch).await {
+                        Ok(counts) => counts,
+                        Err(error) => {
+                            scan_error = Some(error);
+                            None
+                        }
+                    }
+                };
                 let t = Table {
                     read: infos
                         .first()
@@ -357,8 +452,8 @@ pub async fn run_with_judgement<G: Gh>(
                         .unwrap_or_else(utc_now_stamp),
                     rate: Some(rate.clone()),
                     rows: infos.iter().map(|i| i.row.clone()).collect(),
+                    conflicts,
                 };
-                let change = table::hold_after(&rate, s.hold_below, hold.as_deref(), now);
                 match bus {
                     None => {
                         let _ = out.write_all(t.render().as_bytes());
@@ -392,6 +487,15 @@ pub async fn run_with_judgement<G: Gh>(
                     HoldChange::Set(v) => hold = Some(v),
                     HoldChange::Clear => hold = None,
                     HoldChange::Keep => {}
+                }
+                if let Some(Error::RateLimited(m)) = scan_error {
+                    hold =
+                        Some(on_rate_limit(gh, bus, last_rate.as_ref(), &m, Utc::now(), out).await);
+                    if o.once {
+                        return Err(Error::RateLimited(m));
+                    }
+                } else if let Some(error) = scan_error {
+                    tracing::warn!("checking PR conflicts: {error}");
                 }
                 if let Some(b) = bus
                     && !hold
@@ -434,6 +538,13 @@ pub async fn run_with_judgement<G: Gh>(
                         Err(e) => tracing::warn!("routing review notes: {e}"),
                         Ok(()) => {}
                     }
+                }
+                if bus.is_some()
+                    && !hold
+                        .as_deref()
+                        .is_some_and(|h| table::hold_active(h, Utc::now()))
+                {
+                    train().await;
                 }
             }
             Err(Error::RateLimited(m)) => {

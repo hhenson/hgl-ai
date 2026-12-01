@@ -110,6 +110,39 @@ pub(super) async fn bus(h: &Hub) -> Bus {
 
 const HEAD: &str = "1f461fa77bba922fe81383df4c475feb58b7c233";
 
+/// Add complete, empty label and linked-issue replies to older train scripts.
+fn auto_land_fixture(gh: FakeGh, full: &str, main: &str) -> FakeGh {
+    use crate::exec::Output;
+    use serde_json::json;
+    {
+        let mut rules = gh.rules.lock().unwrap();
+        for (_, output, _) in rules.iter_mut() {
+            if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&output.stdout)
+                && value.get("state").is_some()
+                && value.get("head").is_some()
+                && value.get("base").is_some()
+            {
+                value["base"]["sha"] = json!(main);
+                value["base"]["repo"] = json!({"full_name":full});
+                if value["head"].get("repo").is_none() {
+                    value["head"]["repo"] = json!({"full_name":full});
+                }
+                value["changed_files"] = json!(1);
+                value["labels"] = json!([]);
+                output.stdout = value.to_string();
+            }
+        }
+        rules.insert(0, ("closingIssuesReferences".into(), Output { ok: true, stdout: r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#.into(), stderr: String::new() }, false));
+    }
+    let mut gh = gh;
+    for pr in [1, 2, 3, 7, 8, 9, 10, 980] {
+        gh = gh
+            .on(&format!("issues/{pr}/labels?per_page=100"), "[]")
+            .on(&format!("issues/{pr}/events?per_page=100"), "[]");
+    }
+    gh.on("issues/980", &json!({"number":980,"labels":[],"repository_url":format!("https://api.github.com/repos/{full}")}).to_string())
+}
+
 fn locked(r: Result<LandLock, Error>) -> String {
     match r {
         Err(Error::Locked(m)) => m,
@@ -590,8 +623,7 @@ impl Racing {
     }
 }
 
-/// A fresh `prs` table whose row for the wrapper's pull request `n` says the review bot is
-/// at its usage limit: the gate's table check would stop a landing there (BOTLIMIT).
+/// A fresh `prs` table whose row for the wrapper's pull request `n` reports a bot limit.
 async fn bot_limit_row(b: &Bus, n: u64) {
     let text = format!(
         "# read {}\nhgl-project\t{n}\t{}\topen\tlimit\t0\tpass\t{}\n",
@@ -640,6 +672,8 @@ mod intent;
 mod landing;
 #[path = "tests/live/lock.rs"]
 mod lock;
+#[path = "tests/live/merge_ready.rs"]
+mod merge_ready;
 #[path = "tests/live/pins.rs"]
 mod pins;
 #[path = "tests/live/precheck.rs"]
@@ -662,3 +696,7 @@ mod train_front;
 #[cfg(feature = "integration-tests")]
 #[path = "tests/live/routing_tiers.rs"]
 mod routing_tiers;
+
+#[cfg(feature = "integration-tests")]
+#[path = "tests/live/bump_import.rs"]
+mod bump_import;

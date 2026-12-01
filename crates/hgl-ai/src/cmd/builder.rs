@@ -68,6 +68,50 @@ async fn pr_ended(
     }))
 }
 
+/// Tell the controller about each `[[builder.remote]]` entry the lanes skip, with
+/// `send`. Once per start; a note that cannot be sent is logged.
+async fn alert_refused<F, Fut>(cfg: &hgl_ai_config::Config, mut send: F)
+where
+    F: FnMut(hgl_ai_proto::Note) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let refused = service::refused_remotes(cfg);
+    if refused.is_empty() {
+        return;
+    }
+    let to = match hgl_ai_proto::Seat::new(cfg.github.controller.clone()) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("no controller seat to alert ({e})");
+            return;
+        }
+    };
+    for (label, why) in refused {
+        let sent = match service::refusal_note(&cfg.host, &to, &label, &why) {
+            Ok(n) => send(n).await,
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = sent {
+            tracing::warn!("alerting {to} that builder {label} is refused: {e}");
+        }
+    }
+}
+
+/// The alerts first, then the lanes: a configuration whose every entry is refused ends
+/// the builder with its error, after the controller has been told why (hgl-ai#555).
+async fn lanes_after_alerts<F, Fut>(
+    cfg: &hgl_ai_config::Config,
+    send: F,
+    lanes: impl FnOnce() -> Result<Vec<Arc<service::Lane>>, service::ServiceError>,
+) -> Result<Vec<Arc<service::Lane>>, service::ServiceError>
+where
+    F: FnMut(hgl_ai_proto::Note) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    alert_refused(cfg, send).await;
+    lanes()
+}
+
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     if matches!(
         args.cmd,
@@ -75,7 +119,17 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             require_seatbelt: true
         }
     ) {
-        hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::BuilderStep)?;
+        use hgl_ai_seatbelt::probe::NodeCanary;
+        if hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::BuilderStep)?
+            == Some(NodeCanary::NotFound)
+        {
+            tracing::warn!(
+                "Seatbelt: {}; steps that need node will not run",
+                NodeCanary::NotFound.line()
+            );
+        }
+        // The dependency fetch runs before every build's steps (hgl-ai#555).
+        hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::Fetch)?;
     }
     let cfg = ctx.load_config()?;
     // The builder's own hub user, where it has one: it alone writes the verdicts.
@@ -112,12 +166,23 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             if let Some(reason) = &verdict_write_denial {
                 tracing::warn!("gate builds will be reported not run: {reason}");
             }
-            let lanes = service::configured_lanes(
+            // A refused entry is skipped, not fatal: the others serve (hgl-ai#555).
+            let lanes = lanes_after_alerts(
                 &cfg,
-                service::ssh_program(),
-                require_seatbelt,
-                hgl_ai_build::exec::ssh::Conn::new,
-            )?;
+                |n| {
+                    let bus = &bus;
+                    async move { bus.send(&n).await.map(drop).map_err(|e| e.to_string()) }
+                },
+                || {
+                    service::configured_lanes(
+                        &cfg,
+                        service::ssh_program(),
+                        require_seatbelt,
+                        hgl_ai_build::exec::ssh::Conn::new,
+                    )
+                },
+            )
+            .await?;
             let github = cfg.github.clone();
             let bus = Arc::new(bus);
             let pr_ended = if verdict_write_denial.is_none() && cfg.builder.image_digest.is_none() {
@@ -192,4 +257,50 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
     }
     Ok(EXIT_OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// hgl-ai#559 review (r5 4): with no local builder and every remote refused, the
+    /// builder ends with an error, and the controller has its alert first.
+    #[tokio::test]
+    async fn an_all_refused_configuration_alerts_before_it_fails() {
+        let mut cfg = hgl_ai_config::Config::new("hub");
+        cfg.builder.local = false;
+        cfg.builder.remote.push(
+            toml::from_str("platform = 'macos'\nssh = 'mac192'\nlabel = 'mac192'\nwork_dir = '/w'\nshell = 'sh'")
+                .unwrap(),
+        );
+        let sent = std::cell::RefCell::new(Vec::new());
+        let result = lanes_after_alerts(
+            &cfg,
+            |n| {
+                sent.borrow_mut().push(n);
+                async { Ok(()) }
+            },
+            || {
+                assert_eq!(sent.borrow().len(), 1, "the lanes came before the alert");
+                service::lanes_with(&cfg, "ssh".into(), |_, _, _, _, _| {
+                    panic!("a refused remote was connected")
+                })
+            },
+        )
+        .await;
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("every [[builder.remote]] is refused")
+        );
+        let sent = sent.into_inner();
+        assert_eq!(sent[0].recipient.as_str(), cfg.github.controller);
+        assert!(
+            sent[0].body.contains("builder entry mac192 refused"),
+            "{}",
+            sent[0].body
+        );
+    }
 }

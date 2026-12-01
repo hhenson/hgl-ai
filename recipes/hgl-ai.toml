@@ -38,7 +38,7 @@ else
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**"]
+paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**"]
 memcap_gb = 64
 time = "40m"
 parser = "cargo"
@@ -76,6 +76,17 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "fetch-integration"
+# Real cargo fetch and npm ci: the dependency fetch runs no project code (hgl-ai#555).
+run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib exec::fetch::"
+platforms = ["linux", "macos"]
+paths = ["crates/build/src/exec/**", "crates/seatbelt/**", "crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
 name = "hub-health-integration"
 run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib hub::live::health_with_rendered_conf -- --exact"
 platforms = ["linux", "macos"]
@@ -96,7 +107,8 @@ else
   cd crates/console/web && npm ci --no-audit --no-fund && npm run typecheck && npm test && npm run build && git diff --exit-code --stat -- dist && test -z "$(git status --porcelain -- dist)"
 fi
 '''
-platforms = ["linux", "macos"]
+# macOS off until #583 (node aborts under the builder-step Seatbelt profile); #584 restores it.
+platforms = ["linux"]
 paths = ["crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**"]
 memcap_gb = 32
 # Node and WASM reserve far more address space than they use.
@@ -136,6 +148,16 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "bridge-kimi-integration"
+run = "cargo test -p hgl-ai-bridge --locked --features integration-tests tests::kimi"
+platforms = ["linux", "macos"]
+paths = ["crates/bridge/**", "crates/usage/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
 name = "gh-routing-integration"
 run = "cargo test -p hgl-ai-gh --locked --features integration-tests live_tests::routing_tiers"
 platforms = ["linux", "macos"]
@@ -161,6 +183,26 @@ run = "cargo test -p hgl-ai --locked --features integration-tests --test bus_cli
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "precheck-worker-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli precheck::precheck_worker_reuses_a_durable_result_after_restart -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "crates/install/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "release-import-integration"
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib live_tests::bump_import"
+platforms = ["linux", "macos"]
+paths = ["release.toml", "crates/gh/src/bump*", "crates/gh/src/bump/**", "crates/gh/src/release/**", "crates/gh/src/tests/live/bump_import.rs", "crates/bus/**", "Cargo.*", "recipes/hgl-ai.toml"]
+memcap_gb = 32
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]

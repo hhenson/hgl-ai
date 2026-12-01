@@ -9,6 +9,9 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+integration-tests = []
+
 [dependencies]
 async-nats.workspace = true
 hgl-ai-seatbelt.workspace = true
@@ -28,8 +31,8 @@ chrono.workspace = true
 libc.workspace = true
 hex.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
