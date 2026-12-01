@@ -169,7 +169,8 @@ webhook_file = "<path to the file holding the webhook URL>"
 ```
 
 The webhook chooses the channel. Each post is the notification's title and a console
-link, for a `p1` question or, when there is no `status_channel`, the hourly `p2` batch.
+link, for a `p1` question, the coordinator's `low` or `critical` disk report
+(docs/protocol.md PROTO-26), or, when there is no `status_channel`, the hourly `p2` batch.
 Replies there have no owner effect. The webhook URL is a secret in a mode-0600 file;
 on unix a file open to group or others is refused.
 

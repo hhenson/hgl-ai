@@ -622,10 +622,14 @@ impl DeliveryApi for FakeDelivery {
 }
 
 /// A disk with a settable amount of free space.
+/// Free space as set; `u64::MAX` is a failed reading.
 pub struct FixedDisk(pub AtomicU64);
 
 impl DiskProbe for FixedDisk {
     fn free_bytes(&self, _: &Path) -> std::io::Result<u64> {
-        Ok(self.0.load(Ordering::SeqCst))
+        match self.0.load(Ordering::SeqCst) {
+            u64::MAX => Err(std::io::Error::other("no reading")),
+            b => Ok(b),
+        }
     }
 }
