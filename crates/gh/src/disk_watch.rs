@@ -345,8 +345,6 @@ mod tests {
             policy: Default::default(),
             power: Default::default(),
             host: host.into(),
-            policy: Default::default(),
-            power: Default::default(),
             bridge: None,
             seats: Vec::new(),
             memcap_gb: 1,
