@@ -3061,7 +3061,7 @@ mod tests {
                 })
                 .or_default();
             past.reviewed_heads.extend([prior.clone(), "9".repeat(40)]);
-            past.prior_clean = Some((reviewer.clone(), prior.clone()));
+            past.prior_clean = Some((reviewer.clone(), prior.clone(), None));
             past.earlier.insert(
                 reviewer.clone(),
                 EarlierReview {
