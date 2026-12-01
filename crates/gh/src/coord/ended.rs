@@ -647,7 +647,11 @@ mod tests {
         let two = [rec(11, B, 55), rec(12, H, 55)];
         let merged = pr(12, "MERGED", H);
         assert_eq!(end(&two, &[pr(11, "OPEN", B), merged.clone()]), None);
-        assert_eq!(end(&two, &[merged.clone()]), None, "11 unanswered");
+        assert_eq!(
+            end(&two, std::slice::from_ref(&merged)),
+            None,
+            "11 unanswered"
+        );
         assert!(end(&two, &[pr(11, "CLOSED", B), merged.clone()]).is_some());
         // A pull request recorded for an earlier assignment proves nothing for the newest.
         let older = [rec(12, H, 40), rec(13, B, 55)];
