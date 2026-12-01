@@ -282,6 +282,7 @@ Assignment agreed with the owner, 2026-11-27 (HPH: "lets use that for now"), fro
 | Implementation, cross-cutting refactors (analyser, IR) | Opus high | Astra 6.2 xhigh | Terra |
 | Implementation, tooling (hgl-ai, scripts, CI) | Opus high | Sol 6.2 xhigh | — |
 | Review (gate) | Neon xhigh or Carbon high | Astra 6.2 xhigh (fast) | Opus (lenient verdicts) |
+| Review (specification and Core) | Astra 6.2 high | Carbon high | — |
 | Review (design, code, logic) | Carbon high | Neon xhigh | — |
 | Build agent, mechanical | Sol 6.2 high | Hydrogen high | — |
 | Coordinator, bridge, builder, merge queue | no model | — | — |
@@ -323,6 +324,9 @@ sending the assignment. An empty pool chooses none.
 
 When ROLE-11 requires a receipt, its reviewer is never of the author's family.
 A change a GPT model wrote needs a Neon or Carbon receipt in that case.
+The controller routes specification and Core reviews by hand, following the
+owner's 2026-12-01 preference in [#641](https://github.com/hhenson/hgl-ai/issues/641)
+within ROLE-11's eligibility rules.
 
 - **ROLE-14 — Spread by subscription.** The table spreads work over the three
   subscriptions (GPT implements runtime work, Claude refactors and tooling, Gemini

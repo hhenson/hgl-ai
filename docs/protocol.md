@@ -538,9 +538,9 @@ standing Ready while it is retained.
   `"verdict":"clean"`. `gh signoff` posts one comment at the full head before
   sending the receipt to the controller. The gate checks the sender against the
   registered architect role and family and excludes seats with an author tree
-  for the PR. Sign-off carries through verified ROLE-11 merges. An explicit
-  GitHub approval from the owner at the current head also satisfies the sign-off
-  gate. Independent review still applies when `review_receipt` is enabled.
+  for the PR. The sign-off receipt must name the current head. An explicit
+  GitHub approval from the owner at that head also satisfies the sign-off gate.
+  Independent review still applies when `review_receipt` is enabled.
 
   The owner-question gate reads the PR and its GitHub closing issue references.
   A configured label or an open `HGL_THREADS` question for any of those items
