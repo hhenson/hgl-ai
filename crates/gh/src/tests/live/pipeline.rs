@@ -8,7 +8,7 @@ use crate::bot::{BotState, NoteState};
 use crate::gate::{Kind, Outcome};
 use crate::pipeline;
 use crate::table::{Checks, PrInfo, Row};
-use crate::train::{Car, Train};
+use crate::train::{Car, MergeKind, Train};
 
 const MAIN: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
 const PUSHED: &str = "9999999999999999999999999999999999999999";
@@ -233,6 +233,45 @@ async fn a_push_or_a_moved_main_voids_the_gate_result_receipt_and_verdict() {
     assert_eq!(car["state"], "entered");
     assert_eq!(car["gate"], Value::Null);
     assert_eq!(car["builds"][0]["state"], "missing");
+}
+
+#[tokio::test]
+async fn a_repository_without_receipts_shows_no_pending_review() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = pipeline_settings();
+    let car = Car {
+        pr: 7,
+        own: PUSHED.into(),
+        ready_at: "20261201T000000Z".into(),
+        head: HEAD.into(),
+        ahead: Some(MAIN.into()),
+        merge: Some(MergeKind::Author),
+        asked: None,
+        asked_at: None,
+        // What `request_review` records, with or without a request.
+        review_asked: Some(HEAD.into()),
+        rebuild: false,
+        unproven: false,
+        tool_merges: Vec::new(),
+    };
+    let train = Train {
+        cars: vec![car],
+        ..Train::default()
+    };
+    b.state_put("train.alpha", &serde_json::to_string(&train).unwrap())
+        .await
+        .unwrap();
+    b.state_put(state::KEY_PRS, "# read 20261201T000000Z\n")
+        .await
+        .unwrap();
+    for (receipts, want) in [(true, "waiting for review"), (false, "entered")] {
+        s.gates.get_mut("alpha").unwrap().review_receipt = receipts;
+        pipeline::publish(&b, &s, &infos(HEAD), &batch(8))
+            .await
+            .unwrap();
+        assert_eq!(cars(&table(&b).await)[0]["state"], want, "{receipts}");
+    }
 }
 
 #[tokio::test]

@@ -42,6 +42,7 @@ fn facts<'a>(car: Option<(usize, &'a Car)>, seen: Option<&'a Seen>) -> Facts<'a>
         left: None,
         left_gate: None,
         seen,
+        receipts: true,
         reviewed: true,
         author: "w1",
         builds: &[],
@@ -165,6 +166,48 @@ fn a_push_the_train_has_not_read_is_not_would_merge() {
     let mut f = facts(Some((0, &car)), Some(&merge));
     f.head = OTHER;
     assert_eq!(state_of(&f).0, "entered");
+}
+
+#[test]
+fn a_merge_only_review_is_pending_only_where_one_was_asked_and_the_gate_waits_for_it() {
+    let mut merged = car();
+    merged.merge = Some(MergeKind::Author);
+    merged.review_asked = Some(HEAD.into());
+    let waiting = seen(
+        Kind::Blocked,
+        "alpha #7 no clean review BLOCKED",
+        true,
+        false,
+    );
+    let mut building = seen(Kind::Wait, "alpha #7 no verdict WAIT", true, true);
+    building.building = true;
+    let passes = seen(Kind::WouldMerge, "alpha #7 ok WOULD-MERGE", false, true);
+    let failed = seen(
+        Kind::Blocked,
+        "alpha #7 local build failed BLOCKED",
+        false,
+        false,
+    );
+    let state = |seen: Option<&Seen>, receipts: bool| {
+        let mut f = facts(Some((0, &merged)), seen);
+        f.receipts = receipts;
+        f.reviewed = false;
+        state_of(&f)
+    };
+    let asked = (
+        "waiting for review",
+        "a merge-only review is asked".to_string(),
+    );
+    assert_eq!(state(None, true), asked);
+    assert_eq!(state(Some(&waiting), true), asked);
+    // The gate's own result, once past the review or blocked for good.
+    assert_eq!(state(Some(&building), true).0, "waiting for build");
+    assert_eq!(state(Some(&passes), true).0, "would merge");
+    assert_eq!(state(Some(&failed), true).0, "blocked");
+    // No receipt needed: the train asked nobody.
+    assert_eq!(state(None, false).0, "entered");
+    assert_eq!(state(Some(&building), false).0, "waiting for build");
+    assert_eq!(state(Some(&passes), false).0, "would merge");
 }
 
 #[test]

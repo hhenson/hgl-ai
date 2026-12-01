@@ -358,6 +358,8 @@ struct Facts<'a> {
     left_gate: Option<&'a str>,
     /// The gate's result for exactly this head and base.
     seen: Option<&'a Seen>,
+    /// The repository asks for review receipts (`review_receipt`).
+    receipts: bool,
     reviewed: bool,
     author: &'a str,
     builds: &'a [Build],
@@ -428,9 +430,13 @@ fn judge(f: &Facts) -> (&'static str, Option<String>) {
         if car.head != f.head {
             return ("entered", some("the head moved since the train read it"));
         }
+        // The train marks `review_asked` without asking where no receipt is needed, and
+        // a gate past the review, or blocked for good, says what holds the car.
         if car.merge == Some(MergeKind::Author)
             && car.review_asked.as_deref() == Some(f.head)
+            && f.receipts
             && !f.reviewed
+            && f.seen.is_none_or(|s| !s.approved && s.retry)
         {
             return ("waiting for review", some("a merge-only review is asked"));
         }
@@ -642,6 +648,7 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
                 .find(|g| g.pr == pr && g.head == head && g.word == Kind::Blocked.word())
                 .map(|g| g.reason.as_str()),
             seen,
+            receipts: s.gate_rules(repo).receipt,
             reviewed: receipt.is_some(),
             author: if seats.is_empty() {
                 "the author"
