@@ -228,9 +228,37 @@ impl IsClosed for GhClosed {
     }
 }
 
-/// A pull request's state and final head, for the clean-only removal (hgl-ai#538). `None`
-/// when `gh` cannot tell: the tree is kept.
-impl hgl_ai_tree::clean::PrFinal for GhClosed {
+/// GitHub's pull requests, for the clean-only removal (hgl-ai#538). `None` when `gh` cannot
+/// tell: the tree is kept.
+impl hgl_ai_tree::clean::GitHubPulls for GhClosed {
+    fn pulls_with(&self, repo: &str, sha: &str) -> Option<Vec<hgl_ai_tree::clean::Pull>> {
+        // A full commit id only: it goes into the request path.
+        hgl_ai_proto::check_head(sha).ok()?;
+        let args = [
+            "api".to_string(),
+            format!(
+                "repos/{}/{repo}/commits/{sha}/pulls?per_page=100",
+                self.owner
+            ),
+        ]
+        .to_vec();
+        let out = self.rt.block_on(self.gh.as_ref()?.exec(args, None)).ok()?;
+        if !out.ok {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_str(&out.stdout).ok()?;
+        v.as_array()?
+            .iter()
+            .map(|p| {
+                Some(hgl_ai_tree::clean::Pull {
+                    number: p.get("number")?.as_u64()?,
+                    merged: p.get("merged_at").is_some_and(|m| !m.is_null()),
+                    head: p.pointer("/head/sha")?.as_str()?.to_string(),
+                })
+            })
+            .collect()
+    }
+
     fn pr_state(&self, repo: &str, pr: u64) -> Option<hgl_ai_tree::clean::PrState> {
         use hgl_ai_tree::clean::PrState;
         let args = [

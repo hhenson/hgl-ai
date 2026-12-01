@@ -171,7 +171,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"```json\n{\"rule\"
     let trees = Trees::new(&cfg, Git::default()).unwrap();
     let deps = Deps {
         closed: Arc::new(hgl_ai_tree::stale::Unknown),
-        pr: Arc::new(|_: &str, _: u64| None),
+        pr: Arc::new(hgl_ai_tree::stale::Unknown),
         title: Arc::new(|_: &str, _: u64| panic!("the screen has no issue-title lookup")),
         disk: Arc::new(Statvfs),
     };

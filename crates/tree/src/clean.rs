@@ -1,30 +1,32 @@
-//! Clean-only removal of a merged task's tree (hgl-ai#538, docs/protocol.md PROTO-25): the
-//! owning bridge removes its own idle tree when nothing in it can be lost. Pull-based and
-//! local: no end note, no fence, no salvage, because nothing that would need salvage is ever
-//! removed. Anything else, any doubt, an error or a failed read: the tree is kept, with the
-//! reason.
+//! Clean-only removal of a merged task's tree (hgl-ai#538, docs/protocol.md PROTO-25, the
+//! architect's amendment 2 on #538): the owning bridge removes its own idle tree when nothing
+//! in it can be lost. Pull-based and local: no end note, no recorded pull request, no
+//! salvage, because nothing that would need salvage is ever removed. Anything else, any
+//! doubt, an error or a failed read: the tree is kept, with the reason.
 //!
 //! The caller holds the tree's turn lock. Checked in this order, all of it again on each
 //! call:
 //!
-//! 1. `task.json` reads. An implementor tree records the pull request and the head the
-//!    bridge pushed (`pr`, `pr_head`); a review tree is its pull request (the task's number)
-//!    and the commit it was made at (`start`).
-//! 2. GitHub first: the pull request is merged and its final head is the recorded head (a
-//!    review tree: merged or closed).
-//! 3. Beside `src`, only the bridge's own entries ([`BRIDGE_ENTRIES`]).
-//! 4. The checkout last, read with pinned flags: no merge, rebase, cherry-pick, revert or
-//!    bisect in progress; no `skip-worktree` or `assume-unchanged` bit; `git status` shows
-//!    nothing staged, unstaged or untracked; an ignored path only under a known build-output
-//!    path ([`is_build_output`]); `HEAD` is the recorded head (a review tree: `start`).
+//! 1. `task.json` reads and names the tree; beside `src`, only the bridge's own entries
+//!    ([`BRIDGE_ENTRIES`]).
+//! 2. The checkout's `HEAD` and state: no merge, rebase, cherry-pick, revert or bisect in
+//!    progress. An implementor tree's `HEAD` differs from `start` (the task made commits);
+//!    a review tree's is `start` (the commit it was made at).
+//! 3. GitHub: an implementor tree's `HEAD` is in a merged pull request of its repository
+//!    (`commits/{sha}/pulls`) whose final head is `HEAD`, or has `HEAD` as an ancestor
+//!    (after fetching `refs/pull/N/head`). No branch name and no recorded pull request is
+//!    consulted. A review tree's pull request (its task's number) is merged or closed.
+//! 4. The checkout, read with pinned flags: no `skip-worktree` or `assume-unchanged` bit;
+//!    `git status` shows nothing staged, unstaged or untracked; an ignored path only under a
+//!    known build-output path ([`is_build_output`]); `HEAD` unchanged since step 2.
 //! 5. `git worktree remove` without `--force` is the last gate; then the bridge's entries,
-//!    the local branch when its tip is the merged head, and the directory.
+//!    the local branch when its tip is `HEAD`, and the directory.
 
 use std::path::Path;
 
-use hgl_ai_proto::{Seat, TaskKey};
+use hgl_ai_proto::{Seat, TaskKey, check_head};
 
-use crate::{Removed, Result, TASK_FILE, TaskFile, TreeError, Trees, read_task};
+use crate::{Removed, Result, TASK_FILE, TreeError, Trees, read_task};
 
 /// What GitHub says of a pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,14 +36,30 @@ pub enum PrState {
     Closed,
 }
 
-/// GitHub's word on a pull request; `None` when it cannot tell (the tree is kept).
-pub trait PrFinal {
+/// A pull request GitHub associates with a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pull {
+    pub number: u64,
+    pub merged: bool,
+    /// Its final head.
+    pub head: String,
+}
+
+/// GitHub's word on pull requests; `None` when it cannot tell (the tree is kept).
+pub trait GitHubPulls {
+    /// The pull requests of `repo` that contain commit `sha` (`commits/{sha}/pulls`).
+    fn pulls_with(&self, repo: &str, sha: &str) -> Option<Vec<Pull>>;
+    /// The state of pull request `pr` of `repo`.
     fn pr_state(&self, repo: &str, pr: u64) -> Option<PrState>;
 }
 
-impl<F: Fn(&str, u64) -> Option<PrState>> PrFinal for F {
-    fn pr_state(&self, repo: &str, pr: u64) -> Option<PrState> {
-        self(repo, pr)
+/// Never asks: every answer unknown, every tree kept.
+impl GitHubPulls for crate::stale::Unknown {
+    fn pulls_with(&self, _: &str, _: &str) -> Option<Vec<Pull>> {
+        None
+    }
+    fn pr_state(&self, _: &str, _: u64) -> Option<PrState> {
+        None
     }
 }
 
@@ -124,7 +142,7 @@ impl Trees {
         seat: &Seat,
         task: &TaskKey,
         review: bool,
-        gh: &dyn PrFinal,
+        gh: &dyn GitHubPulls,
     ) -> Result<Clean> {
         let dir = self.layout.task_dir(seat, task, review)?;
         let Ok(m) = std::fs::symlink_metadata(&dir) else {
@@ -134,9 +152,8 @@ impl Trees {
             return kept("not a directory");
         }
         let dir = self.layout.confine_existing(&dir)?;
-        // 1. The task file, read again here.
-        let record = dir.join(TASK_FILE);
-        if !std::fs::symlink_metadata(&record).is_ok_and(|m| m.is_file()) {
+        // 1. The task file, read again here, and nothing of anyone else's beside `src`.
+        if !std::fs::symlink_metadata(dir.join(TASK_FILE)).is_ok_and(|m| m.is_file()) {
             return kept("no readable task.json");
         }
         let Ok(f) = read_task(&dir) else {
@@ -145,25 +162,8 @@ impl Trees {
         if (f.seat.as_str(), &f.task(), f.review) != (seat.as_str(), task, review) {
             return kept("task.json names another tree");
         }
-        let (pr, expected) = match expected_head(&f) {
-            Ok(x) => x,
-            Err(why) => return kept(why),
-        };
-        // 2. GitHub first.
-        match gh.pr_state(&f.repo, pr) {
-            Some(PrState::Merged { head }) if head.eq_ignore_ascii_case(&expected) || review => {}
-            Some(PrState::Closed) if review => {}
-            Some(PrState::Merged { .. }) => {
-                return kept(format!("pull request #{pr} merged at another head"));
-            }
-            Some(PrState::Open) => return kept(format!("pull request #{pr} is open")),
-            Some(PrState::Closed) => return kept(format!("pull request #{pr} closed unmerged")),
-            None => return kept(format!("no answer from GitHub for #{pr}")),
-        }
-        // 3. Beside `src`: the bridge's own entries only.
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(rd) => rd,
-            Err(_) => return kept("the task directory cannot be read"),
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return kept("the task directory cannot be read");
         };
         for e in entries {
             let Ok(e) = e else {
@@ -175,13 +175,21 @@ impl Trees {
                 return kept(format!("{name} beside src"));
             }
         }
-        // 4. The checkout last.
         let src = dir.join("src");
         if !std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
             return kept("no checkout");
         }
-        if let Err(why) = self.checkout_is_clean(&src, &expected) {
-            return kept(why);
+        // 2. Its HEAD, and nothing in progress.
+        let head = match self.head_and_state(&src) {
+            Ok(h) => h,
+            Err(why) => return kept(why),
+        };
+        let start = f.start.trim();
+        if review && !head.eq_ignore_ascii_case(start) {
+            return kept("HEAD is not the commit the review tree was made at");
+        }
+        if !review && head.eq_ignore_ascii_case(start) {
+            return kept("no commits of the task");
         }
         let Some(clone) = self
             .layout
@@ -192,6 +200,34 @@ impl Trees {
             return kept("no clone");
         };
         let _guard = self.lock_clone(&task.repo)?;
+        // 3. GitHub.
+        if review {
+            match gh.pr_state(&task.repo, task.issue) {
+                Some(PrState::Merged { .. } | PrState::Closed) => {}
+                Some(PrState::Open) => {
+                    return kept(format!("pull request #{} is open", task.issue));
+                }
+                None => return kept(format!("no answer from GitHub for #{}", task.issue)),
+            }
+        } else {
+            let Some(pulls) = gh.pulls_with(&task.repo, &head) else {
+                return kept("no answer from GitHub for HEAD");
+            };
+            let mut found = false;
+            for p in pulls.iter().filter(|p| p.merged) {
+                if p.head.eq_ignore_ascii_case(&head) || self.contains(&clone, p, &head)? {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return kept("HEAD is in no merged pull request's final head");
+            }
+        }
+        // 4. The checkout last.
+        if let Err(why) = self.checkout_is_clean(&src, &head) {
+            return kept(why);
+        }
         // 5. The last gate: git's own refusal of anything it would lose.
         let out = self
             .git
@@ -203,7 +239,7 @@ impl Trees {
             ));
         }
         let freed_bytes = crate::dir_size(&dir);
-        // The branch, when its tip is the merged head: everything on it is merged.
+        // The branch, when its tip is that HEAD: everything on it is in the merge.
         let mut local_branch = None;
         if let Some(b) = f.local().filter(|_| !review) {
             let tip = self.git.output(
@@ -215,7 +251,7 @@ impl Trees {
                     &format!("refs/heads/{b}"),
                 ],
             )?;
-            if tip.ok && tip.stdout.trim().eq_ignore_ascii_case(&expected) {
+            if tip.ok && tip.stdout.trim().eq_ignore_ascii_case(&head) {
                 let out = self.git.output(&clone, ["branch", "-D", b])?;
                 if out.ok {
                     local_branch = Some(b.to_string());
@@ -243,39 +279,80 @@ impl Trees {
         }))
     }
 
-    /// Rule 4: the checkout read with pinned flags. `Err` is why it is not clean.
-    fn checkout_is_clean(&self, src: &Path, expected: &str) -> std::result::Result<(), String> {
-        let git = |args: &[&str]| {
-            let mut all: Vec<&str> = PINNED.to_vec();
-            all.extend_from_slice(args);
-            self.git
-                .output(src, all)
-                .ok()
-                .filter(|o| o.ok)
-                .map(|o| o.stdout)
-                .ok_or_else(|| format!("git {} cannot be read", args.join(" ")))
-        };
-        let git_dir = git(&["rev-parse", "--absolute-git-dir"])?;
+    /// Whether `head` is an ancestor of pull request `p`'s final head, fetched as
+    /// `refs/pull/N/head` into the clone (under its lock).
+    fn contains(&self, clone: &Path, p: &Pull, head: &str) -> Result<bool> {
+        if check_head(&p.head).is_err() {
+            return Ok(false);
+        }
+        let refspec = format!("+refs/pull/{}/head:refs/hgl-ai/pull/{}", p.number, p.number);
+        if !self
+            .git
+            .output(clone, ["fetch", "--quiet", "origin", &refspec])?
+            .ok
+        {
+            return Ok(false);
+        }
+        let fetched = self.git.output(
+            clone,
+            [
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/hgl-ai/pull/{}", p.number),
+            ],
+        )?;
+        if !fetched.ok || !fetched.stdout.trim().eq_ignore_ascii_case(&p.head) {
+            return Ok(false);
+        }
+        self.git
+            .check(clone, ["merge-base", "--is-ancestor", head, &p.head])
+    }
+
+    /// The checkout's `HEAD`, and that no operation is in progress. `Err` is why not.
+    fn head_and_state(&self, src: &Path) -> std::result::Result<String, String> {
+        let git_dir = self.pinned(src, &["rev-parse", "--absolute-git-dir"])?;
         let git_dir = Path::new(git_dir.trim());
         for state in IN_PROGRESS {
             if git_dir.join(state).exists() {
                 return Err(format!("an operation is in progress ({state})"));
             }
         }
+        let head = self.pinned(src, &["rev-parse", "HEAD"])?.trim().to_string();
+        check_head(&head).map_err(|_| "HEAD cannot be read".to_string())?;
+        Ok(head)
+    }
+
+    fn pinned(&self, src: &Path, args: &[&str]) -> std::result::Result<String, String> {
+        let mut all: Vec<&str> = PINNED.to_vec();
+        all.extend_from_slice(args);
+        self.git
+            .output(src, all)
+            .ok()
+            .filter(|o| o.ok)
+            .map(|o| o.stdout)
+            .ok_or_else(|| format!("git {} cannot be read", args.join(" ")))
+    }
+
+    /// Rule 4: the checkout read with pinned flags, at `head`. `Err` is why it is not clean.
+    fn checkout_is_clean(&self, src: &Path, head: &str) -> std::result::Result<(), String> {
         // `S`: skip-worktree; a lower-case tag: assume-unchanged.
-        for line in git(&["ls-files", "-v"])?.lines() {
+        for line in self.pinned(src, &["ls-files", "-v"])?.lines() {
             let tag = line.chars().next().unwrap_or(' ');
             if tag == 'S' || tag.is_ascii_lowercase() {
                 return Err("an index entry is marked skip-worktree or assume-unchanged".into());
             }
         }
-        let status = git(&[
-            "status",
-            "--porcelain=v2",
-            "--untracked-files=all",
-            "--ignored=matching",
-            "--ignore-submodules=none",
-        ])?;
+        let status = self.pinned(
+            src,
+            &[
+                "status",
+                "--porcelain=v2",
+                "--untracked-files=all",
+                "--ignored=matching",
+                "--ignore-submodules=none",
+            ],
+        )?;
         for line in status.lines() {
             match line.split_once(' ') {
                 Some(("!", path)) if is_build_output(path) => {}
@@ -285,24 +362,12 @@ impl Trees {
                 _ => return Err("uncommitted changes".into()),
             }
         }
-        let head = git(&["rev-parse", "HEAD"])?;
-        if !head.trim().eq_ignore_ascii_case(expected) {
-            return Err("HEAD is not the recorded head".into());
+        // Unchanged since it was read before GitHub was asked.
+        let now = self.head_and_state(src)?;
+        if !now.eq_ignore_ascii_case(head) {
+            return Err("HEAD moved".into());
         }
         Ok(())
-    }
-}
-
-/// The pull request and the commit the checkout must be at: an implementor tree's
-/// recorded ones; a review tree's own pull request (its task's number) and the commit it was
-/// made at.
-fn expected_head(f: &TaskFile) -> std::result::Result<(u64, String), &'static str> {
-    if f.review {
-        return Ok((f.issue, f.start.clone()));
-    }
-    match (f.pr, f.pr_head.as_deref()) {
-        (Some(pr), Some(head)) => Ok((pr, head.to_string())),
-        _ => Err("no pull request recorded"),
     }
 }
 

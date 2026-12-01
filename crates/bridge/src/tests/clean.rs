@@ -1,16 +1,14 @@
 //! hgl-ai#538 (PROTO-25): the bridge's daily report removes its own merged, clean trees
-//! under their turn lock, lists the kept ones with the reason, and an `assign` or
-//! `sendback` clears the recorded pull request.
+//! under their turn lock, and lists the kept ones with the reason.
 
 use super::*;
-use hgl_ai_tree::clean::PrState;
+use hgl_ai_tree::clean::Pull;
 
-/// Commit and push work in the seat's tree of `demo#issue`, and record it as pull request
-/// `pr`'s at that head. Returns the head.
-fn pushed_and_recorded(h: &H, dir: &std::path::Path, pr: u64) -> String {
+/// Commit and push work in the tree at `dir`, and have GitHub hold it in pull request `pr`,
+/// merged at that head. Returns the head.
+fn pushed_and_merged(h: &H, dir: &std::path::Path, pr: u64) -> String {
     let src = dir.join("src");
-    let f = hgl_ai_tree::read_task(dir).unwrap();
-    let branch = f.branch.clone().unwrap();
+    let branch = hgl_ai_tree::read_task(dir).unwrap().branch.unwrap();
     commit(&h.git, &src, "work.txt", "done\n", "the work");
     h.git
         .run(
@@ -24,17 +22,20 @@ fn pushed_and_recorded(h: &H, dir: &std::path::Path, pr: u64) -> String {
         .unwrap()
         .trim()
         .to_string();
-    let mut f = f;
-    f.pr = Some(pr);
-    f.pr_head = Some(head.clone());
-    hgl_ai_tree::write_task(dir, &f).unwrap();
+    h.prs.by_sha.lock().unwrap().insert(
+        head.clone(),
+        vec![Pull {
+            number: pr,
+            merged: true,
+            head: head.clone(),
+        }],
+    );
     head
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_report_removes_merged_clean_trees_and_lists_the_kept() {
-    let mut h = harness();
-    h.opts.report_every = Duration::from_secs(3600);
+    let h = harness();
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
     let (tx, j) = h.start(&["w1"]);
     for n in [60, 61] {
@@ -44,17 +45,12 @@ async fn the_report_removes_merged_clean_trees_and_lists_the_kept() {
         );
         eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
     }
-    let (clean, dirty) = (h.work().join("w1/demo-60"), h.work().join("w1/demo-61"));
-    let head = pushed_and_recorded(&h, &clean, 12);
-    let other = pushed_and_recorded(&h, &dirty, 13);
-    std::fs::write(dirty.join("src/notes.txt"), "a draft").unwrap();
-    h.prs.lock().unwrap().insert(12, PrState::Merged { head });
-    h.prs
-        .lock()
-        .unwrap()
-        .insert(13, PrState::Merged { head: other });
     stop(tx, j).await;
-    // The report of a bridge serving w1: the next daily report.
+    let (clean, dirty) = (h.work().join("w1/demo-60"), h.work().join("w1/demo-61"));
+    pushed_and_merged(&h, &clean, 12);
+    pushed_and_merged(&h, &dirty, 13);
+    std::fs::write(dirty.join("src/notes.txt"), "a draft").unwrap();
+    // The next bridge serving w1 runs its daily report at start.
     let (tx, j) = h.start(&["w1"]);
     eventually("the report", || {
         !h.bus
@@ -77,26 +73,29 @@ async fn the_report_removes_merged_clean_trees_and_lists_the_kept() {
     assert!(dirty.join("src/notes.txt").exists(), "kept whole");
 }
 
-/// The decision on #538: an `assign` or `sendback` clears the recorded pull request and
-/// head, so a reused tree is not removed by its earlier pull request.
+/// A tree whose turn lock a turn holds is not judged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_sendback_clears_the_recorded_pull_request() {
+async fn a_held_turn_lock_keeps_the_tree_unjudged() {
     let h = harness();
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
     let (tx, j) = h.start(&["w1"]);
     let a = h.bus.push(
         "w1",
-        note(Kind::Assign, "w1", 62, "[claude] Assign: demo#62"),
+        note(Kind::Assign, "w1", 63, "[claude] Assign: demo#63"),
     );
     eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
-    let dir = h.work().join("w1/demo-62");
-    pushed_and_recorded(&h, &dir, 14);
-    let s = h.bus.push(
-        "w1",
-        note(Kind::Sendback, "w1", 62, "[claude] Sent back: one finding"),
-    );
-    eventually("sendback acked", || h.bus.events(s) == [Ev::Ack]).await;
-    let f = hgl_ai_tree::read_task(&dir).unwrap();
-    assert_eq!((f.pr, f.pr_head), (None, None));
     stop(tx, j).await;
+    let dir = h.work().join("w1/demo-63");
+    pushed_and_merged(&h, &dir, 14);
+    let held = FileLock::try_exclusive(&dir.join(crate::lock::TURN_LOCK))
+        .unwrap()
+        .unwrap();
+    let (tx, j) = h.start(&["w1"]);
+    eventually("the report", || {
+        !h.bus.sent_containing("work_root uses").is_empty()
+    })
+    .await;
+    stop(tx, j).await;
+    drop(held);
+    assert!(dir.join("src/work.txt").exists(), "not judged while held");
 }

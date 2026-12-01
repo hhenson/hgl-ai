@@ -135,13 +135,6 @@ pub struct TaskFile {
     /// Implementor trees: the local branch when it differs from the remote branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_branch: Option<String>,
-    /// Implementor trees: the pull request and the head the bridge recorded for it (hgl-ai#538,
-    /// PROTO-25), cleared by an `assign` or `sendback`. With both, and the pull request merged
-    /// at that head, a clean tree is removed ([`Trees::remove_if_clean`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pr: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pr_head: Option<String>,
 }
 
 impl TaskFile {
@@ -601,8 +594,6 @@ impl Trees {
             base: base_ref,
             main,
             local_branch,
-            pr: None,
-            pr_head: None,
             start,
             created_at: hgl_ai_proto::utc_now_stamp(),
             conflicts: Vec::new(),
@@ -822,8 +813,6 @@ impl Trees {
             class_seq: None,
             handoff_seq: None,
             local_branch: None,
-            pr: None,
-            pr_head: None,
         })
     }
 

@@ -43,8 +43,24 @@ struct H {
     /// The issues whose title was asked for, in order.
     asked: Arc<std::sync::Mutex<Vec<u64>>>,
     title: Arc<dyn crate::IssueTitle + Send + Sync>,
-    /// Pull request states by number, as GitHub would answer; one not here is unknown.
-    prs: Arc<std::sync::Mutex<HashMap<u64, hgl_ai_tree::clean::PrState>>>,
+    /// Pull requests as GitHub would answer; one not here is unknown.
+    prs: Arc<FakePulls>,
+}
+
+/// GitHub's pull requests for a test: by number, and by the commits they contain.
+#[derive(Default)]
+struct FakePulls {
+    by_number: std::sync::Mutex<HashMap<u64, hgl_ai_tree::clean::PrState>>,
+    by_sha: std::sync::Mutex<HashMap<String, Vec<hgl_ai_tree::clean::Pull>>>,
+}
+
+impl hgl_ai_tree::clean::GitHubPulls for FakePulls {
+    fn pulls_with(&self, _: &str, sha: &str) -> Option<Vec<hgl_ai_tree::clean::Pull>> {
+        self.by_sha.lock().unwrap().get(sha).cloned()
+    }
+    fn pr_state(&self, _: &str, pr: u64) -> Option<hgl_ai_tree::clean::PrState> {
+        self.by_number.lock().unwrap().get(&pr).cloned()
+    }
 }
 
 struct Call {
@@ -346,10 +362,7 @@ esac"#,
         );
         let deps = Deps {
             closed: Arc::new(|_: &str, _: u64, _: bool| None),
-            pr: {
-                let prs = self.prs.clone();
-                Arc::new(move |_: &str, n: u64| prs.lock().unwrap().get(&n).cloned())
-            },
+            pr: self.prs.clone(),
             title: self.title.clone(),
             disk: self.disk.clone(),
         };

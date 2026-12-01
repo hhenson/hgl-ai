@@ -203,7 +203,7 @@ fn controllers_are_not_served_unless_named() {
     );
     let deps = Deps {
         closed: Arc::new(|_: &str, _: u64, _: bool| None),
-        pr: Arc::new(|_: &str, _: u64| None),
+        pr: Arc::new(hgl_ai_tree::stale::Unknown),
         title: h.title.clone(),
         disk: h.disk.clone(),
     };
@@ -230,7 +230,7 @@ fn controllers_are_not_served_unless_named() {
     );
     let deps = Deps {
         closed: Arc::new(|_: &str, _: u64, _: bool| None),
-        pr: Arc::new(|_: &str, _: u64| None),
+        pr: Arc::new(hgl_ai_tree::stale::Unknown),
         title: h.title.clone(),
         disk: h.disk.clone(),
     };

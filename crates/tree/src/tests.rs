@@ -2782,12 +2782,43 @@ fn failed_lock_probe_uses_age_fallback() {
     assert!(!held_open_or_age(Ok(false), None));
 }
 
-// hgl-ai#538 (PROTO-25): clean-only removal of a merged task's tree.
+// hgl-ai#538 (PROTO-25, the architect's amendment 2): clean-only removal.
 
-use crate::clean::{Clean, PrState};
+use crate::clean::{Clean, GitHubPulls, PrState, Pull};
 
-/// A tree of task `n` whose work is pushed and recorded as pull request 12's at that head,
-/// with the bridge's own entries beside `src`. Returns its directory and the head.
+/// GitHub for a test: the pull requests containing each commit, and states by number.
+#[derive(Default)]
+struct Gh {
+    by_sha: std::collections::HashMap<String, Vec<Pull>>,
+    by_number: std::collections::HashMap<u64, PrState>,
+    unknown: bool,
+}
+
+impl GitHubPulls for Gh {
+    fn pulls_with(&self, _: &str, sha: &str) -> Option<Vec<Pull>> {
+        (!self.unknown).then(|| self.by_sha.get(sha).cloned().unwrap_or_default())
+    }
+    fn pr_state(&self, _: &str, pr: u64) -> Option<PrState> {
+        self.by_number.get(&pr).cloned()
+    }
+}
+
+/// GitHub with `head` in pull request 12, merged at `final_head`.
+fn merged_with(head: &str, final_head: &str) -> Gh {
+    let mut gh = Gh::default();
+    gh.by_sha.insert(
+        head.to_string(),
+        vec![Pull {
+            number: 12,
+            merged: true,
+            head: final_head.to_string(),
+        }],
+    );
+    gh
+}
+
+/// A tree of task `n` with the task's work committed and pushed, the bridge's own entries
+/// beside `src`. Returns its directory and `HEAD`.
 fn pushed_tree(e: &Env, n: u64) -> (PathBuf, String) {
     let c = e
         .trees
@@ -2798,21 +2829,12 @@ fn pushed_tree(e: &Env, n: u64) -> (PathBuf, String) {
     commit(&e.git, &src, "work.txt", "done\n", "the work");
     push(e, &src, &branch);
     let h = head(e, &src);
-    let mut f = read_task(&c.dir).unwrap();
-    f.pr = Some(12);
-    f.pr_head = Some(h.clone());
-    write_task(&c.dir, &f).unwrap();
     for d in ["tmp", "build/debug", "log", "prompts", "build-logs/1"] {
         std::fs::create_dir_all(c.dir.join(d)).unwrap();
     }
     std::fs::write(c.dir.join("build/debug/out"), "o").unwrap();
     std::fs::write(c.dir.join("turn.lock"), "").unwrap();
     (c.dir, h)
-}
-
-fn merged_at(h: &str) -> impl Fn(&str, u64) -> Option<PrState> + use<> {
-    let h = h.to_string();
-    move |_, pr| (pr == 12).then(|| PrState::Merged { head: h.clone() })
 }
 
 fn exclude(e: &Env, pattern: &str) {
@@ -2835,7 +2857,7 @@ fn a_merged_clean_tree_is_removed_with_its_branch() {
     let local = read_task(&dir).unwrap().local().unwrap().to_string();
     let r = e
         .trees
-        .remove_if_clean(&seat("w1"), &task(90), false, &merged_at(&h))
+        .remove_if_clean(&seat("w1"), &task(90), false, &merged_with(&h, &h))
         .unwrap();
     let Clean::Removed(rm) = r else {
         panic!("{r:?}")
@@ -2848,125 +2870,148 @@ fn a_merged_clean_tree_is_removed_with_its_branch() {
     assert!(!list.contains("demo-90"), "{list}");
 }
 
+/// Amendment 2: a superseded head goes too, when it is an ancestor of the merged pull
+/// request's final head (fetched as `refs/pull/12/head`); a head that is not stays.
+#[test]
+fn a_head_the_merged_pull_request_contains_is_removed() {
+    let e = env();
+    let (dir, h) = pushed_tree(&e, 96);
+    // Another seat carried the branch on, and the pull request merged there.
+    let other = e.root.join("other");
+    e.git
+        .run(
+            &e.root,
+            [
+                "clone",
+                "--quiet",
+                &e.root.join("demo.git").display().to_string(),
+                &other.display().to_string(),
+            ],
+        )
+        .unwrap();
+    e.git.run(&other, ["checkout", "--quiet", &h]).unwrap();
+    let last = commit(&e.git, &other, "later.txt", "l\n", "later work");
+    e.git
+        .run(
+            &other,
+            ["push", "--quiet", "origin", "HEAD:refs/pull/12/head"],
+        )
+        .unwrap();
+    let r = e
+        .trees
+        .remove_if_clean(&seat("w1"), &task(96), false, &merged_with(&h, &last))
+        .unwrap();
+    assert!(matches!(r, Clean::Removed(_)), "{r:?}");
+    assert!(!dir.exists());
+    // Not an ancestor: kept.
+    let (dir, h) = pushed_tree(&e, 97);
+    let r = e
+        .trees
+        .remove_if_clean(&seat("w1"), &task(97), false, &merged_with(&h, &last))
+        .unwrap();
+    assert!(
+        matches!(&r, Clean::Kept(w) if w.contains("no merged pull request")),
+        "{r:?}"
+    );
+    assert!(dir.exists());
+}
+
 /// Every rule keeps the tree when it does not hold (review 6123947379 and the decision on
 /// #538: an ignored draft under src, an extra file beside src).
 #[test]
 fn anything_that_could_be_lost_keeps_the_tree() {
-    type Setup = fn(&Env, &Path, &str);
-    let cases: [(&str, Setup, Option<PrState>); 15] = [
-        (
-            "no pull request recorded",
-            |_, d, _| {
-                let mut f = read_task(d).unwrap();
-                f.pr = None;
-                write_task(d, &f).unwrap();
-            },
-            None,
-        ),
-        ("is open", |_, _, _| {}, Some(PrState::Open)),
-        ("closed unmerged", |_, _, _| {}, Some(PrState::Closed)),
-        (
-            "merged at another head",
-            |_, _, _| {},
-            Some(PrState::Merged {
-                head: "f".repeat(40),
-            }),
-        ),
-        ("no answer from GitHub", |_, _, _| {}, None),
-        (
-            "handoff.md beside src",
-            |_, d, _| std::fs::write(d.join("handoff.md"), "notes").unwrap(),
-            None,
-        ),
-        (
-            "ignored notes/",
-            |e, d, _| {
-                exclude(e, "notes/");
-                std::fs::create_dir_all(d.join("src/notes")).unwrap();
-                std::fs::write(d.join("src/notes/draft.md"), "draft").unwrap();
-            },
-            None,
-        ),
-        (
-            "untracked new.txt",
-            |_, d, _| std::fs::write(d.join("src/new.txt"), "n").unwrap(),
-            None,
-        ),
-        (
-            "uncommitted changes",
-            |_, d, _| std::fs::write(d.join("src/work.txt"), "edited").unwrap(),
-            None,
-        ),
-        (
-            "uncommitted changes",
-            |e, d, _| {
-                std::fs::write(d.join("src/work.txt"), "staged").unwrap();
-                e.git.run(&d.join("src"), ["add", "work.txt"]).unwrap();
-            },
-            None,
-        ),
-        (
-            "uncommitted changes",
-            |_, d, _| std::fs::remove_file(d.join("src/work.txt")).unwrap(),
-            None,
-        ),
-        (
-            "HEAD is not the recorded head",
-            |e, d, _| {
-                commit(&e.git, &d.join("src"), "more.txt", "m\n", "local only");
-            },
-            None,
-        ),
-        (
-            "in progress (MERGE_HEAD)",
-            |e, d, h| {
-                let g = e
-                    .git
-                    .run(&d.join("src"), ["rev-parse", "--absolute-git-dir"])
-                    .unwrap();
-                std::fs::write(Path::new(g.trim()).join("MERGE_HEAD"), h).unwrap();
-            },
-            None,
-        ),
-        (
-            "skip-worktree or assume-unchanged",
-            |e, d, _| {
-                e.git
-                    .run(
-                        &d.join("src"),
-                        ["update-index", "--skip-worktree", "work.txt"],
-                    )
-                    .unwrap();
-            },
-            None,
-        ),
-        (
-            "skip-worktree or assume-unchanged",
-            |e, d, _| {
-                e.git
-                    .run(
-                        &d.join("src"),
-                        ["update-index", "--assume-unchanged", "work.txt"],
-                    )
-                    .unwrap();
-            },
-            None,
-        ),
+    type Setup = fn(&Env, &Path, &str) -> Option<Gh>;
+    let cases: [(&str, Setup); 15] = [
+        ("no commits of the task", |e, d, _| {
+            let start = read_task(d).unwrap().start;
+            e.git
+                .run(&d.join("src"), ["reset", "--quiet", "--hard", &start])
+                .unwrap();
+            None
+        }),
+        ("no merged pull request", |_, _, _| Some(Gh::default())),
+        ("no merged pull request", |_, _, h| {
+            let mut gh = merged_with(h, h);
+            gh.by_sha.get_mut(h).unwrap()[0].merged = false;
+            Some(gh)
+        }),
+        ("no answer from GitHub", |_, _, _| {
+            Some(Gh {
+                unknown: true,
+                ..Gh::default()
+            })
+        }),
+        ("handoff.md beside src", |_, d, _| {
+            std::fs::write(d.join("handoff.md"), "notes").unwrap();
+            None
+        }),
+        ("ignored notes/", |e, d, _| {
+            exclude(e, "notes/");
+            std::fs::create_dir_all(d.join("src/notes")).unwrap();
+            std::fs::write(d.join("src/notes/draft.md"), "draft").unwrap();
+            None
+        }),
+        ("untracked new.txt", |_, d, _| {
+            std::fs::write(d.join("src/new.txt"), "n").unwrap();
+            None
+        }),
+        ("uncommitted changes", |_, d, _| {
+            std::fs::write(d.join("src/work.txt"), "edited").unwrap();
+            None
+        }),
+        ("uncommitted changes", |e, d, _| {
+            std::fs::write(d.join("src/work.txt"), "staged").unwrap();
+            e.git.run(&d.join("src"), ["add", "work.txt"]).unwrap();
+            None
+        }),
+        ("uncommitted changes", |_, d, _| {
+            std::fs::remove_file(d.join("src/work.txt")).unwrap();
+            None
+        }),
+        ("no merged pull request", |e, d, _| {
+            // A local commit beyond the merged head, never pushed.
+            commit(&e.git, &d.join("src"), "more.txt", "m\n", "local only");
+            None
+        }),
+        ("in progress (MERGE_HEAD)", |e, d, h| {
+            let g = e
+                .git
+                .run(&d.join("src"), ["rev-parse", "--absolute-git-dir"])
+                .unwrap();
+            std::fs::write(Path::new(g.trim()).join("MERGE_HEAD"), h).unwrap();
+            None
+        }),
+        ("skip-worktree or assume-unchanged", |e, d, _| {
+            e.git
+                .run(
+                    &d.join("src"),
+                    ["update-index", "--skip-worktree", "work.txt"],
+                )
+                .unwrap();
+            None
+        }),
+        ("skip-worktree or assume-unchanged", |e, d, _| {
+            e.git
+                .run(
+                    &d.join("src"),
+                    ["update-index", "--assume-unchanged", "work.txt"],
+                )
+                .unwrap();
+            None
+        }),
+        ("cannot be read", |_, d, _| {
+            std::fs::write(d.join("src/.git"), "gitdir: ../missing-metadata\n").unwrap();
+            None
+        }),
     ];
-    for (i, (why, setup, state)) in cases.into_iter().enumerate() {
+    for (i, (why, setup)) in cases.into_iter().enumerate() {
         let e = env();
-        let (dir, h) = pushed_tree(&e, 100 + i as u64);
-        setup(&e, &dir, &h);
-        let merged = PrState::Merged { head: h.clone() };
-        let gh_state = match (i, state) {
-            (0 | 5..=14, None) => Some(merged),
-            (4, None) => None,
-            (_, s) => s,
-        };
-        let gh = move |_: &str, _: u64| gh_state.clone();
+        let n = 100 + i as u64;
+        let (dir, h) = pushed_tree(&e, n);
+        let gh = setup(&e, &dir, &h).unwrap_or_else(|| merged_with(&h, &h));
         let r = e
             .trees
-            .remove_if_clean(&seat("w1"), &task(100 + i as u64), false, &gh)
+            .remove_if_clean(&seat("w1"), &task(n), false, &gh)
             .unwrap();
         match r {
             Clean::Kept(reason) => assert!(reason.contains(why), "case {i}: {reason}"),
@@ -2976,25 +3021,8 @@ fn anything_that_could_be_lost_keeps_the_tree() {
     }
 }
 
-/// Missing worktree metadata: git cannot read the checkout, so the tree is kept.
-#[test]
-fn a_checkout_git_cannot_read_is_kept() {
-    let e = env();
-    let (dir, h) = pushed_tree(&e, 91);
-    std::fs::write(dir.join("src/.git"), "gitdir: ../missing-metadata\n").unwrap();
-    let r = e
-        .trees
-        .remove_if_clean(&seat("w1"), &task(91), false, &merged_at(&h))
-        .unwrap();
-    assert!(
-        matches!(&r, Clean::Kept(w) if w.contains("cannot be read")),
-        "{r:?}"
-    );
-    assert!(dir.join("src/work.txt").exists());
-}
-
-/// A review tree: its own pull request merged or closed, its checkout still the commit it
-/// was made at. A reviewer's untracked test program keeps it.
+/// Amendment 2: a review tree goes when its checkout is still the commit it was made at
+/// and its pull request is merged or closed. A reviewer's untracked test program keeps it.
 #[test]
 fn a_review_tree_goes_when_untouched_and_its_pull_request_is_done() {
     let e = env();
@@ -3007,10 +3035,23 @@ fn a_review_tree_goes_when_untouched_and_its_pull_request_is_done() {
         .unwrap();
     e.git.run(&e.seed, ["checkout", "--quiet", "main"]).unwrap();
     for (n, state, probe, removed) in [
-        (92, PrState::Closed, false, true),
-        (93, PrState::Merged { head: head.clone() }, false, true),
-        (94, PrState::Merged { head: head.clone() }, true, false),
-        (95, PrState::Open, false, false),
+        (92, Some(PrState::Closed), false, true),
+        (
+            93,
+            Some(PrState::Merged {
+                head: "f".repeat(40),
+            }),
+            false,
+            true,
+        ),
+        (
+            94,
+            Some(PrState::Merged { head: head.clone() }),
+            true,
+            false,
+        ),
+        (95, Some(PrState::Open), false, false),
+        (98, None, false, false),
     ] {
         let c = e
             .trees
@@ -3026,8 +3067,10 @@ fn a_review_tree_goes_when_untouched_and_its_pull_request_is_done() {
         if probe {
             std::fs::write(c.dir.join("src/probe.rs"), "fn main() {}").unwrap();
         }
-        let s = state.clone();
-        let gh = move |_: &str, pr: u64| (pr == n).then(|| s.clone());
+        let mut gh = Gh::default();
+        if let Some(s) = state {
+            gh.by_number.insert(n, s);
+        }
         let r = e
             .trees
             .remove_if_clean(&seat("r1"), &task(n), true, &gh)
@@ -3036,6 +3079,7 @@ fn a_review_tree_goes_when_untouched_and_its_pull_request_is_done() {
         assert_eq!(c.dir.exists(), !removed, "{n}");
     }
 }
+
 /// hgl-ai#538 (PROTO-25 rule 6): removal salvages first and stops when salvage fails: the
 /// tree, its uncommitted change and its record stay, and a removal once git works salvages
 /// the change before the tree goes.

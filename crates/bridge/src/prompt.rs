@@ -341,8 +341,6 @@ mod tests {
             class: None,
             class_seq: None,
             local_branch: None,
-            pr: None,
-            pr_head: None,
         }
     }
 
