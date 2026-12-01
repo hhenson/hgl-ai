@@ -41,7 +41,7 @@ enum Command {
     SeatbeltProbe {
         role: String,
         console_uid: u32,
-        /// The PATH builder steps get; doctor passes the loaded builder job's.
+        /// The PATH builder steps and the fetch get; doctor passes the loaded builder job's.
         #[arg(long)]
         step_path: Option<std::ffi::OsString>,
     },
@@ -189,10 +189,14 @@ fn dispatch(
                 _ => anyhow::bail!("unknown Seatbelt role"),
             };
             // The doctor's probe also requires a permitted connection (fetch only).
-            let node = hgl_ai_seatbelt::probe::run(role, console_uid, true, step_path.as_deref())?;
+            let probed =
+                hgl_ai_seatbelt::probe::run(role, console_uid, true, step_path.as_deref())?;
             println!("Seatbelt {} verified", role.name());
-            if let Some(node) = node {
+            if let Some(node) = probed.node {
                 println!("{}", node.line());
+            }
+            for line in probed.skipped {
+                println!("{line}");
             }
             Ok(0)
         }),
