@@ -61,6 +61,9 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
 }
 
 fn resolve_models(cfg: &hgl_ai_config::Config) -> anyhow::Result<Vec<Model>> {
+    if !cfg.precheck.models.is_empty() {
+        crate::cmd::client::require_legacy_mode(cfg)?;
+    }
     cfg.precheck
         .models
         .iter()
