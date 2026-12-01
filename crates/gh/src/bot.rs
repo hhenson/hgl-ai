@@ -373,6 +373,8 @@ pub struct ReadyMark {
     /// `created_at` of the latest comment that cleared Ready at `head`: a `ready` note on
     /// the hub at `head` counts only when later (its comment fell outside the comments read).
     pub cleared: Option<String>,
+    /// The standing Ready note, whose author metadata the coordinator records.
+    pub(crate) body: Option<String>,
 }
 
 /// The [`ReadyMark`] the note comments leave at `head`.
@@ -384,7 +386,7 @@ pub fn ready_mark(comments: &[Comment], head: &str) -> ReadyMark {
 /// ends): `comments` are only those after it, and a note in the run may have cleared Ready,
 /// so the mark starts cleared at `gap`. A `Ready` among `comments` marks it again.
 pub fn ready_mark_across(comments: &[Comment], head: &str, gap: Option<&str>) -> ReadyMark {
-    let mut notes: Vec<(&str, NoteState, Option<&str>)> = comments
+    let mut notes: Vec<(&str, NoteState, Option<&str>, &str)> = comments
         .iter()
         .filter_map(|c| {
             let first = c.body.lines().next()?.trim();
@@ -392,6 +394,7 @@ pub fn ready_mark_across(comments: &[Comment], head: &str, gap: Option<&str>) ->
                 c.created_at.as_str(),
                 note_line(first)?,
                 declared_head(first),
+                c.body.as_str(),
             ))
         })
         .collect();
@@ -400,13 +403,15 @@ pub fn ready_mark_across(comments: &[Comment], head: &str, gap: Option<&str>) ->
         declared: None,
         at: None,
         cleared: gap.map(String::from),
+        body: None,
     };
-    for (at, st, declared) in notes {
+    for (at, st, declared, body) in notes {
         let at_head = declared.is_some_and(|d| names_head(d, head));
         let keeps = match st {
             NoteState::Ready if at_head && declared.is_some_and(|d| d.len() >= READY_HEAD_MIN) => {
                 mark.at = Some(at.to_string());
                 mark.declared = declared.map(str::to_owned);
+                mark.body = Some(body.to_string());
                 continue;
             }
             NoteState::Approved => declared.is_none() || at_head,
@@ -416,6 +421,7 @@ pub fn ready_mark_across(comments: &[Comment], head: &str, gap: Option<&str>) ->
             mark.at = None;
             mark.declared = None;
             mark.cleared = Some(at.to_string());
+            mark.body = None;
         }
     }
     mark
@@ -615,7 +621,8 @@ mod tests {
             ReadyMark {
                 declared: Some(H1.to_owned()),
                 at: at(&t(3)),
-                cleared: at(&t(2))
+                cleared: at(&t(2)),
+                body: Some(format!("[codex] (w5) Ready: o/r#7 at {H1}")),
             }
         );
         assert_eq!(mark(&all[..3]).at, at(&t(3)));
@@ -636,7 +643,8 @@ mod tests {
                 ReadyMark {
                     declared: None,
                     at: None,
-                    cleared: at(&t(5))
+                    cleared: at(&t(5)),
+                    body: None,
                 },
                 "{clear}"
             );
@@ -707,6 +715,7 @@ mod tests {
             declared: None,
             at: None,
             cleared: at(&t(4)),
+            body: None,
         };
         assert_eq!(ready_mark_across(&[], H1, gap), cleared);
         assert_eq!(

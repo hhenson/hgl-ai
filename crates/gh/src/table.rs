@@ -6,17 +6,22 @@
 //! # cost <n> remaining <n> resetAt <ISO>
 //! REPO<TAB>NUMBER<TAB>HEAD<TAB>draft|open<TAB>BOT<TAB>UNRESOLVED<TAB>CHECKS<TAB>UPDATED
 //! # pr<TAB>REPO<TAB>NUMBER<TAB>PASSED<TAB>TOTAL
+//! # author<TAB>REPO<TAB>NUMBER<TAB>SEAT<TAB>RUNTIME<TAB>FAMILY<TAB>MODEL
 //! ```
 //!
 //! UPDATED is the UTC time of the reading, in the compact form of a note's `created_at`.
 //! The `# pr` line after a row gives its checks passed and in all, for the console's page;
 //! a row without a rollup has none. A reader of the rows alone skips it, and a reader of it
-//! skips fields after TOTAL.
+//! skips fields after TOTAL. The `# author` line records the standing Ready note's author;
+//! the gate uses its family for ROLE-11 only while the row still names that Ready's head.
 //! Also here: `hold` from the GraphQL allowance, and the alerts a round raises.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::LazyLock;
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use hgl_ai_proto::{Family, Runtime, Seat};
+use regex::Regex;
 use serde_json::Value;
 
 use crate::bot::{
@@ -82,6 +87,70 @@ pub struct Row {
 pub struct PrDetail {
     /// Check runs and status contexts passed (success, neutral, skipped) and in all.
     pub counts: Option<(u64, u64)>,
+    /// Author identity stated by the standing Ready note at this row's head.
+    pub author: Option<PrAuthor>,
+}
+
+/// The author identity a Ready note states for one pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrAuthor {
+    pub seat: Seat,
+    pub runtime: Runtime,
+    pub family: Family,
+    pub model: String,
+}
+
+static READY_RUNTIME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^\[([a-z0-9_.-]+)\]").unwrap());
+static READY_AUTHOR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bauthor\s+([a-z0-9][a-z0-9_-]{0,31})\s*,\s*family\s+([a-z0-9]+)\s*,\s*model\s+([a-z0-9](?:[a-z0-9_.:/-]{0,126}[a-z0-9])?)").unwrap()
+});
+
+fn valid_model(model: &str) -> bool {
+    model.len() <= 128
+        && model
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && model
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'/' | b'-'))
+}
+
+impl PrAuthor {
+    fn from_ready(body: &str) -> Option<Self> {
+        let runtime = READY_RUNTIME.captures(body)?.get(1)?.as_str();
+        let fields = READY_AUTHOR.captures(body)?;
+        let seat = Seat::new(fields[1].to_ascii_lowercase()).ok()?;
+        let runtime = runtime.to_ascii_lowercase().parse().ok()?;
+        let family = fields[2].to_ascii_lowercase().parse().ok()?;
+        let model = fields[3].to_string();
+        valid_model(&model).then_some(Self {
+            seat,
+            runtime,
+            family,
+            model,
+        })
+    }
+
+    fn parse(fields: &[&str]) -> Option<Self> {
+        let [seat, runtime, family, model] = fields else {
+            return None;
+        };
+        let seat = Seat::new(*seat).ok()?;
+        let runtime = runtime.parse().ok()?;
+        let family = family.parse().ok()?;
+        valid_model(model).then_some(Self {
+            seat,
+            runtime,
+            family,
+            model: (*model).to_string(),
+        })
+    }
 }
 
 /// GraphQL's own `rateLimit` (the REST figure for GraphQL is not reliable).
@@ -128,6 +197,12 @@ impl Table {
             if let Some((p, n)) = r.detail.counts {
                 s.push_str(&format!("# pr\t{}\t{}\t{p}\t{n}\n", r.repo, r.number));
             }
+            if let Some(a) = &r.detail.author {
+                s.push_str(&format!(
+                    "# author\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    r.repo, r.number, a.seat, a.runtime, a.family, a.model
+                ));
+            }
         }
         s
     }
@@ -144,7 +219,19 @@ impl Table {
                     });
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("# pr\t") {
+            if let Some(rest) = line.strip_prefix("# author\t") {
+                let fields = rest.split('\t').collect::<Vec<_>>();
+                if fields.len() == 6
+                    && let Some(author) = PrAuthor::parse(&fields[2..])
+                    && let Some(r) = t
+                        .rows
+                        .iter_mut()
+                        .rev()
+                        .find(|r| r.repo == fields[0] && fields[1].parse() == Ok(r.number))
+                {
+                    r.detail.author = Some(author);
+                }
+            } else if let Some(rest) = line.strip_prefix("# pr\t") {
                 if let [repo, num, p, n, ..] = rest.split('\t').collect::<Vec<_>>()[..]
                     && let (Ok(p), Ok(n)) = (p.trim().parse(), n.trim().parse())
                     && let Some(r) = t
@@ -153,9 +240,7 @@ impl Table {
                         .rev()
                         .find(|r| r.repo == repo && num.parse() == Ok(r.number))
                 {
-                    r.detail = PrDetail {
-                        counts: Some((p, n)),
-                    };
+                    r.detail.counts = Some((p, n));
                 }
             } else if let Some(rest) = line.strip_prefix("# read ") {
                 t.read = rest.trim().to_string();
@@ -395,6 +480,7 @@ fn pr_info(
     // Only the fleet's own comments change a note state (anyone can comment).
     let notes = by_note_authors(read_notes, note_authors);
     let mark = ready_mark_across(&notes, &head, gap.as_deref());
+    let author = mark.body.as_deref().and_then(PrAuthor::from_ready);
     let rollup = nodes(p, &["commits"])
         .first()
         .and_then(|c| c.get("commit"))
@@ -430,6 +516,7 @@ fn pr_info(
             head: head.clone(),
             detail: PrDetail {
                 counts: rollup.and_then(check_counts),
+                author,
             },
         },
         branch: p
@@ -876,6 +963,35 @@ mod tests {
         let own = alpha11_with(&[("octo", BACK, T10), ("octo", READY, T11)]);
         assert_eq!(own.note, Some(NoteState::Ready));
         assert_eq!(own.ready_at.as_deref(), Some(T11));
+    }
+
+    #[test]
+    fn standing_ready_records_its_author() {
+        let ready = "[kimi] Ready: alpha#11 at 11111111\nAuthor w14, family kimi, model kimi-code/k3.1-pro.\nunit tests passed";
+        let info = alpha11_with(&[("octo", ready, "2026-01-05T10:00:00Z")]);
+        let author = PrAuthor {
+            seat: Seat::new("w14").unwrap(),
+            runtime: Runtime::Kimi,
+            family: Family::Kimi,
+            model: "kimi-code/k3.1-pro".into(),
+        };
+        assert_eq!(info.row.detail.author, Some(author.clone()));
+        let table = Table {
+            rows: vec![info.row],
+            ..Table::default()
+        };
+        assert_eq!(Table::parse(&table.render()), table);
+
+        let approved = alpha11_with(&[
+            ("octo", ready, "2026-01-05T10:00:00Z"),
+            ("octo", "[claude] Approved.", "2026-01-05T11:00:00Z"),
+        ]);
+        assert_eq!(approved.row.detail.author, Some(author));
+        let sent_back = alpha11_with(&[
+            ("octo", ready, "2026-01-05T10:00:00Z"),
+            ("octo", "[claude] Sent back: fix it", "2026-01-05T11:00:00Z"),
+        ]);
+        assert_eq!(sent_back.row.detail.author, None);
     }
 
     #[test]

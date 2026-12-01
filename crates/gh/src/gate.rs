@@ -6,9 +6,11 @@
 //! - it targets `main`, is open, is not a draft, and has no conflict or blocking review thread;
 //! - for hgl-ai, the tier label meets the minimum at the head being landed;
 //! - unless exempt, it has a clean review receipt (PROTO-19) from a model family none of the
-//!   task's authors used (ROLE-11), read from the hub. It can keep its parent's receipt if
-//!   updating from main only brings in unrelated paths. For hgl-ai, Git verifies receipt carry
-//!   through merges from main, including documentation-only conflict resolutions;
+//!   task's authors used (ROLE-11), read from the hub. Author families come from the per-PR
+//!   Ready record (`HGL_STATE/prs`), falling back to the implementor trees (`HGL_TREES`).
+//!   It can keep its parent's receipt if updating from main only brings in unrelated paths.
+//!   For hgl-ai, Git verifies receipt carry through merges from main, including
+//!   documentation-only conflict resolutions;
 //! - where the repository names local build verdicts, each passed for this head on this
 //!   `main`; then the branch is not brought up to date;
 //! - it is not behind `main`, or `main` moved only in files it does not touch and in none of
@@ -1339,6 +1341,36 @@ fn carry_verdicts(f: &Facts) -> BTreeMap<&str, Verdict> {
     verdicts
 }
 
+/// The family recorded by the standing Ready at this exact pull request head.
+fn recorded_author(text: &str, repo: &str, number: u64, head: &str) -> Option<Family> {
+    crate::table::Table::parse(text)
+        .rows
+        .into_iter()
+        .find(|row| {
+            row.repo == repo && row.number == number && row.head.eq_ignore_ascii_case(head)
+        })?
+        .detail
+        .author
+        .map(|author| author.family)
+}
+
+/// Prefer the per-PR Ready record: another PR of the same issue may own the tree's branch now.
+async fn pr_author_families(
+    bus: &Bus,
+    repo: &str,
+    pr: &Pr,
+    closes: Option<u64>,
+) -> Result<Vec<Family>> {
+    if let Some(entry) = bus.state_get(state::KEY_PRS).await?
+        && let Some(family) = recorded_author(&entry.value, repo, pr.number, &pr.head)
+    {
+        return Ok(vec![family]);
+    }
+    let trees = bus.trees().await?;
+    let issue = closes.unwrap_or_else(|| state::pr_task(&trees, repo, &pr.branch, pr.number));
+    Ok(state::author_families(&trees, repo, issue))
+}
+
 /// Whether the current head has an independently reviewed ancestor whose receipt carries.
 /// Used by the train before requesting a merge-only review, including while CI
 /// is still pending. The landing gate remains authoritative for those checks.
@@ -1358,9 +1390,7 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
     if pr.head != head {
         return Ok(false);
     }
-    let trees = bus.trees().await?;
-    let issue = state::pr_task(&trees, repo, &pr.branch, number);
-    let authors = state::author_families(&trees, repo, issue);
+    let authors = pr_author_families(bus, repo, &pr, None).await?;
     let mut facts = Facts {
         pr,
         ..Facts::default()
@@ -1390,7 +1420,7 @@ fn receipt_check<'a>(
     let authors = match authors {
         Ok(a) if a.is_empty() => {
             return Err((
-                "ROLE-11: no author family known (no implementor tree of the task records one); a receipt cannot be checked".into(),
+                "ROLE-11: no author family known (neither the per-PR Ready record nor an implementor tree records one); a receipt cannot be checked".into(),
                 false,
             ));
         }
@@ -1826,12 +1856,7 @@ async fn fill<G: Gh>(
         }
         Need::Authors => {
             f.authors = Some(match bus {
-                Some(b) => {
-                    let trees = b.trees().await?;
-                    let issue =
-                        closes.unwrap_or_else(|| state::pr_task(&trees, repo, &f.pr.branch, n));
-                    Ok(state::author_families(&trees, repo, issue))
-                }
+                Some(b) => Ok(pr_author_families(b, repo, &f.pr, closes).await?),
                 None => Err(NO_HUB.into()),
             });
         }
@@ -2776,6 +2801,19 @@ mod tests {
         assert!(cmp.whole);
         let pages = [json("threads-page1.json"), json("threads-page2.json")];
         assert_eq!(unresolved_threads(&pages, "").other, 2);
+    }
+
+    #[test]
+    fn ready_author_is_scoped_to_repo_pr_and_head() {
+        let other = "2".repeat(40);
+        let text = format!(
+            "alpha\t7\t{HEAD}\topen\tclean\t0\tpass\tnow\n# author\talpha\t7\tw4\tcodex\tgpt\tgpt-6.2-astra\nalpha\t8\t{other}\topen\tclean\t0\tpass\tnow\n# author\talpha\t8\tw8\tkimi\tkimi\tkimi-code/k3.1-pro\n"
+        );
+        assert_eq!(recorded_author(&text, REPO, 7, HEAD), Some(Family::Gpt));
+        assert_eq!(recorded_author(&text, REPO, 8, &other), Some(Family::Kimi));
+        assert_eq!(recorded_author(&text, REPO, 7, &other), None);
+        assert_eq!(recorded_author(&text, "beta", 7, HEAD), None);
+        assert_eq!(recorded_author(&text, REPO, 9, HEAD), None);
     }
 
     #[test]
