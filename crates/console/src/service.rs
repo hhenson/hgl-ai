@@ -604,6 +604,15 @@ fn persist_key(p: &crate::auth::Persist) -> &str {
 /// Restore `disk.notices` before the owner feed starts. A missing record is a successful
 /// empty restore; a failed read is retried so a new status cannot hide a kept notice.
 async fn restore_disk<S: DiskStore>(app: &App, store: &S) {
+    restore_disk_with(app, store, |n| notify(app, n)).await;
+}
+
+async fn restore_disk_with<S, F, Fut>(app: &App, store: &S, send_alert: F)
+where
+    S: DiskStore,
+    F: Fn(Notification) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let mut wait = DISK_RESTORE_MIN;
     let mut failures = 0;
     let mut alert_sent = false;
@@ -634,17 +643,14 @@ async fn restore_disk<S: DiskStore>(app: &App, store: &S) {
                     if failures == DISK_RESTORE_ALERT {
                         tracing::error!("disk notification restoration is still failing");
                     }
-                    alert_sent = notify(
-                        app,
-                        Notification {
-                            title: format!(
-                                "Console disk restoration failed {failures} reads; \
+                    alert_sent = send_alert(Notification {
+                        title: format!(
+                            "Console disk restoration failed {failures} reads; \
                                  new disk statuses are held while retrying"
-                            ),
-                            priority: NPriority::Urgent,
-                            link: format!("{}/", app.auth.origin()),
-                        },
-                    )
+                        ),
+                        priority: NPriority::Urgent,
+                        link: format!("{}/", app.auth.origin()),
+                    })
                     .await;
                 }
                 tokio::time::sleep(wait).await;
@@ -1642,50 +1648,33 @@ pub(crate) mod tests {
     }
 
     /// A refused restoration alert stays pending while the read outage lasts, then stops
-    /// after the first delivery instead of being repeated on every read failure.
+    /// after the first delivery instead of being repeated on every read failure. Delivery
+    /// is injected so the paused clock never races a real HTTP server.
     #[tokio::test(start_paused = true)]
     async fn disk_restoration_alert_retries_until_delivered_once() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let down = Arc::new(AtomicBool::new(true));
-        let hits = Arc::new(AtomicUsize::new(0));
-        let (d2, h2) = (down.clone(), hits.clone());
-        let topic = axum::Router::new().route(
-            "/t",
-            axum::routing::post(move || {
-                let (d, h) = (d2.clone(), h2.clone());
-                async move {
-                    h.fetch_add(1, Ordering::SeqCst);
-                    if d.swap(false, Ordering::SeqCst) {
-                        axum::http::StatusCode::SERVICE_UNAVAILABLE
-                    } else {
-                        axum::http::StatusCode::OK
-                    }
-                }
-            }),
-        );
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, topic).await });
+        use std::sync::atomic::Ordering;
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = hgl_ai_config::Config::new("hub");
-        cfg.paths.data_dir = dir.path().display().to_string();
-        cfg.console = Some(hgl_ai_config::Console {
-            url: "https://console.example.com".into(),
-            notify: vec![hgl_ai_config::Notify::Ntfy {
-                url: format!("http://{addr}/t"),
-                token_file: None,
-            }],
-            ..hgl_ai_config::Console::default()
-        });
-        let a = App::new(cfg).unwrap();
+        let a = app(dir.path());
         let store = MemStore::default();
         store.read_failures.store(5, Ordering::SeqCst);
+        let alerts: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let sent = alerts.clone();
 
-        restore_disk(&a, &store).await;
+        restore_disk_with(&a, &store, move |n| {
+            let sent = sent.clone();
+            async move {
+                let mut sent = sent.lock().unwrap();
+                sent.push(n.title);
+                sent.len() > 1
+            }
+        })
+        .await;
 
         assert_eq!(store.reads.load(Ordering::SeqCst), 6);
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "503, then one delivery");
-        assert!(!down.load(Ordering::SeqCst));
+        let alerts = alerts.lock().unwrap();
+        assert_eq!(alerts.len(), 2, "refused, then one delivery");
+        assert!(alerts[0].contains("failed 3 reads"));
+        assert!(alerts[1].contains("failed 4 reads"));
     }
 
     /// Review 6123144403 (rule 12): while one attempt holds a sequence, the retry leaves it
