@@ -9,6 +9,9 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+integration-tests = []
+
 [dependencies]
 async-nats.workspace = true
 hgl-ai-seatbelt.workspace = true

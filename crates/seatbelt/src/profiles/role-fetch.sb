@@ -1,0 +1,19 @@
+; Part 2 of 4, the builder's dependency fetch (hgl-ai#559, invariants A and B).
+; Parameters: WORK (the checkout, read only), WORK_GIT_RE (its .git entries,
+; as an extended regular expression), CACHE (this run's directory,
+; runs/<random>/, read and write). The fetch cache's cargo/ and npm/ (read and
+; write), the npm configuration files (read only) and the toolchain roots
+; (read only) are granted by the launcher; nothing else of the fetch cache is.
+; Not readable: any home, the hub credential, token files, keychains, the
+; step cache, account preferences, other runs' directories, the checkout's
+; .git (network and a remote URL would be an exfiltration path).
+(allow file-read-metadata
+  (path-ancestors (param "WORK"))
+  (path-ancestors (param "CACHE")))
+(allow file-read* (subpath (param "WORK")))
+(deny file-read* file-write*
+  (regex (string-append "^" (param "WORK_GIT_RE") "(/|$)")))
+(allow file-read* file-write* (subpath (param "CACHE")))
+; securityd: TLS through Security.framework's legacy path, as for a seat.
+; Keychain files stay denied in deny-last.sb.
+(allow mach-lookup (global-name "com.apple.SecurityServer"))

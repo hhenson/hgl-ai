@@ -141,6 +141,10 @@ the gate with its own config. Delegated requests use the registered task and
 require automatic gate checks. For a landing train, enable
 `[github.gate.hgl-ai] train = true` in both configurations and give the lander
 access to the train state. The helper rechecks the queued front under the lock.
+Automatic landings exclude PRs labelled `risk-high`, `hold`, or
+`needs-native-check` by default. Configure `auto_land_block_labels` in the
+repository's gate table in both the coordinator and lander. `risk-high` on the
+PR or a linked issue always blocks auto-landing.
 Set `hosted = "advisory"` in explicit hgl-ai gate tables after deploying the
 updated binary to both the coordinator and lander. The gate reports non-passing
 hosted checks after every configured local verdict passes for the head on current
@@ -436,9 +440,63 @@ the recipe's resource limits. A confined step starts with a clean environment
 containing recipe variables and tool paths. An unconfined foreground build by
 the logged-in console owner uses the owner's normal shell environment and the
 recipe's resource limits. Other unconfined callers require the multi-user
-profile. Set `HGL_AI_LOG=info` to log the selected macOS step mode. Prime the
-builder account's `~/.cache/hgl-ai/seatbelt-builder/cargo` and `npm` caches
-for offline builds. SSH-only macOS builders require a native builder installation.
+profile. Set `HGL_AI_LOG=info` to log the selected macOS step mode.
+
+Confined steps build offline. Before the first step of a build, the builder
+fetches dependencies, with network, into the builder account's fetch cache,
+`~/.cache/hgl-ai/seatbelt-fetch`. Its `cargo/` and `npm/` hold the downloads.
+`runs/` holds one directory per fetcher run. `control/` holds npm's empty global
+configuration. The root, `runs/` and `control/` belong to the builder; a fetch
+cannot write them. The invariants note on hgl-ai#555 states the boundary.
+
+Every fetcher (`cargo fetch`, `npm ci`, and the `mkdir` that makes the
+directories steps link to) runs under the Seatbelt fetch profile. That profile
+composes its own base, not `common.sb`. It can write only `cargo/`, `npm/` and
+its own fresh `runs/<random>/`, which also holds its temporary directories. It
+reads the checkout, but not its `.git`, the toolchain and system code, the
+Homebrew program trees and CA bundle files (no OpenSSL configuration), and a short list of `/private/etc`
+files. It connects only to port 443 and DNS, with loopback denied. It reads no
+home, credential, keychain, account preferences, `/opt/homebrew/var`, step
+cache or other run directory. The builder writes a run directory only before
+its child starts: an empty `home/` and, for npm, a copy of the checkout. After
+that it only reads the fetch-writable trees, through no-follow directory
+handles, to verify. It removes each run directory the same way when its child
+has exited. It never writes `cargo/` or `npm/`. Steps read `cargo/` and `npm/`
+read-only. The steps' own Cargo home, `~/.cache/hgl-ai/seatbelt-builder/cargo`,
+keeps their extracted sources. Its `registry/cache`, `registry/index`,
+`git/db` and `git/checkouts` link into the fetch cache, and the builder
+restores any link a step replaced.
+
+The builder checks the fetch profile at every start, with the same
+composition: a home canary unreadable, a positive marker written in its run
+directory, the checkout read-only and its `.git` unreadable, `cargo/` writable,
+the root, `runs/`, another run directory and the npm configuration not
+writable, account preferences and `/opt/homebrew/var` unreadable,
+`localhost:443` refused, and a hard link of a toolchain file not writable.
+`doctor` repeats the check as `Seatbelt fetch`, with a permitted connection on
+443 as well. The builder-step check, composed with the steps' grants, adds that
+a step reads `cargo/` but cannot read `runs/`.
+
+Inside the profile, configuration and project code are still kept out. Each
+fetch runs offline first. If that fails, or leaves a package out, it runs
+online, and then offline again, which must succeed. Cargo's downloads must
+match the lockfile's checksums; npm's installed tree must hold every package
+this host is eligible for. Lockfile names and versions are validated before
+they become names. npm runs on its run directory's copy of the checkout with
+no `.npmrc` in any case (the volume's own lookup confirms it), with
+`/dev/null` as its user configuration and the builder's empty file as its global
+one. A Cargo source that is not HTTPS is refused. An npm lockfile or
+`npm-shrinkwrap.json` naming a git or `http:` source,
+or a local path outside the checkout, is refused. A checkout with a symlink
+out of its tree is refused. A failed fetch reports the build `not-run`, never
+`fail`; its logs are `fetch-*.log` beside the step logs, written by the builder
+from the fetch's output pipe (the fetch never holds the log file). `doctor`, run as the
+builder account, checks main's `Cargo.lock` against the downloads and warns
+about anything missing and about a clone it cannot inspect.
+
+SSH-only macOS builders require a native builder installation. The builder
+skips such a `[[builder.remote]]` entry with a warning, alerts the controller,
+and serves its other lanes.
 
 Reinstall existing daemon plists to enable the startup confinement check.
 Doctor repeats it as each running role on every invocation, including after
@@ -496,6 +554,19 @@ gh auth login
 gh api user --jq .login
 ```
 
+For Kimi seats on Linux or macOS, install [Kimi Code CLI](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html)
+as the fleet user. The bridge, client installer and doctor check
+`~/.kimi-code/bin/kimi` and PATH. As the owner, run the following from the fleet
+user's clean shell and complete the device-code flow in your browser.
+
+```sh
+"$HOME/.kimi-code/bin/kimi" login
+hgl-ai seat add r1 --role reviewer --runtime kimi --model kimi-code/k3 --effort high
+```
+
+Doctor checks the saved OAuth login. The usage collector reads the account's
+limits using its saved access token. Kimi refreshes the login during normal use.
+
 For `gh`, select the fleet bot in the browser and verify the last command
 prints its exact login. Keep the owner's
 Keychain, SSH keys and GitHub credentials in the owner's account. Configure
@@ -541,7 +612,7 @@ hgl-ai doctor
    beside it with mode 0600.
 2. Checks the hub connection. When it fails, the files stay and the command
    exits 10.
-3. Finds the installed agent CLIs (`claude`, `codex`, `agy`) and installs the
+3. Finds the installed agent CLIs (`claude`, `codex`, `agy`, `kimi`) and installs the
    skill into each.
 4. Installs and starts the bridge user service, with the `PATH` of the install, and
    the builder service (`hgl-ai builder run`; `--no-builder` skips it), which builds
@@ -683,7 +754,7 @@ The session starts the seat's runtime with its model and effort in
 `<work_root>/<seat>/_interactive` (`--cwd` overrides), with `HGL_AI_SEAT`,
 `HGL_AI_ROLE`, `HGL_AI_TASK_DIR` and `TMPDIR` set.
 
-Each CLI must be signed in once by its user (`claude`, `codex login`, `agy`).
+Each CLI must be signed in once by its user (`claude`, `codex login`, `agy`, `kimi login`).
 `doctor` reports a CLI that is installed but not signed in, and for `codex`
 whether it applies the turns' permission profile (`codex profile`) and loads its
 `config.toml` under `--strict-config` (`codex config`).

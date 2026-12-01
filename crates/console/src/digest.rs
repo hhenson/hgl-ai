@@ -230,6 +230,44 @@ pub(crate) async fn round(
         .chain(inbox_reports)
         .collect();
     reports.sort_unstable_by_key(|report| report.seq);
+    let prs = bus.state_get("prs").await?;
+    let conflicts = prs.as_ref().and_then(|entry| {
+        let (conflicts, checked) = entry
+            .value
+            .lines()
+            .find_map(|line| line.strip_prefix("# conflicts ")?.split_once(" checked "))?;
+        let (conflicts, checked) = (conflicts.parse().ok()?, checked.parse().ok()?);
+        (conflicts <= checked).then_some((conflicts, checked))
+    });
+    let train = prs
+        .map(|entry| {
+            entry
+                .value
+                .lines()
+                .filter_map(|line| {
+                    let mut fields = line.split('\t');
+                    if fields.next()? != "# train" {
+                        return None;
+                    }
+                    let repo = fields.next()?;
+                    let pr = fields.next()?.parse::<u64>().ok()?;
+                    let pos = fields.next()?.parse::<u64>().ok()?;
+                    let state = fields.next()?;
+                    if fields.next().is_some()
+                        || hgl_ai_proto::build::check_repo(repo).is_err()
+                        || pr == 0
+                        || pos == 0
+                        || !["ready", "waiting-review", "conflict", "author-working"]
+                            .contains(&state)
+                    {
+                        return None;
+                    }
+                    Some(format!("{repo} #{pr}: {state}"))
+                })
+                .take(30)
+                .collect()
+        })
+        .unwrap_or_default();
     let batch = Digest {
         v: digest::VERSION,
         since: Some(since.timestamp()),
@@ -240,6 +278,8 @@ pub(crate) async fn round(
         reports,
         decisions: decisions.into(),
         questions: open,
+        train,
+        conflicts,
     };
     let has_content = !batch.is_empty();
     if !has_content && last.is_some() {

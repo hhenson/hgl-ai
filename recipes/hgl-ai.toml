@@ -76,6 +76,17 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "fetch-integration"
+# Real cargo fetch and npm ci: the dependency fetch runs no project code (hgl-ai#555).
+run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib exec::fetch::"
+platforms = ["linux", "macos"]
+paths = ["crates/build/src/exec/**", "crates/seatbelt/**", "crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
 name = "hub-health-integration"
 run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib hub::live::health_with_rendered_conf -- --exact"
 platforms = ["linux", "macos"]
@@ -96,7 +107,8 @@ else
   cd crates/console/web && npm ci --no-audit --no-fund && npm run typecheck && npm test && npm run build && git diff --exit-code --stat -- dist && test -z "$(git status --porcelain -- dist)"
 fi
 '''
-platforms = ["linux", "macos"]
+# macOS off until #583 (node aborts under the builder-step Seatbelt profile); #584 restores it.
+platforms = ["linux"]
 paths = ["crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**"]
 memcap_gb = 32
 # Node and WASM reserve far more address space than they use.
@@ -131,6 +143,16 @@ run = "cargo test -p hgl-ai-seatbelt --locked --features integration-tests fake_
 platforms = ["linux", "macos"]
 paths = ["crates/seatbelt/**", "crates/bridge/src/seatbelt.rs", "crates/build/src/exec/local.rs"]
 memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "bridge-kimi-integration"
+run = "cargo test -p hgl-ai-bridge --locked --features integration-tests tests::kimi"
+platforms = ["linux", "macos"]
+paths = ["crates/bridge/**", "crates/usage/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 32
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo"]

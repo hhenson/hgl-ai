@@ -159,6 +159,12 @@ pub struct RepoGate {
     /// `github.spec_repos` ([`owner_merged`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub coordinator_lands: bool,
+    /// Labels that prevent the coordinator from landing a pull request.
+    #[serde(
+        default = "default_auto_land_block_labels",
+        skip_serializing_if = "is_default_auto_land_block_labels"
+    )]
+    pub auto_land_block_labels: Vec<String>,
     /// Enable the landing train for this repository; the coordinator integration is separate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub train: bool,
@@ -187,6 +193,16 @@ fn is_yes(v: &bool) -> bool {
     *v
 }
 
+fn default_auto_land_block_labels() -> Vec<String> {
+    ["risk-high", "hold", "needs-native-check"]
+        .map(String::from)
+        .to_vec()
+}
+
+fn is_default_auto_land_block_labels(labels: &[String]) -> bool {
+    labels == default_auto_land_block_labels()
+}
+
 impl Default for RepoGate {
     fn default() -> Self {
         RepoGate {
@@ -202,6 +218,7 @@ impl Default for RepoGate {
             relax_required: Vec::new(),
             relax_optional: Vec::new(),
             coordinator_lands: false,
+            auto_land_block_labels: default_auto_land_block_labels(),
             train: false,
         }
     }
@@ -617,6 +634,18 @@ tier3 = []"#,
         );
         assert!(toml::to_string(&g).unwrap().contains("verdicts"));
         assert!(!toml::to_string(&g).unwrap().contains("review_receipt"));
+    }
+
+    #[test]
+    fn automatic_landing_block_labels_have_configurable_defaults() {
+        let default: RepoGate = toml::from_str("").unwrap();
+        assert_eq!(
+            default.auto_land_block_labels,
+            ["risk-high", "hold", "needs-native-check"]
+        );
+        let custom: RepoGate =
+            toml::from_str("auto_land_block_labels = [\"manual-only\"]").unwrap();
+        assert_eq!(custom.auto_land_block_labels, ["manual-only"]);
     }
 
     #[test]

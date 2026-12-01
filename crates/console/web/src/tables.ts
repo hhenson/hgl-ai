@@ -117,6 +117,10 @@ export const PRS: TableDef = {
   ],
   detail: [c("head", "Head", "code"), c("rollup", "Checks rollup"), c("read", "Read", "stamp")],
 };
+export const TRAIN: TableDef = {
+  id: "train", caption: "Preferred train order", empty: "No preferred order.",
+  columns: [c("repo", "Repository"), c("position", "Order", "num"), c("pr", "Pull request", "text", { href: "pr_url" }), c("state", "State")],
+};
 export const QUEUE: TableDef = {
   id: "queue",
   caption: "Claimable issues in the order work is handed out",
@@ -198,7 +202,7 @@ export const USAGE: TableDef = {
 export const TABS: Tab[] = [
   { id: "hosts", label: "Hosts and seats", tables: [HOSTS] },
   { id: "tasks", label: "Tasks", tables: [TASKS], count: true },
-  { id: "prs", label: "Pull requests", tables: [PRS], count: true },
+  { id: "prs", label: "Pull requests", tables: [PRS, TRAIN], count: true },
   { id: "queue", label: "Queue", tables: [QUEUE], count: true },
   { id: "backlog", label: "Backlog", tables: [LABELS, BURNDOWN], chart: "backlog" },
   { id: "conversations", label: "Conversations", tables: [] },
@@ -446,6 +450,12 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   }
 
   const prs = parsePrs(state("prs"));
+  out.train = state("prs").split("\n").flatMap((line) => {
+    const parts = line.split("\t");
+    if (parts.length !== 5 || parts[0] !== "# train" || !/^[A-Za-z0-9_.-]+$/.test(parts[1]) || !/^[1-9]\d*$/.test(parts[2]) || !/^[1-9]\d*$/.test(parts[3]) || !["ready", "waiting-review", "conflict", "author-working"].includes(parts[4])) return [];
+    const [, repo, number, position, status] = parts;
+    return [{ id: `${repo}#${number}`, repo, position: Number(position), pr: `${repo} #${number}`, pr_url: gh.pull(repo, number), state: status.replace("-", " ") }];
+  });
   out.prs = prs.rows.map((p) => {
     const id = `${p.repo}#${p.number}`;
     const counts = p.total === null ? null : `${p.passed} of ${p.total}`;

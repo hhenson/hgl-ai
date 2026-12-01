@@ -11,6 +11,8 @@ use serde_json::Value;
 
 use crate::proc::CmdSpec;
 
+pub(crate) mod kimi;
+
 /// What one turn needs from its seat and task.
 #[derive(Debug, Clone)]
 pub struct TurnInput<'a> {
@@ -26,9 +28,9 @@ pub struct TurnInput<'a> {
     pub writable: &'a [PathBuf],
 }
 
-/// The agent command line of a headless turn. The prompt goes on stdin
-/// ([`CmdSpec::input`]), never in an argument: Linux caps one argument at 128 KiB, and a
-/// note may be up to 1 MiB. The caller adds environment and the cap.
+/// The agent command line of a headless turn. The supervisor receives the prompt
+/// through [`CmdSpec::input`]. For Kimi print mode it converts the bounded prompt
+/// to an argument at launch. The caller adds environment and the cap.
 pub fn command(program: &Path, t: &TurnInput) -> CmdSpec {
     command_with_policy(program, t, false)
 }
@@ -114,8 +116,16 @@ pub(crate) fn command_with_policy(program: &Path, t: &TurnInput, seatbelt: bool)
             }
             add_dirs(&mut a);
         }
+        Runtime::Kimi => {
+            s(&mut a, &["--output-format", "stream-json"]);
+            s(&mut a, &models);
+            if let Some(id) = t.resume {
+                a.push(format!("--session={id}").into());
+            }
+            add_dirs(&mut a);
+        }
     }
-    let env = if t.resolved.runtime == Runtime::Agy {
+    let mut env = if t.resolved.runtime == Runtime::Agy {
         agy_path(
             std::env::var_os("PATH"),
             std::env::var_os("CARGO_HOME"),
@@ -126,6 +136,12 @@ pub(crate) fn command_with_policy(program: &Path, t: &TurnInput, seatbelt: bool)
     } else {
         Vec::new()
     };
+    if let Some((key, value)) = hgl_ai_config::model_env(t.resolved) {
+        env.push((key.into(), value.into()));
+    }
+    if t.resolved.runtime == Runtime::Kimi {
+        env.push(("NO_COLOR".into(), "1".into()));
+    }
     CmdSpec {
         program: program.to_path_buf(),
         args: a,
@@ -217,12 +233,17 @@ impl Parser {
                 Some("system" | "rate_limit_event" | "result")
             ),
             Runtime::Agy => matches!(str_at(&v, "event"), Some("init" | "error" | "result")),
+            Runtime::Kimi => {
+                kimi::event(&v, &mut self.p, &mut self.quota_hint);
+                return;
+            }
         };
         self.p.activity |= !quiet;
         match self.runtime {
             Runtime::Claude => self.claude(&v),
             Runtime::Codex => self.codex(&v),
             Runtime::Agy => self.agy(&v),
+            Runtime::Kimi => unreachable!("Kimi events handled above"),
         }
     }
 
@@ -325,10 +346,12 @@ impl Parser {
     }
 
     /// The verdict once the process ended (`exited_ok`: exit status 0). A quota refusal is
-    /// known only from the runtime's structured output: an error event or result and its
-    /// status, never from free text on stderr, where a panic at `lib.rs:429` or a word in
-    /// a log line would pass for one.
-    pub fn finish(mut self, exited_ok: bool, _stderr_tail: &str) -> Parsed {
+    /// known from the runtime's error protocol, including Kimi's typed exit diagnostic.
+    pub fn finish(mut self, exited_ok: bool, stderr_tail: &str) -> Parsed {
+        if self.runtime == Runtime::Kimi {
+            kimi::finish(&mut self.p, exited_ok, stderr_tail, self.quota_hint);
+            return self.p;
+        }
         let success = exited_ok && self.p.result_ok == Some(true);
         if !success {
             self.p.quota = self.quota_hint;
@@ -347,7 +370,7 @@ fn str_at<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
 }
 
-/// Quota and rate-limit wording of the three CLIs and their providers, matched in the
+/// Quota and rate-limit wording of the CLIs and their providers, matched in the
 /// message of a structured error only (an error event or an error result). No bare status
 /// code or single word: those occur in ordinary errors.
 pub fn is_quota(text: &str) -> bool {
@@ -371,7 +394,7 @@ pub fn is_quota(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    //! Fixtures: `*-ok.jsonl` are real captures of one `reply with OK` turn of each CLI
+    //! The success fixtures in this module are captures of one `reply with OK` turn
     //! (claude 2.1.332, codex-cli 0.155.1, agy 1.5.18), trimmed, ids and paths replaced.
     //! `*.synthetic.jsonl` are hand-written in the same shapes; no real refusal was triggered.
     //! `*-crash.synthetic.jsonl` are ordinary failures that mention 429 or quota.

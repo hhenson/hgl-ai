@@ -281,6 +281,9 @@ pub struct Summary {
     pub proxy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester: Option<String>,
+    /// This run belongs to a builder inbox (including a native builder).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub builder_job: bool,
     pub status: BuildStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -1048,6 +1051,7 @@ mod tests {
     #[test]
     fn summary_round_trip() {
         let s = Summary {
+            builder_job: false,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,
