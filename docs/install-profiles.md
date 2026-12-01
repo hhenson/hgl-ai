@@ -165,10 +165,11 @@ client allows another 20 seconds for startup and cleanup, then sends TERM to
 sudo and allows ten seconds before KILL.
 
 After a hard kill, run `hgl-ai gh release-stale-land hgl-ai --dry-run` from
-the landing client. Omit `--dry-run` to release. A delegated client invokes the
-updated installed helper so the lander checks its own lease. Recovery
-requires the recorded host identity, a missing local PID, and the lease's
-observed revision. Older leases without an installation identity expire normally.
+the landing client. Omit `--dry-run` to release. A train lease is checked on the client installation; a delegated landing lease
+is checked by the updated installed helper. Recovery requires the recorded
+host identity, a missing local PID, and the lease's observed revision. Older
+leases without an installation identity expire normally. Run `hgl-ai init`
+on the hub after upgrading to apply the five-minute lease expiry.
 
 Before applying the ruleset, merge a `CODEOWNERS` file on the PR base branch
 with a catch-all `* @<owner>` entry naming the single owner.
