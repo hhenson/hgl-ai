@@ -316,28 +316,35 @@ alert is sent once per standing Ready while it is retained.
   controller daily.
 - **PROTO-25 — A merged, clean tree is removed by its own bridge (hgl-ai#538).** Pull-based
   and local: no end note, no recorded pull request, no salvage, because nothing that needs
-  salvage is removed. In its daily report each bridge judges its served seats' trees, each
-  under its turn lock taken as it is (never created, never followed, never written),
-  `task.json` read again there. It removes a tree only when all of these hold, in this
-  order:
-  1. Beside `src`, only the bridge's own entries: `task.json`, `turn.lock`, `tmp/`,
-     `build/`, `log/`, `prompts/`, `build-logs/`.
-  2. No merge, rebase, cherry-pick, revert or bisect in progress. An implementor tree's
-     `HEAD` differs from `task.json`'s `start` (the task made commits); a review tree's is
-     `start` (the commit it was made at).
+  salvage is removed. A report whose hold read fails removes nothing. In its daily report
+  each bridge judges its served seats' trees, each under its turn lock taken as it is (never
+  created, never followed, never written, opened nonblocking) and held by the removal
+  itself until it ends. It removes a tree only when all of these hold, in this order:
+  1. The locked directory is the tree's own path and its `task.json` the listed one (seat,
+     task, `seq`, `created_at`). Beside `src`, only the bridge's own entries, each of its
+     type: files `task.json`, `turn.lock`; directories `tmp/`, `build/`, `log/`,
+     `prompts/`, `build-logs/`.
+  2. No merge, rebase, cherry-pick, revert or bisect in progress; `start` a full commit id.
+     An implementor tree's `HEAD` differs from `task.json`'s `start` (the task made
+     commits); a review tree's is `start` (the commit it was made at).
   3. GitHub: an implementor tree's `HEAD` is in a merged pull request of its repository
      (`commits/{sha}/pulls`) whose final head is `HEAD`, or has `HEAD` as an ancestor (after
      fetching `refs/pull/N/head`); no branch name and no recorded pull request is
      consulted. A review tree's own pull request is merged or closed. No answer is no
      removal.
-  4. The checkout, read with pinned flags: no `skip-worktree` or `assume-unchanged` bit;
-     `git status --porcelain=v2 --untracked-files=all --ignored=matching
-     --ignore-submodules=none` shows nothing staged, unstaged or untracked, and ignored
-     paths only under build output (`target/`, `node_modules/`, `dist/`, `build/`,
-     `.venv/`, `__pycache__/`, `*.pyc`); `HEAD` unchanged since step 2.
-  5. `git worktree remove` without `--force` is the last gate; then the bridge's entries,
-     the local branch when its tip is `HEAD`, and the directory go, and the tree is
-     deregistered.
+  4. The checkout, read with pinned flags and no git warning: no `skip-worktree` or
+     `assume-unchanged` bit; `git status --porcelain=v2 --untracked-files=all
+     --ignored=matching --ignore-submodules=none` shows nothing staged, unstaged or untracked, and ignored
+     paths only build output, of its type (directories `target/`, `node_modules/`,
+     `dist/`, `build/`, `.venv/`, `__pycache__/` and anything under them; `*.pyc` files);
+     `HEAD` unchanged since step 2.
+  5. The record leaves `task.json` for `task.removing.json`, naming no branch: no tree to
+     reuse from here, and a removal finished by anyone deletes no branch. `git worktree
+     remove` without `--force` is the last gate (refused: the record goes back). Then the
+     local branch, by one compare-and-delete at `HEAD`, unless another live tree names it;
+     the bridge's entries; the registry record, only while it is this tree's (`seq`,
+     `created_at`); last the directory. A removal stopped at any point is finished by the
+     next report (its checkout through the same gate) or the next create.
 
   Anything else (a tree with no commits, a pull request open or closed unmerged, no pull
   request, an unreadable checkout, no answer) keeps the tree, listed with its reason in the

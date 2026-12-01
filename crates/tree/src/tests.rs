@@ -2826,7 +2826,14 @@ fn pushed_tree(e: &Env, n: u64) -> (PathBuf, String) {
         .unwrap();
     let src = c.dir.join("src");
     let branch = c.file.branch.clone().unwrap();
-    commit(&e.git, &src, "work.txt", "done\n", "the work");
+    // The task's own content: two trees made in the same second never share a commit id.
+    commit(
+        &e.git,
+        &src,
+        "work.txt",
+        &format!("done {n}\n"),
+        &format!("the work of {n}"),
+    );
     push(e, &src, &branch);
     let h = head(e, &src);
     for d in ["tmp", "build/debug", "log", "prompts", "build-logs/1"] {
@@ -2835,6 +2842,21 @@ fn pushed_tree(e: &Env, n: u64) -> (PathBuf, String) {
     std::fs::write(c.dir.join("build/debug/out"), "o").unwrap();
     std::fs::write(c.dir.join("turn.lock"), "").unwrap();
     (c.dir, h)
+}
+
+/// The clean removal of the tree at `dir` as the bridge runs it, under the lock of `dir`:
+/// judged, then (deregistered and) finished.
+fn clean(e: &Env, dir: &Path, gh: &Gh) -> Clean {
+    let listed = read_task(dir).unwrap();
+    let r = e.trees.remove_if_clean(dir, &listed, gh).unwrap();
+    if let Clean::Removed(_) = &r {
+        assert!(!dir.join("task.json").exists(), "no tree to reuse");
+        assert!(
+            e.trees.finish_removal(&listed).unwrap().is_some(),
+            "finished"
+        );
+    }
+    r
 }
 
 fn exclude(e: &Env, pattern: &str) {
@@ -2853,16 +2875,15 @@ fn a_merged_clean_tree_is_removed_with_its_branch() {
     // Build output git ignores goes with it.
     exclude(&e, "target/");
     std::fs::create_dir_all(dir.join("src/target/debug")).unwrap();
-    std::fs::write(dir.join("src/target/debug/bin"), "b").unwrap();
+    std::fs::write(dir.join("src/target/debug/bin"), vec![0u8; 200_000]).unwrap();
     let local = read_task(&dir).unwrap().local().unwrap().to_string();
-    let r = e
-        .trees
-        .remove_if_clean(&seat("w1"), &task(90), false, &merged_with(&h, &h))
-        .unwrap();
+    let r = clean(&e, &dir, &merged_with(&h, &h));
     let Clean::Removed(rm) = r else {
         panic!("{r:?}")
     };
     assert_eq!(rm.salvage, None);
+    // Measured before the checkout went (bot review 6124292341).
+    assert!(rm.freed_bytes >= 200_000, "freed {}", rm.freed_bytes);
     assert_eq!(rm.local_branch.as_deref(), Some(local.as_str()));
     assert!(!dir.exists());
     let clone = e.root.join("work/clones/demo");
@@ -2897,18 +2918,19 @@ fn a_head_the_merged_pull_request_contains_is_removed() {
             ["push", "--quiet", "origin", "HEAD:refs/pull/12/head"],
         )
         .unwrap();
-    let r = e
-        .trees
-        .remove_if_clean(&seat("w1"), &task(96), false, &merged_with(&h, &last))
-        .unwrap();
+    let r = clean(&e, &dir, &merged_with(&h, &last));
     assert!(matches!(r, Clean::Removed(_)), "{r:?}");
     assert!(!dir.exists());
     // Not an ancestor: kept.
     let (dir, h) = pushed_tree(&e, 97);
-    let r = e
-        .trees
-        .remove_if_clean(&seat("w1"), &task(97), false, &merged_with(&h, &last))
-        .unwrap();
+    let clone = e.root.join("work/clones/demo");
+    assert!(
+        !e.git
+            .check(&clone, ["merge-base", "--is-ancestor", &h, &last])
+            .unwrap(),
+        "the fixture: not an ancestor"
+    );
+    let r = clean(&e, &dir, &merged_with(&h, &last));
     assert!(
         matches!(&r, Clean::Kept(w) if w.contains("no merged pull request")),
         "{r:?}"
@@ -2921,7 +2943,7 @@ fn a_head_the_merged_pull_request_contains_is_removed() {
 #[test]
 fn anything_that_could_be_lost_keeps_the_tree() {
     type Setup = fn(&Env, &Path, &str) -> Option<Gh>;
-    let cases: [(&str, Setup); 15] = [
+    let cases: [(&str, Setup); 20] = [
         ("no commits of the task", |e, d, _| {
             let start = read_task(d).unwrap().start;
             e.git
@@ -3003,22 +3025,147 @@ fn anything_that_could_be_lost_keeps_the_tree() {
             std::fs::write(d.join("src/.git"), "gitdir: ../missing-metadata\n").unwrap();
             None
         }),
+        // r6 on 213acbce: each allowlisted name of its own type only.
+        ("ignored build is not build output", |e, d, _| {
+            exclude(e, "/build");
+            std::fs::write(d.join("src/build"), "a plain file").unwrap();
+            None
+        }),
+        ("ignored notes.pyc/ is not build output", |e, d, _| {
+            exclude(e, "*.pyc");
+            std::fs::create_dir_all(d.join("src/notes.pyc")).unwrap();
+            std::fs::write(d.join("src/notes.pyc/draft.md"), "draft").unwrap();
+            None
+        }),
+        ("log beside src is not the bridge's", |_, d, _| {
+            std::fs::remove_dir_all(d.join("log")).unwrap();
+            std::fs::write(d.join("log"), "notes").unwrap();
+            None
+        }),
+        ("start is not a commit id", |_, d, _| {
+            let mut f = read_task(d).unwrap();
+            f.start = "not-a-commit".into();
+            crate::write_task(d, &f).unwrap();
+            None
+        }),
+        // A warning from git status: it could not read a directory.
+        ("cannot be read", |_, d, _| {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = d.join("src/locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::write(locked.join("draft.md"), "draft").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            None
+        }),
     ];
     for (i, (why, setup)) in cases.into_iter().enumerate() {
         let e = env();
         let n = 100 + i as u64;
         let (dir, h) = pushed_tree(&e, n);
         let gh = setup(&e, &dir, &h).unwrap_or_else(|| merged_with(&h, &h));
-        let r = e
-            .trees
-            .remove_if_clean(&seat("w1"), &task(n), false, &gh)
-            .unwrap();
+        let r = clean(&e, &dir, &gh);
+        if let Ok(m) = std::fs::symlink_metadata(dir.join("src/locked")) {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = m.permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(dir.join("src/locked"), p).unwrap();
+        }
         match r {
             Clean::Kept(reason) => assert!(reason.contains(why), "case {i}: {reason}"),
             Clean::Removed(_) => panic!("case {i} ({why}): removed"),
         }
         assert!(dir.join("task.json").is_file(), "case {i}: kept whole");
     }
+}
+
+/// r6 on 213acbce: the directory the caller locked must be the tree's own path, and its
+/// `task.json` the listed one.
+#[test]
+fn a_lock_or_record_of_another_tree_keeps_it() {
+    let e = env();
+    let (dir, h) = pushed_tree(&e, 130);
+    let (other, _) = pushed_tree(&e, 131);
+    let listed = read_task(&dir).unwrap();
+    let gh = merged_with(&h, &h);
+    let r = e.trees.remove_if_clean(&other, &listed, &gh).unwrap();
+    assert!(
+        matches!(&r, Clean::Kept(w) if w.contains("locked directory")),
+        "{r:?}"
+    );
+    let mut stale = listed.clone();
+    stale.seq = Some(stale.seq.unwrap_or(0) + 1);
+    let r = e.trees.remove_if_clean(&dir, &stale, &gh).unwrap();
+    assert!(
+        matches!(&r, Clean::Kept(w) if w.contains("not the listed tree")),
+        "{r:?}"
+    );
+    assert!(dir.join("src/work.txt").exists() && other.join("src/work.txt").exists());
+}
+
+/// r6 on 213acbce: a removal stopped after its record left `task.json` leaves no tree to
+/// reuse; it is finished, the checkout through the same non-forced gate, and a create
+/// makes the tree anew. The record names no branch: no one else deletes it unchecked.
+#[test]
+fn a_stopped_clean_removal_is_finished_never_reused() {
+    let e = env();
+    let (dir, h) = pushed_tree(&e, 132);
+    let listed = read_task(&dir).unwrap();
+    let r = e
+        .trees
+        .remove_if_clean(&dir, &listed, &merged_with(&h, &h))
+        .unwrap();
+    assert!(matches!(r, Clean::Removed(_)), "{r:?}");
+    // Stopped here, before the deregistration and the finish.
+    assert!(!dir.join("task.json").exists());
+    let rec = crate::read_removing(&dir).unwrap();
+    assert_eq!((rec.branch, rec.local_branch), (None, None));
+    let listing = e.trees.list().unwrap();
+    let t = listing.iter().find(|t| t.dir == dir).unwrap();
+    assert!(t.file.is_none(), "listed as no tree");
+    // A create finishes it first and makes the tree anew.
+    let c = e
+        .trees
+        .create(&seat("w1"), &task(132), &implement("Clean removal"))
+        .unwrap();
+    assert!(!c.reused, "made anew");
+    // The finish of the old removal leaves the new tree alone.
+    assert!(e.trees.finish_removal(&listed).unwrap().is_none());
+    assert!(c.dir.join("task.json").is_file());
+
+    // Stopped before the checkout went: finished through `git worktree remove`, which
+    // refuses an untracked file.
+    let (dir, _) = pushed_tree(&e, 133);
+    let listed = read_task(&dir).unwrap();
+    std::fs::rename(dir.join("task.json"), dir.join(crate::REMOVING_FILE)).unwrap();
+    std::fs::write(dir.join("src/late.txt"), "late").unwrap();
+    assert!(e.trees.finish_removal(&listed).unwrap().is_none());
+    assert!(dir.join("src/late.txt").exists(), "refused, kept");
+    std::fs::remove_file(dir.join("src/late.txt")).unwrap();
+    assert!(e.trees.finish_removal(&listed).unwrap().is_some());
+    assert!(!dir.exists());
+}
+
+/// r6 on 213acbce: the branch goes only when no other live tree names it (and, by one
+/// `update-ref -d` with the old value, only while its tip is still the verified `HEAD`).
+#[test]
+fn a_branch_another_tree_names_is_kept() {
+    let e = env();
+    let clone = e.root.join("work/clones/demo");
+    let (dir, h) = pushed_tree(&e, 134);
+    let b = read_task(&dir).unwrap().local().unwrap().to_string();
+    let (other, _) = pushed_tree(&e, 135);
+    let mut f = read_task(&other).unwrap();
+    f.local_branch = Some(b.clone());
+    crate::write_task(&other, &f).unwrap();
+    let Clean::Removed(rm) = clean(&e, &dir, &merged_with(&h, &h)) else {
+        panic!("removed")
+    };
+    assert_eq!(rm.local_branch, None);
+    let tip = e
+        .git
+        .run(&clone, ["rev-parse", &format!("refs/heads/{b}")])
+        .unwrap();
+    assert_eq!(tip.trim(), h, "kept for the other tree");
 }
 
 /// Amendment 2: a review tree goes when its checkout is still the commit it was made at
@@ -3071,13 +3218,37 @@ fn a_review_tree_goes_when_untouched_and_its_pull_request_is_done() {
         if let Some(s) = state {
             gh.by_number.insert(n, s);
         }
-        let r = e
-            .trees
-            .remove_if_clean(&seat("r1"), &task(n), true, &gh)
-            .unwrap();
+        let r = clean(&e, &c.dir, &gh);
         assert_eq!(matches!(r, Clean::Removed(_)), removed, "{n}: {r:?}");
         assert_eq!(c.dir.exists(), !removed, "{n}");
     }
+    // r6 on 213acbce: a reviewer's clean commit moves HEAD from `start`; kept, closed or not.
+    let c = e
+        .trees
+        .create(
+            &seat("r1"),
+            &task(99),
+            &Create::Review {
+                head: head.clone(),
+                base: None,
+            },
+        )
+        .unwrap();
+    commit(
+        &e.git,
+        &c.dir.join("src"),
+        "probe.rs",
+        "fn main() {}\n",
+        "a probe",
+    );
+    let mut gh = Gh::default();
+    gh.by_number.insert(99, PrState::Closed);
+    let r = clean(&e, &c.dir, &gh);
+    assert!(
+        matches!(&r, Clean::Kept(w) if w.contains("HEAD is not the commit")),
+        "{r:?}"
+    );
+    assert!(c.dir.join("src/probe.rs").exists());
 }
 
 /// hgl-ai#538 (PROTO-25 rule 6): removal salvages first and stops when salvage fails: the

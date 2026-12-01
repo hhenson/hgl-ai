@@ -9,7 +9,14 @@ use hgl_ai_tree::clean::Pull;
 fn pushed_and_merged(h: &H, dir: &std::path::Path, pr: u64) -> String {
     let src = dir.join("src");
     let branch = hgl_ai_tree::read_task(dir).unwrap().branch.unwrap();
-    commit(&h.git, &src, "work.txt", "done\n", "the work");
+    // Its own content: trees made in the same second never share a commit id.
+    commit(
+        &h.git,
+        &src,
+        "work.txt",
+        &format!("done {pr}\n"),
+        &format!("the work of {pr}"),
+    );
     h.git
         .run(
             &src,
@@ -98,4 +105,68 @@ async fn a_held_turn_lock_keeps_the_tree_unjudged() {
     stop(tx, j).await;
     drop(held);
     assert!(dir.join("src/work.txt").exists(), "not judged while held");
+}
+
+/// r6 on 213acbce: a record of a tree made anew at the key since the listing (another
+/// `seq`) survives the removal of the old tree; it is deregistered only while the record
+/// held is its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_record_at_the_key_survives_the_removal() {
+    use hgl_ai_tree::Registry as _;
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 64, "[claude] Assign: demo#64"),
+    );
+    eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    stop(tx, j).await;
+    let dir = h.work().join("w1/demo-64");
+    pushed_and_merged(&h, &dir, 15);
+    let key = "build-1.w1.demo-64";
+    let mut newer = h.bus.trees()[key].clone();
+    newer.seq = Some(newer.seq.unwrap_or(0) + 1000);
+    newer.created_at = "2099-01-01T00:00:00Z".into();
+    h.bus.tree_put(&newer).await.unwrap();
+    let (tx, j) = h.start(&["w1"]);
+    eventually("the report", || {
+        !h.bus
+            .sent_containing("Removed, merged and clean")
+            .is_empty()
+    })
+    .await;
+    stop(tx, j).await;
+    assert!(!dir.exists(), "removed");
+    assert_eq!(
+        h.bus.trees().get(key),
+        Some(&newer),
+        "the newer record kept"
+    );
+}
+
+/// r6 on 213acbce: removal needs a known hold; an unreadable one runs none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_hold_runs_no_removal() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 65, "[claude] Assign: demo#65"),
+    );
+    eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    stop(tx, j).await;
+    let dir = h.work().join("w1/demo-65");
+    pushed_and_merged(&h, &dir, 16);
+    h.bus.set_state_down(true);
+    let (tx, j) = h.start(&["w1"]);
+    eventually("the report", || {
+        !h.bus
+            .sent_containing("the hold could not be read")
+            .is_empty()
+    })
+    .await;
+    stop(tx, j).await;
+    assert!(dir.join("src/work.txt").exists(), "not removed");
 }

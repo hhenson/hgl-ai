@@ -128,6 +128,36 @@ impl Bus {
             .map_err(|e| nats(&format!("deleting tree {key}"), e))
     }
 
+    /// Deregister `rec`'s tree only while the record held under its key is that tree's (the
+    /// same `created_at` and `seq`): a tree made anew at the key since keeps its record
+    /// (hgl-ai#538). A compare-and-delete, retried when a merge of the same tree raced it.
+    /// Deleting a missing key succeeds.
+    pub async fn tree_del_of(&self, rec: &TreeRecord) -> Result<()> {
+        let key = rec.key();
+        check_kv_key(&key)?;
+        let store = self.store(&self.trees, KV_TREES).await?;
+        for attempt in 0..APPEND_ATTEMPTS {
+            let Some(entry) = live_entry(store, &key).await? else {
+                return Ok(());
+            };
+            let held = serde_json::from_slice::<TreeRecord>(&entry.value).ok();
+            if held.is_none_or(|h| (&h.created_at, h.seq) != (&rec.created_at, rec.seq)) {
+                return Ok(());
+            }
+            match store
+                .purge_expect_revision(&key, Some(entry.revision))
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {
+                    tokio::time::sleep(backoff(attempt)).await
+                }
+                Err(e) => return Err(nats(&format!("deleting tree {key}"), e)),
+            }
+        }
+        Err(BusError::Conflict { key, expected: 0 })
+    }
+
     /// Every registered tree, ordered by key.
     pub async fn trees(&self) -> Result<Vec<TreeRecord>> {
         let store = self.store(&self.trees, KV_TREES).await?;

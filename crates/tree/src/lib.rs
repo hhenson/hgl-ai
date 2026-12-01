@@ -250,6 +250,8 @@ pub trait Registry: Send + Sync {
         rec: &TreeRecord,
     ) -> impl Future<Output = hgl_ai_bus::Result<TreeRecord>> + Send;
     fn tree_del(&self, key: &str) -> impl Future<Output = hgl_ai_bus::Result<()>> + Send;
+    /// Delete `rec`'s record only while the one held is that tree's (hgl-ai#538).
+    fn tree_del_of(&self, rec: &TreeRecord) -> impl Future<Output = hgl_ai_bus::Result<()>> + Send;
     fn trees(&self) -> impl Future<Output = hgl_ai_bus::Result<Vec<TreeRecord>>> + Send;
 }
 
@@ -262,6 +264,9 @@ impl Registry for hgl_ai_bus::Bus {
     }
     async fn tree_del(&self, key: &str) -> hgl_ai_bus::Result<()> {
         hgl_ai_bus::Bus::tree_del(self, key).await
+    }
+    async fn tree_del_of(&self, rec: &TreeRecord) -> hgl_ai_bus::Result<()> {
+        hgl_ai_bus::Bus::tree_del_of(self, rec).await
     }
     async fn trees(&self) -> hgl_ai_bus::Result<Vec<TreeRecord>> {
         hgl_ai_bus::Bus::trees(self).await
@@ -1805,6 +1810,11 @@ fn held_open_or_age(probe: std::io::Result<bool>, age: Option<std::time::Duratio
 
 pub fn read_task(dir: &Path) -> Result<TaskFile> {
     read_task_file(&dir.join(TASK_FILE))
+}
+
+/// The record of a tree whose removal began ([`REMOVING_FILE`]).
+pub fn read_removing(dir: &Path) -> Result<TaskFile> {
+    read_task_file(&dir.join(REMOVING_FILE))
 }
 
 fn read_task_file(p: &Path) -> Result<TaskFile> {

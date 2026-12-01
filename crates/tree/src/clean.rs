@@ -4,29 +4,41 @@
 //! salvage, because nothing that would need salvage is ever removed. Anything else, any
 //! doubt, an error or a failed read: the tree is kept, with the reason.
 //!
-//! The caller holds the tree's turn lock. Checked in this order, all of it again on each
-//! call:
+//! The caller holds the turn lock of the directory it names. Checked in this order, all of
+//! it again on each call:
 //!
-//! 1. `task.json` reads and names the tree; beside `src`, only the bridge's own entries
-//!    ([`BRIDGE_ENTRIES`]).
+//! 1. The locked directory is the tree's own path, and its `task.json` is the listed one
+//!    (seat, task, `seq`, `created_at`); beside `src`, only the bridge's own entries, each
+//!    of its own type ([`BRIDGE_ENTRIES`]).
 //! 2. The checkout's `HEAD` and state: no merge, rebase, cherry-pick, revert or bisect in
-//!    progress. An implementor tree's `HEAD` differs from `start` (the task made commits);
-//!    a review tree's is `start` (the commit it was made at).
+//!    progress; `start` a full commit id. An implementor tree's `HEAD` differs from `start`
+//!    (the task made commits); a review tree's is `start` (the commit it was made at).
 //! 3. GitHub: an implementor tree's `HEAD` is in a merged pull request of its repository
 //!    (`commits/{sha}/pulls`) whose final head is `HEAD`, or has `HEAD` as an ancestor
 //!    (after fetching `refs/pull/N/head`). No branch name and no recorded pull request is
 //!    consulted. A review tree's pull request (its task's number) is merged or closed.
-//! 4. The checkout, read with pinned flags: no `skip-worktree` or `assume-unchanged` bit;
-//!    `git status` shows nothing staged, unstaged or untracked; an ignored path only under a
-//!    known build-output path ([`is_build_output`]); `HEAD` unchanged since step 2.
-//! 5. `git worktree remove` without `--force` is the last gate; then the bridge's entries,
-//!    the local branch when its tip is `HEAD`, and the directory.
+//! 4. The checkout, read with pinned flags and no warning: no `skip-worktree` or
+//!    `assume-unchanged` bit; `git status` shows nothing staged, unstaged or untracked; an
+//!    ignored path only under a known build-output path, of its type ([`is_build_output`]);
+//!    `HEAD` unchanged since step 2.
+//! 5. The record leaves `task.json` for [`REMOVING_FILE`], naming no branch: from here the
+//!    directory is no tree to reuse, and a removal finished by anyone else deletes no
+//!    branch. `git worktree remove` without `--force` is the last gate (refused: the record
+//!    goes back). Then the local branch, only while its tip is still `HEAD` and no other
+//!    live tree has it, and the bridge's entries but the record and the turn lock.
+//!
+//! The caller deregisters the tree only while the registry holds this tree's record, then
+//! finishes with [`Trees::finish_removal`]; a removal stopped at any point is finished by
+//! the next sweep or the next create, never reused as a live tree.
 
 use std::path::Path;
 
-use hgl_ai_proto::{Seat, TaskKey, check_head};
+use hgl_ai_proto::check_head;
 
-use crate::{Removed, Result, TASK_FILE, TreeError, Trees, read_task};
+use crate::{
+    REMOVING_FILE, Removed, Result, TASK_FILE, TaskFile, TreeError, Trees, read_task,
+    read_task_file,
+};
 
 /// What GitHub says of a pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,16 +75,18 @@ impl GitHubPulls for crate::stale::Unknown {
     }
 }
 
-/// The task directory's own entries beside `src`: the bridge's, disposable with the tree.
-pub const BRIDGE_ENTRIES: [&str; 8] = [
-    "src",
-    TASK_FILE,
-    "turn.lock",
-    "tmp",
-    "build",
-    "log",
-    "prompts",
-    "build-logs",
+/// The task directory's own entries beside `src`, the bridge's, disposable with the tree,
+/// with whether each is a directory (else a regular file). Anything else, or one of
+/// another type (a symlink included), keeps the tree.
+pub const BRIDGE_ENTRIES: [(&str, bool); 8] = [
+    ("src", true),
+    (TASK_FILE, false),
+    ("turn.lock", false),
+    ("tmp", true),
+    ("build", true),
+    ("log", true),
+    ("prompts", true),
+    ("build-logs", true),
 ];
 
 /// Directory names whose contents are build output: an ignored path under one is
@@ -86,15 +100,24 @@ const BUILD_OUTPUT: [&str; 6] = [
     "__pycache__",
 ];
 
-/// Whether an ignored path (as `git status` names it, relative to the checkout) is build
-/// output: under a [`BUILD_OUTPUT`] directory, or a `.pyc` file.
+/// Whether an ignored path, as `git status` names it relative to the checkout (a directory
+/// with a trailing `/`), is build output: anything under a [`BUILD_OUTPUT`] directory, such
+/// a directory itself, or a `.pyc` regular file. A file named like a build directory, or a
+/// directory named like a `.pyc` file, is not.
 pub fn is_build_output(path: &str) -> bool {
-    let path = path.trim_end_matches('/');
-    let mut parts: Vec<&str> = path.split('/').collect();
+    let dir = path.ends_with('/');
+    let mut parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
     let leaf = parts.pop().unwrap_or_default();
-    leaf.ends_with(".pyc")
-        || BUILD_OUTPUT.contains(&leaf)
-        || parts.iter().any(|p| BUILD_OUTPUT.contains(p))
+    parts.iter().any(|p| BUILD_OUTPUT.contains(p))
+        || (dir && BUILD_OUTPUT.contains(&leaf))
+        || (!dir && leaf.ends_with(".pyc"))
+}
+
+/// Whether `a` and `b` are the record of the same tree: the same seat, task and kind, made
+/// by the same note at the same time.
+fn same_tree(a: &TaskFile, b: &TaskFile) -> bool {
+    (a.seat.as_str(), a.task(), a.review, a.seq, &a.created_at)
+        == (b.seat.as_str(), b.task(), b.review, b.seq, &b.created_at)
 }
 
 /// What the check did with a tree.
@@ -135,15 +158,17 @@ const IN_PROGRESS: [&str; 7] = [
 ];
 
 impl Trees {
-    /// Remove the seat's tree of `task` when nothing in it can be lost (the module's rules),
-    /// else keep it and say why. The caller holds its turn lock.
+    /// Remove the tree `listed` (its `task.json` when the trees were listed) when nothing in
+    /// it can be lost (the module's rules), else keep it and say why. `locked` is the
+    /// directory whose turn lock the caller holds: the tree's own path, or the tree is kept.
+    /// [`Clean::Removed`] leaves the record and the turn lock for [`Trees::finish_removal`].
     pub fn remove_if_clean(
         &self,
-        seat: &Seat,
-        task: &TaskKey,
-        review: bool,
+        locked: &Path,
+        listed: &TaskFile,
         gh: &dyn GitHubPulls,
     ) -> Result<Clean> {
+        let (seat, task, review) = (&listed.seat, &listed.task(), listed.review);
         let dir = self.layout.task_dir(seat, task, review)?;
         let Ok(m) = std::fs::symlink_metadata(&dir) else {
             return kept("no such tree");
@@ -152,15 +177,18 @@ impl Trees {
             return kept("not a directory");
         }
         let dir = self.layout.confine_existing(&dir)?;
-        // 1. The task file, read again here, and nothing of anyone else's beside `src`.
+        // 1. The directory locked, the task file listed, and nothing of anyone else's.
+        if std::fs::canonicalize(locked).ok().as_deref() != Some(dir.as_path()) {
+            return kept("the locked directory is not the tree's path");
+        }
         if !std::fs::symlink_metadata(dir.join(TASK_FILE)).is_ok_and(|m| m.is_file()) {
             return kept("no readable task.json");
         }
         let Ok(f) = read_task(&dir) else {
             return kept("no readable task.json");
         };
-        if (f.seat.as_str(), &f.task(), f.review) != (seat.as_str(), task, review) {
-            return kept("task.json names another tree");
+        if !same_tree(&f, listed) {
+            return kept("task.json is not the listed tree's");
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             return kept("the task directory cannot be read");
@@ -171,8 +199,14 @@ impl Trees {
             };
             let name = e.file_name();
             let name = name.to_string_lossy();
-            if !BRIDGE_ENTRIES.contains(&name.as_ref()) {
+            let Some((_, is_dir)) = BRIDGE_ENTRIES.iter().find(|(n, _)| *n == name) else {
                 return kept(format!("{name} beside src"));
+            };
+            let Ok(m) = std::fs::symlink_metadata(e.path()) else {
+                return kept("the task directory cannot be read");
+            };
+            if !(if *is_dir { m.is_dir() } else { m.is_file() }) {
+                return kept(format!("{name} beside src is not the bridge's"));
             }
         }
         let src = dir.join("src");
@@ -185,6 +219,9 @@ impl Trees {
             Err(why) => return kept(why),
         };
         let start = f.start.trim();
+        if check_head(start).is_err() {
+            return kept("start is not a commit id");
+        }
         if review && !head.eq_ignore_ascii_case(start) {
             return kept("HEAD is not the commit the review tree was made at");
         }
@@ -228,46 +265,61 @@ impl Trees {
         if let Err(why) = self.checkout_is_clean(&src, &head) {
             return kept(why);
         }
-        // 5. The last gate: git's own refusal of anything it would lose.
+        // Measured while the checkout and its build output are there.
+        let freed_bytes = crate::dir_size(&dir);
+        // 5. The record leaves `task.json`, naming no branch: a removal finished by anyone
+        // else deletes none.
+        let mut record = f.clone();
+        record.branch = None;
+        record.local_branch = None;
+        write_record(&dir, &record)?;
+        let task_file = dir.join(TASK_FILE);
+        std::fs::remove_file(&task_file).map_err(|e| TreeError::io(&task_file, e))?;
+        // The last gate: git's own refusal of anything it would lose.
         let out = self
             .git
-            .output(&clone, ["worktree", "remove", &src.to_string_lossy()])?;
-        if !out.ok {
-            return kept(format!(
-                "git worktree remove refused: {}",
-                first_line(&out.stderr)
-            ));
+            .output(&clone, ["worktree", "remove", &src.to_string_lossy()]);
+        let refused = match &out {
+            Ok(o) if o.ok => None,
+            Ok(o) => Some(first_line(&o.stderr)),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(why) = refused {
+            // A tree again, as it was.
+            crate::write_task(&dir, &f)?;
+            let removing = dir.join(REMOVING_FILE);
+            std::fs::remove_file(&removing).map_err(|e| TreeError::io(&removing, e))?;
+            return kept(format!("git worktree remove refused: {why}"));
         }
-        let freed_bytes = crate::dir_size(&dir);
-        // The branch, when its tip is that HEAD: everything on it is in the merge.
+        // The branch, while its tip is still that HEAD (everything on it is in the merge)
+        // and no other live tree has it: one compare-and-delete.
         let mut local_branch = None;
-        if let Some(b) = f.local().filter(|_| !review) {
-            let tip = self.git.output(
+        if let Some(b) = f.local().filter(|_| !review)
+            && self
+                .live_tree_of(&clone, &task.repo, b, Some(&dir))?
+                .is_none()
+        {
+            let out = self.git.output(
                 &clone,
-                [
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("refs/heads/{b}"),
-                ],
+                ["update-ref", "-d", &format!("refs/heads/{b}"), &head],
             )?;
-            if tip.ok && tip.stdout.trim().eq_ignore_ascii_case(&head) {
-                let out = self.git.output(&clone, ["branch", "-D", b])?;
-                if out.ok {
-                    local_branch = Some(b.to_string());
-                }
+            if out.ok {
+                local_branch = Some(b.to_string());
             }
         }
-        for name in BRIDGE_ENTRIES.iter().filter(|n| **n != "src") {
+        for (name, is_dir) in BRIDGE_ENTRIES
+            .iter()
+            .filter(|(n, _)| !["src", TASK_FILE, "turn.lock"].contains(n))
+        {
             let p = dir.join(name);
             match std::fs::symlink_metadata(&p) {
-                Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p),
-                Ok(_) => std::fs::remove_file(&p),
+                Ok(m) if *is_dir && m.is_dir() => std::fs::remove_dir_all(&p),
+                Ok(m) if !*is_dir && m.is_file() => std::fs::remove_file(&p),
+                Ok(_) => return Err(TreeError::Invalid(format!("{name} changed type"))),
                 Err(_) => continue,
             }
             .map_err(|e| TreeError::io(&p, e))?;
         }
-        std::fs::remove_dir(&dir).map_err(|e| TreeError::io(&dir, e))?;
         let key = hgl_ai_proto::tree_key(&self.host, seat, task, review);
         Ok(Clean::Removed(Removed {
             key,
@@ -277,6 +329,49 @@ impl Trees {
             freed_bytes,
             salvage: None,
         }))
+    }
+
+    /// Finish the removal of the tree `listed` once it is deregistered: only while its
+    /// directory is still that tree's removal ([`REMOVING_FILE`] names it, no `task.json`)
+    /// and its checkout is gone, or goes by `git worktree remove` without `--force`; then as
+    /// [`Trees::remove`] resumes one. `None`: nothing done, the directory being something
+    /// else now (a new tree), or its checkout refused.
+    pub fn finish_removal(&self, listed: &TaskFile) -> Result<Option<Removed>> {
+        let (seat, task, review) = (&listed.seat, &listed.task(), listed.review);
+        let dir = self.layout.task_dir(seat, task, review)?;
+        if std::fs::symlink_metadata(&dir).is_err() {
+            return Ok(None);
+        }
+        self.layout.confine_existing(&dir)?;
+        let _guard = self.lock_clone(&task.repo)?;
+        if std::fs::symlink_metadata(&dir).is_err() {
+            return Ok(None);
+        }
+        let dir = self.layout.confine_existing(&dir)?;
+        if std::fs::symlink_metadata(dir.join(TASK_FILE)).is_ok()
+            || !read_task_file(&dir.join(REMOVING_FILE)).is_ok_and(|r| same_tree(&r, listed))
+        {
+            return Ok(None);
+        }
+        // Stopped before the checkout went: the same last gate, never forced.
+        let src = dir.join("src");
+        if std::fs::symlink_metadata(&src).is_ok() {
+            let Some(clone) = self
+                .layout
+                .clone_dir(&task.repo)
+                .ok()
+                .filter(|c| c.join("HEAD").is_file())
+            else {
+                return Ok(None);
+            };
+            let out = self
+                .git
+                .output(&clone, ["worktree", "remove", &src.to_string_lossy()])?;
+            if !out.ok || std::fs::symlink_metadata(&src).is_ok() {
+                return Ok(None);
+            }
+        }
+        self.remove_locked(seat, task, review, &dir)
     }
 
     /// Whether `head` is an ancestor of pull request `p`'s final head, fetched as
@@ -329,7 +424,8 @@ impl Trees {
         self.git
             .output(src, all)
             .ok()
-            .filter(|o| o.ok)
+            // A warning (a directory it could not read, say) is an incomplete answer.
+            .filter(|o| o.ok && o.stderr.trim().is_empty())
             .map(|o| o.stdout)
             .ok_or_else(|| format!("git {} cannot be read", args.join(" ")))
     }
@@ -355,7 +451,7 @@ impl Trees {
         )?;
         for line in status.lines() {
             match line.split_once(' ') {
-                Some(("!", path)) if is_build_output(path) => {}
+                Some(("!", path)) if is_build_output(path) && of_its_type(src, path) => {}
                 Some(("!", path)) => return Err(format!("ignored {path} is not build output")),
                 Some(("?", path)) => return Err(format!("untracked {path}")),
                 _ if line.starts_with('#') => {}
@@ -369,6 +465,26 @@ impl Trees {
         }
         Ok(())
     }
+}
+
+/// Whether the ignored `path` in checkout `src` is, on disk, what `git status` named: a
+/// directory for a trailing `/`, else a regular file. A symlink is neither.
+fn of_its_type(src: &Path, path: &str) -> bool {
+    let dir = path.ends_with('/');
+    std::fs::symlink_metadata(src.join(path.trim_end_matches('/')))
+        .is_ok_and(|m| if dir { m.is_dir() } else { m.is_file() })
+}
+
+/// Write `f` as the directory's [`REMOVING_FILE`], atomically.
+fn write_record(dir: &Path, f: &TaskFile) -> Result<()> {
+    let p = dir.join(REMOVING_FILE);
+    let tmp = dir.join(format!("{REMOVING_FILE}.tmp"));
+    let text = serde_json::to_string_pretty(f).map_err(|source| TreeError::Json {
+        path: p.clone(),
+        source,
+    })?;
+    std::fs::write(&tmp, text + "\n").map_err(|e| TreeError::io(&tmp, e))?;
+    std::fs::rename(&tmp, &p).map_err(|e| TreeError::io(&p, e))
 }
 
 fn first_line(s: &str) -> String {
@@ -405,6 +521,11 @@ mod tests {
             "secrets.env",
             "targets/x",
             "a/distro/",
+            // Of the wrong type: a file named like a build directory, a directory named
+            // like a `.pyc` file.
+            "build",
+            "web/dist",
+            "notes.pyc/",
         ] {
             assert!(!is_build_output(p), "{p}");
         }

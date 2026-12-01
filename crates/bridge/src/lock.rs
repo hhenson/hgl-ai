@@ -67,14 +67,15 @@ impl FileLock {
     /// Take an existing turn lock as it is, for a pass that judges the tree (hgl-ai#538):
     /// never created, never followed through a symlink, never written. `Ok(None)` when a turn
     /// holds it; an error when it is missing, not a regular file, or replaced at its path
-    /// since it was opened. Unlocked on drop.
+    /// since it was opened. Opened nonblocking: a FIFO at its path cannot stall the pass.
+    /// Unlocked on drop.
     pub fn existing_turn(path: &Path) -> std::io::Result<Option<FileLock>> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
             let file = OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(path)?;
             let held = file.metadata()?;
             if !held.is_file() {
@@ -311,6 +312,26 @@ mod tests {
         let again = FileLock::try_exclusive(&p).unwrap();
         child.finish();
         assert!(again.is_some(), "the forked copy does not keep the seat");
+    }
+
+    /// hgl-ai#538 (r6 on 213acbce): a FIFO at the turn lock's path is refused at once, not
+    /// waited on for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_turn_lock_that_is_a_fifo_is_refused_without_blocking() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(TURN_LOCK);
+        let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo(3) on a NUL-terminated path in our own temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(FileLock::existing_turn(&p).map(|l| l.is_some()));
+        });
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("returned without waiting for a writer");
+        assert!(r.is_err(), "{r:?}");
     }
 
     /// The turn lock is not unlocked on drop: a forked child (the turn's agent) keeps it
