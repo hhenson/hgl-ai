@@ -107,8 +107,7 @@ else
   cd crates/console/web && npm ci --no-audit --no-fund && npm run typecheck && npm test && npm run build && git diff --exit-code --stat -- dist && test -z "$(git status --porcelain -- dist)"
 fi
 '''
-# macOS off until #583 (node aborts under the builder-step Seatbelt profile); #584 restores it.
-platforms = ["linux"]
+platforms = ["linux", "macos"]
 paths = ["crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**"]
 memcap_gb = 32
 # Node and WASM reserve far more address space than they use.
