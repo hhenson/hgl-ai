@@ -29,7 +29,7 @@ printf '%s %s\\n' "$uri" "$*" >> "$CALLS"
 cat "$sourcefile" >> "$SEEN"
 case "$SCENARIO:$uri:$*" in
   outage:*) echo '503 Service Unavailable'; exit 100;;
-  ordered:https://snapshot.ubuntu.com/*:*update*|ordered:http://azure.archive.ubuntu.com/*:*update*|ordered:http://archive.ubuntu.com/*:*update*) echo 'Unable to connect'; exit 100;;
+  down:*) echo 'Unable to connect'; exit 100;;
   skip:http://azure.archive.ubuntu.com/*:*update*) echo 'Unable to connect'; exit 100;;
   pin:*) case "$*" in *install*) echo "E: Version '0' for 'example' was not found"; exit 100;; esac;;
   stale:https://snapshot.ubuntu.com/*:*install*) echo "E: Version '0' for 'example' was not found"; exit 100;;
@@ -55,23 +55,30 @@ esac
                 self.assertIn(f"https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}", seen)
                 self.assertIn("Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg", seen)
                 self.assertIn("Acquire::https::Timeout=10", probes)
-                self.assertIn("LIMITS:15\n45\n600\n", probes)
+                self.assertIn("LIMITS:15\n180\n1800\n", probes)
                 self.assertEqual(sources, original)
 
-    def test_sources_in_order_with_bounded_apt(self):
-        result, calls, _, _, sources, original = self.run_install("ordered")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        lines = calls.splitlines()
-        self.assertEqual([line.split()[0] for line in lines], [
-            f"https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}",
-            "http://azure.archive.ubuntu.com/ubuntu", "http://archive.ubuntu.com/ubuntu",
-            "http://ports.ubuntu.com/ubuntu-ports", "http://ports.ubuntu.com/ubuntu-ports"])
-        for line in lines:
-            self.assertIn("Acquire::http::Timeout=10", line)
-            self.assertIn("Acquire::https::Timeout=10", line)
-            self.assertIn("Acquire::Retries=1", line)
-        self.assertIn("example=0", lines[-1])
-        self.assertEqual(sources, original)
+    def test_mirrors_follow_the_image_sources_with_bounded_apt(self):
+        snapshot = f"https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}"
+        cases = {
+            "http://archive.ubuntu.com/ubuntu": (
+                [snapshot, "http://azure.archive.ubuntu.com/ubuntu", "http://archive.ubuntu.com/ubuntu"],
+                "15\n180\n45\n45\n"),
+            "http://ports.ubuntu.com/ubuntu-ports": (
+                [snapshot, "http://ports.ubuntu.com/ubuntu-ports"], "15\n180\n45\n"),
+        }
+        for uri, (expected, limits) in cases.items():
+            with self.subTest(uri=uri):
+                result, calls, _, probes, sources, original = self.run_install("down", uri)
+                self.assertNotEqual(result.returncode, 0)
+                lines = calls.splitlines()
+                self.assertEqual([line.split()[0] for line in lines], expected)
+                self.assertTrue(probes.endswith("LIMITS:" + limits), probes)
+                for line in lines:
+                    self.assertIn("Acquire::http::Timeout=10", line)
+                    self.assertIn("Acquire::https::Timeout=10", line)
+                    self.assertIn("Acquire::Retries=1", line)
+                self.assertEqual(sources, original)
 
     def test_failed_probe_skips_snapshot(self):
         result, calls, _, _, _, _ = self.run_install("skip")
@@ -90,13 +97,13 @@ esac
     def test_outage_and_missing_pin_are_distinct(self):
         result, calls, _, _, _, _ = self.run_install("outage")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(len(calls.splitlines()), 3)
+        self.assertEqual(len(calls.splitlines()), 2)
         self.assertIn("All Ubuntu sources unreachable (infrastructure)", result.stderr)
         result, calls, _, _, _, _ = self.run_install("pin")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Pinned Ubuntu package unavailable", result.stderr)
         self.assertNotIn("(infrastructure)", result.stderr)
-        self.assertEqual(calls.count("example=0"), 4)
+        self.assertEqual(calls.count("example=0"), 3)
 
     def test_invalid_timestamp_and_unknown_source_are_rejected(self):
         for timestamp in ("abcdefghTabcdefZ", "20261129T000000Zx", "20261129T00000/Z"):
