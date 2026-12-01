@@ -34,7 +34,7 @@ use crate::lock::FileLock;
 pub const MARKER: &str = "HGL_AI_TURN";
 
 /// A command to start.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CmdSpec {
     pub program: PathBuf,
     pub args: Vec<OsString>,
@@ -44,6 +44,87 @@ pub struct CmdSpec {
     pub cwd: PathBuf,
     /// Prompt bytes delivered on a pipe, then EOF.
     pub input: Vec<u8>,
+}
+
+impl std::fmt::Debug for CmdSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CmdSpec")
+            .field("program", &self.program)
+            .field("args", &"[omitted]")
+            .field("env", &"[omitted]")
+            .field("isolated", &self.isolated)
+            .field("cwd", &self.cwd)
+            .field("input", &"[omitted]")
+            .finish()
+    }
+}
+
+/// Literal values to remove before output reaches any consumer.
+#[derive(Clone, Default)]
+pub struct Masker {
+    secrets: Vec<Vec<u8>>,
+}
+impl Masker {
+    pub fn add(&mut self, value: &[u8]) {
+        if !value.is_empty() && !self.secrets.iter().any(|s| s == value) {
+            self.secrets.push(value.to_vec());
+            self.secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        }
+    }
+    fn output(&self, input: &mut Vec<u8>, eof: bool) -> Vec<u8> {
+        let longest = self.secrets.first().map_or(1, Vec::len);
+        let safe = if eof {
+            input.len()
+        } else {
+            input.len().saturating_sub(longest - 1)
+        };
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos < safe {
+            if let Some(secret) = self.secrets.iter().find(|s| input[pos..].starts_with(s)) {
+                out.extend_from_slice(b"[redacted]");
+                pos += secret.len();
+            } else {
+                out.push(input[pos]);
+                pos += 1;
+            }
+        }
+        input.drain(..pos);
+        out
+    }
+    fn line(&self, line: &str) -> String {
+        String::from_utf8_lossy(&self.output(&mut line.as_bytes().to_vec(), true)).into_owned()
+    }
+}
+fn secret_key(key: &std::ffi::OsStr) -> bool {
+    matches!(
+        key.to_str(),
+        Some(
+            "GH_TOKEN"
+                | "GITHUB_TOKEN"
+                | "CLAUDE_CODE_OAUTH_TOKEN"
+                | "ANTHROPIC_API_KEY"
+                | "ANTHROPIC_AUTH_TOKEN"
+                | "OPENAI_API_KEY"
+                | "GEMINI_API_KEY"
+        )
+    )
+}
+fn launch_masker(policy: AgentEnv, spec: &CmdSpec) -> Masker {
+    let mut masker = Masker::default();
+    if !spec.isolated {
+        for (key, value) in std::env::vars_os() {
+            if policy.allows(&key) && secret_key(&key) {
+                masker.add(value.to_string_lossy().as_bytes());
+            }
+        }
+    }
+    for (key, value) in &spec.env {
+        if secret_key(key) {
+            masker.add(value.to_string_lossy().as_bytes());
+        }
+    }
+    masker
 }
 
 /// A request to stop a running turn.
@@ -139,6 +220,7 @@ pub async fn run_agent(
     runtime: Runtime,
     credentials: &ProbeCredentials,
     spec: &CmdSpec,
+    extra_masker: &Masker,
     launch: AgentLaunch<'_>,
     limits: Limits,
     stop: watch::Receiver<Stop>,
@@ -154,6 +236,10 @@ pub async fn run_agent(
         AgentLaunch::Seat(sandbox) => (sandbox, AgentEnv::Seat(runtime)),
         AgentLaunch::Screen(sandbox) => (sandbox, AgentEnv::Screen),
     };
+    let mut masker = launch_masker(env, spec);
+    for secret in &extra_masker.secrets {
+        masker.add(secret);
+    }
     if let Some(why) = missing_program(spec) {
         return not_started(Ended::CannotStart(why));
     }
@@ -188,6 +274,7 @@ pub async fn run_agent(
         let check = run_with_env(
             env,
             &probe,
+            &masker,
             Limits {
                 timeout: limits.timeout.min(Duration::from_secs(20)),
                 ..limits
@@ -223,7 +310,7 @@ pub async fn run_agent(
         Err(e) => return not_started(Ended::CannotStart(format!("Seatbelt seat: {e}"))),
     };
     run_with_env(
-        env, &spec, limits, stop, lock, marker, slot, on_line, out_log, err_log,
+        env, &spec, &masker, limits, stop, lock, marker, slot, on_line, out_log, err_log,
     )
     .await
 }
@@ -263,6 +350,7 @@ pub async fn run(
     run_with_env(
         AgentEnv::Host,
         spec,
+        &launch_masker(AgentEnv::Host, spec),
         limits,
         stop,
         lock,
@@ -350,6 +438,7 @@ fn configure_child_env(
 async fn run_with_env(
     env: AgentEnv,
     spec: &CmdSpec,
+    masker: &Masker,
     limits: Limits,
     mut stop: watch::Receiver<Stop>,
     lock: Option<&FileLock>,
@@ -482,12 +571,13 @@ async fn run_with_env(
         stopper: Some(stopper.clone()),
         tree: tree.clone(),
     };
+    let stderr_masker = masker.clone();
     let stdout = child.take_stdout().expect("piped");
     let stderr = child.take_stderr().expect("piped");
     let (ltx, mut lrx) = mpsc::channel::<Line>(64);
     let max = limits.max_line;
     let _reader = tokio::task::spawn_blocking(move || read_lines(stdout, max, ltx));
-    let err_task = tokio::task::spawn_blocking(move || read_tail(stderr, err_log));
+    let err_task = tokio::task::spawn_blocking(move || read_tail(stderr, err_log, &stderr_masker));
     let mut waiter = tokio::task::spawn_blocking(move || child.wait());
 
     let mut grace: Option<Instant> = None;
@@ -498,6 +588,7 @@ async fn run_with_env(
     let mut cg_tick = tokio::time::interval(Duration::from_millis(100));
     let mut on = |l: Line| match l {
         Line::Text(l) => {
+            let l = masker.line(&l);
             if let Some(f) = out_log.as_mut() {
                 let _ = writeln!(f, "{l}");
             }
@@ -1056,23 +1147,27 @@ fn read_lines(r: impl Read, max: usize, tx: mpsc::Sender<Line>) {
     }
 }
 
-fn read_tail(mut r: impl Read, mut log: Option<std::fs::File>) -> String {
+fn read_tail(mut r: impl Read, mut log: Option<std::fs::File>, masker: &Masker) -> String {
     let mut tail: Vec<u8> = Vec::new();
+    let mut pending = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
-        match r.read(&mut buf) {
-            Ok(0) => break,
+        let n = match r.read(&mut buf) {
+            Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-            Ok(n) => {
-                if let Some(f) = log.as_mut() {
-                    let _ = f.write_all(&buf[..n]);
-                }
-                tail.extend_from_slice(&buf[..n]);
-                if tail.len() > 2 * STDERR_TAIL {
-                    tail.drain(..tail.len() - STDERR_TAIL);
-                }
-            }
+            Err(_) => 0,
+        };
+        pending.extend_from_slice(&buf[..n]);
+        let masked = masker.output(&mut pending, n == 0);
+        if let Some(f) = log.as_mut() {
+            let _ = f.write_all(&masked);
+        }
+        tail.extend_from_slice(&masked);
+        if tail.len() > 2 * STDERR_TAIL {
+            tail.drain(..tail.len() - STDERR_TAIL);
+        }
+        if n == 0 {
+            break;
         }
     }
     if tail.len() > STDERR_TAIL {
@@ -1083,6 +1178,46 @@ fn read_tail(mut r: impl Read, mut log: Option<std::fs::File>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stderr_masks_split_reads_before_log_and_tail() {
+        struct Chunks(&'static [u8]);
+        impl std::io::Read for Chunks {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.len().min(out.len()).min(3);
+                out[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let mut masker = super::Masker::default();
+        masker.add(b"secret-token");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stderr");
+        let file = std::fs::File::create(&path).unwrap();
+        let tail = super::read_tail(Chunks(b"before secret-token after"), Some(file), &masker);
+        assert_eq!(tail, "before [redacted] after");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), tail);
+    }
+
+    #[test]
+    fn literal_masker_handles_split_and_overlapping_secrets() {
+        let mut m = super::Masker::default();
+        m.add(b"secret-token");
+        m.add(b"secret");
+        let mut pending = Vec::new();
+        let mut output = Vec::new();
+        for chunk in [b"before sec".as_slice(), b"ret-", b"token and secret!"] {
+            pending.extend_from_slice(chunk);
+            output.extend(m.output(&mut pending, false));
+        }
+        output.extend(m.output(&mut pending, true));
+        assert_eq!(output, b"before [redacted] and [redacted]!");
+        assert_eq!(
+            m.line(r#"{"token":"secret-token"}"#),
+            r#"{"token":"[redacted]"}"#
+        );
+    }
+
     use super::*;
 
     #[test]

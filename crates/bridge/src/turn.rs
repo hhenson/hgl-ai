@@ -1008,6 +1008,7 @@ impl<B: BusApi> Bridge<B> {
             r.runtime,
             &self.opts.usage_sources.credentials,
             &spec,
+            &proc::Masker::default(),
             proc::AgentLaunch::Seat(sandbox.as_ref()),
             limits,
             job.stop.clone(),

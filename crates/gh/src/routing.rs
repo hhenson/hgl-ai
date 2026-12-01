@@ -2319,12 +2319,7 @@ mod tests {
                 Some("secret-owner/alpha"),
                 "owner does not match",
             ),
-            (
-                "alpha",
-                "secret-family\n",
-                None,
-                "family must be claude, gpt or gemini",
-            ),
+            ("alpha", "secret-family\n", None, "invalid receipt family"),
         ] {
             let mut note = make(repo, family, envelope);
             let original = note.clone();

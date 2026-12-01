@@ -445,8 +445,9 @@ standing Ready while it is retained.
 | Key | Writer | Content |
 | --- | --- | --- |
 | `main` | controller | `updated <UTC>`, then `<repo> main <sha>` lines and the wrapper's pins. Rewritten after each merge. |
-| `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). At most every 5 min; stale after 15 min. |
+| `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). At most every 5 min; stale after 15 min. |
 | `authors.<repo>.<pr>` | coordinator under its routing lock | Append-only per-PR authorship: sorted `task ISSUE` and `family FAMILY` lines (optionally first-writer seat and model after the family). CAS union only; no head, narrowing, replacement or deletion. |
+| `coord.gate.<repo>` | acting train passes | JSON array, at most 64: the gate's last result per pull request (head, base, word, retry, approved, building, one-line reason and line, redacted and bounded). Written under the landing lock; the `# car` lines are made from it. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
 | `landed.log` | controller | `<UTC> <repo> #<pr> <merge sha>` per merge, followed by a tab and the review record JSON. Readers also accept older four-field rows. |
 | `hold` | coordinator, controller | Present while the GitHub API allowance is spent; value is the reset time. Defer every call that can wait. |
@@ -472,6 +473,18 @@ implementor trees of ledger tasks, `closes`, and the current PR branch. Malforme
 block; neither merge nor close deletes them.
 
 Builders write verdicts to both buckets until cutover. Gate readers prefer a final `HGL_VERDICTS` verdict, then a final legacy verdict; otherwise they use the newest matching non-final copy by the hub's write time. Only builder users may write either copy.
+
+`# car <JSON>` is one pull request scheduled to land, for the console's page: per
+repository with a train, the cars in order, then the open pull requests of
+`train.order.<repo>` not entered. Fields: `repo`, `pr`, `position`, `car`,
+`head`, `base`, `tier`, `author`, `state`, `why`, `receipt`, `bot`, `builds`
+(`platform`, `state`, `builder`, `job`), `since` (this state at this head),
+`ready`, `gate`; absent ones are unknown. The coordinator writes the lines in
+the same write as the table, before the round's train pass, from that round's read
+and the hub state the previous pass left, with no further GitHub call. What a pass
+does shows from the next round. A gate result and a verdict count only at the
+current head and base, a receipt only at the current head. Lines that cannot be
+made stay as they were. A reader of the rows skips them.
 
 `# conflicts N checked M` records the Git merge-tree counts for the poll and
 appears in the routing digest. The train requests a merge only for its next
