@@ -180,6 +180,82 @@ needs = ["tool:hgl-ai-q310-test-missing-tool"]
     r.stop().await;
 }
 
+/// hgl-ai#600: a car built on the car ahead keeps its verdict once that car lands with a
+/// merge commit, since the tree that would land is the tree it built; no build is asked.
+/// An unrelated landing after that changes the tree, so the gate asks again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_tree_after_a_landing_ahead_reuses_the_verdict() {
+    use crate::builds::{LandingTrees, Requests, VerdictState, verdict_state_with};
+    let Some(r) = GateRig::start(true).await else {
+        return;
+    };
+    let (b, name) = (&r.b, r.name);
+    let ahead = commit_on(&r.seed, "ahead", &r.m1, "a.txt", "a\n");
+    let car = commit_on(&r.seed, "car", &ahead, "g.txt", "g\n");
+    let builds = controller_builds();
+    let VerdictState::Pass(built) = judged(b, &builds, name, &car, &ahead).await else {
+        panic!("no pass on the car ahead")
+    };
+    // The car ahead lands.
+    git(&r.seed, &["checkout", "--quiet", "main"]);
+    git(
+        &r.seed,
+        &["merge", "--quiet", "--no-ff", "-m", "land ahead", &ahead],
+    );
+    git(&r.seed, &["push", "--quiet", "origin", "main"]);
+    let m2 = git(&r.seed, &["rev-parse", "HEAD"]);
+    assert_eq!(r.state(None, &car, &m2).await, VerdictState::Missing(None));
+    let url = r._tmp.path().join("origin.git").display().to_string();
+    let state = async |builds: Option<&crate::builds::GateBuilds>, main: &str| {
+        let trees = LandingTrees::new(url.clone(), None);
+        verdict_state_with(
+            Some(b),
+            Requests::Landing(builds),
+            Some(&trees),
+            "demo",
+            7,
+            name,
+            &car,
+            main,
+        )
+        .await
+        .unwrap()
+    };
+    let fresh = controller_builds();
+    let asked = b.state_keys("gate.build.").await.unwrap();
+    assert_eq!(
+        state(Some(&fresh), &m2).await,
+        VerdictState::Pass(built.clone())
+    );
+    assert_eq!(
+        b.state_keys("gate.build.").await.unwrap(),
+        asked,
+        "no build asked"
+    );
+    assert!(
+        b.verdict_get(&r.key(&car, &m2).await)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // An unrelated landing: another tree, asked again.
+    std::fs::write(r.seed.join("u.txt"), "u\n").unwrap();
+    git(&r.seed, &["add", "u.txt"]);
+    git(&r.seed, &["commit", "--quiet", "-m", "unrelated"]);
+    git(&r.seed, &["push", "--quiet", "origin", "main"]);
+    let m3 = git(&r.seed, &["rev-parse", "HEAD"]);
+    assert_eq!(state(None, &m3).await, VerdictState::Missing(None));
+    match state(Some(&fresh), &m3).await {
+        VerdictState::Building(w) => assert!(w.starts_with("asked "), "{w}"),
+        other => panic!("not asked again: {other:?}"),
+    }
+    let VerdictState::Pass(again) = judged(b, &fresh, name, &car, &m3).await else {
+        panic!("no pass on the moved main")
+    };
+    assert!(again.starts_with(&format!("{car} {m3} pass ")), "{again}");
+    r.stop().await;
+}
+
 /// The controller on #56: the gate needs the verdict of the current recipe. An update is
 /// another key, asked again; the old revision's pass no longer counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

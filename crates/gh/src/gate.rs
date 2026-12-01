@@ -1750,10 +1750,20 @@ async fn fill<G: Gh>(
                 }
             }
             let mut out = Vec::new();
+            let trees =
+                crate::builds::LandingTrees::new(s.clone_url_for(repo), gh.git_read_token());
             for name in &rules.verdicts {
-                let st =
-                    crate::builds::verdict_state_with(bus, requests, repo, n, name, &head, base)
-                        .await?;
+                let st = crate::builds::verdict_state_with(
+                    bus,
+                    requests,
+                    Some(&trees),
+                    repo,
+                    n,
+                    name,
+                    &head,
+                    base,
+                )
+                .await?;
                 out.push((name.clone(), st));
             }
             f.verdicts = Some(out);
