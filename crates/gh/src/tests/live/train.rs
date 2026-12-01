@@ -5135,6 +5135,12 @@ async fn stacked_pr_waits_for_predecessor_and_then_uses_its_delta_receipt() {
     parent_tree.task.issue = 8;
     parent_tree.branch = Some("parent".into());
     bus.tree_put(&parent_tree).await.unwrap();
+    // The coordinator binds each Ready PR to its author's task before admission.
+    for (pr, task) in [(7, 980), (8, 8)] {
+        crate::authors::record(&bus, repo, pr, [task], [hgl_ai_proto::Family::Gpt])
+            .await
+            .unwrap();
+    }
     for (pr, head, review_base) in [(7, HEAD, Some(parent.clone())), (8, parent.as_str(), None)] {
         let mut receipt = state::parse_receipt(&fixture("receipt.json")).unwrap();
         receipt.pr = pr;
@@ -5257,6 +5263,13 @@ async fn stacked_pr_waits_for_predecessor_and_then_uses_its_delta_receipt() {
     assert_eq!(added, [8], "{:?}", gh.calls());
     let closed = evaluate(&github(&main, false)).await;
     assert_eq!(closed.kind(), gate::Kind::Blocked, "{}", closed.line);
+    assert!(
+        closed
+            .line
+            .contains("ROLE-11: no clean review receipt at the head"),
+        "{}",
+        closed.line
+    );
     let landed = evaluate(&github(&after, false)).await;
     assert_eq!(landed.kind(), gate::Kind::WouldMerge, "{}", landed.line);
     assert!(landed.line.contains("reviewed head receipt r1/claude"));
