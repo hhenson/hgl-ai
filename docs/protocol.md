@@ -78,7 +78,7 @@ before hub users takes one shared token until it moves.
 | Trees | KV `HGL_TREES` | file storage, history 1 |
 | Pre-check | KV `HGL_PRECHECK` | file storage, history 5; `rules` and `counter.<id>` keys |
 | Screen | KV `HGL_SCREEN` | file storage, history 5, `rule.>` and `log.>` keys |
-| Locks | KV `HGL_LOCKS` | file storage, history 1, `max_age` 30 min |
+| Locks | KV `HGL_LOCKS` | file storage, history 1, `max_age` 5 min |
 | Ended | KV `HGL_ENDED` | file storage, history 1, `max_age` 15 d |
 | Usage | KV `HGL_USAGE`; stream `HGL_USAGE_LOG`, subjects `hgl.usage.>` | KV file storage, history 1; stream file storage, `max_age` 35 d, dedup window 24 h (§10) |
 | Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept) |
