@@ -449,20 +449,40 @@ fetches dependencies, with network, into the builder account's fetch cache,
 `runs/` holds one directory per fetcher run. `control/` holds npm's empty global
 configuration. The root, `runs/` and `control/` belong to the builder; a fetch
 cannot write them. The invariants note on hgl-ai#555 states the boundary.
+`hgl-ai build log ID fetch-npm-0.log` reads a fetch log by the name its error
+gives.
 
 Every fetcher (`cargo fetch`, `npm ci`, and the `mkdir` that makes the
 directories steps link to) runs under the Seatbelt fetch profile. That profile
 composes its own base, not `common.sb`. It can write only `cargo/`, `npm/` and
 its own fresh `runs/<random>/`, which also holds its temporary directories. It
 reads the checkout, but not its `.git`, the toolchain and system code, the
-Homebrew program trees and CA bundle files (no OpenSSL configuration), and a short list of `/private/etc`
-files. It connects only to port 443 and DNS, with loopback denied. It reads no
+Homebrew program trees and CA bundle, and a short list of `/private/etc`
+files; nothing else of `/opt/homebrew/etc`. It connects only to port 443 and
+DNS, with loopback denied. It reads no
 home, credential, keychain, account preferences, `/opt/homebrew/var`, step
 cache or other run directory. The builder writes a run directory only before
 its child starts: an empty `home/` and, for npm, a copy of the checkout. After
 that it only reads the fetch-writable trees, through no-follow directory
 handles, to verify. It removes each run directory the same way when its child
-has exited. It never writes `cargo/` or `npm/`. Steps read `cargo/` and `npm/`
+has exited.
+
+Every fetcher gets one environment, built by `fetch_env` for the fetch and its
+probe alike (hgl-ai#611): `env -i`, `PATH`, the locale, the developer
+directory, `OPENSSL_CONF=/dev/null` (Homebrew's OpenSSL configuration is a
+versioned path the profile denies, and node exits when it cannot read it), and
+`SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS`, Homebrew's CA bundle where present,
+else
+`/private/etc/ssl/cert.pem`. Cargo also gets `CARGO_HOME`, the canonical rustup
+home the profile grants as `RUSTUP_HOME`, and, where `cargo` is a rustup proxy
+(it resolves beside `rustup`), `RUSTUP_TOOLCHAIN`: the default toolchain the
+builder resolves with `rustup show active-toolchain`, outside the profile, from
+the fetch cache's root. Inside the profile the proxy cannot read a fallback
+settings file under `/opt/homebrew/etc` (Homebrew's wrapper names one), so it
+would find no default. A proxy with no rustup home or no default stops the
+build at planning, naming it.
+
+The builder never writes `cargo/` or `npm/`. Steps read `cargo/` and `npm/`
 read-only. The steps' own Cargo home, `~/.cache/hgl-ai/seatbelt-builder/cargo`,
 keeps their extracted sources. Its `registry/cache`, `registry/index`,
 `git/db` and `git/checkouts` link into the fetch cache, and the builder
@@ -473,9 +493,19 @@ composition: a home canary unreadable, a positive marker written in its run
 directory, the checkout read-only and its `.git` unreadable, `cargo/` writable,
 the root, `runs/`, another run directory and the npm configuration not
 writable, account preferences and `/opt/homebrew/var` unreadable,
-`localhost:443` refused, and a hard link of a toolchain file not writable.
-`doctor` repeats the check as `Seatbelt fetch`, with a permitted connection on
-443 as well. The builder-step check, composed with the steps' grants, adds that
+`localhost:443` refused, a hard link of a toolchain file not writable, and
+`/opt/homebrew/etc`'s OpenSSL configurations and rustup settings unreadable.
+It then runs the real fetchers, with the fetch's environment, in a run
+directory of their own: `cat` of the CA bundle; the rustup resolution,
+`cargo --version`, `rustc --version` and `cargo fetch --offline` on a
+one-package fixture; `node` using crypto and holding the CA bundle,
+`npm --version` and
+`npm ci --offline` on a one-package fixture. `node --version` alone loads no
+OpenSSL configuration. A failing canary stops the builder, named; a tool not on
+its PATH is skipped with a warning. `doctor` repeats the check as
+`Seatbelt fetch`, on the loaded job's PATH, with a permitted connection on 443,
+`cargo search` and `npm ping` as well; a skipped tool is a warning. The
+builder-step check, composed with the steps' grants, adds that
 a step reads `cargo/` but cannot read `runs/`.
 
 Inside the profile, configuration and project code are still kept out. Each
