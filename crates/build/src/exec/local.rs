@@ -52,7 +52,7 @@ impl Local {
         cancel: &Cancel,
         cap: CapSpec,
     ) -> std::io::Result<StepRun> {
-        use hgl_ai_seatbelt::{Launch, Mode, Network, Role, service_home};
+        use hgl_ai_seatbelt::{Launch, service_home};
         let home = service_home()?;
         // Only the supervisor knows the grant roots. A recipe's cwd and env may
         // select paths inside them but must never widen the profile.
@@ -62,32 +62,11 @@ impl Local {
         } else {
             Path::new(&ws.tmp)
         };
-        let cache = hgl_ai_seatbelt::builder_cache(&home);
-        std::fs::create_dir_all(&cache)?;
-        let mut run = Launch::new(
-            Role::BuilderStep,
-            Network::Local,
-            Mode::MultiUser,
-            work,
-            &cache,
-            scratch,
-            None,
-        )?;
+        // run_capped gives the step `log` as stdout and stderr.
+        let mut run = Launch::builder_step(work, scratch, &home, log)?;
         self.grant_step_paths(ws, step.cargo.as_ref(), |path, write| {
             run.grant(path, write).map(drop)
         })?;
-        run.toolchain(&home)?;
-        // The fetch's downloads, read-only (hgl-ai#559 A6): `cargo/` and `npm/` only, not
-        // the fetch cache's root (its `runs/` hold other builds' staged checkouts). The
-        // steps' Cargo home links to them, and npm reads them as its cache.
-        let fetched = hgl_ai_seatbelt::fetch_layout(&home)?;
-        hgl_ai_seatbelt::grant_fetch_downloads(&mut run, &fetched)?;
-        run.set_env("CARGO_HOME", cache.join("cargo"));
-        run.set_env("npm_config_cache", &fetched.npm);
-        let npm_logs = cache.join("npm-logs");
-        std::fs::create_dir_all(&npm_logs)?;
-        run.set_env("npm_config_logs_dir", npm_logs);
-        run.set_env("npm_config_update_notifier", "false");
         // Recipe variables reach only env inside the sandbox, never the launcher
         // or dynamic loader. Drop the daemon's credentials before starting sh.
         let mut cmd = run.command("/usr/bin/env")?;
