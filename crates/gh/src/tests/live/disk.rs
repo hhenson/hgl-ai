@@ -20,9 +20,9 @@ fn t(s: &str) -> DateTime<Utc> {
 
 async fn beat(b: &Bus, free: u64, at: DateTime<Utc>) {
     b.host_put(&HostRecord {
-        host: "hub".into(),
         policy: Default::default(),
         power: Default::default(),
+        host: "hub".into(),
         bridge: None,
         seats: Vec::new(),
         memcap_gb: 1,
