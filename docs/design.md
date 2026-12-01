@@ -146,6 +146,9 @@ min_free_gb = 200                      # decimal GB free under work_root; no new
 stale_after = "3d"
 turn_timeout = "2h"
 failover_cooldown = "1h"               # back to the primary binding after a failover
+disk_alert_every = "1h"                # a low or critical disk alert repeats this often (PROTO-26)
+reclaim = "dry-run"                    # the daily reclaim pass of build output (PROTO-27): dry-run or off
+target_budget_gb = 50                  # decimal GB an idle task tree's build dir may use
 
 [github]
 owner = "hhenson"
@@ -168,8 +171,8 @@ queue_priority = ["hgl-compiler"]      # optional: these repositories first in t
 # balanced_models = ["gpt-6.1-terra"] # optional extra active model slugs
 # frontier_models = []                 # optional extra active model slugs
 
-# hgl_spec and hgl_core always go to the controller. List additional spec repos here.
-# spec_repos = ["another-spec"]
+# Specification repositories send review notes to the controller.
+spec_repos = ["hgl_spec", "hgl_core"]
 
 [github.review_pools.hgl-compiler]      # set this pool on the coordinator and sending hosts
 seats = ["r1", "r2"]                    # fallback for omitted tiers
@@ -198,8 +201,8 @@ relax_required = ["lint", "test (ubuntu-latest)", "web"]
 verdicts = ["macos"]
 hosted = "advisory"                   # built-in hgl-ai setting, after all local verdicts pass
 train = true
-# coordinator_lands = true             # explicit opt-in, default false in every repository;
-                                       # refused for hgl_spec, hgl_core and spec_repos (owner merges)
+# coordinator_lands = true             # explicit opt-in, default false in every repository
+# Repositories in spec_repos need owner_bar = true for coordinator_lands or train.
 # tier3_paths defaults to the built-in hgl-ai prefix list. Set it to replace that list.
 # tier3_new_exceptions = ["crates/gh/tests/example.rs"]  # clear an exact new path
 
