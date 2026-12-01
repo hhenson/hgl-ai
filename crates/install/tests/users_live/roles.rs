@@ -536,3 +536,30 @@ async fn only_builders_write_verdicts() {
     builder.send(&n).await.unwrap();
     denied(builder.build_put("recipe.demo", b"repo = \"evil\"").await);
 }
+
+/// Only the coordinator writes per-PR authorship; seats and builders retain read access.
+#[tokio::test]
+async fn only_the_coordinator_writes_author_ledgers() {
+    let Some(hub) = Hub::start() else { return };
+    let admin = hub.bus("hub-admin").await;
+    admin.provision().await.unwrap();
+    let key = "authors.alpha.7";
+    let coord = hub.bus("hub-coord").await;
+    coord.state_put(key, "family gpt\n").await.unwrap();
+    for who in ["build-1", "lab1-builder"] {
+        let b = hub.bus(who).await;
+        assert_eq!(
+            b.state_get(key).await.unwrap().unwrap().value,
+            "family gpt\n"
+        );
+        denied(b.state_put(key, "family claude\n").await);
+        denied(b.state_update(key, "family claude\n", 1).await);
+        denied(b.state_create("authors.alpha.8", "family claude\n").await);
+        denied(b.state_del(key).await);
+        b.state_put("mode", "normal").await.unwrap();
+    }
+    coord
+        .state_put(key, "family claude\nfamily gpt\n")
+        .await
+        .unwrap();
+}
