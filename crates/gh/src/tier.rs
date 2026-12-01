@@ -543,6 +543,27 @@ async fn assess<G: exec::Gh>(
     }
     let risk_high = issue_risk || risk_high(gh, &s.owner, &full, number, &current.labels).await?;
     let (tier, paths) = classify(repo, &s.gate_rules(repo), &files, risk_high, bug);
+    let bump_branch = current.head.branch.starts_with("release-bump/");
+    let tier = if tier < 3
+        && bump_branch
+        && current.base.branch == "main"
+        && current.base.repo.full_name.eq_ignore_ascii_case(&full)
+        && current
+            .head
+            .repo
+            .as_ref()
+            .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&full))
+        && raw["user"]["login"]
+            .as_str()
+            .is_some_and(|u| crate::bump::allowed_bump_author(u, s))
+        && crate::bump::version_only(gh, &full, repo, base, head, &current.head.branch).await?
+    {
+        1
+    } else if bump_branch {
+        tier.max(2)
+    } else {
+        tier
+    };
     let assessment = Assessment {
         head: head.to_string(),
         tier,
@@ -1146,6 +1167,37 @@ mod tests {
                 .to_string()
                 .contains("moved")
         );
+    }
+
+    #[tokio::test]
+    async fn release_tier_one_requires_an_allowed_non_owner_author() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let s = settings();
+        let contents = |text: &str| {
+            json!({"type": "file", "encoding": "base64", "content": STANDARD.encode(text)})
+                .to_string()
+        };
+        let tree = |sha: &str| {
+            json!({"truncated":false, "tree":[{"path":"VERSION","type":"blob","mode":"100644","sha":sha}]}).to_string()
+        };
+        let config = "[[release]]\n[release.version]\nscheme='semver'\ntag='v{version}'\nsources=[{kind='file',path='VERSION'}]\n[release.trigger]\nkind='tag'\ntimeout='1m'";
+        for (author, tier) in [("Octo", 1), ("hhenson", 2), ("unlisted", 2)] {
+            let mut pull = pr(HEAD, 1, &[]);
+            pull["user"] = json!({"login":author});
+            pull["head"]["ref"] = json!(format!("release-bump/hgl-ai/1.2.4/{BASE}"));
+            let gh = fake(&[])
+                .on(PR_PATH, &pull.to_string())
+                .on("contents/release.toml", &contents(config))
+                .on(&format!("git/trees/{BASE}"), &tree(BASE))
+                .on(&format!("git/trees/{HEAD}"), &tree(HEAD))
+                .on(&format!("contents/VERSION?ref={BASE}"), &contents("1.2.3"))
+                .on(&format!("contents/VERSION?ref={HEAD}"), &contents("1.2.4"));
+            assert_eq!(
+                evaluate(&gh, &s, "hgl-ai", 7, HEAD).await.unwrap().tier,
+                tier,
+                "{author}"
+            );
+        }
     }
 
     #[tokio::test]

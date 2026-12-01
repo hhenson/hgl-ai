@@ -19,6 +19,7 @@ pub mod lock;
 pub mod precheck;
 pub mod proc;
 pub mod prompt;
+pub mod reclaim;
 mod screen;
 mod seatbelt;
 mod service;
@@ -205,6 +206,8 @@ impl<F: Fn(&str, u64) -> std::result::Result<String, String>> IssueTitle for F {
 /// What the bridge needs from outside: GitHub's closed-ness and issue titles, and free space.
 pub struct Deps {
     pub closed: Arc<dyn IsClosed + Send + Sync>,
+    /// GitHub's word on a pull request, for the clean-only removal (hgl-ai#538).
+    pub pr: Arc<dyn hgl_ai_tree::clean::GitHubPulls + Send + Sync>,
     pub title: Arc<dyn IssueTitle + Send + Sync>,
     pub disk: Arc<dyn DiskProbe>,
 }

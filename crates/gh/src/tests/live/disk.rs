@@ -23,6 +23,8 @@ async fn beat(b: &Bus, free: u64, at: DateTime<Utc>) {
         policy: Default::default(),
         power: Default::default(),
         host: "hub".into(),
+        policy: Default::default(),
+        power: Default::default(),
         bridge: None,
         seats: Vec::new(),
         memcap_gb: 1,

@@ -79,6 +79,10 @@ pub enum Target {
         formula: String,
         flow: TapFlow,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        template: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         bottle: Option<Bottle>,
         #[serde(default)]
         merge: bool,
@@ -107,6 +111,21 @@ pub enum TapFlow {
 }
 
 impl Release {
+    pub fn single_tap_name(&self) -> Result<&str> {
+        let mut taps = self
+            .targets
+            .iter()
+            .filter(|t| matches!(t, Target::HomebrewTap { .. }));
+        let name = taps
+            .next()
+            .ok_or_else(|| invalid("--merge-tap needs a configured Homebrew target"))?
+            .name();
+        if taps.next().is_some() {
+            return Err(invalid("select the Homebrew target with --merge TARGET"));
+        }
+        Ok(name)
+    }
+
     pub fn name<'a>(&'a self, repo: &'a str) -> &'a str {
         self.name.as_deref().unwrap_or(repo)
     }
@@ -259,9 +278,19 @@ impl Target {
                 formula,
                 flow,
                 bottle,
+                template,
+                branch,
                 ..
             } => {
                 check_repo(repo)?;
+                if template.as_deref().is_some_and(|t| !relative_path(t))
+                    || branch.as_deref().is_some_and(|b| {
+                        b.matches("{version}").count() != 1
+                            || !relative_path(&b.replace("{version}", "1"))
+                    })
+                {
+                    return Err(invalid("invalid tap template path or branch pattern"));
+                }
                 if !component(formula) {
                     return Err(invalid("invalid Homebrew formula name"));
                 }

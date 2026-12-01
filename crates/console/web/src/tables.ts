@@ -154,7 +154,7 @@ export const BURNDOWN: TableDef = {
 };
 export const SCHEDULED: TableDef = {
   id: "scheduled",
-  caption: "Scheduled to land: the train's cars, then the others of the preferred order; select a row for the gate's line",
+  caption: "Landing train, Ready queue and departed pull requests",
   empty: "Nothing scheduled to land.",
   sort: ["repo", "asc"],
   sortNext: ["position", "asc"],
@@ -653,7 +653,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     // The label in force, not the one the record was written with.
     const label = json(raw.HGL_USAGE.get(`label.${u.account}`) ?? "")?.label;
     const base = {
-      login: typeof label === "string" && label ? label : "Unlabelled subscription",
+      login: typeof label === "string" && label ? label : u.runtime || "Unlabelled subscription",
       runtime: u.runtime,
       host: u.host,
       plan: opt(u.plan),
@@ -665,9 +665,11 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     if (!buckets.length) out.usage.push({ id: key, ...base, ...none });
     for (const b of buckets) {
       const r = runOut(b.used_pct, stampMs(b.resets_at ?? ""), b.window, stampMs(u.observed_at ?? ""), ctx.now);
+      const agyScope = ({ gemini: "Gemini", "claude+gpt": "Claude+GPT", kimi: "Kimi" } as Record<string, string>)[b.scope] ?? b.scope;
       out.usage.push({
         id: `${key}/${b.scope}/${b.window}`,
         ...base,
+        login: u.runtime === "agy" ? `${base.login}: ${agyScope}` : base.login,
         scope: b.scope,
         window: b.window,
         // Classified on the reading as it came; rounded only to show.

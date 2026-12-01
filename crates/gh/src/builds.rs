@@ -247,6 +247,103 @@ fn taking(builders: &[BuilderRecord], label: &str) -> bool {
         .any(|b| b.label == label && b.power.awake() && b.state == "active" && b.reachable)
 }
 
+/// The trees that would land, read from the repository's remote once per (head, base)
+/// (hgl-ai#600). One gate evaluation shares one across its verdict names.
+pub(crate) struct LandingTrees {
+    url: String,
+    token: Option<String>,
+    seen: Mutex<BTreeMap<(String, String), Option<String>>>,
+}
+
+impl LandingTrees {
+    pub(crate) fn new(url: String, token: Option<&str>) -> LandingTrees {
+        LandingTrees {
+            url,
+            token: token.map(String::from),
+            seen: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The tree of `head` merged onto `base`; `None` on a conflict or when Git cannot say,
+    /// so the gate asks for a build as it would without this.
+    async fn of(&self, head: &str, base: &str) -> Option<String> {
+        let pair = (head.to_string(), base.to_string());
+        if let Some(t) = self
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pair)
+        {
+            return t.clone();
+        }
+        let tree = crate::train::history::merged_tree(&self.url, head, base, self.token.as_deref())
+            .await
+            .ok()
+            .flatten();
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pair, tree.clone());
+        tree
+    }
+}
+
+/// hgl-ai#600: a `pass` this pull request's builder wrote under the current recipe for a
+/// build whose merged tree is the tree `w.head` on `w.main` would land: the same content
+/// built the same way, whatever head and `main` it was asked for. Each candidate must sit
+/// in its own (head, `main`, recipe) key and be its build's current writer's, as the
+/// exact key reads it ([`hgl_ai_build::store::effective_verdict`]). A `fail` of that tree under the recipe refuses
+/// reuse, so the gate builds again as it would without this. Git is read only when a
+/// candidate exists.
+async fn same_tree(bus: &Bus, trees: &LandingTrees, w: &Want<'_>) -> Result<Option<VerdictState>> {
+    let prefix = format!("{}{}.", verdict_prefix(w.repo, w.pr), w.name);
+    let own = w.key();
+    let mut found = Vec::new();
+    for key in bus.verdict_keys(&prefix).await? {
+        if key == own || key[prefix.len()..].contains('.') {
+            continue;
+        }
+        let Some(e) = bus.verdict_get(&key).await? else {
+            continue;
+        };
+        let raw = e.value.trim().to_string();
+        // A displaced builder's value judges nothing (it reads as `running`, no tree).
+        let Some(v) = Box::pin(hgl_ai_build::store::effective_verdict(bus, &raw))
+            .await
+            .map_err(store_err)?
+        else {
+            continue;
+        };
+        if v.judged()
+            && v.recipe == Some(w.recipe)
+            && v.tree.is_some()
+            && verdict_key(w.repo, w.pr, w.name, &v.head, &v.main, w.recipe) == key
+        {
+            found.push((raw, v));
+        }
+    }
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let Some(tree) = trees.of(w.head, w.main).await else {
+        return Ok(None);
+    };
+    Ok(reuse(&found, &tree))
+}
+
+/// The reused state among judged `found` values for `tree`: a `pass` when no `fail` of the
+/// same tree contradicts it.
+fn reuse(found: &[(String, VerdictValue)], tree: &str) -> Option<VerdictState> {
+    let same: Vec<_> = found
+        .iter()
+        .filter(|(_, v)| v.tree.as_deref() == Some(tree))
+        .collect();
+    if same.iter().any(|(_, v)| v.word != VerdictWord::Pass) {
+        return None;
+    }
+    same.first().map(|(raw, _)| VerdictState::Pass(raw.clone()))
+}
+
 /// The value in `key`: its text and what it says.
 async fn read(bus: &Bus, key: &str, w: &Want<'_>) -> Result<(String, Option<VerdictValue>)> {
     let current = bus.verdict_get(key).await?;
@@ -520,12 +617,26 @@ pub async fn verdict_state(
     head: &str,
     main: &str,
 ) -> Result<VerdictState> {
-    verdict_state_with(bus, Requests::Landing(builds), repo, pr, name, head, main).await
+    verdict_state_with(
+        bus,
+        Requests::Landing(builds),
+        None,
+        repo,
+        pr,
+        name,
+        head,
+        main,
+    )
+    .await
 }
 
+/// [`verdict_state`] for a gate that may act. With `trees`, a `pass` of the tree that would
+/// land counts before any build is asked (hgl-ai#600).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn verdict_state_with(
     bus: Option<&Bus>,
     requests: Requests<'_>,
+    trees: Option<&LandingTrees>,
     repo: &str,
     pr: u64,
     name: &str,
@@ -565,6 +676,11 @@ pub(crate) async fn verdict_state_with(
         let (raw, value) = read(bus, &w.key(), &w).await?;
         if let Some(j) = judged(&raw, &value, &w) {
             return Ok(j);
+        }
+        if let Some(trees) = trees
+            && let Some(reused) = same_tree(bus, trees, &w).await?
+        {
+            return Ok(reused);
         }
         let Some(platform) = verdict_platform(name) else {
             return Ok(VerdictState::Missing(Some(format!(
@@ -978,9 +1094,53 @@ pub async fn gate<G: crate::exec::Gh>(
     {
         return Ok((p.head, main, out));
     }
+    let trees = LandingTrees::new(s.clone_url_for(repo), gh.git_read_token());
     for name in rules.verdicts {
-        let st = verdict_state(Some(bus), Some(builds), repo, pr, &name, &p.head, &main).await?;
+        let st = verdict_state_with(
+            Some(bus),
+            Requests::Landing(Some(builds)),
+            Some(&trees),
+            repo,
+            pr,
+            &name,
+            &p.head,
+            &main,
+        )
+        .await?;
         out.push((name, st));
     }
     Ok((p.head, main, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn judged_value(main: char, word: &str, tree: char) -> (String, VerdictValue) {
+        let raw = format!(
+            "{} {} {word} build1 lab1 r2 tree={}",
+            "1".repeat(40),
+            main.to_string().repeat(40),
+            tree.to_string().repeat(40)
+        );
+        let v = VerdictValue::parse(&raw).unwrap();
+        (raw, v)
+    }
+
+    /// hgl-ai#600: a pass of the tree that would land is reused; another tree's is not;
+    /// a fail of the same tree refuses reuse.
+    #[test]
+    fn only_an_uncontradicted_pass_of_the_same_tree_is_reused() {
+        let t = "7".repeat(40);
+        let pass = judged_value('2', "pass", '7');
+        let other = judged_value('3', "pass", '8');
+        assert_eq!(
+            reuse(&[other.clone(), pass.clone()], &t),
+            Some(VerdictState::Pass(pass.0.clone()))
+        );
+        assert_eq!(reuse(std::slice::from_ref(&other), &t), None);
+        let fail = judged_value('4', "fail", '7');
+        assert_eq!(reuse(&[pass.clone(), fail.clone()], &t), None);
+        assert_eq!(reuse(&[fail], &t), None);
+    }
 }

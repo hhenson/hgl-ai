@@ -341,6 +341,62 @@ standing Ready while it is retained.
   trees whose issue is closed or that are older than `stale_after` (default
   3 days). The bridge posts that list and the disk use of `work_root` to the
   controller daily.
+- **PROTO-25 — A merged, clean tree is removed by its own bridge (hgl-ai#538).** Pull-based
+  and local: no end note, no recorded pull request, no salvage, because nothing that needs
+  salvage is removed. A report whose hold read fails removes nothing. In its daily report
+  each bridge judges its served seats' trees, each under its turn lock taken as it is (never
+  created, never followed, never written, opened nonblocking) and held by the removal
+  itself until it ends. It removes a tree only when all of these hold, in this order:
+  1. The locked directory is the tree's own path and its `task.json` the listed one (seat,
+     task, `seq`, `created_at`). Beside `src`, only the bridge's own entries, each of its
+     type: files `task.json`, `turn.lock`; directories `tmp/`, `build/`, `log/`,
+     `prompts/`, `build-logs/`.
+  2. No merge, rebase, cherry-pick, revert or bisect in progress; `start` a full commit id.
+     An implementor tree's `HEAD` differs from `task.json`'s `start` (the task made
+     commits); a review tree's is `start` (the commit it was made at).
+  3. GitHub: an implementor tree's `HEAD` is in a merged pull request of its repository
+     (`commits/{sha}/pulls`) whose final head is `HEAD`, or has `HEAD` as an ancestor (after
+     fetching `refs/pull/N/head`); no branch name and no recorded pull request is
+     consulted. A review tree's own pull request is merged or closed. No answer is no
+     removal.
+  4. The checkout, read with pinned flags and no git warning: no `skip-worktree` or
+     `assume-unchanged` bit; `git status --porcelain=v2 --untracked-files=all
+     --ignored=matching --ignore-submodules=none` shows nothing staged, unstaged or
+     untracked, and ignored paths only build output at its real root, as git names it:
+     `target/` beside `Cargo.toml`; `node_modules/` beside `package.json`; `dist/`, `build/`, `.venv/` beside
+     their tool's manifest; a `*.pyc` file of its own module's source, the module name
+     matched whole (beside it, or beside its `__pycache__/`); a `__pycache__/` holding only
+     such files. Not a path under one, not one elsewhere, not one of
+     another type. `HEAD` unchanged since step 2.
+  5. The record leaves `task.json` for `task.cleaning.json` (the record and the verified
+     `HEAD`; only the clean removal reads it): no tree to reuse from here. `git worktree
+     remove` without `--force` is the last gate (refused: `task.json` goes back). Then the
+     local branch, by one compare-and-delete at that `HEAD`, unless another live tree names
+     it; the bridge's entries; the registry record, only while it is this tree's (`seq`,
+     `created_at`); last, under the turn lock and only while it holds nothing but the record
+     and the lock, the directory leaves the task's path by one rename to a hidden
+     `.retired.` sibling, whose two files then go. Every file it writes goes through a
+     fresh temporary file of its own.
+
+  A removal stopped at any point is resumed by the next report or create under the turn
+  lock, through the same gates and never forced. With `task.json` still there, the tree is
+  live and the record stale, but only with a readable record of this tree there; anything
+  else keeps it. With the checkout still there, the tree is live again
+  (`task.json` back), reused by a create or judged anew by the report. With it gone, the
+  rest finishes; an entry not the bridge's keeps the directory. With the turn lock already
+  gone, nothing is finished. The record, and every `task.json` a listing reads, is read
+  only as a regular file, nonblocking.
+
+  Any replacement or removal of a tree (a new review's fresh tree, `landed`, `tree
+  remove`) resumes a stopped clean removal first, and refuses a `task.json` that is not a
+  readable record of that tree. A create removes a partial directory only while it holds
+  nothing but what a create makes.
+
+  Anything else (a tree with no commits, a pull request open or closed unmerged, no pull
+  request, an unreadable checkout, no answer) keeps the tree, listed with its reason in the
+  report. `landed` and `closed` remove trees as PROTO-14 has it; that removal keeps a
+  checkout whose files salvage cannot read.
+
 - **PROTO-26 — Low disk is told (hgl-ai#538).** Per host and level (ok; low, below twice
   `min_free_gb`; critical, below it):
   1. An alert on every change of level (worse, better, or `ok` on recovery), and again at
@@ -362,6 +418,27 @@ standing Ready while it is retained.
      the status back), sends it with one attempt per status sequence at a time, and
      retries one no channel took with the `p1` notifications. The telemetry page's Hosts
      tab shows each host's free disk.
+- **PROTO-27 — Reclaiming build output (hgl-ai#538).** The daily report runs a pass over
+  the task directories (`[limits] reclaim`: `dry-run`, the default, or `off`; `on` is not
+  accepted yet):
+  1. Candidate: a task directory whose `task.json` reads and names that directory, idle
+     by its turn lock (not held) and by its turns' traces (`log/`, `prompts/`,
+     `build-logs/` and their entries, `task.json`: none for a day), never by its build
+     output's times; judged under the turn lock, taken first. A directory without one is
+     never selected: it is listed as `unowned`. The seat and task directories are real
+     directories (no symlink) two levels below `work_root`, by canonical path too. The
+     turn lock is taken as it is: never created, never followed through a symlink, never
+     written; a missing or replaced one is a refusal. Under the lock, `task.json` (a
+     regular file) and every path check are read again; any change or doubt is no action.
+  2. Deletable: only its `build` directory (the turn's `CARGO_TARGET_DIR` and
+     `hgl-ai build run`'s outputs, `build/target` and `build/intermediates`), over
+     `[limits] target_budget_gb` (default 50): a real directory, no symlink followed, its
+     canonical path inside the task directory and outside its checkout. Never `src`, a
+     path git tracks, or what salvage would save.
+  3. Standalone targets outside task trees are not covered (hgl-ai#567).
+  4. The dry run uses the same selection and lock and removes nothing. The report lists
+     one `would remove <task> <path> <bytes> <reason>` per path, one `skip <path>
+     <reason>` per refusal, then the totals; paths are relative to `work_root`.
 
 ## 6. Seats and failover
 
@@ -512,8 +589,8 @@ standing Ready while it is retained.
 Builders write verdicts to both buckets until cutover. Gate readers prefer a final `HGL_VERDICTS` verdict, then a final legacy verdict; otherwise they use the newest matching non-final copy by the hub's write time. Only builder users may write either copy.
 
 `# car <JSON>` is one pull request scheduled to land, for the console's page: per
-repository with a train, the cars in order, then the open pull requests of
-`train.order.<repo>` not entered. Fields: `repo`, `pr`, `position`, `car`,
+repository with a train, the cars in order, then open PRs in preferred and Ready order,
+then open departures waiting for a Ready. Fields: `repo`, `pr`, `position`, `car`,
 `head`, `base`, `tier`, `author`, `state`, `why`, `receipt`, `bot`, `builds`
 (`platform`, `state`, `builder`, `job`), `since` (this state at this head),
 `ready`, `gate`; absent ones are unknown. The coordinator writes the lines in
@@ -824,7 +901,7 @@ selected runtime of the host's agent user without a model turn:
 | --- | --- | --- |
 | `claude` | `claude -p "/usage"`: `Current week\|session (<scope>): N% used · resets <time> (<zone>)` lines; the breakdown after them is ignored | `orgId/email` of `claude auth status` |
 | `codex` | the newest `rate_limits` (by event time) over the recently written `~/.codex/sessions/**/rollout-*.jsonl` whose `session_meta` is of the account; a rollout is read from its tail | `tokens.account_id` of `~/.codex/auth.json` |
-| `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started | the `applyAuthResult: email=` line of its newest log |
+| `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started, and `disabled` without a reset means 100% used until that pool's weekly reset | the `applyAuthResult: email=` line of its newest log |
 | `kimi` | The Kimi Code `/usages` endpoint used by the CLI | The user ID from the Kimi Code `/me` endpoint |
 
 - **PROTO-23 — One record per login.** `HGL_USAGE/<runtime>.<account>`, where
@@ -837,7 +914,7 @@ selected runtime of the host's agent user without a model turn:
   `<minutes>m`; remaining is 100 − used), `limit_reached`, and `unparsed`: source lines
   that did not parse, kept as they were (at most 20). A source that fails skips its
   runtime; one that does not parse keeps its lines; neither fails the collection.
-  `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear as “Unlabelled subscription” in the console.
+  `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear under their runtime name in the console, and agy's rows also name their model pool.
 - **PROTO-24 — Newest observation wins.** Every host holding a login may report it. A
   record replaces its key only if its `observed_at` is newer (compare-and-set), so the
   record stays fresh while any of those hosts is up. Each record that replaces its key

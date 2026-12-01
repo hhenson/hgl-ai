@@ -46,6 +46,7 @@ pub async fn serve(
         Deps {
             closed: Arc::new(Unknown),
             title: Arc::new(|_: &str, _: u64| Err("precheck does not read GitHub".into())),
+            pr: Arc::new(Unknown),
             disk: Arc::new(Statvfs),
         },
         opts,

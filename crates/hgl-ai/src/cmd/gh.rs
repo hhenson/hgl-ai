@@ -76,6 +76,7 @@ enum Cmd {
     /// Fixed recovery operation of the installed helper.
     #[command(hide = true)]
     ReleaseStaleLocal {
+        repo: String,
         #[arg(long)]
         dry_run: bool,
     },
@@ -105,7 +106,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ReleaseCmd,
     },
-    /// Plan a version bump using a repository's imported release.toml.
+    /// Run an owner-authorised release from the imported release.toml, or preview it.
     Bump(bump::Args),
     /// The Homebrew tap.
     Tap {
@@ -527,7 +528,9 @@ pub(crate) fn gate_builds(
 pub(crate) fn lift(e: hgl_ai_gh::Error) -> anyhow::Error {
     match e {
         hgl_ai_gh::Error::Bus(b) => b.into(),
-        hgl_ai_gh::Error::Locked(m) | hgl_ai_gh::Error::LeaseLost(m) => NotReady(m).into(),
+        hgl_ai_gh::Error::Locked(m)
+        | hgl_ai_gh::Error::LeaseLost(m)
+        | hgl_ai_gh::Error::LandingStopped(m) => NotReady(m).into(),
         e @ hgl_ai_gh::Error::Held { .. } => NotReady(e.to_string()).into(),
         other => other.into(),
     }
@@ -800,8 +803,8 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     if let Cmd::ReleaseStaleLand { repo, dry_run } = args.cmd.as_ref() {
         return crossing::release_stale(ctx, &cfg, repo, *dry_run).await;
     }
-    if let Cmd::ReleaseStaleLocal { dry_run } = args.cmd.as_ref() {
-        return crossing::release_local(ctx, &cfg, "hgl-ai", *dry_run).await;
+    if let Cmd::ReleaseStaleLocal { repo, dry_run } = args.cmd.as_ref() {
+        return crossing::release_delegated(ctx, &cfg, repo, *dry_run).await;
     }
     let gh = match args.cmd.as_ref() {
         // Bot requests use the owner's gh login, including when polling the queue.

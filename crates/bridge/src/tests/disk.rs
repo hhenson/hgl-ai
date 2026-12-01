@@ -197,24 +197,112 @@ async fn replacement_review_waits_for_disk_before_removing_old_tree() {
     stop(tx, j).await;
 }
 
-/// Beat until `f` holds: the alert is measured and sent off the beat.
-async fn beat_until<B: crate::BusApi>(bridge: &Arc<Bridge<B>>, what: &str, f: impl Fn() -> bool) {
-    let end = std::time::Instant::now() + Duration::from_secs(20);
-    while !f() {
-        assert!(
-            std::time::Instant::now() < end,
-            "timed out waiting for: {what}"
-        );
-        bridge.disk_watch();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+/// Every entry under `p`, and `p`, last modified `age` ago (symlinks not followed).
+fn age_tree(p: &std::path::Path, age: Duration) {
+    let t = std::time::SystemTime::now() - age;
+    let mut stack = vec![p.to_path_buf()];
+    let mut all = vec![p.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let m = std::fs::symlink_metadata(e.path()).unwrap();
+            if m.is_symlink() {
+                continue;
+            }
+            if m.is_dir() {
+                stack.push(e.path());
+            }
+            all.push(e.path());
+        }
+    }
+    for e in all.iter().rev() {
+        let f = if e.is_dir() {
+            std::fs::File::open(e)
+        } else {
+            std::fs::File::options().write(true).open(e)
+        };
+        if let Ok(f) = f {
+            let _ = f.set_modified(t);
+        }
     }
 }
 
-/// Beat `n` times, each after the last alert's send has finished.
+/// hgl-ai#538 (PROTO-27): the daily report lists an idle task tree's build output over the
+/// budget as `would remove`, removes nothing, and lists a directory without task.json as
+/// unowned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_daily_report_lists_idle_build_output_and_removes_nothing() {
+    let mut h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 1, "[claude] Assign: demo#1 One"),
+    );
+    eventually("the tree made", || h.bus.events(a) == [Ev::Ack]).await;
+    stop(tx, j).await;
+    let tree = h.work().join("w1/demo-1");
+    std::fs::create_dir_all(tree.join("build/target")).unwrap();
+    std::fs::write(tree.join("build/target/blob"), vec![0u8; 5000]).unwrap();
+    let orphan = h.work().join("w1/demo-2");
+    std::fs::create_dir_all(orphan.join("build")).unwrap();
+    std::fs::write(orphan.join("build/blob"), vec![0u8; 5000]).unwrap();
+    for p in [&tree, &orphan] {
+        age_tree(p, Duration::from_secs(3 * 86_400 + 3600));
+    }
+    h.cfg.limits.target_budget_gb = 0;
+    h.bridge(&h.cfg, h.bus.clone()).report(None).await;
+    let r = h
+        .bus
+        .sent_containing("Reclaim of build output over 0 GB (dry run):");
+    assert_eq!(r.len(), 1);
+    let body = &r[0].body;
+    assert!(
+        body.contains("would remove demo#1 w1/demo-1/build 5000 idle 3d, over the budget\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("skip w1/demo-2 unowned: no readable task.json\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("totals: would remove 1 directories, 5000 bytes; 1 skipped\n"),
+        "{body}"
+    );
+    assert!(tree.join("build/target/blob").exists() && orphan.join("build/blob").exists());
+    // Off: no pass.
+    h.cfg.limits.reclaim = hgl_ai_config::Reclaim::Off;
+    h.bridge(&h.cfg, h.bus.clone()).report(None).await;
+    assert_eq!(
+        h.bus
+            .sent_containing("Reclaim of build output over 0 GB")
+            .len(),
+        1
+    );
+}
+
+/// Beat until `f` holds: the alert is measured and sent off the beat.
+async fn beat_until<B: crate::BusApi>(bridge: &Arc<Bridge<B>>, what: &str, f: impl Fn() -> bool) {
+    // Counted in beats, each one's pass finished: no clock (review on #566, seq 8435).
+    for _ in 0..20 {
+        if f() {
+            return;
+        }
+        beat(bridge).await;
+    }
+    assert!(f(), "not after 20 beats: {what}");
+}
+
+/// One beat, its alert pass (measure, record, send, mark) finished when this returns.
+async fn beat<B: crate::BusApi>(bridge: &Arc<Bridge<B>>) {
+    if let Some(pass) = bridge.disk_watch() {
+        pass.await.unwrap();
+    }
+}
+
+/// Beat `n` times, each pass finished before the next.
 async fn beats<B: crate::BusApi>(bridge: &Arc<Bridge<B>>, n: usize) {
     for _ in 0..n {
-        bridge.disk_watch();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        beat(bridge).await;
     }
 }
 
@@ -296,11 +384,16 @@ async fn a_disk_alert_survives_a_failed_send_and_a_restart() {
         serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
     st["pending"] = serde_json::json!({"level": "critical", "note": first});
     std::fs::write(&state, st.to_string()).unwrap();
+    // Other data now (review on #566, seq 8671): a note made again from it, even in the same
+    // second, differs from the one recorded; only a replay of the record matches.
+    h.disk.0.store(149 * crate::disk::GB, Ordering::SeqCst);
     let restarted = h.bridge(&h.cfg, h.bus.clone());
     beat_until(&restarted, "resent", || alerts().len() == 2).await;
     beats(&restarted, 3).await;
     let sent = alerts();
     assert_eq!(sent.len(), 2, "only the pending one");
+    assert_eq!(sent[1].body, first.body, "the recorded note, replayed");
+    assert!(sent[1].body.contains("150 GB free"), "{}", sent[1].body);
     assert_eq!(sent[1].msg_id(), sent[0].msg_id(), "the hub drops the copy");
 }
 

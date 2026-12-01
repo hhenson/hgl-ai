@@ -3,8 +3,10 @@
 //! does. Nothing of the builder's environment reaches a child but `PATH`, the locale
 //! and the developer directory.
 use std::ffi::{OsStr, OsString};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Homebrew's CA bundle, else the system's: fetch-base.sb grants both read only.
 const CA_BUNDLES: [&str; 2] = [
@@ -38,6 +40,21 @@ pub fn base(run: &Path) -> Vec<(&'static str, OsString)> {
         ("NODE_EXTRA_CA_CERTS", ca_bundle().as_os_str().to_owned()),
     ]
 }
+
+/// `node -e` script: node under [`base`] has the CA bundle `NODE_EXTRA_CA_CERTS` names
+/// (node only warns when it cannot load one: hgl-ai#611). Where node lists its extra
+/// certificates (`tls.getCACertificates`), at least one. Elsewhere (hgl-ai#617), the
+/// bundle as node reads it: every BEGIN line closed by its END line in the file itself
+/// (node loads nothing from an unterminated block), each complete block a parsed
+/// certificate, and at least one of them a CA. A node with neither API fails: the
+/// check never passes unchecked.
+pub const NODE_CA_CHECK: &str = "const t=require('tls'),c=require('crypto');\
+if(typeof t.getCACertificates==='function'){if(t.getCACertificates('extra').length===0)process.exit(3)}\
+else{const f=require('fs').readFileSync(process.env.NODE_EXTRA_CA_CERTS,'latin1'),\
+b=f.match(/-----BEGIN CERTIFICATE-----[^-]*-----END CERTIFICATE-----/g)||[],\
+n=(f.match(/-----BEGIN CERTIFICATE-----/g)||[]).length;\
+if(b.length===0||b.length!==n)process.exit(3);\
+if(!b.map(s=>new c.X509Certificate(s)).some(x=>x.ca))process.exit(3)}";
 
 /// What a fetch child's Cargo runs, resolved once by the supervisor.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -125,13 +142,69 @@ pub fn rustup_home(home: &Path) -> Option<PathBuf> {
     rustup.canonicalize().ok().filter(|p| p.is_dir())
 }
 
-/// Whether `cargo` is `rustup`'s proxy: both resolve into one directory (rustup's
-/// links, or Homebrew's wrapper scripts beside its `rustup`).
+/// Whether `cargo` is `rustup`'s proxy: both resolve to one executable, through links
+/// (rustup's hard links or symlinks) and wrapper scripts (Homebrew's `exec ".../cargo"`
+/// beside its `rustup`, into `libexec/bin/cargo -> rustup`). A cargo that is its own
+/// executable is not, even beside rustup (hgl-ai#617: a standalone Cargo).
 pub fn is_rustup_proxy(cargo: &Path, rustup: &Path) -> bool {
-    match (cargo.canonicalize(), rustup.canonicalize()) {
-        (Ok(c), Ok(r)) => c.parent().is_some() && c.parent() == r.parent(),
+    match (executable_identity(cargo), executable_identity(rustup)) {
+        (Some(c), Some(r)) => c == r,
         _ => false,
     }
+}
+
+/// The device and inode of what `path` runs: links resolved, then a wrapper script's
+/// one `exec` target followed, four levels at most.
+fn executable_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut path = path.canonicalize().ok()?;
+    for _ in 0..4 {
+        // A regular file only: opening a FIFO would block.
+        let m = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
+        match wrapper_target(&path) {
+            Some(next) => path = next.canonicalize().ok()?,
+            None => return Some((m.dev(), m.ino())),
+        }
+    }
+    None
+}
+
+/// A wrapper script's target, where the script only forwards to it, as Homebrew's do: a
+/// `#!` text file of at most 4 KiB whose one command is
+/// `[NAME=VALUE ...] exec "ABSOLUTE" "$@"`, other lines blank or comments. Anything
+/// else (a binary, a launcher such as `exec "/usr/bin/env" cargo "$@"` that picks its
+/// tool by argument, any other script) is its own executable (hgl-ai#617).
+fn wrapper_target(path: &Path) -> Option<PathBuf> {
+    use std::io::Read as _;
+    let mut head = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(4097)
+        .read_to_end(&mut head)
+        .ok()?;
+    if head.len() > 4096 || !head.starts_with(b"#!") {
+        return None;
+    }
+    let text = std::str::from_utf8(&head).ok()?;
+    let mut commands = text
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let line = commands.next()?;
+    if commands.next().is_some() {
+        return None;
+    }
+    let (assignments, rest) = line.split_once("exec \"")?;
+    let (target, args) = rest.split_once('"')?;
+    let forwards = args.trim() == "\"$@\""
+        && assignments.split_whitespace().all(|a| {
+            a.split_once('=').is_some_and(|(name, _)| {
+                name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        });
+    Some(PathBuf::from(target)).filter(|p| forwards && p.is_absolute())
 }
 
 /// The toolchain name `rustup show active-toolchain` prints first: a bounded run of
@@ -145,9 +218,32 @@ pub fn parse_active_toolchain(out: &[u8]) -> Option<String> {
     ok.then(|| first.to_string())
 }
 
+/// How long the builder's planning lets [`resolve_rust`] run rustup.
+pub const RESOLVE_LIMIT: Duration = Duration::from_secs(30);
+
+/// Why [`resolve_rust`] stopped planning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveError {
+    /// `rustup show active-toolchain` did not finish within its limit, or had none
+    /// left to start in.
+    TimedOut,
+    /// Anything else, named.
+    Other(String),
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimedOut => f.write_str("rustup show active-toolchain timed out"),
+            Self::Other(e) => f.write_str(e),
+        }
+    }
+}
+
 /// What a fetch child's Cargo runs (see [`Rust`]), resolved outside any profile from
 /// `neutral`, a directory with no toolchain file. `rustup_home` is [`rustup_home`]'s,
-/// `path` the builder's `PATH`.
+/// `path` the builder's `PATH`. rustup runs at most `limit`, and not at all when it is
+/// zero (hgl-ai#617).
 /// An error where `cargo` is a rustup proxy without a home or a default toolchain:
 /// the build stops at planning, naming it, not inside the fetch.
 pub fn resolve_rust(
@@ -156,7 +252,8 @@ pub fn resolve_rust(
     cargo: &Path,
     path: &OsStr,
     neutral: &Path,
-) -> Result<Rust, String> {
+    limit: Duration,
+) -> Result<Rust, ResolveError> {
     let Some(rustup) = find_on_path(path, "rustup").filter(|r| is_rustup_proxy(cargo, r)) else {
         return Ok(Rust {
             rustup_home,
@@ -164,12 +261,15 @@ pub fn resolve_rust(
         });
     };
     let Some(rh) = &rustup_home else {
-        return Err(
+        return Err(ResolveError::Other(
             "cargo is a rustup proxy, and no rustup home resolves (RUSTUP_HOME, else ~/.rustup)"
                 .into(),
-        );
+        ));
     };
-    let out = command(
+    if limit.is_zero() {
+        return Err(ResolveError::TimedOut);
+    }
+    let mut cmd = command(
         &rustup,
         neutral,
         &[
@@ -177,24 +277,74 @@ pub fn resolve_rust(
             ("RUSTUP_HOME", rh.as_os_str().to_owned()),
             ("RUSTUP_AUTO_INSTALL", "0".into()),
         ],
-    )
-    .args(["show", "active-toolchain"])
-    .stdin(Stdio::null())
-    .stderr(Stdio::null())
-    .output()
-    .map_err(|e| format!("rustup show active-toolchain: {e}"))?;
-    let toolchain = parse_active_toolchain(&out.stdout)
-        .filter(|_| out.status.success())
-        .ok_or_else(|| {
-            format!(
-                "cargo is a rustup proxy, and rustup has no default toolchain (RUSTUP_HOME {})",
-                rh.display()
-            )
-        })?;
+    );
+    cmd.args(["show", "active-toolchain"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let (outcome, stdout) = bounded_output(&mut cmd, limit)
+        .map_err(|e| ResolveError::Other(format!("rustup show active-toolchain: {e}")))?;
+    let toolchain = match outcome {
+        Outcome::TimedOut => return Err(ResolveError::TimedOut),
+        Outcome::Failed => None,
+        Outcome::Passed => parse_active_toolchain(&stdout),
+    }
+    .ok_or_else(|| {
+        ResolveError::Other(format!(
+            "cargo is a rustup proxy, and rustup has no default toolchain (RUSTUP_HOME {})",
+            rh.display()
+        ))
+    })?;
     Ok(Rust {
         rustup_home,
         toolchain: Some(toolchain),
     })
+}
+
+/// How a bounded child ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Passed,
+    Failed,
+    TimedOut,
+}
+
+/// Wait for `child` at most `limit`; a child still running then is killed.
+pub(crate) fn wait_bounded(
+    child: &mut std::process::Child,
+    limit: Duration,
+) -> io::Result<Outcome> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(if status.success() {
+                Outcome::Passed
+            } else {
+                Outcome::Failed
+            });
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(Outcome::TimedOut);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Run `cmd` at most `limit`, with its stdout (at most 1 MiB).
+pub(crate) fn bounded_output(cmd: &mut Command, limit: Duration) -> io::Result<(Outcome, Vec<u8>)> {
+    use std::io::Read as _;
+    let mut child = cmd.stdout(Stdio::piped()).spawn()?;
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(s) = stdout {
+            let _ = s.take(1 << 20).read_to_end(&mut out);
+        }
+        out
+    });
+    let outcome = wait_bounded(&mut child, limit)?;
+    Ok((outcome, reader.join().unwrap_or_default()))
 }
 
 #[cfg(test)]
@@ -222,26 +372,108 @@ mod tests {
         assert!(parse_active_toolchain("a".repeat(129).as_bytes()).is_none());
     }
 
-    /// Homebrew: `bin/cargo` and `bin/rustup` link into one Cellar `bin/`; rustup-init:
-    /// both in `~/.cargo/bin`. A cargo elsewhere is not the proxy.
+    /// Homebrew: `bin/cargo` and `bin/rustup` link to Cellar wrapper scripts, which exec
+    /// `libexec/bin/cargo -> rustup` and `libexec/bin/rustup`. rustup-init: `cargo` a
+    /// hard link or symlink to `rustup`. A cargo elsewhere is not the proxy.
     #[test]
-    fn a_rustup_proxy_resolves_beside_rustup() {
+    fn a_rustup_proxy_resolves_to_rustup() {
+        use std::os::unix::fs::symlink;
         let d = tempfile::tempdir().unwrap();
         let cellar = d.path().join("Cellar/rustup/1/bin");
+        let libexec = d.path().join("Cellar/rustup/1/libexec/bin");
         let bin = d.path().join("bin");
         let other = d.path().join("other");
-        for dir in [&cellar, &bin, &other] {
+        let init = d.path().join("cargo-home/bin");
+        for dir in [&cellar, &libexec, &bin, &other, &init] {
             std::fs::create_dir_all(dir).unwrap();
         }
+        std::fs::write(libexec.join("rustup"), b"\x7fELF rustup").unwrap();
+        symlink("rustup", libexec.join("cargo")).unwrap();
         for name in ["cargo", "rustup"] {
-            std::fs::write(cellar.join(name), "#!/bin/sh\n").unwrap();
-            std::os::unix::fs::symlink(cellar.join(name), bin.join(name)).unwrap();
+            let wrapper = format!(
+                "#!/bin/bash\nRUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS=\"/x/settings.toml\" exec \"{}\"  \"$@\"\n",
+                libexec.join(name).display()
+            );
+            std::fs::write(cellar.join(name), wrapper).unwrap();
+            symlink(cellar.join(name), bin.join(name)).unwrap();
         }
         std::fs::write(other.join("cargo"), "").unwrap();
         assert!(is_rustup_proxy(&bin.join("cargo"), &bin.join("rustup")));
         assert!(is_rustup_proxy(&cellar.join("cargo"), &bin.join("rustup")));
         assert!(!is_rustup_proxy(&other.join("cargo"), &bin.join("rustup")));
         assert!(!is_rustup_proxy(&bin.join("absent"), &bin.join("rustup")));
+        // rustup-init's links.
+        std::fs::write(init.join("rustup"), b"\x7fELF rustup").unwrap();
+        std::fs::hard_link(init.join("rustup"), init.join("cargo")).unwrap();
+        symlink("rustup", init.join("rustc")).unwrap();
+        assert!(is_rustup_proxy(&init.join("cargo"), &init.join("rustup")));
+        assert!(is_rustup_proxy(&init.join("rustc"), &init.join("rustup")));
+    }
+
+    /// hgl-ai#617: a standalone Cargo beside rustup is its own executable, as is a
+    /// wrapper that execs one; neither is the proxy.
+    #[test]
+    fn a_standalone_cargo_beside_rustup_is_not_the_proxy() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path();
+        std::fs::write(bin.join("rustup"), b"\x7fELF rustup").unwrap();
+        std::fs::write(bin.join("cargo"), b"\x7fELF cargo 1.98.1").unwrap();
+        assert!(!is_rustup_proxy(&bin.join("cargo"), &bin.join("rustup")));
+        let wrapper = format!(
+            "#!/bin/sh\nexec \"{}\" \"$@\"\n",
+            bin.join("cargo").display()
+        );
+        std::fs::write(bin.join("cargo-wrapper"), wrapper).unwrap();
+        assert!(!is_rustup_proxy(
+            &bin.join("cargo-wrapper"),
+            &bin.join("rustup")
+        ));
+        // A script with two execs is not a wrapper this follows.
+        let two = format!(
+            "#!/bin/sh\nexec \"{0}\"\nexec \"{0}\"\n",
+            bin.join("rustup").display()
+        );
+        std::fs::write(bin.join("cargo-two"), two).unwrap();
+        assert!(!is_rustup_proxy(
+            &bin.join("cargo-two"),
+            &bin.join("rustup")
+        ));
+        // A launcher picking its tool by argument is not followed: these two wrappers
+        // run different tools through one `env` (r6, #618).
+        let env = bin.join("env");
+        std::fs::write(&env, b"\x7fELF env").unwrap();
+        for tool in ["cargo", "rustup"] {
+            let body = format!("#!/bin/sh\nexec \"{}\" {tool} \"$@\"\n", env.display());
+            std::fs::write(bin.join(format!("env-{tool}")), body).unwrap();
+        }
+        assert!(!is_rustup_proxy(
+            &bin.join("env-cargo"),
+            &bin.join("env-rustup")
+        ));
+        assert_eq!(wrapper_target(&bin.join("env-cargo")), None);
+        // Homebrew's form, with a comment, is followed; extra commands are not.
+        let target = bin.join("rustup");
+        let wrapper = |body: &str| {
+            let p = bin.join("w");
+            std::fs::write(&p, body).unwrap();
+            wrapper_target(&p)
+        };
+        let t = target.display();
+        assert_eq!(
+            wrapper(&format!(
+                "#!/bin/bash\n# brew\nA_B=\"/x\" exec \"{t}\"  \"$@\"\n"
+            )),
+            Some(target.clone())
+        );
+        assert_eq!(
+            wrapper(&format!("#!/bin/sh\nset -e\nexec \"{t}\" \"$@\"\n")),
+            None
+        );
+        assert_eq!(
+            wrapper(&format!("#!/bin/sh\ncd /; exec \"{t}\" \"$@\"\n")),
+            None
+        );
+        assert_eq!(wrapper(&format!("#!/bin/sh\nexec \"{t}\"\n")), None);
     }
 
     /// hgl-ai#611: no child reads a host OpenSSL configuration, and every child gets a
