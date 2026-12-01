@@ -169,6 +169,7 @@ pub enum Operation {
     Retire,
     RebuildLeave,
     ExternalLeave,
+    ExcludedLeave,
     Moved,
 }
 
@@ -177,6 +178,43 @@ pub struct Left {
     pub pr: u64,
     pub why: String,
     pub at: String,
+    /// Original head recorded by an earlier train; its new history must be checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_head: Option<String>,
+    /// Head that contained train merges when this car departed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contaminated_head: Option<String>,
+    /// Predecessors included in that head; a predecessor already on main is safe.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contaminated_ahead: Vec<String>,
+}
+
+impl Left {
+    fn from_car(car: &Car, why: &str, at: String) -> Self {
+        let built = car.head != car.own
+            || car.ahead.is_some()
+            || car.merge.is_some()
+            || car.unproven
+            || !car.tool_merges.is_empty();
+        let mut ahead = car
+            .tool_merges
+            .iter()
+            .map(|m| m.ahead.clone())
+            .collect::<Vec<_>>();
+        if let Some(sha) = &car.ahead
+            && !ahead.contains(sha)
+        {
+            ahead.push(sha.clone());
+        }
+        Self {
+            pr: car.pr,
+            why: why.into(),
+            at,
+            restore_head: None,
+            contaminated_head: built.then(|| car.head.clone()),
+            contaminated_ahead: if built { ahead } else { Vec::new() },
+        }
+    }
 }
 
 /// The state and the exact revision from which it was read.
@@ -188,6 +226,137 @@ pub struct Snapshot {
 fn key(repo: &str) -> Result<String> {
     hgl_ai_proto::build::check_repo(repo)?;
     Ok(format!("train.{repo}"))
+}
+
+/// The owner-maintained order is also used by the interim landing driver.
+pub async fn preferred_order(bus: &Bus, repo: &str) -> Result<Vec<u64>> {
+    hgl_ai_proto::build::check_repo(repo)?;
+    let Some(entry) = bus.state_get(&format!("train.order.{repo}")).await? else {
+        return Ok(Vec::new());
+    };
+    parse_order(&entry.value)
+}
+
+fn parse_order(value: &str) -> Result<Vec<u64>> {
+    let mut order = Vec::new();
+    for word in value.split_whitespace() {
+        let number = word
+            .parse::<u64>()
+            .map_err(|_| Error::Invalid("invalid train order".into()))?;
+        if number == 0 || order.contains(&number) {
+            return Err(Error::Invalid("invalid train order".into()));
+        }
+        order.push(number);
+    }
+    Ok(order)
+}
+
+pub enum OrderEdit {
+    Set(Vec<u64>),
+    Move { pr: u64, before: u64 },
+    Remove(u64),
+}
+
+/// Edits share the train's lease and use CAS so stale writers cannot overwrite an edit.
+pub async fn edit_order(bus: &Bus, repo: &str, edit: OrderEdit) -> Result<Vec<u64>> {
+    hgl_ai_proto::build::check_repo(repo)?;
+    let lock = LandLock::acquire(bus, repo, "train order", std::time::Duration::ZERO).await?;
+    let result = async {
+        let key = format!("train.order.{repo}");
+        let entry = bus.state_get(&key).await?;
+        let mut order = match &edit {
+            OrderEdit::Set(_) => Vec::new(),
+            _ => match &entry {
+                Some(e) => parse_order(&e.value)?,
+                None => Vec::new(),
+            },
+        };
+        match edit {
+            OrderEdit::Set(numbers) => order = numbers,
+            OrderEdit::Remove(pr) => order.retain(|n| *n != pr),
+            OrderEdit::Move { pr, before } => {
+                if pr == before || !order.contains(&pr) || !order.contains(&before) {
+                    return Err(Error::Invalid(
+                        "both PRs must be distinct and in the order".into(),
+                    ));
+                }
+                order.retain(|n| *n != pr);
+                let index = order
+                    .iter()
+                    .position(|n| *n == before)
+                    .expect("checked above");
+                order.insert(index, pr);
+            }
+        }
+        let value = order
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        parse_order(&value)?;
+        lock.confirm("train order write").await?;
+        // A nonempty whitespace value represents an empty order without deleting the key.
+        bus.state_update(
+            &key,
+            if value.is_empty() { " " } else { &value },
+            entry.map_or(0, |e| e.revision),
+        )
+        .await?;
+        Ok(order)
+    }
+    .await;
+    lock.release().await;
+    result
+}
+
+/// Prune only PRs positively observed closed, using the revision read under the train lease.
+pub(crate) async fn prune_order<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+) -> Result<Vec<u64>> {
+    if lock.name() != hgl_ai_proto::land_lock_key(repo) {
+        return Err(Error::Invalid("wrong landing lock for train order".into()));
+    }
+    let key = format!("train.order.{repo}");
+    let Some(entry) = bus.state_get(&key).await? else {
+        return Ok(Vec::new());
+    };
+    let order = parse_order(&entry.value)?;
+    let mut open = Vec::new();
+    for number in &order {
+        let pr = crate::gate::fetch_pr(gh, settings, repo, *number).await?;
+        if pr.state == "open" && !pr.merged {
+            open.push(*number);
+        }
+    }
+    if open != order {
+        let value = open
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        lock.confirm("train order pruning").await?;
+        bus.state_update(
+            &key,
+            if value.is_empty() { " " } else { &value },
+            entry.revision,
+        )
+        .await?;
+    }
+    Ok(open)
+}
+
+pub(crate) fn prioritize(candidates: &mut [crate::candidates::Candidate], order: &[u64]) {
+    // Stable sort preserves Ready order for unlisted candidates.
+    candidates.sort_by_key(|candidate| {
+        order
+            .iter()
+            .position(|n| *n == candidate.number)
+            .unwrap_or(usize::MAX)
+    });
 }
 
 pub async fn read(bus: &Bus, repo: &str) -> Result<Snapshot> {
@@ -223,6 +392,20 @@ pub async fn write(bus: &Bus, repo: &str, lock: &LandLock, snapshot: &mut Snapsh
 /// Adapter for the gate's admission verdict; its implementation must evaluate the
 /// exact candidate head against the proposed main and reject permanent blocks.
 pub trait Admission: Sync {
+    fn readmission_safe(
+        &self,
+        left: &[Left],
+        candidate: &crate::candidates::Candidate,
+        _main: &str,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send {
+        let safe = !left.iter().any(|l| {
+            l.pr == candidate.number
+                && (l.restore_head.is_some()
+                    || l.contaminated_head.is_some()
+                    || !l.contaminated_ahead.is_empty())
+        });
+        async move { Ok(safe) }
+    }
     fn approved(
         &self,
         candidate: &crate::candidates::Candidate,
@@ -282,7 +465,38 @@ fn admits(outcome: &crate::gate::Outcome) -> bool {
 }
 
 impl<G: crate::exec::Gh> Admission for GateAdapter<'_, G> {
+    async fn readmission_safe(
+        &self,
+        left: &[Left],
+        candidate: &crate::candidates::Candidate,
+        main: &str,
+    ) -> Result<bool> {
+        history::readmission_safe(
+            self.url,
+            &candidate.head,
+            main,
+            left,
+            candidate.number,
+            self.gh.git_read_token(),
+        )
+        .await
+    }
     async fn approved(&self, candidate: &crate::candidates::Candidate, base: &str) -> Result<bool> {
+        if !matches!(
+            crate::tier::auto_land_block(
+                self.gh,
+                self.settings,
+                self.repo,
+                candidate.number,
+                &candidate.head,
+                Some(self.bus),
+                None,
+            )
+            .await,
+            Ok(None)
+        ) {
+            return Ok(false);
+        }
         let outcome = self
             .evaluate(candidate.number, &candidate.head, base)
             .await?;
@@ -291,6 +505,18 @@ impl<G: crate::exec::Gh> Admission for GateAdapter<'_, G> {
 }
 
 impl<G: crate::exec::Gh> Inspect for GateAdapter<'_, G> {
+    async fn auto_land_block(&self, car: &Car) -> Result<Option<String>> {
+        crate::tier::auto_land_block(
+            self.gh,
+            self.settings,
+            self.repo,
+            car.pr,
+            &car.head,
+            Some(self.bus),
+            None,
+        )
+        .await
+    }
     async fn inspect(&self, car: &Car, base: &str) -> Result<CarGate> {
         use crate::gate::Kind;
         let outcome = self.evaluate(car.pr, &car.head, base).await?;
@@ -421,6 +647,13 @@ pub async fn admit<G: crate::exec::Gh, A: Admission>(
             continue;
         }
         let main = crate::gate::main_head(gh, settings, repo).await?;
+        if !matches!(
+            gate.readmission_safe(&snapshot.train.left, candidate, &main)
+                .await,
+            Ok(true)
+        ) {
+            continue;
+        }
         let prior = snapshot.train.cars.last();
         let Some(base) = proposed_main(gh, settings, repo, prior, &main).await? else {
             break;
@@ -443,6 +676,10 @@ pub async fn admit<G: crate::exec::Gh, A: Admission>(
         if dry_run {
             dry_run_tail = Some(&candidate.head);
         } else {
+            snapshot
+                .train
+                .left
+                .retain(|left| left.pr != candidate.number);
             snapshot.train.cars.push(Car {
                 pr: candidate.number,
                 own: candidate.head.clone(),
@@ -1416,11 +1653,11 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
     for following in &mut snapshot.train.cars[index..] {
         following.rebuild = true;
     }
-    snapshot.train.left.push(Left {
-        pr: car.pr,
-        why: "gate blocked".into(),
-        at: hgl_ai_proto::utc_now_stamp(),
-    });
+    snapshot.train.left.push(Left::from_car(
+        &car,
+        "gate blocked",
+        hgl_ai_proto::utc_now_stamp(),
+    ));
     snapshot.train.pending = None;
     write(bus, repo, lock, snapshot).await?;
     Ok(())
@@ -1545,11 +1782,14 @@ pub async fn retire_inactive<G: crate::exec::Gh>(
             following.rebuild = true;
         }
     }
-    snapshot.train.left.push(Left {
-        pr: car.pr,
-        why: state.to_string(),
-        at: hgl_ai_proto::utc_now_stamp(),
-    });
+    if state == "merged" {
+        snapshot.train.left.retain(|left| left.pr != car.pr);
+    } else {
+        snapshot
+            .train
+            .left
+            .push(Left::from_car(&car, state, hgl_ai_proto::utc_now_stamp()));
+    }
     snapshot.train.pending = None;
     write(bus, repo, lock, snapshot).await?;
     Ok(())
@@ -1576,6 +1816,7 @@ async fn leave_without_comment(
     let reason = match op {
         Operation::RebuildLeave => "unsafe rebuild",
         Operation::ExternalLeave => "external sendback or block",
+        Operation::ExcludedLeave => "automatic landing excluded",
         _ => return Err(Error::Invalid("invalid departure".into())),
     };
     if snapshot.train.pending.is_none() {
@@ -1618,17 +1859,29 @@ async fn leave_without_comment(
         ));
     }
     lock.confirm("train rebuild departure note").await?;
-    bus.send(&pending.notes[0]).await?;
+    let note = &pending.notes[0];
+    if op != Operation::ExcludedLeave
+        || bus
+            .retained_note(Some(&settings.controller), 1, &note.msg_id())
+            .await?
+            .is_none()
+    {
+        lock.confirm("train rebuild departure note").await?;
+        bus.send(note).await?;
+    }
+    #[cfg(test)]
+    if op == Operation::ExcludedLeave {
+        crate::progress::fault(bus, "train-excluded-after-note").await?;
+    }
     check_removal(bus, repo, car.pr, lock).await?;
     snapshot.train.cars.remove(index);
     for following in &mut snapshot.train.cars[index..] {
         following.rebuild = true;
     }
-    snapshot.train.left.push(Left {
-        pr: car.pr,
-        why: reason.into(),
-        at: hgl_ai_proto::utc_now_stamp(),
-    });
+    snapshot
+        .train
+        .left
+        .push(Left::from_car(&car, reason, hgl_ai_proto::utc_now_stamp()));
     snapshot.train.pending = None;
     write(bus, repo, lock, snapshot).await?;
     Ok(())
@@ -1733,11 +1986,10 @@ pub async fn retire_moved<G: crate::exec::Gh>(
     for following in &mut snapshot.train.cars[index..] {
         following.rebuild = true;
     }
-    snapshot.train.left.push(Left {
-        pr: car.pr,
-        why: "head changed".into(),
-        at: car.ready_at,
-    });
+    snapshot
+        .train
+        .left
+        .push(Left::from_car(&car, "head changed", car.ready_at.clone()));
     snapshot.train.pending = None;
     write(bus, repo, lock, snapshot).await?;
     Ok(())
@@ -1924,11 +2176,16 @@ async fn finish_merge_departure<G: crate::exec::Gh>(
             following.rebuild = true;
         }
     }
-    snapshot.train.left.push(Left {
-        pr: car.pr,
-        why: reason,
-        at: car.ready_at,
-    });
+    if reason == "merged" {
+        snapshot.train.left.retain(|left| left.pr != car.pr);
+    } else {
+        let at = if reason == "head changed" {
+            car.ready_at.clone()
+        } else {
+            hgl_ai_proto::utc_now_stamp()
+        };
+        snapshot.train.left.push(Left::from_car(&car, &reason, at));
+    }
     snapshot.train.pending = None;
     write(bus, repo, lock, snapshot).await
 }
@@ -2044,7 +2301,7 @@ pub async fn resume<G: crate::exec::Gh>(
         Operation::Merge => unreachable!("merge settled above"),
         Operation::Reset => !open || (pr.head != pending.from && pr.head != pending.to),
         Operation::Review => !open || pr.head != pending.to,
-        Operation::RebuildLeave | Operation::ExternalLeave => false,
+        Operation::RebuildLeave | Operation::ExternalLeave | Operation::ExcludedLeave => false,
         Operation::Moved => {
             !open
                 || pr.head != pending.to
@@ -2140,7 +2397,7 @@ pub async fn resume<G: crate::exec::Gh>(
             .await?
         }
         Operation::Review => request_review(gh, settings, bus, repo, lock, snapshot, index).await?,
-        Operation::RebuildLeave | Operation::ExternalLeave => {
+        Operation::RebuildLeave | Operation::ExternalLeave | Operation::ExcludedLeave => {
             leave_without_comment(settings, bus, repo, lock, snapshot, index, pending.op).await?
         }
         Operation::Moved => retire_moved(gh, settings, bus, repo, lock, snapshot, index).await?,
@@ -2174,6 +2431,12 @@ impl CarGate {
 }
 
 pub trait Inspect: Sync {
+    fn auto_land_block(
+        &self,
+        _car: &Car,
+    ) -> impl std::future::Future<Output = Result<Option<String>>> + Send {
+        async { Ok(None) }
+    }
     fn inspect(
         &self,
         car: &Car,
@@ -2244,6 +2507,20 @@ impl From<Vec<String>> for Pass {
     fn from(lines: Vec<String>) -> Self {
         Self { lines, front: None }
     }
+}
+
+async fn excluded_can_reset<G: crate::exec::Gh>(gh: &G, car: &Car, url: &str) -> Result<bool> {
+    if car.head == car.own || car.unproven {
+        return Ok(false);
+    }
+    history::reset_proven_with_token(
+        url,
+        &car.own,
+        &car.head,
+        &car.tool_merges,
+        gh.git_read_token(),
+    )
+    .await
 }
 
 /// Advance existing cars from front to back. Returns after a durable action so the
@@ -2345,6 +2622,47 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                 lines.push(format!("#{}: left after branch change", car.pr));
             }
             break;
+        }
+        match inspector.auto_land_block(&car).await {
+            Ok(Some(_)) => {
+                if !dry_run {
+                    check_removal(bus, repo, car.pr, lock).await?;
+                    let can_reset = match excluded_can_reset(gh, &car, url).await {
+                        Ok(proven) => proven,
+                        Err(_) => {
+                            lines.push(format!("#{}: waiting for reset provenance", car.pr));
+                            break;
+                        }
+                    };
+                    if can_reset {
+                        snapshot.train.cars[index].rebuild = true;
+                        write(bus, repo, lock, snapshot).await?;
+                        rebuild_reset(gh, settings, bus, repo, lock, snapshot, index, url).await?;
+                        lines.push(format!("#{}: restoring excluded car", car.pr));
+                        break;
+                    }
+                    leave_without_comment(
+                        settings,
+                        bus,
+                        repo,
+                        lock,
+                        snapshot,
+                        index,
+                        Operation::ExcludedLeave,
+                    )
+                    .await?;
+                }
+                lines.push(format!("#{}: automatic landing excluded", car.pr));
+                break;
+            }
+            Err(_) => {
+                lines.push(format!(
+                    "#{}: waiting for automatic landing label check",
+                    car.pr
+                ));
+                break;
+            }
+            Ok(None) => {}
         }
         let blocked = infos
             .iter()
@@ -2626,7 +2944,8 @@ pub async fn step<G: crate::exec::Gh>(
             return Ok(vec![format!("#{}: would resume front landing", car.pr)].into());
         }
         let main = gate::main_head(gh, settings, repo).await?;
-        let (infos, ready) = ready_candidates(gh, settings, repo).await?;
+        let (infos, mut ready) = ready_candidates(gh, settings, repo).await?;
+        prioritize(&mut ready, &preferred_order(bus, repo).await?);
         let departures = snapshot.train.left.clone();
         let existing = snapshot
             .train
@@ -2641,6 +2960,7 @@ pub async fn step<G: crate::exec::Gh>(
             .map(|car| car.pr)
             .collect::<Vec<_>>();
         let mut tail = snapshot.train.cars.last().map(|car| car.head.clone());
+        let prior = snapshot.train.cars.last().cloned();
         let mut stopped_at = None;
         let mut ready_front = None;
         let mut cars: Vec<(u64, String)> = Vec::new();
@@ -2702,6 +3022,27 @@ pub async fn step<G: crate::exec::Gh>(
                 ));
                 stopped_at = Some(index);
                 break;
+            }
+            match gate.auto_land_block(&car).await {
+                Ok(Some(_)) => {
+                    let action = match excluded_can_reset(gh, &car, url).await {
+                        Ok(true) => "would restore excluded car",
+                        Ok(false) => "would leave (automatic landing excluded)",
+                        Err(_) => "waiting for reset provenance",
+                    };
+                    lines.push(format!("#{}: {action}", car.pr));
+                    stopped_at = Some(index);
+                    break;
+                }
+                Err(_) => {
+                    lines.push(format!(
+                        "#{}: waiting for automatic landing label check",
+                        car.pr
+                    ));
+                    stopped_at = Some(index);
+                    break;
+                }
+                Ok(None) => {}
             }
             let blocked = infos
                 .iter()
@@ -2796,6 +3137,25 @@ pub async fn step<G: crate::exec::Gh>(
                 lines.push(format!("#{pr}: waiting for car ahead"));
             }
         }
+        let departed = departures
+            .iter()
+            .map(|left| left.pr)
+            .collect::<std::collections::BTreeSet<_>>();
+        for pr in &departed {
+            if gate::fetch_pr(gh, settings, repo, *pr)
+                .await
+                .is_ok_and(|pr| pr.merged)
+            {
+                continue;
+            }
+            if !existing.contains(pr)
+                && !ready.iter().any(|candidate| {
+                    candidate.number == *pr && ready_after_departure(&departures, candidate)
+                })
+            {
+                lines.push(format!("#{pr}: waiting for a newer Ready"));
+            }
+        }
         for candidate in ready {
             if existing.contains(&candidate.number)
                 || !ready_after_departure(&departures, &candidate)
@@ -2808,16 +3168,50 @@ pub async fn step<G: crate::exec::Gh>(
             if pr.state != "open" || pr.draft || pr.merged || pr.head != candidate.head {
                 continue;
             }
+            match history::readmission_block(
+                url,
+                &candidate.head,
+                &main,
+                &departures,
+                candidate.number,
+                gh.git_read_token(),
+            )
+            .await
+            {
+                Ok(None) => {}
+                Ok(Some(barrier)) => {
+                    lines.push(format!(
+                        "#{}: blocked by unlanded barrier {}; contact controller",
+                        candidate.number, barrier
+                    ));
+                    continue;
+                }
+                Err(_) => {
+                    lines.push(format!(
+                        "#{}: waiting for readmission provenance",
+                        candidate.number
+                    ));
+                    continue;
+                }
+            }
+            let Some(base) = proposed_main(gh, settings, repo, prior.as_ref(), &main).await? else {
+                continue;
+            };
             if !gate
-                .approved(&candidate, tail.as_deref().unwrap_or(&main))
+                .approved(&candidate, tail.as_deref().unwrap_or(&base))
                 .await?
             {
+                if departed.contains(&candidate.number) {
+                    lines.push(format!("#{}: waiting for gate", candidate.number));
+                }
                 continue;
             }
-            if gate::main_head(gh, settings, repo).await? != main
+            if !position_is_current(gh, settings, repo, prior.as_ref(), &main, &base).await?
                 || same_repo_pr(gh, settings, repo, candidate.number)
                     .await?
-                    .is_none_or(|pr| pr.head != candidate.head)
+                    .is_none_or(|pr| {
+                        pr.state != "open" || pr.draft || pr.merged || pr.head != candidate.head
+                    })
             {
                 continue;
             }
@@ -2901,7 +3295,11 @@ pub async fn step<G: crate::exec::Gh>(
                 Front::new(repo, car, main, snapshot.revision).pass(false, "resume front landing")
             );
         }
-        let (infos, ready) = ready_candidates(gh, settings, repo).await?;
+        let (infos, mut ready) = ready_candidates(gh, settings, repo).await?;
+        prioritize(
+            &mut ready,
+            &prune_order(gh, settings, bus, repo, &lock).await?,
+        );
         let revision = snapshot.revision;
         let mut pass = step_existing(
             gh,
@@ -3007,15 +3405,15 @@ pub async fn drop_car<G: crate::exec::Gh>(
         };
         check_removal(bus, repo, pr, &lock).await?;
         {
-            snapshot.train.cars.remove(index);
+            let removed = snapshot.train.cars.remove(index);
             for car in &mut snapshot.train.cars[index..] {
                 car.rebuild = true;
             }
-            snapshot.train.left.push(Left {
-                pr,
-                why: "dropped".into(),
-                at: hgl_ai_proto::utc_now_stamp(),
-            });
+            snapshot.train.left.push(Left::from_car(
+                &removed,
+                "dropped",
+                hgl_ai_proto::utc_now_stamp(),
+            ));
             write(bus, repo, &lock, &mut snapshot).await?;
         }
         Ok(true)
@@ -3036,6 +3434,30 @@ pub async fn status<G: crate::exec::Gh>(
     let mut lines = Vec::new();
     if let Some(pending) = snapshot.train.pending {
         lines.push(format!("pending {:?} for #{}", pending.op, pending.pr));
+    }
+    for left in &snapshot.train.left {
+        if let Some(head) = &left.restore_head {
+            hgl_ai_proto::check_head(head)
+                .map_err(|_| Error::Invalid("invalid stored train head".into()))?;
+            lines.push(format!(
+                "#{}: waiting for a new Ready with safe history (original head {})",
+                left.pr, head
+            ));
+        }
+        if let Some(head) = &left.contaminated_head {
+            hgl_ai_proto::check_head(head)
+                .map_err(|_| Error::Invalid("invalid stored train head".into()))?;
+            let barriers = if left.contaminated_ahead.is_empty() {
+                vec![head.as_str()]
+            } else {
+                left.contaminated_ahead.iter().map(String::as_str).collect()
+            };
+            for barrier in barriers {
+                hgl_ai_proto::check_head(barrier)
+                    .map_err(|_| Error::Invalid("invalid stored train head".into()))?;
+                lines.push(format!("#{}: waiting for a new Ready with safe history; barrier {}; contact controller if blocked", left.pr, barrier));
+            }
+        }
     }
     let opts = crate::land::LandOpts {
         gate: crate::gate::Opts {
@@ -3076,6 +3498,26 @@ pub async fn status<G: crate::exec::Gh>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferred_ready_candidates_keep_unlisted_ready_order() {
+        let candidate = |number| crate::candidates::Candidate {
+            repo: "demo".into(),
+            number,
+            head: "a".repeat(40),
+            note: crate::bot::NoteState::Ready,
+            ready_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            url: String::new(),
+        };
+        let mut ready = vec![candidate(1), candidate(2), candidate(3), candidate(4)];
+        prioritize(&mut ready, &[4, 9, 2]);
+        assert_eq!(
+            ready.iter().map(|c| c.number).collect::<Vec<_>>(),
+            [4, 2, 1, 3]
+        );
+        assert!(parse_order("4 9 4").is_err());
+        assert!(parse_order("4 bad").is_err());
+    }
 
     fn pending_for_table(result: Option<&str>, refused: bool, expired: bool) -> Pending {
         let at = if expired {
@@ -3467,6 +3909,9 @@ mod tests {
             pr: 7,
             why: "gate blocked".into(),
             at: "20261129T010000Z".into(),
+            restore_head: None,
+            contaminated_head: None,
+            contaminated_ahead: vec![],
         }];
         assert!(!ready_after_departure(&left, &candidate));
         candidate.ready_at = crate::table::parse_time("20261129T010001Z").unwrap();
