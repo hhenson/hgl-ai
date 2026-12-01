@@ -3056,6 +3056,40 @@ async fn excluded_can_reset<G: crate::exec::Gh>(gh: &G, car: &Car, url: &str) ->
     .await
 }
 
+// A pending operation can re-enter the gate. Resume it without putting the
+// existing-car scan on the same worker stack.
+#[allow(clippy::too_many_arguments)]
+async fn settle_pending(
+    gh: &impl crate::exec::Gh,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    p: Pending,
+    url: &str,
+    dry_run: bool,
+) -> Result<Pass> {
+    if dry_run && p.op == Operation::Merge {
+        let (action, _, _) = merge_decision(gh, settings, repo, &p, url).await?;
+        return Ok(vec![format!("#{}: would settle {:?}", p.pr, action)].into());
+    }
+    if !dry_run {
+        resume(gh, settings, bus, repo, lock, snapshot, url).await?;
+    }
+    Ok(vec![format!(
+        "#{}: {} pending {:?}",
+        p.pr,
+        if dry_run {
+            "would settle"
+        } else {
+            "settled or waiting for"
+        },
+        p.op
+    )]
+    .into())
+}
+
 /// Advance existing cars from front to back. Returns after a durable action so the
 /// next invocation first reconciles its read-back. It never lands a car.
 #[allow(clippy::too_many_arguments)]
@@ -3075,25 +3109,11 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
     }
-    if let Some(p) = snapshot.train.pending.clone() {
-        if dry_run && p.op == Operation::Merge {
-            let (action, _, _) = merge_decision(gh, settings, repo, &p, url).await?;
-            return Ok(vec![format!("#{}: would settle {:?}", p.pr, action)].into());
-        }
-        if !dry_run {
-            resume(gh, settings, bus, repo, lock, snapshot, url).await?;
-        }
-        return Ok(vec![format!(
-            "#{}: {} pending {:?}",
-            p.pr,
-            if dry_run {
-                "would settle"
-            } else {
-                "settled or waiting for"
-            },
-            p.op
-        )]
-        .into());
+    if let Some(pending) = snapshot.train.pending.clone() {
+        return settle_pending(
+            gh, settings, bus, repo, lock, snapshot, pending, url, dry_run,
+        )
+        .await;
     }
     let mut lines = Vec::new();
     for index in 0..snapshot.train.cars.len() {
@@ -4037,17 +4057,16 @@ async fn step_pass<G: crate::exec::Gh>(
         };
         let mut snapshot = read(bus, repo).await?;
         snapshot.coordinator = coordinator;
-        if snapshot.train.pending.is_some() {
+        if let Some(pending) = snapshot.train.pending.clone() {
             let before = snapshot.train.left.len();
-            let pass = step_existing(
+            let pass = settle_pending(
                 gh,
                 settings,
                 bus,
                 repo,
                 &lock,
                 &mut snapshot,
-                &gate,
-                &[],
+                pending,
                 url,
                 false,
             )
