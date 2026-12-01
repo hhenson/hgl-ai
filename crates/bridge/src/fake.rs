@@ -44,6 +44,7 @@ struct Inner {
     deleted_hosts: Mutex<Vec<String>>,
     trees: Mutex<BTreeMap<String, TreeRecord>>,
     tree_put_down: AtomicBool,
+    state_down: AtomicBool,
     /// While set, each `tree_merge` waits for a permit ([`FakeBus::hold_tree_merges`]).
     merge_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// `tree_merge` calls waiting at the gate.
@@ -205,6 +206,11 @@ impl FakeBus {
         self.0.tree_put_down.store(down, Ordering::SeqCst);
     }
 
+    /// Every `state_get` fails while `down`.
+    pub fn set_state_down(&self, down: bool) {
+        self.0.state_down.store(down, Ordering::SeqCst);
+    }
+
     pub fn trees(&self) -> BTreeMap<String, TreeRecord> {
         g(&self.0.trees).clone()
     }
@@ -342,6 +348,16 @@ impl Registry for FakeBus {
         g(&self.0.trees).remove(key);
         Ok(())
     }
+    async fn tree_del_of(&self, rec: &TreeRecord) -> Result<()> {
+        let mut trees = g(&self.0.trees);
+        if trees
+            .get(&rec.key())
+            .is_some_and(|h| (&h.created_at, h.seq) == (&rec.created_at, rec.seq))
+        {
+            trees.remove(&rec.key());
+        }
+        Ok(())
+    }
     async fn trees(&self) -> Result<Vec<TreeRecord>> {
         Ok(g(&self.0.trees).values().cloned().collect())
     }
@@ -387,6 +403,9 @@ impl BusApi for FakeBus {
         Ok(())
     }
     async fn state_get(&self, key: &str) -> Result<Option<String>> {
+        if self.0.state_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
         Ok(g(&self.0.state).get(key).cloned())
     }
     async fn precheck_rules_get(&self) -> Result<Option<(String, u64)>> {
@@ -395,6 +414,28 @@ impl BusApi for FakeBus {
     async fn host_put(&self, rec: &HostRecord) -> Result<()> {
         g(&self.0.hosts).push(rec.clone());
         Ok(())
+    }
+    async fn power_event(
+        &self,
+        _: &str,
+        _: hgl_ai_bus::power::Presence,
+        _: hgl_ai_bus::power::PowerEvent,
+    ) -> Result<hgl_ai_proto::Power> {
+        unreachable!("legacy host")
+    }
+    async fn power_salvage(
+        &self,
+        _: &str,
+        _: &str,
+        _: &Seat,
+    ) -> Result<Vec<(String, hgl_ai_bus::power::DisplacedTree)>> {
+        Ok(vec![])
+    }
+    async fn power_salvaged(&self, _: &str, _: &hgl_ai_bus::power::DisplacedTree) -> Result<()> {
+        Ok(())
+    }
+    async fn power_exit(&self, _: &str) -> Result<()> {
+        unreachable!("legacy host")
     }
     async fn host_del(&self, host: &str) -> Result<()> {
         g(&self.0.deleted_hosts).push(host.to_string());
@@ -499,6 +540,9 @@ impl FakeLease {
 }
 
 impl LeaseApi for FakeLease {
+    fn claim(&self) -> hgl_ai_bus::power::Claim {
+        unreachable!("legacy host")
+    }
     async fn refresh(&mut self) -> Result<()> {
         loop {
             // Wait without the leases' guard (it is not held across an await), then check

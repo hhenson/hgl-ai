@@ -41,6 +41,7 @@ pub mod lock;
 pub mod merge;
 pub mod pins;
 mod pipeline;
+pub mod power;
 pub mod precheck;
 pub use intent::progress;
 pub mod release;
@@ -73,6 +74,9 @@ pub enum Error {
     /// Another landing holds the repository's landing lock: try again later.
     #[error("{0}")]
     Locked(String),
+    /// A delegated landing stopped at its gate (CLI exit 3).
+    #[error("{0}")]
+    LandingStopped(String),
     /// The landing lock expired or was taken while held; the landing stopped.
     #[error("{0}")]
     LeaseLost(String),
@@ -117,6 +121,7 @@ pub(crate) fn invalid(msg: impl Into<String>) -> Error {
 // Keep quota and authentication failures actionable without publishing raw diagnostics.
 pub(crate) fn redacted_gh_error(context: &'static str) -> impl FnOnce(Error) -> Error {
     move |error| match error {
+        e if guard::not_github(&e) || matches!(e, Error::Locked(_)) => e,
         Error::RateLimited(_) => Error::RateLimited(context.into()),
         Error::Auth(_) => Error::Auth(context.into()),
         _ => invalid(context),
@@ -332,8 +337,8 @@ impl Settings {
     }
 
     /// Whether the coordinator lands `repo`'s pull requests (`[github.gate.<repo>]
-    /// coordinator_lands`). Never for a repository the owner merges (a specification
-    /// repository, `github.spec_repos` included), whatever the configuration says.
+    /// coordinator_lands`). Specification repositories, including `github.spec_repos`,
+    /// are excluded from this coordinator path.
     pub fn coordinator_lands(&self, repo: &str) -> bool {
         let repo = &self.repo_name(repo);
         !hgl_ai_config::github::owner_merged(repo, &self.spec_repos)
@@ -350,9 +355,7 @@ impl Settings {
 
     /// Whether the train is allowed to operate on this configured repository.
     pub fn train_allowed(&self, repo: &str) -> bool {
-        self.repos.iter().any(|r| r == repo)
-            && self.gates.get(repo).is_some_and(|g| g.train)
-            && !hgl_ai_config::github::owner_merged(repo, &self.spec_repos)
+        self.repos.iter().any(|r| r == repo) && self.gates.get(repo).is_some_and(|g| g.train)
     }
 
     /// `owner/name`
@@ -480,15 +483,16 @@ mod tests {
     #[test]
     fn train_requires_explicit_repo_opt_in() {
         let mut s = testutil::settings();
-        let repo = s
-            .repos
-            .iter()
-            .find(|r| !hgl_ai_config::github::owner_merged(r, &s.spec_repos))
-            .unwrap()
-            .clone();
-        assert!(!s.train_allowed(&repo));
-        s.gates.entry(repo.clone()).or_default().train = true;
-        assert!(s.train_allowed(&repo));
+        s.spec_repos.push("another-spec".into());
+        for repo in ["hgl_spec", "hgl_core", "another-spec"] {
+            assert!(!s.train_allowed(repo));
+            s.gates.entry(repo.into()).or_default().train = true;
+            s.repos.retain(|r| r != repo);
+            assert!(!s.train_allowed(repo));
+            s.repos.push(repo.into());
+            assert!(s.train_allowed(repo));
+            assert!(!s.coordinator_lands(repo));
+        }
     }
 
     #[test]

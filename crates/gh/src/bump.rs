@@ -1,6 +1,14 @@
 //! Plan a bump from an imported release configuration using read-only GitHub calls.
 
 mod config;
+mod execute;
+mod files;
+mod git;
+pub(crate) use git::push_owner_tag;
+mod publish;
+pub(crate) use execute::allowed_bump_author;
+pub use execute::{Execution, Report, execute};
+pub(crate) use files::version_only;
 mod version;
 
 use std::fmt::{self, Write as _};
@@ -19,6 +27,10 @@ pub use version::Part;
 
 use config::{Scheme, Source, Target, Trigger, TriggerKind, component};
 
+pub(crate) fn valid_tag(tag: &str) -> bool {
+    component(tag) && !tag.ends_with(".lock")
+}
+
 pub fn parse_selector(selector: &str) -> Result<(String, Option<String>)> {
     let (repo, name) = match selector.split_once(':') {
         Some((repo, name)) if check_repo(name).is_ok() => (repo, Some(name.to_string())),
@@ -27,6 +39,35 @@ pub fn parse_selector(selector: &str) -> Result<(String, Option<String>)> {
     };
     check_repo(repo)?;
     Ok((repo_key(repo), name))
+}
+
+/// The admin-written bump journal binds the tool's PR to the head and base it prepared.
+/// A branch name, tier label or request from the landing client cannot supply that proof.
+pub(crate) async fn recorded_landing(
+    bus: &hgl_ai_bus::Bus,
+    repo: &str,
+    pr: &crate::gate::Pr,
+    main: &str,
+) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Intent {
+        name: String,
+        next: String,
+        base: String,
+        head: Option<String>,
+        pr: Option<u64>,
+        done: bool,
+    }
+
+    let entry = bus.build_get(&format!("bump.{}", repo_key(repo))).await?;
+    let intent = entry.and_then(|e| serde_json::from_slice::<Intent>(&e.value).ok());
+    Ok(intent.is_some_and(|i| {
+        !i.done
+            && i.pr == Some(pr.number)
+            && i.head.as_deref() == Some(pr.head.as_str())
+            && i.base == main
+            && pr.branch == format!("release-bump/{}/{}/{}", i.name, i.next, i.base)
+    }))
 }
 
 #[derive(Debug, Serialize)]
@@ -130,6 +171,14 @@ pub async fn plan<'a, G: Gh>(
     settings: &Settings,
     opts: PlanOpts<'a>,
 ) -> Result<Plan<'a>> {
+    plan_snapshot(gh, settings, opts).await
+}
+
+async fn plan_snapshot<'a, G: Gh>(
+    gh: &G,
+    settings: &Settings,
+    opts: PlanOpts<'a>,
+) -> Result<Plan<'a>> {
     let PlanOpts {
         repo,
         release,
@@ -190,7 +239,7 @@ pub async fn plan<'a, G: Gh>(
         part,
     )?;
     let tag = release.version.tag.replace("{version}", &next);
-    if !component(&tag) || tag.ends_with(".lock") {
+    if !valid_tag(&tag) {
         return Err(invalid("computed release tag is invalid"));
     }
     if read_main().await? != main {
@@ -215,12 +264,11 @@ pub async fn plan<'a, G: Gh>(
     })
 }
 
-async fn read_source<G: Gh>(
-    gh: &ReadOnly<G>,
-    api: &str,
-    main: &str,
-    source: &Source,
-) -> Result<String> {
+async fn read_source<G: Gh>(gh: &G, api: &str, main: &str, source: &Source) -> Result<String> {
+    source.read(&file_contents(gh, api, main, source.path()).await?)
+}
+
+async fn file_contents<G: Gh>(gh: &G, api: &str, at: &str, file_path: &str) -> Result<String> {
     #[derive(Deserialize)]
     struct File {
         #[serde(rename = "type")]
@@ -229,13 +277,8 @@ async fn read_source<G: Gh>(
         content: String,
     }
 
-    let path = format!("{api}/contents/{}?ref={main}", source.path());
-    let failed = || {
-        invalid(format!(
-            "invalid GitHub file response for {}",
-            source.path()
-        ))
-    };
+    let path = format!("{api}/contents/{file_path}?ref={at}");
+    let failed = || invalid("invalid GitHub version file response");
     // The Contents API base64-encodes files up to 1 MiB.
     let file: File = get(gh, &path, 2 << 20).await?;
     if file.kind != "file" || file.encoding != "base64" {
@@ -249,7 +292,7 @@ async fn read_source<G: Gh>(
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|_| failed())?;
-    source.read(std::str::from_utf8(&decoded).map_err(|_| failed())?)
+    String::from_utf8(decoded).map_err(|_| failed())
 }
 
 #[derive(Deserialize)]
@@ -257,7 +300,7 @@ struct Tag {
     name: String,
 }
 
-async fn tags<G: Gh>(gh: &ReadOnly<G>, api: &str) -> Result<Vec<Tag>> {
+async fn tags<G: Gh>(gh: &G, api: &str) -> Result<Vec<Tag>> {
     let output = gh
         .read_bounded(&format!("{api}/tags?per_page=100"), true, 4 << 20)
         .await
@@ -269,7 +312,7 @@ async fn tags<G: Gh>(gh: &ReadOnly<G>, api: &str) -> Result<Vec<Tag>> {
     Ok(tags)
 }
 
-async fn get<G: Gh, T: DeserializeOwned>(gh: &ReadOnly<G>, path: &str, limit: usize) -> Result<T> {
+async fn get<G: Gh, T: DeserializeOwned>(gh: &G, path: &str, limit: usize) -> Result<T> {
     let output = gh
         .read_bounded(path, false, limit)
         .await

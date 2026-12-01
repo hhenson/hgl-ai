@@ -124,25 +124,57 @@ impl Bus {
         .await
     }
 
+    /// Include the latest delete marker when a trimmed build is redelivered.
+    pub async fn build_revision(&self, key: &str) -> Result<u64> {
+        check_kv_key(key)?;
+        let store = self.build_store().await?;
+        Ok(store
+            .entry(key)
+            .await
+            .map_err(|e| nats("reading build revision", e))?
+            .map_or(0, |e| e.revision))
+    }
+
     /// Replace an active build configuration only at the observed revision, or create it
     /// if absent when `expected` is zero.
     pub async fn build_update(&self, key: &str, value: &[u8], expected: u64) -> Result<u64> {
+        self.write_build_entry(key, value, (expected != 0).then_some(expected))
+            .await
+    }
+
+    /// Replace a run at its exact revision. Zero requires a key with no history,
+    /// so an intervening write and delete also fences a displaced builder.
+    pub async fn build_update_revision(
+        &self,
+        key: &str,
+        value: &[u8],
+        revision: u64,
+    ) -> Result<u64> {
+        self.write_build_entry(key, value, Some(revision)).await
+    }
+
+    async fn write_build_entry(
+        &self,
+        key: &str,
+        value: &[u8],
+        revision: Option<u64>,
+    ) -> Result<u64> {
         check_kv_key(key)?;
         super::check_value_size(key, value.len())?;
         let store = self.build_store().await?;
         let conflict = || BusError::Conflict {
             key: key.to_string(),
-            expected,
+            expected: revision.unwrap_or(0),
         };
         self.guarded(&self.kv_subject(KV_BUILD, key), async {
-            if expected == 0 {
+            let Some(expected) = revision else {
                 return store.create(key, value.to_vec().into()).await.map_err(|e| {
                     match e.kind() {
                         kv::CreateErrorKind::AlreadyExists => conflict(),
                         _ => nats(&format!("creating {key}"), e),
                     }
                 });
-            }
+            };
             store
                 .update(key, value.to_vec().into(), expected)
                 .await
@@ -193,7 +225,18 @@ impl Bus {
     /// Every live builder record, ordered by label.
     pub async fn builders(&self) -> Result<Vec<BuilderRecord>> {
         let store = self.store(&self.hosts, KV_HOSTS).await?;
-        list_json_where(self, store, is_builder_key).await
+        let mut records: Vec<BuilderRecord> = list_json_where(self, store, is_builder_key).await?;
+        let now = chrono::Utc::now().timestamp();
+        for entry in Box::pin(self.power_entries()).await? {
+            if entry.presence.released {
+                continue;
+            }
+            if let super::power::ServiceRecord::Builder(b) = entry.advertised(now) {
+                records.push(b);
+            }
+        }
+        records.sort_by(|a, b| a.label.cmp(&b.label));
+        Ok(records)
     }
 
     /// The last note sent to `address` (an address no inbox serves, such as a build's
@@ -213,6 +256,30 @@ impl Bus {
         after: u64,
         wait: Duration,
     ) -> Result<Option<(u64, Note)>> {
+        Ok(self
+            .poll_reply(address, after, wait, false)
+            .await?
+            .map(|(reply, _)| (reply.seq, reply.note)))
+    }
+
+    /// Read receipts in publication order, retaining the message ID that names
+    /// their build delivery. A late displaced receipt cannot hide an earlier result.
+    pub async fn next_build_reply(
+        &self,
+        address: &Seat,
+        after: u64,
+        wait: Duration,
+    ) -> Result<Option<(super::StreamNote, Option<String>)>> {
+        self.poll_reply(address, after, wait, true).await
+    }
+
+    async fn poll_reply(
+        &self,
+        address: &Seat,
+        mut after: u64,
+        wait: Duration,
+        oldest_first: bool,
+    ) -> Result<Option<(super::StreamNote, Option<String>)>> {
         let stream = self
             .js
             .get_stream(STREAM_NOTES)
@@ -221,11 +288,36 @@ impl Bus {
         let subject = address.subject();
         let deadline = Instant::now().checked_add(wait);
         loop {
-            match stream.get_last_raw_message_by_subject(&subject).await {
+            let message = if oldest_first {
+                stream
+                    .get_first_raw_message_by_subject(&subject, after.saturating_add(1))
+                    .await
+            } else {
+                stream.get_last_raw_message_by_subject(&subject).await
+            };
+            match message {
                 Ok(m) if m.sequence > after => {
-                    let note = super::parse_note(m.subject.as_str(), &m.payload)
-                        .map_err(|r| BusError::Nats(format!("the reply to {address}: {r}")))?;
-                    return Ok(Some((m.sequence, note)));
+                    let note = match self.intake.parse(
+                        m.subject.as_str(),
+                        &m.payload,
+                        Some(&m.headers),
+                        m.time.unix_timestamp(),
+                    ) {
+                        Ok(note) => note,
+                        Err(_) if oldest_first => {
+                            after = m.sequence;
+                            if deadline.is_some_and(|d| Instant::now() >= d) {
+                                return Ok(None);
+                            }
+                            continue;
+                        }
+                        Err(r) => {
+                            return Err(BusError::Nats(format!("the reply to {address}: {r}")));
+                        }
+                    };
+                    let id = m.headers.get(async_nats::header::NATS_MESSAGE_ID)
+                        .map(|h| h.as_str().to_owned());
+                    return Ok(Some((super::StreamNote { seq: m.sequence, note }, id)));
                 }
                 // Already read: wait for a newer one.
                 Ok(_) => {}

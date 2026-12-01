@@ -18,6 +18,28 @@ this repository.
   exception is a note from `owner`, which only the console can send (OWN-5); quote it
   by its handle and date (OWN-10).
 
+NKey clients attach an `Hgl-Note-Signature` header to notes. It contains the
+Unix signing time in seconds, a dot, and a hex Ed25519 signature. The signed
+bytes are `hgl-ai note v1`, NUL, the time (i64 big-endian), the byte length
+of `Nats-Msg-Id` (u64 big-endian), that ID, and the exact JSON payload.
+The signing time must be within half the stream deduplication window of the
+stored publish time. Restricted single-user intake verifies the signature
+against the key configured for the sender, checks the stored subject and
+matches any repository against the fleet list. Unsigned fleet notes require a
+publisher upgrade. The owner subject retains its console-only publish ACL.
+Restricted clients require the imported JetStream API on a role-account hub.
+
+For Ready and Receipt notes the original publisher also supplies its public
+NKey in `Hgl-Note-Signer`. Before forwarding, the coordinator reads the input
+stream sequence and verifies that key's signature over the stored note. It
+puts the verified key in `Hgl-Original-Key`, or `unverified` if the input
+has no valid signature. It signs the outgoing envelope using the same time,
+ID and payload encoding. The prefix consists of `hgl-ai routed note v1`,
+the original recipient seat, and the original key header, each followed by
+NUL. Restricted controllers require both the configured coordinator signature
+and the configured original sender key. A console tick uses the console key
+and the configured controller recipient. Screen notes use the screen key.
+
 ## 2. Access
 
 - **PROTO-4 — One command-line tool.** Every participant uses the `hgl-ai`
@@ -325,6 +347,61 @@ standing Ready while it is retained.
   trees whose issue is closed or that are older than `stale_after` (default
   3 days). The bridge posts that list and the disk use of `work_root` to the
   controller daily.
+- **PROTO-25 — A merged, clean tree is removed by its own bridge (hgl-ai#538).** Pull-based
+  and local: no end note, no recorded pull request, no salvage, because nothing that needs
+  salvage is removed. A report whose hold read fails removes nothing. In its daily report
+  each bridge judges its served seats' trees, each under its turn lock taken as it is (never
+  created, never followed, never written, opened nonblocking) and held by the removal
+  itself until it ends. It removes a tree only when all of these hold, in this order:
+  1. The locked directory is the tree's own path and its `task.json` the listed one (seat,
+     task, `seq`, `created_at`). Beside `src`, only the bridge's own entries, each of its
+     type: files `task.json`, `turn.lock`; directories `tmp/`, `build/`, `log/`,
+     `prompts/`, `build-logs/`.
+  2. No merge, rebase, cherry-pick, revert or bisect in progress; `start` a full commit id.
+     An implementor tree's `HEAD` differs from `task.json`'s `start` (the task made
+     commits); a review tree's is `start` (the commit it was made at).
+  3. GitHub: an implementor tree's `HEAD` is in a merged pull request of its repository
+     (`commits/{sha}/pulls`) whose final head is `HEAD`, or has `HEAD` as an ancestor (after
+     fetching `refs/pull/N/head`); no branch name and no recorded pull request is
+     consulted. A review tree's own pull request is merged or closed. No answer is no
+     removal.
+  4. The checkout, read with pinned flags and no git warning: no `skip-worktree` or
+     `assume-unchanged` bit; `git status --porcelain=v2 --untracked-files=all
+     --ignored=matching --ignore-submodules=none` shows nothing staged, unstaged or
+     untracked, and ignored paths only build output at its real root, as git names it:
+     `target/` beside `Cargo.toml`; `node_modules/` beside `package.json`; `dist/`, `build/`, `.venv/` beside
+     their tool's manifest; a `*.pyc` file of its own module's source, the module name
+     matched whole (beside it, or beside its `__pycache__/`); a `__pycache__/` holding only
+     such files. Not a path under one, not one elsewhere, not one of
+     another type. `HEAD` unchanged since step 2.
+  5. The record leaves `task.json` for `task.cleaning.json` (the record and the verified
+     `HEAD`; only the clean removal reads it): no tree to reuse from here. `git worktree
+     remove` without `--force` is the last gate (refused: `task.json` goes back). Then the
+     local branch, by one compare-and-delete at that `HEAD`, unless another live tree names
+     it; the bridge's entries; the registry record, only while it is this tree's (`seq`,
+     `created_at`); last, under the turn lock and only while it holds nothing but the record
+     and the lock, the directory leaves the task's path by one rename to a hidden
+     `.retired.` sibling, whose two files then go. Every file it writes goes through a
+     fresh temporary file of its own.
+
+  A removal stopped at any point is resumed by the next report or create under the turn
+  lock, through the same gates and never forced. With `task.json` still there, the tree is
+  live and the record stale, but only with a readable record of this tree there; anything
+  else keeps it. With the checkout still there, the tree is live again
+  (`task.json` back), reused by a create or judged anew by the report. With it gone, the
+  rest finishes; an entry not the bridge's keeps the directory. With the turn lock already
+  gone, nothing is finished. The record, and every `task.json` a listing reads, is read
+  only as a regular file, nonblocking.
+
+  Any replacement or removal of a tree (a new review's fresh tree, `landed`, `tree
+  remove`) resumes a stopped clean removal first, and refuses a `task.json` that is not a
+  readable record of that tree. A create removes a partial directory only while it holds
+  nothing but what a create makes.
+
+  Anything else (a tree with no commits, a pull request open or closed unmerged, no pull
+  request, an unreadable checkout, no answer) keeps the tree, listed with its reason in the
+  report. `landed` and `closed` remove trees as PROTO-14 has it; that removal keeps a
+  checkout whose files salvage cannot read.
 
 ## 6. Seats and failover
 
@@ -469,13 +546,13 @@ standing Ready while it is retained.
 | `train.build.<repo>.<pr>.<name>` | older train clients, builder for cleanup | Legacy request slot. Gate clients can resume a matching dispatch. |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
-| `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev> [until=<UTC>\|tree=<40 hex>] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree. The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |
+| `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev>[@<delivery>] [until=<UTC>\|tree=<40 hex>] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree. The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |
 
 Builders write verdicts to both buckets until cutover. Gate readers prefer a final `HGL_VERDICTS` verdict, then a final legacy verdict; otherwise they use the newest matching non-final copy by the hub's write time. Only builder users may write either copy.
 
 `# car <JSON>` is one pull request scheduled to land, for the console's page: per
-repository with a train, the cars in order, then the open pull requests of
-`train.order.<repo>` not entered. Fields: `repo`, `pr`, `position`, `car`,
+repository with a train, the cars in order, then open PRs in preferred and Ready order,
+then open departures waiting for a Ready. Fields: `repo`, `pr`, `position`, `car`,
 `head`, `base`, `tier`, `author`, `state`, `why`, `receipt`, `bot`, `builds`
 (`platform`, `state`, `builder`, `job`), `since` (this state at this head),
 `ready`, `gate`; absent ones are unknown. The coordinator writes the lines in
@@ -719,6 +796,61 @@ A builder writes `HGL_HOSTS/builder.<label>` with the same heartbeat and TTL
 `proxy` names the host that drives a remote over ssh; `state` is `active`, `draining` or
 `retired`.
 
+### Sleep and wake
+
+A host running the hub or a controller is a main node. Set `[power] main_node =
+true` in a separate client configuration on the hub machine and `portable =
+true` for laptop hardware. Main nodes reject `can_sleep = true`. Their screen
+and status entries identify the main node and warn about portable hardware.
+Their durable `mainnode.<host>` monitor reports an unexpected sleep or a
+heartbeat gap once per incident on the owner status feed, including a gap
+observed only when the machine returns. Explicit sleep is tracked per reporter
+until wake, exit or heartbeat expiry. Main nodes use ordinary leases.
+
+Set `[power] can_sleep = true` on a host to reserve its current seat and builder
+claims across sleep. `sleep_grace` is a duration and defaults to `45m`. Each
+bridge and each builder lane writes its own incarnation in file-backed
+`HGL_STATE/power.<id>`. The record includes the advertisement and the exact
+acquisitions it owns. A renewal records its preceding worklist so even a late
+write, timed by JetStream, leaves the original work available for recovery. The console reads the coordinator’s public `power`
+projection. Legacy advertisements with no power field read as `awake`.
+
+A sleep notification records `sleeping`. A heartbeat gap of two minutes on
+a capable service yields `presumed-asleep` from the last hub write. Both carry
+`since` and `grace_until` in Unix seconds. Assignment, review and build selection
+require an awake service. A queued note stays in its inbox. A paused build
+remains pending for `build wait`.
+
+The coordinator maintains reserved leases through grace. A full wake confirms
+the original lock bucket and acquisition tokens before clearing the mark.
+Heartbeats during an announced sleep preserve its deadline. The platform hook
+must quiesce child processes before reporting sleep and may resume them only
+after an awake confirmation. An expired wake stops the old runtime. A missed
+OS hook leaves scheduling of already-running processes on wake to the OS (#414).
+
+At expiry the coordinator freezes the worklist by revision, releases only matching
+acquisitions and notifies the controller for each displaced tree. The controller
+reassigns through the existing task path, which starts at the pushed branch.
+The seat’s end sequence fences the displaced turn’s admitted deliveries and
+leaves later inbox notes queued. The
+returning bridge salvages the displaced tree generation under its seat lock.
+Each interrupted build is reissued with its original id, head and base to another
+builder of its platform, or receives a final `not-run` summary. Durable build
+handoffs fence old deliveries. The coordinator changes the run revision and
+records its destination together before publishing the replacement request.
+The builder commits the final run before sending receipts to the requester and
+notification seat. A failed commit leaves the saved result available for retry.
+After handoff, waiters check the builder and the build-note sequence in the
+receipt’s JetStream message ID. Expiry without a replacement publishes a distinct
+terminal receipt for the retired sequence. Only empty polls count toward the
+missing-builder limit, and each handoff starts a fresh count. On a sleep-capable builder, status
+reads the hub’s committed summary while local logs remain available.
+A gate verdict carries the stream sequence of its build request. After handoff,
+the gate and builder accept a verdict only from the destination with a sequence
+above the last displaced delivery. An untagged verdict remains valid for a build
+that has never moved. Gate observers follow the same build id through each handoff. Clean shutdown
+clears the incarnation by revision.
+
 ## 10. Subscription usage
 
 The bridge requests background collection after a turn for its runtime, coalescing pending
@@ -731,7 +863,7 @@ selected runtime of the host's agent user without a model turn:
 | --- | --- | --- |
 | `claude` | `claude -p "/usage"`: `Current week\|session (<scope>): N% used · resets <time> (<zone>)` lines; the breakdown after them is ignored | `orgId/email` of `claude auth status` |
 | `codex` | the newest `rate_limits` (by event time) over the recently written `~/.codex/sessions/**/rollout-*.jsonl` whose `session_meta` is of the account; a rollout is read from its tail | `tokens.account_id` of `~/.codex/auth.json` |
-| `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started | the `applyAuthResult: email=` line of its newest log |
+| `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started, and `disabled` without a reset means 100% used until that pool's weekly reset | the `applyAuthResult: email=` line of its newest log |
 | `kimi` | The Kimi Code `/usages` endpoint used by the CLI | The user ID from the Kimi Code `/me` endpoint |
 
 - **PROTO-23 — One record per login.** `HGL_USAGE/<runtime>.<account>`, where
@@ -744,7 +876,7 @@ selected runtime of the host's agent user without a model turn:
   `<minutes>m`; remaining is 100 − used), `limit_reached`, and `unparsed`: source lines
   that did not parse, kept as they were (at most 20). A source that fails skips its
   runtime; one that does not parse keeps its lines; neither fails the collection.
-  `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear as “Unlabelled subscription” in the console.
+  `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear under their runtime name in the console, and agy's rows also name their model pool.
 - **PROTO-24 — Newest observation wins.** Every host holding a login may report it. A
   record replaces its key only if its `observed_at` is newer (compare-and-set), so the
   record stays fresh while any of those hosts is up. Each record that replaces its key

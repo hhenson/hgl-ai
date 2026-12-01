@@ -33,8 +33,8 @@ impl<B: BusApi> Bridge<B> {
             sync,
             stopped,
             inbox,
-            self.opts.fetch_max,
-            self.opts.fetch_wait,
+            (self.opts.fetch_max, self.opts.fetch_wait),
+            self.power_awake.subscribe(),
         )
         .await;
     }
@@ -66,6 +66,10 @@ impl<B: BusApi> Bridge<B> {
                 ds.push(d);
                 return;
             }
+        }
+        if !*self.power_awake.borrow() {
+            st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+            return;
         }
         tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, from = %d.note().sender, "note");
         if (d.note().kind == Kind::Landed || d.note().branch.is_some() || d.note().pr.is_some())

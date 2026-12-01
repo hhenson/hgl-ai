@@ -17,6 +17,18 @@ use crate::users::Role;
 pub trait Hub {
     /// Connect with the host configuration (client install).
     fn check(&self, cfg: &Config) -> impl Future<Output = Result<(), BusError>>;
+    /// Authenticate an explicitly supplied role, independently of the installer environment.
+    fn check_credential(
+        &self,
+        cfg: &Config,
+        credential: hgl_ai_bus::Credential,
+    ) -> impl Future<Output = Result<(), BusError>> {
+        async {
+            Bus::connect_configured(cfg, Some(credential))
+                .await
+                .map(drop)
+        }
+    }
     /// Connect and create the stream and buckets (server install).
     fn provision(&self, cfg: &Config) -> impl Future<Output = Result<(), BusError>>;
     /// Doctor: `Err` when unreachable, else the streams and buckets that are missing, of
@@ -41,6 +53,14 @@ pub trait Hub {
     /// and by the reply route, then read it back: a breach detector, never proof of
     /// isolation. `Ok(None)`: the admin, who may write anything, is not tried.
     fn boundary(&self, cfg: &Config) -> impl Future<Output = Result<Option<Boundary>, String>>;
+    /// Probe with an already validated stack credential, ignoring ambient overrides.
+    fn boundary_credential(
+        &self,
+        cfg: &Config,
+        credential: hgl_ai_bus::Credential,
+    ) -> impl Future<Output = Result<Option<Boundary>, String>> {
+        async { probe_boundary(connect_as(cfg, Some(credential)).await?).await }
+    }
     /// Doctor, on the hub's host (`hub clients`): the live hosts' records.
     fn hosts(&self, cfg: &Config) -> impl Future<Output = Result<Vec<HostRecord>, String>>;
     /// Doctor (`hub version`): the version the hub's server reports.
@@ -197,9 +217,13 @@ enum Who {
 /// [`HUB_API_PREFIX`] when the hub answers there, else `$JS.API`. A user in one account
 /// is refused the probe; the refusal, not the timeout, ends the wait.
 async fn connect(cfg: &Config) -> Result<Plain, String> {
-    use async_nats::jetstream;
     let path = cfg.token_file().map_err(|e| e.to_string())?;
     let cred = hgl_ai_bus::read_credential(&path).map_err(|e| e.to_string())?;
+    connect_as(cfg, cred).await
+}
+
+async fn connect_as(cfg: &Config, cred: Option<hgl_ai_bus::Credential>) -> Result<Plain, String> {
+    use async_nats::jetstream;
     // A hub user may subscribe to its own inbox prefix only (hgl-ai#111).
     let inbox = cred.as_ref().and_then(hgl_ai_bus::Credential::inbox_prefix);
     let who = match &cred {
@@ -391,6 +415,79 @@ fn breach(
 /// The real hub, through `hgl-ai-bus`.
 pub struct BusHub;
 
+/// Three writes at keys of this run's own, `doctor.<random>.<route>`, which no role may
+/// make, then read back in up to five rounds, stopping once both routes are seen:
+/// - directly, on `$KV.HGL_CANARY.<k>` and on its name under the hub API prefix;
+/// - by the reply route: a lookup every role may make, `STREAM.MSG.GET` of a key that
+///   is not there, with the key as its reply subject, which one account lets JetStream
+///   answer onto (hgl-ai#141). The answer, "no message found", carries no hub metadata.
+async fn probe_boundary(c: Plain) -> Result<Option<Boundary>, String> {
+    match c.who {
+        Who::Role(Role::Admin) => return Ok(None),
+        // A bare admin seed would write as the admin may: a false breach. In a role
+        // account it is no admin, who lives in `HUB`.
+        Who::Unknown if !c.accounts => {
+            return Err(
+                "the credential names no role (a bare seed), and in one account \
+                        it may be the admin's"
+                    .into(),
+            );
+        }
+        _ => {}
+    }
+    let tag = crate::token::generate().map_err(|e| e.to_string())?[..24].to_string();
+    let local = |k: &str, under: bool| {
+        let s = format!("$KV.{KV_CANARY}.{k}");
+        if under {
+            format!("{HUB_API_PREFIX}.{s}")
+        } else {
+            s
+        }
+    };
+    let api = if c.accounts {
+        HUB_API_PREFIX
+    } else {
+        "$JS.API"
+    };
+    let mut tries: Vec<(&'static str, String, Result<(), String>)> = Vec::new();
+    for under in [false, true] {
+        let k = format!("doctor.{tag}.direct{}", if under { "-api" } else { "" });
+        let sent = c
+            .client
+            .publish(local(&k, under), "hgl-ai doctor".into())
+            .await
+            .map_err(|e| e.to_string());
+        tries.push((DIRECT_ROUTE, k, sent));
+    }
+    let k = format!("doctor.{tag}.reply");
+    let body = format!(r#"{{"last_by_subj":"$KV.{KV_CANARY}.doctor.{tag}.none"}}"#);
+    let sent = c
+        .client
+        .publish_with_reply(
+            format!("{api}.STREAM.MSG.GET.KV_{KV_CANARY}"),
+            local(&k, false),
+            body.into(),
+        )
+        .await
+        .map_err(|e| e.to_string());
+    tries.push((REPLY_ROUTE, k, sent));
+    let _ = c.client.flush().await;
+
+    let canary =
+        c.js.get_key_value(KV_CANARY)
+            .await
+            .map_err(|e| format!("no bucket {KV_CANARY}: {e}"));
+    let read = async |key: &str| {
+        let store = canary.as_ref().map_err(Clone::clone)?;
+        store
+            .entry(key)
+            .await
+            .map(|e| e.is_some())
+            .map_err(|e| format!("reading {KV_CANARY}: {e}"))
+    };
+    read_boundary(c.accounts, &tries, read).await.map(Some)
+}
+
 impl Hub for BusHub {
     async fn check(&self, cfg: &Config) -> Result<(), BusError> {
         Bus::connect(cfg).await.map(drop)
@@ -533,78 +630,8 @@ impl Hub for BusHub {
         lasting_consumers(&jetstream_of(cfg).await?).await
     }
 
-    /// Three writes at keys of this run's own, `doctor.<random>.<route>`, which no role may
-    /// make, then read back in up to five rounds, stopping once both routes are seen:
-    /// - directly, on `$KV.HGL_CANARY.<k>` and on its name under the hub API prefix;
-    /// - by the reply route: a lookup every role may make, `STREAM.MSG.GET` of a key that
-    ///   is not there, with the key as its reply subject, which one account lets JetStream
-    ///   answer onto (hgl-ai#141). The answer, "no message found", carries no hub metadata.
     async fn boundary(&self, cfg: &Config) -> Result<Option<Boundary>, String> {
-        let c = connect(cfg).await?;
-        match c.who {
-            Who::Role(Role::Admin) => return Ok(None),
-            // A bare admin seed would write as the admin may: a false breach. In a role
-            // account it is no admin, who lives in `HUB`.
-            Who::Unknown if !c.accounts => {
-                return Err(
-                    "the credential names no role (a bare seed), and in one account \
-                            it may be the admin's"
-                        .into(),
-                );
-            }
-            _ => {}
-        }
-        let tag = crate::token::generate().map_err(|e| e.to_string())?[..24].to_string();
-        let local = |k: &str, under: bool| {
-            let s = format!("$KV.{KV_CANARY}.{k}");
-            if under {
-                format!("{HUB_API_PREFIX}.{s}")
-            } else {
-                s
-            }
-        };
-        let api = if c.accounts {
-            HUB_API_PREFIX
-        } else {
-            "$JS.API"
-        };
-        let mut tries: Vec<(&'static str, String, Result<(), String>)> = Vec::new();
-        for under in [false, true] {
-            let k = format!("doctor.{tag}.direct{}", if under { "-api" } else { "" });
-            let sent = c
-                .client
-                .publish(local(&k, under), "hgl-ai doctor".into())
-                .await
-                .map_err(|e| e.to_string());
-            tries.push((DIRECT_ROUTE, k, sent));
-        }
-        let k = format!("doctor.{tag}.reply");
-        let body = format!(r#"{{"last_by_subj":"$KV.{KV_CANARY}.doctor.{tag}.none"}}"#);
-        let sent = c
-            .client
-            .publish_with_reply(
-                format!("{api}.STREAM.MSG.GET.KV_{KV_CANARY}"),
-                local(&k, false),
-                body.into(),
-            )
-            .await
-            .map_err(|e| e.to_string());
-        tries.push((REPLY_ROUTE, k, sent));
-        let _ = c.client.flush().await;
-
-        let canary =
-            c.js.get_key_value(KV_CANARY)
-                .await
-                .map_err(|e| format!("no bucket {KV_CANARY}: {e}"));
-        let read = async |key: &str| {
-            let store = canary.as_ref().map_err(Clone::clone)?;
-            store
-                .entry(key)
-                .await
-                .map(|e| e.is_some())
-                .map_err(|e| format!("reading {KV_CANARY}: {e}"))
-        };
-        read_boundary(c.accounts, &tries, read).await.map(Some)
+        probe_boundary(connect(cfg).await?).await
     }
 
     async fn hosts(&self, cfg: &Config) -> Result<Vec<HostRecord>, String> {
@@ -683,6 +710,13 @@ pub(crate) mod fake {
         async fn check(&self, cfg: &Config) -> Result<(), BusError> {
             self.answer("check", cfg)
         }
+        async fn check_credential(
+            &self,
+            cfg: &Config,
+            _credential: hgl_ai_bus::Credential,
+        ) -> Result<(), BusError> {
+            self.answer("credential", cfg)
+        }
         /// Not in `calls`: the other checks' order is what those record.
         async fn server_version(&self, cfg: &Config) -> Result<String, String> {
             if self.reachable {
@@ -720,6 +754,13 @@ pub(crate) mod fake {
             self.answer("durables", cfg)
                 .map(|()| self.durables.clone())
                 .map_err(|e| e.to_string())
+        }
+        async fn boundary_credential(
+            &self,
+            cfg: &Config,
+            _: hgl_ai_bus::Credential,
+        ) -> Result<Option<Boundary>, String> {
+            self.boundary(cfg).await
         }
         async fn boundary(&self, cfg: &Config) -> Result<Option<Boundary>, String> {
             self.answer("boundary", cfg).map_err(|e| e.to_string())?;
