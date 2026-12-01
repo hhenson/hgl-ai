@@ -105,12 +105,14 @@ static READY_FAMILY_LAST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:(?:model|author)\s*:\s*)?(\S+)\s+family$").unwrap());
 /// A lone family beside its model: `(w4, claude, claude-opus-5-5)`, `Model: kimi / kimi-code/..`.
 static READY_FAMILY_ALONE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:(?:model|author)\s*:\s*|model\s+)?([a-z][a-z0-9-]*)$").unwrap()
+    Regex::new(r"(?i)^(?:(?:model|author)\s*:\s*|model\s+)?([`*]*[a-z][a-z0-9-]*[`*]*)$").unwrap()
 });
 /// A family and its model in one field: `claude claude-sonnet-5-5`, `gpt/gpt-6.1-terra`.
 static READY_FAMILY_PAIR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:(?:model|author)\s*:\s*|model\s+)?([a-z][a-z0-9-]*)(?:\s+|/)(\S+)$")
-        .unwrap()
+    Regex::new(
+        r"(?i)^(?:(?:model|author)\s*:\s*|model\s+)?([`*]*[a-z][a-z0-9-]*[`*]*)(?:\s+|/)(\S+)$",
+    )
+    .unwrap()
 });
 static READY_MODEL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:(?:model|author)\s*:\s*|model\s+)?(\S+)$").unwrap());
@@ -125,10 +127,27 @@ pub(crate) enum ReadyFamily {
     Invalid,
 }
 
+/// `text` without matched Markdown emphasis (`**x**`, `*x*`) and then one matched code span
+/// (`` `x` ``) around it. A code span's contents are literal, so nothing inside is removed.
+fn unwrapped(mut text: &str) -> &str {
+    while let Some(inner) = ["**", "*"].iter().find_map(|w| {
+        text.strip_prefix(w)
+            .and_then(|t| t.strip_suffix(w))
+            .filter(|t| !t.is_empty())
+    }) {
+        text = inner;
+    }
+    text.strip_prefix('`')
+        .and_then(|t| t.strip_suffix('`'))
+        .filter(|t| !t.is_empty())
+        .unwrap_or(text)
+}
+
 /// Whether `field` (an optional `Model:` label, then one word) names a model of `family`.
 fn names_model_of(field: &str, family: &str) -> bool {
     READY_MODEL.captures(field).is_some_and(|m| {
-        m[1].get(..family.len() + 1)
+        unwrapped(&m[1])
+            .get(..family.len() + 1)
             .is_some_and(|p| p.eq_ignore_ascii_case(&format!("{family}-")))
     })
 }
@@ -140,8 +159,7 @@ fn names_model_of(field: &str, family: &str) -> bool {
 /// (`<family>-...`) is a field of the same line or the same field. A model alone declares
 /// nothing.
 pub(crate) fn ready_family(body: &str) -> ReadyFamily {
-    let text = body.replace(['`', '*'], "");
-    let lines: Vec<Vec<&str>> = text
+    let lines: Vec<Vec<&str>> = body
         .lines()
         .enumerate()
         .map(|(i, line)| {
@@ -152,7 +170,10 @@ pub(crate) fn ready_family(body: &str) -> ReadyFamily {
             } else {
                 line
             };
-            READY_FIELD_SPLIT.split(line).map(str::trim).collect()
+            READY_FIELD_SPLIT
+                .split(line)
+                .map(|f| unwrapped(f.trim()))
+                .collect()
         })
         .collect();
     // Every explicit field is checked: one invalid value rejects the comment in either order.
@@ -164,7 +185,7 @@ pub(crate) fn ready_family(body: &str) -> ReadyFamily {
                 .captures(f)
                 .or_else(|| READY_FAMILY_LAST.captures(f))
         })
-        .map(|m| m[1].to_ascii_lowercase().parse().ok())
+        .map(|m| unwrapped(&m[1]).to_ascii_lowercase().parse().ok())
         .collect();
     if let Some(first) = explicit.first() {
         return match first {
@@ -178,17 +199,19 @@ pub(crate) fn ready_family(body: &str) -> ReadyFamily {
                 && line
                     .iter()
                     .enumerate()
-                    .any(|(j, other)| j != i && names_model_of(other, &m[1]))
+                    .any(|(j, other)| j != i && names_model_of(other, unwrapped(&m[1])))
             {
                 m.get(1)
             } else if let Some(m) = READY_FAMILY_PAIR.captures(field)
-                && names_model_of(&m[2], &m[1])
+                && names_model_of(&m[2], unwrapped(&m[1]))
             {
                 m.get(1)
             } else {
                 None
             };
-            if let Some(Ok(family)) = name.map(|n| n.as_str().to_ascii_lowercase().parse()) {
+            if let Some(Ok(family)) =
+                name.map(|n| unwrapped(n.as_str()).to_ascii_lowercase().parse())
+            {
                 return ReadyFamily::Declared(family);
             }
         }
@@ -1162,9 +1185,25 @@ mod tests {
             "[claude] Ready: alpha#7 at 11111111. Family: x_y.\nModel: claude family, claude-opus-5-5.",
             "[claude] Ready: alpha#7 at 11111111\nModel: claude family, claude-opus-5-5.\nFamily: bad_name.",
             "[claude] Ready: alpha#7 at 11111111 (w8, claude family, claude-opus-5-5). Author w8, family x_y.",
+            "[codex] Ready: alpha#7 at 11111111\nFamily: `gp*t`, model gpt-6.2-sol.",
+            "[codex] Ready: alpha#7 at 11111111\nFamily: `**gpt**`, model gpt-6.2-sol.",
+            "[codex] Ready: alpha#7 at 11111111\nFamily: g`p`t, model gpt-6.2-sol.",
         ] {
             assert_eq!(ready_family(body), ReadyFamily::Invalid, "{body}");
         }
+        for value in ["gpt", "`gpt`", "**gpt**", "*gpt*", "**`gpt`**"] {
+            let body =
+                format!("[codex] Ready: alpha#7 at 11111111\nFamily: {value}, model gpt-6.2-sol.");
+            assert_eq!(ready_family(&body), declared(Family::Gpt), "{body}");
+        }
+        assert_eq!(
+            ready_family("[codex] Ready: alpha#7 at 11111111\n**Family: gpt**, `gpt-6.2-sol`."),
+            declared(Family::Gpt)
+        );
+        assert_eq!(
+            ready_family("[claude] Ready: alpha#7 at 11111111 (w4, `claude`, `claude-opus-5-5`)"),
+            declared(Family::Claude)
+        );
         let longest = "a".repeat(23);
         assert_eq!(
             ready_family(&format!("Family {longest}, model x")),
