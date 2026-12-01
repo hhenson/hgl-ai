@@ -341,6 +341,61 @@ standing Ready while it is retained.
   trees whose issue is closed or that are older than `stale_after` (default
   3 days). The bridge posts that list and the disk use of `work_root` to the
   controller daily.
+- **PROTO-25 — A merged, clean tree is removed by its own bridge (hgl-ai#538).** Pull-based
+  and local: no end note, no recorded pull request, no salvage, because nothing that needs
+  salvage is removed. A report whose hold read fails removes nothing. In its daily report
+  each bridge judges its served seats' trees, each under its turn lock taken as it is (never
+  created, never followed, never written, opened nonblocking) and held by the removal
+  itself until it ends. It removes a tree only when all of these hold, in this order:
+  1. The locked directory is the tree's own path and its `task.json` the listed one (seat,
+     task, `seq`, `created_at`). Beside `src`, only the bridge's own entries, each of its
+     type: files `task.json`, `turn.lock`; directories `tmp/`, `build/`, `log/`,
+     `prompts/`, `build-logs/`.
+  2. No merge, rebase, cherry-pick, revert or bisect in progress; `start` a full commit id.
+     An implementor tree's `HEAD` differs from `task.json`'s `start` (the task made
+     commits); a review tree's is `start` (the commit it was made at).
+  3. GitHub: an implementor tree's `HEAD` is in a merged pull request of its repository
+     (`commits/{sha}/pulls`) whose final head is `HEAD`, or has `HEAD` as an ancestor (after
+     fetching `refs/pull/N/head`); no branch name and no recorded pull request is
+     consulted. A review tree's own pull request is merged or closed. No answer is no
+     removal.
+  4. The checkout, read with pinned flags and no git warning: no `skip-worktree` or
+     `assume-unchanged` bit; `git status --porcelain=v2 --untracked-files=all
+     --ignored=matching --ignore-submodules=none` shows nothing staged, unstaged or
+     untracked, and ignored paths only build output at its real root, as git names it:
+     `target/` beside `Cargo.toml`; `node_modules/` beside `package.json`; `dist/`, `build/`, `.venv/` beside
+     their tool's manifest; a `*.pyc` file of its own module's source, the module name
+     matched whole (beside it, or beside its `__pycache__/`); a `__pycache__/` holding only
+     such files. Not a path under one, not one elsewhere, not one of
+     another type. `HEAD` unchanged since step 2.
+  5. The record leaves `task.json` for `task.cleaning.json` (the record and the verified
+     `HEAD`; only the clean removal reads it): no tree to reuse from here. `git worktree
+     remove` without `--force` is the last gate (refused: `task.json` goes back). Then the
+     local branch, by one compare-and-delete at that `HEAD`, unless another live tree names
+     it; the bridge's entries; the registry record, only while it is this tree's (`seq`,
+     `created_at`); last, under the turn lock and only while it holds nothing but the record
+     and the lock, the directory leaves the task's path by one rename to a hidden
+     `.retired.` sibling, whose two files then go. Every file it writes goes through a
+     fresh temporary file of its own.
+
+  A removal stopped at any point is resumed by the next report or create under the turn
+  lock, through the same gates and never forced. With `task.json` still there, the tree is
+  live and the record stale, but only with a readable record of this tree there; anything
+  else keeps it. With the checkout still there, the tree is live again
+  (`task.json` back), reused by a create or judged anew by the report. With it gone, the
+  rest finishes; an entry not the bridge's keeps the directory. With the turn lock already
+  gone, nothing is finished. The record, and every `task.json` a listing reads, is read
+  only as a regular file, nonblocking.
+
+  Any replacement or removal of a tree (a new review's fresh tree, `landed`, `tree
+  remove`) resumes a stopped clean removal first, and refuses a `task.json` that is not a
+  readable record of that tree. A create removes a partial directory only while it holds
+  nothing but what a create makes.
+
+  Anything else (a tree with no commits, a pull request open or closed unmerged, no pull
+  request, an unreadable checkout, no answer) keeps the tree, listed with its reason in the
+  report. `landed` and `closed` remove trees as PROTO-14 has it; that removal keeps a
+  checkout whose files salvage cannot read.
 
 ## 6. Seats and failover
 
