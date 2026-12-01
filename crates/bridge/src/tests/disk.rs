@@ -246,48 +246,91 @@ async fn low_disk_alerts_the_controller_at_each_threshold() {
     eventually("again", || alerts("critical").len() == 3).await;
 }
 
-/// hgl-ai#538: the daily report lists cargo target directories over the budget, and with
-/// `reclaim = "on"` removes the quiet ones.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_daily_report_reclaims_target_directories() {
-    let mut h = harness();
-    h.cfg.limits.target_budget_gb = 0;
-    let target = h.work().join("calibration/target");
-    std::fs::create_dir_all(&target).unwrap();
-    std::fs::write(target.join("CACHEDIR.TAG"), "Signature").unwrap();
-    std::fs::write(target.join("blob"), vec![0u8; 5000]).unwrap();
-    let old = std::time::SystemTime::now() - Duration::from_secs(3 * 86_400);
-    std::fs::File::open(&target)
-        .unwrap()
-        .set_modified(old)
-        .unwrap();
-    for f in ["CACHEDIR.TAG", "blob"] {
-        std::fs::File::options()
-            .write(true)
-            .open(target.join(f))
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
+/// Every entry under `p`, and `p`, last modified `age` ago (symlinks not followed).
+fn age_tree(p: &std::path::Path, age: Duration) {
+    let t = std::time::SystemTime::now() - age;
+    let mut stack = vec![p.to_path_buf()];
+    let mut all = vec![p.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let m = std::fs::symlink_metadata(e.path()).unwrap();
+            if m.is_symlink() {
+                continue;
+            }
+            if m.is_dir() {
+                stack.push(e.path());
+            }
+            all.push(e.path());
+        }
     }
+    for e in all.iter().rev() {
+        let f = if e.is_dir() {
+            std::fs::File::open(e)
+        } else {
+            std::fs::File::options().write(true).open(e)
+        };
+        if let Ok(f) = f {
+            let _ = f.set_modified(t);
+        }
+    }
+}
+
+/// hgl-ai#538, review 6122762587: the daily report lists a quiet task tree's build
+/// directory over the budget, and with `reclaim = "on"` removes it; never its checkout,
+/// and never a tagged directory outside a tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_daily_report_reclaims_quiet_build_directories() {
+    let mut h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 1, "[claude] Assign: demo#1 One"),
+    );
+    eventually("the tree made", || h.bus.events(a) == [Ev::Ack]).await;
+    stop(tx, j).await;
+    let tree = h.work().join("w1/demo-1");
+    std::fs::create_dir_all(tree.join("build/target")).unwrap();
+    std::fs::write(tree.join("build/target/blob"), vec![0u8; 5000]).unwrap();
+    std::fs::write(tree.join("src/edited.rs"), "local work").unwrap();
+    std::fs::write(tree.join("src/CACHEDIR.TAG"), "Signature").unwrap();
+    let loose = h.work().join("calibration/target");
+    std::fs::create_dir_all(&loose).unwrap();
+    std::fs::write(loose.join("CACHEDIR.TAG"), "Signature").unwrap();
+    std::fs::write(loose.join("blob"), vec![0u8; 5000]).unwrap();
+    for p in [&tree, &loose] {
+        age_tree(p, Duration::from_secs(3 * 86_400));
+    }
+    h.cfg.limits.target_budget_gb = 0;
     h.bridge(&h.cfg, h.bus.clone()).report(None).await;
     let r = h
         .bus
-        .sent_containing("Target directories over 0 GB (reclaim dry-run):");
+        .sent_containing("Build directories over 0 GB (reclaim dry-run):");
     assert_eq!(r.len(), 1);
     assert!(
         r[0].body
-            .contains("- calibration/target 5 kB would be removed (dry run)"),
+            .contains("- w1/demo-1/build 5 kB would be removed (dry run)"),
         "{}",
         r[0].body
     );
-    assert!(target.exists());
+    assert!(
+        !r[0].body.contains("calibration") && !r[0].body.contains("/src"),
+        "{}",
+        r[0].body
+    );
+    assert!(tree.join("build").exists());
     h.cfg.limits.reclaim = hgl_ai_config::Reclaim::On;
     h.bridge(&h.cfg, h.bus.clone()).report(None).await;
     let r = h.bus.sent_containing("(reclaim on):");
     assert!(
-        r[0].body.contains("- calibration/target 5 kB removed"),
+        r[0].body.contains("- w1/demo-1/build 5 kB removed"),
         "{}",
         r[0].body
     );
-    assert!(!target.exists());
+    assert!(!tree.join("build").exists());
+    assert_eq!(
+        std::fs::read_to_string(tree.join("src/edited.rs")).unwrap(),
+        "local work"
+    );
+    assert!(loose.join("blob").exists());
 }

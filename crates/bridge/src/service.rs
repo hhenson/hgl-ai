@@ -358,15 +358,23 @@ impl<B: BusApi> Bridge<B> {
             self.cfg.limits.target_budget_gb.saturating_mul(GB),
             self.cfg.limits.reclaim,
         );
+        // The task trees listed, each judged under its own turn lock.
+        let tasks: Vec<_> = list.iter().map(|t| t.dir.clone()).collect();
         let over = tokio::task::spawn_blocking(move || {
-            crate::reclaim::reclaim_targets(&root, budget, mode, std::time::SystemTime::now())
+            crate::reclaim::reclaim_builds(
+                &root,
+                &tasks,
+                budget,
+                mode,
+                std::time::SystemTime::now(),
+            )
         })
         .await
         .unwrap_or_default();
         if !over.is_empty() {
             let _ = writeln!(
                 body,
-                "Target directories over {} GB (reclaim {}):",
+                "Build directories over {} GB (reclaim {}):",
                 self.cfg.limits.target_budget_gb,
                 match mode {
                     hgl_ai_config::Reclaim::On => "on",
