@@ -340,13 +340,19 @@ alert is sent once per standing Ready while it is retained.
      their tool's manifest; `__pycache__/` beside a `.py` file; a `*.pyc` file beside its
      `.py` or in such a `__pycache__/`. Not a path under one, not one elsewhere, not one of
      another type. `HEAD` unchanged since step 2.
-  5. The record leaves `task.json` for `task.removing.json`, naming no branch: no tree to
-     reuse from here, and a removal finished by anyone deletes no branch. `git worktree
-     remove` without `--force` is the last gate (refused: the record goes back). Then the
-     local branch, by one compare-and-delete at `HEAD`, unless another live tree names it;
-     the bridge's entries; the registry record, only while it is this tree's (`seq`,
-     `created_at`); last the directory. A removal stopped at any point is finished by the
-     next report (its checkout through the same gate) or the next create.
+  5. The record leaves `task.json` for `task.cleaning.json` (the record and the verified
+     `HEAD`; only the clean removal reads it): no tree to reuse from here. `git worktree
+     remove` without `--force` is the last gate (refused: `task.json` goes back). Then the
+     local branch, by one compare-and-delete at that `HEAD`, unless another live tree names
+     it; the bridge's entries; the registry record, only while it is this tree's (`seq`,
+     `created_at`); last the directory, only while it holds nothing else.
+
+  A removal stopped at any point is resumed by the next report or create under the turn
+  lock, through the same gates and never forced. With `task.json` still there, the tree is
+  live and the record stale. With the checkout still there, the tree is live again
+  (`task.json` back), reused by a create or judged anew by the report. With it gone, the
+  rest finishes; an entry not the bridge's keeps the directory. The record is read only as
+  a regular file naming its own directory.
 
   Anything else (a tree with no commits, a pull request open or closed unmerged, no pull
   request, an unreadable checkout, no answer) keeps the tree, listed with its reason in the

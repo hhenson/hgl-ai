@@ -411,6 +411,12 @@ impl Trees {
             }
             _ => None,
         };
+        // A clean removal that stopped here (hgl-ai#538) resumes through its own gates first:
+        // live again, or finished, or the create is refused with nothing removed.
+        if std::fs::symlink_metadata(&dir).is_ok() {
+            let at = self.layout.confine_existing(&dir)?;
+            self.resume_for_create(&at)?;
+        }
         if dir.join(TASK_FILE).is_file() {
             if review {
                 return Err(TreeError::Exists(dir));
@@ -1810,11 +1816,6 @@ fn held_open_or_age(probe: std::io::Result<bool>, age: Option<std::time::Duratio
 
 pub fn read_task(dir: &Path) -> Result<TaskFile> {
     read_task_file(&dir.join(TASK_FILE))
-}
-
-/// The record of a tree whose removal began ([`REMOVING_FILE`]).
-pub fn read_removing(dir: &Path) -> Result<TaskFile> {
-    read_task_file(&dir.join(REMOVING_FILE))
 }
 
 fn read_task_file(p: &Path) -> Result<TaskFile> {

@@ -297,56 +297,50 @@ impl<B: BusApi> Bridge<B> {
 
     /// The clean-only removal (hgl-ai#538, PROTO-25): each listed tree of a seat this bridge
     /// serves, judged and removed under its turn lock, taken as it is
-    /// ([`FileLock::existing_turn`]) and held by the blocking job itself until the tree is
-    /// gone; [`hgl_ai_tree::Trees::remove_if_clean`] decides. A removed tree is deregistered
-    /// only while the registry holds its record, then finished
-    /// ([`hgl_ai_tree::Trees::finish_removal`]); one whose removal stopped part way (its
-    /// record left `task.json`) is deregistered and finished the same way. A kept one is
-    /// listed with the reason.
+    /// ([`FileLock::existing_turn`]) and held by the blocking jobs themselves until the
+    /// directory is gone; [`hgl_ai_tree::Trees::remove_if_clean`] decides. A directory whose
+    /// clean removal stopped (its record in place of `task.json`) is resumed through the same
+    /// gates ([`hgl_ai_tree::Trees::resume_clean`]). Only once the checkout is gone is the
+    /// tree deregistered, and only while the registry holds its record; then the directory
+    /// goes ([`hgl_ai_tree::Trees::finish_removal`]). Any lock or read failure keeps it.
     pub(crate) async fn remove_clean(&self, list: &[hgl_ai_tree::LocalTree], body: &mut String) {
         let served: Vec<Seat> = lock(&self.served).keys().cloned().collect();
         let (mut removed, mut kept) = (Vec::new(), Vec::new());
         for t in list.iter().filter(|t| served.contains(&t.record.seat)) {
             let key = t.record.key();
             let stopped = t.file.is_none();
-            let listed = match &t.file {
-                Some(f) => f.clone(),
-                None => match hgl_ai_tree::read_removing(&t.dir) {
-                    Ok(f) => f,
-                    Err(_) => continue,
-                },
-            };
+            if stopped
+                && std::fs::symlink_metadata(t.dir.join(hgl_ai_tree::clean::CLEANING_FILE)).is_err()
+            {
+                continue;
+            }
             let guard = match FileLock::existing_turn(&t.dir.join(crate::lock::TURN_LOCK)) {
-                Ok(Some(g)) => Some(g),
+                Ok(Some(g)) => g,
                 Ok(None) => continue,
-                // A stopped removal may have no turn lock left; no turn runs without a tree.
-                Err(_) if stopped => None,
                 Err(e) => {
                     kept.push(format!("- {key}: turn lock: {e}"));
                     continue;
                 }
             };
-            let (trees, pr, dir, l) = (
+            let (trees, pr, dir, listed) = (
                 self.trees.clone(),
                 self.deps.pr.clone(),
                 t.dir.clone(),
-                listed.clone(),
+                t.file.clone(),
             );
             // The guard moves into the job: a cancelled report cannot release it while the
             // removal runs.
             let res = tokio::task::spawn_blocking(move || {
-                let r = if stopped {
-                    Ok(None)
-                } else {
-                    trees.remove_if_clean(&dir, &l, pr.as_ref()).map(Some)
+                let r = match &listed {
+                    Some(l) => trees.remove_if_clean(&dir, l, pr.as_ref()),
+                    None => trees.resume_clean(&dir, pr.as_ref()),
                 };
                 (guard, r)
             })
             .await;
-            let (guard, freed) = match res {
-                Ok((g, Ok(None))) => (g, None),
-                Ok((g, Ok(Some(Clean::Removed(rm))))) => (g, Some(rm.freed_bytes)),
-                Ok((_, Ok(Some(Clean::Kept(why))))) => {
+            let (guard, rm, record) = match res {
+                Ok((g, Ok(Clean::Removed(rm, record)))) => (g, rm, record),
+                Ok((_, Ok(Clean::Kept(why)))) => {
                     kept.push(format!("- {key}: {why}"));
                     continue;
                 }
@@ -359,10 +353,15 @@ impl<B: BusApi> Bridge<B> {
                     continue;
                 }
             };
+            // The record removed is this directory's own (its key the listed one).
+            let rec = self.trees.record(&t.dir, &record, 0);
+            if rec.key() != key {
+                kept.push(format!("- {key}: removed; its record names {}", rec.key()));
+                continue;
+            }
             // Deregistered only while the registry holds this tree's record: a tree made
             // anew at the key keeps its own. A failure leaves the record and the directory
             // for the next pass.
-            let rec = self.trees.record(&t.dir, &listed, 0);
             let _reg = self.registry_lock(&key).await;
             let _file_lock =
                 match crate::lock::FileLock::registry(self.trees.layout().root(), &key).await {
@@ -376,22 +375,16 @@ impl<B: BusApi> Bridge<B> {
                 kept.push(format!("- {key}: removed; still registered: {e}"));
                 continue;
             }
-            let trees = self.trees.clone();
+            let (trees, dir) = (self.trees.clone(), t.dir.clone());
             let res = tokio::task::spawn_blocking(move || {
-                let r = trees.finish_removal(&listed);
+                let r = trees.finish_removal(&dir, &record);
                 drop(guard);
                 r
             })
             .await;
             match res {
-                Ok(Ok(Some(rm))) => removed.push(format!(
-                    "- {key} ({})",
-                    human_bytes(freed.unwrap_or(rm.freed_bytes))
-                )),
-                Ok(Ok(None)) if stopped => kept.push(format!(
-                    "- {key}: a removal stopped part way; its checkout refused"
-                )),
-                Ok(Ok(None)) => kept.push(format!("- {key}: removed; its directory changed since")),
+                Ok(Ok(None)) => removed.push(format!("- {key} ({})", human_bytes(rm.freed_bytes))),
+                Ok(Ok(Some(why))) => kept.push(format!("- {key}: removed; {why}")),
                 Ok(Err(e)) => kept.push(format!("- {key}: finishing the removal: {e}")),
                 Err(e) => kept.push(format!("- {key}: finishing the removal: {e}")),
             }

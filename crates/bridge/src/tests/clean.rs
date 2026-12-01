@@ -170,3 +170,55 @@ async fn an_unreadable_hold_runs_no_removal() {
     stop(tx, j).await;
     assert!(dir.join("src/work.txt").exists(), "not removed");
 }
+
+/// r6 on 8693d96e: a removal stopped before git removed the checkout, a file added since,
+/// is a tree again, judged anew and kept, registered as it was; a turn lock that cannot be
+/// taken as it is keeps a stopped removal too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_removal_keeps_its_registration_until_the_checkout_goes() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    for n in [66, 67] {
+        let a = h.bus.push(
+            "w1",
+            note(Kind::Assign, "w1", n, &format!("[claude] Assign: demo#{n}")),
+        );
+        eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    }
+    stop(tx, j).await;
+    let (late, odd) = (h.work().join("w1/demo-66"), h.work().join("w1/demo-67"));
+    for (dir, pr) in [(&late, 17), (&odd, 18)] {
+        let head = pushed_and_merged(&h, dir, pr);
+        let f = hgl_ai_tree::read_task(dir).unwrap();
+        let c = serde_json::json!({ "task": f, "head": head });
+        std::fs::write(
+            dir.join(hgl_ai_tree::clean::CLEANING_FILE),
+            serde_json::to_string(&c).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_file(dir.join("task.json")).unwrap();
+    }
+    std::fs::write(late.join("src/late.txt"), "late").unwrap();
+    std::fs::remove_file(odd.join(crate::lock::TURN_LOCK)).unwrap();
+    std::fs::create_dir(odd.join(crate::lock::TURN_LOCK)).unwrap();
+    let (tx, j) = h.start(&["w1"]);
+    eventually("the report", || !h.bus.sent_containing("Kept:").is_empty()).await;
+    stop(tx, j).await;
+    let r = &h.bus.sent_containing("Kept:")[0].body;
+    assert!(
+        r.contains("- build-1.w1.demo-66: untracked late.txt"),
+        "{r}"
+    );
+    assert!(r.contains("- build-1.w1.demo-67: turn lock"), "{r}");
+    assert!(late.join("task.json").is_file() && late.join("src/late.txt").exists());
+    assert!(
+        h.bus.trees().contains_key("build-1.w1.demo-66"),
+        "still registered"
+    );
+    assert!(odd.join("src/work.txt").exists(), "kept whole");
+    assert!(
+        h.bus.trees().contains_key("build-1.w1.demo-67"),
+        "still registered"
+    );
+}

@@ -21,24 +21,24 @@
 //!    `assume-unchanged` bit; `git status` shows nothing staged, unstaged or untracked; an
 //!    ignored path only build output at its real root ([`is_build_output`]);
 //!    `HEAD` unchanged since step 2.
-//! 5. The record leaves `task.json` for [`REMOVING_FILE`], naming no branch: from here the
-//!    directory is no tree to reuse, and a removal finished by anyone else deletes no
-//!    branch. `git worktree remove` without `--force` is the last gate (refused: the record
-//!    goes back). Then the local branch, only while its tip is still `HEAD` and no other
-//!    live tree has it, and the bridge's entries but the record and the turn lock.
+//! 5. The record leaves `task.json` for [`CLEANING_FILE`] (the record and the verified
+//!    `HEAD`): from here the directory is no tree to reuse, and only this module resumes it.
+//!    `git worktree remove` without `--force` is the last gate (refused: `task.json` goes
+//!    back). Then the local branch, by one compare-and-delete at that `HEAD` unless another
+//!    live tree names it, and the bridge's entries but the record and the turn lock.
 //!
 //! The caller deregisters the tree only while the registry holds this tree's record, then
-//! finishes with [`Trees::finish_removal`]; a removal stopped at any point is finished by
-//! the next sweep or the next create, never reused as a live tree.
+//! finishes with [`Trees::finish_removal`]. A removal stopped at any point is resumed by
+//! the next report ([`Trees::resume_clean`]) or create, never forced: with `task.json`
+//! still there the tree is live and the record stale; with the checkout still there the
+//! tree is live again and judged anew; with it gone the rest finishes, an entry not the
+//! bridge's keeping the directory.
 
 use std::path::Path;
 
 use hgl_ai_proto::check_head;
 
-use crate::{
-    REMOVING_FILE, Removed, Result, TASK_FILE, TaskFile, TreeError, Trees, read_task,
-    read_task_file,
-};
+use crate::{Removed, Result, TASK_FILE, TaskFile, TreeError, Trees, read_task};
 
 /// What GitHub says of a pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,10 +75,23 @@ impl GitHubPulls for crate::stale::Unknown {
     }
 }
 
+/// The record of a clean removal under way, in place of `task.json`: the tree's record and
+/// the `HEAD` the removal verified. Only this module reads it; a create or a report resumes
+/// it through the same gates ([`Trees::resume_clean`]).
+pub const CLEANING_FILE: &str = "task.cleaning.json";
+const CLEANING_TMP: &str = "task.cleaning.json.tmp";
+
+/// What [`CLEANING_FILE`] holds.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct Cleaning {
+    task: TaskFile,
+    head: String,
+}
+
 /// The task directory's own entries beside `src`, the bridge's, disposable with the tree,
 /// with whether each is a directory (else a regular file). Anything else, or one of
-/// another type (a symlink included), keeps the tree.
-pub const BRIDGE_ENTRIES: [(&str, bool); 8] = [
+/// another type (a symlink or a FIFO included), keeps the tree.
+pub const BRIDGE_ENTRIES: [(&str, bool); 10] = [
     ("src", true),
     (TASK_FILE, false),
     ("turn.lock", false),
@@ -87,6 +100,15 @@ pub const BRIDGE_ENTRIES: [(&str, bool); 8] = [
     ("log", true),
     ("prompts", true),
     ("build-logs", true),
+    (CLEANING_FILE, false),
+    (CLEANING_TMP, false),
+];
+
+/// What a removed tree's directory holds until its last step.
+const LAST_ENTRIES: [(&str, bool); 3] = [
+    (CLEANING_FILE, false),
+    (CLEANING_TMP, false),
+    ("turn.lock", false),
 ];
 
 /// Build-output directories, each with the manifests that make one its tool's output root:
@@ -183,9 +205,12 @@ fn same_tree(a: &TaskFile, b: &TaskFile) -> bool {
 
 /// What the check did with a tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
+// Returned once per tree and pass; never stored.
+#[allow(clippy::large_enum_variant)]
 pub enum Clean {
-    /// Removed: nothing in it could be lost.
-    Removed(Removed),
+    /// Removed: nothing in it could be lost. With the record removed, for the caller's
+    /// deregistration and [`Trees::finish_removal`].
+    Removed(Removed, TaskFile),
     /// Kept, and why.
     Kept(String),
 }
@@ -242,7 +267,7 @@ impl Trees {
         if std::fs::canonicalize(locked).ok().as_deref() != Some(dir.as_path()) {
             return kept("the locked directory is not the tree's path");
         }
-        if !std::fs::symlink_metadata(dir.join(TASK_FILE)).is_ok_and(|m| m.is_file()) {
+        if !is_file(&dir.join(TASK_FILE)) {
             return kept("no readable task.json");
         }
         let Ok(f) = read_task(&dir) else {
@@ -251,27 +276,11 @@ impl Trees {
         if !same_tree(&f, listed) {
             return kept("task.json is not the listed tree's");
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return kept("the task directory cannot be read");
-        };
-        for e in entries {
-            let Ok(e) = e else {
-                return kept("the task directory cannot be read");
-            };
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            let Some((_, is_dir)) = BRIDGE_ENTRIES.iter().find(|(n, _)| *n == name) else {
-                return kept(format!("{name} beside src"));
-            };
-            let Ok(m) = std::fs::symlink_metadata(e.path()) else {
-                return kept("the task directory cannot be read");
-            };
-            if !(if *is_dir { m.is_dir() } else { m.is_file() }) {
-                return kept(format!("{name} beside src is not the bridge's"));
-            }
+        if let Err(why) = only_bridge_entries(&dir, &BRIDGE_ENTRIES) {
+            return kept(why);
         }
         let src = dir.join("src");
-        if !std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
+        if !is_dir(&src) {
             return kept("no checkout");
         }
         // 2. Its HEAD, and nothing in progress.
@@ -289,15 +298,15 @@ impl Trees {
         if !review && head.eq_ignore_ascii_case(start) {
             return kept("no commits of the task");
         }
-        let Some(clone) = self
-            .layout
-            .clone_dir(&task.repo)
-            .ok()
-            .filter(|c| c.join("HEAD").is_file())
-        else {
+        let Some(clone) = self.existing_clone(&task.repo) else {
             return kept("no clone");
         };
         let _guard = self.lock_clone(&task.repo)?;
+        // A clean-removal record beside `task.json` is one that stopped before it took
+        // effect: the tree is live, the record stale.
+        if std::fs::symlink_metadata(dir.join(CLEANING_FILE)).is_ok() {
+            remove_regular(&dir.join(CLEANING_FILE))?;
+        }
         // 3. GitHub.
         if review {
             match gh.pr_state(&task.repo, task.issue) {
@@ -328,12 +337,13 @@ impl Trees {
         }
         // Measured while the checkout and its build output are there.
         let freed_bytes = crate::dir_size(&dir);
-        // 5. The record leaves `task.json`, naming no branch: a removal finished by anyone
-        // else deletes none.
-        let mut record = f.clone();
-        record.branch = None;
-        record.local_branch = None;
-        write_record(&dir, &record)?;
+        // 5. The record leaves `task.json` for the clean-removal record: from here the
+        // directory is no tree to reuse, and only this module resumes it.
+        let c = Cleaning {
+            task: f.clone(),
+            head: head.clone(),
+        };
+        write_cleaning(&dir, &c)?;
         let task_file = dir.join(TASK_FILE);
         std::fs::remove_file(&task_file).map_err(|e| TreeError::io(&task_file, e))?;
         // The last gate: git's own refusal of anything it would lose.
@@ -346,23 +356,135 @@ impl Trees {
             Err(e) => Some(e.to_string()),
         };
         if let Some(why) = refused {
-            // A tree again, as it was.
+            // A tree again, as it was: `task.json` first, so a stop between the two leaves
+            // a live tree with a stale record.
             crate::write_task(&dir, &f)?;
-            let removing = dir.join(REMOVING_FILE);
-            std::fs::remove_file(&removing).map_err(|e| TreeError::io(&removing, e))?;
+            remove_regular(&dir.join(CLEANING_FILE))?;
             return kept(format!("git worktree remove refused: {why}"));
         }
-        // The branch, while its tip is still that HEAD (everything on it is in the merge)
-        // and no other live tree has it: one compare-and-delete.
+        self.checkout_gone(&clone, &dir, &c, freed_bytes)
+    }
+
+    /// Resume a clean removal that stopped (hgl-ai#538): the directory `locked` (its turn
+    /// lock held by the caller) holds the clean-removal record and no `task.json`. The record
+    /// must be read as a regular file and name this directory. A checkout still there is a
+    /// tree again (`task.json` back from the record) and judged from the start by
+    /// [`Trees::remove_if_clean`]; with the checkout gone the rest goes as a removal's would,
+    /// any entry not the bridge's keeping it.
+    pub fn resume_clean(&self, locked: &Path, gh: &dyn GitHubPulls) -> Result<Clean> {
+        let Some((dir, c)) = self.cleaning_at(locked) else {
+            return kept("a stopped removal's record cannot be read, or names another tree");
+        };
+        {
+            let _guard = self.lock_clone(&c.task.repo)?;
+            if let Some(gone) = self.resume_locked(&dir, &c)? {
+                return Ok(gone);
+            }
+        }
+        let Ok(f) = read_task(&dir) else {
+            return kept("no readable task.json");
+        };
+        self.remove_if_clean(locked, &f, gh)
+    }
+
+    /// Finish the clean removal of the tree `removed` (the record [`Clean::Removed`] gave)
+    /// in the directory `locked` once it is deregistered: under the clone's lock, only while
+    /// the directory still holds that record, no `task.json` and no checkout, and nothing
+    /// but the record and the turn lock. `Some` is why it is kept.
+    pub fn finish_removal(&self, locked: &Path, removed: &TaskFile) -> Result<Option<String>> {
+        let Some((dir, c)) = self.cleaning_at(locked) else {
+            return Ok(Some("its record changed".into()));
+        };
+        if !same_tree(&c.task, removed) {
+            return Ok(Some("its record changed".into()));
+        }
+        let _guard = self.lock_clone(&c.task.repo)?;
+        self.finish_locked(&dir, removed)
+    }
+
+    /// For a create, under the clone's lock: a clean removal stopped in `dir` is resumed
+    /// first, through the same gates. With the checkout there the tree is live again (and
+    /// reused); with it gone the removal finishes and the tree is made anew. Anything else is
+    /// an error, and nothing is removed.
+    pub(crate) fn resume_for_create(&self, dir: &Path) -> Result<()> {
+        if std::fs::symlink_metadata(dir.join(CLEANING_FILE)).is_err() {
+            return Ok(());
+        }
+        let refuse = |why: &str| {
+            Err(TreeError::Invalid(format!(
+                "{}: a stopped clean removal {why}; the directory is kept",
+                dir.display()
+            )))
+        };
+        let Some((dir, c)) = self.cleaning_at(dir) else {
+            return refuse("whose record cannot be read, or names another tree");
+        };
+        match self.resume_locked(&dir, &c)? {
+            None => Ok(()),
+            Some(Clean::Kept(why)) => refuse(&why),
+            Some(Clean::Removed(..)) => match self.finish_locked(&dir, &c.task)? {
+                None => Ok(()),
+                Some(why) => refuse(&why),
+            },
+        }
+    }
+
+    /// The clean-removal record in the directory `locked`, read as a regular file, when it
+    /// names that directory (its own path, by the layout) and a full commit id.
+    fn cleaning_at(&self, locked: &Path) -> Option<(std::path::PathBuf, Cleaning)> {
+        let dir = std::fs::canonicalize(locked).ok()?;
+        let c: Cleaning =
+            serde_json::from_str(&read_regular(&dir.join(CLEANING_FILE)).ok()?).ok()?;
+        check_head(&c.head).ok()?;
+        let own = self
+            .layout
+            .task_dir(&c.task.seat, &c.task.task(), c.task.review)
+            .ok()?;
+        let own = self.layout.confine_existing(&own).ok()?;
+        (own == dir).then_some((dir, c))
+    }
+
+    /// Under the clone's lock, a stopped clean removal of record `c` in `dir`: `None` when
+    /// the directory is a live tree (again), else what finishing the removed checkout did.
+    fn resume_locked(&self, dir: &Path, c: &Cleaning) -> Result<Option<Clean>> {
+        let record = dir.join(CLEANING_FILE);
+        if std::fs::symlink_metadata(dir.join(TASK_FILE)).is_ok() {
+            // Stopped before it took effect: the tree is live.
+            remove_regular(&record)?;
+            return Ok(None);
+        }
+        if std::fs::symlink_metadata(dir.join("src")).is_ok() {
+            // Stopped before the checkout went: a tree again, judged anew.
+            crate::write_task(dir, &c.task)?;
+            remove_regular(&record)?;
+            return Ok(None);
+        }
+        let Some(clone) = self.existing_clone(&c.task.repo) else {
+            return Ok(Some(Clean::Kept("no clone".into())));
+        };
+        let freed = crate::dir_size(dir);
+        self.checkout_gone(&clone, dir, c, freed).map(Some)
+    }
+
+    /// After the checkout went (git accepted it): every entry still the bridge's (else the
+    /// directory is kept, whole), the branch only by one compare-and-delete at the verified
+    /// `HEAD` unless another live tree names it, then the entries but the record and the
+    /// turn lock.
+    fn checkout_gone(&self, clone: &Path, dir: &Path, c: &Cleaning, freed: u64) -> Result<Clean> {
+        if std::fs::symlink_metadata(dir.join("src")).is_ok() {
+            return kept("the checkout is still there");
+        }
+        if let Err(why) = only_bridge_entries(dir, &BRIDGE_ENTRIES) {
+            return kept(why);
+        }
+        let f = &c.task;
         let mut local_branch = None;
-        if let Some(b) = f.local().filter(|_| !review)
-            && self
-                .live_tree_of(&clone, &task.repo, b, Some(&dir))?
-                .is_none()
+        if let Some(b) = f.local().filter(|_| !f.review)
+            && self.live_tree_of(clone, &f.repo, b, Some(dir))?.is_none()
         {
             let out = self.git.output(
-                &clone,
-                ["update-ref", "-d", &format!("refs/heads/{b}"), &head],
+                clone,
+                ["update-ref", "-d", &format!("refs/heads/{b}"), &c.head],
             )?;
             if out.ok {
                 local_branch = Some(b.to_string());
@@ -370,69 +492,67 @@ impl Trees {
         }
         for (name, is_dir) in BRIDGE_ENTRIES
             .iter()
-            .filter(|(n, _)| !["src", TASK_FILE, "turn.lock"].contains(n))
+            .filter(|(n, _)| !["src", TASK_FILE, "turn.lock", CLEANING_FILE].contains(n))
         {
             let p = dir.join(name);
             match std::fs::symlink_metadata(&p) {
                 Ok(m) if *is_dir && m.is_dir() => std::fs::remove_dir_all(&p),
                 Ok(m) if !*is_dir && m.is_file() => std::fs::remove_file(&p),
-                Ok(_) => return Err(TreeError::Invalid(format!("{name} changed type"))),
+                Ok(_) => return kept(format!("{name} beside src is not the bridge's")),
                 Err(_) => continue,
             }
             .map_err(|e| TreeError::io(&p, e))?;
         }
-        let key = hgl_ai_proto::tree_key(&self.host, seat, task, review);
-        Ok(Clean::Removed(Removed {
-            key,
-            dir,
-            branch: f.branch.clone(),
-            local_branch,
-            freed_bytes,
-            salvage: None,
-        }))
+        let key = hgl_ai_proto::tree_key(&self.host, &f.seat, &f.task(), f.review);
+        Ok(Clean::Removed(
+            Removed {
+                key,
+                dir: dir.to_path_buf(),
+                branch: f.branch.clone(),
+                local_branch,
+                freed_bytes: freed,
+                salvage: None,
+            },
+            f.clone(),
+        ))
     }
 
-    /// Finish the removal of the tree `listed` once it is deregistered: only while its
-    /// directory is still that tree's removal ([`REMOVING_FILE`] names it, no `task.json`)
-    /// and its checkout is gone, or goes by `git worktree remove` without `--force`; then as
-    /// [`Trees::remove`] resumes one. `None`: nothing done, the directory being something
-    /// else now (a new tree), or its checkout refused.
-    pub fn finish_removal(&self, listed: &TaskFile) -> Result<Option<Removed>> {
-        let (seat, task, review) = (&listed.seat, &listed.task(), listed.review);
-        let dir = self.layout.task_dir(seat, task, review)?;
-        if std::fs::symlink_metadata(&dir).is_err() {
-            return Ok(None);
-        }
-        self.layout.confine_existing(&dir)?;
-        let _guard = self.lock_clone(&task.repo)?;
-        if std::fs::symlink_metadata(&dir).is_err() {
-            return Ok(None);
-        }
-        let dir = self.layout.confine_existing(&dir)?;
+    /// The last step, under the clone's lock: the record, the turn lock and the directory,
+    /// only while nothing else is in it. `Some` is why it is kept.
+    fn finish_locked(&self, dir: &Path, removed: &TaskFile) -> Result<Option<String>> {
         if std::fs::symlink_metadata(dir.join(TASK_FILE)).is_ok()
-            || !read_task_file(&dir.join(REMOVING_FILE)).is_ok_and(|r| same_tree(&r, listed))
+            || std::fs::symlink_metadata(dir.join("src")).is_ok()
         {
-            return Ok(None);
+            return Ok(Some("the directory is a tree again".into()));
         }
-        // Stopped before the checkout went: the same last gate, never forced.
-        let src = dir.join("src");
-        if std::fs::symlink_metadata(&src).is_ok() {
-            let Some(clone) = self
-                .layout
-                .clone_dir(&task.repo)
-                .ok()
-                .filter(|c| c.join("HEAD").is_file())
-            else {
-                return Ok(None);
-            };
-            let out = self
-                .git
-                .output(&clone, ["worktree", "remove", &src.to_string_lossy()])?;
-            if !out.ok || std::fs::symlink_metadata(&src).is_ok() {
-                return Ok(None);
+        let still = read_regular(&dir.join(CLEANING_FILE))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Cleaning>(&t).ok())
+            .is_some_and(|c| same_tree(&c.task, removed));
+        if !still {
+            return Ok(Some("its record changed".into()));
+        }
+        if let Err(why) = only_bridge_entries(dir, &LAST_ENTRIES) {
+            return Ok(Some(why));
+        }
+        for (name, _) in LAST_ENTRIES {
+            let p = dir.join(name);
+            if std::fs::symlink_metadata(&p).is_ok() {
+                remove_regular(&p)?;
             }
         }
-        self.remove_locked(seat, task, review, &dir)
+        std::fs::remove_dir(dir).map_err(|e| TreeError::io(dir, e))?;
+        if let Some(clone) = self.existing_clone(&removed.repo) {
+            let _ = self.git.output(&clone, ["worktree", "prune"]);
+        }
+        Ok(None)
+    }
+
+    fn existing_clone(&self, repo: &str) -> Option<std::path::PathBuf> {
+        self.layout
+            .clone_dir(repo)
+            .ok()
+            .filter(|c| c.join("HEAD").is_file())
     }
 
     /// Whether `head` is an ancestor of pull request `p`'s final head, fetched as
@@ -528,16 +648,67 @@ impl Trees {
     }
 }
 
-/// Write `f` as the directory's [`REMOVING_FILE`], atomically.
-fn write_record(dir: &Path, f: &TaskFile) -> Result<()> {
-    let p = dir.join(REMOVING_FILE);
-    let tmp = dir.join(format!("{REMOVING_FILE}.tmp"));
-    let text = serde_json::to_string_pretty(f).map_err(|source| TreeError::Json {
+/// Write `c` as the directory's [`CLEANING_FILE`], atomically.
+fn write_cleaning(dir: &Path, c: &Cleaning) -> Result<()> {
+    let p = dir.join(CLEANING_FILE);
+    let tmp = dir.join(CLEANING_TMP);
+    let text = serde_json::to_string_pretty(c).map_err(|source| TreeError::Json {
         path: p.clone(),
         source,
     })?;
     std::fs::write(&tmp, text + "\n").map_err(|e| TreeError::io(&tmp, e))?;
     std::fs::rename(&tmp, &p).map_err(|e| TreeError::io(&p, e))
+}
+
+/// Whether every entry of `dir` is one of `allowed`, of its type. `Err` is why not.
+fn only_bridge_entries(dir: &Path, allowed: &[(&str, bool)]) -> std::result::Result<(), String> {
+    let entries =
+        std::fs::read_dir(dir).map_err(|_| "the task directory cannot be read".to_string())?;
+    for e in entries {
+        let e = e.map_err(|_| "the task directory cannot be read".to_string())?;
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let Some((_, want_dir)) = allowed.iter().find(|(n, _)| *n == name) else {
+            return Err(format!("{name} beside src"));
+        };
+        let ok = std::fs::symlink_metadata(e.path())
+            .is_ok_and(|m| if *want_dir { m.is_dir() } else { m.is_file() });
+        if !ok {
+            return Err(format!("{name} beside src is not the bridge's"));
+        }
+    }
+    Ok(())
+}
+
+/// Remove `p` when it is a regular file; anything else is an error and stays.
+fn remove_regular(p: &Path) -> Result<()> {
+    if !is_file(p) {
+        return Err(TreeError::Invalid(format!(
+            "{} is not a regular file",
+            p.display()
+        )));
+    }
+    std::fs::remove_file(p).map_err(|e| TreeError::io(p, e))
+}
+
+/// Read `p` as a regular file: never through a symlink, never waiting on a FIFO, at most
+/// 1 MiB.
+fn read_regular(p: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = opts.open(p)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut text = String::new();
+    f.take(1 << 20).read_to_string(&mut text)?;
+    Ok(text)
 }
 
 fn first_line(s: &str) -> String {
