@@ -253,6 +253,8 @@ async fn a_seat_another_hosts_bridge_serves_is_not_served() {
         }],
         memcap_gb: 64,
         work_root_free_gb: 500,
+        min_free_gb: None,
+        free_measured: false,
         updated_at: hgl_ai_proto::utc_now_stamp(),
         bridge: None,
         accounts_capable: false,

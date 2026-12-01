@@ -314,6 +314,27 @@ alert is sent once per standing Ready while it is retained.
   trees whose issue is closed or that are older than `stale_after` (default
   3 days). The bridge posts that list and the disk use of `work_root` to the
   controller daily.
+- **PROTO-26 — Low disk is told (hgl-ai#538).** Per host and level (ok; low, below twice
+  `min_free_gb`; critical, below it):
+  1. An alert on every change of level (worse, better, or `ok` on recovery), and again at
+     most once per `[limits] disk_alert_every` (default 1 h) while a low or critical level
+     holds. No reading of free space is no alert; the heartbeat says whether
+     `work_root_free_gb` is one (`free_measured`) and carries `min_free_gb`.
+  2. The bridge tells the controller, naming the largest directories under `work_root`.
+     The alert is recorded in `<data_dir>/bridge/disk-alert.json` before it is sent and
+     marked delivered once the hub took it; a failed send is sent again, a failed write
+     of the record is written again at every beat, and a restart sends a recorded alert as
+     the same message. The alert goes out even when the record cannot be written.
+  3. The coordinator checks the heartbeats every minute and posts the same levels as
+     owner status reports marked `disk_alert` (`low`, `critical`, `clear`), naming the
+     host's largest trees, each published once (`coord.disk`, anchored to the status
+     subject's last sequence).
+  4. The console sends `low` and `critical` reports to its notification channels
+     (`#hgl-alerts`): it records the report as handled and unsent in `HGL_CONSOLE`
+     (`disk.notices`), awaited, before it acknowledges the status (a failed write hands
+     the status back), sends it with one attempt per status sequence at a time, and
+     retries one no channel took with the `p1` notifications. The telemetry page's Hosts
+     tab shows each host's free disk.
 - **PROTO-27 — Reclaiming build output (hgl-ai#538).** The daily report runs a pass over
   the task directories (`[limits] reclaim`: `dry-run`, the default, or `off`; `on` is not
   accepted yet):
@@ -475,6 +496,7 @@ alert is sent once per standing Ready while it is retained.
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
 | `botreq.<digest>` | coordinator, owner bot worker | An exact-head bot request queued by review routing. The owner worker uses the same intent for recovery, removes it after recording the request, and retries independently of the PR table. |
 | `train.build.<repo>.<pr>.<name>` | train under the landing lock, builder for cleanup | Latest gate build request for the verdict. Records the head, base, recipe, job ID and builder before publishing the job. A later train pass resumes dispatch or waits for the recorded job. The builder purges the slot once GitHub confirms the PR merged or closed, even before train admission. |
+| `coord.disk` | coordinator service | JSON `{"hosts": {host: {level, last_alert}}, "pending": [...]}`: each low host's level and the disk reports (PROTO-26) not yet published, each anchored to the status subject's last sequence. |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
 | `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev> [until=<UTC>\|tree=<40 hex>] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree. The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |

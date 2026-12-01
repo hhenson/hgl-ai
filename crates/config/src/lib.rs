@@ -197,6 +197,9 @@ pub struct Limits {
     /// its primary again (PROTO-17).
     #[serde(default = "default_failover_cooldown")]
     pub failover_cooldown: String,
+    /// How often a low or critical disk alert repeats while it holds (hgl-ai#538, PROTO-26).
+    #[serde(default = "default_disk_alert_every")]
+    pub disk_alert_every: String,
     /// The daily reclaim pass of task trees' build output (hgl-ai#538, PROTO-27): `dry-run`
     /// lists what it would remove, `off` skips it. `on` is not accepted yet: the pass runs
     /// dry first.
@@ -208,6 +211,10 @@ pub struct Limits {
 }
 
 pub fn default_failover_cooldown() -> String {
+    "1h".into()
+}
+
+pub fn default_disk_alert_every() -> String {
     "1h".into()
 }
 
@@ -233,6 +240,7 @@ impl Default for Limits {
             stale_after: "3d".into(),
             turn_timeout: "2h".into(),
             failover_cooldown: default_failover_cooldown(),
+            disk_alert_every: default_disk_alert_every(),
             reclaim: Reclaim::default(),
             target_budget_gb: default_target_budget_gb(),
         }
@@ -909,6 +917,7 @@ impl Config {
             &self.limits.stale_after,
             &self.limits.turn_timeout,
             &self.limits.failover_cooldown,
+            &self.limits.disk_alert_every,
             &self.precheck.bot_wait,
             &self.github.coord_interval,
             &self.github.release.timeout,
@@ -1029,6 +1038,9 @@ impl Config {
     }
     pub fn turn_timeout(&self) -> Duration {
         parse_duration(&self.limits.turn_timeout).expect("validated")
+    }
+    pub fn disk_alert_every(&self) -> Duration {
+        parse_duration(&self.limits.disk_alert_every).expect("validated")
     }
     pub fn failover_cooldown(&self) -> Duration {
         parse_duration(&self.limits.failover_cooldown).expect("validated")

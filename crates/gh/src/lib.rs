@@ -29,6 +29,7 @@ pub mod builds;
 pub mod buildwatch;
 pub mod candidates;
 pub mod coord;
+pub mod disk_watch;
 pub mod exec;
 pub mod gate;
 pub mod guard;
