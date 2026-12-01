@@ -225,7 +225,16 @@ pub(crate) fn node_canary(home: &Path, work: &Path, step_path: &OsStr) -> io::Re
 
 /// Takes the launch by reference, so it cannot add a grant.
 pub(crate) fn canary_command(launch: &Launch, step_path: &OsStr) -> io::Result<Command> {
-    let mut cmd = launch.command("/usr/bin/env")?;
+    canary_command_via(launch, Path::new(EXEC), step_path)
+}
+
+/// `launcher` is sandbox-exec except in tests, which run where it is absent.
+pub(crate) fn canary_command_via(
+    launch: &Launch,
+    launcher: &Path,
+    step_path: &OsStr,
+) -> io::Result<Command> {
+    let mut cmd = launch.with_launcher(launcher, OsStr::new("/usr/bin/env"))?;
     cmd.arg("-i");
     let mut path = OsString::from("PATH=");
     path.push(step_path);

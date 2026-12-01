@@ -921,7 +921,9 @@ mod tests {
             .get_args()
             .map(ToOwned::to_owned)
             .collect();
-        let canary = probe::canary_command(&step, OsStr::new("/opt/tools/bin:/usr/bin")).unwrap();
+        let canary =
+            probe::canary_command_via(&step, &launcher, OsStr::new("/opt/tools/bin:/usr/bin"))
+                .unwrap();
         let args: Vec<_> = canary.get_args().map(ToOwned::to_owned).collect();
         // Same parameters and profile text as the step; then env -i, as a step.
         assert_eq!(args[..plain.len()], plain[..]);
