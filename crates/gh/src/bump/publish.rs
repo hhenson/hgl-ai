@@ -15,6 +15,14 @@ use super::{
 };
 use crate::{Result, Settings, exec::Gh, guard::Guard, invalid};
 
+// Every tap template consumes the complete set of GitHub release assets.
+fn assets_first(targets: &[Target]) -> impl Iterator<Item = &Target> {
+    let (assets, taps): (Vec<_>, Vec<_>) = targets
+        .iter()
+        .partition(|target| matches!(target, Target::GithubRelease { .. }));
+    assets.into_iter().chain(taps)
+}
+
 fn archives(target: &Target, version: &str) -> Vec<(String, String)> {
     let Target::GithubRelease {
         assets, targets, ..
@@ -53,7 +61,7 @@ pub(super) async fn validate_targets<G: Gh>(
         .iter()
         .any(|t| matches!(t, Target::HomebrewTap { .. }));
     let mut report_size = 0;
-    for target in &release.targets {
+    for target in assets_first(&release.targets) {
         match target {
             Target::GithubRelease { .. } => {
                 for (key, name) in archives(target, &r.next) {
@@ -333,7 +341,7 @@ pub(super) async fn verify<G: Gh>(
     let mut outputs = Outputs::new();
     let mut assets = Vec::new();
     let mut taps = Vec::new();
-    for target in &release.targets {
+    for target in assets_first(&release.targets) {
         match target {
             Target::GithubRelease { .. } => {
                 let files = release_assets(gh, &api, &r.tag).await?;

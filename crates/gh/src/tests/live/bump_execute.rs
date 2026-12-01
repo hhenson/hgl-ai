@@ -21,6 +21,7 @@ const HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const MERGE: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const TREE: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const TAP: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+// The tap precedes its archive to exercise target ordering in preflight and publication.
 const CONFIG: &str = r#"[[release]]
 [release.version]
 scheme="semver"
@@ -31,17 +32,17 @@ kind="tag"
 workflows=["Ship"]
 timeout="10m"
 [[release.target]]
-name="archive"
-kind="github-release"
-assets=["tool-{version}-{target}.zip"]
-targets=["linux"]
-checksums="sha256"
-[[release.target]]
 name="tap"
 kind="homebrew-tap"
 repo="packages"
 formula="tool"
 flow="workflow-pr"
+[[release.target]]
+name="archive"
+kind="github-release"
+assets=["tool-{version}-{target}.zip"]
+targets=["linux"]
+checksums="sha256"
 "#;
 const ARCHIVE: &str = "tool-1.2.4-linux.zip";
 
@@ -504,6 +505,10 @@ async fn recover() {
     .await
     .unwrap();
     assert_eq!(report.commit, MERGE);
+    assert_eq!(
+        report.assets,
+        [format!("{ARCHIVE} sha256:{}", digest("archive"))]
+    );
     assert_eq!(report.taps, ["https://github.com/hhenson/packages/pull/8"]);
     // Restore the checkpoint immediately before recording the successful status post.
     let history = b.build_history("bump.tool").await.unwrap();
