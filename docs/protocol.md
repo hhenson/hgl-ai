@@ -777,6 +777,23 @@ them. A timeout, failure, invalid response or stale snapshot carries no verdict.
 The hub lease serializes model requests for the same key. A create-only record
 lets a retry reuse completed runs, including failures.
 
+Named bindings use a mailbox on both NKey hub layouts. The coordinator creates
+and reads `HGL_PRECHECK_REQUESTS/precheck.request.<digest>.<binding>` and reads
+`HGL_PRECHECK_RUNS/precheck.reply.<digest>.<binding>`. The `precheck` role lists
+and reads requests and creates `precheck.claim.<digest>.<binding>` and replies
+in `HGL_PRECHECK_RUNS`. The hub rejects replacement writes. Other client roles have
+no mailbox subject grants. Use the role-account layout for JetStream reply
+isolation (hgl-ai#141). The bridge uses its ordinary host connection for the
+seat lease and usage accounting.
+
+A request carries the resolved binding and a redacted prompt (128 KiB maximum).
+It expires for execution 150 seconds after the broker receives it. The bridge
+claims the key before invoking the CLI, compares the requested binding with its
+configuration, and writes its bounded reply (64 KiB of text), status and token
+counts. A completed reply survives a restart. A worker interrupted before its
+reply is durable leaves a claim and the coordinator times out to no verdict.
+Request records expire after 30 minutes. Claims and replies remain durable.
+
 For an automatically routed Ready, the coordinator parks the source note
 sequence and PR number in `coord.routing`. Under the routing lease it checks
 the current implementor, PR head, main and standing Ready. The hub record

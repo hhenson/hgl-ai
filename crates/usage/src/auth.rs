@@ -36,6 +36,14 @@ impl ProbeCredentials {
         file_only
     }
 
+    /// Judge availability using the same saved CLI logins as the precheck worker.
+    pub fn saved_agent(&self) -> Self {
+        let mut saved = self.screen();
+        saved.codex_env = false;
+        saved.gemini_env = false;
+        saved
+    }
+
     /// Capture paths and presence flags only. Check files afresh at each probe.
     pub fn new(home: Option<&Path>, var: impl Fn(&str) -> Option<OsString>) -> Self {
         let dir = |key: &str| var(key).filter(|v| !v.is_empty()).map(PathBuf::from);

@@ -175,6 +175,7 @@ fn command(
     }
     args.extend(model_args(model).into_iter().map(OsString::from));
     CmdSpec {
+        isolated: false,
         program: PathBuf::from("env"),
         args,
         env: Vec::new(),

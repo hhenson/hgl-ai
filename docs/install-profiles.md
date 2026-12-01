@@ -319,13 +319,14 @@ hgl-ai server user ...`).
 | Role | May publish |
 | --- | --- |
 | `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
-| `coord` | a seat's, `HGL_METRICS`, and `HGL_PRECHECK/counter.>` |
+| `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, and judgement requests in `HGL_PRECHECK_REQUESTS` |
 | `builder` | a seat's, and the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15) |
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log` |
 | `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
 | `screen` | publishes `hgl.notes.screen.<seat>`; reads and writes `HGL_SCREEN/log.>`; pulls and acknowledges `inbox-screen`; reads `HGL_STATE`, `HGL_TREES`, `HGL_SCREEN/rule.>` and `HGL_PRECHECK` rules and counters |
 | `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` |
 | `precheck-rules` | reads and writes `HGL_PRECHECK/rules` only |
+| `precheck` | lists and reads `HGL_PRECHECK_REQUESTS` and creates claims and replies in `HGL_PRECHECK_RUNS` |
 | `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold` (the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
 | `admin` | everything (`hgl-ai init`, `server install`, `build recipe import`) |
 
@@ -803,3 +804,30 @@ its seed in the owner's account and register only its public key with
 `server user add --role precheck-rules --nkey`; the installer writes no seed.
 The controller applies proposed files with that credential. Isolated accounts are
 required for the write boundary.
+
+
+### Judgement model service
+
+1. Upgrade the hub with `hgl-ai server install` to provision the mailbox and grants.
+   Use the role-account layout to enforce JetStream reply isolation (hgl-ai#141).
+   Issue a separate credential with `hgl-ai server user add precheck --role precheck`.
+   Install it with mode 0600 in the bridge user's account.
+2. Set matching `[precheck]` model names and named bindings in the coordinator's
+   and bridge user's configurations. The following configuration selects one model.
+
+   ```toml
+   [precheck]
+   models = ["fast-review"]
+   shadow = true
+
+   [precheck.bindings.fast-review]
+   runtime = "claude"
+   model = "claude-haiku-4-5"
+   ```
+
+3. Set `precheck.credential_file` in the bridge user's configuration and run
+   `hgl-ai bridge run --seat precheck` alongside the ordinary bridge under that
+   user. Use the ordinary host credential for the seat lease and usage and the
+   service credential for the mailbox. Run `hgl-ai doctor` as the bridge user
+   to check the credential and saved CLI logins. Restart the bridge service and
+   coordinator after changing their bindings.

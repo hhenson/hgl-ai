@@ -411,7 +411,11 @@ use. `client install` copies it to each installed CLI:
 The lander imports a changed `release.toml` from the merge commit to
 `HGL_BUILD/release.<repo>`. An admin can also run
 `hgl-ai gh release import REPO FILE`. Run `hgl-ai gh bump REPO[:NAME] --dry-run`
-to inspect the selected release and active revision.
+to inspect the selected release and active revision. With explicit version
+sources, the preview reads every file at the same main commit, checks the
+versions agree, and calculates a candidate from the current version and
+remote tags. Semver supports `--part major|minor|patch` (default `patch`).
+See the [workspace, lockfile and TOML key configuration](../release.toml).
 
 Fetch tags with `git fetch --tags origin`, then run
 `python3 ci/next-release-version.py` to get the next `YEAR.MONTH.COUNT` version
@@ -468,24 +472,26 @@ architect proposes changes to the controller. `get` returns the rules, reason an
 revision; `put` validates the file and atomically compares the supplied revision.
 See docs/protocol.md for the schema and account permissions.
 
-`[precheck] models = ["terra", "hydrogen"]` selects local seat names. Each run uses
-the seat's primary binding and the runtime's signed-in account. The list defaults
-to empty. With a hub rule list installed, the coordinator screens Readys that
+`[precheck] models` selects entries in `[precheck.bindings]` for the bridge's
+`precheck` service. The coordinator and bridge resolve the same named bindings.
+The bridge uses its saved runtime logins. Existing configurations can name
+local seats to use their primary bindings. With a hub rule list installed, the
+coordinator screens Readys that
 would route to a reviewer. Active mechanical findings go straight to the
 author. One model with `shadow = false` can send active judgement findings.
 Multiple models or `shadow = true` record results asynchronously. The standalone
-judgement command only records results. A dry run lists seats and applicable rules.
+judgement command only records results. A dry run lists bindings and applicable rules.
 
 `[precheck] bot_wait` defaults to `30m` from the Ready note's timestamp. At the
 deadline or a quota limit, routing proceeds and the review note identifies the
-missing round. The two-sendback cap still allows time for both checks. If a
+missing round. An unavailable active judgement run is named in the review note. The two-sendback cap still allows time for both checks. If a
 posted sendback names an obsolete main when delivery resumes, the coordinator
 forwards the current Ready to the controller. A pre-check is independent of review tier and landing receipts.
 
 Judgement runs use the current `main` base and full PR head, a Ready from a
 configured note author, and the active and trial judgement rules at one hub
 revision. The command revalidates the main ref, PR head and Ready before and
-after each model turn. A finding quotes one source line and uses the old line
+after each model turn and checks that the rule revision still matches. A finding quotes one source line and uses the old line
 number for deletions or the new line number for additions and context.
 A rule's `applies` accepts path globs (`*` for any path, `**` across
 directories, `?` for one non-slash character) and `diff:<literal>` matches.
