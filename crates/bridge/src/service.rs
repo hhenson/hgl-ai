@@ -76,24 +76,25 @@ impl<B: BusApi> Bridge<B> {
     /// It names the largest directories, measured off the heartbeat. The alert is recorded
     /// ([`crate::disk_alert`]) before it is sent and stays pending until the hub takes it:
     /// a failed send is tried again at the next beat, a restart sends the same note.
-    pub(crate) fn disk_watch(self: &Arc<Self>) {
+    ///
+    /// The pass runs off the beat; its handle (`None`: no pass started) lets a test wait for
+    /// exactly that pass.
+    pub(crate) fn disk_watch(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
         let min = self.cfg.limits.min_free_gb;
         // No reading, no alert: an unknown is neither low nor clear.
-        let Some(free) = self.free_gb().filter(|_| min > 0) else {
-            return;
-        };
+        let free = self.free_gb().filter(|_| min > 0)?;
         if self
             .disk_sending
             .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
-            return;
+            return None;
         }
         let me = self.clone();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             me.disk_alert_once(free, min).await;
             me.disk_sending
                 .store(false, std::sync::atomic::Ordering::SeqCst);
-        });
+        }))
     }
 
     fn disk_alert_state(&self) -> Option<std::sync::MutexGuard<'_, Option<AlertState>>> {
@@ -320,7 +321,8 @@ impl<B: BusApi> Bridge<B> {
             self.beat(&control).await;
             if *control.borrow() == RunState::Serving {
                 self.gate_check().await;
-                self.disk_watch();
+                // Off the beat: not waited for.
+                let _ = self.disk_watch();
             }
             tokio::select! {
                 _ = tokio::time::sleep(self.opts.heartbeat_every) => {}

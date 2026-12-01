@@ -282,22 +282,27 @@ async fn the_daily_report_lists_idle_build_output_and_removes_nothing() {
 
 /// Beat until `f` holds: the alert is measured and sent off the beat.
 async fn beat_until<B: crate::BusApi>(bridge: &Arc<Bridge<B>>, what: &str, f: impl Fn() -> bool) {
-    let end = std::time::Instant::now() + Duration::from_secs(20);
-    while !f() {
-        assert!(
-            std::time::Instant::now() < end,
-            "timed out waiting for: {what}"
-        );
-        bridge.disk_watch();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    // Counted in beats, each one's pass finished: no clock (review on #566, seq 8435).
+    for _ in 0..20 {
+        if f() {
+            return;
+        }
+        beat(bridge).await;
+    }
+    assert!(f(), "not after 20 beats: {what}");
+}
+
+/// One beat, its alert pass (measure, record, send, mark) finished when this returns.
+async fn beat<B: crate::BusApi>(bridge: &Arc<Bridge<B>>) {
+    if let Some(pass) = bridge.disk_watch() {
+        pass.await.unwrap();
     }
 }
 
-/// Beat `n` times, each after the last alert's send has finished.
+/// Beat `n` times, each pass finished before the next.
 async fn beats<B: crate::BusApi>(bridge: &Arc<Bridge<B>>, n: usize) {
     for _ in 0..n {
-        bridge.disk_watch();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        beat(bridge).await;
     }
 }
 
