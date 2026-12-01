@@ -92,7 +92,7 @@ async fn collects_one_record_per_login() {
     let dir = tempfile::tempdir().unwrap();
     let src = sources(dir.path());
     let got = collect(&src, &[], "build-1").await;
-    assert_eq!(got.len(), 3);
+    assert_eq!(got.len(), Runtime::ALL.len());
     let (c, x, a) = (rec(&got[0]), rec(&got[1]), rec(&got[2]));
 
     assert_eq!(c.runtime, Runtime::Claude);

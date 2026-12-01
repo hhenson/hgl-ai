@@ -11,6 +11,7 @@ pub fn signed_in(sys: &dyn System, rt: Runtime, bin: &Path) -> Option<bool> {
         Runtime::Codex => Cmd::unattended(b).args(["login", "status"]),
         // models checks both subscription and Gemini API-key logins without starting OAuth.
         Runtime::Agy => Cmd::unattended(b).arg(probe?),
+        Runtime::Kimi => return Some(true),
     };
     let o = sys.query(&cmd.timeout(PROBE)).ok()?;
     if o.timed_out || o.code.is_none() {
@@ -26,6 +27,7 @@ pub fn signed_in(sys: &dyn System, rt: Runtime, bin: &Path) -> Option<bool> {
             o.ok(),
             o.stdout.as_bytes(),
         )),
+        Runtime::Kimi => unreachable!("Kimi sign-in uses the saved OAuth credential"),
     }
 }
 
@@ -34,6 +36,7 @@ pub(super) fn sign_in_fix(rt: Runtime) -> &'static str {
         Runtime::Claude => "`claude auth login`",
         Runtime::Codex => "`codex login`",
         Runtime::Agy => "run `agy` once and sign in",
+        Runtime::Kimi => "`kimi login`",
     }
 }
 

@@ -71,6 +71,10 @@ fn resolve_models(cfg: &hgl_ai_config::Config) -> anyhow::Result<Vec<Model>> {
             let binding = cfg
                 .resolve(&configured.binding)
                 .map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(
+                binding.runtime != Runtime::Kimi,
+                "precheck.models: {seat} uses Kimi, whose print mode enables tools"
+            );
             Ok(Model {
                 seat: seat.clone(),
                 binding,
@@ -229,6 +233,7 @@ fn command(binding: &Resolved, cwd: &Path, prompt: &str) -> CmdSpec {
             .collect(),
             prompt.as_bytes().to_vec(),
         ),
+        Runtime::Kimi => unreachable!("precheck cannot use Kimi print mode"),
     };
     args.extend(model_args(binding));
     if binding.runtime == Runtime::Codex {
@@ -316,6 +321,7 @@ fn usage(runtime: Runtime, v: &Value) -> Option<Tokens> {
             "thinking_tokens",
             "cache_creation_input_tokens",
         ),
+        Runtime::Kimi => return None,
     };
     let n = |key: &str| v[key].as_u64().unwrap_or_default();
     Some(Tokens {
