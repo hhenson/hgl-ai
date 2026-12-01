@@ -1781,7 +1781,7 @@ anchor = "x"
     }
 
     #[test]
-    fn hgl_example_preserves_compiled_github_defaults() {
+    fn hgl_example_preserves_fleet_defaults_and_enables_spec_owner_bar() {
         let text = format!(
             "host = \"example\"\n{}",
             include_str!("../../../examples/hgl-github.toml")
@@ -1794,6 +1794,9 @@ anchor = "x"
         };
         expected.gate.get_mut("hgl-ai").unwrap().tier3_paths =
             Some(github::default_tier3_paths("hgl-ai"));
+        for spec in &expected.spec_repos {
+            expected.gate.get_mut(spec).unwrap().owner_bar = true;
+        }
         assert_eq!(cfg.github, expected);
         let saved = toml::to_string(&cfg).unwrap();
         let reloaded: Config = toml::from_str(&saved).unwrap();

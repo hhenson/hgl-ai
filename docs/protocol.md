@@ -546,6 +546,23 @@ standing Ready while it is retained.
   the note. The authors' families are those the bridges record in the task's
   implementor trees (`families` in `task.json` and `HGL_TREES`).
 
+  Architect sign-off uses the same JSON with `"kind":"signoff"` and
+  `"verdict":"clean"`. `gh signoff` posts one comment at the full head before
+  sending the receipt to the controller. The gate checks the sender against the
+  registered architect role and family and excludes seats with an author tree
+  for the PR. Sign-off applies to the recorded head and can carry through
+  verified, conflict-free ROLE-11 merges that leave the PR's own diff unchanged.
+  An explicit GitHub approval from the owner at the current head also satisfies the gate.
+  Independent review still applies when `review_receipt` is enabled.
+
+  The owner-question gate covers the PR, GitHub closing references, explicit
+  `--closes`, and, for same-repository PRs, registered and recorded task
+  bindings and issue numbers from the branch. A configured label or an open
+  `HGL_THREADS` question blocks landing. Failed reads block landing. If only
+  the branch names an issue and its initial label read returns 404, the gate
+  still checks hub questions for that issue. `hgl-ai ask` in a task tree uses
+  that task's `repo#number` when `--issue` is omitted.
+
   A batch receipt has the same `repo`, `main`, `reviewer`, `family`, `model`
   and `limitations` fields. It has `batch` (the batch number), `tip` (the full
   draft head) and `members` (one `{"pr","head","verdict","evidence"}` object
@@ -616,6 +633,7 @@ Builders write verdicts to both buckets until cutover. Gate readers prefer a fin
 `# car <JSON>` is one pull request scheduled to land, for the console's page: per
 repository with a train, the cars in order, then open PRs in preferred and Ready order,
 then open departures waiting for a Ready. Fields: `repo`, `pr`, `position`, `car`,
+`preference` (optional rank in the admission preference list),
 `head`, `base`, `tier`, `author`, `state`, `why`, `receipt`, `bot`, `builds`
 (`platform`, `state`, `builder`, `job`), `since` (this state at this head),
 `ready`, `gate`; absent ones are unknown. The coordinator writes the lines in

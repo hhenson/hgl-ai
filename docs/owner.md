@@ -204,7 +204,7 @@ is the URL fragment (`/telemetry#prs`):
 | Pull requests | number, draft, review bot, unresolved threads, checks passed of all; when read | `HGL_STATE/prs` |
 | Queue | claimable issues in the order work is handed out (`codex-priority`, then `queue_priority`, then oldest), with the titles `backlog` stores (every repository's, private ones too, until hgl-ai#173) | `HGL_STATE/backlog` |
 | Backlog | open issues per repository and label as bars; open, opened, closed and net per day (burndown, 14 days) | `HGL_STATE/backlog`, `HGL_METRICS` |
-| Landings | Scheduled to land: per repository with a train, its cars in order, then the pull requests of the preferred order not entered: tier, author seat and family, state and why in one line (waiting for review or build, merge-only requested, would merge, merging, blocked, held, not entered), receipt at the head, local builds per platform, advisory review bot, time in state and since Ready; no titles (hgl-ai#173). Below, Landed: the newest 50 well-formed lines of `[github] repos`; the merge commit on a row's detail | `HGL_STATE/prs`, `HGL_BUILD/run.*`, `HGL_STATE/landed.log` |
+| Landings | Admitted cars in train order with their proposed main, current step and estimated landing from typical platform build times. A separate queue shows admission preferences, Ready candidates and departures. Both show tier, author seat and family, state and why in one line (waiting for review or build, merge-only requested, would merge, merging, blocked, held, not entered), receipt at the head, local builds per platform, advisory review bot, time in state and since Ready; no titles (hgl-ai#173). Below, Landed: the newest 50 well-formed lines of `[github] repos`; the merge commit on a row's detail | `HGL_STATE/prs`, `HGL_BUILD/run.*`, `HGL_STATE/landed.log` |
 | Conversations | Recent conversation threads, including Slack design threads, with links to reply | Authenticated `GET /api/conversations?kind=conversation` |
 | Status reports | Recent reports with formatted Markdown | Authenticated `GET /api/reports` |
 | Fleet | `mode`, `hold`, stale trees, open questions by priority | `HGL_STATE`, `GET /api/session` |
@@ -318,9 +318,10 @@ repository per day.
    and enable `hgl-ai-train@<repo>.timer`.
 4. After manually landing a train car with `hgl-ai gh land`, run
    `hgl-ai gh train drop <repo> <pr>` so the train advances.
-5. For spec repositories, set `owner_bar = true`. Route review to Astra high,
-   falling back to Carbon high. Merge only with architect sign-off and no open
-   owner question.
+5. For `hgl_spec` and `hgl_core`, set `owner_bar = true` and keep independent
+   review. Route review to Astra high, falling back to Carbon high. Require
+   architect sign-off or exact-head owner approval and clear every associated
+   owner question. `hgl_std` keeps the independent review gate.
 
 ## 6. Commands
 

@@ -69,6 +69,25 @@ struct Dispatch {
     name: Option<String>,
 }
 
+/// A hold prevents reconstructing projected bases from Git. The dispatch
+/// journal supplies possible bases even before the first builder verdict.
+pub(crate) async fn requested_bases_on_hold(
+    bus: &Bus,
+) -> Result<BTreeMap<String, std::collections::BTreeSet<String>>> {
+    let mut bases = BTreeMap::new();
+    for key in bus.state_keys("gate.build.").await? {
+        if let Some(entry) = bus.state_get(&key).await?
+            && let Ok(dispatch) = serde_json::from_str::<Dispatch>(&entry.value)
+        {
+            bases
+                .entry(dispatch.asked.head)
+                .or_insert_with(std::collections::BTreeSet::new)
+                .insert(dispatch.asked.main);
+        }
+    }
+    Ok(bases)
+}
+
 /// All gates share the dispatch intent. Train writes additionally require the landing lock.
 #[derive(Clone, Copy)]
 pub(crate) enum Requests<'a> {

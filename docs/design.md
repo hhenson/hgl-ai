@@ -210,9 +210,12 @@ train = true
 checks = ["docs/readthedocs.org:hgl-project"]   # a commit status
 
 [github.gate.hgl_spec]
+owner_bar = true                      # architect sign-off and no open owner question
+# owner_question_labels = ["needs-owner"]  # default
 review_receipt = true                 # also hgl_core and hgl_std; no named checks or verdicts
 
 [github.gate.hgl_core]
+owner_bar = true
 review_receipt = true
 
 [github.gate.hgl_std]

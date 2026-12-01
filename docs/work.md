@@ -71,6 +71,11 @@ findings, and a `done` note.
   `[github.gate.<repo>] coordinator_lands` opts in (explicit configuration only), the
   coordinator takes them as landing candidates in this order. Repositories in
   `github.spec_repos` require `owner_bar = true` to opt into coordinator landing or the train.
+  An owner-bar PR needs architect sign-off or the owner's approval at its head.
+  The PR and its associated issues must have no open owner questions (PROTO-19).
+  The gate checks configured labels and open questions in `HGL_THREADS` under the landing lock.
+  The owner bar applies to the specification and Core. The standard library uses
+  the independent review receipt.
   On hgl-ai a clean reviewer receipt carries through merges of `main` with no
   conflict outside documentation files once the checks pass at the new head
   (ROLE-10, ROLE-11). A conflict resolved outside `docs/**` and `*.md` gets a
@@ -99,7 +104,11 @@ findings, and a `done` note.
   required commits and recipe revision (BUILD-15). A car removed because its build
   did not run can re-enter with its standing Ready when the gate clears. A failed
   build or review block requires a newer Ready. The train considers open Ready
-  PRs in Ready order, with `train.order.<repo>` overriding priority. If it left with a built or
+  PRs in Ready order, with `train.order.<repo>` overriding priority. Edits to `gh train order`
+  also sort admitted cars behind the last active build, build verdict (including a reusable
+  pass), merge request or landing. A failed verdict stays at its base for the train to process.
+  Unlisted cars keep their relative order. A changed base goes through the gate again,
+  with existing train merges subject to the usual reset checks. If a car left with a built or
   uncertain merge, its head must not contain an unlanded predecessor;
   `gh train status` shows the recorded barriers and who to contact if blocked.
   A pull request that fails leaves the train, and the ones behind it are rebuilt: only the
