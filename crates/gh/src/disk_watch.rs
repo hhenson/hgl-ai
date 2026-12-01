@@ -342,6 +342,8 @@ mod tests {
 
     fn rec(host: &str, free: u64, min: Option<u64>, at: &str) -> HostRecord {
         HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
             host: host.into(),
             bridge: None,
             seats: Vec::new(),
