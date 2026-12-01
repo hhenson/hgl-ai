@@ -330,7 +330,19 @@ async fn register_pr_author(b: &Bus, repo: &str) {
 /// family, and a clean review receipt from another family among the controller's notes
 /// (with notes that are not one for it around it).
 async fn authored_and_reviewed(b: &Bus) {
+    reviewed(b, true).await;
+}
+
+async fn reviewed(b: &Bus, bind_pr: bool) {
     register_pr_author(b, "alpha").await;
+    if bind_pr {
+        crate::authors::record(b, "alpha", 980, [980], [hgl_ai_proto::Family::Gpt])
+            .await
+            .unwrap();
+        crate::authors::record(b, "alpha", 7, [980], [hgl_ai_proto::Family::Gpt])
+            .await
+            .unwrap();
+    }
     let controller = Seat::new("controller").unwrap();
     let note = |kind: Kind, from: &str, pr: u64, body: &str| {
         let mut n =
@@ -712,6 +724,8 @@ impl crate::exec::Gh for Racing {
 
 #[path = "tests/live/alerts.rs"]
 mod alerts;
+#[path = "tests/live/authors.rs"]
+mod authors;
 #[path = "tests/live/bot.rs"]
 mod bot;
 #[path = "tests/live/buildwatch.rs"]

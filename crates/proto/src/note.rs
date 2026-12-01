@@ -61,6 +61,9 @@ pub struct Note {
     /// For a note from `owner`: the handle of the signed-in owner who wrote it (OWN-10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// An implementor Ready's `task.json` authorship at send time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_authors: Option<ReadyAuthors>,
     /// The task's class (docs/roles.md §3): set on `assign`, and on a `sendback` that moves
     /// the task up a class (ROLE-15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,6 +118,7 @@ impl Note {
             pr: None,
             base: None,
             by: None,
+            ready_authors: None,
             class: None,
             sendback_class: None,
             body,
@@ -160,6 +164,16 @@ impl Note {
             && (pr == 0 || self.kind != Kind::Landed || self.repo.is_none() || self.issue == 0)
         {
             return Err(ProtoError::Note("a PR number needs a landed task".into()));
+        }
+        if let Some(authors) = &self.ready_authors
+            && (self.kind != Kind::Ready
+                || self.issue == 0
+                || authors.task.issue == 0
+                || self.repo.as_ref() != Some(&authors.task.repo))
+        {
+            return Err(ProtoError::Note(
+                "Ready authorship needs a matching repository and task".into(),
+            ));
         }
         if let Some(branch) = &self.branch {
             if !matches!(self.kind, Kind::Sendback | Kind::Approved | Kind::Landed)
@@ -234,6 +248,18 @@ impl Note {
             (self.priority != NotePriority::Normal).then(|| format!("priority={}", self.priority));
         let branch = self.branch.as_ref().map(|b| format!("branch={b}"));
         let pr = self.pr.map(|n| format!("pr={n}"));
+        let ready_authors = self.ready_authors.as_ref().map(|authors| {
+            format!(
+                "ready-authors={}:{}",
+                authors.task,
+                authors
+                    .families
+                    .iter()
+                    .map(|family| family.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        });
         for field in [
             Some(self.recipient.as_str()),
             Some(self.kind.as_str()),
@@ -251,6 +277,7 @@ impl Note {
         .chain(branch.as_deref().map(Some))
         .chain(pr.as_deref().map(Some))
         .chain(self.sendback_class.map(|c| Some(c.as_str())))
+        .chain(ready_authors.as_deref().map(Some))
         {
             // Tagged and length-prefixed: no two envelopes encode alike.
             match field {
