@@ -99,7 +99,8 @@ The first body line names runtime and action: `[codex] Ready: hgl-compiler#980 a
   to them.
 - `ready`, `review`, `receipt`, `sendback`, `approved` carry the exact
   40-character head (`git rev-parse HEAD`). A new commit voids every verdict.
-- `ready` notes and receipts name your model family and model.
+- `ready` notes carry the pull request number with `--issue`; receipts name the PR too.
+  `ready` notes and receipts name your model family and model.
 - Build and test with `hgl-ai build run` (each step is capped; exit 0 pass, 1 fail, 3 not
   run). Read its summary, not the log; open the log by byte range only when the summary
   is not enough. Run local builds in the foreground, never background them in the shell;
