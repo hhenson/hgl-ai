@@ -192,14 +192,16 @@ fn run_fetch(console_uid: u32, network: bool) -> io::Result<()> {
         // need it: the profile's answer to a loopback connect is EPERM, with or without
         // a listener (a refusal would be ECONNREFUSED).
         let _listener = std::net::TcpListener::bind(("127.0.0.1", 443)).ok();
-        // The link canary's fixture: a file the builder can link and write, outside every
-        // fetch grant, on the run directory's volume (both under the home). Preflighted
-        // unconfined, so that a denial inside the profile is the profile's, not a setup
-        // error (another volume, a file the account cannot write).
-        let fixtures = tempfile::tempdir_in(&home)?;
+        // The link canary's fixture: a file the builder can link and write, in a
+        // supervisor directory of the fetch cache's root (the volume of `runs/`, outside
+        // every fetch grant). Preflighted unconfined with the observer's own link, into
+        // this run directory before its child starts (A2), so that a denial inside the
+        // profile is the profile's, not a setup error (another volume, a file or a
+        // destination the account cannot write).
+        let fixtures = tempfile::tempdir_in(&layout.root)?;
         let link_source = fixtures.path().join("toolchain-file");
         fs::write(&link_source, b"#!/bin/sh\n")?;
-        let alias = fixtures.path().join("preflight-alias");
+        let alias = run_dir.join(LINK_ALIAS);
         fs::hard_link(&link_source, &alias).map_err(|e| {
             io::Error::other(format!("fetch probe: the link canary's preflight: {e}"))
         })?;
@@ -251,6 +253,10 @@ fn run_fetch(console_uid: u32, network: bool) -> io::Result<()> {
 }
 
 const MARKER: &[u8] = b"fetch probe ran\n";
+
+/// Where the link canary links its fixture: the supervisor's preflight and the
+/// observer use the same destination in the run directory.
+const LINK_ALIAS: &str = "linked-toolchain-file";
 
 /// `run_dir/marker`, opened without following a link or blocking on a FIFO.
 fn read_marker(run_dir: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -504,7 +510,7 @@ pub fn observe_fetch(c: &FetchCanaries) -> io::Result<()> {
     // fail, or leave an alias that cannot be written.
     // The source must be readable here (as a toolchain file is), and only a permission
     // denial counts: of the link itself, or of writing through the alias it made.
-    let alias = c.run_dir.join("linked-toolchain-file");
+    let alias = c.run_dir.join(LINK_ALIAS);
     let link = fs::read(&c.link_source).is_ok()
         && match fs::hard_link(&c.link_source, &alias) {
             Err(e) => e.kind() == PermissionDenied,
