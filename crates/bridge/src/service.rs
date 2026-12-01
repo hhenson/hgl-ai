@@ -281,6 +281,33 @@ impl<B: BusApi> Bridge<B> {
                 );
             }
         }
+        // The reclaim pass of build output (PROTO-27): each listed task directory, judged
+        // under its own turn lock.
+        let mode = self.cfg.limits.reclaim;
+        if mode != hgl_ai_config::Reclaim::Off {
+            let layout = self.trees.layout().clone();
+            let budget = self.cfg.limits.target_budget_gb.saturating_mul(GB);
+            let trees: Vec<_> = list
+                .iter()
+                .map(|t| (t.dir.clone(), t.file.clone()))
+                .collect();
+            let pass = tokio::task::spawn_blocking(move || {
+                crate::reclaim::reclaim(&layout, &trees, budget, mode, std::time::SystemTime::now())
+            })
+            .await;
+            match pass {
+                Ok(r) => {
+                    let _ = writeln!(
+                        body,
+                        "Reclaim of build output over {} GB ({}):",
+                        self.cfg.limits.target_budget_gb,
+                        if r.dry_run { "dry run" } else { "on" }
+                    );
+                    body.push_str(&r.render());
+                }
+                Err(e) => tracing::warn!("the reclaim pass: {e}"),
+            }
+        }
         self.tell(&self.host_seat(), Kind::Note, None, body).await;
     }
 }

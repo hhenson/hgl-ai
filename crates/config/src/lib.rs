@@ -197,10 +197,32 @@ pub struct Limits {
     /// its primary again (PROTO-17).
     #[serde(default = "default_failover_cooldown")]
     pub failover_cooldown: String,
+    /// The daily reclaim pass of task trees' build output (hgl-ai#538, PROTO-27): `dry-run`
+    /// lists what it would remove, `off` skips it. `on` is not accepted yet: the pass runs
+    /// dry first.
+    #[serde(default)]
+    pub reclaim: Reclaim,
+    /// Decimal GB a task tree's idle `build` directory may use before the pass selects it.
+    #[serde(default = "default_target_budget_gb")]
+    pub target_budget_gb: u64,
 }
 
 pub fn default_failover_cooldown() -> String {
     "1h".into()
+}
+
+pub fn default_target_budget_gb() -> u64 {
+    50
+}
+
+/// `[limits] reclaim`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Reclaim {
+    #[default]
+    DryRun,
+    On,
+    Off,
 }
 
 impl Default for Limits {
@@ -211,6 +233,8 @@ impl Default for Limits {
             stale_after: "3d".into(),
             turn_timeout: "2h".into(),
             failover_cooldown: default_failover_cooldown(),
+            reclaim: Reclaim::default(),
+            target_budget_gb: default_target_budget_gb(),
         }
     }
 }
@@ -862,6 +886,13 @@ impl Config {
         github::validate_pins(&self.github.pins).map_err(ConfigError::Invalid)?;
         github::validate_gates(&self.github.gate, &self.github.spec_repos)
             .map_err(ConfigError::Invalid)?;
+        // The reclaim pass runs dry first (hgl-ai#538): `on` is a later change.
+        if self.limits.reclaim == Reclaim::On {
+            return Err(ConfigError::Invalid(
+                "limits.reclaim: \"on\" is not accepted yet; \"dry-run\" or \"off\" (hgl-ai#538)"
+                    .into(),
+            ));
+        }
         if !parse_duration(&self.github.controller_inbox_overdue).is_some_and(|d| !d.is_zero()) {
             return Err(ConfigError::Invalid(
                 "github.controller_inbox_overdue: expected a positive duration".into(),
@@ -1126,6 +1157,21 @@ model = "claude-opus-5-5-high"
         let mut bad = Config::new("h");
         bad.limits.failover_cooldown = "soon".into();
         assert!(bad.validate().is_err());
+    }
+
+    /// hgl-ai#538: the reclaim pass is a dry run by default, and `on` is not accepted yet.
+    #[test]
+    fn reclaim_runs_dry_first() {
+        let c = Config::new("h");
+        assert_eq!(c.limits.reclaim, Reclaim::DryRun);
+        assert_eq!(c.limits.target_budget_gb, 50);
+        let t = "host = \"h\"\n[limits]\nmemcap_gb = 8\nmin_free_gb = 10\nstale_after = \"3d\"\nturn_timeout = \"2h\"\nreclaim = \"off\"\n";
+        let c: Config = toml::from_str(t).unwrap();
+        assert_eq!(c.limits.reclaim, Reclaim::Off);
+        let mut on = Config::new("h");
+        on.limits.reclaim = Reclaim::On;
+        let e = on.validate().unwrap_err().to_string();
+        assert!(e.contains("limits.reclaim"), "{e}");
     }
 
     #[test]
