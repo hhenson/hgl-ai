@@ -141,6 +141,10 @@ the gate with its own config. Delegated requests use the registered task and
 require automatic gate checks. For a landing train, enable
 `[github.gate.hgl-ai] train = true` in both configurations and give the lander
 access to the train state. The helper rechecks the queued front under the lock.
+Automatic landings exclude PRs labelled `risk-high`, `hold`, or
+`needs-native-check` by default. Configure `auto_land_block_labels` in the
+repository's gate table in both the coordinator and lander. `risk-high` on the
+PR or a linked issue always blocks auto-landing.
 Set `hosted = "advisory"` in explicit hgl-ai gate tables after deploying the
 updated binary to both the coordinator and lander. The gate reports non-passing
 hosted checks after every configured local verdict passes for the head on current
