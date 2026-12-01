@@ -2871,9 +2871,22 @@ fn exclude(e: &Env, pattern: &str) {
 #[test]
 fn a_merged_clean_tree_is_removed_with_its_branch() {
     let e = env();
-    let (dir, h) = pushed_tree(&e, 90);
-    // Build output git ignores goes with it.
+    let (dir, _) = pushed_tree(&e, 90);
+    // Build output git ignores goes with it, at its real root: `target/` beside the
+    // tracked `Cargo.toml`, `__pycache__/` beside a `.py` file.
+    let src = dir.join("src");
+    commit(&e.git, &src, "Cargo.toml", "[package]\n", "a crate");
+    std::fs::create_dir_all(src.join("pkg")).unwrap();
+    let h = commit(&e.git, &src, "pkg/m.py", "x = 1\n", "a module");
+    push(
+        &e,
+        &src,
+        read_task(&dir).unwrap().branch.as_deref().unwrap(),
+    );
     exclude(&e, "target/");
+    exclude(&e, "__pycache__/");
+    std::fs::create_dir_all(dir.join("src/pkg/__pycache__")).unwrap();
+    std::fs::write(dir.join("src/pkg/__pycache__/m.cpython-312.pyc"), "c").unwrap();
     std::fs::create_dir_all(dir.join("src/target/debug")).unwrap();
     std::fs::write(dir.join("src/target/debug/bin"), vec![0u8; 200_000]).unwrap();
     let local = read_task(&dir).unwrap().local().unwrap().to_string();
@@ -2943,7 +2956,7 @@ fn a_head_the_merged_pull_request_contains_is_removed() {
 #[test]
 fn anything_that_could_be_lost_keeps_the_tree() {
     type Setup = fn(&Env, &Path, &str) -> Option<Gh>;
-    let cases: [(&str, Setup); 20] = [
+    let cases: [(&str, Setup); 26] = [
         ("no commits of the task", |e, d, _| {
             let start = read_task(d).unwrap().start;
             e.git
@@ -3023,6 +3036,46 @@ fn anything_that_could_be_lost_keeps_the_tree() {
         }),
         ("cannot be read", |_, d, _| {
             std::fs::write(d.join("src/.git"), "gitdir: ../missing-metadata\n").unwrap();
+            None
+        }),
+        // Sendback 7167: build output only at its real root.
+        ("ignored notes/build/ is not build output", |e, d, _| {
+            exclude(e, "build/");
+            std::fs::create_dir_all(d.join("src/notes/build")).unwrap();
+            std::fs::write(d.join("src/notes/build/draft.md"), "draft").unwrap();
+            None
+        }),
+        ("ignored target/ is not build output", |e, d, _| {
+            // No `Cargo.toml` beside it.
+            exclude(e, "target/");
+            std::fs::create_dir_all(d.join("src/target")).unwrap();
+            std::fs::write(d.join("src/target/draft.md"), "draft").unwrap();
+            None
+        }),
+        ("ignored target/draft.md is not build output", |e, d, _| {
+            exclude(e, "*.md");
+            std::fs::create_dir_all(d.join("src/target")).unwrap();
+            std::fs::write(d.join("src/target/draft.md"), "draft").unwrap();
+            None
+        }),
+        ("ignored orphan.pyc is not build output", |e, d, _| {
+            exclude(e, "*.pyc");
+            std::fs::write(d.join("src/orphan.pyc"), "no source beside it").unwrap();
+            None
+        }),
+        // Sendback 7167: a symlink or FIFO named like a bridge directory is not one.
+        ("tmp beside src is not the bridge's", |_, d, _| {
+            std::fs::remove_dir_all(d.join("tmp")).unwrap();
+            std::os::unix::fs::symlink(d.join("src"), d.join("tmp")).unwrap();
+            None
+        }),
+        ("build beside src is not the bridge's", |_, d, _| {
+            std::fs::remove_dir_all(d.join("build")).unwrap();
+            let ok = std::process::Command::new("mkfifo")
+                .arg(d.join("build"))
+                .status()
+                .unwrap();
+            assert!(ok.success());
             None
         }),
         // r6 on 213acbce: each allowlisted name of its own type only.

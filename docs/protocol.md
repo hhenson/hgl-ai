@@ -334,10 +334,12 @@ alert is sent once per standing Ready while it is retained.
      removal.
   4. The checkout, read with pinned flags and no git warning: no `skip-worktree` or
      `assume-unchanged` bit; `git status --porcelain=v2 --untracked-files=all
-     --ignored=matching --ignore-submodules=none` shows nothing staged, unstaged or untracked, and ignored
-     paths only build output, of its type (directories `target/`, `node_modules/`,
-     `dist/`, `build/`, `.venv/`, `__pycache__/` and anything under them; `*.pyc` files);
-     `HEAD` unchanged since step 2.
+     --ignored=matching --ignore-submodules=none` shows nothing staged, unstaged or
+     untracked, and ignored paths only build output at its real root, as git names it:
+     `target/` beside `Cargo.toml`; `node_modules/` beside `package.json`; `dist/`, `build/`, `.venv/` beside
+     their tool's manifest; `__pycache__/` beside a `.py` file; a `*.pyc` file beside its
+     `.py` or in such a `__pycache__/`. Not a path under one, not one elsewhere, not one of
+     another type. `HEAD` unchanged since step 2.
   5. The record leaves `task.json` for `task.removing.json`, naming no branch: no tree to
      reuse from here, and a removal finished by anyone deletes no branch. `git worktree
      remove` without `--force` is the last gate (refused: the record goes back). Then the

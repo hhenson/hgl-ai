@@ -19,7 +19,7 @@
 //!    consulted. A review tree's pull request (its task's number) is merged or closed.
 //! 4. The checkout, read with pinned flags and no warning: no `skip-worktree` or
 //!    `assume-unchanged` bit; `git status` shows nothing staged, unstaged or untracked; an
-//!    ignored path only under a known build-output path, of its type ([`is_build_output`]);
+//!    ignored path only build output at its real root ([`is_build_output`]);
 //!    `HEAD` unchanged since step 2.
 //! 5. The record leaves `task.json` for [`REMOVING_FILE`], naming no branch: from here the
 //!    directory is no tree to reuse, and a removal finished by anyone else deletes no
@@ -89,28 +89,89 @@ pub const BRIDGE_ENTRIES: [(&str, bool); 8] = [
     ("build-logs", true),
 ];
 
-/// Directory names whose contents are build output: an ignored path under one is
-/// disposable, any other ignored path keeps the tree.
-const BUILD_OUTPUT: [&str; 6] = [
-    "target",
-    "node_modules",
-    "dist",
-    "build",
-    ".venv",
-    "__pycache__",
+/// Build-output directories, each with the manifests that make one its tool's output root:
+/// the directory counts only beside one of them (a regular file). Any other ignored path
+/// keeps the tree.
+const BUILD_OUTPUT: [(&str, &[&str]); 5] = [
+    ("target", &["Cargo.toml"]),
+    ("node_modules", &["package.json"]),
+    ("dist", &["package.json", "pyproject.toml", "setup.py"]),
+    (
+        "build",
+        &[
+            "CMakeLists.txt",
+            "pyproject.toml",
+            "setup.py",
+            "package.json",
+            "build.gradle",
+            "build.gradle.kts",
+        ],
+    ),
+    (".venv", &["pyproject.toml", "setup.py", "requirements.txt"]),
 ];
 
-/// Whether an ignored path, as `git status` names it relative to the checkout (a directory
-/// with a trailing `/`), is build output: anything under a [`BUILD_OUTPUT`] directory, such
-/// a directory itself, or a `.pyc` regular file. A file named like a build directory, or a
-/// directory named like a `.pyc` file, is not.
-pub fn is_build_output(path: &str) -> bool {
+/// Whether an ignored path, as `git status --ignored=matching` names it relative to checkout
+/// `src` (a directory with a trailing `/`), is build output at its real root, checked on
+/// disk, nothing followed through a symlink:
+/// - a [`BUILD_OUTPUT`] directory beside one of its manifests;
+/// - a `__pycache__` directory beside a `.py` file;
+/// - a `.pyc` regular file beside its `.py`, or in such a `__pycache__`.
+///
+/// Nothing else: not a path under one of these (git names the root itself), not one named
+/// so elsewhere, not a file named like a directory or the reverse.
+pub fn is_build_output(src: &Path, path: &str) -> bool {
     let dir = path.ends_with('/');
-    let mut parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
-    let leaf = parts.pop().unwrap_or_default();
-    parts.iter().any(|p| BUILD_OUTPUT.contains(p))
-        || (dir && BUILD_OUTPUT.contains(&leaf))
-        || (!dir && leaf.ends_with(".pyc"))
+    let rel = Path::new(path.trim_end_matches('/'));
+    let Some(leaf) = rel.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if rel
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return false;
+    }
+    let at = src.join(rel);
+    let parent = at.parent().unwrap_or(src);
+    if dir {
+        if !is_dir(&at) {
+            return false;
+        }
+        if leaf == "__pycache__" {
+            return has_python(parent);
+        }
+        BUILD_OUTPUT
+            .iter()
+            .find(|(n, _)| *n == leaf)
+            .is_some_and(|(_, manifests)| manifests.iter().any(|m| is_file(&parent.join(m))))
+    } else {
+        let Some(stem) = leaf.strip_suffix(".pyc") else {
+            return false;
+        };
+        is_file(&at)
+            && (is_file(&parent.join(format!("{stem}.py")))
+                || (parent.file_name().is_some_and(|n| n == "__pycache__")
+                    && is_dir(parent)
+                    && parent.parent().is_some_and(has_python)))
+    }
+}
+
+fn is_file(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+}
+
+fn is_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+}
+
+/// Whether directory `d` holds a `.py` regular file.
+fn has_python(d: &Path) -> bool {
+    std::fs::read_dir(d).is_ok_and(|rd| {
+        rd.flatten().any(|e| {
+            e.file_name().to_str().is_some_and(|n| n.ends_with(".py"))
+                && e.file_type().is_ok_and(|t| t.is_file())
+        })
+    })
 }
 
 /// Whether `a` and `b` are the record of the same tree: the same seat, task and kind, made
@@ -451,7 +512,7 @@ impl Trees {
         )?;
         for line in status.lines() {
             match line.split_once(' ') {
-                Some(("!", path)) if is_build_output(path) && of_its_type(src, path) => {}
+                Some(("!", path)) if is_build_output(src, path) => {}
                 Some(("!", path)) => return Err(format!("ignored {path} is not build output")),
                 Some(("?", path)) => return Err(format!("untracked {path}")),
                 _ if line.starts_with('#') => {}
@@ -465,14 +526,6 @@ impl Trees {
         }
         Ok(())
     }
-}
-
-/// Whether the ignored `path` in checkout `src` is, on disk, what `git status` named: a
-/// directory for a trailing `/`, else a regular file. A symlink is neither.
-fn of_its_type(src: &Path, path: &str) -> bool {
-    let dir = path.ends_with('/');
-    std::fs::symlink_metadata(src.join(path.trim_end_matches('/')))
-        .is_ok_and(|m| if dir { m.is_dir() } else { m.is_file() })
 }
 
 /// Write `f` as the directory's [`REMOVING_FILE`], atomically.
@@ -501,33 +554,80 @@ fn first_line(s: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Build output only at its real root, of its type (sendback 7167 on 213acbce).
     #[test]
-    fn build_output_is_an_allowlist() {
-        for p in [
-            "target/",
-            "a/target/debug/x",
-            "node_modules/",
-            "web/dist/",
-            "build/",
-            ".venv/",
-            "pkg/__pycache__/",
-            "pkg/m.pyc",
+    fn build_output_is_an_allowlist_at_real_roots() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path();
+        let file = |p: &str| {
+            let p = src.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        };
+        let dir = |p: &str| std::fs::create_dir_all(src.join(p)).unwrap();
+        for f in [
+            "Cargo.toml",
+            "web/package.json",
+            "py/pyproject.toml",
+            "py/pkg/m.py",
+            "py/pkg/n.py",
+            "notes/draft.md",
+            "docs/index.md",
+            "target/notes.md",
+            "build",
+            "py/pkg/n.pyc",
+            "py/pkg/__pycache__/m.cpython-312.pyc",
+            "py/pkg/orphan.pyc",
         ] {
-            assert!(is_build_output(p), "{p}");
+            file(f);
         }
         for p in [
-            "notes.md",
-            "draft/",
-            "secrets.env",
-            "targets/x",
-            "a/distro/",
-            // Of the wrong type: a file named like a build directory, a directory named
-            // like a `.pyc` file.
-            "build",
+            "target",
+            "web/node_modules",
             "web/dist",
-            "notes.pyc/",
+            "web/build",
+            "py/.venv",
+            "py/pkg/__pycache__",
+            "docs/build",
+            "notes/target",
+            "notes/__pycache__",
+            "py/pkg/notes.pyc",
+            "node_modules",
         ] {
-            assert!(!is_build_output(p), "{p}");
+            dir(p);
+        }
+        for p in [
+            "target/",
+            "web/node_modules/",
+            "web/dist/",
+            "web/build/",
+            "py/.venv/",
+            "py/pkg/__pycache__/",
+            "py/pkg/n.pyc",
+            "py/pkg/__pycache__/m.cpython-312.pyc",
+        ] {
+            assert!(is_build_output(src, p), "{p}");
+        }
+        for p in [
+            "notes/draft.md",
+            "draft/",
+            // Not at a real root: no manifest or `.py` beside it.
+            "docs/build/",
+            "notes/target/",
+            "notes/__pycache__/",
+            "node_modules/",
+            "py/pkg/orphan.pyc",
+            // Under a build directory is not the root itself.
+            "target/notes.md",
+            // Of the wrong type, or not as named.
+            "build",
+            "build/",
+            "web/dist",
+            "py/pkg/notes.pyc/",
+            "absent/target/",
+            "../target/",
+        ] {
+            assert!(!is_build_output(src, p), "{p}");
         }
     }
 }
