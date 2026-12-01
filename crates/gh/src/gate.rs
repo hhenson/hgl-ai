@@ -26,18 +26,19 @@
 //! needs; [`evaluate`] fetches facts until it decides, and acts unless it is a dry run.
 
 mod carry;
+mod signoff;
 pub(crate) mod stack;
 
 use std::collections::BTreeMap;
 
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::redact::single_line;
-use hgl_ai_proto::{Family, ReviewReceipt, Verdict};
+use hgl_ai_proto::{Family, ReceiptKind, ReviewReceipt, Verdict};
 use serde_json::Value;
 
 use crate::builds::Requests;
 pub use crate::builds::{GateBuilds, VerdictState};
-use crate::exec::{self, Gh};
+use crate::exec::{self, Gh, MergeRequest};
 use crate::guard::Guard;
 use crate::intent::{self, Change, Lander};
 use crate::landing::{self, Put, Verdict as Landing};
@@ -462,6 +463,7 @@ pub struct Facts {
     pub update_files: Option<(FileList, FileList)>,
     /// Receipts for this PR, with clean delta receipts restricted to bases on actual main.
     pub receipts: Option<std::result::Result<Vec<SeenReceipt>, String>>,
+    pub(crate) signoff: Option<signoff::Signoff>,
     /// The model families of the task's authors, or why they could not be read.
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
     /// The verified first-parent chain, excluding the head and ending at the reviewed commit.
@@ -484,6 +486,7 @@ pub enum Need {
     Diff,
     UpdateFiles,
     Receipts,
+    Signoff,
     Authors,
     ReceiptCarry,
 }
@@ -1007,6 +1010,28 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             false,
         );
     }
+    if rules.owner_bar {
+        match need!(f.signoff, Need::Signoff) {
+            signoff::Signoff::Missing => {
+                return done(
+                    Kind::Blocked,
+                    format!(
+                        "{line} needs architect sign-off or owner approval at the head BLOCKED"
+                    ),
+                    true,
+                );
+            }
+            signoff::Signoff::Unverified(e) => {
+                return done(
+                    Kind::Blocked,
+                    format!("{line} architect sign-off carry could not be checked ({e}) BLOCKED"),
+                    true,
+                );
+            }
+            signoff::Signoff::Owner => line.push_str(" owner sign-off"),
+            signoff::Signoff::Architect(_) => line.push_str(" architect sign-off"),
+        }
+    }
     if opts.train {
         if !rules.verdicts.is_empty() {
             let verdicts = need!(f.verdicts, Need::Verdicts);
@@ -1417,30 +1442,47 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
     head: &str,
     ahead: &str,
 ) -> Result<bool> {
-    if repo != RECEIPT_CARRY_REPO || !s.gate_rules(repo).receipt {
+    let rules = s.gate_rules(repo);
+    if repo != RECEIPT_CARRY_REPO || !rules.receipt {
         return Ok(false);
     }
     let pr = fetch_pr(gh, s, repo, number).await?;
     if pr.head != head {
         return Ok(false);
     }
-    let authors = crate::authors::authors(bus, repo, number, &pr.branch, None).await?;
+    let mut authors = crate::authors::authors(bus, repo, number, &pr.branch, None).await?;
     let mut facts = Facts {
         pr,
+        main: Some(ahead.to_owned()),
         ..Facts::default()
     };
+    if rules.owner_bar {
+        let signoff = signoff::check(gh, s, Some(bus), repo, &facts, &rules, None).await?;
+        if matches!(
+            signoff,
+            signoff::Signoff::Missing | signoff::Signoff::Unverified(_)
+        ) {
+            return Ok(false);
+        }
+        signoff.add_families(&mut authors);
+    }
     facts.authors = Some(Ok(authors));
     facts.receipts = Some(Ok(receipts_on_main(gh, s, bus, repo, number).await?));
     let verdicts = carry_verdicts(&facts);
     if verdicts.get(head) == Some(&Verdict::Findings) {
         return Ok(false);
     }
-    Ok(
-        carry::from_remote(&s.receipt_carry_url, head, ahead, &verdicts)
-            .await
-            .map_err(Error::Invalid)?
-            .is_some(),
+    Ok(carry::from_remote(
+        &s.receipt_carry_url,
+        head,
+        ahead,
+        &verdicts,
+        gh.git_read_token(),
+        carry::Policy::Review,
     )
+    .await
+    .map_err(Error::Invalid)?
+    .is_some())
 }
 
 /// ROLE-11 over what was read: a clean receipt for the given head, sent by the reviewer it
@@ -1704,6 +1746,16 @@ pub async fn main_head<G: Gh>(gh: &G, s: &Settings, repo: &str) -> Result<String
         .ok_or_else(|| resp("git/ref/heads/main", "no object.sha of 40 hex"))
 }
 
+async fn parents<G: Gh>(gh: &G, full: &str, head: &str) -> Result<Vec<String>> {
+    let commit = exec::get(gh, &format!("repos/{full}/git/commits/{head}")).await?;
+    Ok(commit["parents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|parent| parent["sha"].as_str().map(String::from))
+        .collect())
+}
+
 /// Notes read per pass over the controller's notes for receipts.
 const RECEIPT_WINDOW: usize = 1000;
 
@@ -1733,6 +1785,17 @@ pub(crate) async fn receipts_on_main(
 /// The review receipts of every pull request, as [`receipts`] reads them.
 pub(crate) async fn all_receipts(bus: &Bus, s: &Settings) -> Result<Vec<SeenReceipt>> {
     let hosts = bus.hosts().await?;
+    read_receipts(bus, s, |r| {
+        r.kind == ReceiptKind::Review && state::reviewer_family_matches(&hosts, r) != Some(false)
+    })
+    .await
+}
+
+async fn read_receipts(
+    bus: &Bus,
+    s: &Settings,
+    eligible: impl Fn(&ReviewReceipt) -> bool + Send,
+) -> Result<Vec<SeenReceipt>> {
     let mut out = Vec::new();
     let mut from = 1;
     let mut seats = vec![s.controller.clone()];
@@ -1749,9 +1812,7 @@ pub(crate) async fn all_receipts(bus: &Bus, s: &Settings) -> Result<Vec<SeenRece
         for sn in got {
             let receipt =
                 state::bound_receipt(&s.owner, &sn.note, sn.note.recipient == s.controller);
-            if let Some(r) = receipt
-                && state::reviewer_family_matches(&hosts, &r) != Some(false)
-            {
+            if let Some(r) = receipt.filter(&eligible) {
                 let seen = SeenReceipt {
                     sender: sn.note.sender.to_string(),
                     receipt: r,
@@ -1804,15 +1865,7 @@ async fn fill<G: Gh>(
                 Some(stack::predecessor(gh, &r, n, &head, main, f.verdict_base.as_deref()).await?);
         }
         Need::Parents => {
-            let v = exec::get(gh, &format!("repos/{r}/git/commits/{head}")).await?;
-            let parents = v
-                .get("parents")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|p| p.get("sha").and_then(Value::as_str).map(String::from))
-                .collect();
-            f.parents = Some(parents);
+            f.parents = Some(parents(gh, &r, &head).await?);
         }
         Need::Verdicts => {
             // A stacked head includes the changes of the car ahead. Compare only
@@ -1932,12 +1985,20 @@ async fn fill<G: Gh>(
                 None => Err(NO_HUB.into()),
             });
         }
+        Need::Signoff => {
+            f.signoff = Some(Box::pin(signoff::check(gh, s, bus, repo, f, rules, closes)).await?);
+        }
         Need::Authors => {
             f.authors = Some(match bus {
                 Some(b) => {
                     match crate::authors::authors(b, repo, f.pr.number, &f.pr.branch, closes).await
                     {
-                        Ok(authors) => Ok(authors),
+                        Ok(mut families) => {
+                            if let Some(signoff) = &f.signoff {
+                                signoff.add_families(&mut families);
+                            }
+                            Ok(families)
+                        }
                         Err(Error::Invalid(error)) if error == crate::authors::TASK_UNKNOWN => {
                             Err(error)
                         }
@@ -1953,7 +2014,15 @@ async fn fill<G: Gh>(
                 .as_deref()
                 .ok_or_else(|| resp("receipt carry", "no main"))?;
             let from = if repo == RECEIPT_CARRY_REPO {
-                carry::from_remote(&s.receipt_carry_url, &head, main, &carry_verdicts(f)).await
+                carry::from_remote(
+                    &s.receipt_carry_url,
+                    &head,
+                    main,
+                    &carry_verdicts(f),
+                    gh.git_read_token(),
+                    carry::Policy::Review,
+                )
+                .await
             } else {
                 let parent = f
                     .parents
@@ -2332,6 +2401,20 @@ async fn evaluate_with<G: Gh>(
                 if let Some(outcome) = recheck_tier(gh, s, repo, &f, bus, opts.closes).await? {
                     return Ok(outcome);
                 }
+                if f.signoff == Some(signoff::Signoff::Owner)
+                    && !merge::owner_signoff(
+                        gh,
+                        &MergeRequest::new(&s.full(repo), number, &f.pr.head)?,
+                    )
+                    .await?
+                {
+                    return Ok(Outcome::new(
+                        Kind::Blocked,
+                        format!("{line} owner approval changed BLOCKED"),
+                        true,
+                        &f.pr.head,
+                    ));
+                }
                 // Every outcome of the merge step is the approved gate's.
                 let merging = merge_step(
                     gh,
@@ -2709,6 +2792,7 @@ mod tests {
             diff: Some(Ok(fixture("pr.diff"))),
             update_files: None,
             receipts: Some(Ok(vec![seen("r1", receipt())])),
+            signoff: None,
             authors: Some(Ok(vec![Family::Gpt])),
             receipt_carry: None,
             tier: Some(LandingTier::Labeled(3)),
