@@ -13,6 +13,8 @@ use hgl_ai_proto::{CONSOLE_PREFIX, Kind, Note, OWNER_PREFIX, Seat};
 
 use crate::{App, Error};
 
+/// How long `run` waits for the hub before serving, to take back kept sign-ins.
+const RESTORE_WAIT: Duration = Duration::from_secs(10);
 /// A failed fold is tried again after this long.
 pub const FOLD_RETRY: Duration = Duration::from_secs(2);
 /// Between attempts to reach the hub.
@@ -772,7 +774,15 @@ pub async fn run(cfg: hgl_ai_config::Config) -> Result<(), Error> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let app = Arc::new(App::new(cfg)?);
     let addr = app.console.listen_addr().map_err(Error::Config)?;
-    // Restoration and the owner-feed gate run in the background, never blocking the listener.
+    // Take back sign-ins before the first request when the hub answers soon. Disk notices
+    // stay out of this startup path: their retry gates only the background owner feed.
+    if let Ok(Ok(b)) = tokio::time::timeout(RESTORE_WAIT, Bus::connect(&app.cfg)).await {
+        let b = Arc::new(b);
+        app.set_hub(b.clone());
+        restore(&app, &b).await;
+        app.restored
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     tokio::spawn(start_background(app.clone()));
     let router = crate::router(app.clone());
     match (&app.console.tls_cert, &app.console.tls_key) {
