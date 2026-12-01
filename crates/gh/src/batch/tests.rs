@@ -326,6 +326,7 @@ async fn register(bus: &Bus, repo: &Repo) {
         updated_at: hgl_ai_proto::utc_now_stamp(),
         accounts_capable: true,
         seats: vec![SeatRecord {
+            profile: None,
             seat: Seat::new("r1").unwrap(),
             role: Role::Reviewer,
             runtime: Runtime::Claude,

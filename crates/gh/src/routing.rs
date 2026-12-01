@@ -2499,6 +2499,7 @@ mod tests {
             seats: [("r1", Family::Claude), ("r2", Family::Gemini)]
                 .into_iter()
                 .map(|(name, family)| SeatRecord {
+                    profile: None,
                     seat: seat(name),
                     role: Role::Reviewer,
                     runtime: Runtime::Agy,

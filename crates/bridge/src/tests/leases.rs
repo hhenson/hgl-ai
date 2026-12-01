@@ -185,6 +185,7 @@ fn controllers_are_not_served_unless_named() {
         name: seat("claude"),
         role: Role::Controller,
         binding: Binding {
+            profile: None,
             runtime: Runtime::Claude,
             family: None,
             tier: Some(Tier::Frontier),
@@ -247,6 +248,7 @@ async fn a_seat_another_hosts_bridge_serves_is_not_served() {
         power: Default::default(),
         host: "build-2".into(),
         seats: vec![hgl_ai_proto::SeatRecord {
+            profile: None,
             seat: seat("w1"),
             role: Role::Implementor,
             runtime: Runtime::Codex,
