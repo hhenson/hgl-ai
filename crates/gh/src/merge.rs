@@ -278,6 +278,24 @@ enum OwnerReview {
 /// The bot reads every review page on retry. Only the owner's latest decisive review
 /// can satisfy the approval step. GitHub supplies the login and commit ID.
 async fn owner_review<G: Gh>(gh: &G, request: &MergeRequest) -> Result<OwnerReview> {
+    let latest = latest_owner_review(gh, request).await?;
+    Ok(match latest.as_ref() {
+        Some(r) if r["state"] == "CHANGES_REQUESTED" => OwnerReview::ChangesRequested,
+        Some(r) if approved(r, request) => {
+            OwnerReview::Approved(r["id"].as_u64().filter(|_| r["body"] == APPROVAL_BODY))
+        }
+        _ => OwnerReview::Needed,
+    })
+}
+
+/// An explicit owner review at this head satisfies the architect sign-off gate.
+pub(crate) async fn owner_signoff<G: Gh>(gh: &G, request: &MergeRequest) -> Result<bool> {
+    Ok(latest_owner_review(gh, request)
+        .await?
+        .is_some_and(|review| approved(&review, request) && review["body"] != APPROVAL_BODY))
+}
+
+async fn latest_owner_review<G: Gh>(gh: &G, request: &MergeRequest) -> Result<Option<Value>> {
     let text = gh
         .read_bounded(
             &format!("{}/reviews?per_page=100", request.pull),
@@ -289,21 +307,13 @@ async fn owner_review<G: Gh>(gh: &G, request: &MergeRequest) -> Result<OwnerRevi
     if pages.is_empty() || !pages.iter().all(Value::is_array) {
         return Err(crate::invalid("unreadable approval reviews"));
     }
-    let reviews = exec::flatten(pages);
-    let latest = reviews.iter().rev().find(|r| {
+    Ok(exec::flatten(pages).into_iter().rev().find(|r| {
         by_owner(r, request)
             && matches!(
                 r["state"].as_str(),
                 Some("APPROVED" | "DISMISSED" | "CHANGES_REQUESTED")
             )
-    });
-    Ok(match latest {
-        Some(r) if r["state"] == "CHANGES_REQUESTED" => OwnerReview::ChangesRequested,
-        Some(r) if approved(r, request) => {
-            OwnerReview::Approved(r["id"].as_u64().filter(|_| r["body"] == APPROVAL_BODY))
-        }
-        _ => OwnerReview::Needed,
-    })
+    }))
 }
 
 async fn read_target<G: Gh>(
@@ -1102,6 +1112,23 @@ mod tests {
             }
         );
         assert_eq!(calls(&gh, "-X"), 0);
+    }
+
+    #[tokio::test]
+    async fn owner_signoff_requires_a_current_explicit_owner_approval() {
+        let target = MergeRequest::new("o/r", 7, HEAD).unwrap();
+        for (login, commit, body, accepted) in [
+            ("o", HEAD, "agreed", true),
+            ("other", HEAD, "agreed", false),
+            ("o", OTHER, "agreed", false),
+            ("o", HEAD, APPROVAL_BODY, false),
+        ] {
+            let gh = FakeGh::default().on(
+                "/reviews?",
+                &json!([{"user":{"login":login},"commit_id":commit,"state":"APPROVED","body":body}]).to_string(),
+            );
+            assert_eq!(owner_signoff(&gh, &target).await.unwrap(), accepted);
+        }
     }
 
     #[tokio::test]

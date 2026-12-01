@@ -42,6 +42,12 @@ pub fn redirect(g: &Github, note: &mut Note) -> Result<()> {
             }
             return Ok(());
         };
+        if receipt.kind == hgl_ai_proto::ReceiptKind::Signoff {
+            if !to_controller {
+                return Err(invalid("sign-off receipts go to the controller"));
+            }
+            return Ok(());
+        }
         routed.repo = Some(receipt.repo);
         routed.issue = receipt.pr;
     } else if routed.kind != Kind::Ready {
@@ -2330,6 +2336,7 @@ mod tests {
         let reviewer = Seat::new("r1").unwrap();
         let head = "a".repeat(40);
         let receipt = ReviewReceipt {
+            kind: hgl_ai_proto::ReceiptKind::Review,
             repo: "hgl-compiler".into(),
             pr: 17,
             head: head.clone(),
@@ -2870,6 +2877,7 @@ mod tests {
             n.kind = Kind::Receipt;
             n.sender = r1.clone();
             n.body = serde_json::to_string(&ReviewReceipt {
+                kind: hgl_ai_proto::ReceiptKind::Review,
                 repo: "alpha".into(),
                 pr: 7,
                 head: head.into(),
