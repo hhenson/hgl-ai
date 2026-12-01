@@ -36,11 +36,12 @@ export function UsageMeters({ store }: { store: Store }) {
       <ul className="meters">
         {rows.map((r) => {
           const used = Number(r.used_pct);
-          const sev = (r.severity ?? "none") as Severity;
+          const activeLimit = all.find((l) => l.id !== r.id && pool(l) === pool(r) && l.limit_status === "Limit reached");
+          const sev = activeLimit ? "crit" : (r.severity ?? "none") as Severity;
           const projected = r.projected == null ? null : Math.min(100, Number(r.projected));
           const resets = stampMs(String(r.resets ?? ""));
           // A reading from before the window reset: what it said, not what is used now.
-          const reset = sev === "reset";
+          const reset = r.severity === "reset";
           const usedText = reset ? `${used}% at the last reading` : `${used}% used`;
           return (
             <li key={r.id} className={`meter sev-${sev}`}>
@@ -63,7 +64,7 @@ export function UsageMeters({ store }: { store: Store }) {
                 {resets !== null ? <> · {reset ? "reset" : "resets"} <Stamp at={resets} /></> : null}
                 {" · "}
                 <span className={`status sev-${sev}`}>
-                  <span aria-hidden="true">{ICON[sev]}</span> {String(r.limit_status ?? WORD[sev])}
+                  <span aria-hidden="true">{ICON[sev]}</span> {activeLimit ? `Limit reached (${String(activeLimit.window)} window)` : String(r.limit_status ?? WORD[sev])}
                 </span>
                 {r.limit_status === "Limit reached" && r.risk === "limit reached" ? null : <>{": "}{String(r.risk ?? "")}</>}
               </p>

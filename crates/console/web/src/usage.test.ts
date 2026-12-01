@@ -43,8 +43,8 @@ it("labels each agy pool and keeps its longest window separate", () => {
     runtime: "agy", account: "0123456789ab", observed_at: "20261201T000000Z",
     buckets: [
       { scope: "gemini", window: "5h", used_pct: 2 },
-      { scope: "claude+gpt", window: "week", used_pct: 100, resets_at: "20261204T000000Z" },
-      { scope: "claude+gpt", window: "5h", used_pct: 100, resets_at: "20261204T000000Z" },
+      { scope: "claude+gpt", window: "week", used_pct: 10, resets_at: "20261204T101428Z" },
+      { scope: "claude+gpt", window: "5h", used_pct: 100, resets_at: "20261204T101428Z" },
       { scope: "kimi", window: "week", used_pct: 20, resets_at: "20261204T000000Z" },
     ],
   }));
@@ -54,6 +54,9 @@ it("labels each agy pool and keeps its longest window separate", () => {
   expect(html).toContain("agy: Gemini");
   expect(html).toContain("agy: Claude+GPT");
   expect(html).toContain("agy: Kimi");
+  expect(html).toContain("10% used");
+  expect(html).toContain("Limit reached (5h window)");
+  expect(html).toContain("2026-12-04");
   expect(html).not.toContain("0123456789ab");
 });
 
