@@ -620,8 +620,36 @@ impl Kind {
     }
 }
 
+/// Bounded reasons that can be recorded and sent to the author on departure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateFailure {
+    Blocked,
+    Review,
+    Findings,
+    Unresolved,
+    ChecksFailed,
+    BuildFailed,
+    BuildNotRun,
+}
+
+impl GateFailure {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Blocked => "gate blocked",
+            Self::Review => "review receipt rejected",
+            Self::Findings => "review findings",
+            Self::Unresolved => "unresolved review threads",
+            Self::ChecksFailed => "checks failed",
+            Self::BuildFailed => "local build failed",
+            Self::BuildNotRun => "local build did not run",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
+    pub(crate) failure: GateFailure,
     /// Its status: read-only ([`Outcome::kind`]), so a landed kind exists only with its
     /// [`LandedMerge`].
     kind: Kind,
@@ -703,6 +731,7 @@ impl Outcome {
             landed: None,
             approved: false,
             waiting_for_verdict: false,
+            failure: GateFailure::Blocked,
         }
     }
 
@@ -740,6 +769,7 @@ impl Outcome {
             landed: Some(m.clone()),
             approved: false,
             waiting_for_verdict: false,
+            failure: GateFailure::Blocked,
         }
     }
 
@@ -777,6 +807,7 @@ impl Outcome {
             landed: None,
             approved: self.approved,
             waiting_for_verdict: false,
+            failure: GateFailure::Blocked,
         }
     }
     /// A landed outcome as such, or the outcome back when it is none.
@@ -867,6 +898,11 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let head = pr.head.as_str();
     let done =
         |kind: Kind, line: String, retry: bool| Step::Done(Outcome::new(kind, line, retry, head));
+    let blocked = |failure: GateFailure, line: String, retry: bool| {
+        let mut outcome = Outcome::new(Kind::Blocked, line, retry, head);
+        outcome.failure = failure;
+        Step::Done(outcome)
+    };
     let tiered = repo.eq_ignore_ascii_case(tier::LANDING_REPO);
     let prefix = if tiered {
         format!("{repo} #{}", pr.number)
@@ -945,8 +981,8 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         );
     }
     if unresolved != 0 {
-        return done(
-            Kind::Blocked,
+        return blocked(
+            GateFailure::Unresolved,
             format!("{line} unresolved threads BLOCKED"),
             false,
         );
@@ -955,26 +991,35 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         return done(Kind::Blocked, format!("{line} draft BLOCKED"), false);
     }
     if opts.train {
-        if !rules.verdicts.is_empty()
-            && let Some(reason) =
-                need!(f.verdicts, Need::Verdicts)
+        if !rules.verdicts.is_empty() {
+            let verdicts = need!(f.verdicts, Need::Verdicts);
+            // A failed build still needs a new Ready when another platform did not run.
+            let failure = if verdicts
+                .iter()
+                .any(|(_, v)| matches!(v, VerdictState::Fail(_)))
+            {
+                Some(GateFailure::BuildFailed)
+            } else if !f.train_conflict
+                && verdicts
                     .iter()
-                    .find_map(|(_, v)| match v {
-                        VerdictState::Fail(_) => Some("failed"),
-                        VerdictState::NotRun(_) if !f.train_conflict => Some("did not run"),
-                        _ => None,
-                    })
-        {
-            return done(
-                Kind::Blocked,
-                format!("{prefix} local build {reason} BLOCKED"),
-                false,
-            );
+                    .any(|(_, v)| matches!(v, VerdictState::NotRun(_)))
+            {
+                Some(GateFailure::BuildNotRun)
+            } else {
+                None
+            };
+            if let Some(failure) = failure {
+                return blocked(
+                    failure,
+                    format!("{prefix} {} BLOCKED", failure.reason()),
+                    false,
+                );
+            }
         }
         // Let an advisory repository obtain its local verdicts even if hosted CI has failed.
         if !hosted_advisory && need!(f.checks, Need::Checks).iter().any(CheckRun::failed) {
-            return done(
-                Kind::Blocked,
+            return blocked(
+                GateFailure::ChecksFailed,
                 format!("{prefix} checks failed BLOCKED"),
                 false,
             );
@@ -1016,8 +1061,8 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                                 if let Some(commit) =
                                     ancestors.iter().find(|sha| threads.bot_at(sha) != 0)
                                 {
-                                    return done(
-                                        Kind::Blocked,
+                                    return blocked(
+                                        GateFailure::Unresolved,
                                         format!(
                                             "{line} unresolved bot P0/P1 threads at carried commit {} BLOCKED",
                                             short(commit)
@@ -1048,8 +1093,12 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                     }
                 }
                 if carried.is_none() {
-                    return done(
-                        Kind::Blocked,
+                    return blocked(
+                        if verdicts.get(head) == Some(&Verdict::Findings) {
+                            GateFailure::Findings
+                        } else {
+                            GateFailure::Review
+                        },
                         format!("{line} reviewed no {why} BLOCKED"),
                         retry,
                     );
@@ -3494,6 +3543,33 @@ mod tests {
                 assert_eq!(outcome(&f, &rules, &opts).kind, Kind::Blocked);
             }
         }
+    }
+
+    #[test]
+    fn train_distinguishes_not_run_from_a_failed_build_on_any_platform() {
+        let rules = settings().gate_rules("hgl-ai");
+        let mut facts = allowed();
+        let opts = Opts {
+            train: true,
+            ..Default::default()
+        };
+        facts.verdicts = Some(vec![(
+            "macos".into(),
+            VerdictState::NotRun("unavailable".into()),
+        )]);
+        assert_eq!(
+            outcome(&facts, &rules, &opts).failure,
+            GateFailure::BuildNotRun
+        );
+        facts
+            .verdicts
+            .as_mut()
+            .unwrap()
+            .push(verdict("linux", false));
+        assert_eq!(
+            outcome(&facts, &rules, &opts).failure,
+            GateFailure::BuildFailed
+        );
     }
 
     #[test]

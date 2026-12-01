@@ -56,7 +56,46 @@ async fn read_batch(gh: &impl Gh, s: &Settings) -> Result<Value> {
     }
     let vars: Vec<(&str, String)> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     let mut pages = exec::graphql(gh, &q, &vars, false).await?;
-    Ok(pages.remove(0))
+    let mut batch = pages.remove(0);
+    for (i, repo) in s.repos.iter().enumerate() {
+        if !s.train_allowed(repo) {
+            continue;
+        }
+        let path = format!("/data/r{i}/pullRequests");
+        let Some(prs) = batch.pointer(&path) else {
+            continue;
+        };
+        if prs
+            .pointer("/pageInfo/hasNextPage")
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            continue;
+        }
+        let cursor = prs
+            .pointer("/pageInfo/endCursor")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::Invalid("missing open PR page cursor".into()))?;
+        let vars = [
+            ("owner", s.owner.clone()),
+            ("r0", repo.clone()),
+            ("endCursor", cursor.into()),
+        ];
+        let pages = exec::graphql(gh, &table::batch_query(1), &vars, true).await?;
+        for page in pages {
+            let next = page
+                .pointer("/data/r0/pullRequests/nodes")
+                .and_then(Value::as_array)
+                .ok_or_else(|| Error::Invalid("missing open PR page".into()))?;
+            let nodes = batch
+                .pointer_mut(&path)
+                .and_then(|prs| prs["nodes"].as_array_mut())
+                .ok_or_else(|| Error::Invalid("missing open PR list".into()))?;
+            nodes.extend_from_slice(next);
+            batch["data"]["rateLimit"] = page["data"]["rateLimit"].clone();
+        }
+    }
+    Ok(batch)
 }
 
 fn parse_batch(s: &Settings, batch: &Value) -> Result<(Vec<PrInfo>, RateLimit, Vec<String>)> {

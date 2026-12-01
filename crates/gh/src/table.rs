@@ -228,13 +228,13 @@ pub fn batch_query(n_repos: usize) -> String {
         .map(|i| format!("  r{i}: repository(owner: $owner, name: $r{i}) {{ ...R }}\n"))
         .collect();
     format!(
-        "query($owner: String!{vars}) {{
+        "query($owner: String!{vars}, $endCursor: String) {{
   rateLimit {{ cost remaining resetAt limit }}
 {repos}}}
 fragment R on Repository {{
   name
   main: ref(qualifiedName: \"refs/heads/main\") {{ target {{ oid }} }}
-  pullRequests(states: OPEN, first: 50, orderBy: {{field: CREATED_AT, direction: ASC}}) {{
+  pullRequests(states: OPEN, first: 50, after: $endCursor, orderBy: {{field: CREATED_AT, direction: ASC}}) {{
     totalCount
     pageInfo {{ hasNextPage endCursor }}
     nodes {{
