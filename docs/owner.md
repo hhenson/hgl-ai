@@ -169,7 +169,8 @@ webhook_file = "<path to the file holding the webhook URL>"
 ```
 
 The webhook chooses the channel. Each post is the notification's title and a console
-link, for a `p1` question or, when there is no `status_channel`, the hourly `p2` batch.
+link, for a `p1` question, the coordinator's `low` or `critical` disk report
+(docs/protocol.md PROTO-26), or, when there is no `status_channel`, the hourly `p2` batch.
 Replies there have no owner effect. The webhook URL is a secret in a mode-0600 file;
 on unix a file open to group or others is refused.
 
@@ -298,14 +299,28 @@ repository per day.
   decision-log failure to recover the record.
 - A fresh session reads the skill, `decision tail`, open threads, `main`, the rule
   list and the screen log since the last digest. Machine memory is not a record.
-- After deploying the advisory gate, set `hosted = "advisory"` in any explicit
-  `[github.gate.hgl-ai]` tables on the coordinator and lander. Wait for the local
-  verdicts at the exact head and current `main` before landing. The landed note
-  links hosted checks that were still pending or failed. GitHub still enforces
-  the repository ruleset.
 - In shadow, compare each digest with the originals and use
   `hgl-ai screen log --since SEQ` to inspect the suggested replies. Originals
   still arrive on the controller inbox on their usual schedule.
+
+### Landing gates
+
+1. Require the repository's builder verdicts for the PR head on current `main`
+   (macOS and Linux for `hgl-ai`). Hosted checks run on PRs and `main` as
+   advisory checks. Triage failures on `main` and fix forward. Revert only
+   when the change is fundamentally wrong.
+2. Any `[github.gate.<repo>]` table replaces the entire built-in gate map.
+   List every repository in use explicitly on the lander, coordinator and
+   controller. Set `train = true` for each repository using the train.
+3. Before the first helper landing, add `CODEOWNERS`, require code-owner and
+   last-push approval in `gated_main`, leave hosted checks out of its required
+   checks, and disable `merge_by_admin`. List the repository in `landing.toml`
+   and enable `hgl-ai-train@<repo>.timer`.
+4. After manually landing a train car with `hgl-ai gh land`, run
+   `hgl-ai gh train drop <repo> <pr>` so the train advances.
+5. For spec repositories, set `owner_bar = true`. Route review to Astra high,
+   falling back to Carbon high. Merge only with architect sign-off and no open
+   owner question.
 
 ## 6. Commands
 

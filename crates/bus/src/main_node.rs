@@ -91,6 +91,8 @@ impl MainNode {
                 .unwrap_or_default(),
             memcap_gb: 0,
             work_root_free_gb: 0,
+            min_free_gb: None,
+            free_measured: false,
         }
     }
 }

@@ -193,6 +193,13 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             if let Ok(text) = sys.read_to_string(&env.config_path) {
                 out.push(github_defaults_check(&text, &c));
             }
+            if c.github.landing_via_sudo {
+                for repo in &c.github.repos {
+                    if c.github.gate.get(repo).is_some_and(|gate| gate.train) {
+                        out.push(landing_train_check(sys, repo));
+                    }
+                }
+            }
             Some(c)
         }
         Ok(None) if managed_client.is_some() => None,
@@ -1266,6 +1273,38 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     out
 }
 
+// The lander's private config is readable by the installed helper.
+fn landing_train_check(sys: &dyn System, repo: &str) -> Check {
+    let name = format!("landing train {repo}");
+    let cmd = Cmd::new("/usr/bin/sudo")
+        .args([
+            "-n",
+            "-u",
+            "hgl-lander",
+            "--",
+            crate::LANDING_HELPER,
+            "--check-train",
+            repo,
+        ])
+        .timeout(PROBE)
+        .bounded_output(1024);
+    match sys.query(&cmd) {
+        Ok(out) if out.ok() => Check::ok(name, "enabled in the landing configuration"),
+        Ok(out) if out.code == Some(3) => Check::fail(
+            name,
+            "repository is not enabled for train landing",
+            format!(
+                "in landing.toml, list {repo} in github.repos and set train = true in [github.gate.\"{repo}\"]"
+            ),
+        ),
+        _ => Check::fail(
+            name,
+            "could not check the landing configuration",
+            "verify the installed landing helper, binary, configuration and sudo access",
+        ),
+    }
+}
+
 // Inspect presence, not values: an explicitly configured empty map disables defaults.
 fn github_defaults_check(text: &str, cfg: &Config) -> Check {
     let parsed = text.parse::<toml::Value>().ok();
@@ -1523,6 +1562,53 @@ mod tests {
             Check::fail("gh", "not on PATH", "install gh").line(),
             "FAIL gh: not on PATH; fix: install gh"
         );
+    }
+
+    #[tokio::test]
+    async fn doctor_checks_only_delegated_train_repositories() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = healthy(dir.path());
+        let mut cfg = Config::load(&f.env.config_path).unwrap();
+        cfg.github.repos = vec!["alpha".into(), "beta".into()];
+        cfg.github.gate.entry("alpha".into()).or_default().train = true;
+        let hub = FakeHub::up();
+        for (sudo, code, expected) in [
+            (false, 0, None),
+            (true, 0, Some(Level::Ok)),
+            (true, 3, Some(Level::Fail)),
+            (true, 1, Some(Level::Fail)),
+        ] {
+            cfg.github.landing_via_sudo = sudo;
+            crate::save_config(&f, &f.env, &cfg).unwrap();
+            f.on(move |cmd| {
+                if cmd.args.iter().any(|arg| arg == "--check-train") {
+                    assert!(sudo);
+                    assert_eq!(cmd.program, "/usr/bin/sudo");
+                    assert_eq!(
+                        cmd.args,
+                        [
+                            "-n",
+                            "-u",
+                            "hgl-lander",
+                            "--",
+                            crate::LANDING_HELPER,
+                            "--check-train",
+                            "alpha"
+                        ]
+                    );
+                    return Output::failure(code, "private marker");
+                }
+                Output::success("")
+            });
+            let checks = run(&f, &hub).await;
+            let train = check(&checks, "landing train alpha");
+            assert_eq!(train.map(|c| c.level), expected);
+            if let Some(train) = train {
+                assert!(!train.line().contains("private marker"));
+                assert_eq!(train.line().contains("train = true"), code == 3);
+            }
+            assert!(check(&checks, "landing train beta").is_none());
+        }
     }
 
     #[tokio::test]
@@ -3117,6 +3203,8 @@ mod tests {
             seats: Vec::new(),
             memcap_gb: 0,
             work_root_free_gb: 0,
+            min_free_gb: None,
+            free_measured: false,
             updated_at: "20261128T000000Z".into(),
             bridge: None,
             accounts_capable,

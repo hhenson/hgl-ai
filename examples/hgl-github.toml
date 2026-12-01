@@ -45,5 +45,20 @@ tier3_paths = [
 [github.gate.hgl-project]
 checks = ["docs/readthedocs.org:hgl-project"]
 
+[github.gate.hgl_spec]
+review_receipt = true
+
+[github.gate.hgl_core]
+review_receipt = true
+
+[github.gate.hgl_std]
+review_receipt = true
+
+[github.gate.hgraph]
+hosted = "required"
+
+[github.gate.hgl-runtime]
+review_receipt = true
+
 [github.gate.homebrew-hgraph]
 checks = ["linux-formula"]

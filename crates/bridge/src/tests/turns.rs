@@ -301,10 +301,7 @@ async fn the_bridges_notes_go_to_the_configured_controller() {
             .stdin
             .contains("The controller is seat `boss`.")
     );
-    let l = h.bus.push(
-        "w1",
-        note(Kind::Landed, "w1", 60, "[claude] Landed: demo#60"),
-    );
+    let l = h.bus.push("w1", landed_for(&h, "w1", 60, false));
     eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
     h.bus.set_state("mode", "drain");
     h.bus.push(

@@ -112,7 +112,13 @@ fn fake_gh(bin: &Path) {
     let gh = bin.join("gh");
     std::fs::write(
         &gh,
-        "#!/bin/sh\ncase \"$1 $2\" in 'pr list') echo '[]';; *) exit 1;; esac\n",
+        r###"#!/bin/sh
+case "$1 $2" in
+  'pr list') echo '[]';;
+  'api repos/'*'/issues/'*) printf '{"number":%s,"state":"open"}\n' "${2##*/}";;
+  *) exit 1;;
+esac
+"###,
     )
     .unwrap();
     std::fs::set_permissions(gh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -642,7 +648,67 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
         err(&o)
     );
 
-    send("landed", "[claude] Landed: demo#7");
+    let task = hgl_ai_tree::read_task(&d.0.join("work/w1/demo-7")).unwrap();
+    let branch = task.branch.unwrap();
+    let other = hgl(
+        &p,
+        &[
+            "note",
+            "send",
+            "--from",
+            "claude",
+            "--to",
+            "w1",
+            "--kind",
+            "landed",
+            "--repo",
+            "demo",
+            "--issue",
+            "7",
+            "--branch",
+            "codex/q7-other",
+            "--body",
+            "[claude] Landed: demo#8",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(other.status.success(), "{}", err(&other));
+    send("question", "[claude] Question: continue demo#7");
+    until(
+        "the note after the unrelated landing ran",
+        30,
+        &bridge_log,
+        || std::fs::read_to_string(&calls).is_ok_and(|c| c.lines().count() == 2),
+    );
+    assert!(
+        d.0.join("work/w1/demo-7/src").exists(),
+        "another PR's tree remains"
+    );
+    let o = hgl(
+        &p,
+        &[
+            "note",
+            "send",
+            "--from",
+            "claude",
+            "--to",
+            "w1",
+            "--kind",
+            "landed",
+            "--repo",
+            "demo",
+            "--issue",
+            "7",
+            "--branch",
+            &branch,
+            "--body",
+            "[claude] Landed: demo#7",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
     let mut seen = String::new();
     until("a cleanup receipt reaches claude", 30, &bridge_log, || {
         let o = hgl(&p, &["note", "wait", "claude", "--timeout", "2s"])
@@ -658,7 +724,7 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
     assert!(!d.0.join("work/w1/demo-7").exists());
     assert_eq!(
         std::fs::read_to_string(&calls).unwrap().lines().count(),
-        1,
+        2,
         "no turn for `landed`\n{}",
         bridge_log()
     );
@@ -944,7 +1010,7 @@ fn a_seat_moved_to_another_host_keeps_its_ended_tasks() {
     until("host-a ran and failed the turn", 30, &logs, || {
         call_count(&a_dir) == 1 && log_of(&a_dir).contains("turn ended")
     });
-    send_w1(&a_cfg, "landed", "5", "[claude] Landed: demo#5");
+    send_w1(&a_cfg, "closed", "5", "[claude] Closed: demo#5");
     let mut seen = String::new();
     until("host-a's cleanup receipt reaches claude", 30, &logs, || {
         let o = hgl(&a_cfg, &["note", "wait", "claude", "--timeout", "2s"])

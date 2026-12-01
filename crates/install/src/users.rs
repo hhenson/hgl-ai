@@ -393,6 +393,20 @@ mod tests {
         assert!(!builder.publish_deny.iter().any(|d| d.contains("verdict")));
         assert!(builder.publish_deny.iter().any(|d| d == "hgl.owner.>"));
         assert!(builder.publish_allow.iter().any(|a| a == "$KV.HGL_STATE.>"));
+        for role in [Role::Seat, Role::Lander, Role::Builder] {
+            let p = permissions(role).unwrap();
+            assert!(
+                p.publish_deny
+                    .iter()
+                    .any(|d| d == "$KV.HGL_STATE.authors.>")
+            );
+        }
+        assert!(
+            !coord
+                .publish_deny
+                .iter()
+                .any(|d| d == "$KV.HGL_STATE.authors.>")
+        );
         let console = permissions(Role::Console).unwrap();
         for s in [
             "hgl.owner.thread.*",
@@ -771,6 +785,7 @@ mod tests {
         coord.insert(4, "$KV.HGL_METRICS.>".into());
         coord.insert(5, "$KV.HGL_PRECHECK.counter.>".into());
         coord.insert(6, "$KV.HGL_PRECHECK_REQUESTS.precheck.request.*.*".into());
+        coord.insert(8, "$KV.HGL_STATE.authors.>".into());
         coord.insert(coord.len() - 1, "hgl.routing.event.>".into());
         assert_eq!(writes(Role::Coord), coord);
         let mut builder = writes(Role::Seat);

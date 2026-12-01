@@ -21,6 +21,7 @@
 //! | [`tap`] | `gh tap release`, `gh tap formula`: the Homebrew tap |
 //! | [`verdict`] | `gh approve`, `gh sendback`: the controller's verdict on an exact head |
 
+pub(crate) mod authors;
 pub mod backlog;
 pub mod batch;
 pub mod bot;
@@ -30,6 +31,7 @@ pub mod buildwatch;
 pub mod bump;
 pub mod candidates;
 pub mod coord;
+pub mod disk_watch;
 pub mod exec;
 pub mod gate;
 pub mod guard;
@@ -74,6 +76,9 @@ pub enum Error {
     /// Another landing holds the repository's landing lock: try again later.
     #[error("{0}")]
     Locked(String),
+    /// A delegated landing stopped at its gate (CLI exit 3).
+    #[error("{0}")]
+    LandingStopped(String),
     /// The landing lock expired or was taken while held; the landing stopped.
     #[error("{0}")]
     LeaseLost(String),
@@ -118,6 +123,7 @@ pub(crate) fn invalid(msg: impl Into<String>) -> Error {
 // Keep quota and authentication failures actionable without publishing raw diagnostics.
 pub(crate) fn redacted_gh_error(context: &'static str) -> impl FnOnce(Error) -> Error {
     move |error| match error {
+        e if guard::not_github(&e) || matches!(e, Error::Locked(_)) => e,
         Error::RateLimited(_) => Error::RateLimited(context.into()),
         Error::Auth(_) => Error::Auth(context.into()),
         _ => invalid(context),
@@ -139,6 +145,7 @@ pub fn short(sha: &str) -> &str {
 pub struct GateRules {
     /// A clean review receipt from another family is required (ROLE-11).
     pub receipt: bool,
+    pub owner_bar: bool,
     pub global_paths: Vec<String>,
     pub tier3_paths: Vec<String>,
     pub tier3_new_exceptions: Vec<String>,
@@ -219,6 +226,7 @@ impl Settings {
     pub fn from_config(cfg: &Config) -> Result<Settings> {
         let g = &cfg.github;
         g.validate_repo_names().map_err(invalid)?;
+        hgl_ai_config::github::validate_gates(&g.gate, &g.spec_repos).map_err(invalid)?;
         let dur = |what: &str, s: &str| {
             parse_duration(s).ok_or_else(|| invalid(format!("{what}: duration {s:?}")))
         };
@@ -312,6 +320,7 @@ impl Settings {
         global_paths.extend(r.global_paths.iter().cloned());
         GateRules {
             receipt: r.review_receipt,
+            owner_bar: r.owner_bar,
             global_paths,
             tier3_paths: r
                 .tier3_paths
@@ -333,12 +342,11 @@ impl Settings {
     }
 
     /// Whether the coordinator lands `repo`'s pull requests (`[github.gate.<repo>]
-    /// coordinator_lands`). Never for a repository the owner merges (a specification
-    /// repository, `github.spec_repos` included), whatever the configuration says.
+    /// coordinator_lands`).
     pub fn coordinator_lands(&self, repo: &str) -> bool {
-        let repo = &self.repo_name(repo);
-        !hgl_ai_config::github::owner_merged(repo, &self.spec_repos)
-            && self.gates.get(repo).is_some_and(|g| g.coordinator_lands)
+        self.gates
+            .get(&self.repo_name(repo))
+            .is_some_and(|g| g.coordinator_lands)
     }
 
     pub(crate) fn auto_land_block_labels(&self, repo: &str) -> Vec<String> {
@@ -351,9 +359,7 @@ impl Settings {
 
     /// Whether the train is allowed to operate on this configured repository.
     pub fn train_allowed(&self, repo: &str) -> bool {
-        self.repos.iter().any(|r| r == repo)
-            && self.gates.get(repo).is_some_and(|g| g.train)
-            && !hgl_ai_config::github::owner_merged(repo, &self.spec_repos)
+        self.repos.iter().any(|r| r == repo) && self.gates.get(repo).is_some_and(|g| g.train)
     }
 
     /// `owner/name`
@@ -427,8 +433,7 @@ pub(crate) mod testutil {
         s
     }
 
-    /// `s` with `coordinator_lands` set to `on` for `repos`, bypassing the configuration's
-    /// check, as a hand-edited `[github.gate.<repo>]` would.
+    /// `s` with `coordinator_lands` set to `on` for `repos`.
     pub fn with_coordinator_lands(mut s: Settings, repos: &[&str], on: bool) -> Settings {
         for r in repos {
             s.gates.entry(r.to_string()).or_default().coordinator_lands = on;
@@ -481,15 +486,36 @@ mod tests {
     #[test]
     fn train_requires_explicit_repo_opt_in() {
         let mut s = testutil::settings();
-        let repo = s
-            .repos
-            .iter()
-            .find(|r| !hgl_ai_config::github::owner_merged(r, &s.spec_repos))
-            .unwrap()
-            .clone();
-        assert!(!s.train_allowed(&repo));
-        s.gates.entry(repo.clone()).or_default().train = true;
-        assert!(s.train_allowed(&repo));
+        let repo = "another-repo";
+        s.repos.push(repo.into());
+        assert!(!s.train_allowed(repo));
+        s.gates.entry(repo.into()).or_default().train = true;
+        assert!(s.train_allowed(repo));
+        s.repos.retain(|r| r != repo);
+        assert!(!s.train_allowed(repo));
+    }
+
+    #[test]
+    fn a_configured_spec_repo_with_owner_bar_can_opt_into_automation() {
+        let repo = "another-spec";
+        let mut cfg = Config::new("test");
+        cfg.github.repos.push(repo.into());
+        cfg.github.spec_repos.push(repo.into());
+        cfg.github.gate.insert(
+            repo.into(),
+            RepoGate {
+                coordinator_lands: true,
+                train: true,
+                ..RepoGate::default()
+            },
+        );
+        assert!(cfg.validate().is_err());
+        assert!(Settings::from_config(&cfg).is_err());
+        cfg.github.gate.get_mut(repo).unwrap().owner_bar = true;
+        cfg.validate().unwrap();
+        let s = Settings::from_config(&cfg).unwrap();
+        assert!(s.coordinator_lands("Another-Spec"));
+        assert!(s.train_allowed(repo));
     }
 
     #[test]

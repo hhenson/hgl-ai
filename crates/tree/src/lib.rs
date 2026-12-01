@@ -5,6 +5,7 @@
 //! Git work is synchronous (it shells out to `git`); callers on an async runtime run it
 //! on a blocking thread. Registration is async, through [`Registry`].
 
+pub mod clean;
 pub mod git;
 pub mod layout;
 pub mod slug;
@@ -249,6 +250,8 @@ pub trait Registry: Send + Sync {
         rec: &TreeRecord,
     ) -> impl Future<Output = hgl_ai_bus::Result<TreeRecord>> + Send;
     fn tree_del(&self, key: &str) -> impl Future<Output = hgl_ai_bus::Result<()>> + Send;
+    /// Delete `rec`'s record only while the one held is that tree's (hgl-ai#538).
+    fn tree_del_of(&self, rec: &TreeRecord) -> impl Future<Output = hgl_ai_bus::Result<()>> + Send;
     fn trees(&self) -> impl Future<Output = hgl_ai_bus::Result<Vec<TreeRecord>>> + Send;
 }
 
@@ -261,6 +264,9 @@ impl Registry for hgl_ai_bus::Bus {
     }
     async fn tree_del(&self, key: &str) -> hgl_ai_bus::Result<()> {
         hgl_ai_bus::Bus::tree_del(self, key).await
+    }
+    async fn tree_del_of(&self, rec: &TreeRecord) -> hgl_ai_bus::Result<()> {
+        hgl_ai_bus::Bus::tree_del_of(self, rec).await
     }
     async fn trees(&self) -> hgl_ai_bus::Result<Vec<TreeRecord>> {
         hgl_ai_bus::Bus::trees(self).await
@@ -405,6 +411,12 @@ impl Trees {
             }
             _ => None,
         };
+        // A clean removal that stopped here (hgl-ai#538) resumes through its own gates first:
+        // live again, or finished, or the create is refused with nothing removed.
+        if std::fs::symlink_metadata(&dir).is_ok() {
+            let at = self.layout.confine_existing(&dir)?;
+            self.check_before_replace(&at, seat, task, review)?;
+        }
         if dir.join(TASK_FILE).is_file() {
             if review {
                 return Err(TreeError::Exists(dir));
@@ -436,7 +448,14 @@ impl Trees {
                 .map_err(|e| TreeError::Invalid(format!("finishing an earlier removal: {e}")))?;
         }
         if std::fs::symlink_metadata(&dir).is_ok() {
-            // A partial tree from an interrupted create.
+            // A partial tree from an interrupted create: removed only while it holds nothing
+            // but what a create makes (hgl-ai#538); anything else keeps it, and no tree is made.
+            if let Err(why) = clean::only_bridge_entries(&dir, &clean::BRIDGE_ENTRIES) {
+                return Err(TreeError::Invalid(format!(
+                    "{}: a partial tree holds {why}; the directory is kept",
+                    dir.display()
+                )));
+            }
             self.remove_dir(&dir)?;
         }
         self.git.run(&clone, ["worktree", "prune"])?;
@@ -815,6 +834,24 @@ impl Trees {
         })
     }
 
+    /// Whether the checkout is still on this task record's local branch.
+    pub fn checkout_matches(&self, dir: &Path, file: &TaskFile) -> Result<bool> {
+        let Some(local) = file.local() else {
+            return Ok(false);
+        };
+        let out = self.git.output(
+            &dir.join("src"),
+            ["symbolic-ref", "--quiet", "--short", "HEAD"],
+        )?;
+        if out.ok {
+            return Ok(out.stdout.trim() == local);
+        }
+        if out.code == Some(1) {
+            return Ok(false);
+        }
+        Err(TreeError::Invalid("could not read checkout branch".into()))
+    }
+
     /// The checked-out task branch when it differs from the recorded local branch.
     pub fn adoption_candidate(&self, dir: &Path, file: &TaskFile) -> Result<Option<String>> {
         if file.review {
@@ -832,11 +869,7 @@ impl Trees {
             };
         }
         let branch = out.stdout.trim();
-        let starts = slug::branch_starts(&self.github.branch_prefix, file.issue);
-        if file.local() == Some(branch)
-            || !starts.iter().any(|p| branch.starts_with(p))
-            || hgl_ai_proto::check_branch(branch).is_err()
-        {
+        if file.local() == Some(branch) || hgl_ai_proto::check_branch(branch).is_err() {
             return Ok(None);
         }
         Ok(Some(branch.to_string()))
@@ -863,6 +896,17 @@ impl Trees {
             ));
         }
         let src = dir.join("src");
+        if !self
+            .git
+            .run_bytes_env(
+                &src,
+                ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                &[],
+            )?
+            .is_empty()
+        {
+            return Ok(false);
+        }
         match self.refresh_to(&src, branch, branch, &pushed)? {
             Refresh::Blocked { .. } => return Ok(false),
             Refresh::Current | Refresh::Forwarded(_) => {}
@@ -871,6 +915,7 @@ impl Trees {
             .run(&src, ["branch", &format!("--set-upstream-to={tracking}")])?;
         file.branch = Some(branch.to_string());
         file.local_branch = None;
+        file.start = pushed;
         write_task(dir, file)?;
         Ok(true)
     }
@@ -900,6 +945,12 @@ impl Trees {
             return Ok(None);
         }
         let dir = self.layout.confine_existing(&dir)?;
+        // A stopped clean removal resumes first, and only a readable record of this tree is
+        // removed (hgl-ai#538): anything else at `task.json` keeps the directory.
+        self.check_before_replace(&dir, seat, task, review)?;
+        if std::fs::symlink_metadata(&dir).is_err() {
+            return Ok(None);
+        }
         if let Some(generation) = generation {
             let file = read_task(&dir).or_else(|_| read_task_file(&dir.join(REMOVING_FILE)))?;
             if (file.created_at.as_str(), file.seq, file.handoff_seq) != generation {
@@ -941,6 +992,21 @@ impl Trees {
             _ => None,
         };
         let deleted = local.as_ref().filter(|_| taken.is_none());
+        // Salvage first, or nothing (hgl-ai#538): a checkout whose files salvage cannot read
+        // (its worktree metadata missing or broken, or no `.git` at all) and that holds
+        // anything besides `.git` is kept, and the removal fails, to be reported and tried
+        // again; never deleted unsalvaged.
+        if !resumed && src.is_dir() {
+            let holds_files = std::fs::read_dir(&src)
+                .map(|rd| rd.flatten().any(|e| e.file_name() != ".git"))
+                .unwrap_or(true);
+            if holds_files && !(checkout && self.git.checkout_git_dir(&src)?.is_some()) {
+                return Err(TreeError::Invalid(format!(
+                    "{}: its files cannot be salvaged (no readable worktree metadata); the tree is kept",
+                    src.display()
+                )));
+            }
+        }
         if !resumed {
             // A git killed with the turn may have left its lock; salvage reads through an
             // index of its own either way. Its `HEAD` and the branch it deletes, detached
@@ -1809,9 +1875,45 @@ pub fn read_task(dir: &Path) -> Result<TaskFile> {
     read_task_file(&dir.join(TASK_FILE))
 }
 
+/// Read a tree record, including one set aside by an interrupted removal.
+pub fn read_task_or_removing(dir: &Path) -> Result<TaskFile> {
+    match std::fs::symlink_metadata(dir.join(TASK_FILE)) {
+        Ok(_) => read_task(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            read_task_file(&dir.join(REMOVING_FILE))
+        }
+        Err(source) => Err(TreeError::Io {
+            path: dir.join(TASK_FILE),
+            source,
+        }),
+    }
+}
+
+/// Read `p` as a regular file: never through a symlink, never waiting on a FIFO, at most
+/// 1 MiB.
+pub(crate) fn read_regular(p: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = opts.open(p)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut text = String::new();
+    f.take(1 << 20).read_to_string(&mut text)?;
+    Ok(text)
+}
+
 fn read_task_file(p: &Path) -> Result<TaskFile> {
     let p = p.to_path_buf();
-    let text = std::fs::read_to_string(&p).map_err(|e| TreeError::io(&p, e))?;
+    // Nonblocking and regular only (hgl-ai#538): a FIFO or symlink at a record never stalls
+    // a listing, nor reads as one.
+    let text = read_regular(&p).map_err(|e| TreeError::io(&p, e))?;
     serde_json::from_str(&text).map_err(|source| TreeError::Json { path: p, source })
 }
 

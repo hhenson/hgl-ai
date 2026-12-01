@@ -104,6 +104,8 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         .collect(),
         memcap_gb: 64,
         work_root_free_gb: 200,
+        min_free_gb: None,
+        free_measured: false,
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
@@ -171,6 +173,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
     };
     let receipt = |head: &str, verdict| {
         let body = serde_json::to_string(&ReviewReceipt {
+            kind: hgl_ai_proto::ReceiptKind::Review,
             repo: "alpha".into(),
             pr: 7,
             head: head.into(),
@@ -582,6 +585,8 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         }],
         memcap_gb: 64,
         work_root_free_gb: 200,
+        min_free_gb: None,
+        free_measured: false,
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,

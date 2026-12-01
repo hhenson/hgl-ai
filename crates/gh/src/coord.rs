@@ -460,13 +460,6 @@ where
             tokio::time::sleep(until.min(o.interval).max(Duration::from_secs(30))).await;
             continue;
         }
-        let drained = if let Some(b) = bus
-            && s.review_pools.is_empty()
-        {
-            routing::round_with(gh, s, b, &[], judgement).await
-        } else {
-            Ok(())
-        };
         let read = async {
             let batch = read_batch(gh, s).await?;
             let (infos, rate, missing) = parse_batch(s, &batch)?;
@@ -570,7 +563,6 @@ where
                     }
                 }
                 if let Some(b) = bus
-                    && !s.review_pools.is_empty()
                     && !hold
                         .as_deref()
                         .is_some_and(|h| table::hold_active(h, Utc::now()))
@@ -607,12 +599,6 @@ where
             Err(e @ Error::Auth(_)) => return Err(e),
             Err(e) if o.once => return Err(e),
             Err(e) => tracing::warn!("round failed: {e}"),
-        }
-        if let Err(e) = drained {
-            if o.once {
-                return Err(e);
-            }
-            tracing::warn!("draining review notes: {e}");
         }
         if backlog::due(last_backlog, Instant::now(), BACKLOG_EVERY) {
             if let Some(h) = hold
