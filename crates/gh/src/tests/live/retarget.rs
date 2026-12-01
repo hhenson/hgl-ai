@@ -132,6 +132,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
         }
     };
     let no_gh = FakeGh::default();
+    let nonmerge = FakeGh::default().on("git/commits/", "{}");
 
     // The first review goes to r1 (both idle; the lower seat).
     let first = b.send(&ready("alpha", &old)).await.unwrap().seq;
@@ -397,7 +398,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     }
     let renewed = "f".repeat(40);
     let seq = b.send(&ready("alpha", &renewed)).await.unwrap().seq;
-    crate::routing::round(&no_gh, &s, &b, &read(&renewed))
+    crate::routing::round(&nonmerge, &s, &b, &read(&renewed))
         .await
         .unwrap();
     let notes = after(seq).await;
@@ -504,7 +505,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
             .unwrap();
         b.send(&second).await.unwrap();
         let seq = b.send(&ready("alpha", next)).await.unwrap().seq;
-        crate::routing::round(&no_gh, &s, &b, &read_pr(pr, next))
+        crate::routing::round(&nonmerge, &s, &b, &read_pr(pr, next))
             .await
             .unwrap();
         let notes = after(seq).await;

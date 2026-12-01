@@ -271,15 +271,7 @@ pub(super) async fn merge_ready_mirrored(
         bot::is_note_author(&comment.author, &settings.note_authors)
     })
     .await?;
-    Ok(comments
-        .ready(&settings.note_authors, head, 0)
-        .is_some_and(|(_, comment)| {
-            comment
-                .body
-                .lines()
-                .next()
-                .is_some_and(|line| super::marks_merge_only(line, head))
-        }))
+    Ok(comments.ready(&settings.note_authors, head, 0).is_some())
 }
 
 pub fn ready_digest(id: u64, body: &str) -> String {
@@ -804,15 +796,6 @@ impl<G: Gh> Job<'_, G> {
             return Ok(false);
         }
         let facts = Facts::load(bus, s, infos).await?;
-        if let Some(past) = facts.history.pulls.get(&task)
-            && let Some(pull) = facts
-                .pulls
-                .iter()
-                .find(|pull| pull.number() == pr && pull.current_head(repo, head))
-            && let Some(route) = Facts::escalation(pull, past)
-        {
-            return self.finish_handoff(route, digest).await;
-        }
         if (!state.findings.is_empty() || bot_findings) && book.rounds.len() < 2 {
             observation.sendback = true;
             observation.sent = state.findings.keys().cloned().collect();
@@ -867,8 +850,48 @@ impl<G: Gh> Job<'_, G> {
             *digest = line;
             return Ok(true);
         }
+        if let Action::MergeReview {
+            pr: planned, to, ..
+        } = &action
+        {
+            if *planned != pr {
+                return self
+                    .finish_handoff(handoff(ReadyReason::NoAutomaticRoute), digest)
+                    .await;
+            }
+            let mut details = String::new();
+            if let Some(status) = bot_note {
+                details.push_str(status);
+                details.push('\n');
+            }
+            details.push_str(judgement_note.unwrap_or_default());
+            if bot_findings {
+                details.push_str("Outstanding bot findings on the PR review threads.\n");
+            }
+            state.append_review_details(&mut details);
+            observation.expect(Kind::Review, &s.coord_seat, to, pr);
+            ledger::save(bus, lease, &s.full(repo), &observation).await?;
+            book.pending_route = Some(Routed {
+                seq,
+                state: state.after_review(previous),
+            });
+            self.save(&book, &mut revision).await?;
+            if !self.still_current(&path, &request).await? {
+                return Ok(false);
+            }
+            let pending = Pending::new(item, action);
+            let (line, sent) =
+                execute_merge_review(gh, s, bus, lease, item, &pending, &details, infos).await?;
+            if let Some(sent) = sent {
+                ledger::complete(bus, lease, &s.full(repo), pr, seq, &sent).await?;
+            }
+            *digest = line;
+            return Ok(true);
+        }
         if !matches!(action, Action::Review { pr: planned, .. } if planned == pr) {
-            return Ok(false);
+            return self
+                .finish_handoff(handoff(ReadyReason::NoAutomaticRoute), digest)
+                .await;
         }
         let url = format!("https://github.com/{}/pull/{pr}", s.full(repo));
         let mut note = review_note(&action, &item.note, &url);

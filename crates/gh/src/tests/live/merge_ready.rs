@@ -101,7 +101,7 @@ async fn merge_only_ready_routes_to_prior_reviewer_and_queues_bot_once_after_res
                 Seat::new(sender).unwrap(),
                 settings.coord_seat.clone(),
                 Kind::Ready,
-                format!("[codex] Ready: alpha#7 at {head} (merge only)"),
+                format!("[codex] Ready: alpha#7 at {head}\n\nMerge-only update."),
             ),
             head,
         )

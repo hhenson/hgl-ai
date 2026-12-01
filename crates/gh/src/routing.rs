@@ -286,6 +286,7 @@ impl History {
                         .filter(|(_, request)| **request < seq)
                         .max_by_key(|(_, request)| **request)
                         .is_some_and(|((head, _), _)| head == &review.0)
+                    && !past.merge_reviews.contains(&review.0)
                 {
                     past.reviewed_heads.insert(review.0.clone());
                 }
@@ -651,7 +652,7 @@ impl Facts<'_> {
 
         Ok(match n.kind {
             Kind::Ready if current.as_slice() == std::slice::from_ref(&n.sender) => {
-                if !pull.pr.risk_high && marked_merge_only(n) {
+                if !pull.pr.risk_high {
                     if past.merge_reviews.contains(head) {
                         return Ok(Action::AlreadyRouted);
                     }
@@ -737,7 +738,6 @@ impl Facts<'_> {
         {
             return Ok(None);
         }
-        let main = merge_review_main(gh, self.settings, repo).await?;
         let path = format!("repos/{}/git/commits/{head}", self.settings.full(repo));
         let response = gh
             .read_bounded(&path, false, 256 * 1024)
@@ -748,15 +748,16 @@ impl Facts<'_> {
         let Some([first, second]) = commit["parents"].as_array().map(Vec::as_slice) else {
             return Ok(None);
         };
+        if commit["sha"].as_str() != Some(head) || first["sha"].as_str() != Some(prior) {
+            return Ok(None);
+        }
         let Some(merge_base) = second["sha"]
             .as_str()
             .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
         else {
             return Ok(None);
         };
-        if commit["sha"].as_str() != Some(head) || first["sha"].as_str() != Some(prior) {
-            return Ok(None);
-        }
+        let main = merge_review_main(gh, self.settings, repo).await?;
         if merge_base != main {
             let Some(bus) = self.bus.filter(|_| self.settings.train_allowed(repo)) else {
                 return Ok(None);
@@ -1394,23 +1395,6 @@ fn review_note(action: &Action, n: &Note, url: &str) -> Note {
     routed_note(to, n, Kind::Review, *pr, body)
 }
 
-fn marked_merge_only(note: &Note) -> bool {
-    note.body
-        .lines()
-        .next()
-        .zip(note.head.as_deref())
-        .is_some_and(|(line, head)| marks_merge_only(line, head))
-}
-
-fn marks_merge_only(line: &str, head: &str) -> bool {
-    line.rsplit_once(" (")
-        .is_some_and(|(header, suffix)| {
-            matches!(suffix, "merge only)" | "merge-only)")
-                && matches!(bot::note_header(header), Some((NoteState::Ready, Some(sha)))
-                    if sha.len() >= 8 && head.get(..sha.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(sha)))
-        })
-}
-
 async fn merge_review_main(gh: &impl Gh, s: &Settings, repo: &str) -> Result<String> {
     crate::gate::main_head(gh, s, repo)
         .await
@@ -1526,6 +1510,7 @@ async fn merge_review_current(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_merge_review(
     gh: &impl Gh,
     settings: &Settings,
@@ -1533,6 +1518,7 @@ async fn execute_merge_review(
     lease: &LandLock,
     item: &StreamNote,
     pending: &Pending,
+    details: &str,
     infos: &[PrInfo],
 ) -> Result<(Option<String>, Option<StreamNote>)> {
     let Action::MergeReview {
@@ -1608,9 +1594,10 @@ async fn execute_merge_review(
         if already_requested || *existing_review {
             return Ok((None, None));
         }
-        let body = format!(
+        let mut body = format!(
             "[coord] Review: {repo}#{pr} at {head}\n\nReview only the merge of {merge_base} and its resolution since {prior}.\nCurrent main {main}.\n"
         );
+        body.push_str(details);
         let review = routed_note(to, note, Kind::Review, *pr, body);
         deliver(bus, lease, item.seq, pending.line.clone(), review).await
     }.await;
@@ -1651,7 +1638,7 @@ async fn execute<G: Gh>(
         ),
         action @ Action::Review { url, .. } => review_note(action, n, url),
         Action::MergeReview { .. } => {
-            return execute_merge_review(gh, s, bus, lease, item, pending, infos).await;
+            return execute_merge_review(gh, s, bus, lease, item, pending, "", infos).await;
         }
         Action::Sendback {
             pr,
@@ -2673,7 +2660,7 @@ mod tests {
 
     #[tokio::test]
     async fn third_round_counts_distinct_heads_with_matching_receipts() {
-        let gh = crate::exec::fake::FakeGh::default();
+        let gh = crate::exec::fake::FakeGh::default().on("git/commits/", "{}");
         let [first, second, current] = ["a".repeat(40), "b".repeat(40), "c".repeat(40)];
         let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
         let mut f = facts(
@@ -2761,6 +2748,32 @@ mod tests {
                 "alpha#7 at {current} → forwarded to controller (repeat review escalation; round 3; prior reviewer r1)"
             )
         );
+
+        let merge = "e".repeat(40);
+        let mut merge_request = request(&merge);
+        merge_request.sender = f.settings.coord_seat.clone();
+        merge_request.body =
+            "[coord] Review: alpha#7\n\nReview only the merge of main since the prior head.".into();
+        for (seq, note) in [(8, merge_request), (9, receipt(&merge, "merge delta"))] {
+            f.history.record(
+                StreamNote { seq, note },
+                None,
+                &f.pulls,
+                f.settings,
+                &f.hosts,
+            );
+        }
+        let past = f.history.pulls.get(&TaskKey {
+            repo: "alpha".into(),
+            issue: 7,
+        });
+        assert!(!past.unwrap().reviewed_heads.contains(&merge));
+        assert_eq!(
+            past.unwrap()
+                .handoff(7, &current, ReadyReason::ReviewedTwice)
+                .round,
+            Some(3)
+        );
     }
 
     #[tokio::test]
@@ -2826,7 +2839,7 @@ mod tests {
 
     #[tokio::test]
     async fn retarget_picks_the_review_still_out_at_the_previous_head() {
-        let gh = crate::exec::fake::FakeGh::default();
+        let gh = crate::exec::fake::FakeGh::default().on("git/commits/", "{}");
         let (old, new) = ("a".repeat(40), "b".repeat(40));
         let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
         let mut f = facts(
