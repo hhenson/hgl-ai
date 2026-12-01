@@ -2,6 +2,7 @@
 //! from the checkout. All variable paths are sandbox-exec parameters.
 pub mod at;
 pub mod deps;
+pub mod fetch_env;
 pub mod probe;
 
 use std::ffi::{OsStr, OsString};
@@ -76,8 +77,7 @@ pub fn fetch_cache(home: &Path) -> PathBuf {
 
 /// The fetch cache's layout (hgl-ai#559 invariants A1, A5). Fetch-writable: `cargo/`,
 /// `npm/`, and one run's `runs/<random>/`. The supervisor's: the root, `runs/` itself,
-/// and `control/` (the npm global configuration and the OpenSSL configuration, each
-/// empty and read only to the fetch).
+/// and `control/` (the npm global configuration, empty and read only to the fetch).
 #[derive(Debug, Clone)]
 pub struct FetchLayout {
     pub root: PathBuf,
@@ -85,40 +85,7 @@ pub struct FetchLayout {
     pub npm: PathBuf,
     pub runs: PathBuf,
     pub npm_globalconfig: PathBuf,
-    /// `OPENSSL_CONF` for every fetch child (hgl-ai#611): a node or Cargo linked to
-    /// Homebrew's OpenSSL otherwise opens its `openssl.cnf`, which the profile denies,
-    /// and node exits at startup. Empty: OpenSSL's built-in defaults.
-    pub openssl_conf: PathBuf,
 }
-
-impl FetchLayout {
-    /// The environment every fetch child gets from the layout, whatever its fetcher.
-    pub fn child_env(&self) -> [(&'static str, std::ffi::OsString); 1] {
-        [("OPENSSL_CONF", self.openssl_conf.clone().into_os_string())]
-    }
-
-    /// npm's environment in a fetch child (hgl-ai#559 A5), `cache` its cache: no user
-    /// configuration, the supervisor's empty global configuration, no scripts. The fetch
-    /// and the fetch probe's npm canary both use it.
-    pub fn npm_env(&self, cache: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
-        vec![
-            ("npm_config_cache", cache.as_os_str().to_owned()),
-            ("npm_config_userconfig", "/dev/null".into()),
-            (
-                "npm_config_globalconfig",
-                self.npm_globalconfig.clone().into_os_string(),
-            ),
-            ("npm_config_ignore_scripts", "true".into()),
-            ("npm_config_audit", "false".into()),
-            ("npm_config_fund", "false".into()),
-            ("npm_config_update_notifier", "false".into()),
-            ("COREPACK_ENABLE_STRICT", "0".into()),
-        ]
-    }
-}
-
-/// npm's arguments in a fetch child, before `--offline` where the run is offline.
-pub const NPM_CI: [&str; 4] = ["ci", "--ignore-scripts", "--no-audit", "--no-fund"];
 
 /// Create (or open) the fetch cache under `home` through handles: each directory made
 /// with `mkdirat` and opened `O_NOFOLLOW|O_DIRECTORY` from the root's handle, so no
@@ -144,23 +111,19 @@ pub fn fetch_layout(home: &Path) -> io::Result<FetchLayout> {
         made(&root_fd, name)?;
     }
     let control = made(&root_fd, "control")?;
-    // Empty, and stay so: npm reads the first as its global configuration, OpenSSL the
-    // second as its configuration.
-    for name in ["npm-globalconfig", "openssl.cnf"] {
-        let file = openat(
-            &control,
-            name,
-            OFlags::CREATE | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )?;
-        rustix::fs::ftruncate(&file, 0)?;
-    }
+    // Empty, and stays so: npm reads it as its global configuration.
+    let file = openat(
+        &control,
+        "npm-globalconfig",
+        OFlags::CREATE | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    rustix::fs::ftruncate(&file, 0)?;
     Ok(FetchLayout {
         cargo: root.join("cargo"),
         npm: root.join("npm"),
         runs: root.join("runs"),
         npm_globalconfig: root.join("control/npm-globalconfig"),
-        openssl_conf: root.join("control/openssl.cnf"),
         root,
     })
 }
@@ -241,7 +204,7 @@ pub fn grant_fetch_downloads(launch: &mut Launch, layout: &FetchLayout) -> io::R
 /// The production fetch profile (hgl-ai#559 invariants B) for one run: the checkout
 /// read only (not its `.git`), `run_dir` (a fresh `runs/<random>/`, which holds this
 /// launch's scratch) and the fetch cache's `cargo/` and `npm/` read and write, the npm
-/// global configuration, the OpenSSL configuration and the toolchain roots read only. The fetch probe uses this
+/// global configuration and the toolchain roots read only. The fetch probe uses this
 /// same composition. Call [`Launch::keep_scratch`] when done.
 pub fn fetch_launch(
     home: &Path,
@@ -262,7 +225,6 @@ pub fn fetch_launch(
     launch.grant(&layout.cargo, true)?;
     launch.grant(&layout.npm, true)?;
     launch.grant(&layout.npm_globalconfig, false)?;
-    launch.grant(&layout.openssl_conf, false)?;
     Ok(launch)
 }
 
@@ -753,10 +715,8 @@ impl Launch {
     /// Read-only installed tools; do not grant the account's Cargo home (tokens).
     pub fn toolchain(&mut self, home: &Path) -> io::Result<()> {
         self.grant(&std::env::current_exe()?, false)?;
-        let rustup = std::env::var_os("RUSTUP_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".rustup"));
-        if rustup.is_dir() {
+        // One resolution, canonical: the fetch passes the same path (hgl-ai#611).
+        if let Some(rustup) = fetch_env::rustup_home(home) {
             let path = self.grant(&rustup, false)?;
             self.set_env("RUSTUP_HOME", path);
         }
@@ -777,6 +737,17 @@ impl Launch {
 
     pub fn command(&self, program: impl AsRef<OsStr>) -> io::Result<Command> {
         self.with_launcher(Path::new(EXEC), program.as_ref())
+    }
+
+    /// `cmd` (program, arguments, working directory) under this profile. Its
+    /// environment is not carried: a fetch command is `env -i` with its own.
+    pub fn wrap(&self, cmd: &Command) -> io::Result<Command> {
+        let mut wrapped = self.command(cmd.get_program())?;
+        wrapped.args(cmd.get_args());
+        if let Some(dir) = cmd.get_current_dir() {
+            wrapped.current_dir(dir);
+        }
+        Ok(wrapped)
     }
 
     fn with_launcher(&self, launcher: &Path, program: &OsStr) -> io::Result<Command> {
