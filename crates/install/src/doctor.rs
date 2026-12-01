@@ -91,6 +91,7 @@ const PROBE: Duration = Duration::from_secs(20);
 
 mod codex;
 mod console;
+mod deps;
 mod host;
 mod macos;
 mod podman;
@@ -966,6 +967,11 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 format!("check ownership and `chmod 600 {credential}`"),
             ),
         });
+    }
+    if let Some(c) = cfg.as_ref()
+        && let Some(check) = deps::dependency_cache(sys, c)
+    {
+        out.push(check);
     }
     // `gh` with the token the coordinator uses (`[github] token_file`), when there is one.
     let token_file = cfg.as_ref().and_then(|c| c.github.token_file.clone());

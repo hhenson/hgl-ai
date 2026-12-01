@@ -163,6 +163,22 @@ fn profile_check(
     } else {
         "builder-step"
     };
+    role_check(sys, role, job, me, user, console)
+}
+
+/// The builder daemon's dependency-fetch profile (hgl-ai#555), probed as its account.
+fn fetch_check(sys: &dyn System, job: &str, me: Option<&str>, user: &str, console: u32) -> Check {
+    role_check(sys, "fetch", job, me, user, console)
+}
+
+fn role_check(
+    sys: &dyn System,
+    role: &str,
+    job: &str,
+    me: Option<&str>,
+    user: &str,
+    console: u32,
+) -> Check {
     let name = format!("Seatbelt {role}");
     let fix =
         "reinstall the macOS client daemons and rerun doctor with access to both role accounts";
@@ -279,14 +295,11 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
         match identity(sys, s, &job, expected, owner_uid, console_uid) {
             Err(reason) => out.push(Check::fail(name, reason, fix)),
             Ok((user, pid)) => {
-                out.push(profile_check(
-                    sys,
-                    s,
-                    &job,
-                    me,
-                    &user,
-                    console_uid.expect("identity verified console UID"),
-                ));
+                let console = console_uid.expect("identity verified console UID");
+                out.push(profile_check(sys, s, &job, me, &user, console));
+                if s == Service::Builder {
+                    out.push(fetch_check(sys, &job, me, &user, console));
+                }
                 if s == Service::Bridge
                     && me == Some(user.as_str())
                     && let Some(cfg) = cfg
@@ -403,7 +416,21 @@ mod tests {
                     == Level::Ok,
                 text == "Seatbelt seat verified"
             );
+            assert_eq!(
+                fetch_check(&f, job, Some("agents"), "agents", 501).level == Level::Ok,
+                text == "Seatbelt fetch verified"
+            );
         }
+        f.on(|_| Output::success("Seatbelt fetch verified"));
+        assert_eq!(
+            fetch_check(&f, job, Some("agents"), "agents", 501).level,
+            Level::Ok
+        );
+        let probed: Vec<_> = f.queries();
+        assert!(
+            probed.last().unwrap().ends_with("seatbelt-probe fetch 501"),
+            "{probed:?}"
+        );
         assert_eq!(
             profile_check(
                 &f,
