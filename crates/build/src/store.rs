@@ -723,12 +723,16 @@ pub(crate) fn saved_builder_result(
     id: &str,
     required_delivery: Option<u64>,
 ) -> Option<Summary> {
+    saved_builder_generation(dir, id)
+        .filter(|(_, delivery)| required_delivery.is_none_or(|seq| *delivery == Some(seq)))
+        .map(|(summary, _)| summary)
+}
+
+pub(crate) fn saved_builder_generation(dir: &Path, id: &str) -> Option<(Summary, Option<u64>)> {
     let bytes = std::fs::read(dir.join(SUMMARY_FILE)).ok()?;
     let saved: BuilderResult<Summary> = serde_json::from_slice(&bytes).ok()?;
-    (saved.summary.id == id
-        && saved.summary.status.is_final()
-        && required_delivery.is_none_or(|seq| saved.delivery == Some(seq)))
-    .then_some(saved.summary)
+    (saved.summary.id == id && saved.summary.status.is_final())
+        .then_some((saved.summary, saved.delivery))
 }
 
 fn write_final_files(log_dir: &Path, result: &impl serde::Serialize) -> std::io::Result<()> {

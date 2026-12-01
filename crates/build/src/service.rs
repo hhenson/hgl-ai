@@ -890,9 +890,13 @@ async fn abandon_runs(
             Ok(None) | Err(store::StoreError::Other(_)) => continue,
             Err(e) => return Err(e),
         };
-        if s.status != BuildStatus::Running
-            || s.host != lane.label
-            || saved_result(lane, id).is_some()
+        if s.status != BuildStatus::Running || s.host != lane.label {
+            continue;
+        }
+        if let Some((_, delivery)) = store::saved_builder_generation(&lane.logs.join(id), id)
+            && crate::request::movement(bus, id)
+                .await?
+                .is_none_or(|m| delivery.is_some_and(|seq| m.owns_generation(&lane.label, seq)))
         {
             continue;
         }
