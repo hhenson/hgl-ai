@@ -499,13 +499,13 @@ A rule's `applies` accepts path globs (`*` for any path, `**` across
 directories, `?` for one non-slash character) and `diff:<literal>` matches.
 The command skips incomplete or oversized input with an error.
 
-### Provider-backed seats
+### Claude profiles
 
-A named provider binds a Claude seat to an Anthropic-compatible endpoint and a
+A named profile binds a Claude seat to an Anthropic-compatible endpoint and a
 separate model family. For example:
 
 ```toml
-[provider.example]
+[profile.example]
 runtime = "claude"
 family = "vendor-name"
 env_file = "~/.config/hgl-ai/providers/example.env"
@@ -514,7 +514,7 @@ env_file = "~/.config/hgl-ai/providers/example.env"
 name = "w1"
 role = "implementor"
 runtime = "claude"
-provider = "example"
+profile = "example"
 model = "vendor-model"
 ```
 
@@ -524,8 +524,23 @@ The provider env file must be a regular file owned by the bridge user, mode
 separate `CLAUDE_CONFIG_DIR`. Only `ANTHROPIC_*`, `CLAUDE_*`, and
 `API_TIMEOUT_MS` entries are accepted. Values are loaded per turn. The provider
 family is used for independent-review checks. Use the same family name for
-profiles of the same vendor. Provider sessions use `claude@<provider>` so they
+profiles of the same vendor. Profile sessions use `claude@<profile>` so they
 cannot resume a native Claude session.
+
+A separate Claude login uses `config_dir` instead of `env_file` and the native
+Claude family:
+
+```toml
+[profile.claude-b]
+runtime = "claude"
+config_dir = "~/.config/hgl-ai/logins/claude-b"
+```
+
+Create the directory with mode `0700` and sign in once as the bridge user with
+`CLAUDE_CONFIG_DIR` set to that directory and native credential environment
+variables unset. `hgl-ai doctor` prints the sign-in commands when needed. Login
+profiles currently run on Linux only. Usage and quota refusals use the login's
+account fingerprint; a fallback to the same account is skipped.
 
 Upgrade all hosts before advertising a new family: older binaries reject names
 they do not know. On Linux, same-user processes can read the env file; on macOS,

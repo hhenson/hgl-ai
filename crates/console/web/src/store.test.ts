@@ -107,7 +107,7 @@ describe("Store", () => {
     s.put("HGL_HOSTS", "lab1", JSON.stringify({
       host: "lab1",
       seats: [
-        { seat: "w1", role: "implementor", runtime: "claude", provider: "example", family: "vendor", model: "m", effort: "high", turn },
+        { seat: "w1", role: "implementor", runtime: "claude", profile: "example", family: "vendor", model: "m", effort: "high", turn },
         { seat: "w2", role: "implementor", runtime: "codex", family: "gpt", model: "g" },
         { seat: "r1", role: "reviewer", runtime: "codex", family: "gpt", model: "g", turn: { started_at: "20261128T095900Z" } },
       ],

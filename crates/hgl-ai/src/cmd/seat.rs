@@ -32,9 +32,9 @@ struct AddArgs {
     /// claude, codex, agy or kimi.
     #[arg(long)]
     runtime: Runtime,
-    /// Named provider profile for this seat.
+    /// Named profile for this seat.
     #[arg(long)]
-    provider: Option<String>,
+    profile: Option<String>,
     /// frontier, balanced or fast; the model comes from `[models.<family>]`.
     #[arg(long)]
     tier: Option<Tier>,
@@ -84,7 +84,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 name: a.name.clone(),
                 role: a.role,
                 binding: Binding {
-                    profile: a.provider,
+                    profile: a.profile,
                     runtime: a.runtime,
                     family: a.family,
                     tier: a.tier,
@@ -134,7 +134,7 @@ fn binding(cfg: &Config, b: &Binding) -> String {
         Ok(r) => {
             let effort = r.effort.map(|e| format!(" effort {e}")).unwrap_or_default();
             let runtime = r
-                .provider
+                .profile
                 .as_ref()
                 .map_or_else(|| r.runtime.to_string(), |p| format!("{}@{p}", r.runtime));
             format!("{} {}/{}{effort}", runtime, r.family, r.model)
@@ -157,7 +157,7 @@ fn describe(cfg: &Config, s: &SeatConfig) -> String {
 fn json(cfg: &Config, s: &SeatConfig) -> serde_json::Value {
     let one = |b: &Binding| match cfg.resolve(b) {
         Ok(r) => {
-            serde_json::json!({ "runtime": r.runtime, "provider": r.provider, "family": r.family, "model": r.model, "effort": r.effort })
+            serde_json::json!({ "runtime": r.runtime, "profile": r.profile, "family": r.family, "model": r.model, "effort": r.effort })
         }
         Err(e) => serde_json::json!({ "runtime": b.runtime, "error": e }),
     };

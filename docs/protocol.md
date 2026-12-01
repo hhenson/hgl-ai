@@ -810,8 +810,9 @@ remaining after the second sendback accompany the review request.
 `precheck.shadow.<sequence>` queues a judgement snapshot for the coordinator's
 shadow worker. The worker removes the matching revision after evaluation.
 
-Provider seats advertise an optional provider name with their runtime, family,
-and model. Provider turn usage events carry the provider, family, model, and
+Profile seats advertise an optional profile name with their runtime, family,
+and model. Login usage and refusal records carry the optional profile. Endpoint
+turn usage events carry the provider, family, model, and
 reported input and output token counts on the usage stream. Provider family
 names follow `[a-z][a-z0-9-]{0,22}`; older hosts must be upgraded before a new
 family appears in records.

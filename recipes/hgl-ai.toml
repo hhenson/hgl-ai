@@ -167,6 +167,16 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "doctor-provider-integration"
+run = "cargo test -p hgl-ai-install --locked --features integration-tests provider_probe"
+platforms = ["linux", "macos"]
+paths = ["crates/install/**", "crates/config/**", "crates/usage/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
 name = "gh-routing-integration"
 run = "cargo test -p hgl-ai-gh --locked --features integration-tests live_tests::routing_tiers"
 platforms = ["linux", "macos"]
